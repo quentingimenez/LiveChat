@@ -93,7 +93,7 @@ test('a double click plays through the card Play button', () => {
 
 test('the catch and the preview share one double-click window', () => {
   assert.match(detailActions, /export const DOUBLE_CLICK_WINDOW = /);
-  assert.match(mediaDetail, /import \{ DOUBLE_CLICK_WINDOW \} from '\.\.\/core\/detail-actions\.js'/);
+  assert.match(mediaDetail, /import \{[^}]*DOUBLE_CLICK_WINDOW[^}]*\} from '\.\.\/core\/detail-actions\.js'/);
   assert.doesNotMatch(mediaDetail, /const (BODY_)?DOUBLE_CLICK_WINDOW =/, 'the window is not redeclared');
   assert.match(board, /DOUBLE_CLICK_WINDOW/, 'the board uses the preview\'s window');
 });

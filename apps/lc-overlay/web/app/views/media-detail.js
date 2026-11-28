@@ -33,7 +33,7 @@
 
 import { openContextMenu } from '../core/contextmenu.js';
 import { h, icon } from '../core/dom.js';
-import { DOUBLE_CLICK_WINDOW } from '../core/detail-actions.js';
+import { DOUBLE_CLICK_WINDOW, previewWheelStep, wheelDistance } from '../core/detail-actions.js';
 import { bindRangeFill, paintRange } from '../core/range-fill.js';
 import {
   readMotion,
@@ -306,6 +306,9 @@ export function createMediaDetail(options) {
   let previewEl = null;
   let previewCard = null;
   let previewIdValue = null;
+  // Vertical wheel distance swallowed over the open preview (previewWheelStep):
+  // the preview is fixed over its card, so a wheel over it never reaches #view.
+  let wheelHeld = 0;
   let showTimer = 0;
   let hideTimer = 0;
   // When a preview closed: the next one opens warm for HOVER_TIMING.warmWindow.
@@ -422,6 +425,7 @@ export function createMediaDetail(options) {
   }
 
   function close(immediate) {
+    wheelHeld = 0;
     clearVolumeDragMargin();
     clearTimers();
     const el = previewEl;
@@ -459,6 +463,21 @@ export function createMediaDetail(options) {
         }
         el.remove();
       }, previewClose + 40);
+    }
+  }
+
+  // The wheel crossed the preview's hold: the pointer asked to scroll, not to
+  // stay on the preview. Close it at once, keep it from reopening under a
+  // pointer that did not move, then give the crossing notch to the board.
+  function releaseWheelScroll(distance) {
+    if (!previewEl) {
+      return;
+    }
+    holdHover();
+    close(true);
+    const viewEl = view();
+    if (viewEl) {
+      viewEl.scrollTop += distance;
     }
   }
 
@@ -1188,6 +1207,21 @@ export function createMediaDetail(options) {
 
     el.addEventListener('pointerenter', cancelHide);
     el.addEventListener('pointerleave', scheduleHide);
+
+    // The preview is fixed over the board, outside #view: the wheel over it
+    // would be swallowed and the board would never scroll while it is open.
+    // Hold the first notches, then close and let the crossing notch through.
+    el.addEventListener('wheel', (event) => {
+      if (previewEl !== el) {
+        return;
+      }
+      event.preventDefault();
+      const step = previewWheelStep({ held: wheelHeld, delta: wheelDistance(event, window.innerHeight) });
+      wheelHeld = step.held;
+      if (step.scroll !== 0) {
+        releaseWheelScroll(step.scroll);
+      }
+    }, { passive: false });
 
     // The preview covers its card whole, so the card itself no longer receives
     // a right click: the preview takes it, closes on the card it grew from

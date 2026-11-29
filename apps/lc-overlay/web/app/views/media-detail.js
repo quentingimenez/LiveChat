@@ -437,6 +437,10 @@ export function createMediaDetail(options) {
     if (!el) {
       return;
     }
+    // The view watcher only lives while the preview does: the close animation
+    // must reach the card from the box it was last seated in.
+    el._unwatch?.();
+    el._unwatch = null;
     // A preview really existed and closed: the next one may open warm.
     lastPreviewClosedAt = performance.now();
     if (el._progress) {
@@ -1147,46 +1151,55 @@ export function createMediaDetail(options) {
     ghost.style.height = `${cardRect.height}px`;
     el.appendChild(ghost);
 
-    const viewEl = view();
-    const gridEl = grid();
-    const content = viewEl
-      ? viewEl.getBoundingClientRect()
-      : gridEl
-        ? gridEl.getBoundingClientRect()
-        : null;
-    const box = content
-      ? bounds(content)
-      : { left: 0, top: 0, right: window.innerWidth, bottom: window.innerHeight };
     const pad = 16;
-    const safe = {
-      left: Math.max(pad, box.left + 8),
-      right: Math.min(window.innerWidth - pad, box.right - 8),
-      top: Math.max(topInset(), box.top + 8),
-      bottom: bottomInset(),
-    };
     const size = { width: el.offsetWidth, height: el.offsetHeight };
     const media = el.querySelector('.hp-media');
     const mediaHeight = media ? media.offsetHeight : 0;
     const thumbHeight = thumb.getBoundingClientRect().height;
     const cardRadius = parseFloat(getComputedStyle(card).borderTopLeftRadius) || 0;
-    const placed = placePreview(cardRect, size, safe);
-    const frame = growFrame({
-      card: cardRect,
-      thumbHeight,
-      cardRadius,
-      box: { left: placed.left, top: placed.top, ...size },
-      mediaHeight,
-    });
+    // The preview's open box and the frame it grows out of the card both come
+    // from the view's safe area. That area moves while the preview is open:
+    // the on-air bar shows up when a media starts (the view shrinks under it),
+    // and the window can be resized. seat() re-measures both so the preview
+    // follows the view instead of covering the bar.
+    const seat = () => {
+      const viewNow = view();
+      const gridNow = grid();
+      const viewRect = viewNow
+        ? viewNow.getBoundingClientRect()
+        : gridNow
+          ? gridNow.getBoundingClientRect()
+          : null;
+      const area = viewRect
+        ? bounds(viewRect)
+        : { left: 0, top: 0, right: window.innerWidth, bottom: window.innerHeight };
+      const cardNow = card.getBoundingClientRect();
+      const placed = placePreview(cardNow, size, {
+        left: Math.max(pad, area.left + 8),
+        right: Math.min(window.innerWidth - pad, area.right - 8),
+        top: Math.max(topInset(), area.top + 8),
+        bottom: bottomInset(),
+      });
+      const grown = growFrame({
+        card: cardNow,
+        thumbHeight,
+        cardRadius,
+        box: { left: placed.left, top: placed.top, ...size },
+        mediaHeight,
+      });
 
-    el.style.left = `${Math.round(placed.left)}px`;
-    el.style.top = `${Math.round(placed.top)}px`;
-    el.style.setProperty('--hp-x', `${frame.dx}px`);
-    el.style.setProperty('--hp-y', `${frame.dy}px`);
-    el.style.setProperty('--hp-s', String(frame.scale));
-    el.style.setProperty('--hp-crop', `${frame.crop}px`);
-    el.style.setProperty('--hp-shift', `${frame.shift}px`);
-    el.style.setProperty('--hp-clip', `${frame.clipBottom}px`);
-    el.style.setProperty('--hp-radius', `${frame.radius}px`);
+      el.style.left = `${Math.round(placed.left)}px`;
+      el.style.top = `${Math.round(placed.top)}px`;
+      el.style.setProperty('--hp-x', `${grown.dx}px`);
+      el.style.setProperty('--hp-y', `${grown.dy}px`);
+      el.style.setProperty('--hp-s', String(grown.scale));
+      el.style.setProperty('--hp-crop', `${grown.crop}px`);
+      el.style.setProperty('--hp-shift', `${grown.shift}px`);
+      el.style.setProperty('--hp-clip', `${grown.clipBottom}px`);
+      el.style.setProperty('--hp-radius', `${grown.radius}px`);
+    };
+
+    seat();
     el.style.visibility = '';
     el.classList.remove('is-out');
 
@@ -1194,6 +1207,7 @@ export function createMediaDetail(options) {
     previewCard = card;
     previewIdValue = id;
     card.classList.add('is-previewing');
+    el._unwatch = watchPreview(el, seat);
 
     if (el._poster && !el._poster.complete) {
       el._poster.addEventListener('load', () => {
@@ -1265,6 +1279,31 @@ export function createMediaDetail(options) {
   function watchShell(page) {
     const shell = page._shell;
     const onResize = () => placeShell(shell);
+    window.addEventListener('resize', onResize);
+    const viewEl = view();
+    const observer = viewEl && typeof ResizeObserver === 'function'
+      ? new ResizeObserver(onResize)
+      : null;
+    if (observer && viewEl) {
+      observer.observe(viewEl);
+    }
+    return () => {
+      window.removeEventListener('resize', onResize);
+      observer?.disconnect();
+    };
+  }
+
+  // The preview follows the view like the detail window: it shrinks when the
+  // on-air bar appears (a media started) or when the window resizes, and the
+  // preview must move out of the way instead of covering the bar. Returns the
+  // cleanup that close() calls before the closing transition starts.
+  function watchPreview(el, seat) {
+    const onResize = () => {
+      if (previewEl !== el || el.classList.contains('is-out')) {
+        return;
+      }
+      seat();
+    };
     window.addEventListener('resize', onResize);
     const viewEl = view();
     const observer = viewEl && typeof ResizeObserver === 'function'
@@ -1990,6 +2029,9 @@ export function createMediaDetail(options) {
       if (carry && carry.source) {
         // The preview is removed without going through its close(): its fill
         // would otherwise keep listening to the player now owned by the page.
+        // Its view watcher stops with it, so a resize never re-seats the
+        // preview the window has taken over.
+        carry.source._unwatch?.();
         if (carry.source._progress) {
           carry.source._progress.destroy();
           carry.source._progress = null;

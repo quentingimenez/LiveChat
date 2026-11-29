@@ -213,7 +213,13 @@
 }
 
 /* --------------------------------------------------------------- à l'antenne */
+/* The bar is fixed chrome like the app header: it shows up while a media plays
+   (the view shrinks under it), and the hover preview, position fixed, must not
+   paint over it. Its own level and an opaque background put it in front of the
+   preview; the preview follows the view instead (views/media-detail.js). */
 .onair {
+  position: relative;
+  z-index: 4;
   display: flex;
   flex-wrap: wrap;
   align-items: center;

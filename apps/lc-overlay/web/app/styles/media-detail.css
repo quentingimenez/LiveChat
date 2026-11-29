@@ -9,10 +9,12 @@
    the card and the preview and sets the --hp-* geometry, then the preview
    grows from that frame (origin at its top left) into the full card while the
    real card stays hidden (board.css, .card.is-previewing). The preview stays
-   under the fixed chrome (the app header and the sticky board head, z-index 4):
-   a card scrolled under them has a rectangle above their bottom edge, and the
-   opening frame must slide out from behind the chrome instead of painting over
-   it. It still sits above the cards and their controls (z-index 1). */
+   under the fixed chrome (the app header, the sticky board head and the on-air
+   bar, z-index 4): a card scrolled under them has a rectangle above their
+   bottom edge, and the opening frame must slide out from behind the chrome
+   instead of painting over it; a bar that appears while the preview is open
+   moves it (the preview follows the view). It still sits above the cards and
+   their controls (z-index 1). */
 .hp-overlay {
   position: fixed;
   z-index: 3;

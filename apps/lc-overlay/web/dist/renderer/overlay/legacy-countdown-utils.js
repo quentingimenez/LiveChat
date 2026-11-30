@@ -5,6 +5,21 @@ export function createOverlayLegacyCountdownUtils() {
     function getRemainingCountdownMs(params) {
         return params.normalizeRemainingCountdownMs(params.countdownState.remainingMs);
     }
+    // The countdown can never run past the media it shows: the element ends at
+    // its real duration (and at the point the board's start offset leaves),
+    // while the `play` duration is an upper bound of it. Keeping the smallest
+    // of both makes the last second last a full second and the counter reach
+    // zero with the media, without taking away the job duration's own cap.
+    function resolveRemainingMs(params, proposedMs) {
+        if (typeof params.getMediaRemainingMs !== 'function') {
+            return proposedMs;
+        }
+        const mediaRemainingMs = params.getMediaRemainingMs();
+        if (!isFiniteNumber(mediaRemainingMs)) {
+            return proposedMs;
+        }
+        return Math.min(proposedMs, Math.max(0, mediaRemainingMs));
+    }
     function renderCountdown(params) {
         if (!(params.countdownLayer instanceof HTMLElement)) {
             return;
@@ -36,6 +51,9 @@ export function createOverlayLegacyCountdownUtils() {
         });
         params.countdownState.remainingMs = nextCountdownState.countdownRemainingMs;
         params.countdownState.lastTickAtMs = nextCountdownState.countdownLastTickAtMs;
+        if (!params.countdownState.paused) {
+            params.countdownState.remainingMs = resolveRemainingMs(params, params.countdownState.remainingMs);
+        }
         params.renderCountdown();
         if (params.countdownState.remainingMs <= 0) {
             params.clearCountdownTimer();
@@ -53,7 +71,7 @@ export function createOverlayLegacyCountdownUtils() {
             return;
         }
         params.clearCountdownTimer();
-        params.countdownState.remainingMs = params.durationSec * 1000;
+        params.countdownState.remainingMs = resolveRemainingMs(params, params.durationSec * 1000);
         params.countdownState.lastTickAtMs = params.nowMs();
         params.countdownState.paused = false;
         params.countdownState.autoClear = params.options.autoClear === true;

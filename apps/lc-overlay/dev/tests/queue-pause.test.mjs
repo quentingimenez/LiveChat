@@ -14,8 +14,10 @@ const data = read('data.js');
 test('the shared pause is read from the server or device connection state', () => {
   assert.match(queue, /guild\.connection\.paused/);
   assert.match(queue, /media_board_pause/);
-  assert.match(queue, /Pause pour tous/);
-  assert.match(queue, /Reprendre pour tous/);
+  assert.match(queue, /Reprendre la lecture pour tous les appareils/);
+  assert.match(queue, /Mettre la lecture en pause pour tous les appareils/);
+  assert.match(queue, /'aria-label': paused \? 'Reprendre la lecture pour la guilde' : 'Mettre la lecture en pause pour la guilde'/);
+  assert.doesNotMatch(queue, /paused \? 'Reprendre pour tous' : 'Pause pour tous'/);
 });
 
 test('a guild cut on this device hides the media bar and the queue', () => {

@@ -46,15 +46,17 @@ test('la barre suit deux lignes et le groupe de droite est centré', () => {
   assert.ok(topStart >= 0 && bottomStart > topStart && sideStart > bottomStart);
   assert.ok(top.indexOf("class: 'pulse'") < top.indexOf("class: 'title ellipsis'"));
   assert.ok(top.indexOf("class: 'title ellipsis'") < top.indexOf('onair-author'));
-  assert.ok(bottom.indexOf("'data-onair-time'") < bottom.indexOf('...seekButtons()'));
-  assert.ok(bottom.indexOf('...seekButtons()') < bottom.indexOf('pauseButton()'));
-  assert.ok(bottom.indexOf('pauseButton()') < bottom.indexOf('seekBar(playing)'));
+  assert.ok(bottom.indexOf("'data-onair-time'") < bottom.indexOf("seekButton('seek-back'"));
+  assert.ok(bottom.indexOf("seekButton('seek-back'") < bottom.indexOf('pauseButton()'));
+  assert.ok(bottom.indexOf('pauseButton()') < bottom.indexOf("seekButton('seek-forward'"));
+  assert.ok(bottom.indexOf("seekButton('seek-forward'") < bottom.indexOf('seekBar(playing)'));
   assert.ok(side.indexOf('meta') < side.indexOf('...stopButtons()'));
   assert.match(queue, /function onAirTimeText\(clock\)/);
   assert.match(queue, /Temps actuel \/ temps total/);
   assert.doesNotMatch(queue, /Temps actuel \/ temps restant/);
   assert.match(queue, /const elapsed = Math\.min\(total, Math\.max\(0, Math\.round\(clock\.elapsed\)\)\)/);
   assert.match(queue, /formatDuration\(total\) \|\| '0:00'/);
+  assert.doesNotMatch(queue, /Cliquer pour déplacer la lecture/);
   const css = read('styles/queue.css');
   assert.match(css, /\.onair-main\s*\{[^}]*flex-direction: column;/);
   assert.match(css, /\.onair-layout\s*\{[^}]*align-items: center;/);
@@ -67,10 +69,26 @@ test('les pas de seek viennent des réglages de l’appareil', () => {
   const queue = read('views/queue.js');
   assert.match(queue, /import \{ seekStepSeconds \} from '\.\.\/core\/device-settings\.js'/);
   assert.match(queue, /const \{ backSec, forwardSec \} = seekStepSeconds\(\)/);
-  assert.match(queue, /`−\$\{backSec\} s`/);
-  assert.match(queue, /`\+\$\{forwardSec\} s`/);
+  assert.match(queue, /seekButton\('seek-back', `Reculer de \$\{backSec\} secondes/);
+  assert.match(queue, /seekButton\('seek-forward', `Avancer de \$\{forwardSec\} secondes/);
   assert.match(queue, /deltaSec: -backSec/);
   assert.match(queue, /deltaSec: forwardSec/);
+  assert.doesNotMatch(queue, /`−\$\{backSec\} s`/);
+  assert.doesNotMatch(queue, /`\+\$\{forwardSec\} s`/);
+});
+
+test('les boutons de déplacement sont des icônes et la pause est entre eux', () => {
+  const queue = read('views/queue.js');
+  const dom = read('core/dom.js');
+  assert.match(queue, /function seekButton\(iconName, title, deltaSec\)/);
+  assert.match(queue, /icon\(iconName\)/);
+  assert.match(queue, /'aria-label': title/);
+  assert.match(queue, /seekButton\('seek-back'/);
+  assert.match(queue, /seekButton\('seek-forward'/);
+  assert.doesNotMatch(queue, /paused \? 'Reprendre pour tous' : 'Pause pour tous'/);
+  assert.match(dom, /'seek-back':/);
+  assert.match(dom, /'seek-forward':/);
+  assert.match(dom, /FILLED = new Set\(\['play', 'stop', 'seek-back', 'seek-forward'\]\)/);
 });
 
 test('le spinner des pas de seek ne prend pas de place dans le flux', () => {

@@ -101,7 +101,6 @@ function pauseButton() {
       onClick: (event) => toggleGuildPause(event.currentTarget, paused),
     },
     icon(paused ? 'play' : 'pause'),
-    paused ? 'Reprendre pour tous' : 'Pause pour tous',
   );
 }
 
@@ -119,29 +118,22 @@ function sharedPaused() {
 }
 
 // Shared seek: the server moves the playback of every overlay of the guild.
-// The two buttons cover the skip sizes chosen on this device; the track below
-// the bar jumps to the clicked position.
-function seekButton(label, title, deltaSec) {
+// The buttons are icon-only; their title carries the step chosen on this
+// device, and the track jumps to the clicked position.
+function seekButton(iconName, title, deltaSec) {
+  if (!can('stop')) {
+    return null;
+  }
   return h(
     'button',
     {
       class: 'btn is-quiet onair-seek',
       title,
+      'aria-label': title,
       onClick: (event) => seekGuild(event.currentTarget, { deltaSec }),
     },
-    label,
+    icon(iconName),
   );
-}
-
-function seekButtons() {
-  if (!can('stop')) {
-    return [];
-  }
-  const { backSec, forwardSec } = seekStepSeconds();
-  return [
-    seekButton(`−${backSec} s`, `Reculer de ${backSec} secondes pour tous les appareils`, -backSec),
-    seekButton(`+${forwardSec} s`, `Avancer de ${forwardSec} secondes pour tous les appareils`, forwardSec),
-  ];
 }
 
 // Current / total, e.g. "0:12 / 0:30". `formatDuration` returns null at zero,
@@ -168,7 +160,6 @@ function seekBar(playing) {
       'aria-valuemin': '0',
       'aria-valuemax': String(Math.max(0, Math.round(clock.duration))),
       'aria-valuenow': String(Math.max(0, Math.round(clock.elapsed))),
-      title: 'Cliquer pour déplacer la lecture de tous les appareils',
       onClick: (event) => {
         const ratio = seekRatioFromPointer(event.clientX, event.currentTarget.getBoundingClientRect());
         seekGuild(null, { positionRatio: ratio });
@@ -844,6 +835,7 @@ export function renderOnAir() {
   const pause = sharedPause();
   const paused = pause.paused;
   const clock = queueClock(playing, Date.now(), pause);
+  const { backSec, forwardSec } = seekStepSeconds();
   // replaceChildren() would render a null child as the text "null": filter first.
   const meta = state.queue.pending.length
     ? h(
@@ -866,8 +858,9 @@ export function renderOnAir() {
           { class: 'onair-time', 'data-onair-time': '', title: 'Temps actuel / temps total' },
           onAirTimeText(clock),
         ),
-        ...seekButtons(),
+        seekButton('seek-back', `Reculer de ${backSec} secondes pour tous les appareils`, -backSec),
         pauseButton(),
+        seekButton('seek-forward', `Avancer de ${forwardSec} secondes pour tous les appareils`, forwardSec),
         seekBar(playing),
       ]),
     ]),

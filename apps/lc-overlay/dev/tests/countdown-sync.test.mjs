@@ -1,0 +1,290 @@
+// Le compte à rebours de l'overlay suit l'horloge du média, pas la durée
+// arrondie du job.
+//
+// La durée d'un asset est arrondie au supérieur (`durationSec` = plafond de la
+// durée sondée) et l'offset de départ d'un item de board est arrondi à la
+// seconde entière côté job alors que le lecteur cherche le centième exact : le
+// compte à rebours doit donc se recaler sur `duration - currentTime` de
+// l'élément qu'il affiche. Sans cela il annonce une seconde de plus que le
+// média ne dure et sa dernière seconde dure moins d'une seconde : il saute de
+// « 00:01 » à la disparition au lieu d'atteindre « 00:00 ».
+//
+// Ce fichier protège ces invariants : à chaque tick l'affichage vaut l'arrondi
+// supérieur du temps restant réel du média, la dernière seconde dure une
+// seconde entière, la durée du job garde son rôle de plafond (trim), et une
+// image, un média à l'autoplay refusé ou une durée inconnue gardent le compte
+// à rebours nominal.
+
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+import { createOverlayLegacyCountdownUtils } from '../../web/dist/renderer/overlay/legacy-countdown-utils.js';
+import { createOverlayLegacyPlaybackUtils } from '../../web/dist/renderer/overlay/legacy-playback-utils.js';
+import { createOverlayLegacyUtils } from '../../web/dist/renderer/overlay/legacy-utils.js';
+
+// Minimal DOM stand-ins for the renderer's `instanceof` checks.
+class FakeElement {
+  constructor() {
+    this.style = { setProperty() {}, display: '' };
+    this.textContent = '';
+  }
+}
+class FakeMediaElement extends FakeElement {
+  constructor(durationSec) {
+    super();
+    this.duration = durationSec;
+    this.currentTime = 0;
+    this.paused = true;
+    this.ended = false;
+    this.dataset = {};
+  }
+}
+globalThis.HTMLElement = FakeElement;
+globalThis.HTMLMediaElement = FakeMediaElement;
+
+const TICK_MS = 50;
+const MAX_TICKS = 400;
+const utils = createOverlayLegacyUtils();
+const playbackUtils = createOverlayLegacyPlaybackUtils();
+const countdownUtils = createOverlayLegacyCountdownUtils();
+
+// The real countdown utilities, driven by a media whose clock advances with
+// the wall clock, the way the browser runs them. The overlay's `ended`
+// listener ends the playback when the element reaches its end.
+function harness({ jobDurationSec, mediaDurationSec = null, startedAtSec = 0, playing = true }) {
+  const clock = { now: 0 };
+  const media =
+    mediaDurationSec === null
+      ? null
+      : Object.assign(new FakeMediaElement(mediaDurationSec), {
+          currentTime: startedAtSec,
+          paused: !playing,
+        });
+  const state = {
+    activePlayableElement: media,
+    countdownState: { timer: null, remainingMs: null, lastTickAtMs: null, paused: false, autoClear: false },
+  };
+  const layer = new FakeElement();
+  const ticks = [];
+  const clears = [];
+
+  const render = () =>
+    countdownUtils.renderCountdown({
+      countdownLayer: layer,
+      countdownState: state.countdownState,
+      normalizeRemainingCountdownMs: playbackUtils.normalizeRemainingCountdownMs,
+      formatRemainingTime: utils.formatRemainingTime,
+      scheduleMediaHeaderLayout: () => {},
+    });
+  const getMediaRemainingMs = () => playbackUtils.getMediaRemainingMs(state.activePlayableElement);
+
+  function update() {
+    countdownUtils.updateCountdown({
+      countdownState: state.countdownState,
+      tickCountdown: playbackUtils.tickCountdown,
+      renderCountdown: render,
+      clearCountdownTimer: () => {
+        state.countdownState.timer = null;
+      },
+      isActiveMediaStillRunning: playbackUtils.isActiveMediaStillRunning,
+      activePlayableElement: state.activePlayableElement,
+      shouldClearOverlayAfterCountdown: playbackUtils.shouldClearOverlayAfterCountdown,
+      clearOverlay: endPlayback,
+      getMediaRemainingMs,
+      nowMs: () => clock.now,
+    });
+  }
+
+  function start(options = { autoClear: false }) {
+    countdownUtils.startCountdown({
+      durationSec: jobDurationSec,
+      countdownLayer: layer,
+      options,
+      countdownState: state.countdownState,
+      clearCountdownTimer: () => {
+        state.countdownState.timer = null;
+      },
+      renderCountdown: render,
+      setInterval: () => {
+        state.countdownState.timer = 1;
+        return 1;
+      },
+      updateCountdown: update,
+      getMediaRemainingMs,
+      nowMs: () => clock.now,
+    });
+  }
+
+  function pauseCountdown() {
+    countdownUtils.pauseCountdown({
+      countdownState: state.countdownState,
+      updateCountdown: update,
+    });
+  }
+
+  function endPlayback() {
+    if (clears.length > 0) {
+      return;
+    }
+    clears.push({ atMs: clock.now, text: layer.textContent });
+    state.countdownState.timer = null;
+  }
+
+  // One interval tick: the wall clock and the media clock advance together.
+  // The media clock is rounded back to the millisecond so a fractional
+  // duration ends exactly on its last tick.
+  function tick(ms = TICK_MS) {
+    clock.now += ms;
+    if (media !== null && !media.paused && !media.ended) {
+      const next = Math.round((media.currentTime + ms / 1000) * 1000) / 1000;
+      media.currentTime = Math.min(media.duration, next);
+      if (media.currentTime >= media.duration) {
+        media.ended = true;
+      }
+    }
+    if (state.countdownState.timer !== null) {
+      update();
+    }
+    if (media !== null && media.ended) {
+      endPlayback();
+    }
+    ticks.push({ atMs: clock.now, text: layer.textContent });
+    return layer.textContent;
+  }
+
+  return {
+    start,
+    tick,
+    pauseCountdown,
+    text: () => layer.textContent,
+    media: () => media,
+    ticks: () => ticks,
+    clears: () => clears,
+    remainingMs: () => state.countdownState.remainingMs,
+    paused: () => state.countdownState.paused,
+  };
+}
+
+// What the countdown must show: the ceiling of the media's own remaining time,
+// rounded to the millisecond like the renderer does.
+function mediaDisplay(media) {
+  return utils.formatRemainingTime(Math.max(0, Math.round((media.duration - media.currentTime) * 1000)));
+}
+
+function runUntilClear(h) {
+  for (let i = 0; i < MAX_TICKS && h.clears().length === 0; i += 1) {
+    h.tick();
+  }
+  return h.clears()[0];
+}
+
+test('the countdown follows the media clock, not the rounded job duration', () => {
+  // A 6.008 s asset is reported as 7 s: the countdown must not run 1 s late.
+  const h = harness({ jobDurationSec: 7, mediaDurationSec: 6.008 });
+  h.start();
+  const media = h.media();
+  assert.equal(h.text(), mediaDisplay(media), 'affichage au démarrage');
+  while (h.clears().length === 0) {
+    const text = h.tick();
+    if (h.clears().length > 0) {
+      break;
+    }
+    assert.equal(
+      text,
+      mediaDisplay(media),
+      `à ${Math.round(media.currentTime * 1000)} ms de média, l'affichage doit valoir le temps restant réel`,
+    );
+  }
+});
+
+test('the last second is shown for a whole second and the counter reaches 00:00', () => {
+  const h = harness({ jobDurationSec: 7, mediaDurationSec: 6 });
+  h.start();
+  for (let i = 0; i < MAX_TICKS && h.clears().length === 0; i += 1) {
+    h.tick();
+  }
+  const firstOne = h.ticks().find((sample) => sample.text === '00:01');
+  assert.ok(firstOne, 'la dernière seconde a été affichée');
+  const cleared = h.clears()[0];
+  assert.ok(cleared, 'la disparition a eu lieu');
+  assert.equal(cleared.text, '00:00', 'le compteur atteint 00:00 au lieu de disparaître sur 00:01');
+  assert.ok(
+    cleared.atMs - firstOne.atMs >= 950,
+    `la dernière seconde dure ${cleared.atMs - firstOne.atMs} ms au lieu de 1000 ms`,
+  );
+});
+
+test('a fractional start offset seeks and counts the same remaining time', () => {
+  // A 12.1 s asset is reported as 13 s; the 2.5 s offset makes the job count
+  // 11 s (13 - floor(2.5)) while the player starts 9.6 s before the end.
+  const h = harness({ jobDurationSec: 11, mediaDurationSec: 12.1, startedAtSec: 2.5 });
+  h.start();
+  const media = h.media();
+  assert.equal(h.text(), mediaDisplay(media), 'affichage au démarrage : 9.6 s restantes, pas 11 s');
+  assert.equal(h.text(), '00:10');
+  while (h.clears().length === 0) {
+    const text = h.tick();
+    if (h.clears().length > 0) {
+      break;
+    }
+    assert.equal(text, mediaDisplay(media), 'affichage pendant la lecture');
+  }
+  assert.equal(h.clears()[0].text, '00:00');
+});
+
+test('the job duration still caps a media the job stops before its end', () => {
+  const h = harness({ jobDurationSec: 5, mediaDurationSec: 60 });
+  h.start();
+  assert.equal(h.text(), '00:05', 'le plafond du job reste la durée affichée');
+  for (let i = 0; i < 120 && h.clears().length === 0; i += 1) {
+    h.tick();
+  }
+  assert.equal(h.text(), '00:00');
+  assert.equal(h.clears().length, 0, 'le média joue encore : pas de disparition sur le zéro');
+  assert.equal(playbackUtils.isActiveMediaStillRunning(h.media()), true);
+});
+
+test('an image keeps the nominal countdown and clears on zero', () => {
+  const h = harness({ jobDurationSec: 5 });
+  h.start({ autoClear: true });
+  assert.equal(h.text(), '00:05');
+  const cleared = runUntilClear(h);
+  assert.equal(cleared.text, '00:00');
+  assert.equal(cleared.atMs, 5000);
+});
+
+test('a media that never plays keeps the wall-clock countdown', () => {
+  // Autoplay refused: the element stays paused at 0, so its clock cannot
+  // shorten the countdown (that would freeze the card forever).
+  const h = harness({ jobDurationSec: 7, mediaDurationSec: 6.008, playing: false });
+  h.start();
+  assert.equal(h.text(), '00:07');
+  for (let i = 0; i < 10; i += 1) {
+    h.tick();
+  }
+  assert.equal(h.text(), '00:07', "l'horloge murale garde la main tant que le média ne joue pas");
+});
+
+test('an unknown media duration (stream) keeps the nominal countdown', () => {
+  const h = harness({ jobDurationSec: 7, mediaDurationSec: Number.POSITIVE_INFINITY });
+  h.start();
+  assert.equal(h.text(), '00:07');
+  h.tick();
+  assert.equal(h.text(), '00:07');
+});
+
+test('a frozen countdown stays frozen even if the media clock moves', () => {
+  const h = harness({ jobDurationSec: 7, mediaDurationSec: 6 });
+  h.start();
+  for (let i = 0; i < 5; i += 1) {
+    h.tick();
+  }
+  const frozen = h.text();
+  h.pauseCountdown();
+  const media = h.media();
+  // The guild pause desyncs the media clock from the countdown.
+  media.currentTime += 2;
+  h.tick();
+  assert.equal(h.paused(), true);
+  assert.equal(h.text(), frozen);
+});

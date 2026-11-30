@@ -27,6 +27,12 @@ export function createOverlayLegacyRuntimePlaybackCountdownHandlersUtils() {
                 normalizeRemainingCountdownMs: params.playbackUtils.normalizeRemainingCountdownMs,
             });
         }
+        // The countdown recalculates itself on the element it shows, so it ends
+        // with the media instead of with the rounded job duration. Read at each
+        // call: the element exists only while a media plays.
+        function getMediaRemainingMs() {
+            return params.playbackUtils.getMediaRemainingMs(params.state.activePlayableElement);
+        }
         function emitPlaybackState(state) {
             params.playbackSessionUtils.emitPlaybackState({
                 activePlayback: params.state.activePlayback,
@@ -101,6 +107,7 @@ export function createOverlayLegacyRuntimePlaybackCountdownHandlersUtils() {
                 activePlayableElement: params.state.activePlayableElement,
                 shouldClearOverlayAfterCountdown: params.playbackUtils.shouldClearOverlayAfterCountdown,
                 clearOverlay,
+                getMediaRemainingMs,
                 nowMs: params.nowMs,
             });
         }
@@ -114,6 +121,7 @@ export function createOverlayLegacyRuntimePlaybackCountdownHandlersUtils() {
                 renderCountdown,
                 setInterval: params.setInterval,
                 updateCountdown,
+                getMediaRemainingMs,
                 nowMs: params.nowMs,
             });
         }

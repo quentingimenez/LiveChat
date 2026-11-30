@@ -57,6 +57,26 @@ export function createOverlayLegacyPlaybackUtils() {
         }
         return !playableElement.ended;
     }
+    // Time left on the element the countdown is displayed with, in ms, or
+    // `null` when its clock cannot be trusted. The `play` duration is the
+    // asset duration rounded up, and a board start offset is rounded to the
+    // whole second on the job side while the player seeks the exact
+    // centisecond: the element's own `duration - currentTime` is the only
+    // source that ends exactly with the media. An element that is not
+    // playing (autoplay refused, guild pause) or whose duration is not known
+    // yet (metadata pending, live stream) gives nothing: the wall-clock
+    // countdown keeps running there.
+    function getMediaRemainingMs(playableElement) {
+        if (!(playableElement instanceof HTMLMediaElement) || playableElement.ended || playableElement.paused) {
+            return null;
+        }
+        const durationSec = playableElement.duration;
+        const currentTimeSec = playableElement.currentTime;
+        if (!isFiniteNumber(durationSec) || durationSec <= 0 || !isFiniteNumber(currentTimeSec) || currentTimeSec < 0) {
+            return null;
+        }
+        return Math.max(0, Math.round((durationSec - currentTimeSec) * 1000));
+    }
     function shouldClearOverlayAfterCountdown(params) {
         return params.countdownAutoClear || !params.isActiveMediaStillRunning;
     }
@@ -68,6 +88,7 @@ export function createOverlayLegacyPlaybackUtils() {
         tickCountdown,
         stopReportReason,
         isActiveMediaStillRunning,
+        getMediaRemainingMs,
         shouldClearOverlayAfterCountdown
     };
 }

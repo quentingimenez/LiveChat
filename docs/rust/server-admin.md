@@ -423,9 +423,11 @@ GET  → {"hasTikTokCookie": false}
 PATCH {"tiktokCookie": "sessionid=…"} → {"updated": true, "hasTikTokCookie": true}
 ```
 
-- `PATCH` : `tiktokCookie` doit être une chaîne (`invalid_payload` sinon, 400).
+- `PATCH` : `tiktokCookie`/`youtubeCookie` doivent être des chaînes (`invalid_payload` sinon, 400) ; un contenu non vide qui ne produit aucun cookie exploitable est refusé (`invalid_source_cookie`, 400) au lieu d'être stocké pour rien.
 - Normalisation : préfixe `cookie:`/`Cookie:`/`COOKIE:` retiré, espaces
-  extérieurs trimés (`normalizeTikTokCookie` du legacy).
+  extérieurs trimés, puis import des formats acceptés (en-tête `Cookie`, tableau
+  des DevTools Chrome, fichier Netscape, JSON Cookie-Editor) vers un en-tête
+  canonique `name=value; name=value` filtré par domaine du site.
 - Le cookie est **stocké en clair** (parité v1) mais n’est **jamais renvoyé** :
   seul `hasTikTokCookie` indique sa présence. La console permet de le remplacer
   ou de le supprimer sans jamais l’afficher.

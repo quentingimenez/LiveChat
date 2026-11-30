@@ -535,20 +535,18 @@ fn strip_cookie_prefix(cookie: &str) -> String {
     without_prefix.trim().to_string()
 }
 
-/// Longueur maximale acceptée pour les cookies de sources (`TIKTOK_COOKIE`,
-/// `YOUTUBE_COOKIE`).
-const MAX_SOURCE_COOKIE_CHARS: usize = 4096;
-
 /// Nettoie et valide le cookie TikTok (`TIKTOK_COOKIE`).
 ///
-/// La valeur est écrite dans un fichier de cookies pour yt-dlp : un caractère
-/// de contrôle (CR, LF, TAB…) ou une valeur démesurée est refusé plutôt
-/// qu'échappé silencieusement (AUD-A4-013). La valeur n'est jamais loguée.
+/// Accepte l'en-tête `Cookie` historique, le tableau copié des DevTools, le
+/// fichier Netscape et le JSON Cookie-Editor ; la valeur est ramenée à un
+/// en-tête `name=value; name=value` d'une ligne sur les domaines TikTok. Un
+/// caractère de contrôle ne peut donc pas atteindre le fichier de cookies de
+/// `yt-dlp` (AUD-A4-013). La valeur n'est jamais loguée.
 ///
 /// Utilisé pour la valeur d'environnement comme pour l'override runtime de la
 /// console admin, afin que les deux chemins appliquent la même validation.
 pub fn sanitize_tiktok_cookie(raw: &str) -> Option<String> {
-    sanitize_source_cookie(raw, "TikTok")
+    sanitize_source_cookie(raw, "TikTok", crate::cookie::TIKTOK_COOKIE_DOMAINS)
 }
 
 /// Nettoie et valide le cookie YouTube (`YOUTUBE_COOKIE`).
@@ -557,22 +555,31 @@ pub fn sanitize_tiktok_cookie(raw: &str) -> Option<String> {
 /// fichier de cookies Netscape, donc les caractères de contrôle et les valeurs
 /// démesurées sont refusés sans jamais journaliser le contenu.
 pub fn sanitize_youtube_cookie(raw: &str) -> Option<String> {
-    sanitize_source_cookie(raw, "YouTube")
+    sanitize_source_cookie(raw, "YouTube", crate::cookie::YOUTUBE_COOKIE_DOMAINS)
 }
 
-fn sanitize_source_cookie(raw: &str, provider: &str) -> Option<String> {
+fn sanitize_source_cookie(raw: &str, provider: &str, domains: &[&str]) -> Option<String> {
     let cookie = strip_cookie_prefix(raw);
-    if cookie.is_empty() || cookie.chars().count() > MAX_SOURCE_COOKIE_CHARS {
+    if cookie.is_empty() {
         return None;
     }
-    if cookie.chars().any(char::is_control) {
-        tracing::warn!(
-            provider = provider,
-            "Cookie ignoré : caractères de contrôle interdits dans la valeur"
-        );
-        return None;
+    match crate::cookie::import_source_cookie(&cookie, domains) {
+        Some(header) => Some(header),
+        None => {
+            if cookie.chars().any(char::is_control) {
+                tracing::warn!(
+                    provider = provider,
+                    "Cookie ignoré : caractères de contrôle interdits dans la valeur"
+                );
+            } else {
+                tracing::warn!(
+                    provider = provider,
+                    "Cookie ignoré : aucun cookie exploitable dans la valeur fournie"
+                );
+            }
+            None
+        }
     }
-    Some(cookie)
 }
 
 fn normalize_cpu_preset(preset: &str) -> String {
@@ -873,12 +880,42 @@ mod tests {
 
     #[test]
     fn source_cookies_reject_oversized_values() {
-        let huge = format!("sessionid={}", "a".repeat(MAX_SOURCE_COOKIE_CHARS));
+        let huge = format!(
+            "sessionid={}",
+            "a".repeat(crate::cookie::MAX_COOKIE_VALUE_CHARS + 1)
+        );
         let config = MediaConfig::from_pairs([
             ("TIKTOK_COOKIE", huge.as_str()),
             ("YOUTUBE_COOKIE", huge.as_str()),
         ]);
         assert_eq!(config.tools.tiktok_cookie, None);
         assert_eq!(config.tools.youtube_cookie, None);
+    }
+
+    #[test]
+    fn source_cookies_accept_a_devtools_cookie_table() {
+        // Le collage qui échouait : tableau DevTools complet, plusieurs lignes,
+        // plus de 4096 caractères une fois réassemblé.
+        let mut table = String::from("Name\tValue\tDomain");
+        for index in 0..40 {
+            table.push_str(&format!(
+                "\r\nCOOKIE_{index}\t{}\t.youtube.com",
+                "v".repeat(100)
+            ));
+        }
+        table.push_str("\r\nsessionid\ttiktok-session\t.tiktok.com");
+
+        let config = MediaConfig::from_pairs([
+            ("YOUTUBE_COOKIE", table.as_str()),
+            ("TIKTOK_COOKIE", table.as_str()),
+        ]);
+        let youtube = config.tools.youtube_cookie.as_deref().unwrap_or_default();
+        assert!(youtube.starts_with("COOKIE_0=vvv"));
+        assert!(!youtube.contains("tiktok-session"));
+        assert!(!youtube.contains('\r') && !youtube.contains('\n') && !youtube.contains('\t'));
+        assert_eq!(
+            config.tools.tiktok_cookie.as_deref(),
+            Some("sessionid=tiktok-session")
+        );
     }
 }

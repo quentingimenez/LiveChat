@@ -21,6 +21,8 @@ const CODE_MESSAGES: Record<string, string> = {
   invalid_label: 'Libellé invalide.',
   invalid_role: 'Rôle invalide.',
   invalid_payload: 'Données envoyées invalides.',
+  invalid_source_cookie:
+    'Aucun cookie exploitable dans ce contenu. Colle un en-tête « Cookie », le tableau des DevTools, un fichier Netscape ou le JSON Cookie-Editor.',
   confirm_guild_id_mismatch: 'L’identifiant saisi ne correspond pas à celui de la guilde.',
   fixed_right: 'Ce droit est figé et ne peut pas être modifié.',
   author_not_found: 'Cet auteur n’est pas connu du serveur.',

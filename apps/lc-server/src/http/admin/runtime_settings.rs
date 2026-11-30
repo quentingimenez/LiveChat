@@ -14,7 +14,9 @@
 //! The source cookies (TikTok and YouTube) stay writable through `PATCH` and are
 //! still persisted in clear text in `admin_runtime.json`, but they are never
 //! returned: the payload only exposes `hasTikTokCookie` and `hasYouTubeCookie`,
-//! and the values are normalised like the legacy `normalizeTikTokCookie`.
+//! and the values are imported to the canonical `name=value; name=value` header
+//! the media pipeline expects (see `lc_media::cookie`). An unusable paste is
+//! refused with `400 invalid_source_cookie` instead of being stored as is.
 //!
 //! # Persistence
 //!
@@ -30,7 +32,8 @@ use serde_json::{json, Value};
 use super::auth::AdminAccess;
 use super::AdminError;
 use crate::app::AppState;
-use crate::runtime::{normalize_tiktok_cookie, normalize_youtube_cookie};
+use lc_media::config::{sanitize_tiktok_cookie, sanitize_youtube_cookie};
+use lc_media::cookie::{import_source_cookie, TIKTOK_COOKIE_DOMAINS, YOUTUBE_COOKIE_DOMAINS};
 
 /// Name of the runtime settings file, kept here for the admin tests.
 #[cfg(test)]
@@ -60,11 +63,11 @@ pub(super) async fn patch(
         match key.as_str() {
             "tiktokCookie" => {
                 let cookie = value.as_str().ok_or_else(invalid_payload)?;
-                overrides.tiktok_cookie = Some(normalize_tiktok_cookie(cookie));
+                overrides.tiktok_cookie = Some(import_cookie(cookie, sanitize_tiktok_cookie)?);
             }
             "youtubeCookie" => {
                 let cookie = value.as_str().ok_or_else(invalid_payload)?;
-                overrides.youtube_cookie = Some(normalize_youtube_cookie(cookie));
+                overrides.youtube_cookie = Some(import_cookie(cookie, sanitize_youtube_cookie)?);
             }
             "defaultDuration" => overrides.default_duration = nullable_u64(value)?,
             "mediaCacheTtlHours" => overrides.media_cache_ttl_hours = nullable_u64(value)?,
@@ -97,6 +100,20 @@ pub(super) async fn patch(
 /// `400 invalid_payload`.
 fn invalid_payload() -> AdminError {
     AdminError::bad_request("invalid_payload")
+}
+
+/// Canonicalise a source cookie pasted in the console.
+///
+/// An empty value keeps its historical meaning: the override is stored empty,
+/// which disables the cookie instead of falling back to the environment. Any
+/// other text must yield at least one usable cookie, otherwise the `PATCH` is
+/// refused so the console can report the paste instead of pretending it saved
+/// it. The raw value never reaches the settings file.
+fn import_cookie(raw: &str, sanitize: fn(&str) -> Option<String>) -> Result<String, AdminError> {
+    if raw.trim().is_empty() {
+        return Ok(String::new());
+    }
+    sanitize(raw).ok_or_else(|| AdminError::bad_request("invalid_source_cookie"))
 }
 
 /// `null` resets to the environment value; otherwise a non-negative integer.
@@ -146,8 +163,13 @@ fn nullable_version(value: &Value) -> Result<Option<String>, AdminError> {
 fn settings_payload(state: &AppState) -> Value {
     let overrides = state.runtime().snapshot();
     let config = &state.config;
-    let tiktok_cookie = state.runtime().tiktok_cookie();
-    let youtube_cookie = state.runtime().youtube_cookie();
+    // The flag says whether the stored value yields at least one cookie the
+    // pipeline will actually use, not merely whether a string is stored: a
+    // legacy unusable paste must not keep claiming the cookie is configured.
+    let tiktok_cookie_usable =
+        import_source_cookie(&state.runtime().tiktok_cookie(), TIKTOK_COOKIE_DOMAINS).is_some();
+    let youtube_cookie_usable =
+        import_source_cookie(&state.runtime().youtube_cookie(), YOUTUBE_COOKIE_DOMAINS).is_some();
 
     let setting = |value: Value, runtime: bool, default: Value| {
         json!({
@@ -158,8 +180,8 @@ fn settings_payload(state: &AppState) -> Value {
     };
 
     json!({
-        "hasTikTokCookie": !tiktok_cookie.is_empty(),
-        "hasYouTubeCookie": !youtube_cookie.is_empty(),
+        "hasTikTokCookie": tiktok_cookie_usable,
+        "hasYouTubeCookie": youtube_cookie_usable,
         "settings": {
             "defaultDuration": setting(
                 json!(state.runtime().default_duration()),

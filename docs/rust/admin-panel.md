@@ -129,8 +129,8 @@ Calculs legacy à reproduire : guilds = union (`guilds` + overlay_clients + inge
 
 ### 6.2 `GET|PATCH /admin/api/runtime-settings`
 
-- GET → 200 `{ "hasTikTokCookie": true }` (le cookie complet n’est **jamais** renvoyé ; seul son état est exposé).
-- PATCH body `{ "tiktokCookie": "..." }` → 400 `{"error":"invalid_payload"}` si non-string ; 200 `{"updated":true,"hasTikTokCookie":true}`. Le cookie est écrit dans `admin_runtime.json` mais n’est jamais relu par le client.
+- GET → 200 `{ "hasTikTokCookie": true, "hasYouTubeCookie": true }` (les cookies complets ne sont **jamais** renvoyés ; seul leur état est exposé, et il vaut `true` seulement quand un cookie exploitable en a été extrait).
+- PATCH body `{ "tiktokCookie": "...", "youtubeCookie": "..." }` → 400 `{"error":"invalid_payload"}` si non-string ; 400 `{"error":"invalid_source_cookie"}` si un contenu non vide ne donne aucun cookie exploitable ; 200 `{"updated":true,"hasTikTokCookie":true}`. Le cookie est **canonicalisé** avant stockage (en-tête `name=value; name=value` issu d'un en-tête Cookie, du tableau des DevTools, d'un fichier Netscape ou du JSON Cookie-Editor) puis écrit dans `admin_runtime.json`, mais n’est jamais relu par le client.
 
 ### 6.3 `GET /admin/api/ingest-authors` → 200
 

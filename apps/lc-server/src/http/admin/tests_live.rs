@@ -445,7 +445,7 @@ async fn runtime_settings_never_expose_secrets() {
         ("DISCORD_CLIENT_ID", "123456789012345678"),
         ("DISCORD_CLIENT_SECRET", "oauth-secret-value"),
         ("INGEST_API_TOKEN", "ingest-secret-value"),
-        ("TIKTOK_COOKIE", "tiktok-secret-value"),
+        ("TIKTOK_COOKIE", "sessionid=tiktok-secret-value"),
         ("ADMIN_DISCORD_USER_IDS", "1001,1002"),
     ])
     .await;

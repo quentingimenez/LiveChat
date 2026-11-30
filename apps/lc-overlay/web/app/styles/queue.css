@@ -261,6 +261,21 @@
   gap: 8px;
 }
 
+/* A fixed pending slot keeps the seek track width stable when the queue goes
+   empty or a media is added; only the text fades in, so nothing overlaps. */
+.onair-pending {
+  width: 128px;
+  overflow: hidden;
+  text-align: right;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  transition: opacity 140ms ease;
+}
+
+.onair-pending:empty {
+  opacity: 0;
+}
+
 /* The pause badge must not make the top row taller than the title: a fixed
    height keeps the footer identical whether the playback is paused or not. */
 .onair-row-top .badge {

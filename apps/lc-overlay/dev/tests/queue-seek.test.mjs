@@ -119,6 +119,18 @@ test('le badge de pause ne fait pas grandir la barre', () => {
   assert.match(css, /\.onair-row-top \.badge\s*\{[^}]*line-height: 16px/);
 });
 
+test('la place du compteur d’attente reste réservée', () => {
+  const queue = read('views/queue.js');
+  const css = read('styles/queue.css');
+  assert.match(queue, /class: 'meta onair-pending'/);
+  assert.match(queue, /aria-hidden': pendingCount \? null : 'true'/);
+  assert.match(css, /\.onair-pending\s*\{[^}]*width: 128px/);
+  assert.match(css, /\.onair-pending\s*\{[^}]*overflow: hidden/);
+  assert.match(css, /\.onair-pending\s*\{[^}]*text-overflow: ellipsis/);
+  assert.match(css, /\.onair-pending\s*\{[^}]*text-align: right/);
+  assert.match(css, /\.onair-pending:empty\s*\{[^}]*opacity: 0/);
+});
+
 test('le spinner des pas de seek ne prend pas de place dans le flux', () => {
   const loading = read('styles/loading.css');
   assert.match(

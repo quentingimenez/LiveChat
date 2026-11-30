@@ -893,13 +893,19 @@ export function renderOnAir() {
   const clock = queueClock(playing, Date.now(), pause);
   const { backSec, forwardSec } = seekStepSeconds();
   // replaceChildren() would render a null child as the text "null": filter first.
-  const meta = state.queue.pending.length
-    ? h(
-        'span',
-        { class: 'meta', title: `${state.queue.pending.length} média${state.queue.pending.length > 1 ? 's' : ''} en attente` },
-        `${state.queue.pending.length} média${state.queue.pending.length > 1 ? 's' : ''} en attente`,
-      )
-    : null;
+  // Keep the pending slot even when it is empty: otherwise the seek track grows
+  // when the queue empties and shrinks again when a media is added.
+  const pendingCount = state.queue.pending.length;
+  const pendingLabel = `${pendingCount} média${pendingCount > 1 ? 's' : ''} en attente`;
+  const meta = h(
+    'span',
+    {
+      class: 'meta onair-pending',
+      title: pendingCount ? `${pendingCount} média${pendingCount > 1 ? 's' : ''} en attente` : '',
+      'aria-hidden': pendingCount ? null : 'true',
+    },
+    pendingCount ? pendingLabel : '',
+  );
   const layout = h('div', { class: 'onair-layout' }, [
     h('div', { class: 'onair-main' }, [
       h('div', { class: 'onair-row onair-row-top' }, [

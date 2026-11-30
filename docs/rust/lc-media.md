@@ -316,6 +316,14 @@ passe ensuite à `ingest_local_file`) ; `abort()` est idempotent et supprime le
 spool. Les tests ne touchent pas au réseau : ils construisent des boîtes MP4
 synthétiques.
 
+Mesures de référence (2026-11-30, serveur local + Brave, URLs
+`test-videos.co.uk` sans cache, première image = `loadeddata`) : un ajout board
+déclenché pendant l'ingestion affiche sa première image en **354 ms** (5 Mo) et
+**775 ms** (30 Mo), contre **1,90 s** et **10,02 s** par le chemin classique ; la
+trame `play` part en 285–299 ms. Le gain correspond au téléchargement et au
+loudnorm masqués, et suppose que le débit de la source tienne le bitrate de
+lecture.
+
 ### Cartes tweet (`tweet_card`, `tweet_card_video`)
 
 `tweet_card::render_tweet_card(&TweetCardContent)` rend la carte PNG (1080 px de

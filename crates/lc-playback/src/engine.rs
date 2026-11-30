@@ -17,7 +17,8 @@ use std::time::Duration as StdDuration;
 
 use lc_db::Db;
 use lc_domain::{
-    datetime_to_ms, Clock, GuildId, JobStatus, MediaAsset, MediaKind, PlaybackJob, PlaybackJobId,
+    datetime_to_ms, Clock, GuildId, JobStatus, MediaAsset, MediaKind, MediaStatus, PlaybackJob,
+    PlaybackJobId,
 };
 use lc_protocol::{
     CurrentJobPayload, PlaybackEndedReason, PlaybackState, StopPayload, StopReason,
@@ -1221,8 +1222,15 @@ impl<S: PlaybackSink, C: Clock> PlaybackEngine<S, C> {
                 });
             };
             let media = self.load_media(&job).await?;
-            if job.media_asset_id.is_some() && !media.as_ref().is_some_and(|asset| asset.is_ready())
-            {
+            // Un média `PROCESSING` n'est lisible que si le hub l'autorise
+            // explicitement : c'est le cas du flux progressif, où le serveur
+            // sert les octets pendant que le fichier se télécharge encore.
+            let media_playable = media.as_ref().is_some_and(|asset| {
+                asset.is_ready()
+                    || (self.config.allow_processing_assets
+                        && asset.status == MediaStatus::Processing)
+            });
+            if job.media_asset_id.is_some() && !media_playable {
                 warn!(
                     guild = %guild_id,
                     job = %job.id,

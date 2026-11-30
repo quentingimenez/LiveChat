@@ -226,6 +226,19 @@ impl ProgressiveRegistry {
             .and_then(|entry| entry.duration_cs)
     }
 
+    /// Guilde à prévenir quand ce flux devient `READY`.
+    ///
+    /// Le flux reste dans le registre pendant sa phase de fin : la route média
+    /// doit continuer à servir le spool tant que la normalisation n'a pas
+    /// produit le fichier final (lire l'entrée ne la retire pas).
+    pub async fn guild_of(&self, asset_id: &MediaAssetId) -> Option<GuildId> {
+        self.entries
+            .read()
+            .await
+            .get(asset_id)
+            .map(|entry| entry.guild_id.clone())
+    }
+
     /// Lit des octets d'un flux actif, sans bloquer s'il a déjà disparu.
     pub async fn read_at(
         &self,

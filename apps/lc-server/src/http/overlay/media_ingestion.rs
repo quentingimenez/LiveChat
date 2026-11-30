@@ -31,7 +31,7 @@ use lc_protocol::{
 use crate::app::AppState;
 use crate::media::hook;
 use crate::media::jobs::{self, JobSpec};
-use crate::media::progressive::{ProgressiveStart, Taken};
+use crate::media::progressive::ProgressiveStart;
 use crate::media::service::MediaService;
 
 use super::auth::AuthedOverlayClient;
@@ -555,25 +555,36 @@ fn finish_failure(
 /// pendant que l'overlay lit déjà : à la fin l'asset passe `READY` et la guilde
 /// reçoit `board.changed` (vignette et cache) ; en cas d'échec l'item créé est
 /// retiré pour ne pas laisser une carte morte.
+///
+/// Le flux reste dans le registre pendant toute la normalisation : la route
+/// média continue de servir le spool, et l'entrée n'est retirée qu'une fois
+/// l'asset `READY` (ou l'échec acté) — sinon l'asset `PROCESSING` serait
+/// injouable pendant les dizaines de secondes du loudnorm.
 fn spawn_progressive_finish(
     state: AppState,
     asset_id: MediaAssetId,
     item: Option<MediaBoardItemId>,
 ) {
     tokio::spawn(async move {
-        let Some(taken) = state.progressive.take(&asset_id).await else {
+        let Some(source) = state.progressive.source(&asset_id).await else {
             return;
         };
-        let spool = taken.source.spool_path().to_path_buf();
-        let content_type = taken.source.head().content_type.clone();
-        if let Err(error) = taken.source.finish().await {
+        let Some(guild_id) = state.progressive.guild_of(&asset_id).await else {
+            state.progressive.close(&asset_id).await;
+            return;
+        };
+        let spool = source.spool_path().to_path_buf();
+        let content_type = source.head().content_type.clone();
+        if let Err(error) = source.finish().await {
             tracing::warn!(error = %error, asset_id = %asset_id, "flux progressif interrompu");
-            fail_progressive_item(&state, &taken, item).await;
+            fail_progressive_item(&state, &guild_id, item).await;
+            state.progressive.close(&asset_id).await;
             return;
         }
         let Ok(service) = MediaService::for_state(&state) else {
             tracing::warn!(asset_id = %asset_id, "service média indisponible après le flux");
-            fail_progressive_item(&state, &taken, item).await;
+            fail_progressive_item(&state, &guild_id, item).await;
+            state.progressive.close(&asset_id).await;
             return;
         };
         match service
@@ -584,7 +595,7 @@ fn spawn_progressive_finish(
                 tracing::info!(asset_id = %asset.id, "ingestion : flux progressif prêt");
                 if let Some(item_id) = item {
                     state.admin_hub.broadcast_to_guild(
-                        &taken.guild_id,
+                        &guild_id,
                         ServerMessage::BoardChanged(BoardChangedPayload {
                             change: BoardChange::Updated,
                             item_id: item_id.to_canonical(),
@@ -598,14 +609,19 @@ fn spawn_progressive_finish(
                     asset_id = %asset_id,
                     "normalisation du flux progressif en échec"
                 );
-                fail_progressive_item(&state, &taken, item).await;
+                fail_progressive_item(&state, &guild_id, item).await;
             }
         }
+        state.progressive.close(&asset_id).await;
     });
 }
 
 /// Retire de la board l'item d'un flux dont la fin a échoué.
-async fn fail_progressive_item(state: &AppState, taken: &Taken, item: Option<MediaBoardItemId>) {
+async fn fail_progressive_item(
+    state: &AppState,
+    guild_id: &lc_domain::GuildId,
+    item: Option<MediaBoardItemId>,
+) {
     let Some(item_id) = item else {
         return;
     };
@@ -615,7 +631,7 @@ async fn fail_progressive_item(state: &AppState, taken: &Taken, item: Option<Med
     match service.db().media_board().delete(item_id).await {
         Ok(true) => {
             state.admin_hub.broadcast_to_guild(
-                &taken.guild_id,
+                guild_id,
                 ServerMessage::BoardChanged(BoardChangedPayload {
                     change: BoardChange::Deleted,
                     item_id: item_id.to_canonical(),

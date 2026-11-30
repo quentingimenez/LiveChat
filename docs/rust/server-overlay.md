@@ -916,6 +916,7 @@ Flux progressifs (ajoutés avec le streaming des play-once et des ajouts board) 
 | `apps/lc-server/src/media/progressive_tests.rs` (4) | `is_active`/`source`/`duration_cs`, `take` une seule fois, `close` coupe la source, asset inconnu |
 | `crates/lc-media/src/stream.rs` (17) | en-tête MP4 synthétique (ftyp/moov/mdat, mvhd v0-v1), refus moov après mdat, spool, `read_at`/`finish`/`abort` |
 | `apps/lc-overlay/dev/tests/board-processing.test.mjs` (3) | bandeau « En cours… », lecture toujours possible, disparition après `updated` |
+| `apps/lc-server/src/ws/session.rs` (1) | garde `media_not_ready` : un média `PROCESSING` n'est déclenchable qu'avec un flux progressif actif |
 
 ## 12. Handoffs et points ouverts
 

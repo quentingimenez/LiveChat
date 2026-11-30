@@ -1207,3 +1207,172 @@ async fn cache_lookup_requires_a_writable_registered_session() {
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
+
+/// Mesure la latence réelle d'un lien direct sans cache : POST « jouer une
+/// fois » → job persisté (la trame `play`) → premiers octets servis par la
+/// route média.
+///
+/// Chaque run ouvre une URL distincte (le `?latency=n` change le hash source)
+/// pour ne jamais toucher le cache du serveur ; le vrai pipeline télécharge et
+/// normalise en tâche de fond, comme en production. Le test rend, par run, les
+/// durées `play_ms` (demande → trame play) et `first_byte_ms` (trame play →
+/// premiers octets) et leurs médianes.
+///
+/// Il ne couvre pas le décodage navigateur ni le RTT overlay↔serveur : ces
+/// termes s'ajoutent en production (`first_image ≈ play_ms + first_byte_ms +
+/// RTT + décodage`). Ignoré par défaut : il tape le réseau.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "réseau : télécharge un vrai média pour mesurer la latence bout-en-bout"]
+async fn measures_uncached_direct_link_to_first_byte() {
+    const SOURCE: &str =
+        "https://test-videos.co.uk/vids/bigbuckbunny/mp4/h264/360/Big_Buck_Bunny_360_10s_5MB.mp4";
+
+    let harness = Harness::new().await;
+    let client = harness
+        .insert_client(OverlaySessionMode::Normal, TOKEN, &guild())
+        .await;
+    harness.attach_member(&client, "Léa").await;
+
+    let mut play_ms = Vec::new();
+    let mut first_byte_ms = Vec::new();
+    for run in 0..5u32 {
+        let url = format!("{SOURCE}?latency={run}");
+        let started = Instant::now();
+        let (status, body) = send_json(
+            &harness.app,
+            request(
+                Method::POST,
+                "/overlay/media-board/items",
+                Some(TOKEN),
+                Some(&json!({ "url": url, "playOnce": true })),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let ingestion_id = body["ingestionId"].as_str().unwrap().to_owned();
+
+        // La trame `play` suit immédiatement la persistance du job : la
+        // première observation au milliseconde près borne le début d'émission.
+        let (asset_id, play) = loop {
+            let pending = harness
+                .db
+                .playback_jobs()
+                .list_pending_by_guild(&guild())
+                .await
+                .unwrap();
+            let mut found = None;
+            for job in pending {
+                let Some(candidate) = job.media_asset_id else {
+                    continue;
+                };
+                if let Ok(Some(asset)) = harness.db.media_assets().get(candidate).await {
+                    if asset.source_url == url {
+                        found = Some(candidate);
+                        break;
+                    }
+                }
+            }
+            if let Some(asset_id) = found {
+                let status = harness
+                    .db
+                    .media_assets()
+                    .get(asset_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|asset| asset.status);
+                eprintln!(
+                    "play détecté après {} ms (asset={status:?})",
+                    started.elapsed().as_millis()
+                );
+                break (asset_id, started.elapsed());
+            }
+            assert!(
+                started.elapsed() < StdDuration::from_secs(30),
+                "aucun job play-once pour {ingestion_id}"
+            );
+            tokio::time::sleep(StdDuration::from_millis(1)).await;
+        };
+
+        let exp = u64::try_from(fixed_now().unix_timestamp()).unwrap() + 600;
+        let asset_key = asset_id.to_canonical();
+        let client_key = client.id.to_canonical();
+        let signature =
+            crate::media_url::sign(b"secret-test-ingestions", &asset_key, &client_key, exp)
+                .unwrap();
+        let uri =
+            format!("/overlay/media/{asset_key}?clientId={client_key}&exp={exp}&sig={signature}");
+
+        let fetch_started = Instant::now();
+        let response = harness
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(&uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let media_status = response.status();
+        if media_status != StatusCode::OK {
+            let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            panic!(
+                "route média : {media_status} {} (progressive_active={})",
+                String::from_utf8_lossy(&body),
+                harness.state.progressive.is_active(&asset_id).await
+            );
+        }
+        let mut stream = response.into_body().into_data_stream();
+        let chunk = futures_util::StreamExt::next(&mut stream)
+            .await
+            .expect("premier chunk absent")
+            .unwrap();
+        assert!(!chunk.is_empty(), "premier chunk vide");
+        let fetch = fetch_started.elapsed();
+        drop(stream);
+
+        eprintln!(
+            "run={run} play_ms={} first_byte_ms={} total_ms={} bytes={}",
+            play.as_millis(),
+            fetch.as_millis(),
+            started.elapsed().as_millis(),
+            chunk.len()
+        );
+        play_ms.push(u64::try_from(play.as_millis()).unwrap());
+        first_byte_ms.push(u64::try_from(fetch.as_millis()).unwrap());
+
+        // Laisse la normalisation de fond terminer avant de mesurer le lien
+        // suivant (chaque run a son propre asset). Une normalisation en échec
+        // laisse la ligne `PROCESSING` (purgée plus tard) : la mesure est déjà
+        // faite, le test le signale sans échouer.
+        let deadline = Instant::now() + StdDuration::from_secs(15);
+        loop {
+            let asset = harness.db.media_assets().get(asset_id).await.unwrap();
+            match asset {
+                Some(asset) if matches!(asset.status, MediaStatus::Processing) => {}
+                _ => break,
+            }
+            if Instant::now() >= deadline {
+                eprintln!("run={run} normalisation de fond non terminée (asset PROCESSING)");
+                break;
+            }
+            tokio::time::sleep(StdDuration::from_millis(5)).await;
+        }
+    }
+
+    play_ms.sort_unstable();
+    first_byte_ms.sort_unstable();
+    let (p50_play, p50_byte) = (
+        play_ms[play_ms.len() / 2],
+        first_byte_ms[first_byte_ms.len() / 2],
+    );
+    eprintln!("p50 play_ms={p50_play} first_byte_ms={p50_byte}");
+    assert!(play_ms.iter().all(|ms| *ms < 5_000), "{play_ms:?}");
+    assert!(
+        first_byte_ms.iter().all(|ms| *ms < 2_000),
+        "{first_byte_ms:?}"
+    );
+}

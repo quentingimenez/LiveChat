@@ -276,7 +276,7 @@ Le client mappe :
 | Sockets par guilde | **16** (`MAX_SOCKETS_PER_GUILD`) | au-delà → close `4409` reason `too_many_connections` (avant `welcome`) |
 | Origine `/ws` | allowlist : origine de `API_URL`, `http(s)://tauri.localhost`, `ADDITIONAL_CORS_ORIGINS`, env `WS_ALLOWED_ORIGINS` ; loopback seulement en dev | `Origin` présent hors liste → close `1008` reason `origin_not_allowed` (avant `hello`) ; `Origin` absent = client natif accepté |
 | `peers.request` | ≤ 1 par 2 s | excédent ignoré |
-| TTL URL média | image ou durée inconnue : **300 s** ; audio/vidéo : `clamp(durationSec + 120, 300, 3600)` | voir §8.1 |
+| TTL URL média | image ou durée inconnue : **300 s** ; audio/vidéo : `clamp(durationSec + 120, 300, 86 400)` | voir §8.1 |
 | Version overlay minimale | `MIN_OVERLAY_VERSION` (défaut `"3.0.0"`, semver simple) | close `4403` — voir §1.6 |
 | `remainingMs` accepté | entier fini, borné **[0, 86 400 000]** | sinon `null` (v1 : clamp identique `socketLoader.ts:229-254`) |
 | Longueur texte de média | 500 caractères max (tronqué serveur) | v1 : `socketLoader.ts:277-338` |
@@ -916,10 +916,10 @@ un échec.
 
 - `exp` : epoch **secondes** UTC = `now + ttl`, avec (rév. 2, §15.1) :
   - `ttl = 300` s pour une **image** (ou une durée inconnue) ;
-  - `ttl = clamp(durationSec + 120, 300, 3600)` pour une **vidéo/audio** dont `durationSec` est
+  - `ttl = clamp(durationSec + 120, 300, 86 400)` pour une **vidéo/audio** dont `durationSec` est
     connu.
   Constantes : `MEDIA_URL_TTL_SEC=300` (plancher), `MEDIA_URL_EXPIRY_MARGIN_SEC=120`,
-  `MEDIA_URL_TTL_MAX_SEC=3600` (plafond).
+  `MEDIA_URL_TTL_MAX_SEC=86_400` (plafond 24 h).
 - `sig` : `HMAC-SHA256(MEDIA_URL_SECRET, "assetId|clientId|exp")` en **hex minuscule** (64
   caractères). Message signé exactement `{assetId}|{clientId}|{exp}`, sans espaces, `exp` en
   décimal.
@@ -1178,8 +1178,10 @@ Décisions prises en Phase 0 (rév. 1, validées par le Lead) :
 
 ### 15.1 TTL média adaptatif (rév. 2)
 
-Décision Lead : `exp = now + clamp(durationSec + 120, 300, 3600)` pour une vidéo/audio dont
-`durationSec` est connu ; `300` s fixes pour une image sans durée. Les requêtes `HEAD`/`Range`
+Décision Lead : `exp = now + clamp(durationSec + 120, 300, 86 400)` pour une vidéo/audio dont
+`durationSec` est connu ; `300` s fixes pour une image sans durée. Le plafond de 24 h est aligné
+sur `MAX_PLAYBACK_REMAINING_MS` et couvre les médias longs ; le TTL du board (vignettes) reste à
+1 h. Les requêtes `HEAD`/`Range`
 doivent arriver **avant `exp`** ; une pause prolongée au-delà du TTL n'est pas supportée en v2 —
 le client redémarre le média avec une **nouvelle URL signée** sur un nouveau dispatch `play`.
 La signature reste `HMAC-SHA256(MEDIA_URL_SECRET, "assetId|clientId|exp")` (§8.1, §8.2).
@@ -1280,7 +1282,7 @@ durcissement COR-06/07 est acté par §15.6 et la dette P2-A par §15.7.
 - `PROTOCOL_VERSION: u8 = 2` ; constantes : `HELLO_TIMEOUT_MS=5_000`, `MAX_FRAME_BYTES=65_536`,
   `MAX_CLIENT_MESSAGES_PER_SECOND=20`, `PLAYBACK_STATE_MIN_INTERVAL_MS=1_000`,
   `HEARTBEAT_INTERVAL_MS=15_000`, `PING_INTERVAL_MS=15_000`, `PONG_TIMEOUT_MS=45_000`,
-  `MEDIA_URL_TTL_SEC=300`, `MEDIA_URL_EXPIRY_MARGIN_SEC=120`, `MEDIA_URL_TTL_MAX_SEC=3_600`,
+  `MEDIA_URL_TTL_SEC=300`, `MEDIA_URL_EXPIRY_MARGIN_SEC=120`, `MEDIA_URL_TTL_MAX_SEC=86_400`,
   `DEFAULT_MIN_OVERLAY_VERSION="3.0.0"`, `PEERS_REQUEST_MIN_INTERVAL_MS=2_000`,
   `MAX_PLAYBACK_REMAINING_MS=86_400_000`, `MAX_MEDIA_TEXT_CHARS=500`, `WS_PATH="/ws"`,
   `LEGACY_SOCKET_IO_PATH="/socket.io/"`, `HTTP_UPGRADE_REQUIRED=426`.

@@ -252,3 +252,27 @@ fn internal_failure() -> IngestionErrorInfo {
         media_code: None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use super::*;
+    use lc_media::error::{MediaError, MediaErrorCode};
+
+    #[test]
+    fn video_duration_limit_keeps_the_board_error_shape() {
+        let error = MediaServiceError::Media(MediaError::new(
+            MediaErrorCode::VideoDurationLimit,
+            "vidéo trop longue : 91.0 s > 90 s (MEDIA_VIDEO_MAX_DURATION_SEC)",
+        ));
+
+        let info = failure_info(&error);
+        assert_eq!(info.code, "media_ingestion_failed");
+        assert_eq!(
+            info.message.as_deref(),
+            Some("Cette vidéo est trop longue.")
+        );
+        assert_eq!(info.media_code.as_deref(), Some("VIDEO_TOO_LONG"));
+    }
+}

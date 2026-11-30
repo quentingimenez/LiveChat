@@ -50,8 +50,9 @@ pub const MEDIA_URL_TTL_SEC: u64 = 300;
 /// Marge ajoutée à la durée d'un média pour calculer `exp` (secondes).
 pub const MEDIA_URL_EXPIRY_MARGIN_SEC: u64 = 120;
 
-/// Borne haute du TTL des URLs média signées (une heure).
-pub const MEDIA_URL_TTL_MAX_SEC: u64 = 3_600;
+/// Borne haute du TTL des URLs média signées (24 h, aligné sur
+/// `MAX_PLAYBACK_REMAINING_MS` pour les médias longs).
+pub const MEDIA_URL_TTL_MAX_SEC: u64 = 86_400;
 
 /// Version d'overlay minimale par défaut (`MIN_OVERLAY_VERSION`), en semver simple.
 pub const DEFAULT_MIN_OVERLAY_VERSION: &str = "3.0.0";

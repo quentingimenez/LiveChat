@@ -6,6 +6,7 @@ import test from 'node:test';
 import {
   firstGrapheme,
   formatBytes,
+  formatDuration,
   guildAcronym,
   guildAcronymFontSize,
   initials,
@@ -201,4 +202,21 @@ test('formatBytes shows Go and Mo with French decimals', () => {
   assert.equal(formatBytes(1.2 * 1024 * 1024 * 1024), '1,2 Go');
   assert.equal(formatBytes(null), null);
   assert.equal(formatBytes(-1), null);
+});
+
+test('formatDuration switches to H:MM:SS past an hour', () => {
+  // Up to an hour the historical M:SS format is untouched: 90 s is "1:30",
+  // not "01:30".
+  assert.equal(formatDuration(5), '0:05');
+  assert.equal(formatDuration(75), '1:15');
+  assert.equal(formatDuration(3599), '59:59');
+  // From one hour on, the hours come first, without a leading zero, and the
+  // minutes stay two digits.
+  assert.equal(formatDuration(3600), '1:00:00');
+  assert.equal(formatDuration(5400), '1:30:00');
+  assert.equal(formatDuration(90061), '25:01:01');
+  // A missing or non-positive duration stays "unknown".
+  assert.equal(formatDuration(0), null);
+  assert.equal(formatDuration(null), null);
+  assert.equal(formatDuration(undefined), null);
 });

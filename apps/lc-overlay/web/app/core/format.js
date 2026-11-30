@@ -101,6 +101,15 @@ export function formatDuration(seconds) {
     return null;
   }
   const total = Math.round(seconds);
+  // Past an hour the minutes no longer count up to 60: "1:30:00". The hours
+  // stay unpadded like the minutes below them, while minutes and seconds keep
+  // two digits so the duration never reads as a wall-clock time.
+  if (total >= 3600) {
+    const hours = Math.floor(total / 3600);
+    const minutes = Math.floor((total % 3600) / 60);
+    const rest = total % 60;
+    return `${hours}:${String(minutes).padStart(2, '0')}:${String(rest).padStart(2, '0')}`;
+  }
   return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, '0')}`;
 }
 

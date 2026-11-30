@@ -85,6 +85,28 @@ mod tests {
     }
 
     #[test]
+    fn video_duration_limit_error_exposes_code_and_user_message() {
+        let error = MediaServiceError::Media(MediaError::new(
+            MediaErrorCode::VideoDurationLimit,
+            "vidéo trop longue : 91.0 s > 90 s (MEDIA_VIDEO_MAX_DURATION_SEC)",
+        ));
+
+        assert_eq!(error.media_code(), Some(MediaErrorCode::VideoDurationLimit));
+        assert_eq!(
+            error.media_code().map(MediaErrorCode::as_str),
+            Some("VIDEO_TOO_LONG")
+        );
+        assert_eq!(
+            error.user_message_fr(),
+            Some("Cette vidéo est trop longue.")
+        );
+        assert_eq!(
+            error.media_error().map(MediaError::message),
+            Some("vidéo trop longue : 91.0 s > 90 s (MEDIA_VIDEO_MAX_DURATION_SEC)")
+        );
+    }
+
+    #[test]
     fn internal_errors_have_no_media_code() {
         let unavailable = MediaServiceError::unavailable("pas de pipeline");
         assert_eq!(unavailable.media_code(), None);

@@ -326,6 +326,21 @@ test('the last second is shown for a whole second and the counter reaches 00:00'
   );
 });
 
+test('an hour-long media counts down in H:MM:SS and still reaches 00:00', () => {
+  // A 90 min job is 5400 s: at 0 ms the countdown must read "1:30:00", not
+  // "90:00", and it must still reach "00:00" on the media's own end.
+  const h = harness({ jobDurationSec: 5400, mediaDurationSec: 5400 });
+  h.start();
+  assert.equal(h.text(), '1:30:00', 'affichage initial du compteur');
+  // Jump to the media's last second: the countdown keeps the MM:SS form below
+  // an hour and shows the last second for a whole second.
+  h.tick(5_399_000);
+  assert.equal(h.text(), '00:01', 'la seconde avant la fin reste en MM:SS');
+  const cleared = runUntilClear(h);
+  assert.equal(cleared.text, '00:00', 'le compteur atteint 00:00');
+  assert.equal(cleared.atMs, 5_400_000, 'le compte à rebours se termine avec le média');
+});
+
 test('a fractional start offset seeks and counts the same remaining time', () => {
   // A 12.1 s asset is reported as 13 s; the 2.5 s offset makes the job count
   // 11 s (13 - floor(2.5)) while the player starts 9.6 s before the end.

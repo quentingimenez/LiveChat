@@ -581,7 +581,10 @@ mod tests {
             "l'URL doit rester bornée : {}",
             media.url
         );
-        assert!(!media.url.contains("65"));
+        // L'id du média est un UUID aléatoire : ne pas chercher « 65 » n'importe
+        // où dans l'URL (un UUID peut en contenir), seulement dans les offsets.
+        assert!(!media.url.contains("startOffsetSec=65"));
+        assert!(!media.url.contains("#t=65"));
     }
 
     #[test]

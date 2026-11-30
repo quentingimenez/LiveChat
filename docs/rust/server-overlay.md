@@ -270,7 +270,7 @@ sig = HMAC-SHA256(MEDIA_URL_SECRET, "assetId|clientId|exp")
   le bon `clientId`, lui-même vérifié actif en base ;
 - `exp` en secondes UNIX ; TTL calculé par le hub (Phase 4b) via
   `crate::media_url::expiry_for` / `lc_protocol::media_url_ttl_sec` (image 300 s,
-  audio/vidéo `clamp(duration+120, 300, 3600)`), jamais prolongé par ce handler ;
+  audio/vidéo `clamp(duration+120, 300, 86 400)`), jamais prolongé par ce handler ;
 - `startOffsetSec` et `#t=` ne sont pas signés et sont ignorés côté serveur
   (seul le lecteur les utilise) — `media.rs:69-70` ;
 - **liaison à la lecture en cours (AUD-A2-004)** : une signature valide ne suffit
@@ -295,7 +295,7 @@ sig = HMAC-SHA256(MEDIA_URL_SECRET, "assetId|clientId|exp")
 | 9 | stream `HEAD`/`Range` | `200`/`206`/`416` |
 
 Le plafond `exp` (AUD-A2-002, task-42) borne les signatures forgées ou les TTL
-abusifs : une URL dont `exp` dépasse `now + MEDIA_URL_TTL_MAX_SEC` (3600 s par
+abusifs : une URL dont `exp` dépasse `now + MEDIA_URL_TTL_MAX_SEC` (86 400 s par
 défaut) est refusée même avec une signature HMAC valide, avant le test
 d'expiration. `MEDIA_URL_TTL_SEC` reste validé au démarrage
 (`config.rs:433-442`) et le hub n'émet jamais de TTL supérieur ; ce contrôle est
@@ -698,7 +698,7 @@ dans le board, puis renvoyées par `upload`). Corps JSON :
   (paramètres absents/mal formés, mauvais secret ou signature invalide →
   `403 media_url_invalid`) ;
 - `exp` dépassée → `403 media_url_expired` ; `exp` au-delà de
-  `now + MEDIA_URL_TTL_MAX_SEC` (1 h) → `403 media_url_invalid` ;
+  `now + MEDIA_URL_TTL_MAX_SEC` (24 h) → `403 media_url_invalid` ;
 - client inconnu ou révoqué → `403 media_url_invalid` ;
 - rôle du client (membre rattaché, sinon mode de session) : un invité dont la
   guilde interdit le board → `403 forbidden` ;

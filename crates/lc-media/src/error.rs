@@ -3,7 +3,9 @@
 //! L'application historique expose onze codes d'erreur à l'API (`UNSUPPORTED_SOURCE`,
 //! `PRIVATE_OR_AUTH_REQUIRED`, …). Ce module en conserve les noms, leurs priorités et
 //! leur classification textuelle, afin que les routes Rust de la Phase 3 puissent
-//! rester strictement compatibles avec les clients existants.
+//! rester strictement compatibles avec les clients existants. Un douzième code,
+//! `VIDEO_TOO_LONG` ([`MediaErrorCode::VideoDurationLimit`]), refuse un média plus
+//! long que `MEDIA_VIDEO_MAX_DURATION_SEC` ; il n'existe pas dans le legacy.
 //!
 //! Convention de message : [`MediaError::message`] contient un message court destiné
 //! à l'utilisateur final, [`MediaError::raw_message`] conserve la sortie brute de
@@ -32,6 +34,7 @@ pub enum MediaErrorCode {
     MediaNotFound,
     BoardStorageLimitReached,
     CacheStorageLimitReached,
+    VideoDurationLimit,
     FileTooLarge,
     InvalidMedia,
     TranscodeFailed,
@@ -41,13 +44,14 @@ pub enum MediaErrorCode {
 
 impl MediaErrorCode {
     /// Tous les codes, dans l'ordre décroissant de priorité.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::UnsupportedSource,
         Self::PrivateOrAuthRequired,
         Self::DrmProtected,
         Self::MediaNotFound,
         Self::BoardStorageLimitReached,
         Self::CacheStorageLimitReached,
+        Self::VideoDurationLimit,
         Self::FileTooLarge,
         Self::InvalidMedia,
         Self::TranscodeFailed,
@@ -55,7 +59,8 @@ impl MediaErrorCode {
         Self::DownloadFailed,
     ];
 
-    /// Code textuel historique (MAJUSCULES, identique au legacy).
+    /// Code textuel exposé par l'API (MAJUSCULES, identique au legacy pour les
+    /// codes historiques).
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::UnsupportedSource => "UNSUPPORTED_SOURCE",
@@ -64,6 +69,7 @@ impl MediaErrorCode {
             Self::MediaNotFound => "MEDIA_NOT_FOUND",
             Self::BoardStorageLimitReached => "BOARD_STORAGE_LIMIT_REACHED",
             Self::CacheStorageLimitReached => "CACHE_STORAGE_LIMIT_REACHED",
+            Self::VideoDurationLimit => "VIDEO_TOO_LONG",
             Self::FileTooLarge => "FILE_TOO_LARGE",
             Self::InvalidMedia => "INVALID_MEDIA",
             Self::TranscodeFailed => "TRANSCODE_FAILED",
@@ -73,6 +79,9 @@ impl MediaErrorCode {
     }
 
     /// Priorité historique : la valeur la plus haute gagne lors d'un arbitrage.
+    ///
+    /// `VIDEO_TOO_LONG` n'existe pas dans le legacy : sa priorité (71) le place
+    /// entre les quotas et `FILE_TOO_LARGE`, sans chevaucher le quota de cache.
     pub const fn priority(self) -> u8 {
         match self {
             Self::UnsupportedSource => 90,
@@ -81,6 +90,7 @@ impl MediaErrorCode {
             Self::MediaNotFound => 75,
             Self::BoardStorageLimitReached => 73,
             Self::CacheStorageLimitReached => 72,
+            Self::VideoDurationLimit => 71,
             Self::FileTooLarge => 70,
             Self::InvalidMedia => 65,
             Self::TranscodeFailed => 60,
@@ -101,6 +111,7 @@ impl MediaErrorCode {
             Self::PrivateOrAuthRequired => 401,
             Self::DrmProtected
             | Self::MediaNotFound
+            | Self::VideoDurationLimit
             | Self::InvalidMedia
             | Self::TranscodeFailed
             | Self::DownloadFailed => 422,
@@ -140,6 +151,7 @@ impl MediaErrorCode {
             Self::MediaNotFound => "Média introuvable à cette adresse.",
             Self::BoardStorageLimitReached => "Le board de la guilde est plein.",
             Self::CacheStorageLimitReached => "Le stockage du serveur est plein.",
+            Self::VideoDurationLimit => "Cette vidéo est trop longue.",
             Self::FileTooLarge => "Fichier trop volumineux pour le serveur.",
             Self::InvalidMedia => "Ce fichier n'est pas un média lisible.",
             Self::TranscodeFailed => "Le serveur n'a pas pu convertir ce média.",
@@ -621,7 +633,7 @@ mod tests {
 
     #[test]
     fn legacy_codes_are_complete() {
-        assert_eq!(MediaErrorCode::ALL.len(), 11);
+        assert_eq!(MediaErrorCode::ALL.len(), 12);
         let mut codes: Vec<&'static str> = MediaErrorCode::ALL
             .iter()
             .map(|code| code.as_str())
@@ -641,6 +653,7 @@ mod tests {
                 "PRIVATE_OR_AUTH_REQUIRED",
                 "TRANSCODE_FAILED",
                 "UNSUPPORTED_SOURCE",
+                "VIDEO_TOO_LONG",
             ]
         );
     }
@@ -651,7 +664,10 @@ mod tests {
             .iter()
             .map(|code| code.priority())
             .collect();
-        assert_eq!(priorities, vec![90, 85, 80, 75, 73, 72, 70, 65, 60, 55, 50]);
+        assert_eq!(
+            priorities,
+            vec![90, 85, 80, 75, 73, 72, 71, 70, 65, 60, 55, 50]
+        );
         let mut sorted = priorities.clone();
         sorted.sort_unstable_by(|left, right| right.cmp(left));
         assert_eq!(priorities, sorted);
@@ -671,7 +687,26 @@ mod tests {
         assert_eq!(MediaErrorCode::DownloadTimeout.http_status(), 503);
         assert_eq!(MediaErrorCode::UnsupportedSource.http_status(), 400);
         assert_eq!(MediaErrorCode::FileTooLarge.http_status(), 400);
+        assert_eq!(MediaErrorCode::VideoDurationLimit.http_status(), 422);
         assert_eq!(MediaErrorCode::ALL[0].legacy_http_status(), 422);
+    }
+
+    #[test]
+    fn video_duration_limit_is_a_user_facing_422() {
+        let code = MediaErrorCode::VideoDurationLimit;
+        assert_eq!(code.as_str(), "VIDEO_TOO_LONG");
+        assert_eq!(MediaErrorCode::from_code_str("VIDEO_TOO_LONG"), Some(code));
+        assert_eq!(MediaErrorCode::from_code_str("video_too_long"), Some(code));
+        assert_eq!(code.http_status(), 422);
+        assert_eq!(code.legacy_http_status(), 422);
+        assert_eq!(code.api_label(), ApiErrorLabel::MediaIngestionFailed);
+        assert_eq!(code.user_message_fr(), "Cette vidéo est trop longue.");
+        // Entre le quota de board (73) et le fichier trop gros (70), sans
+        // chevaucher le quota de cache (72).
+        assert_eq!(code.priority(), 71);
+        assert_eq!(MediaErrorCode::CacheStorageLimitReached.priority(), 72);
+        assert_eq!(MediaErrorCode::BoardStorageLimitReached.priority(), 73);
+        assert_eq!(MediaErrorCode::FileTooLarge.priority(), 70);
     }
 
     #[test]

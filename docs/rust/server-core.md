@@ -154,6 +154,7 @@ global) : c'est elle qu'utilisent les tests.
 | `MEDIA_TRANSLATE_ENDPOINT` | gtx Google | facultatif |
 | `MEDIA_TRANSLATE_TIMEOUT_MS` | `3000` | |
 | `MEDIA_MAX_SIZE_MB` | `2048` | |
+| `MEDIA_HTTP_PARALLEL_CONNECTIONS` | `1` | connexions `Range` parallèles pour une URL directe qui annonce `Accept-Ranges: bytes` (`1` = flux séquentiel) ; plafonné par le nombre de segments ≥ 1 Mo |
 | `MEDIA_VIDEO_MAX_HEIGHT` | `1080` | |
 | `MEDIA_VIDEO_MAX_DURATION_SEC` | — | optionnel (vide = aucun plafond) ; vidéos seulement, vérifié après la sonde avec le code `VIDEO_TOO_LONG` |
 | `MEDIA_VIDEO_ENCODER` | `auto` | `auto` `libx264` `h264_nvenc` |
@@ -171,7 +172,7 @@ global) : c'est elle qu'utilisent les tests.
 | `TWITTER_CARD_DURATION_SEC` | `15` | |
 | `PAIRING_CODE_TTL_MINUTES` | `5` | |
 | `YTDLP_BINARY` | `yt-dlp` | |
-| `YTDLP_CONCURRENT_FRAGMENTS` | `1` | |
+| `YTDLP_CONCURRENT_FRAGMENTS` | `1` | fragments DASH/HLS téléchargés en parallèle par `yt-dlp` (`1` = un à la fois) |
 | `YTDLP_FORMAT` | format legacy long | valeur par défaut reprise telle quelle |
 | `TIKTOK_COOKIE` | `""` | secret masqué, site-scopé, envoyé à toutes les URLs TikTok |
 | `YOUTUBE_COOKIE` | `""` | secret masqué, utilisé après un échec d'authentification YouTube |

@@ -531,6 +531,7 @@ mod tests {
             short_url_timeout: Duration::from_secs(3),
             max_size_bytes: 1024,
             max_concurrent_ingestions: 1,
+            parallel_connections: 4,
             user_agent: "lc-media-test".to_owned(),
         };
         let target = ValidatedTarget {
@@ -569,6 +570,7 @@ mod tests {
             short_url_timeout: Duration::from_secs(3),
             max_size_bytes: 1024,
             max_concurrent_ingestions: 1,
+            parallel_connections: 4,
             user_agent: "lc-media-test".to_owned(),
         };
         // Reachable address first, then one nothing listens on.

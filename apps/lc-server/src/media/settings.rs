@@ -66,6 +66,9 @@ pub fn media_config(config: &Config) -> MediaConfig {
             max_concurrent_ingestions: usize::try_from(config.media_max_concurrent_ingestions)
                 .unwrap_or(usize::MAX)
                 .max(1),
+            parallel_connections: usize::try_from(config.media_http_parallel_connections)
+                .unwrap_or(1)
+                .max(1),
             user_agent: defaults.download.user_agent,
         },
         translate: TranslateConfig {
@@ -172,6 +175,7 @@ mod tests {
             ("MEDIA_INGEST_TIMEOUT_MS", "9500"),
             ("MEDIA_MAX_SIZE_MB", "7"),
             ("MEDIA_MAX_CONCURRENT_INGESTIONS", "3"),
+            ("MEDIA_HTTP_PARALLEL_CONNECTIONS", "6"),
         ]);
         let media = media_config(&server);
 
@@ -183,6 +187,7 @@ mod tests {
         assert_eq!(media.download.ingest_timeout, Duration::from_millis(9500));
         assert_eq!(media.download.max_size_bytes, 7 * 1024 * 1024);
         assert_eq!(media.download.max_concurrent_ingestions, 3);
+        assert_eq!(media.download.parallel_connections, 6);
     }
 
     #[test]

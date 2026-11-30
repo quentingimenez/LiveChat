@@ -77,6 +77,14 @@ pub struct DownloadConfig {
     pub max_size_bytes: u64,
     /// Nombre maximal d'ingestions simultanées (sémaphore du worker Phase 5b).
     pub max_concurrent_ingestions: usize,
+    /// Nombre maximal de connexions HTTP pour un téléchargement direct
+    /// (`MEDIA_HTTP_PARALLEL_CONNECTIONS`, défaut `1`).
+    ///
+    /// Au-delà de 1, un fichier dont la taille est connue et dont le serveur
+    /// annonce `Accept-Ranges: bytes` est récupéré par segments contigus ; les
+    /// serveurs qui ignorent `Range` font retomber le téléchargement sur une
+    /// connexion unique, sans erreur pour l'utilisateur.
+    pub parallel_connections: usize,
     /// User-agent par défaut des requêtes HTTP.
     pub user_agent: String,
 }
@@ -300,6 +308,10 @@ impl MediaConfig {
                 u64_var(&vars, "MEDIA_MAX_CONCURRENT_INGESTIONS", 2).max(1),
             )
             .unwrap_or(2),
+            parallel_connections: usize::try_from(
+                u64_var(&vars, "MEDIA_HTTP_PARALLEL_CONNECTIONS", 1).max(1),
+            )
+            .unwrap_or(1),
             user_agent: string_var(&vars, "MEDIA_USER_AGENT", TIKTOK_PAGE_USER_AGENT),
         };
 
@@ -406,6 +418,7 @@ pub const ENV_KEYS: &[&str] = &[
     "MEDIA_INGEST_TIMEOUT_MS",
     "MEDIA_MAX_SIZE_MB",
     "MEDIA_MAX_CONCURRENT_INGESTIONS",
+    "MEDIA_HTTP_PARALLEL_CONNECTIONS",
     "MEDIA_USER_AGENT",
     "MEDIA_VIDEO_MAX_HEIGHT",
     "MEDIA_VIDEO_ENCODER",
@@ -605,6 +618,7 @@ mod tests {
         assert_eq!(config.download.short_url_timeout, Duration::from_secs(8));
         assert_eq!(config.download.max_size_bytes, 2048 * BYTES_PER_MB);
         assert_eq!(config.download.max_concurrent_ingestions, 2);
+        assert_eq!(config.download.parallel_connections, 1);
         assert_eq!(config.video.max_height, 1080);
         assert_eq!(config.video.encoder, VideoEncoder::Auto);
         assert_eq!(config.video.cpu_preset, "ultrafast");
@@ -653,6 +667,7 @@ mod tests {
             ("MEDIA_INGEST_TIMEOUT_MS", "120000"),
             ("MEDIA_MAX_SIZE_MB", "512"),
             ("MEDIA_MAX_CONCURRENT_INGESTIONS", "4"),
+            ("MEDIA_HTTP_PARALLEL_CONNECTIONS", "8"),
             ("MEDIA_VIDEO_MAX_HEIGHT", "720"),
             ("MEDIA_VIDEO_ENCODER", "h264_nvenc"),
             ("MEDIA_VIDEO_PRESET", "superfast"),
@@ -682,6 +697,7 @@ mod tests {
         assert_eq!(config.download.ingest_timeout, Duration::from_secs(120));
         assert_eq!(config.download.max_size_bytes, 512 * BYTES_PER_MB);
         assert_eq!(config.download.max_concurrent_ingestions, 4);
+        assert_eq!(config.download.parallel_connections, 8);
         assert_eq!(config.video.max_height, 720);
         assert_eq!(config.video.encoder, VideoEncoder::H264Nvenc);
         assert_eq!(config.video.cpu_preset, "ultrafast");
@@ -743,6 +759,7 @@ mod tests {
             ("MEDIA_INGEST_TIMEOUT_MS", "0"),
             ("MEDIA_MAX_SIZE_MB", "0"),
             ("MEDIA_MAX_CONCURRENT_INGESTIONS", "0"),
+            ("MEDIA_HTTP_PARALLEL_CONNECTIONS", "0"),
             ("YTDLP_CONCURRENT_FRAGMENTS", "0"),
             ("TWITTER_CARD_DURATION_SEC", "0"),
         ]);
@@ -753,6 +770,7 @@ mod tests {
         assert_eq!(config.download.ingest_timeout, Duration::from_millis(1));
         assert_eq!(config.download.max_size_bytes, BYTES_PER_MB);
         assert_eq!(config.download.max_concurrent_ingestions, 1);
+        assert_eq!(config.download.parallel_connections, 1);
         assert_eq!(config.tools.ytdlp_concurrent_fragments, 1);
         assert_eq!(config.resolve.twitter_card_duration, Duration::from_secs(1));
     }

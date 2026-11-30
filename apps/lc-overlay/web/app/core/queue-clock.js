@@ -45,17 +45,3 @@ export function resumedPlaying(playing, elapsed, now = Date.now()) {
   }
   return { ...playing, startedAt: new Date(now - elapsed * 1000).toISOString() };
 }
-
-// The fill is a compositor-driven linear animation: its duration is the job
-// duration and its negative delay is the elapsed time, so it starts exactly
-// where playback already is, even after the queue is re-rendered. The inline
-// transform stays the static position, used if the animation is unavailable.
-// While paused the animation must be cut: with no animation the inline
-// transform is the only movement, so the bar stays frozen.
-export function queueProgressStyle(clock, paused = false) {
-  const position = `transform:scaleX(${clock.ratio})`;
-  if (paused || !clock.anchored || clock.duration <= 0) {
-    return `animation-name:none;${position}`;
-  }
-  return `--queue-progress-duration:${clock.duration}s;--queue-progress-delay:${-clock.elapsed}s;${position}`;
-}

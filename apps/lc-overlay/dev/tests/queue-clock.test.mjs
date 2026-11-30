@@ -65,10 +65,13 @@ test('le rafraîchissement sur indice suit le démarrage de près', () => {
   assert.ok(Number(hint[1]) <= 250, `délai d’indice trop long : ${hint[1]} ms`);
 });
 
-test('la file expose des cibles de mise à jour et garde l’historique ouvert', () => {
+test('la barre à l’antenne expose ses cibles, la carte file n’a plus d’horloge', () => {
   const queue = readFileSync(new URL('../../web/app/views/queue.js', import.meta.url), 'utf8');
-  assert.match(queue, /'data-queue-clock': ''/);
-  assert.match(queue, /'data-queue-progress': ''/);
+  assert.match(queue, /'data-onair-time': ''/);
+  assert.match(queue, /'data-onair-progress': ''/);
+  assert.doesNotMatch(queue, /'data-queue-clock': ''/);
+  assert.doesNotMatch(queue, /'data-queue-progress': ''/);
+  assert.doesNotMatch(queue, /class: 'progress'/);
   assert.match(queue, /open: historyOpen/);
 });
 
@@ -80,47 +83,34 @@ test('la position de la barre est exacte, sans arrondi au pourcentage', () => {
   assert.equal(clock.ratio, 1 / 3);
 });
 
-test('la barre avance en continu au lieu de sauter à chaque tic', () => {
-  const clock = read('core/queue-clock.js');
-  // The fill advances over the real duration: a delay equal to the elapsed time
-  // places it where playback already is, even after a re-render.
-  assert.match(clock, /--queue-progress-duration/);
-  assert.match(clock, /--queue-progress-delay/);
-  assert.match(clock, /transform:scaleX\(/);
-  // No integer percentage recomputed at each tick: on a 30 s clip it moved by
-  // 3 % or 4 % per tick, and beyond 100 s it only moved every two or three ticks.
-  assert.doesNotMatch(clock, /Math\.round\(clock\.ratio \* 100\)/);
-  assert.doesNotMatch(clock, /\.style\.width =/);
+test('la piste à l’antenne avance en continu au lieu de sauter à chaque tic', () => {
+  const css = read('styles/queue.css');
+  const fill = css.match(/\.onair-seekbar-fill \{[\s\S]*?\r?\n\}/);
+  assert.ok(fill, 'la règle .onair-seekbar-fill existe');
+  assert.match(fill[0], /transition: transform 250ms linear;/);
 
   const queue = read('views/queue.js');
-  // The seek fill advances with transform; the pending counter may animate its
-  // own slot width without turning the playback bar into a width-driven bar.
+  assert.match(queue, /onAirFill\.style\.transform = `scaleX\(\$\{clock\.ratio\}\)`/);
+  // No width-driven fill: the pending counter may animate its slot, not the
+  // playback position.
   assert.doesNotMatch(queue, /onAirFill\.style\.width =/);
-
-  const css = read('styles/queue.css');
-  const span = css.match(/\.progress > span \{[\s\S]*?\r?\n\}/);
-  assert.ok(span, 'la règle .progress > span existe');
-  assert.match(span[0], /animation-name: queue-progress/);
-  assert.match(span[0], /animation-timing-function: linear/);
-  assert.match(span[0], /transform-origin: left/);
-  assert.match(css, /@keyframes queue-progress \{[\s\S]*?scaleX\(0\)[\s\S]*?scaleX\(1\)[\s\S]*?\}/);
+  assert.doesNotMatch(queue, /data-queue-progress/);
 });
 
-test('la barre reste animée quand les animations système sont réduites', () => {
+test('la piste reste animée quand les animations système sont réduites', () => {
   const css = read('styles/queue.css');
-  // The fill reports progress: freezing it would hide how far playback is and
-  // leave the fast tick's jumps as the only movement. The animation is
-  // therefore kept even under prefers-reduced-motion.
-  assert.doesNotMatch(
-    css,
-    /@media \(prefers-reduced-motion: reduce\) \{[\s\S]*?\.progress > span[\s\S]*?\}/,
-  );
+  // The fill reports progress: freezing it would hide how far playback is.
+  const reduced = css.match(/@media \(prefers-reduced-motion: reduce\) \{[\s\S]*?\r?\n\}/);
+  assert.ok(reduced, 'le bloc prefers-reduced-motion existe');
+  assert.match(reduced[0], /\.onair-seekbar-fill/);
+  assert.match(reduced[0], /transition: transform 250ms linear !important;/);
 });
 
-test('le battement pose la position exacte de la barre', () => {
+test('le battement pose la position exacte de la piste', () => {
   const queue = read('views/queue.js');
   const tick = queue.match(/export function tickQueueClock\([\s\S]*?\r?\n\}/);
   assert.ok(tick, 'tickQueueClock est exporté');
-  assert.match(tick[0], /bar\.style\.transform = `scaleX\(\$\{clock\.ratio\}\)`/);
-  assert.doesNotMatch(tick[0], /width/);
+  assert.match(tick[0], /onAirFill\.style\.transform = `scaleX\(\$\{clock\.ratio\}\)`/);
+  assert.doesNotMatch(tick[0], /data-queue-progress/);
+  assert.doesNotMatch(tick[0], /\.style\.width/);
 });

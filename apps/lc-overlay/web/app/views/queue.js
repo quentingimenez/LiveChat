@@ -9,7 +9,7 @@ import { formatDuration, relativeTime } from '../core/format.js';
 import { historyStatus } from '../core/history-status.js';
 import { invoke } from '../core/ipc.js';
 import { jobMeta, jobOriginLabel, jobOriginTitle, jobTitle } from '../core/job-format.js';
-import { queueClock, queueProgressStyle, resumedPlaying } from '../core/queue-clock.js';
+import { queueClock, resumedPlaying } from '../core/queue-clock.js';
 import { seekRatioFromPointer } from '../core/queue-seek.js';
 import { moveInQueue, moveToQueue, queueJobIds } from '../core/queue-order.js';
 import { can, describeError, state, activeGuild } from '../core/state.js';
@@ -28,6 +28,14 @@ function originBadge(job) {
     return null;
   }
   return h('span', { class: 'badge queue-origin', title: jobOriginTitle(job) || '' }, label);
+}
+
+// La carte « en cours » de la file reste éditoriale : une tuile de type et un
+// titre, sans horloge ni progression. Le transport vit dans la barre à
+// l'antenne, qui est le seul endroit où l'on peut agir sur la lecture.
+function nowIcon(job) {
+  const kind = job.media?.kind || job.kind;
+  return kind === 'video' || kind === 'image' || kind === 'audio' ? kind : 'play';
 }
 
 // First line: the resolved title and its origin. Second line: the author
@@ -144,12 +152,46 @@ function onAirTimeText(clock) {
   return `${formatDuration(elapsed) || '0:00'} / ${formatDuration(total) || '0:00'}`;
 }
 
-function seekBar(playing) {
+// The seek track is rebuilt with the bar on every guilds/queue refresh. Reading
+// the fill's computed scale before that rebuild keeps the visible position: a
+// fresh fill restarted at the server ratio would otherwise look like a jump.
+function onAirVisualRatio() {
+  const fill = document.querySelector('[data-onair-progress]');
+  if (!fill) {
+    return null;
+  }
+  const transform = getComputedStyle(fill).transform;
+  const match = /^matrix\(([^,]+)/.exec(transform);
+  if (!match) {
+    return null;
+  }
+  const value = Number(match[1]);
+  return Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : null;
+}
+
+function seekBar(playing, visualRatio = null) {
   if (!can('stop')) {
     return null;
   }
   const clock = queueClock(playing, Date.now(), sharedPause());
   const { backSec, forwardSec } = seekStepSeconds();
+  const initialRatio = Number.isFinite(visualRatio) ? visualRatio : clock.ratio;
+  const fill = h('span', {
+    class: 'onair-seekbar-fill',
+    'data-onair-progress': '',
+    style: `transform:scaleX(${initialRatio})`,
+  });
+  // Start from the ratio that was on screen, then join the live clock on the
+  // next frame. Starting the new node at `clock.ratio` would show a jump, but
+  // freezing it at `initialRatio` would strand the bar when no tick follows
+  // (a pause freezes the clock): the transition absorbs the small difference.
+  if (Number.isFinite(visualRatio) && Math.abs(initialRatio - clock.ratio) > 0.002) {
+    requestAnimationFrame(() => {
+      if (fill.isConnected) {
+        fill.style.transform = `scaleX(${clock.ratio})`;
+      }
+    });
+  }
   return h(
     'div',
     {
@@ -224,11 +266,7 @@ function seekBar(playing) {
         }
       },
     },
-    h('span', {
-      class: 'onair-seekbar-fill',
-      'data-onair-progress': '',
-      style: `transform:scaleX(${clock.ratio})`,
-    }),
+    fill,
   );
 }
 
@@ -339,18 +377,6 @@ function resumeQueueAnimation(frozenElapsed) {
   const now = Date.now();
   const resumed = resumedPlaying(playing, frozenElapsed, now);
   state.queue.playing = resumed;
-  const clock = queueClock(resumed, now);
-  const time = document.querySelector('[data-queue-clock]');
-  if (time) {
-    time.textContent = clock.text;
-  }
-  const bar = document.querySelector('[data-queue-progress]');
-  if (bar) {
-    bar.style.setProperty('--queue-progress-duration', `${clock.duration}s`);
-    bar.style.setProperty('--queue-progress-delay', `${-clock.elapsed}s`);
-    bar.style.animationName = '';
-    bar.style.transform = `scaleX(${clock.ratio})`;
-  }
   return true;
 }
 
@@ -411,8 +437,8 @@ function syncQueuePause() {
   loadQueue({ fresh: true, quiet: true, render: !resumed }).then(reloaded, reloaded);
 }
 
-// Fast tick (250 ms): update only the clock and the progress bar. A full
-// `renderView()` here would close an open history and drop keyboard focus.
+// Fast tick (250 ms): update only the shared on-air clock and seek track. A
+// full `renderView()` here would close an open history and drop keyboard focus.
 export function tickQueueClock(now = Date.now()) {
   if (resumeReloadPending) {
     return;
@@ -423,32 +449,16 @@ export function tickQueueClock(now = Date.now()) {
   }
   const pause = sharedPause();
   const clock = queueClock(playing, now, pause);
-  const time = document.querySelector('[data-queue-clock]');
-  if (time) {
-    time.textContent = clock.text;
-  }
   const onAirTime = document.querySelector('[data-onair-time]');
   if (onAirTime) {
     onAirTime.textContent = onAirTimeText(clock);
-  }
-  const bar = document.querySelector('[data-queue-progress]');
-  if (bar) {
-    // Cutting the animation is what actually freezes the fill: the transform
-    // alone would be overridden by the running compositor animation.
-    if (pause.paused) {
-      bar.style.animationName = 'none';
-    }
-    // Static position only: the CSS animation drives the visible fill, and this
-    // keeps the bar exact when that animation is unavailable.
-    bar.style.transform = `scaleX(${clock.ratio})`;
   }
   // The on-air seek track is a static fill (no compositor animation): follow
   // the same clock here so the shared position stays readable while it plays.
   const onAirFill = document.querySelector('[data-onair-progress]');
   if (onAirFill) {
-    // A paused seek bar must stay frozen: the instant class disables the
-    // interpolation instead of letting the fill drift toward the new value.
-    onAirFill.classList.toggle('is-instant', pause.paused);
+    // Keep the 250 ms interpolation while pausing: snapping the fill to the
+    // server's frozen ratio would be the jump this bar is trying to avoid.
     if (!onAirDragging) {
       onAirFill.style.transform = `scaleX(${clock.ratio})`;
     }
@@ -553,26 +563,24 @@ export function renderQueue() {
   }
   const blocks = [];
   if (playing) {
-    const pause = sharedPause();
-    const clock = queueClock(playing, Date.now(), pause);
     const title = jobTitle(playing);
     blocks.push(
       h(
         'div',
-        { class: 'now', onContextMenu: openStopMenu },
-        // Le nom du média occupe sa propre ligne (deux au maximum) : la ligne
-        // d'origine, d'auteur et d'horloge reste ainsi sur une seule ligne.
-        h('strong', { class: 'now-title', title }, title),
+        { class: 'now now-compact', onContextMenu: openStopMenu },
+        h('span', { class: 'now-art', 'aria-hidden': 'true' }, icon(nowIcon(playing))),
         h(
           'div',
-          { class: 'row now-meta' },
-          originBadge(playing),
-          playing.authorName ? h('span', { class: 'meta now-author' }, `par ${playing.authorName}`) : null,
-          h('span', { class: 'spacer' }),
-          h('span', { class: 'meta queue-time', 'data-queue-clock': '' }, clock.text),
+          { class: 'now-copy' },
+          h('strong', { class: 'now-title', title }, title),
+          h(
+            'div',
+            { class: 'row now-meta' },
+            originBadge(playing),
+            playing.authorName ? h('span', { class: 'meta now-author' }, `par ${playing.authorName}`) : null,
+          ),
         ),
-        jobMeta(playing) ? h('div', { class: 'sub ellipsis' }, jobMeta(playing)) : null,
-        h('div', { class: 'progress' }, h('span', { 'data-queue-progress': '', style: queueProgressStyle(clock, pause.paused) })),
+        h('span', { class: 'badge now-live' }, 'En cours'),
       ),
     );
   }
@@ -900,6 +908,9 @@ export function renderOnAir() {
   const pause = sharedPause();
   const paused = pause.paused;
   const clock = queueClock(playing, Date.now(), pause);
+  // Keep the currently visible position across the rebuild: pausing, resuming
+  // or reopening the queue tab must not snap the fill back to the server ratio.
+  const visualRatio = onAirVisualRatio();
   const { backSec, forwardSec } = seekStepSeconds();
   // Do not reserve the pending slot when the queue is empty: the seek track
   // takes the whole width. When the first media arrives, the slot expands and
@@ -946,7 +957,7 @@ export function renderOnAir() {
         seekButton('seek-back', `Reculer de ${backSec} secondes pour tous les appareils`, -backSec),
         pauseButton(),
         seekButton('seek-forward', `Avancer de ${forwardSec} secondes pour tous les appareils`, forwardSec),
-        seekBar(playing),
+        seekBar(playing, visualRatio),
       ]),
     ]),
     h('div', { class: 'onair-side' }, [pendingSlot, ...stopButtons()]),
@@ -992,20 +1003,11 @@ document.addEventListener('livechat:device-settings-updated', () => {
 });
 
 document.addEventListener('livechat:guilds-updated', () => {
-  // A shared pause/resume arrives as a guilds update (connection.paused): the
-  // on-air bar and its button must follow without waiting for a queue reload.
+  // Reconcile the pause/resume anchor before painting the bar: on resume the
+  // server's startedAt is shifted but the local copy is not yet, and painting
+  // first would make the fill leap forward by the whole paused duration.
+  syncQueuePause();
   renderOnAir();
-  if (state.page === 'guild' && state.tab === 'queue') {
-    syncQueuePause();
-  } else {
-    // Keep the transition tracker in step even when the queue view is not
-    // shown, so switching to the tab later does not replay a stale resume.
-    const pause = sharedPause();
-    pauseGuildId = state.activeGuildId;
-    lastPaused = pause.paused;
-    resumeReloadPending = false;
-    pausedElapsed = pause.paused ? pausedClockElapsed(pause) : null;
-  }
 });
 
 document.addEventListener('livechat:guild-mute-changed', () => {

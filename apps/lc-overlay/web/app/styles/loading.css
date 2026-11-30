@@ -168,6 +168,22 @@ button[data-pending='true'] {
   animation: pending-spin 700ms linear infinite;
 }
 
+/* The on-air skip buttons keep their exact width while in flight: the spinner
+   is taken out of the flex flow instead of pushing the following controls. The
+   label stays laid out (transparent) and only the ring is painted. */
+.onair .onair-seek[data-pending='true'] {
+  position: relative;
+  color: transparent;
+}
+
+.onair .onair-seek[data-pending='true']::after {
+  position: absolute;
+  inset: 0;
+  margin: auto;
+  border-color: var(--text-soft);
+  border-right-color: transparent;
+}
+
 .btn.is-slow {
   opacity: 0.8;
 }

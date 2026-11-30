@@ -150,6 +150,8 @@
     detailAutoplay: true,
     previewSound: false,
     detailSound: false,
+    seekBackSec: 5,
+    seekForwardSec: 10,
     autoStart: false,
     autoUpdate: AUTO_UPDATE,
     shortcuts: { stop: 'CommandOrControl+Shift+S', stopLocal: null, muteAll: null, openBoard: null },
@@ -457,6 +459,16 @@
         return settingsError(key, 'Valeur booléenne attendue.');
       }
       next[key] = input[key];
+    }
+    for (const key of ['seekBackSec', 'seekForwardSec']) {
+      if (!(key in input)) {
+        continue;
+      }
+      const value = input[key];
+      if (!Number.isInteger(value) || value < 1 || value > 300) {
+        return settingsError(key, 'Entier entre 1 et 300 attendu.');
+      }
+      next[key] = value;
     }
     if ('shortcuts' in input) {
       const shortcuts = input.shortcuts;

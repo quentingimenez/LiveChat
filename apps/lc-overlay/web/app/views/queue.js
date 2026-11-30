@@ -4,6 +4,7 @@ import { api } from '../core/api.js';
 import { performAction } from '../core/action-ui.js';
 import { openContextMenu } from '../core/contextmenu.js';
 import { h, icon } from '../core/dom.js';
+import { seekStepSeconds } from '../core/device-settings.js';
 import { formatDuration, relativeTime } from '../core/format.js';
 import { historyStatus } from '../core/history-status.js';
 import { invoke } from '../core/ipc.js';
@@ -118,11 +119,8 @@ function sharedPaused() {
 }
 
 // Shared seek: the server moves the playback of every overlay of the guild.
-// The two buttons cover the usual skip sizes; the track below the bar jumps to
-// the clicked position.
-const SEEK_BACK_SEC = 5;
-const SEEK_FORWARD_SEC = 10;
-
+// The two buttons cover the skip sizes chosen on this device; the track below
+// the bar jumps to the clicked position.
 function seekButton(label, title, deltaSec) {
   return h(
     'button',
@@ -139,10 +137,19 @@ function seekButtons() {
   if (!can('stop')) {
     return [];
   }
+  const { backSec, forwardSec } = seekStepSeconds();
   return [
-    seekButton(`−${SEEK_BACK_SEC} s`, `Reculer de ${SEEK_BACK_SEC} secondes pour tous les appareils`, -SEEK_BACK_SEC),
-    seekButton(`+${SEEK_FORWARD_SEC} s`, `Avancer de ${SEEK_FORWARD_SEC} secondes pour tous les appareils`, SEEK_FORWARD_SEC),
+    seekButton(`−${backSec} s`, `Reculer de ${backSec} secondes pour tous les appareils`, -backSec),
+    seekButton(`+${forwardSec} s`, `Avancer de ${forwardSec} secondes pour tous les appareils`, forwardSec),
   ];
+}
+
+// Current / remaining, e.g. "0:12 / 0:18". `formatDuration` returns null at
+// zero, so the start of a job still reads 0:00.
+function onAirTimeText(clock) {
+  const elapsed = Math.max(0, Math.round(clock.elapsed));
+  const remaining = Math.max(0, Math.round(clock.duration - clock.elapsed));
+  return `${formatDuration(elapsed) || '0:00'} / ${formatDuration(remaining) || '0:00'}`;
 }
 
 function seekBar(playing) {
@@ -150,6 +157,7 @@ function seekBar(playing) {
     return null;
   }
   const clock = queueClock(playing, Date.now(), sharedPause());
+  const { backSec, forwardSec } = seekStepSeconds();
   return h(
     'div',
     {
@@ -168,10 +176,10 @@ function seekBar(playing) {
       onKeyDown: (event) => {
         if (event.key === 'ArrowLeft') {
           event.preventDefault();
-          seekGuild(null, { deltaSec: -SEEK_BACK_SEC });
+          seekGuild(null, { deltaSec: -backSec });
         } else if (event.key === 'ArrowRight') {
           event.preventDefault();
-          seekGuild(null, { deltaSec: SEEK_FORWARD_SEC });
+          seekGuild(null, { deltaSec: forwardSec });
         }
       },
     },
@@ -368,6 +376,10 @@ export function tickQueueClock(now = Date.now()) {
   const time = document.querySelector('[data-queue-clock]');
   if (time) {
     time.textContent = clock.text;
+  }
+  const onAirTime = document.querySelector('[data-onair-time]');
+  if (onAirTime) {
+    onAirTime.textContent = onAirTimeText(clock);
   }
   const bar = document.querySelector('[data-queue-progress]');
   if (bar) {
@@ -829,9 +841,17 @@ export function renderOnAir() {
     return;
   }
   bar.hidden = false;
-  const paused = sharedPaused();
+  const pause = sharedPause();
+  const paused = pause.paused;
+  const clock = queueClock(playing, Date.now(), pause);
   // replaceChildren() would render a null child as the text "null": filter first.
   const children = [
+    h(
+      'span',
+      { class: 'onair-time', 'data-onair-time': '', title: 'Temps actuel / temps restant' },
+      onAirTimeText(clock),
+    ),
+    ...seekButtons(),
     h('span', { class: 'pulse' }),
     h('span', { class: 'title ellipsis', title: jobTitle(playing) }, jobTitle(playing)),
     paused ? h('span', { class: 'badge is-off' }, 'En pause') : null,
@@ -844,13 +864,18 @@ export function renderOnAir() {
           `${state.queue.pending.length} média${state.queue.pending.length > 1 ? 's' : ''} en attente`,
         )
       : null,
-    ...seekButtons(),
     pauseButton(),
     ...stopButtons(),
     seekBar(playing),
   ];
   bar.replaceChildren(...children.filter(Boolean));
 }
+
+document.addEventListener('livechat:device-settings-updated', () => {
+  // Seek steps are device settings: relabel the buttons as soon as the view
+  // arrives, without waiting for a queue or guilds event.
+  renderOnAir();
+});
 
 document.addEventListener('livechat:guilds-updated', () => {
   // A shared pause/resume arrives as a guilds update (connection.paused): the

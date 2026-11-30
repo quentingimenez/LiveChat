@@ -1016,6 +1016,8 @@ Aucun payload. Réponse `SettingsView` :
   ],
   "selectedDisplayKey": null,
   "volume": 0.8,
+  "seekBackSec": 5,
+  "seekForwardSec": 10,
   "guildVolumes": { "111": 1.0 },
   "generalMute": false,
   "showText": true,
@@ -1038,6 +1040,9 @@ ou `null`, fait retomber le board sur le principal. `generalMute` est
 l'inverse de `enabled`. `guildVolumes` contient toutes les guildes rejointes.
 `autoStart` reflète l'état réel du plugin autostart. `autoUpdate` est le
 réglage d'installation automatique des mises à jour (activé par défaut).
+`seekBackSec` et `seekForwardSec` sont les pas (en secondes, entiers de 1 à 300)
+des boutons −X/+Y de la barre « à l'antenne » ; ils vivent dans le
+`config.json` local, donc chaque appareil a les siens.
 
 `layout.zone` est le rectangle de l'écran choisi où le cadre média (en-tête,
 média, légende) doit tenir, en fractions de l'écran : `0,0,1,1` est l'écran
@@ -1051,7 +1056,8 @@ fractions arrondies au 1/10 000 ; une valeur non finie remet l'écran entier.
 ### 14.2 `settings_set`
 
 Le payload est un objet partiel. Seules les clés présentes sont modifiées :
-`selectedDisplayKey`, `volume`, `guildVolumes` (fusion par guilde),
+`selectedDisplayKey`, `volume`, `seekBackSec`, `seekForwardSec`,
+`guildVolumes` (fusion par guilde),
 `generalMute`, `showText`, `autoStart`, `autoUpdate`, `shortcuts` (partiel : `stop`,
 `stopLocal`, `muteAll`, `openBoard` ; `null` efface un accélérateur), `layout`
 (partiel), `profile` (partiel ; `null` efface un champ).

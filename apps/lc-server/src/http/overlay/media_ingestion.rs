@@ -21,7 +21,7 @@ use std::path::PathBuf;
 
 use lc_domain::entities::{MediaAsset, PlaybackJob};
 use lc_domain::enums::JobSource;
-use lc_domain::{MediaBoardItemId, MediaKind};
+use lc_domain::{MediaAssetId, MediaBoardItemId, MediaKind};
 use lc_media::edit::EditRecipe;
 use lc_protocol::{
     BoardChange, BoardChangedPayload, MediaIngestionError, MediaIngestionPayload, ServerMessage,
@@ -31,6 +31,7 @@ use lc_protocol::{
 use crate::app::AppState;
 use crate::media::hook;
 use crate::media::jobs::{self, JobSpec};
+use crate::media::progressive::ProgressiveStart;
 use crate::media::service::MediaService;
 
 use super::auth::AuthedOverlayClient;
@@ -186,11 +187,46 @@ async fn run_ingestion(
 
     let source_offset_cs = source_offset_cs(&input);
 
+    // Un lien direct MP4 peut commencer à diffuser avant la fin du
+    // téléchargement : l'item (ou le job play-once) est créé tout de suite et
+    // l'overlay lit les octets au fil de l'eau (voir `media::progressive`).
+    // Une source qui ne s'y prête pas retombe silencieusement sur l'ingestion
+    // complète.
+    let mut progressive_asset: Option<MediaAssetId> = None;
     let ingested = match input {
-        IngestionInput::Link { url, force_refresh } => service
-            .ingest(Some(&url), None, force_refresh)
-            .await
-            .map_err(|service_error| media_service_failure(&service_error)),
+        IngestionInput::Link { url, force_refresh } => {
+            let streamable = !force_refresh
+                && matches!(target, BoardTarget::NewItem | BoardTarget::PlayOnce { .. });
+            if streamable {
+                match state
+                    .progressive
+                    .start(&service, &url, auth.guild_id(), state.clock.now())
+                    .await
+                {
+                    Ok(ProgressiveStart::Cached(asset)) => Ok(asset),
+                    Ok(ProgressiveStart::Streaming { asset, .. }) => {
+                        progressive_asset = Some(asset.id);
+                        Ok(asset)
+                    }
+                    Err(error) => {
+                        tracing::debug!(
+                            error = %error,
+                            url = %url,
+                            "flux progressif indisponible : ingestion classique"
+                        );
+                        service
+                            .ingest(Some(&url), None, false)
+                            .await
+                            .map_err(|service_error| media_service_failure(&service_error))
+                    }
+                }
+            } else {
+                service
+                    .ingest(Some(&url), None, force_refresh)
+                    .await
+                    .map_err(|service_error| media_service_failure(&service_error))
+            }
+        }
         IngestionInput::Upload {
             temp,
             filename,
@@ -299,6 +335,13 @@ async fn run_ingestion(
         (Err(failure), _) => Err(failure),
     };
 
+    // Un item créé par un flux progressif doit disparaître si la normalisation
+    // échoue : son identifiant est retenu avant que `completed` soit consommé.
+    let progressive_item = match (&completed, progressive_asset) {
+        (Ok(CompletedIngestion::BoardItem(completed)), Some(_)) => Some(completed.item.id),
+        _ => None,
+    };
+    let dispatch_ok = completed.is_ok();
     match completed {
         Ok(CompletedIngestion::BoardItem(completed)) => {
             finish_success(&state, &auth, &ingestion_id, completed)
@@ -307,6 +350,16 @@ async fn run_ingestion(
             finish_play_once(&state, &auth, &ingestion_id, job)
         }
         Err(failure) => finish_failure(&state, &auth, &ingestion_id, failure),
+    }
+    // Le flux se termine hors de la requête : l'overlay joue déjà, la
+    // normalisation complète suit et mettra l'asset `READY`.
+    if let Some(asset_id) = progressive_asset {
+        if dispatch_ok {
+            spawn_progressive_finish(state.clone(), asset_id, progressive_item);
+        } else {
+            // Rien n'a pu être créé : le flux ne sert plus à personne.
+            state.progressive.close(&asset_id).await;
+        }
     }
     // Ce que protège ce log : la latence perçue est celle de la requête
     // complète (résolution, téléchargement, normalisation, écriture du board
@@ -494,6 +547,103 @@ fn finish_failure(
         &auth.client.id.as_uuid(),
         ServerMessage::MediaIngestion(payload),
     );
+}
+
+/// Termine un flux progressif hors de la requête d'ajout.
+///
+/// La normalisation complète du média (loudnorm comprise) prend le relais
+/// pendant que l'overlay lit déjà : à la fin l'asset passe `READY` et la guilde
+/// reçoit `board.changed` (vignette et cache) ; en cas d'échec l'item créé est
+/// retiré pour ne pas laisser une carte morte.
+///
+/// Le flux reste dans le registre pendant toute la normalisation : la route
+/// média continue de servir le spool, et l'entrée n'est retirée qu'une fois
+/// l'asset `READY` (ou l'échec acté) — sinon l'asset `PROCESSING` serait
+/// injouable pendant les dizaines de secondes du loudnorm.
+fn spawn_progressive_finish(
+    state: AppState,
+    asset_id: MediaAssetId,
+    item: Option<MediaBoardItemId>,
+) {
+    tokio::spawn(async move {
+        let Some(source) = state.progressive.source(&asset_id).await else {
+            return;
+        };
+        let Some(guild_id) = state.progressive.guild_of(&asset_id).await else {
+            state.progressive.close(&asset_id).await;
+            return;
+        };
+        let spool = source.spool_path().to_path_buf();
+        let content_type = source.head().content_type.clone();
+        if let Err(error) = source.finish().await {
+            tracing::warn!(error = %error, asset_id = %asset_id, "flux progressif interrompu");
+            fail_progressive_item(&state, &guild_id, item).await;
+            state.progressive.close(&asset_id).await;
+            return;
+        }
+        let Ok(service) = MediaService::for_state(&state) else {
+            tracing::warn!(asset_id = %asset_id, "service média indisponible après le flux");
+            fail_progressive_item(&state, &guild_id, item).await;
+            state.progressive.close(&asset_id).await;
+            return;
+        };
+        match service
+            .finish_progressive(asset_id, &spool, Some(content_type.as_str()))
+            .await
+        {
+            Ok(asset) => {
+                tracing::info!(asset_id = %asset.id, "ingestion : flux progressif prêt");
+                if let Some(item_id) = item {
+                    state.admin_hub.broadcast_to_guild(
+                        &guild_id,
+                        ServerMessage::BoardChanged(BoardChangedPayload {
+                            change: BoardChange::Updated,
+                            item_id: item_id.to_canonical(),
+                        }),
+                    );
+                }
+            }
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    asset_id = %asset_id,
+                    "normalisation du flux progressif en échec"
+                );
+                fail_progressive_item(&state, &guild_id, item).await;
+            }
+        }
+        state.progressive.close(&asset_id).await;
+    });
+}
+
+/// Retire de la board l'item d'un flux dont la fin a échoué.
+async fn fail_progressive_item(
+    state: &AppState,
+    guild_id: &lc_domain::GuildId,
+    item: Option<MediaBoardItemId>,
+) {
+    let Some(item_id) = item else {
+        return;
+    };
+    let Ok(service) = MediaService::for_state(state) else {
+        return;
+    };
+    match service.db().media_board().delete(item_id).await {
+        Ok(true) => {
+            state.admin_hub.broadcast_to_guild(
+                guild_id,
+                ServerMessage::BoardChanged(BoardChangedPayload {
+                    change: BoardChange::Deleted,
+                    item_id: item_id.to_canonical(),
+                }),
+            );
+        }
+        Ok(false) => {}
+        Err(error) => tracing::warn!(
+            error = %error,
+            "retrait de l'item de board impossible après un flux en échec"
+        ),
+    }
 }
 
 #[cfg(test)]

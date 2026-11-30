@@ -289,7 +289,7 @@ sig = HMAC-SHA256(MEDIA_URL_SECRET, "assetId|clientId|exp")
 | 3 | `exp` plafonné : `exp <= now + MEDIA_URL_TTL_MAX_SEC` (`media_url::is_expiry_within_max`, `now` calculé une seule fois) | `403 {"error":"media_url_invalid"}` |
 | 4 | `now >= exp` (`media_url::is_expired`) | `403 {"error":"media_url_expired"}` |
 | 5 | client existant et non révoqué | `403 media_url_invalid` |
-| 6 | asset existant, `status == READY`, non expiré | `404 {"error":"media_not_found"}` |
+| 6 | asset existant, non expiré, et (`status == READY` ou flux progressif actif pour cet asset) | `404 {"error":"media_not_found"}` |
 | 7 | **liaison lecture** : `EXISTS(SELECT 1 FROM playback_jobs WHERE media_asset_id = ? AND guild_id = ?)` pour la guilde du client (AUD-A2-004) | `403 {"error":"forbidden"}` |
 | 8 | fichier présent et confiné dans `MEDIA_STORAGE_DIR` | `404 {"error":"media_not_found_on_disk"}` |
 | 9 | stream `HEAD`/`Range` | `200`/`206`/`416` |
@@ -319,6 +319,13 @@ la seconde barrière côté vérification.
   bytes */total`, `Content-Length`, `Content-Type` par extension. Le handler
   force ensuite `Content-Type: <asset.mime>`, `Cache-Control: no-store` et
   `Accept-Ranges: bytes` (en-têtes legacy conservés).
+- **Flux progressif** (`ProgressiveRegistry`, `serve_progressive` dans
+  `media.rs`) : quand l'asset est `PROCESSING` et qu'un flux est ouvert pour lui,
+  le handler sert le spool MP4 au fil de l'eau : `206` + `Content-Range`
+  seulement si la taille totale est connue, `200` sans `Content-Length` sinon,
+  `416` au-delà de la fin, `HEAD` sans corps ; chaque corps de 64 Kio attend
+  les octets suivants (`read_at`) au lieu de fermer la connexion. Le contrôle de
+  liaison lecture (ligne 7 du tableau §6.2) reste exigé.
 - `touch_asset` (`media.rs`) : `last_accessed_at = now` uniquement, best-effort,
   jamais bloquant (AUD-A2-005). Le stream **ne prolonge plus** `expires_at` :
   une lecture ne repousse plus le TTL de 12 h à chaque requête (comportement
@@ -384,6 +391,7 @@ Payload d'un item (`item_payload`, `media_board.rs:1457-1480`, complété par
   "createdAt": "2026-11-10T12:00:00.000Z",
   "displayDurationSec": null, "displayScalePercent": null,
   "startOffsetSec": null,
+  "processing": false,
   "mediaUrl": "https://api…/overlay/media-board/media/<uuid>?clientId=…&exp=…&sig=…",
   "mediaUrlExpiresAt": 1762785600000,
   "media": { "id": "<uuid>", "kind": "video", "mime": "video/mp4",
@@ -392,6 +400,13 @@ Payload d'un item (`item_payload`, `media_board.rs:1457-1480`, complété par
              "sourceUrl": "https://…", "edited": false }
 }
 ```
+
+`processing` est vrai tant que l'asset n'est pas `READY` : la carte vient d'un
+ajout issu d'un flux progressif (§7.2) et le média est encore en cours
+d'ingestion. L'overlay affiche un bandeau « En cours… » mais laisse la lecture
+possible ; le champ repasse à `false` quand la normalisation termine et que
+`board.changed {change:"updated"}` est diffusé. Un asset `READY` expose
+toujours `false`, jamais absent.
 
 `createdByAuthorId` est l'identité **stable** de l'auteur et `createdByName` son
 nom **courant** : un membre et son compte Discord lié produisent une seule
@@ -476,6 +491,14 @@ Corps legacy : `{"url": "…", "title"?: "…", "message"?: "…", "forceRefresh
 6. codes d'échec exposés dans `media.ingestion` : `media_ingestion_failed`
    (+ message lisible, ex. quota `BOARD_STORAGE_LIMIT_REACHED`),
    `unsupported_media` (upload), `internal_error` (base/pipeline indisponible).
+
+**Création anticipée (flux progressif)** : si `url` est une URL HTTP directe
+dont le MP4 commence par `ftyp`+`moov` (`lc_media::stream::open`), l'item est
+créé **avant** la fin du téléchargement : l'asset passe `PROCESSING`, sa durée
+`mvhd` est renseignée, la tâche de fond normalise le spool puis le met `READY`
+(`board.changed updated`). Les étapes 4-6 ci-dessus restent la voie des sources
+non progressives (moov en fin, HTML, YouTube). Une source refusée par le flux
+retombe silencieusement sur l'ingestion complète.
 
 Le résultat reste consultable une heure via §7.2.1 même si aucun socket n'était
 connecté au moment de la fin.
@@ -833,9 +856,8 @@ pub fn sign_media_url(
 `apps/lc-server/src/http/overlay/tests.rs` — base SQLite en mémoire
 (`Db::open_in_memory`), horloge figée `FixedClock` (2026-11-10T12:00:00Z),
 routeur **complet** via `crate::app::router` (middlewares réels) et
-`tower::ServiceExt::oneshot`. État : **62/62 verts** (filtre
-`cargo test -p lc-server --lib http::overlay`) ; la suite complète
-`cargo test -p lc-server --lib` passe à **359 passed, 1 ignored**.
+`tower::ServiceExt::oneshot`. État : la suite complète
+`cargo test -p lc-server --lib` passe à **863 passed, 13 ignored**.
 
 | Test | Couverture |
 |------|------------|
@@ -886,6 +908,15 @@ cargo fmt -p lc-server -- --check
 cargo clippy -p lc-server --all-targets -- -D warnings
 cargo test -p lc-server
 ```
+
+Flux progressifs (ajoutés avec le streaming des play-once et des ajouts board) :
+
+| Test | Couverture |
+|------|------------|
+| `apps/lc-server/src/media/progressive_tests.rs` (4) | `is_active`/`source`/`duration_cs`, `take` une seule fois, `close` coupe la source, asset inconnu |
+| `crates/lc-media/src/stream.rs` (17) | en-tête MP4 synthétique (ftyp/moov/mdat, mvhd v0-v1), refus moov après mdat, spool, `read_at`/`finish`/`abort` |
+| `apps/lc-overlay/dev/tests/board-processing.test.mjs` (3) | bandeau « En cours… », lecture toujours possible, disparition après `updated` |
+| `apps/lc-server/src/ws/session.rs` (1) | garde `media_not_ready` : un média `PROCESSING` n'est déclenchable qu'avec un flux progressif actif |
 
 ## 12. Handoffs et points ouverts
 

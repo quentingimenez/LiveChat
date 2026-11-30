@@ -906,7 +906,11 @@ impl Hub {
                     .with_retention(time::Duration::hours(
                         i64::try_from(engine_config.playback_job_retention_hours)
                             .unwrap_or(i64::MAX),
-                    ));
+                    ))
+                    // Le flux progressif crée le job pendant que le média se
+                    // télécharge : le serveur sert les octets au fil de l'eau
+                    // et complète l'asset à la fin (voir `media::progressive`).
+                    .with_allow_processing_assets(true);
                 let engine = Arc::new(HubEngine::new(
                     engine_db,
                     playback_config,

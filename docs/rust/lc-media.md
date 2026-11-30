@@ -296,6 +296,34 @@ Garde centrale (P0-1, audits AUD-A2/A4/A7/V) appliquée à **toute** requête r�
   `docs/rust/server-ingest.md`, §7).
 - `DownloadResult { path, kind, mime, size_bytes, source_url, title, text_chars }`.
 
+### Flux progressif (`stream`)
+
+`ProgressiveStream::open(config, url, spool_dir)` ouvre un MP4 direct pour une
+lecture avant la fin du téléchargement. La source doit répondre
+`video/mp4`/`application/mp4`, annoncer sa longueur sous `download.max_size_bytes`,
+commencer par `ftyp` et placer son index `moov` **avant** `mdat` ; sinon
+`UNSUPPORTED_SOURCE` (un MP4 qui écrit `moov` en fin de fichier n'est pas lisible
+en flux, pas plus qu'une page web ou deux flux DASH). `open` lit l'en-tête — au
+plus `MAX_HEAD_SIZE` (8 Mio) — et en extrait `ProgressiveHead` : content-type,
+taille annoncée, durée `mvhd` (v0/v1) en centièmes de seconde, dimensions de la
+première piste vidéo. Le reste du flux est recopié en tâche de fond dans
+`progressive-{n}.mp4` sous `spool_dir`. `read_at(offset, max)` attend les octets
+pas encore reçus et rend `1..=max` octets (`Ok` vide à la fin normale ; les
+octets déjà couverts restent lisibles après un échec, un offset non couvert rend
+l'erreur) — c'est ce qui permet au serveur de servir un fichier incomplet en
+`200`/`206`. `finish()` attend la fin et **conserve** le spool (l'appelant le
+passe ensuite à `ingest_local_file`) ; `abort()` est idempotent et supprime le
+spool. Les tests ne touchent pas au réseau : ils construisent des boîtes MP4
+synthétiques.
+
+Mesures de référence (2026-11-30, serveur local + Brave, URLs
+`test-videos.co.uk` sans cache, première image = `loadeddata`) : un ajout board
+déclenché pendant l'ingestion affiche sa première image en **354 ms** (5 Mo) et
+**775 ms** (30 Mo), contre **1,90 s** et **10,02 s** par le chemin classique ; la
+trame `play` part en 285–299 ms. Le gain correspond au téléchargement et au
+loudnorm masqués, et suppose que le débit de la source tienne le bitrate de
+lecture.
+
 ### Cartes tweet (`tweet_card`, `tweet_card_video`)
 
 `tweet_card::render_tweet_card(&TweetCardContent)` rend la carte PNG (1080 px de

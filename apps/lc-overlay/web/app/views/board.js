@@ -223,6 +223,63 @@ function syncFavorite(card, favorite) {
   star.title = favorite ? 'Retirer des favoris' : 'Ajouter aux favoris';
 }
 
+const PROCESSING_HINT = 'Média en cours de préparation : la lecture est déjà possible.';
+
+// The server creates the item before its download and normalization finish:
+// `processing` marks a media whose bytes already stream. The card and its play
+// button stay as they are, so the media can be played at once; only the
+// thumbnail says it is still being prepared. The state is read from the item
+// on every render: a board reload that drops the field removes the mark in
+// place, without rebuilding the card or its thumbnail.
+function syncProcessing(card, item) {
+  const thumb = card.querySelector('.thumb');
+  if (!thumb) {
+    return;
+  }
+  const processing = Boolean(item.processing);
+  const label = `Détails de ${itemTitle(item)}${processing ? ' (média en cours de préparation)' : ''}`;
+  if (thumb.getAttribute('aria-label') !== label) {
+    thumb.setAttribute('aria-label', label);
+  }
+  // The tooltip belongs to the thumbnail: the mark below ignores pointer
+  // events, so a `title` on it would never open.
+  if (processing) {
+    thumb.setAttribute('title', PROCESSING_HINT);
+  } else if (thumb.getAttribute('title') === PROCESSING_HINT) {
+    thumb.removeAttribute('title');
+  }
+  let mark = thumb.querySelector('.card-processing');
+  if (!processing) {
+    if (mark) {
+      mark.remove();
+    }
+    return;
+  }
+  if (mark) {
+    return;
+  }
+  mark = h(
+    'span',
+    {
+      class: 'card-processing',
+      // The thumbnail's accessible name already tells screen readers about the
+      // state: the visual mark is not announced a second time. It never takes
+      // a click, so the play button and the thumbnail keep their own actions.
+      'aria-hidden': 'true',
+    },
+    h('span', { class: 'card-processing-spinner' }),
+    h('span', { class: 'card-processing-label' }, 'En cours…'),
+  );
+  // Before the corner labels (the audio badge and the duration), so they stay
+  // readable on top of the gradient on the narrowest cards.
+  const corner = thumb.querySelector('.kind-badge, .duration');
+  if (corner) {
+    thumb.insertBefore(mark, corner);
+  } else {
+    thumb.append(mark);
+  }
+}
+
 // --- card cache ---
 // Card nodes live across renders, keyed by item id. Rebuilding them on every
 // render (mute, filter, board reload) reloaded each thumbnail and made the
@@ -610,6 +667,7 @@ function buildCard(entry) {
     ),
   );
   syncFavorite(node, Boolean(item.favorite));
+  syncProcessing(node, item);
   return node;
 }
 
@@ -640,6 +698,9 @@ function renderCard(item) {
   }
   entry.node.classList.toggle('is-picked', state.selection.has(item.id));
   syncFavorite(entry.node, Boolean(item.favorite));
+  // `processing` is deliberately absent from cardKey: the mark comes and goes
+  // on the same node, so the thumbnail and its loaded bytes stay untouched.
+  syncProcessing(entry.node, item);
   syncBadge(entry.node, triggerBadgeFor(item.id));
   return entry.node;
 }

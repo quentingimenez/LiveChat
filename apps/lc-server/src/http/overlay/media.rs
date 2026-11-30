@@ -49,6 +49,7 @@
 //! l'empêcher seul sans modifier le routeur parent.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
@@ -61,6 +62,7 @@ use tower_http::services::ServeFile;
 use tracing::warn;
 
 use crate::app::AppState;
+use crate::media::progressive::ProgressiveSource;
 use crate::media_url;
 
 use super::{db, db_failure, error, internal_error, now};
@@ -201,7 +203,11 @@ pub async fn get_media(
         }
         Err(db_error) => return db_failure("overlay_media.asset_lookup", &db_error),
     };
-    if !asset.is_ready() || asset.is_expired_at(timestamp) {
+    // Un flux progressif sert l'asset encore `PROCESSING` : ses octets arrivent
+    // déjà. Sans cette exception, ni le `playOnce` progressif ni l'item de board
+    // ajouté avant la fin de l'ingestion ne pourraient être lus.
+    let progressive = state.progressive.source(&asset.id).await;
+    if progressive.is_none() && (!asset.is_ready() || asset.is_expired_at(timestamp)) {
         warn!(
             asset_id = %asset_key,
             status = ?asset.status,
@@ -223,6 +229,13 @@ pub async fn get_media(
             return forbidden();
         }
         Err(db_error) => return db_failure("overlay_media.playback_binding", &db_error),
+    }
+
+    // Le flux se lit depuis son spool, octets par octets : chaque lecture attend
+    // la suite du téléchargement au lieu de fermer la connexion.
+    if let Some(source) = progressive {
+        touch_asset(&state, &asset, timestamp).await;
+        return serve_progressive(source, &asset, method, headers.get(header::RANGE).cloned());
     }
 
     let file_path = match resolve_media_file(&state, &asset).await {
@@ -385,6 +398,142 @@ pub(super) async fn resolve_media_file(
 
 /// How a browser may keep a served media.
 #[derive(Debug, Clone, Copy)]
+/// Plage `Range` d'une requête de flux progressif.
+enum ProgressiveRange {
+    /// Plage servie en `206`.
+    Partial { start: u64, end: u64 },
+    /// Plage au-delà de la taille annoncée : `416`.
+    Unsatisfiable,
+}
+
+/// Sert les octets déjà reçus d'un flux progressif, en attendant les suivants.
+///
+/// `Range` n'est honoré que lorsque la taille totale est connue : sinon la
+/// longueur annoncée serait un mensonge et WebView2 pourrait tronquer la
+/// lecture. Le corps est un flux qui bloque sur chaque lecture tant que le
+/// téléchargement n'a pas produit la suite ; une erreur coupe le corps (les
+/// en-têtes sont déjà partis, l'échec ne peut plus se dire qu'en log).
+fn serve_progressive(
+    source: Arc<dyn ProgressiveSource>,
+    asset: &MediaAsset,
+    method: Method,
+    range: Option<HeaderValue>,
+) -> Response {
+    let head = source.head().clone();
+    let total = head.total_bytes;
+    let mime = if asset.mime.is_empty() {
+        head.content_type.as_str()
+    } else {
+        asset.mime.as_str()
+    };
+
+    let parsed = range
+        .as_ref()
+        .and_then(|value| parse_progressive_range(value, total));
+    let (status, start, end) = match parsed {
+        Some(ProgressiveRange::Unsatisfiable) => {
+            let mut response = Response::new(Body::empty());
+            *response.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
+            if let Some(total) = total {
+                if let Ok(value) = HeaderValue::from_str(&format!("bytes */{total}")) {
+                    response.headers_mut().insert(header::CONTENT_RANGE, value);
+                }
+            }
+            return response;
+        }
+        Some(ProgressiveRange::Partial { start, end }) => (StatusCode::PARTIAL_CONTENT, start, end),
+        None => (StatusCode::OK, 0, u64::MAX),
+    };
+    let known_total = total.is_some();
+    let content_length = (known_total || status == StatusCode::PARTIAL_CONTENT)
+        .then(|| end.saturating_sub(start).saturating_add(1));
+
+    let mut response = if method == Method::HEAD {
+        Response::new(Body::empty())
+    } else {
+        let body_source = Arc::clone(&source);
+        let body = Body::from_stream(futures_util::stream::unfold(
+            (body_source, start, end, known_total),
+            |(source, position, end, known_total)| async move {
+                if known_total && position > end {
+                    return None;
+                }
+                let remaining = if known_total {
+                    end.saturating_sub(position).saturating_add(1)
+                } else {
+                    64 * 1024
+                };
+                let ask = usize::try_from(remaining.min(64 * 1024)).unwrap_or(64 * 1024);
+                match source.read_at(position, ask).await {
+                    Ok(bytes) if bytes.is_empty() => None,
+                    Ok(bytes) => {
+                        let next = position.saturating_add(bytes.len() as u64);
+                        Some((
+                            Ok::<_, std::io::Error>(axum::body::Bytes::from(bytes)),
+                            (source, next, end, known_total),
+                        ))
+                    }
+                    Err(error) => {
+                        warn!(error = %error, "lecture d'un flux progressif en échec");
+                        None
+                    }
+                }
+            },
+        ));
+        Response::new(body)
+    };
+    *response.status_mut() = status;
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_str(mime)
+            .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
+    );
+    headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if let Some(length) = content_length {
+        headers.insert(header::CONTENT_LENGTH, HeaderValue::from(length));
+    }
+    if status == StatusCode::PARTIAL_CONTENT {
+        let total = total.map_or_else(|| "*".to_owned(), |total| total.to_string());
+        if let Ok(value) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total}")) {
+            headers.insert(header::CONTENT_RANGE, value);
+        }
+    }
+    response
+}
+
+/// Lit une plage `bytes=` d'une requête de flux, sans support multi-plages.
+fn parse_progressive_range(value: &HeaderValue, total: Option<u64>) -> Option<ProgressiveRange> {
+    let total = total?;
+    let raw = value.to_str().ok()?.trim();
+    let spec = raw.strip_prefix("bytes=")?;
+    let (first, last) = spec.split_once('-')?;
+    if first.trim().is_empty() {
+        let length: u64 = last.trim().parse().ok()?;
+        if length == 0 || total == 0 {
+            return Some(ProgressiveRange::Unsatisfiable);
+        }
+        return Some(ProgressiveRange::Partial {
+            start: total.saturating_sub(length),
+            end: total - 1,
+        });
+    }
+    let start: u64 = first.trim().parse().ok()?;
+    if start >= total {
+        return Some(ProgressiveRange::Unsatisfiable);
+    }
+    let end = if last.trim().is_empty() {
+        total - 1
+    } else {
+        last.trim().parse::<u64>().ok()?.min(total - 1)
+    };
+    if end < start {
+        return Some(ProgressiveRange::Unsatisfiable);
+    }
+    Some(ProgressiveRange::Partial { start, end })
+}
+
 pub(super) enum MediaCache {
     /// Playback URLs (`/overlay/media/{id}`): never stored.
     NoStore,

@@ -2,6 +2,7 @@
 // lists) and applying the shell's guild list.
 
 import { apiForGuild } from './core/api.js';
+import { fetchAllBoardItems } from './core/board-pagination.js';
 import { readGuildCache, writeGuildCache, invalidateGuildCache, pruneGuildCache } from './core/guild-cache.js';
 import { settingsControlActive, settingsFormDirty } from './core/dom.js';
 import { syncProfileFromDiscord } from './core/profile-sync.js';
@@ -440,11 +441,13 @@ export function loadItems(options = {}) {
 async function loadItemsForGuild(guildId, quiet) {
   const token = requestToken(`items:${guildId}`);
   try {
-    const body = await apiForGuild(guildId, 'GET', '/overlay/media-board/items?limit=200');
+    const items = await fetchAllBoardItems(({ limit, offset }) =>
+      apiForGuild(guildId, 'GET', `/overlay/media-board/items?limit=${limit}&offset=${offset}`),
+    );
     if (!isLatest(token) || guildId !== state.activeGuildId) {
       return;
     }
-    state.items = body.items || [];
+    state.items = items;
     state.itemsLoaded = true;
     state.itemsError = null;
     state.selection = pruneSelection(state.selection, state.items.map((item) => item.id));

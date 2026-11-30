@@ -160,9 +160,53 @@ function seekBar(playing) {
       'aria-valuemin': '0',
       'aria-valuemax': String(Math.max(0, Math.round(clock.duration))),
       'aria-valuenow': String(Math.max(0, Math.round(clock.elapsed))),
-      onClick: (event) => {
-        const ratio = seekRatioFromPointer(event.clientX, event.currentTarget.getBoundingClientRect());
-        seekGuild(null, { positionRatio: ratio });
+      onPointerDown: (event) => {
+        if (event.button !== 0) {
+          return;
+        }
+        event.preventDefault();
+        const slider = event.currentTarget;
+        const fill = slider.querySelector('[data-onair-progress]');
+        onAirDragging = true;
+        if (fill) {
+          fill.classList.add('is-instant');
+        }
+        const update = (clientX) => {
+          const ratio = seekRatioFromPointer(clientX, slider.getBoundingClientRect());
+          if (fill) {
+            fill.style.transform = `scaleX(${ratio})`;
+          }
+          slider.setAttribute(
+            'aria-valuenow',
+            String(Math.round(ratio * Math.max(0, clock.duration))),
+          );
+          return ratio;
+        };
+        const finish = (finishEvent) => {
+          slider.removeEventListener('pointermove', move);
+          slider.removeEventListener('pointerup', finish);
+          slider.removeEventListener('pointercancel', finish);
+          onAirDragging = false;
+          if (fill) {
+            fill.classList.remove('is-instant');
+          }
+          if (finishEvent.type === 'pointercancel') {
+            tickQueueClock();
+            return;
+          }
+          const ratio = seekRatioFromPointer(finishEvent.clientX, slider.getBoundingClientRect());
+          seekGuild(null, { positionRatio: ratio });
+        };
+        const move = (moveEvent) => update(moveEvent.clientX);
+        try {
+          slider.setPointerCapture?.(event.pointerId);
+        } catch {
+          // Synthetic pointer events (tests, automation) have no active pointer.
+        }
+        slider.addEventListener('pointermove', move);
+        slider.addEventListener('pointerup', finish);
+        slider.addEventListener('pointercancel', finish);
+        update(event.clientX);
       },
       onKeyDown: (event) => {
         if (event.key === 'ArrowLeft') {
@@ -171,6 +215,12 @@ function seekBar(playing) {
         } else if (event.key === 'ArrowRight') {
           event.preventDefault();
           seekGuild(null, { deltaSec: forwardSec });
+        } else if (event.key === 'Home') {
+          event.preventDefault();
+          seekGuild(null, { positionRatio: 0 });
+        } else if (event.key === 'End') {
+          event.preventDefault();
+          seekGuild(null, { positionRatio: 1 });
         }
       },
     },
@@ -266,6 +316,7 @@ let resumeReloadPending = false;
 let pauseGuildId = null;
 let lastPaused = null;
 let lastPausedRemaining = null;
+let onAirDragging = false;
 
 function pausedClockElapsed(pause) {
   const playing = state.queue.playing;
@@ -387,10 +438,15 @@ export function tickQueueClock(now = Date.now()) {
   // the same clock here so the shared position stays readable while it plays.
   const onAirFill = document.querySelector('[data-onair-progress]');
   if (onAirFill) {
-    onAirFill.style.transform = `scaleX(${clock.ratio})`;
+    // A paused seek bar must stay frozen: the instant class disables the
+    // interpolation instead of letting the fill drift toward the new value.
+    onAirFill.classList.toggle('is-instant', pause.paused);
+    if (!onAirDragging) {
+      onAirFill.style.transform = `scaleX(${clock.ratio})`;
+    }
   }
   const onAirSlider = document.querySelector('.onair-seekbar');
-  if (onAirSlider) {
+  if (onAirSlider && !onAirDragging) {
     onAirSlider.setAttribute('aria-valuenow', String(Math.max(0, Math.round(clock.elapsed))));
   }
 }

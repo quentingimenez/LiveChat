@@ -63,6 +63,13 @@ test('la barre suit deux lignes et le groupe de droite est centré', () => {
   assert.match(css, /\.onair-side\s*\{[^}]*align-items: center;/);
   assert.doesNotMatch(css, /\.onair-seekbar\s*\{[^}]*flex: 1 0 100%/);
   assert.match(css, /\.onair-seekbar\s*\{[^}]*flex: 1 1 120px/);
+  assert.match(css, /\.onair-seekbar-fill\s*\{[^}]*transition: transform 250ms linear/);
+  assert.match(css, /\.onair-seekbar-fill\.is-instant\s*\{[^}]*transition: none !important/);
+  assert.match(
+    css,
+    /@media \(prefers-reduced-motion: reduce\) \{[\s\S]*?\.onair-seekbar-fill\s*\{[^}]*transition: transform 250ms linear !important/,
+  );
+  assert.match(css, /\.onair-row-top \.badge\s*\{[^}]*height: 18px/);
 });
 
 test('les pas de seek viennent des réglages de l’appareil', () => {
@@ -89,6 +96,27 @@ test('les boutons de déplacement sont des icônes et la pause est entre eux', (
   assert.match(dom, /'seek-back':/);
   assert.match(dom, /'seek-forward':/);
   assert.match(dom, /FILLED = new Set\(\['play', 'stop', 'seek-back', 'seek-forward'\]\)/);
+});
+
+test('la piste se règle au glissement et pas seulement au clic', () => {
+  const queue = read('views/queue.js');
+  const bar = queue.slice(queue.indexOf('function seekBar('), queue.indexOf('async function seekGuild('));
+  assert.match(bar, /onPointerDown: \(event\) =>/);
+  assert.match(bar, /setPointerCapture\?\.\(event\.pointerId\)/);
+  assert.match(bar, /addEventListener\('pointermove', move\)/);
+  assert.match(bar, /addEventListener\('pointerup', finish\)/);
+  assert.match(bar, /pointercancel/);
+  assert.match(bar, /fill\.classList\.add\('is-instant'\)/);
+  assert.match(bar, /fill\.classList\.remove\('is-instant'\)/);
+  assert.doesNotMatch(bar, /onClick: \(event\) => \{\s*const ratio/);
+  assert.match(queue, /let onAirDragging = false/);
+  assert.match(queue, /if \(!onAirDragging\) \{\s*onAirFill\.style\.transform/);
+});
+
+test('le badge de pause ne fait pas grandir la barre', () => {
+  const css = read('styles/queue.css');
+  assert.match(css, /\.onair-row-top \.badge\s*\{[^}]*height: 18px/);
+  assert.match(css, /\.onair-row-top \.badge\s*\{[^}]*line-height: 16px/);
 });
 
 test('le spinner des pas de seek ne prend pas de place dans le flux', () => {

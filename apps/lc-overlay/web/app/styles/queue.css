@@ -261,6 +261,16 @@
   gap: 8px;
 }
 
+/* The pause badge must not make the top row taller than the title: a fixed
+   height keeps the footer identical whether the playback is paused or not. */
+.onair-row-top .badge {
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 9px;
+  font-size: 10px;
+  line-height: 16px;
+}
+
 .onair .btn {
   min-height: 24px;
   height: 24px;
@@ -326,6 +336,22 @@
   background: var(--amber);
   transform-origin: left;
   pointer-events: none;
+  /* The clock ticks every 250 ms; the transition interpolates between ticks
+     instead of jumping, like the queue progress animation. */
+  transition: transform 250ms linear;
+  will-change: transform;
+}
+
+/* The progress bar is essential status, like the queue view's fill, so it
+   keeps its interpolation even when the OS asks for reduced motion. */
+@media (prefers-reduced-motion: reduce) {
+  .onair-seekbar-fill {
+    transition: transform 250ms linear !important;
+  }
+}
+
+.onair-seekbar-fill.is-instant {
+  transition: none !important;
 }
 
 .onair-seekbar:focus-visible {

@@ -9,7 +9,7 @@ import { formatDuration, relativeTime } from '../core/format.js';
 import { historyStatus } from '../core/history-status.js';
 import { invoke } from '../core/ipc.js';
 import { jobMeta, jobOriginLabel, jobOriginTitle, jobTitle } from '../core/job-format.js';
-import { queueClock, queueProgressStyle, resumedPlaying } from '../core/queue-clock.js';
+import { queueClock, resumedPlaying } from '../core/queue-clock.js';
 import { seekRatioFromPointer } from '../core/queue-seek.js';
 import { moveInQueue, moveToQueue, queueJobIds } from '../core/queue-order.js';
 import { can, describeError, state, activeGuild } from '../core/state.js';
@@ -28,6 +28,14 @@ function originBadge(job) {
     return null;
   }
   return h('span', { class: 'badge queue-origin', title: jobOriginTitle(job) || '' }, label);
+}
+
+// La carte « en cours » de la file reste éditoriale : une tuile de type et un
+// titre, sans horloge ni progression. Le transport vit dans la barre à
+// l'antenne, qui est le seul endroit où l'on peut agir sur la lecture.
+function nowIcon(job) {
+  const kind = job.media?.kind || job.kind;
+  return kind === 'video' || kind === 'image' || kind === 'audio' ? kind : 'play';
 }
 
 // First line: the resolved title and its origin. Second line: the author
@@ -339,18 +347,6 @@ function resumeQueueAnimation(frozenElapsed) {
   const now = Date.now();
   const resumed = resumedPlaying(playing, frozenElapsed, now);
   state.queue.playing = resumed;
-  const clock = queueClock(resumed, now);
-  const time = document.querySelector('[data-queue-clock]');
-  if (time) {
-    time.textContent = clock.text;
-  }
-  const bar = document.querySelector('[data-queue-progress]');
-  if (bar) {
-    bar.style.setProperty('--queue-progress-duration', `${clock.duration}s`);
-    bar.style.setProperty('--queue-progress-delay', `${-clock.elapsed}s`);
-    bar.style.animationName = '';
-    bar.style.transform = `scaleX(${clock.ratio})`;
-  }
   return true;
 }
 
@@ -411,8 +407,8 @@ function syncQueuePause() {
   loadQueue({ fresh: true, quiet: true, render: !resumed }).then(reloaded, reloaded);
 }
 
-// Fast tick (250 ms): update only the clock and the progress bar. A full
-// `renderView()` here would close an open history and drop keyboard focus.
+// Fast tick (250 ms): update only the shared on-air clock and seek track. A
+// full `renderView()` here would close an open history and drop keyboard focus.
 export function tickQueueClock(now = Date.now()) {
   if (resumeReloadPending) {
     return;
@@ -423,24 +419,9 @@ export function tickQueueClock(now = Date.now()) {
   }
   const pause = sharedPause();
   const clock = queueClock(playing, now, pause);
-  const time = document.querySelector('[data-queue-clock]');
-  if (time) {
-    time.textContent = clock.text;
-  }
   const onAirTime = document.querySelector('[data-onair-time]');
   if (onAirTime) {
     onAirTime.textContent = onAirTimeText(clock);
-  }
-  const bar = document.querySelector('[data-queue-progress]');
-  if (bar) {
-    // Cutting the animation is what actually freezes the fill: the transform
-    // alone would be overridden by the running compositor animation.
-    if (pause.paused) {
-      bar.style.animationName = 'none';
-    }
-    // Static position only: the CSS animation drives the visible fill, and this
-    // keeps the bar exact when that animation is unavailable.
-    bar.style.transform = `scaleX(${clock.ratio})`;
   }
   // The on-air seek track is a static fill (no compositor animation): follow
   // the same clock here so the shared position stays readable while it plays.
@@ -553,26 +534,24 @@ export function renderQueue() {
   }
   const blocks = [];
   if (playing) {
-    const pause = sharedPause();
-    const clock = queueClock(playing, Date.now(), pause);
     const title = jobTitle(playing);
     blocks.push(
       h(
         'div',
-        { class: 'now', onContextMenu: openStopMenu },
-        // Le nom du média occupe sa propre ligne (deux au maximum) : la ligne
-        // d'origine, d'auteur et d'horloge reste ainsi sur une seule ligne.
-        h('strong', { class: 'now-title', title }, title),
+        { class: 'now now-compact', onContextMenu: openStopMenu },
+        h('span', { class: 'now-art', 'aria-hidden': 'true' }, icon(nowIcon(playing))),
         h(
           'div',
-          { class: 'row now-meta' },
-          originBadge(playing),
-          playing.authorName ? h('span', { class: 'meta now-author' }, `par ${playing.authorName}`) : null,
-          h('span', { class: 'spacer' }),
-          h('span', { class: 'meta queue-time', 'data-queue-clock': '' }, clock.text),
+          { class: 'now-copy' },
+          h('strong', { class: 'now-title', title }, title),
+          h(
+            'div',
+            { class: 'row now-meta' },
+            originBadge(playing),
+            playing.authorName ? h('span', { class: 'meta now-author' }, `par ${playing.authorName}`) : null,
+          ),
         ),
-        jobMeta(playing) ? h('div', { class: 'sub ellipsis' }, jobMeta(playing)) : null,
-        h('div', { class: 'progress' }, h('span', { 'data-queue-progress': '', style: queueProgressStyle(clock, pause.paused) })),
+        h('span', { class: 'badge now-live' }, 'En cours'),
       ),
     );
   }

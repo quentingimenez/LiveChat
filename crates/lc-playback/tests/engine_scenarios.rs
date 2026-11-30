@@ -519,6 +519,7 @@ async fn un_audio_porte_l_image_de_son_element_du_board() {
         artwork_on_overlay: true,
         display_duration_sec: None,
         display_scale_percent: None,
+        start_offset_cs: None,
     };
     h.db.media_board().create(&item).await.unwrap();
 
@@ -571,6 +572,7 @@ async fn une_image_porte_l_echelle_choisie_sur_le_board() {
         artwork_on_overlay: false,
         display_duration_sec: None,
         display_scale_percent: Some(250),
+        start_offset_cs: None,
     };
     h.db.media_board().create(&item).await.unwrap();
 
@@ -629,6 +631,7 @@ async fn une_video_porte_l_echelle_choisie_sur_le_board() {
         artwork_on_overlay: false,
         display_duration_sec: None,
         display_scale_percent: Some(300),
+        start_offset_cs: None,
     };
     h.db.media_board().create(&item).await.unwrap();
 

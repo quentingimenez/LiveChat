@@ -1318,8 +1318,8 @@ export function createMediaDetail(options) {
     };
   }
 
-  function detailColumn(desc) {
-    const node = desc.detailBody ? desc.detailBody() : null;
+  function detailColumn(desc, player) {
+    const node = desc.detailBody ? desc.detailBody(player) : null;
     if (!node) {
       return h('div', { class: 'hp-page-info' });
     }
@@ -2245,7 +2245,7 @@ export function createMediaDetail(options) {
     const top = h('div', { class: 'hp-page-top' }, back, crumb, tools);
 
     const built = buildStage(desc, carriedVisual, carriedPlayer, prefetched);
-    const info = detailColumn(desc);
+    const info = detailColumn(desc, built.player);
     const body = h('div', { class: 'hp-page-grid' }, built.stage, info);
     page.append(top, body);
 
@@ -2362,7 +2362,7 @@ export function createMediaDetail(options) {
       return;
     }
     const current = page._info;
-    const next = detailColumn(desc);
+    const next = detailColumn(desc, page._player);
     if (current && current.parentNode) {
       current.replaceWith(next);
     } else {

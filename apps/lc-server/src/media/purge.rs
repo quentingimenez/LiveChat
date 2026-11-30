@@ -559,6 +559,7 @@ mod tests {
             artwork_on_overlay: false,
             display_duration_sec: None,
             display_scale_percent: None,
+            start_offset_cs: None,
         };
         fixture
             .db
@@ -640,6 +641,7 @@ mod tests {
             artwork_on_overlay: false,
             display_duration_sec: None,
             display_scale_percent: None,
+            start_offset_cs: None,
         };
         fixture
             .db
@@ -743,6 +745,7 @@ mod tests {
             artwork_on_overlay: true,
             display_duration_sec: None,
             display_scale_percent: None,
+            start_offset_cs: None,
         };
         fixture
             .db
@@ -767,6 +770,7 @@ mod tests {
             source: JobSource::Board,
             status: JobStatus::Playing,
             resume_offset_sec: 0,
+            start_offset_cs: None,
             last_playback_state_at: None,
             submission_date: fixture.now,
             execution_date: fixture.now,

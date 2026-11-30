@@ -1168,6 +1168,12 @@ fn adopt_current_job(play: PlayPayload, remaining_ms: u64) -> PlayPayload {
         .clamp(1, play.duration_sec.max(1));
     let elapsed_sec = play.duration_sec.saturating_sub(remaining_sec);
     if let Some(media) = play.media.as_mut() {
+        let elapsed_cs = elapsed_sec.saturating_mul(100);
+        if let Some(base_cs) = media.start_offset_cs {
+            media.start_offset_cs = Some(base_cs.saturating_add(elapsed_cs));
+        } else if let Some(base_sec) = media.start_offset_sec {
+            media.start_offset_cs = Some(base_sec.saturating_mul(100).saturating_add(elapsed_cs));
+        }
         let base = media.start_offset_sec.unwrap_or(0);
         media.start_offset_sec = Some(base.saturating_add(elapsed_sec));
     }
@@ -1820,6 +1826,7 @@ mod tests {
                 duration_sec: Some(10),
                 is_vertical: false,
                 start_offset_sec: None,
+                start_offset_cs: None,
                 artwork_asset_id: None,
                 artwork_url: None,
                 display_scale_percent: None,
@@ -2824,13 +2831,15 @@ mod tests {
         let mut play = play_payload();
         if let Some(media) = play.media.as_mut() {
             media.start_offset_sec = Some(2);
+            media.start_offset_cs = Some(250);
         }
-        // duration 10 s, remaining 4 s -> elapsed 6 s, seek = 2 + 6 = 8 s.
+        // duration 10 s, remaining 4 s -> elapsed 600 cs, seek = 250 + 600 cs.
         let adopted = adopt_current_job(play, 4_000);
         // The countdown shows the 4 s left, not the full 10 s.
         assert_eq!(adopted.duration_sec, 4);
         let media = adopted.media.expect("média conservé");
         assert_eq!(media.start_offset_sec, Some(8));
+        assert_eq!(media.start_offset_cs, Some(850));
         assert_eq!(adopted.job_id, "job-1");
     }
 

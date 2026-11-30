@@ -35,8 +35,8 @@ use crate::media::service::MediaService;
 
 use super::auth::AuthedOverlayClient;
 use super::media_board::{
-    complete_board_item, media_service_failure, replace_board_item_media, IngestionFailure,
-    ItemTitle,
+    complete_board_item_with_offset, media_service_failure, replace_board_item_media,
+    IngestionFailure, ItemTitle,
 };
 use super::media_upload::{upload_service_failure, UploadTempDir};
 
@@ -145,6 +145,17 @@ pub(super) fn spawn_ingestion(
 }
 
 /// Runs one ingestion and publishes its result.
+/// Start offset carried by the submitted link (`?t=27`, `#t=1m30s`, …).
+/// Uploads and cached edits have no URL and therefore no default offset.
+fn source_offset_cs(input: &IngestionInput) -> Option<i64> {
+    match input {
+        IngestionInput::Link { url, .. } => {
+            lc_discord::text::media_start_offset_cs(Some(url), None)
+        }
+        _ => None,
+    }
+}
+
 async fn run_ingestion(
     state: AppState,
     auth: AuthedOverlayClient,
@@ -166,6 +177,8 @@ async fn run_ingestion(
             return;
         }
     };
+
+    let source_offset_cs = source_offset_cs(&input);
 
     let ingested = match input {
         IngestionInput::Link { url, force_refresh } => service
@@ -237,7 +250,7 @@ async fn run_ingestion(
     // The item is dated when it reaches the board, not when it was requested:
     // a long conversion must not land below the media added in the meantime.
     let completed = match (ingested, target) {
-        (Ok(asset), BoardTarget::NewItem) => complete_board_item(
+        (Ok(asset), BoardTarget::NewItem) => complete_board_item_with_offset(
             &state,
             &auth,
             service.db(),
@@ -245,6 +258,7 @@ async fn run_ingestion(
             // An empty title falls back to the asset's source title.
             ItemTitle::Requested(title),
             message,
+            source_offset_cs,
             state.clock.now(),
         )
         .await
@@ -271,6 +285,7 @@ async fn run_ingestion(
             asset,
             message,
             display_duration_sec,
+            source_offset_cs,
             state.clock.now(),
         )
         .await
@@ -327,6 +342,7 @@ async fn complete_play_once(
     asset: MediaAsset,
     message: Option<String>,
     display_duration_sec: Option<i64>,
+    start_offset_cs: Option<i64>,
     now: time::UtcDateTime,
 ) -> Result<PlaybackJob, IngestionFailure> {
     let (author_name, author_image) = play_once_author(auth);
@@ -344,6 +360,8 @@ async fn complete_play_once(
         author_name: author_name.as_deref(),
         author_image: author_image.as_deref(),
         duration_sec,
+        start_offset_cs: start_offset_cs
+            .filter(|centiseconds| *centiseconds > 0 && asset.kind != MediaKind::Image),
         source: JobSource::Overlay,
         source_label: Some("overlay"),
     };
@@ -461,4 +479,32 @@ fn finish_failure(
         &auth.client.id.as_uuid(),
         ServerMessage::MediaIngestion(payload),
     );
+}
+
+#[cfg(test)]
+mod source_offset_tests {
+    use super::*;
+
+    #[test]
+    fn link_offsets_are_read_from_the_url() {
+        let input = IngestionInput::Link {
+            url: "https://youtu.be/_Bmg1f_cS2Y?t=27".to_owned(),
+            force_refresh: false,
+        };
+        assert_eq!(source_offset_cs(&input), Some(2_700));
+
+        let input = IngestionInput::Link {
+            url: "https://vimeo.com/76979871#t=1m30s".to_owned(),
+            force_refresh: true,
+        };
+        assert_eq!(source_offset_cs(&input), Some(9_000));
+    }
+
+    #[test]
+    fn uploads_and_cached_edits_have_no_default_offset() {
+        let cached = IngestionInput::Cached {
+            source_hash: "upload:sha256:abc".to_owned(),
+        };
+        assert_eq!(source_offset_cs(&cached), None);
+    }
 }

@@ -236,6 +236,7 @@ impl Harness {
             artwork_on_overlay: false,
             display_duration_sec: None,
             display_scale_percent: None,
+            start_offset_cs: None,
         };
         self.db.media_board().create(&item).await.unwrap();
         item
@@ -696,6 +697,83 @@ async fn play_once_link_creates_a_job_and_no_board_item() {
     assert_eq!(payload.created, Some(false));
     assert!(payload.item_id.is_none());
     assert_eq!(payload.job_id.as_deref(), Some(job_id.as_str()));
+}
+
+/// Un ajout au board par lien reprend l'offset de l'URL (`?t=3`) sur l'item.
+#[tokio::test]
+async fn link_add_stores_the_url_start_offset() {
+    let harness = Harness::new().await;
+    let client = harness
+        .insert_client(OverlaySessionMode::Normal, TOKEN, &guild())
+        .await;
+    let url = "https://93.184.215.14/board-offset.mp4?t=3";
+    harness.insert_cached_video(url).await;
+
+    let (status, body) = send_json(
+        &harness.app,
+        request(
+            Method::POST,
+            "/overlay/media-board/items",
+            Some(TOKEN),
+            Some(&json!({ "url": url })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let ingestion_id = body["ingestionId"].as_str().unwrap().to_owned();
+    let entry = wait_ingestion(&harness.state, client.id.as_uuid(), &ingestion_id).await;
+    assert_eq!(entry.status, IngestionStatus::Ready, "{entry:?}");
+    let item_id = entry.item_id.expect("item de board");
+
+    let item = harness
+        .db
+        .media_board()
+        .get(item_id.parse().unwrap())
+        .await
+        .unwrap()
+        .expect("item persisté");
+    assert_eq!(item.start_offset_cs, Some(300));
+}
+
+/// « Jouer une fois » par lien reprend l'offset de l'URL sur le job.
+#[tokio::test]
+async fn play_once_link_starts_at_the_url_offset() {
+    let harness = Harness::new().await;
+    let client = harness
+        .insert_client(OverlaySessionMode::Normal, TOKEN, &guild())
+        .await;
+    let url = "https://93.184.215.14/play-once-offset.mp4?t=3";
+    harness.insert_cached_video(url).await;
+
+    let (status, body) = send_json(
+        &harness.app,
+        request(
+            Method::POST,
+            "/overlay/media-board/items",
+            Some(TOKEN),
+            Some(&json!({ "url": url, "playOnce": true })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let ingestion_id = body["ingestionId"].as_str().unwrap().to_owned();
+    let entry = wait_ingestion(&harness.state, client.id.as_uuid(), &ingestion_id).await;
+    assert_eq!(entry.status, IngestionStatus::Ready, "{entry:?}");
+    let job_id = entry.job_id.expect("job de lecture");
+
+    let pending = harness
+        .db
+        .playback_jobs()
+        .list_pending_by_guild(&guild())
+        .await
+        .unwrap();
+    let job = pending
+        .iter()
+        .find(|job| job.id.to_canonical() == job_id)
+        .expect("job persisté");
+    assert_eq!(job.start_offset_cs, Some(300));
+    assert_eq!(job.resume_offset_sec, 3);
+    assert_eq!(job.duration_sec, 20);
 }
 
 /// « Jouer une fois » d'une image : le temps d'affichage demandé porte la durée

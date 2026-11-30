@@ -847,6 +847,11 @@ pub struct MediaPayload {
     pub is_vertical: bool,
     /// Offset de reprise dans l'asset (`null` si début).
     pub start_offset_sec: Option<u64>,
+    /// Offset de départ précis en centièmes de seconde (board audio/vidéo).
+    /// Il prime sur `start_offset_sec` pour le seek du client ; `None` garde
+    /// l'offset en secondes entières.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_offset_cs: Option<u64>,
     /// Picture shown while an audio plays (board item with « show on
     /// overlays » ticked); absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -858,6 +863,14 @@ pub struct MediaPayload {
     /// natural size). Other kinds never carry it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_scale_percent: Option<i64>,
+}
+
+/// Formate un offset en secondes avec au plus deux décimales, sans zéros
+/// inutiles (`5` pour 5, `1.2` pour 1.2, `1.23` pour 1.23).
+#[must_use]
+pub fn format_offset_seconds(seconds: f64) -> String {
+    let centiseconds = (seconds.max(0.0) * 100.0).round();
+    format!("{}", centiseconds / 100.0)
 }
 
 /// Texte affiché par un job `play`.

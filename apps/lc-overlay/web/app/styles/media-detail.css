@@ -1129,6 +1129,54 @@ h2.hp-page-title,
   width: 120px;
 }
 
+/* Start offset of an audio/video: the live field, the stored departure written
+   next to it, and compact icon actions, all on one line. */
+.hp-page-facts .hp-offset {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.hp-page-facts .hp-offset .start-offset {
+  width: 64px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  appearance: textfield;
+  -moz-appearance: textfield;
+}
+
+.hp-page-facts .hp-offset .start-offset::-webkit-inner-spin-button,
+.hp-page-facts .hp-offset .start-offset::-webkit-outer-spin-button {
+  display: none;
+}
+
+.hp-page-facts .hp-offset-stored {
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.hp-page-facts .hp-offset-stored::before {
+  content: '→';
+  margin-right: 3px;
+  color: var(--text-faint);
+}
+
+.hp-page-facts .hp-offset-actions {
+  display: flex;
+  flex-wrap: nowrap;
+  gap: 2px;
+}
+
+.hp-page-facts .hp-offset-action {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+}
+
 .hp-page-source {
   display: block;
   max-width: 100%;

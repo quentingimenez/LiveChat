@@ -208,6 +208,15 @@ async fn copy_artwork(db: &Db, source: &MediaBoardItem, copy: &MediaBoardItem, a
             tracing::warn!(error = %db_error, "display scale of an imported item not copied");
         }
     }
+    if source.start_offset_cs.is_some() {
+        if let Err(db_error) = db
+            .media_board()
+            .set_start_offset(copy.id, source.start_offset_cs)
+            .await
+        {
+            tracing::warn!(error = %db_error, "start offset of an imported item not copied");
+        }
+    }
 }
 
 /// Validates and deduplicates the ids, keeping their order.

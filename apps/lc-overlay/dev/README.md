@@ -129,6 +129,12 @@ off();
 board complète s'affiche dans un navigateur ordinaire, sans serveur ni WebView2.
 Le mock ne contacte aucun réseau et ne persiste rien.
 
+Pour lire les vrais médias de `dev/fixtures/`, servir le dossier avec
+`node apps/lc-overlay/dev/serve.mjs` puis ouvrir
+`http://127.0.0.1:8765/dev/board-mock.html?media`. Ce serveur répond aux
+requêtes `Range` (`206`) ; `python -m http.server` ne les gère pas et la barre
+de lecture du détail ne peut alors ni avancer ni reculer dans le média.
+
 Options de l'URL :
 
 | Option | Effet |

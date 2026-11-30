@@ -799,6 +799,7 @@ mod session_mode_tests {
             artwork_on_overlay: false,
             display_duration_sec: None,
             display_scale_percent: None,
+            start_offset_cs: None,
         };
         db.media_board().create(&item).await.unwrap();
         item

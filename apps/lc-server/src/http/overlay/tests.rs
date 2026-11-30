@@ -263,6 +263,7 @@ async fn insert_playback_job(db: &Db, guild_id: &GuildId, asset_id: MediaAssetId
         source: lc_domain::enums::JobSource::Board,
         status: JobStatus::Pending,
         resume_offset_sec: 0,
+        start_offset_cs: None,
         last_playback_state_at: None,
         submission_date: now,
         execution_date: now,
@@ -299,6 +300,7 @@ async fn insert_item(
         artwork_on_overlay: false,
         display_duration_sec: None,
         display_scale_percent: None,
+        start_offset_cs: None,
     };
     db.media_board()
         .create(&item)
@@ -330,6 +332,7 @@ async fn insert_item_by(
         artwork_on_overlay: false,
         display_duration_sec: None,
         display_scale_percent: None,
+        start_offset_cs: None,
     };
     db.media_board()
         .create(&item)
@@ -2754,4 +2757,139 @@ async fn media_board_patch_rejects_bad_display_scale() {
         assert_eq!(body_json(&bytes)["item"]["displayScalePercent"], 200);
         assert_eq!(listed_display_scale(&app).await, json!(200));
     }
+}
+
+async fn listed_start_offset(app: &axum::Router) -> Value {
+    let (status, _, bytes) = send(
+        app,
+        request(
+            Method::GET,
+            "/overlay/media-board/items",
+            Some(BEARER_TOKEN),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    body_json(&bytes)["items"][0]["startOffsetSec"].clone()
+}
+
+#[tokio::test]
+async fn media_board_patch_sets_and_clears_start_offset() {
+    let dir = TempDir::new().expect("tempdir");
+    let (app, _db, uri) = display_duration_fixture(dir.path(), MediaKind::Video).await;
+    assert_eq!(listed_start_offset(&app).await, Value::Null);
+
+    let (status, _, bytes) = send(
+        &app,
+        request(
+            Method::PATCH,
+            &uri,
+            Some(BEARER_TOKEN),
+            Some(&json!({"startOffsetSec": 12})),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body_json(&bytes)["item"]["startOffsetSec"], 12);
+    assert_eq!(listed_start_offset(&app).await, json!(12));
+
+    // Zero is a stored offset, distinct from no offset at all.
+    let (status, _, bytes) = send(
+        &app,
+        request(
+            Method::PATCH,
+            &uri,
+            Some(BEARER_TOKEN),
+            Some(&json!({"startOffsetSec": 0})),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body_json(&bytes)["item"]["startOffsetSec"], 0);
+    assert_eq!(listed_start_offset(&app).await, json!(0));
+
+    let (status, _, _) = send(
+        &app,
+        request(
+            Method::PATCH,
+            &uri,
+            Some(BEARER_TOKEN),
+            Some(&json!({"startOffsetSec": null})),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(listed_start_offset(&app).await, Value::Null);
+}
+
+#[tokio::test]
+async fn media_board_patch_rejects_bad_start_offset() {
+    let dir = TempDir::new().expect("tempdir");
+    let (app, _db, uri) = display_duration_fixture(dir.path(), MediaKind::Video).await;
+    // The fixture asset lasts 30 s: 30 and beyond are past its end.
+    for bad in [json!("12"), json!(-1), json!(30), json!(31)] {
+        let (status, _, bytes) = send(
+            &app,
+            request(
+                Method::PATCH,
+                &uri,
+                Some(BEARER_TOKEN),
+                Some(&json!({"startOffsetSec": bad})),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+        assert_eq!(body_json(&bytes)["error"], "invalid_payload");
+    }
+    assert_eq!(listed_start_offset(&app).await, Value::Null);
+
+    // Fractions are kept at the centisecond, not floored to the second.
+    let (status, _, bytes) = send(
+        &app,
+        request(
+            Method::PATCH,
+            &uri,
+            Some(BEARER_TOKEN),
+            Some(&json!({"startOffsetSec": 12.34})),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body_json(&bytes)["item"]["startOffsetSec"], json!(12.34));
+    assert_eq!(listed_start_offset(&app).await, json!(12.34));
+
+    // A picture starts at its first frame: it has no start offset.
+    let image_dir = TempDir::new().expect("tempdir");
+    let (app, _db, uri) = display_duration_fixture(image_dir.path(), MediaKind::Image).await;
+    let (status, _, bytes) = send(
+        &app,
+        request(
+            Method::PATCH,
+            &uri,
+            Some(BEARER_TOKEN),
+            Some(&json!({"startOffsetSec": 0})),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(&bytes)["error"], "invalid_payload");
+    assert_eq!(listed_start_offset(&app).await, Value::Null);
+
+    // A sound takes one like a video.
+    let audio_dir = TempDir::new().expect("tempdir");
+    let (app, _db, uri) = display_duration_fixture(audio_dir.path(), MediaKind::Audio).await;
+    let (status, _, bytes) = send(
+        &app,
+        request(
+            Method::PATCH,
+            &uri,
+            Some(BEARER_TOKEN),
+            Some(&json!({"startOffsetSec": 5})),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body_json(&bytes)["item"]["startOffsetSec"], 5);
+    assert_eq!(listed_start_offset(&app).await, json!(5));
 }

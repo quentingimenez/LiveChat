@@ -490,6 +490,10 @@ async fn handle_media_add(
         display_duration_sec: submission
             .duration_sec
             .filter(|_| asset.kind == MediaKind::Image),
+        start_offset_cs: crate::text::media_start_offset_cs(
+            submission.url.as_deref(),
+            submission.media.as_deref(),
+        ),
     };
     match ctx.media_board().add_to_board(request).await {
         Ok(created) => {

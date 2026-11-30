@@ -79,6 +79,7 @@ pub(super) async fn seed_item(
         artwork_on_overlay: false,
         display_duration_sec: None,
         display_scale_percent: None,
+        start_offset_cs: None,
     };
     harness.db.media_board().create(&item).await.unwrap();
     item
@@ -102,6 +103,7 @@ fn playback_job(
         source: lc_domain::enums::JobSource::Board,
         status,
         resume_offset_sec: 0,
+        start_offset_cs: None,
         last_playback_state_at: None,
         submission_date: fixed_now(),
         execution_date: fixed_now(),

@@ -444,6 +444,7 @@ async fn seed_job(
         source: JobSource::Board,
         status,
         resume_offset_sec: 0,
+        start_offset_cs: None,
         last_playback_state_at: None,
         submission_date: now(),
         execution_date: now(),
@@ -483,6 +484,7 @@ async fn seed_ready_board_item(
         artwork_on_overlay: false,
         display_duration_sec: None,
         display_scale_percent: None,
+        start_offset_cs: None,
     };
     let id = item.id;
     db.media_board()
@@ -831,6 +833,7 @@ async fn dispatched_play_carries_a_verifiable_signature() {
         source: JobSource::Board,
         status: JobStatus::Pending,
         resume_offset_sec: 0,
+        start_offset_cs: None,
         last_playback_state_at: None,
         submission_date: now,
         execution_date: now,
@@ -942,6 +945,7 @@ async fn play_during_runtime_init_is_signed_and_never_fails_the_job() {
             duration_sec: Some(12),
             is_vertical: false,
             start_offset_sec: None,
+            start_offset_cs: None,
             artwork_asset_id: None,
             artwork_url: None,
             display_scale_percent: None,
@@ -2166,6 +2170,7 @@ fn signed_play_uses_the_adaptive_media_ttl() {
             duration_sec: Some(600),
             is_vertical: false,
             start_offset_sec: Some(12),
+            start_offset_cs: None,
             artwork_asset_id: None,
             artwork_url: None,
             display_scale_percent: None,
@@ -2212,6 +2217,7 @@ fn signed_play_signs_the_audio_picture_with_the_media_expiry() {
             duration_sec: Some(30),
             is_vertical: false,
             start_offset_sec: None,
+            start_offset_cs: None,
             artwork_asset_id: Some("picture-1".to_owned()),
             artwork_url: None,
             display_scale_percent: None,
@@ -2820,6 +2826,7 @@ fn text_only_job(guild_id: &GuildId, status: JobStatus) -> PlaybackJob {
         source: JobSource::Board,
         status,
         resume_offset_sec: 0,
+        start_offset_cs: None,
         last_playback_state_at: None,
         submission_date: now(),
         execution_date: now(),
@@ -3149,6 +3156,7 @@ async fn dispatch_failure_emits_non_fatal_error_frame() {
         source: JobSource::Board,
         status: JobStatus::Pending,
         resume_offset_sec: 0,
+        start_offset_cs: None,
         last_playback_state_at: None,
         submission_date: now,
         execution_date: now,
@@ -3315,6 +3323,51 @@ async fn board_video_trigger_ignores_stored_duration() {
         .await
         .expect("durée restante");
     assert_eq!(played_duration(server.addr, item_id).await, json!(20));
+}
+
+#[tokio::test]
+async fn board_video_trigger_starts_at_its_offset() {
+    let server = start_server().await;
+    let guild = seed_guild(&server.db).await;
+    seed_overlay_client(&server.db, &guild, TOKEN, OverlaySessionMode::Normal).await;
+    let asset_id = seed_media_asset(&server.db, 20).await;
+    let item_id = seed_ready_board_item(&server.db, &guild, asset_id).await;
+    server
+        .db
+        .media_board()
+        .set_start_offset(item_id, Some(550))
+        .await
+        .expect("offset");
+    let play = played_payload(server.addr, item_id).await;
+    assert_eq!(play["durationSec"], 15);
+    assert_eq!(play["media"]["startOffsetSec"], 5);
+    assert_eq!(play["media"]["startOffsetCs"], 550);
+    assert!(play["media"]["url"]
+        .as_str()
+        .expect("url")
+        .contains("&startOffsetSec=5.5#t=5.5"));
+}
+
+#[tokio::test]
+async fn board_image_trigger_ignores_a_stale_offset() {
+    let server = start_server().await;
+    let guild = seed_guild(&server.db).await;
+    seed_overlay_client(&server.db, &guild, TOKEN, OverlaySessionMode::Normal).await;
+    let asset_id = seed_media_asset(&server.db, 120).await;
+    make_image(&server.db, asset_id).await;
+    let item_id = seed_ready_board_item(&server.db, &guild, asset_id).await;
+    // Left over from the video the item used to show: a picture has no offset.
+    sqlx::query("UPDATE media_board_items SET start_offset_cs = 500 WHERE id = ?")
+        .bind(item_id.to_canonical())
+        .execute(server.db.pool())
+        .await
+        .expect("offset restant");
+    let play = played_payload(server.addr, item_id).await;
+    assert_eq!(play["media"]["startOffsetSec"], Value::Null);
+    assert!(!play["media"]["url"]
+        .as_str()
+        .expect("url")
+        .contains("startOffsetSec"));
 }
 
 #[tokio::test]

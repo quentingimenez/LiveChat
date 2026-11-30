@@ -915,6 +915,7 @@ async fn insert_imported_item(
         artwork_on_overlay: false,
         display_duration_sec: None,
         display_scale_percent: None,
+        start_offset_cs: None,
     };
     db.media_board().create(&item).await.unwrap();
     (asset, item)
@@ -1031,6 +1032,7 @@ async fn upload_with_replace_item_id_replaces_the_media_of_the_item() {
                 artwork_on_overlay: None,
                 display_duration_sec: None,
                 display_scale_percent: None,
+                start_offset_cs: None,
             },
         )
         .await
@@ -1169,6 +1171,7 @@ async fn replacement_upload_is_refused_for_another_kind_or_a_media_already_on_th
         artwork_on_overlay: false,
         display_duration_sec: None,
         display_scale_percent: None,
+        start_offset_cs: None,
     };
     db.media_board().create(&video_item).await.unwrap();
     let description = json!({"filename": "c.png", "replaceItemId": video_item.id.to_canonical()});
@@ -1383,6 +1386,7 @@ async fn insert_board_item_for(db: &Db, guild_id: &GuildId, asset_id: MediaAsset
         artwork_on_overlay: false,
         display_duration_sec: None,
         display_scale_percent: None,
+        start_offset_cs: None,
     };
     db.media_board().create(&item).await.unwrap();
 }

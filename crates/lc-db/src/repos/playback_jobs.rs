@@ -33,6 +33,7 @@ struct PlaybackJobRow {
     source: String,
     status: String,
     resume_offset_sec: i64,
+    start_offset_cs: Option<i64>,
     last_playback_state_at: Option<i64>,
     submission_date: i64,
     execution_date: i64,
@@ -60,6 +61,7 @@ impl PlaybackJobRow {
             source: decode(TABLE, "source", &self.source, JobSource::from_db_str)?,
             status: decode(TABLE, "status", &self.status, JobStatus::from_db_str)?,
             resume_offset_sec: self.resume_offset_sec,
+            start_offset_cs: self.start_offset_cs,
             last_playback_state_at: from_opt_ms(
                 TABLE,
                 "last_playback_state_at",
@@ -102,10 +104,10 @@ impl PlaybackJobsRepository {
         sqlx::query(
             "INSERT INTO playback_jobs ( \
                 id, guild_id, media_asset_id, text, show_text, author_name, author_image, \
-                duration_sec, source, status, resume_offset_sec, last_playback_state_at, \
-                submission_date, execution_date, scheduled_at, started_at, finished_at, \
-                queue_position \
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                duration_sec, source, status, resume_offset_sec, start_offset_cs, \
+                last_playback_state_at, submission_date, execution_date, scheduled_at, \
+                started_at, finished_at, queue_position \
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(job.id.to_canonical())
         .bind(job.guild_id.as_str())
@@ -118,6 +120,7 @@ impl PlaybackJobsRepository {
         .bind(job.source.as_db_str())
         .bind(job.status.as_db_str())
         .bind(job.resume_offset_sec)
+        .bind(job.start_offset_cs)
         .bind(to_opt_ms(job.last_playback_state_at))
         .bind(to_ms(job.submission_date))
         .bind(to_ms(job.execution_date))

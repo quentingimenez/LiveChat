@@ -258,9 +258,9 @@
   font-weight: 600;
 }
 
-/* Shared seek: two compact skip buttons and a second-row track. The track is
-   the whole on-air row's width so a click maps to the played position without
-   competing with the title and the stop controls. */
+/* Shared seek: time, skip buttons and the track share the on-air row. The
+   track takes the free width up to the pending count, so a click still maps to
+   the played position without crossing the rest of the controls. */
 .onair .onair-seek {
   padding: 2px 8px;
   font-variant-numeric: tabular-nums;
@@ -268,7 +268,8 @@
 
 .onair-seekbar {
   position: relative;
-  flex: 1 0 100%;
+  flex: 1 1 120px;
+  min-width: 80px;
   /* A 10px hit area around a 4px track: thin, still easy to click. */
   height: 10px;
   margin: 0;

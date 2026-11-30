@@ -4,7 +4,8 @@
 // ni position négative.
 //
 // Le test vérifie aussi la structure de la barre (temps + pas dynamiques à
-// gauche) et le spinner hors flux, qui ne doit pas décaler les contrôles.
+// gauche, piste sur la même ligne jusqu’au compteur d’attente) et le spinner
+// hors flux, qui ne doit pas décaler les contrôles.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -34,17 +35,25 @@ test('une piste sans largeur ou un pointeur inconnu visent le début', () => {
   assert.equal(seekRatioFromPointer(Number.NaN, track), 0);
 });
 
-test('le temps et les pas de seek sont à gauche de la barre', () => {
+test('le temps, les pas de seek et la barre partagent la ligne', () => {
   const queue = read('views/queue.js');
   const children = queue.slice(queue.indexOf('const children = ['), queue.indexOf('bar.replaceChildren'));
   const time = children.indexOf("'data-onair-time'");
   const buttons = children.indexOf('...seekButtons()');
   const pulse = children.indexOf("class: 'pulse'");
-  assert.ok(time >= 0, 'temps actuel / restant absent');
+  const track = children.indexOf('seekBar(playing)');
+  const pending = children.indexOf('state.queue.pending.length');
+  assert.ok(time >= 0, 'temps actuel / total absent');
   assert.ok(buttons > time, 'les boutons doivent suivre le temps');
   assert.ok(pulse > buttons, 'le titre et son pulse viennent après les contrôles');
+  assert.ok(track > pulse, 'la barre suit le titre, sur la même ligne');
+  assert.ok(pending > track, 'la barre doit s’arrêter avant le texte des médias en attente');
   assert.match(queue, /function onAirTimeText\(clock\)/);
-  assert.match(queue, /formatDuration\(elapsed\) \|\| '0:00'/);
+  assert.match(queue, /Temps actuel \/ temps total/);
+  assert.doesNotMatch(queue, /Temps actuel \/ temps restant/);
+  assert.match(queue, /formatDuration\(total\) \|\| '0:00'/);
+  assert.doesNotMatch(read('styles/queue.css'), /\.onair-seekbar\s*\{[^}]*flex: 1 0 100%/);
+  assert.match(read('styles/queue.css'), /\.onair-seekbar\s*\{[^}]*flex: 1 1 120px/);
 });
 
 test('les pas de seek viennent des réglages de l’appareil', () => {

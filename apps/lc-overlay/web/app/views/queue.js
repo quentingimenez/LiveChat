@@ -144,12 +144,12 @@ function seekButtons() {
   ];
 }
 
-// Current / remaining, e.g. "0:12 / 0:18". `formatDuration` returns null at
-// zero, so the start of a job still reads 0:00.
+// Current / total, e.g. "0:12 / 0:30". `formatDuration` returns null at zero,
+// so the start of a job still reads 0:00.
 function onAirTimeText(clock) {
   const elapsed = Math.max(0, Math.round(clock.elapsed));
-  const remaining = Math.max(0, Math.round(clock.duration - clock.elapsed));
-  return `${formatDuration(elapsed) || '0:00'} / ${formatDuration(remaining) || '0:00'}`;
+  const total = Math.max(0, Math.round(clock.duration));
+  return `${formatDuration(elapsed) || '0:00'} / ${formatDuration(total) || '0:00'}`;
 }
 
 function seekBar(playing) {
@@ -848,7 +848,7 @@ export function renderOnAir() {
   const children = [
     h(
       'span',
-      { class: 'onair-time', 'data-onair-time': '', title: 'Temps actuel / temps restant' },
+      { class: 'onair-time', 'data-onair-time': '', title: 'Temps actuel / temps total' },
       onAirTimeText(clock),
     ),
     ...seekButtons(),
@@ -856,7 +856,7 @@ export function renderOnAir() {
     h('span', { class: 'title ellipsis', title: jobTitle(playing) }, jobTitle(playing)),
     paused ? h('span', { class: 'badge is-off' }, 'En pause') : null,
     playing.authorName ? h('span', { class: 'meta onair-author' }, `par ${playing.authorName}`) : null,
-    h('span', { class: 'spacer' }),
+    seekBar(playing),
     state.queue.pending.length
       ? h(
           'span',
@@ -866,7 +866,6 @@ export function renderOnAir() {
       : null,
     pauseButton(),
     ...stopButtons(),
-    seekBar(playing),
   ];
   bar.replaceChildren(...children.filter(Boolean));
 }

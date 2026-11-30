@@ -4,6 +4,19 @@
 
 import { formatDuration } from './format.js';
 
+// The queue payload carries the played duration exactly, in centiseconds
+// (`durationCs`, an integer), alongside the rounded `durationSec` a historical
+// server sends alone. Same priority as the overlay renderer: the exact value
+// wins when it is a positive integer, `durationSec` is the fallback.
+export function queueDurationSec(playing) {
+  const durationCs = playing && playing.durationCs;
+  if (Number.isInteger(durationCs) && durationCs > 0) {
+    return durationCs / 100;
+  }
+  const durationSec = Number(playing && playing.durationSec);
+  return Number.isFinite(durationSec) && durationSec > 0 ? durationSec : 0;
+}
+
 // `pause` is the shared pause snapshot: `{ paused, remainingMs }`. While it is
 // active the server froze playback on every overlay and `startedAt` still
 // points at the original start, so a wall-clock reading would keep advancing.
@@ -12,7 +25,7 @@ import { formatDuration } from './format.js';
 export function queueClock(playing, now = Date.now(), pause = null) {
   const started = playing && playing.startedAt ? new Date(playing.startedAt).getTime() : null;
   const anchored = Number.isFinite(started);
-  const duration = Number(playing && playing.durationSec) || 0;
+  const duration = queueDurationSec(playing);
   const paused = Boolean(pause && pause.paused);
   const remainingMs = pause && pause.remainingMs;
   let elapsed;
@@ -33,6 +46,23 @@ export function queueClock(playing, now = Date.now(), pause = null) {
     duration,
     anchored,
   };
+}
+
+// Margin after the media end before the queue is read again, so the server
+// has finished releasing the job (see `scheduleQueueEndRefresh`).
+export const QUEUE_END_REFRESH_MARGIN_MS = 1500;
+
+// End-of-media timing for the automatic queue refresh. The refresh and the
+// countdown resolve the duration the same way: `durationCs` when the server
+// sends it, `durationSec` otherwise.
+export function queueEndTiming(playing, now = Date.now()) {
+  const started = playing && playing.startedAt ? new Date(playing.startedAt).getTime() : NaN;
+  const duration = queueDurationSec(playing);
+  if (!Number.isFinite(started) || duration <= 0) {
+    return null;
+  }
+  const endAtMs = started + duration * 1000;
+  return { endAtMs, remainingMs: endAtMs - now };
 }
 
 // On resume the server shifts `startedAt` by the paused time, but the board

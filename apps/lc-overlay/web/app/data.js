@@ -7,6 +7,7 @@ import { settingsControlActive, settingsFormDirty } from './core/dom.js';
 import { syncProfileFromDiscord } from './core/profile-sync.js';
 import { pruneSelection } from './core/selection.js';
 import { mediaRefreshDelay } from './core/format.js';
+import { QUEUE_END_REFRESH_MARGIN_MS, queueEndTiming } from './core/queue-clock.js';
 import { invoke } from './core/ipc.js';
 import { dedupe, isLatest, requestToken } from './core/query.js';
 import { activeGuild, can, canAdmin, state } from './core/state.js';
@@ -523,18 +524,14 @@ let overdueReads = 0;
 function scheduleQueueEndRefresh() {
   clearQueueEndTimer();
   const playing = state.queue.playing;
-  // Nothing playing: no end-of-media refresh to schedule.
-  if (!playing) {
+  // Nothing playing, or no duration to count from: no end-of-media refresh.
+  const timing = queueEndTiming(playing);
+  if (timing === null) {
     return;
   }
-  const started = playing.startedAt ? new Date(playing.startedAt).getTime() : NaN;
-  if (!Number.isFinite(started) || !(playing.durationSec > 0)) {
-    return;
-  }
-  const remaining = started + playing.durationSec * 1000 - Date.now();
   let delay;
-  if (remaining > 0) {
-    delay = remaining + 1500;
+  if (timing.remainingMs > 0) {
+    delay = timing.remainingMs + QUEUE_END_REFRESH_MARGIN_MS;
   } else {
     if (overdueJobId !== playing.id) {
       overdueJobId = playing.id;

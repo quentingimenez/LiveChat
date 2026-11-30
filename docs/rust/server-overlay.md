@@ -426,7 +426,10 @@ lecture commence à cet offset, le média n'est jamais découpé et le lecteur d
 board reste intact. Le stockage est un **entier de centièmes** (`start_offset_cs`,
 migration 0025) ; l'API expose des secondes décimales au centième près
 (`12.34`), et le payload ajoute `startOffsetCs` (centièmes) en plus de
-`startOffsetSec` (entier de compatibilité).
+`startOffsetSec` (entier de compatibilité). La durée jouée suit la même règle :
+le payload `play` ajoute `durationCs` (centièmes, optionnel) en plus de
+`durationSec`, qui reste son plafond `ceil(durationCs / 100)` ; un serveur qui
+ne connaît pas la durée exacte n'émet que `durationSec`.
 
 `mediaUrl` est une URL **absolue** construite sur l'origine de `API_URL` pour le
 client demandeur : `exp = now + 3600 s`, `mediaUrlExpiresAt = exp * 1000`.

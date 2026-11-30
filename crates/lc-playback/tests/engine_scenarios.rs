@@ -695,6 +695,128 @@ async fn a_video_plays_for_the_duration_it_is_given() {
     assert_eq!(dispatch_video(1, 10).await.0, 10);
 }
 
+/// Un job à durée exacte (centièmes) publie cette durée et pose un verrou de
+/// guilde calculé dessus : 250 cs = 2 500 ms, plus 250 ms de padding.
+#[tokio::test]
+async fn le_dispatch_en_centiemes_publie_et_verrouille_la_duree_exacte() {
+    let h = harness(1).await;
+    let guild = h.guild_id.clone();
+    let mut job = sample_job(guild.clone(), h.clock.now());
+    job.duration_cs = Some(250);
+    h.engine.enqueue(&job).await.unwrap();
+
+    let play = &h.sink.play_calls()[0];
+    assert_eq!(play.duration_cs, Some(250));
+    assert_eq!(play.duration_sec, 3, "2,5 s s'arrondissent à 3 s");
+
+    let stored = h.stored_job(job.id).await;
+    assert_eq!(stored.duration_cs, Some(250));
+    assert_eq!(stored.duration_sec, 3);
+
+    let busy = h.db.guilds().get(&guild).await.unwrap().unwrap();
+    assert_eq!(
+        datetime_to_ms(busy.busy_until.unwrap()),
+        NOW_MS + 2_500 + 250,
+        "busy_until doit couvrir la durée exacte plus le padding, pas 3 s"
+    );
+}
+
+/// Le watchdog libère le job à sa durée exacte : 2 500 ms de lecture, 250 ms de
+/// padding puis 10 s de grâce.
+#[tokio::test]
+async fn le_watchdog_libere_a_la_duree_exacte_en_centiemes() {
+    let h = harness(1).await;
+    let guild = h.guild_id.clone();
+    let mut job = sample_job(guild.clone(), h.clock.now());
+    job.duration_cs = Some(250);
+    h.engine.enqueue(&job).await.unwrap();
+
+    h.advance(2_500 + 250 + 10_000 - 1);
+    assert_eq!(h.engine.tick().await.unwrap().processed_guilds, 1);
+    assert_eq!(
+        h.stored_job(job.id).await.status,
+        JobStatus::Playing,
+        "la grâce de libération court encore d'une milliseconde"
+    );
+
+    h.advance(1);
+    assert_eq!(h.engine.tick().await.unwrap().processed_guilds, 1);
+    assert_eq!(
+        h.stored_job(job.id).await.status,
+        JobStatus::Done,
+        "le watchdog doit utiliser 2,5 s, pas l'arrondi de 3 s"
+    );
+}
+
+/// Le seek et le temps restant utilisent aussi les centièmes : la fenêtre du
+/// job fait 2 500 ms, pas 3 000 ms (il doit rester une seconde à jouer).
+#[tokio::test]
+async fn le_seek_et_le_restant_utilisent_les_centiemes() {
+    let h = harness(1).await;
+    let guild = h.guild_id.clone();
+    let asset = sample_media_asset(h.clock.now());
+    h.db.media_assets().insert(&asset).await.unwrap();
+    let mut job = sample_media_job(guild.clone(), h.clock.now(), asset.id, 3);
+    job.duration_cs = Some(250);
+    h.engine.enqueue(&job).await.unwrap();
+
+    h.advance(1_000);
+    let current = h.engine.current_job(&guild).await.unwrap().unwrap();
+    assert_eq!(current.remaining_ms, 1_500);
+
+    let SeekResult::Seeked(seeked) = h
+        .engine
+        .seek(&guild, SeekTarget::DeltaSec(1.0))
+        .await
+        .unwrap()
+    else {
+        panic!("le seek doit déplacer le job en cours");
+    };
+    assert_eq!(
+        seeked.position_ms, 1_500,
+        "la cible est bornée à 2 500 ms moins la seconde restante, pas 2 000 ms"
+    );
+    assert_eq!(seeked.remaining_ms, 1_000);
+}
+
+/// `requeue` remet un job en file comme neuf : la durée exacte déjà jouée et
+/// ses offsets sont effacés, sinon un re-dispatch soustrairait deux fois
+/// l'offset (3,9 s - 2,5 s au lieu des 7 s d'origine).
+#[tokio::test]
+async fn requeue_puis_dispatch_ne_soustrait_pas_deux_fois_l_offset() {
+    let h = harness(1).await;
+    let guild = h.guild_id.clone();
+    let mut asset = sample_media_asset(h.clock.now());
+    asset.duration_sec = Some(7);
+    asset.duration_cs = Some(640);
+    h.db.media_assets().insert(&asset).await.unwrap();
+    let mut job = sample_media_job(guild.clone(), h.clock.now(), asset.id, 7);
+    job.duration_cs = Some(390);
+    job.start_offset_cs = Some(250);
+    job.resume_offset_sec = 2;
+    h.db.playback_jobs().create(&job).await.unwrap();
+    assert!(h
+        .db
+        .playback_jobs()
+        .requeue(job.id, h.clock.now())
+        .await
+        .unwrap());
+
+    h.engine.notify(&guild).await.unwrap();
+    let plays = h.sink.play_calls();
+    assert_eq!(plays.len(), 1);
+    assert_eq!(
+        plays[0].duration_cs,
+        Some(700),
+        "le re-dispatch repart de la durée legacy (7 s), sans re-soustraire l'offset"
+    );
+    assert_eq!(plays[0].duration_sec, 7);
+    assert!(plays[0].media.as_ref().unwrap().start_offset_cs.is_none());
+    let stored = h.stored_job(job.id).await;
+    assert_eq!(stored.duration_cs, Some(700));
+    assert_eq!(stored.start_offset_cs, None);
+}
+
 #[tokio::test]
 async fn the_guild_cap_still_bounds_a_video() {
     let h = harness(1).await;

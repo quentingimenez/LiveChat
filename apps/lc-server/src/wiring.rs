@@ -198,6 +198,7 @@ mod tests {
             author_name: None,
             author_image: None,
             duration_sec: 5,
+            duration_cs: Some(500),
             source: lc_domain::enums::JobSource::Board,
             status: lc_domain::enums::JobStatus::Pending,
             resume_offset_sec: 0,

@@ -1400,6 +1400,7 @@ async fn seed_probe_board(
             kind: MediaKind::Image,
             mime: "image/png".to_owned(),
             duration_sec: None,
+            duration_cs: None,
             width: Some(64),
             height: Some(64),
             is_vertical: false,

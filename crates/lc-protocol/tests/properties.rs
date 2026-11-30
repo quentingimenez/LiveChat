@@ -14,6 +14,7 @@
 //! Generated values mirror the vocabulary of the golden fixture set in
 //! `tests/fixtures/`, and `envelope_roundtrip` asserts `serde_json::Value`
 //! equality exactly the way `tests/fixtures_roundtrip.rs` does.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::fmt::Debug;
 
@@ -365,6 +366,20 @@ fn tweet_card_payload() -> impl Strategy<Value = TweetCardPayload> {
         )
 }
 
+/// Durées d'un `play` : soit un couple cohérent `durationCs`/`durationSec`
+/// (secondes arrondies au supérieur), soit une charge historique en secondes
+/// seules (sans `durationCs`, comme les clients d'avant les centièmes).
+fn play_durations() -> impl Strategy<Value = (u64, Option<u64>)> {
+    (0u64..=600, 0u64..=60_000, any::<bool>()).prop_map(|(legacy_sec, duration_cs, exact)| {
+        if exact {
+            let duration_sec = duration_cs / 100 + if duration_cs % 100 == 0 { 0 } else { 1 };
+            (duration_sec, Some(duration_cs))
+        } else {
+            (legacy_sec, None)
+        }
+    })
+}
+
 fn play_payload() -> impl Strategy<Value = PlayPayload> {
     (
         cuid(),
@@ -372,7 +387,7 @@ fn play_payload() -> impl Strategy<Value = PlayPayload> {
         (short_text(), any::<bool>()),
         (short_text(), of(media_url()), any::<bool>()),
         of(tweet_card_payload()),
-        0u64..=600,
+        play_durations(),
         extra_fields(),
     )
         .prop_map(
@@ -382,7 +397,7 @@ fn play_payload() -> impl Strategy<Value = PlayPayload> {
                 (text_value, text_enabled),
                 (author_name, author_image, author_enabled),
                 tweet_card,
-                duration_sec,
+                (duration_sec, duration_cs),
                 extra,
             )| {
                 PlayPayload {
@@ -399,6 +414,7 @@ fn play_payload() -> impl Strategy<Value = PlayPayload> {
                     },
                     tweet_card,
                     duration_sec,
+                    duration_cs,
                     extra,
                 }
             },
@@ -764,6 +780,49 @@ proptest! {
             WireDirection::Server(envelope) => assert_envelope_roundtrips(&envelope)?,
         }
     }
+}
+
+proptest! {
+    /// Invariant de production : quand `durationCs` est présent, `durationSec`
+    /// est son arrondi supérieur. Le round-trip JSON conserve le nom camelCase
+    /// et la valeur exacte des deux champs.
+    #[test]
+    fn play_durations_are_the_ceiling_of_the_centiseconds(payload in play_payload()) {
+        if let Some(duration_cs) = payload.duration_cs {
+            prop_assert_eq!(
+                payload.duration_sec,
+                duration_cs / 100 + if duration_cs % 100 == 0 { 0 } else { 1 },
+                "durationSec doit être l'arrondi supérieur de durationCs"
+            );
+        }
+        let wire = serde_json::to_value(&payload)
+            .map_err(|error| TestCaseError::fail(format!("sérialisation play: {error}")))?;
+        prop_assert_eq!(
+            wire.get("durationCs").is_some(),
+            payload.duration_cs.is_some(),
+            "durationCs ne doit être émis que s'il est connu"
+        );
+        let parsed: PlayPayload = serde_json::from_value(wire)
+            .map_err(|error| TestCaseError::fail(format!("décodage play: {error}")))?;
+        prop_assert_eq!(&parsed, &payload);
+    }
+}
+
+/// Compat : une charge historique sans `durationCs` décode `durationSec` seul
+/// et ne réémet pas le champ optionnel.
+#[test]
+fn play_payload_without_duration_cs_decodes_with_duration_sec_only() {
+    let wire = json!({
+        "jobId": "job-historique",
+        "text": { "value": "", "enabled": false },
+        "author": { "name": "", "image": null, "enabled": false },
+        "durationSec": 108,
+    });
+    let payload: PlayPayload = serde_json::from_value(wire).expect("charge historique décodée");
+    assert_eq!(payload.duration_sec, 108);
+    assert_eq!(payload.duration_cs, None);
+    let again = serde_json::to_value(&payload).expect("payload resérialisé");
+    assert_eq!(again.get("durationCs"), None);
 }
 
 proptest! {

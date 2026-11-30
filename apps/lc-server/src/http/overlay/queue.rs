@@ -73,11 +73,12 @@ fn iso_ms(millis: Option<i64>) -> Value {
 /// `board_item_id` et `title` sont alors `NULL`, `source_title` portant le
 /// titre de la source.
 const JOB_SELECT: &str = "SELECT j.id, j.status, j.text, j.author_name, \
-        j.author_image, j.duration_sec, j.submission_date, j.started_at, \
+        j.author_image, j.duration_sec, j.duration_cs, j.submission_date, j.started_at, \
         j.finished_at, j.removed_at, j.removed_by, j.media_asset_id, \
         b.id AS board_item_id, b.title AS title, \
         a.kind AS media_kind, a.source_title, a.mime, \
-        a.duration_sec AS media_duration_sec, a.width, a.height, \
+        a.duration_sec AS media_duration_sec, a.duration_cs AS media_duration_cs, \
+        a.width, a.height, \
         a.is_vertical, a.size_bytes, a.source_url \
    FROM playback_jobs j \
    LEFT JOIN media_assets a ON a.id = j.media_asset_id \
@@ -110,6 +111,7 @@ fn media_payload(row: &SqliteRow) -> Result<Value, sqlx::Error> {
         "kind": kind.to_ascii_lowercase(),
         "mime": row.try_get::<Option<String>, _>("mime")?,
         "durationSec": row.try_get::<Option<i64>, _>("media_duration_sec")?,
+        "durationCs": row.try_get::<Option<i64>, _>("media_duration_cs")?,
         "width": row.try_get::<Option<i64>, _>("width")?,
         "height": row.try_get::<Option<i64>, _>("height")?,
         "isVertical": is_vertical,
@@ -136,6 +138,7 @@ fn job_payload(row: &SqliteRow) -> Result<Value, sqlx::Error> {
         "authorName": row.try_get::<Option<String>, _>("author_name")?,
         "authorImage": row.try_get::<Option<String>, _>("author_image")?,
         "durationSec": row.try_get::<i64, _>("duration_sec")?,
+        "durationCs": row.try_get::<Option<i64>, _>("duration_cs")?,
         "mediaAssetId": media_asset_id,
         "origin": origin,
         "kind": kind.map(|kind| kind.to_ascii_lowercase()),

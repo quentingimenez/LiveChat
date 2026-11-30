@@ -259,6 +259,7 @@ mod tests {
             kind,
             mime: "video/mp4".into(),
             duration_sec: Some(5),
+            duration_cs: Some(500),
             width: None,
             height: None,
             is_vertical: false,

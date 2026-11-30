@@ -45,6 +45,7 @@ pub(super) async fn seed_asset(
         kind: MediaKind::Video,
         mime: "video/mp4".to_owned(),
         duration_sec: Some(10),
+        duration_cs: Some(1000),
         width: Some(1280),
         height: Some(720),
         is_vertical: false,
@@ -100,6 +101,7 @@ fn playback_job(
         author_name: Some("Léa".to_owned()),
         author_image: None,
         duration_sec: 10,
+        duration_cs: Some(1000),
         source: lc_domain::enums::JobSource::Board,
         status,
         resume_offset_sec: 0,
@@ -762,7 +764,10 @@ async fn queue_origin_and_history_are_guild_bounded() {
     assert!(once["title"].is_null());
     assert_eq!(once["sourceTitle"], "Vidéo vue une fois");
     assert_eq!(once["media"]["kind"], "video");
+    assert_eq!(once["durationSec"], 10);
+    assert_eq!(once["durationCs"], 1000);
     assert_eq!(once["media"]["durationSec"], 10);
+    assert_eq!(once["media"]["durationCs"], 1000);
     assert_eq!(once["media"]["width"], 1280);
     assert_eq!(once["media"]["height"], 720);
     assert_eq!(once["media"]["isVertical"], false);
@@ -791,6 +796,7 @@ async fn queue_origin_and_history_are_guild_bounded() {
     assert!(items[0]["title"].is_null());
     assert_eq!(items[0]["sourceTitle"], "Vidéo vue une fois");
     assert_eq!(items[0]["media"]["sizeBytes"], 2048);
+    assert_eq!(items[0]["media"]["durationCs"], 1000);
     assert_eq!(
         items[0]["finishedAt"],
         iso(fixed_now() - Duration::seconds(30))
@@ -850,6 +856,39 @@ async fn queue_origin_and_history_are_guild_bounded() {
         assert_eq!(status, StatusCode::FORBIDDEN, "{uri} → {body}");
         assert_eq!(body["error"], "forbidden");
     }
+}
+
+/// La file expose la durée exacte du job en cours et de son média : l'admin
+/// cale sa barre et son refresh de fin de file sur `durationCs`, pas sur la
+/// seconde arrondie.
+#[tokio::test]
+async fn queue_payload_exposes_exact_centiseconds() {
+    let harness = Harness::new().await;
+    let admin = harness
+        .join(&harness.server_invite(GuildRole::Admin).await, "Alice")
+        .await;
+    let admin_token = token(&admin);
+    let (asset, _) = seed_asset(&harness, "exact.bin", 1024).await;
+    sqlx::query("UPDATE media_assets SET duration_sec = 7, duration_cs = 640 WHERE id = ?")
+        .bind(asset.id.to_string())
+        .execute(harness.db.pool())
+        .await
+        .unwrap();
+    let mut job = playback_job(&harness.guild_id, JobStatus::Playing, Some(asset.id), None);
+    job.duration_sec = 7;
+    job.duration_cs = Some(640);
+    seed_job(&harness, &job).await;
+
+    let (status, body) = harness
+        .call(Method::GET, "/overlay/queue", Some(&admin_token), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let playing = &body["playing"];
+    assert_eq!(playing["id"], job.id.to_canonical());
+    assert_eq!(playing["durationSec"], 7);
+    assert_eq!(playing["durationCs"], 640);
+    assert_eq!(playing["media"]["durationSec"], 7);
+    assert_eq!(playing["media"]["durationCs"], 640);
 }
 
 /// Un retrait de file n'est pas un échec de lecture : la route le passe

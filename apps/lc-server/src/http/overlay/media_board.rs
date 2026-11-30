@@ -1398,8 +1398,15 @@ pub(crate) async fn update_item_payload(
             if !matches!(asset.kind, MediaKind::Audio | MediaKind::Video) {
                 return Err(invalid_start_offset());
             }
-            if let Some(duration) = asset.duration_sec {
-                if centiseconds >= duration.saturating_mul(100) {
+            // The exact duration is the reference when it is known: a 6,4 s
+            // media whose legacy seconds say 7 rejects a 6,5 s offset.
+            let duration_cs = asset.duration_cs.or_else(|| {
+                asset
+                    .duration_sec
+                    .map(|seconds| seconds.saturating_mul(100))
+            });
+            if let Some(duration_cs) = duration_cs {
+                if centiseconds >= duration_cs {
                     return Err(invalid_start_offset());
                 }
             }
@@ -1852,6 +1859,7 @@ fn joined_asset(
     let last_accessed_at_ms: i64 =
         raw.try_get::<i64, _>(format!("{prefix}_last_accessed_at").as_str())?;
     let duration_sec: Option<i64> = raw.try_get(format!("{prefix}_duration_sec").as_str())?;
+    let duration_cs: Option<i64> = raw.try_get(format!("{prefix}_duration_cs").as_str())?;
     let width: Option<i64> = raw.try_get(format!("{prefix}_width").as_str())?;
     let height: Option<i64> = raw.try_get(format!("{prefix}_height").as_str())?;
     let size_bytes: i64 = raw.try_get::<i64, _>(format!("{prefix}_size_bytes").as_str())?;
@@ -1885,6 +1893,7 @@ fn joined_asset(
         kind,
         mime: raw.try_get(format!("{prefix}_mime").as_str())?,
         duration_sec,
+        duration_cs,
         width,
         height,
         is_vertical: is_vertical != 0,
@@ -1989,14 +1998,16 @@ async fn load_board_page(
                 b.start_offset_cs, \
                 a.id AS asset_id, a.source_hash AS asset_source_hash, a.source_url AS asset_source_url, \
                 a.source_title AS asset_source_title, a.kind AS asset_kind, a.mime AS asset_mime, \
-                a.duration_sec AS asset_duration_sec, a.width AS asset_width, a.height AS asset_height, \
+                a.duration_sec AS asset_duration_sec, a.duration_cs AS asset_duration_cs, \
+                a.width AS asset_width, a.height AS asset_height, \
                 a.is_vertical AS asset_is_vertical, a.storage_path AS asset_storage_path, \
                 a.size_bytes AS asset_size_bytes, a.status AS asset_status, a.error AS asset_error, \
                 a.last_accessed_at AS asset_last_accessed_at, a.expires_at AS asset_expires_at, \
                 a.created_at AS asset_created_at, \
                 art.id AS art_id, art.source_hash AS art_source_hash, art.source_url AS art_source_url, \
                 art.source_title AS art_source_title, art.kind AS art_kind, art.mime AS art_mime, \
-                art.duration_sec AS art_duration_sec, art.width AS art_width, art.height AS art_height, \
+                art.duration_sec AS art_duration_sec, art.duration_cs AS art_duration_cs, \
+                art.width AS art_width, art.height AS art_height, \
                 art.is_vertical AS art_is_vertical, art.storage_path AS art_storage_path, \
                 art.size_bytes AS art_size_bytes, art.status AS art_status, art.error AS art_error, \
                 art.last_accessed_at AS art_last_accessed_at, art.expires_at AS art_expires_at, \
@@ -2004,7 +2015,8 @@ async fn load_board_page(
                 thumb.id AS thumb_id, thumb.source_hash AS thumb_source_hash, \
                 thumb.source_url AS thumb_source_url, thumb.source_title AS thumb_source_title, \
                 thumb.kind AS thumb_kind, thumb.mime AS thumb_mime, \
-                thumb.duration_sec AS thumb_duration_sec, thumb.width AS thumb_width, \
+                thumb.duration_sec AS thumb_duration_sec, thumb.duration_cs AS thumb_duration_cs, \
+                thumb.width AS thumb_width, \
                 thumb.height AS thumb_height, thumb.is_vertical AS thumb_is_vertical, \
                 thumb.storage_path AS thumb_storage_path, thumb.size_bytes AS thumb_size_bytes, \
                 thumb.status AS thumb_status, thumb.error AS thumb_error, \
@@ -2589,6 +2601,7 @@ mod tests {
             kind,
             mime: "video/mp4".to_owned(),
             duration_sec: Some(30),
+            duration_cs: Some(3000),
             width: None,
             height: None,
             is_vertical: false,

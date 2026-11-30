@@ -610,6 +610,7 @@ mod tests {
             kind: MediaKind::Video,
             mime: "video/mp4".into(),
             duration_sec: Some(4),
+            duration_cs: Some(400),
             width: Some(320),
             height: Some(240),
             is_vertical: false,
@@ -778,6 +779,7 @@ mod tests {
         asset.kind = MediaKind::Audio;
         asset.mime = "audio/mpeg".into();
         asset.duration_sec = Some(12);
+        asset.duration_cs = Some(1200);
         asset.width = None;
         asset.height = None;
         asset
@@ -789,6 +791,7 @@ mod tests {
         asset.kind = MediaKind::Image;
         asset.mime = "image/jpeg".into();
         asset.duration_sec = None;
+        asset.duration_cs = None;
         asset
     }
 

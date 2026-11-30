@@ -13,12 +13,15 @@
 // supérieur du temps restant réel du média, la dernière seconde dure une
 // seconde entière, la durée du job garde son rôle de plafond (trim), et une
 // image, un média à l'autoplay refusé ou une durée inconnue gardent le compte
-// à rebours nominal.
+// à rebours nominal. Depuis les durées exactes, le minuteur part de
+// `durationCs` (centièmes) quand le serveur l'émet, et de `durationSec` seul
+// sinon.
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { createOverlayLegacyCountdownUtils } from '../../web/dist/renderer/overlay/legacy-countdown-utils.js';
+import { createOverlayLegacyPlayFlowUtils } from '../../web/dist/renderer/overlay/legacy-play-flow-utils.js';
 import { createOverlayLegacyPlaybackUtils } from '../../web/dist/renderer/overlay/legacy-playback-utils.js';
 import { createOverlayLegacyUtils } from '../../web/dist/renderer/overlay/legacy-utils.js';
 
@@ -47,6 +50,7 @@ const MAX_TICKS = 400;
 const utils = createOverlayLegacyUtils();
 const playbackUtils = createOverlayLegacyPlaybackUtils();
 const countdownUtils = createOverlayLegacyCountdownUtils();
+const playFlowUtils = createOverlayLegacyPlayFlowUtils();
 
 // The real countdown utilities, driven by a media whose clock advances with
 // the wall clock, the way the browser runs them. The overlay's `ended`
@@ -95,9 +99,9 @@ function harness({ jobDurationSec, mediaDurationSec = null, startedAtSec = 0, pl
     });
   }
 
-  function start(options = { autoClear: false }) {
+  function startCountdownWith(durationSec, options = { autoClear: false }) {
     countdownUtils.startCountdown({
-      durationSec: jobDurationSec,
+      durationSec,
       countdownLayer: layer,
       options,
       countdownState: state.countdownState,
@@ -113,6 +117,10 @@ function harness({ jobDurationSec, mediaDurationSec = null, startedAtSec = 0, pl
       getMediaRemainingMs,
       nowMs: () => clock.now,
     });
+  }
+
+  function start(options = { autoClear: false }) {
+    startCountdownWith(jobDurationSec, options);
   }
 
   function pauseCountdown() {
@@ -163,6 +171,7 @@ function harness({ jobDurationSec, mediaDurationSec = null, startedAtSec = 0, pl
 
   return {
     start,
+    startCountdown: startCountdownWith,
     tick,
     pauseCountdown,
     seekCountdown,
@@ -188,6 +197,28 @@ function runUntilClear(h) {
   return h.clears()[0];
 }
 
+// Runs the real play flow on the harness: the flow resolves the countdown
+// duration from the payload and starts it on the same countdown utilities.
+async function runPlayFlowOn(h, payload) {
+  await playFlowUtils.runPlayFlow({
+    payload,
+    clearOverlay: () => {},
+    startPlaybackSession: () => {},
+    applyOverlayInfo: () => {},
+    renderTweetCard: () => false,
+    renderMedia: async () => {},
+    applyMediaHeaderAuthor: () => {},
+    applyMediaFooterText: () => {},
+    logRenderError: () => {},
+    reportError: () => {},
+    startCountdown: (durationSec, options) => h.startCountdown(durationSec, options),
+    pauseCountdown: () => h.pauseCountdown(),
+    setResetTimer: () => {},
+    setTimeout: () => 1,
+    clearCountdown: () => {},
+  });
+}
+
 test('the countdown follows the media clock, not the rounded job duration', () => {
   // A 6.008 s asset is reported as 7 s: the countdown must not run 1 s late.
   const h = harness({ jobDurationSec: 7, mediaDurationSec: 6.008 });
@@ -205,6 +236,77 @@ test('the countdown follows the media clock, not the rounded job duration', () =
       `à ${Math.round(media.currentTime * 1000)} ms de média, l'affichage doit valoir le temps restant réel`,
     );
   }
+});
+
+test('the countdown follows durationCs when the server sends centiseconds', async () => {
+  // The server reports the played duration exactly (640 cs) and keeps the
+  // rounded `durationSec: 7` for older clients: the countdown must start on
+  // 6.4 s, not 7 s, and reach 00:00 at 6.4 s.
+  const h = harness({});
+  await runPlayFlowOn(h, { durationSec: 7, durationCs: 640 });
+  assert.equal(h.remainingMs(), 6400, 'le minuteur démarre sur 6.4 s, pas sur 7 s');
+  assert.equal(h.text(), '00:07');
+  const cleared = runUntilClear(h);
+  assert.equal(cleared.text, '00:00');
+  assert.equal(cleared.atMs, 6400, `le compte à rebours se termine à 6.4 s, pas à ${cleared.atMs} ms`);
+});
+
+test('an image with durationCs 601 clears at 6010 ms, not at 7000 ms', async () => {
+  // 601 cs is 6.01 s; `durationSec: 7` is only its rounded ceiling. The
+  // countdown must reach 00:00 and clear the image at 6.01 s on its own,
+  // without waiting for the play flow's auto-clear fallback.
+  const h = harness({});
+  await runPlayFlowOn(h, {
+    durationSec: 7,
+    durationCs: 601,
+    media: { kind: 'image', url: 'assets/test-media.svg' },
+  });
+  assert.equal(h.remainingMs(), 6010, 'le compteur part de 6,01 s');
+  assert.equal(h.text(), '00:07');
+  for (let i = 0; i < 700 && h.clears().length === 0; i += 1) {
+    h.tick(10);
+  }
+  const cleared = h.clears()[0];
+  assert.ok(cleared, 'l’image a disparu');
+  assert.equal(cleared.atMs, 6010, 'la disparition part de 6,01 s, pas de 7 s');
+  assert.equal(cleared.text, '00:00');
+});
+
+test('a held preview freezes the durationCs countdown', async () => {
+  // A layout preview (`hold`) freezes the countdown but must still show the
+  // exact duration: 6.4 s displays 00:07 and stays there.
+  const h = harness({ mediaDurationSec: 30 });
+  await runPlayFlowOn(h, {
+    durationSec: 7,
+    durationCs: 640,
+    hold: true,
+    test: true,
+    media: { kind: 'video', url: 'assets/test-media.mp4' },
+  });
+  assert.equal(h.remainingMs(), 6400, 'la prévisualisation part de 6.4 s');
+  assert.equal(h.paused(), true, 'la prévisualisation est figée');
+  assert.equal(h.text(), '00:07');
+  h.tick();
+  h.tick();
+  assert.equal(h.paused(), true);
+  assert.equal(h.remainingMs(), 6400, 'le minuteur reste figé pendant la prévisualisation');
+  assert.equal(h.text(), '00:07');
+});
+
+test('durationCs never runs past the real media end', async () => {
+  // #274 stays in force: a `durationCs` longer than the element cannot run
+  // past the media's own clock.
+  const h = harness({ mediaDurationSec: 6 });
+  await runPlayFlowOn(h, {
+    durationSec: 9,
+    durationCs: 900,
+    media: { kind: 'video', url: 'assets/test-media.mp4' },
+  });
+  assert.equal(h.remainingMs(), 6000, 'le plafond média ramène le minuteur à 6 s');
+  assert.equal(h.text(), '00:06');
+  const cleared = runUntilClear(h);
+  assert.equal(cleared.atMs, 6000);
+  assert.equal(cleared.text, '00:00');
 });
 
 test('the last second is shown for a whole second and the counter reaches 00:00', () => {

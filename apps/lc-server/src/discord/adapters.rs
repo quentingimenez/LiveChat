@@ -22,6 +22,7 @@ use lc_domain::enums::{JobSource, JobStatus};
 use lc_domain::ids::PlaybackJobId;
 use lc_domain::{Clock, GuildId, MediaAsset, OverlayClient};
 use lc_media::config::MediaConfig;
+use lc_media::probe::seconds_from_cs;
 use lc_protocol::{BoardChange, BoardChangedPayload, ServerMessage};
 
 use crate::app::AppState;
@@ -216,6 +217,14 @@ impl ServerPlaybackBackend {
 impl PlaybackBackend for ServerPlaybackBackend {
     async fn enqueue(&self, request: PlaybackJobRequest) -> Result<(), BotError> {
         let now = self.state.clock.now();
+        // The exact duration wins when the request carries it; a legacy
+        // request without it keeps the whole-seconds behaviour, and
+        // `duration_sec` is always its rounded-up display value.
+        let duration_cs = request
+            .duration_cs
+            .filter(|centiseconds| *centiseconds > 0)
+            .unwrap_or_else(|| request.duration_sec.max(1).saturating_mul(100));
+        let duration_sec = seconds_from_cs(duration_cs);
         let job = PlaybackJob {
             id: PlaybackJobId::new_v4(),
             guild_id: request.guild_id,
@@ -224,7 +233,8 @@ impl PlaybackBackend for ServerPlaybackBackend {
             show_text: request.show_text,
             author_name: request.author_name,
             author_image: request.author_image,
-            duration_sec: request.duration_sec.max(1),
+            duration_sec,
+            duration_cs: Some(duration_cs),
             source: JobSource::Discord,
             status: JobStatus::Pending,
             resume_offset_sec: request.resume_offset_sec.max(0),
@@ -457,6 +467,7 @@ mod tests {
                 kind: MediaKind::Image,
                 mime: "image/png".to_owned(),
                 duration_sec: None,
+                duration_cs: None,
                 width: Some(640),
                 height: Some(480),
                 is_vertical: false,
@@ -688,6 +699,7 @@ mod tests {
                 author_name: Some("john".to_owned()),
                 author_image: None,
                 duration_sec: 7,
+                duration_cs: None,
                 resume_offset_sec: 0,
                 source: "discord_send_command".to_owned(),
             })
@@ -701,8 +713,42 @@ mod tests {
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].text.as_deref(), Some("salut"));
         assert_eq!(pending[0].duration_sec, 7);
+        assert_eq!(pending[0].duration_cs, Some(700));
         assert_eq!(pending[0].author_name.as_deref(), Some("john"));
         assert_eq!(backend.stop_guild(&guild_id()).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn playback_backend_keeps_the_exact_media_duration() {
+        use lc_discord::context::{PlaybackBackend, PlaybackJobRequest};
+
+        let db = Db::open_in_memory(&DbConfig::default()).await.unwrap();
+        insert_guild(&db).await;
+        let backend = super::ServerPlaybackBackend::new(test_state(&db), db.clone());
+        backend
+            .enqueue(PlaybackJobRequest {
+                guild_id: guild_id(),
+                media_asset_id: None,
+                text: None,
+                show_text: false,
+                author_name: None,
+                author_image: None,
+                // A 6,4 s media announced as 7 s must stay 640 cs, not 700.
+                duration_sec: 7,
+                duration_cs: Some(640),
+                resume_offset_sec: 0,
+                source: "discord_send_command".to_owned(),
+            })
+            .await
+            .unwrap();
+        let pending = db
+            .playback_jobs()
+            .list_pending_by_guild(&guild_id())
+            .await
+            .unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].duration_cs, Some(640));
+        assert_eq!(pending[0].duration_sec, 7);
     }
 
     #[tokio::test]

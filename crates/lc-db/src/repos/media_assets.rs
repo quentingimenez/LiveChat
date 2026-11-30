@@ -127,6 +127,7 @@ struct MediaAssetRow {
     kind: String,
     mime: String,
     duration_sec: Option<i64>,
+    duration_cs: Option<i64>,
     width: Option<i64>,
     height: Option<i64>,
     is_vertical: i64,
@@ -149,6 +150,7 @@ impl MediaAssetRow {
             kind: decode(TABLE, "kind", &self.kind, MediaKind::from_db_str)?,
             mime: self.mime,
             duration_sec: self.duration_sec,
+            duration_cs: self.duration_cs,
             width: self.width,
             height: self.height,
             is_vertical: from_bool(self.is_vertical),
@@ -216,10 +218,10 @@ impl MediaAssetsRepository {
     pub async fn insert(&self, asset: &MediaAsset) -> DbResult<()> {
         sqlx::query(
             "INSERT INTO media_assets ( \
-                id, source_hash, source_url, source_title, kind, mime, duration_sec, width, \
-                height, is_vertical, storage_path, size_bytes, status, error, last_accessed_at, \
-                expires_at, created_at \
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                id, source_hash, source_url, source_title, kind, mime, duration_sec, duration_cs, \
+                width, height, is_vertical, storage_path, size_bytes, status, error, \
+                last_accessed_at, expires_at, created_at \
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(asset.id.to_canonical())
         .bind(asset.source_hash.as_str())
@@ -228,6 +230,7 @@ impl MediaAssetsRepository {
         .bind(asset.kind.as_db_str())
         .bind(asset.mime.as_str())
         .bind(asset.duration_sec)
+        .bind(asset.duration_cs)
         .bind(asset.width)
         .bind(asset.height)
         .bind(to_bool(asset.is_vertical))
@@ -241,6 +244,71 @@ impl MediaAssetsRepository {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    /// Médias prêts (audio/vidéo) dont la durée exacte reste inconnue
+    /// (`duration_cs IS NULL`) : base du rattrapage progressif au démarrage.
+    pub async fn list_missing_duration_cs(&self, limit: i64) -> DbResult<Vec<MediaAsset>> {
+        let rows = sqlx::query_as::<_, MediaAssetRow>(
+            "SELECT * FROM media_assets WHERE duration_cs IS NULL AND status = 'READY' \
+             AND kind IN ('AUDIO', 'VIDEO') ORDER BY created_at ASC, id ASC LIMIT ?",
+        )
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(MediaAssetRow::into_entity).collect()
+    }
+
+    /// Médias prêts (audio/vidéo) sans durée exacte, strictement après
+    /// `(created_at, id)` de `after` : pagination keyset du rattrapage.
+    ///
+    /// Un média en échec reste `duration_cs IS NULL` : le curseur avance
+    /// quand même, sinon les plus anciens échecs bloqueraient tous les suivants.
+    pub async fn list_missing_duration_cs_after(
+        &self,
+        limit: i64,
+        after: &MediaAsset,
+    ) -> DbResult<Vec<MediaAsset>> {
+        let rows = sqlx::query_as::<_, MediaAssetRow>(
+            "SELECT * FROM media_assets WHERE duration_cs IS NULL AND status = 'READY' \
+             AND kind IN ('AUDIO', 'VIDEO') \
+             AND (created_at > ?1 OR (created_at = ?1 AND id > ?2)) \
+             ORDER BY created_at ASC, id ASC LIMIT ?3",
+        )
+        .bind(to_ms(after.created_at))
+        .bind(after.id.to_canonical())
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(MediaAssetRow::into_entity).collect()
+    }
+
+    /// Nombre de médias prêts (audio/vidéo) encore sans durée exacte.
+    pub async fn count_missing_duration_cs(&self) -> DbResult<i64> {
+        let (count,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM media_assets WHERE duration_cs IS NULL \
+             AND status = 'READY' AND kind IN ('AUDIO', 'VIDEO')",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(count)
+    }
+
+    /// Renseigne la durée exacte d'un média et son arrondi supérieur.
+    ///
+    /// Renvoie `false` si le média n'existe plus (purgé entre-temps) : le
+    /// rattrapage doit alors l'ignorer sans échouer.
+    pub async fn set_duration_cs(&self, id: MediaAssetId, duration_cs: i64) -> DbResult<bool> {
+        let duration_cs = duration_cs.max(1);
+        let duration_sec = (duration_cs + 99) / 100;
+        let result =
+            sqlx::query("UPDATE media_assets SET duration_cs = ?, duration_sec = ? WHERE id = ?")
+                .bind(duration_cs)
+                .bind(duration_sec)
+                .bind(id.to_canonical())
+                .execute(&self.pool)
+                .await?;
+        Ok(result.rows_affected() > 0)
     }
 
     /// Récupère un média par identifiant.
@@ -936,7 +1004,8 @@ mod tests {
             source_title: None,
             kind: MediaKind::Video,
             mime: "video/mp4".to_owned(),
-            duration_sec: Some(12),
+            duration_sec: Some(7),
+            duration_cs: Some(700),
             width: None,
             height: None,
             is_vertical: false,

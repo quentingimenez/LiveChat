@@ -403,6 +403,7 @@ async fn seed_media_asset(db: &Db, duration_sec: i64) -> MediaAssetId {
         kind: DomainMediaKind::Video,
         mime: "video/mp4".to_owned(),
         duration_sec: Some(duration_sec),
+        duration_cs: None,
         width: Some(1920),
         height: Some(1080),
         is_vertical: false,
@@ -445,6 +446,7 @@ async fn seed_job(
         status,
         resume_offset_sec: 0,
         start_offset_cs: None,
+        duration_cs: None,
         last_playback_state_at: None,
         submission_date: now(),
         execution_date: now(),
@@ -789,6 +791,8 @@ async fn welcome_exposes_current_job_with_signed_url() {
     assert!(!current_job.is_null(), "currentJob attendu au welcome");
     assert!(current_job["jobId"].as_str().is_some());
     assert_eq!(current_job["durationSec"], 20);
+    // Job legacy sans `duration_cs` : le welcome retombe sur 20 s = 2 000 cs.
+    assert_eq!(current_job["durationCs"], 2_000);
     assert!(current_job["startedAt"].as_i64().is_some());
     assert!(current_job["remainingMs"].as_u64().is_some());
     let url = current_job["media"]["url"]
@@ -834,6 +838,7 @@ async fn dispatched_play_carries_a_verifiable_signature() {
         status: JobStatus::Pending,
         resume_offset_sec: 0,
         start_offset_cs: None,
+        duration_cs: None,
         last_playback_state_at: None,
         submission_date: now,
         execution_date: now,
@@ -951,6 +956,7 @@ async fn play_during_runtime_init_is_signed_and_never_fails_the_job() {
             display_scale_percent: None,
         }),
         duration_sec: 12,
+        duration_cs: Some(1_200),
         ..lc_protocol::PlayPayload::default()
     };
     assert_eq!(
@@ -2362,6 +2368,7 @@ fn signed_play_uses_the_adaptive_media_ttl() {
         },
         tweet_card: None,
         duration_sec: 588,
+        duration_cs: Some(58_800),
         ..Default::default()
     };
     let now_sec = 1_700_000_000;
@@ -2399,6 +2406,7 @@ fn signed_play_signs_the_audio_picture_with_the_media_expiry() {
             display_scale_percent: None,
         }),
         duration_sec: 30,
+        duration_cs: Some(3_000),
         ..Default::default()
     };
     let now_sec = 1_700_000_000;
@@ -3003,6 +3011,7 @@ fn text_only_job(guild_id: &GuildId, status: JobStatus) -> PlaybackJob {
         status,
         resume_offset_sec: 0,
         start_offset_cs: None,
+        duration_cs: None,
         last_playback_state_at: None,
         submission_date: now(),
         execution_date: now(),
@@ -3333,6 +3342,7 @@ async fn dispatch_failure_emits_non_fatal_error_frame() {
         status: JobStatus::Pending,
         resume_offset_sec: 0,
         start_offset_cs: None,
+        duration_cs: None,
         last_playback_state_at: None,
         submission_date: now,
         execution_date: now,
@@ -3413,6 +3423,167 @@ async fn set_guild_times(db: &Db, default_media_time: Option<i64>, max_media_tim
         })
         .await
         .expect("réglages de guilde");
+}
+
+#[tokio::test]
+async fn board_video_trigger_carries_the_exact_centisecond_duration() {
+    let server = start_server().await;
+    let guild = seed_guild(&server.db).await;
+    seed_overlay_client(&server.db, &guild, TOKEN, OverlaySessionMode::Normal).await;
+    // Média probé à 6,4 s : la colonne historique reste l'arrondi supérieur
+    // (7 s) et la planification utilise les centièmes exacts.
+    let asset_id = seed_media_asset(&server.db, 7).await;
+    sqlx::query("UPDATE media_assets SET duration_cs = 640 WHERE id = ?")
+        .bind(asset_id.to_canonical())
+        .execute(server.db.pool())
+        .await
+        .expect("durée exacte du média");
+    let item_id = seed_ready_board_item(&server.db, &guild, asset_id).await;
+
+    let play = played_payload(server.addr, item_id).await;
+    assert_eq!(play["durationCs"], json!(640));
+    assert_eq!(play["durationSec"], json!(7));
+
+    let job_id = PlaybackJobId::parse(play["jobId"].as_str().expect("jobId du play"))
+        .expect("identifiant du job");
+    let stored = server
+        .db
+        .playback_jobs()
+        .get(job_id)
+        .await
+        .expect("job relu")
+        .expect("job persisté");
+    assert_eq!(stored.duration_cs, Some(640));
+    assert_eq!(stored.duration_sec, 7);
+}
+
+#[tokio::test]
+async fn board_trigger_without_media_duration_creates_a_pending_job() {
+    let server = start_server().await;
+    let guild = seed_guild(&server.db).await;
+    seed_overlay_client(&server.db, &guild, TOKEN, OverlaySessionMode::Normal).await;
+    // La guilde est occupée : le second job reste PENDING et conserve la durée
+    // calculée à la création (aucun dispatch ne la remplace).
+    let busy_asset = seed_media_asset(&server.db, 120).await;
+    let busy_item = seed_ready_board_item(&server.db, &guild, busy_asset).await;
+    // Média legacy sans aucune durée : `duration_cs = 0` violerait le CHECK de
+    // la migration 0027 ; le job doit stocker NULL et laisser le dispatch
+    // appliquer le repli (durée par défaut de la guilde).
+    let unknown_asset = seed_media_asset(&server.db, 120).await;
+    sqlx::query("UPDATE media_assets SET duration_sec = NULL, duration_cs = NULL WHERE id = ?")
+        .bind(unknown_asset.to_canonical())
+        .execute(server.db.pool())
+        .await
+        .expect("média sans durée");
+    let unknown_item = seed_ready_board_item(&server.db, &guild, unknown_asset).await;
+
+    let mut socket = connect(server.addr).await;
+    handshake(&mut socket, TOKEN).await;
+    send_value(
+        &mut socket,
+        &envelope(
+            "media.trigger",
+            "cli-media-trigger-busy",
+            json!({ "itemId": busy_item.to_canonical(), "trigger": "shortcut" }),
+        ),
+    )
+    .await;
+    let first = recv_until_type(&mut socket, "ack").await;
+    assert_eq!(first["payload"]["outcome"], "playing", "{first}");
+
+    send_value(
+        &mut socket,
+        &envelope(
+            "media.trigger",
+            "cli-media-trigger-without-duration",
+            json!({ "itemId": unknown_item.to_canonical(), "trigger": "shortcut" }),
+        ),
+    )
+    .await;
+    let second = recv_until_type(&mut socket, "ack").await;
+    assert_eq!(second["payload"]["ok"], true, "{second}");
+    assert_eq!(second["payload"]["outcome"], "queued", "{second}");
+    let job_id = PlaybackJobId::parse(
+        second["payload"]["jobId"]
+            .as_str()
+            .expect("jobId du job en file"),
+    )
+    .expect("identifiant du job");
+    let stored = server
+        .db
+        .playback_jobs()
+        .get(job_id)
+        .await
+        .expect("job relu")
+        .expect("job persisté");
+    assert_eq!(stored.duration_cs, None, "aucune durée exacte connue");
+    assert_eq!(stored.duration_sec, 0, "aucune durée legacy connue");
+    assert_eq!(stored.status, JobStatus::Pending);
+}
+
+/// Le welcome réannonce la durée exacte du job courant (390 cs, pas l'arrondi
+/// 400 cs) et son offset exact en centièmes.
+#[tokio::test]
+async fn welcome_current_job_carries_the_exact_centisecond_duration() {
+    let server = start_server().await;
+    let guild = seed_guild(&server.db).await;
+    seed_overlay_client(&server.db, &guild, TOKEN, OverlaySessionMode::Normal).await;
+    let asset_id = seed_media_asset(&server.db, 7).await;
+    sqlx::query("UPDATE media_assets SET duration_cs = 640 WHERE id = ?")
+        .bind(asset_id.to_canonical())
+        .execute(server.db.pool())
+        .await
+        .expect("durée exacte du média");
+    // Job déjà dispatché : 6,4 s de média moins 2,5 s d'offset = 3,9 s jouées.
+    // `started_at` suit l'horloge réelle du moteur : un départ antidaté serait
+    // libéré par le watchdog avant le welcome.
+    let started_at = time::UtcDateTime::now();
+    let job = PlaybackJob {
+        id: PlaybackJobId::new_v4(),
+        guild_id: guild.clone(),
+        media_asset_id: Some(asset_id),
+        text: Some("média de test".to_owned()),
+        show_text: true,
+        author_name: None,
+        author_image: None,
+        duration_sec: 4,
+        source: JobSource::Board,
+        status: JobStatus::Playing,
+        resume_offset_sec: 2,
+        start_offset_cs: Some(250),
+        duration_cs: Some(390),
+        last_playback_state_at: None,
+        submission_date: started_at,
+        execution_date: started_at,
+        scheduled_at: started_at,
+        started_at: Some(started_at),
+        finished_at: None,
+    };
+    let job_id = job.id;
+    server
+        .db
+        .playback_jobs()
+        .create(&job)
+        .await
+        .expect("job joué persisté");
+
+    let mut socket = connect(server.addr).await;
+    let welcome = handshake(&mut socket, TOKEN).await;
+    let current = &welcome["payload"]["currentJob"];
+    // `CurrentJobPayload` aplatit le payload `play` : les champs `durationCs`
+    // et `media` sont directement sous `currentJob`.
+    assert_eq!(current["jobId"], json!(job_id.to_canonical()));
+    assert_eq!(current["durationCs"], json!(390));
+    assert_eq!(current["durationSec"], json!(4));
+    assert_eq!(current["media"]["startOffsetCs"], json!(250));
+    assert_eq!(current["media"]["startOffsetSec"], json!(2));
+    let remaining = current["remainingMs"]
+        .as_u64()
+        .expect("remainingMs du welcome");
+    assert!(
+        (3_500..=3_900).contains(&remaining),
+        "le watchdog repart de 3 900 ms exactement : {remaining}"
+    );
 }
 
 #[tokio::test]

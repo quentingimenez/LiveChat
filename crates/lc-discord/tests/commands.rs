@@ -413,6 +413,7 @@ async fn send_cree_un_job_public_avec_auteur_et_texte() {
     assert_eq!(request.text.as_deref(), Some("salut"));
     assert!(request.show_text);
     assert_eq!(request.duration_sec, 30);
+    assert_eq!(request.duration_cs, Some(3_000));
     assert_eq!(request.resume_offset_sec, 0);
     assert!(request.media_asset_id.is_some());
 }
@@ -970,6 +971,41 @@ async fn send_video_ignores_duration() {
     send_with_duration(&ctx, Some(8)).await;
     // `sample_asset(Video)` lasts 30 s.
     assert_eq!(ctx.playback_mut().requests()[0].duration_sec, 30);
+}
+
+#[tokio::test]
+async fn send_transmet_la_duree_exacte_du_media() {
+    let mut asset = sample_asset(MediaKind::Video);
+    asset.duration_sec = Some(7);
+    asset.duration_cs = Some(640);
+    let mut ctx = FakeBotContext::with_media_asset(asset)
+        .await
+        .expect("contexte");
+    ctx.link_author(&guild(), &member_author(), lc_domain::GuildRole::Member)
+        .await
+        .expect("membre lié");
+    ctx.db()
+        .guilds()
+        .upsert(&lc_domain::Guild {
+            id: guild(),
+            name: None,
+            busy_until: None,
+            default_media_time: None,
+            max_media_time: None,
+            display_media_full: false,
+        })
+        .await
+        .expect("guilde");
+
+    send_with_duration(&ctx, None).await;
+
+    let requests = ctx.playback_mut().requests();
+    assert_eq!(requests[0].duration_sec, 7);
+    assert_eq!(
+        requests[0].duration_cs,
+        Some(640),
+        "un média de 6,4 s garde ses centièmes, pas les 7 s arrondies"
+    );
 }
 
 #[tokio::test]

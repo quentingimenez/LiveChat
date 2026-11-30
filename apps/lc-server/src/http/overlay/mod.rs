@@ -770,6 +770,7 @@ mod session_mode_tests {
             kind: MediaKind::Video,
             mime: "video/mp4".to_owned(),
             duration_sec: Some(30),
+            duration_cs: Some(3000),
             width: Some(1280),
             height: Some(720),
             is_vertical: false,

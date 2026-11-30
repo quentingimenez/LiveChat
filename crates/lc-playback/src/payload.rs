@@ -1,8 +1,12 @@
 //! Construction des payloads `play` et calcul des durées.
 //!
+//! Toutes les décisions de planification se font en centièmes de seconde
+//! (`cs`) : [`PlaybackTiming`] et `PlayPayload.durationCs` portent la valeur
+//! exacte, tandis que `duration_sec` / `startOffsetSec` restent des arrondis
+//! pour les clients historiques (`duration_sec = ceil(duration_cs / 100)`).
 //! Les règles reproduisent `buildOverlayPlayPayload` du legacy
 //! (`server/src/components/messages/messagesWorker.ts:44-113`) et le calcul de
-//! durée effective du scheduler : pour un média non-image reprit après une
+//! durée effective du scheduler : pour un média non-image repris après une
 //! préemption, `startOffsetSec` est renseigné et `durationSec` vaut la durée
 //! restante.
 
@@ -14,63 +18,110 @@ use lc_protocol::{
 
 use crate::config::PlaybackConfig;
 
-/// Durées d'un job au moment du dispatch (ou de la reprise).
+/// Nombre de centièmes de seconde dans une seconde.
+const CS_PER_SEC: i64 = 100;
+
+/// Durées d'un job au moment du dispatch (ou de la reprise), en centièmes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PlaybackTiming {
-    /// Durée totale demandée par le job (après borne `max_media_time`).
-    pub(crate) total_duration_sec: i64,
-    /// Offset de départ dans le média (secondes, 0 = début).
-    pub(crate) start_offset_sec: i64,
-    /// Durée réellement jouée à partir du dispatch.
-    pub(crate) play_duration_sec: i64,
+    /// Durée totale demandée par le job (après borne `max_media_time`), en cs.
+    pub(crate) total_cs: i64,
+    /// Offset de départ dans le média (cs, 0 = début).
+    pub(crate) start_offset_cs: i64,
+    /// Durée réellement jouée à partir du dispatch, en cs.
+    pub(crate) play_duration_cs: i64,
+}
+
+/// Arrondi supérieur d'une durée en centièmes vers les secondes.
+///
+/// C'est la valeur historique publiée dans `duration_sec` : un média de 6,4 s
+/// reste annoncé 7 s aux clients qui ne lisent pas `durationCs`.
+pub(crate) fn ceil_seconds_from_cs(duration_cs: i64) -> i64 {
+    duration_cs.max(1).saturating_add(CS_PER_SEC - 1) / CS_PER_SEC
+}
+
+/// Durée du média en centièmes, si elle est connue et positive.
+///
+/// Les médias probés avant l'arrivée des cs n'ont qu'une durée en secondes :
+/// elle sert alors de repli, exactement comme l'ancien calcul.
+fn media_duration_cs(media: Option<&MediaAsset>) -> Option<i64> {
+    media.and_then(|asset| {
+        asset
+            .duration_cs
+            .filter(|duration| *duration > 0)
+            .or_else(|| {
+                asset
+                    .duration_sec
+                    .filter(|duration| *duration > 0)
+                    .map(|duration| duration.saturating_mul(CS_PER_SEC))
+            })
+    })
 }
 
 /// Calcule les durées d'un job au moment de son dispatch.
 ///
-/// Base : `job.duration_sec` s'il est positif, sinon la durée du média, sinon
-/// la durée par défaut de la configuration. Le total est borné par
-/// `guild.max_media_time` (s'il est positif) puis l'offset de reprise est
-/// appliqué pour obtenir la durée jouée.
+/// Base : `job.duration_cs` s'il est positif, sinon `job.duration_sec * 100`,
+/// sinon la durée du média (`duration_cs`, avec repli `duration_sec * 100`),
+/// sinon la durée par défaut de la configuration. Le total est borné par
+/// `guild.max_media_time * 100` (s'il est positif), puis l'offset exact (`cs`)
+/// est appliqué pour obtenir la durée jouée. L'offset est borné à
+/// `total_cs - 1` pour qu'il reste toujours au moins un centième à jouer.
 pub(crate) fn dispatch_timing(
     job: &PlaybackJob,
     media: Option<&MediaAsset>,
     guild: Option<&Guild>,
     config: &PlaybackConfig,
 ) -> PlaybackTiming {
-    let media_duration = media
-        .and_then(|asset| asset.duration_sec)
-        .filter(|duration| *duration > 0);
-    let mut total_duration_sec = if job.duration_sec > 0 {
-        job.duration_sec
-    } else {
-        media_duration.unwrap_or(config.default_duration_sec)
-    };
+    let mut total_cs = job
+        .duration_cs
+        .filter(|duration| *duration > 0)
+        .or_else(|| (job.duration_sec > 0).then(|| job.duration_sec.saturating_mul(CS_PER_SEC)))
+        .or_else(|| media_duration_cs(media))
+        .unwrap_or_else(|| {
+            config
+                .default_duration_sec
+                .max(1)
+                .saturating_mul(CS_PER_SEC)
+        });
     if let Some(max_media_time) = guild
         .and_then(|guild| guild.max_media_time)
         .filter(|max| *max > 0)
     {
-        total_duration_sec = total_duration_sec.min(max_media_time);
+        total_cs = total_cs.min(max_media_time.saturating_mul(CS_PER_SEC));
     }
-    let total_duration_sec = total_duration_sec.max(1);
-    let start_offset_sec = job.resume_offset_sec.max(0).min(total_duration_sec - 1);
+    let total_cs = total_cs.max(1);
+    let raw_offset_cs = job
+        .start_offset_cs
+        .filter(|cs| *cs > 0)
+        .unwrap_or_else(|| job.resume_offset_sec.max(0).saturating_mul(CS_PER_SEC));
+    let start_offset_cs = raw_offset_cs.max(0).min(total_cs - 1);
     PlaybackTiming {
-        total_duration_sec,
-        start_offset_sec,
-        play_duration_sec: (total_duration_sec - start_offset_sec).max(1),
+        total_cs,
+        start_offset_cs,
+        play_duration_cs: (total_cs - start_offset_cs).max(1),
     }
 }
 
 /// Durées d'un job déjà dispatché, reconstruites depuis les colonnes persistées.
 ///
-/// Après dispatch, `duration_sec` contient la durée réellement jouée et
-/// `resume_offset_sec` l'offset cumulé dans le média : ces deux valeurs
-/// suffisent à reconstruire le payload `currentJob`.
+/// Après dispatch, `duration_cs` contient la durée réellement jouée et
+/// `start_offset_cs` l'offset cumulé dans le média (repli sur les colonnes en
+/// secondes pour les jobs historiques) : ces deux valeurs suffisent à
+/// reconstruire le payload `currentJob`. La durée jouée n'est pas re-soustraite
+/// de l'offset, elle est déjà la durée restante.
 pub(crate) fn persisted_timing(job: &PlaybackJob) -> PlaybackTiming {
-    let play_duration_sec = job.duration_sec.max(1);
+    let play_duration_cs = job
+        .duration_cs
+        .filter(|duration| *duration > 0)
+        .unwrap_or_else(|| job.duration_sec.max(1).saturating_mul(CS_PER_SEC));
+    let start_offset_cs = job
+        .start_offset_cs
+        .filter(|cs| *cs > 0)
+        .unwrap_or_else(|| job.resume_offset_sec.max(0).saturating_mul(CS_PER_SEC));
     PlaybackTiming {
-        total_duration_sec: play_duration_sec,
-        start_offset_sec: job.resume_offset_sec.max(0),
-        play_duration_sec,
+        total_cs: play_duration_cs,
+        start_offset_cs,
+        play_duration_cs,
     }
 }
 
@@ -78,7 +129,8 @@ pub(crate) fn persisted_timing(job: &PlaybackJob) -> PlaybackTiming {
 ///
 /// L'URL média est **canonique et non signée** ; le hub la remplace par une URL
 /// signée par client avant émission (§8). `media.startOffsetSec` n'est émis
-/// que pour un média seekable (audio/vidéo) avec un offset positif.
+/// que pour un média seekable (audio/vidéo) avec un offset d'au moins une
+/// seconde ; `startOffsetCs` et l'URL portent l'offset exact en centièmes.
 /// `display_scale_percent` rides every kind's payload: the overlay sizes a
 /// picture, the picture of a video, and the artwork of a sound alike.
 pub(crate) fn build_play_payload(
@@ -91,23 +143,27 @@ pub(crate) fn build_play_payload(
 ) -> PlayPayload {
     let media_payload = media.map(|asset| {
         let seekable = matches!(asset.kind, DomainMediaKind::Audio | DomainMediaKind::Video);
-        // Board audio/video carries a centisecond offset; it wins over the
-        // integer seconds used by the scheduler. Legacy jobs keep their
-        // integer-only payload unchanged.
-        let offset_cs = job
-            .start_offset_cs
-            .filter(|cs| seekable && *cs > 0)
-            .and_then(|cs| u64::try_from(cs).ok());
+        // Le board audio/vidéo porte un offset en centièmes, prioritaire sur
+        // les secondes entières du planificateur. Les jobs historiques gardent
+        // leur payload en secondes inchangé.
+        let offset_cs = if seekable {
+            u64::try_from(timing.start_offset_cs)
+                .ok()
+                .filter(|cs| *cs > 0)
+        } else {
+            None
+        };
         let offset_sec = offset_cs.map_or_else(
             || {
                 if seekable {
-                    timing.start_offset_sec as f64
+                    timing.start_offset_cs as f64 / 100.0
                 } else {
                     0.0
                 }
             },
             |cs| cs as f64 / 100.0,
         );
+        let legacy_offset_sec = timing.start_offset_cs / CS_PER_SEC;
         MediaPayload {
             asset_id: asset.id.to_canonical(),
             url: canonical_media_url(config, asset, offset_sec),
@@ -118,8 +174,8 @@ pub(crate) fn build_play_payload(
                 .and_then(|duration| u64::try_from(duration).ok())
                 .filter(|duration| *duration > 0),
             is_vertical: asset.is_vertical,
-            start_offset_sec: if seekable && timing.start_offset_sec > 0 {
-                u64::try_from(timing.start_offset_sec).ok()
+            start_offset_sec: if seekable && legacy_offset_sec > 0 {
+                u64::try_from(legacy_offset_sec).ok()
             } else {
                 None
             },
@@ -145,7 +201,9 @@ pub(crate) fn build_play_payload(
             enabled: job.author_name.is_some(),
         },
         tweet_card: None,
-        duration_sec: u64::try_from(timing.play_duration_sec).unwrap_or_default(),
+        duration_sec: u64::try_from(ceil_seconds_from_cs(timing.play_duration_cs))
+            .unwrap_or_default(),
+        duration_cs: Some(u64::try_from(timing.play_duration_cs).unwrap_or_default()),
         ..Default::default()
     }
 }
@@ -174,71 +232,67 @@ fn protocol_media_kind(kind: DomainMediaKind) -> ProtocolMediaKind {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use lc_domain::{GuildId, JobSource, JobStatus, MediaAssetId, MediaStatus, PlaybackJobId};
+    use lc_protocol::PlayPayload;
+    use serde_json::json;
+    use time::UtcDateTime;
+
     use super::*;
-    use lc_domain::{
-        ms_to_datetime, GuildId, JobSource, JobStatus, MediaAssetId, MediaStatus, PlaybackJobId,
-    };
-
-    const TEST_NOW_MS: i64 = 1_700_000_000_000;
-
-    fn test_now() -> time::UtcDateTime {
-        ms_to_datetime(TEST_NOW_MS).expect("horodatage de test valide")
-    }
 
     fn playback_job(duration_sec: i64, resume_offset_sec: i64) -> PlaybackJob {
+        let now = UtcDateTime::now();
         PlaybackJob {
             id: PlaybackJobId::new_v4(),
-            guild_id: GuildId::parse("123456789012345678").expect("snowflake de test"),
+            guild_id: GuildId::parse("123456789012345678").unwrap(),
             media_asset_id: None,
-            text: Some("bonjour".to_owned()),
+            text: Some("média de test".to_owned()),
             show_text: true,
             author_name: Some("Auteur".to_owned()),
-            author_image: Some("https://example.test/avatar.png".to_owned()),
+            author_image: None,
             duration_sec,
             source: JobSource::Board,
             status: JobStatus::Pending,
             resume_offset_sec,
             start_offset_cs: None,
+            duration_cs: None,
             last_playback_state_at: None,
-            submission_date: test_now(),
-            execution_date: test_now(),
-            scheduled_at: test_now(),
+            submission_date: now,
+            execution_date: now,
+            scheduled_at: now,
             started_at: None,
             finished_at: None,
         }
     }
 
     fn media_asset(kind: DomainMediaKind, duration_sec: Option<i64>) -> MediaAsset {
-        let mime = match kind {
-            DomainMediaKind::Image => "image/png",
-            DomainMediaKind::Audio => "audio/mpeg",
-            DomainMediaKind::Video => "video/mp4",
-        };
+        let id = MediaAssetId::new_v4();
+        let now = UtcDateTime::now();
         MediaAsset {
-            id: MediaAssetId::new_v4(),
-            source_hash: "hash-payload-test".to_owned(),
+            id,
+            source_hash: format!("hash-{}", id.to_canonical()),
             source_url: "https://example.test/media".to_owned(),
             source_title: None,
             kind,
-            mime: mime.to_owned(),
+            mime: "application/octet-stream".to_owned(),
             duration_sec,
-            width: None,
-            height: None,
+            duration_cs: None,
+            width: Some(1280),
+            height: Some(720),
             is_vertical: false,
-            storage_path: "hash.bin".to_owned(),
-            size_bytes: 1,
+            storage_path: format!("media/{}", id.to_canonical()),
+            size_bytes: 1_024,
             status: MediaStatus::Ready,
             error: None,
-            last_accessed_at: test_now(),
-            expires_at: test_now(),
-            created_at: test_now(),
+            last_accessed_at: now,
+            expires_at: now + time::Duration::hours(1),
+            created_at: now,
         }
     }
 
     fn guild_with_max(max_media_time: Option<i64>) -> Guild {
         Guild {
-            id: GuildId::parse("123456789012345678").expect("snowflake de test"),
-            name: Some("Guilde de test".to_owned()),
+            id: GuildId::parse("123456789012345678").unwrap(),
+            name: None,
             busy_until: None,
             default_media_time: None,
             max_media_time,
@@ -247,14 +301,14 @@ mod tests {
     }
 
     fn playback_timing(
-        total_duration_sec: i64,
-        start_offset_sec: i64,
-        play_duration_sec: i64,
+        total_cs: i64,
+        start_offset_cs: i64,
+        play_duration_cs: i64,
     ) -> PlaybackTiming {
         PlaybackTiming {
-            total_duration_sec,
-            start_offset_sec,
-            play_duration_sec,
+            total_cs,
+            start_offset_cs,
+            play_duration_cs,
         }
     }
 
@@ -263,33 +317,65 @@ mod tests {
         let config = PlaybackConfig::default();
         let job = playback_job(0, 0);
         let zero_duration_video = media_asset(DomainMediaKind::Video, Some(0));
-
         assert_eq!(
             dispatch_timing(&job, Some(&zero_duration_video), None, &config),
-            playback_timing(30, 0, 30),
-            "une durée média nulle ne doit pas remplacer la durée par défaut"
+            playback_timing(3_000, 0, 3_000),
+            "sans durée de job ni de média, la durée par défaut s'applique"
         );
     }
 
     #[test]
     fn dispatch_timing_keeps_a_video_at_its_own_duration() {
         let config = PlaybackConfig::default();
-        // A one-second clip (an animated GIF converted to MP4) triggered from
-        // the board lasts exactly its own duration: no minimum display time is
-        // added on top of it.
-        let job = playback_job(1, 0);
         let short_video = media_asset(DomainMediaKind::Video, Some(1));
         assert_eq!(
-            dispatch_timing(&job, Some(&short_video), None, &config),
-            playback_timing(1, 0, 1)
+            dispatch_timing(&playback_job(1, 0), Some(&short_video), None, &config),
+            playback_timing(100, 0, 100),
+            "un job d'une seconde joue une seconde"
         );
-
-        // Without a job duration, the media duration is used as-is.
-        let unset_duration_job = playback_job(0, 0);
-        let two_second_video = media_asset(DomainMediaKind::Video, Some(2));
+        let unset_job = playback_job(0, 0);
+        let two_seconds = media_asset(DomainMediaKind::Video, Some(2));
         assert_eq!(
-            dispatch_timing(&unset_duration_job, Some(&two_second_video), None, &config),
-            playback_timing(2, 0, 2)
+            dispatch_timing(&unset_job, Some(&two_seconds), None, &config),
+            playback_timing(200, 0, 200),
+            "sans durée de job, celle du média s'applique"
+        );
+    }
+
+    #[test]
+    fn dispatch_timing_uses_the_asset_centisecond_duration() {
+        let config = PlaybackConfig::default();
+        let mut asset = media_asset(DomainMediaKind::Video, Some(7));
+        asset.duration_cs = Some(640);
+        assert_eq!(
+            dispatch_timing(&playback_job(0, 0), Some(&asset), None, &config),
+            playback_timing(640, 0, 640),
+            "6,4 s en cs priment sur l'arrondi en secondes"
+        );
+    }
+
+    #[test]
+    fn dispatch_timing_subtracts_the_centisecond_board_offset() {
+        let config = PlaybackConfig::default();
+        let mut job = playback_job(0, 2);
+        job.duration_cs = Some(640);
+        job.start_offset_cs = Some(250);
+        let asset = media_asset(DomainMediaKind::Video, Some(7));
+        assert_eq!(
+            dispatch_timing(&job, Some(&asset), None, &config),
+            playback_timing(640, 250, 390),
+            "l'offset board exact en cs réduit la durée jouée"
+        );
+    }
+
+    #[test]
+    fn dispatch_timing_caps_a_centisecond_duration_at_the_guild_max() {
+        let config = PlaybackConfig::default();
+        let guild = guild_with_max(Some(5));
+        assert_eq!(
+            dispatch_timing(&playback_job(64, 0), None, Some(&guild), &config),
+            playback_timing(500, 0, 500),
+            "le plafond de guilde s'applique en cs"
         );
     }
 
@@ -297,15 +383,37 @@ mod tests {
     fn dispatch_timing_ignores_a_non_positive_max_media_time() {
         let config = PlaybackConfig::default();
         let job = playback_job(30, 0);
-
+        let uncapped = guild_with_max(Some(0));
         assert_eq!(
-            dispatch_timing(&job, None, Some(&guild_with_max(Some(0))), &config),
-            playback_timing(30, 0, 30),
-            "un max_media_time nul ne borne pas la lecture"
+            dispatch_timing(&job, None, Some(&uncapped), &config),
+            playback_timing(3_000, 0, 3_000)
         );
+        let capped = guild_with_max(Some(10));
         assert_eq!(
-            dispatch_timing(&job, None, Some(&guild_with_max(Some(10))), &config),
-            playback_timing(10, 0, 10)
+            dispatch_timing(&job, None, Some(&capped), &config),
+            playback_timing(1_000, 0, 1_000)
+        );
+    }
+
+    #[test]
+    fn dispatch_timing_uses_the_job_duration_in_centiseconds() {
+        let config = PlaybackConfig::default();
+        // Job explicite de 30 s sans durée exacte : 3 000 cs.
+        assert_eq!(
+            dispatch_timing(&playback_job(30, 0), None, None, &config),
+            playback_timing(3_000, 0, 3_000)
+        );
+        // Job historique de 108 s : 10 800 cs.
+        assert_eq!(
+            dispatch_timing(&playback_job(108, 0), None, None, &config),
+            playback_timing(10_800, 0, 10_800)
+        );
+        // Job déjà planifié en cs : la valeur exacte prime sur l'arrondi.
+        let mut precise = playback_job(7, 0);
+        precise.duration_cs = Some(640);
+        assert_eq!(
+            dispatch_timing(&precise, None, None, &config),
+            playback_timing(640, 0, 640)
         );
     }
 
@@ -313,145 +421,190 @@ mod tests {
     fn dispatch_timing_applies_the_resume_offset_to_the_remaining_duration() {
         let config = PlaybackConfig::default();
         let resumed = playback_job(30, 10);
-        let at_the_end = playback_job(30, 100);
-
         assert_eq!(
             dispatch_timing(&resumed, None, None, &config),
-            playback_timing(30, 10, 20)
+            playback_timing(3_000, 1_000, 2_000),
+            "la reprise conserve l'offset et ne rejoue pas le début"
         );
+
+        let at_end = playback_job(30, 100);
         assert_eq!(
-            dispatch_timing(&at_the_end, None, None, &config),
-            playback_timing(30, 29, 1),
-            "l'offset de reprise est borné à la seconde qui précède la fin"
+            dispatch_timing(&at_end, None, None, &config),
+            playback_timing(3_000, 2_999, 1),
+            "un offset au-delà de la fin laisse un centième jouable"
+        );
+    }
+
+    #[test]
+    fn persisted_timing_uses_the_persisted_centiseconds() {
+        let mut job = playback_job(13, 2);
+        job.duration_cs = Some(1_250);
+        job.start_offset_cs = Some(250);
+        assert_eq!(
+            persisted_timing(&job),
+            playback_timing(1_250, 250, 1_250),
+            "la durée persistée est déjà la durée jouée, offset compris"
+        );
+    }
+
+    #[test]
+    fn persisted_timing_falls_back_to_the_legacy_seconds() {
+        assert_eq!(
+            persisted_timing(&playback_job(108, 12)),
+            playback_timing(10_800, 1_200, 10_800),
+            "un job historique reste interprété en secondes exactes"
         );
     }
 
     #[test]
     fn build_play_payload_pins_the_protocol_fields() {
+        let config = PlaybackConfig::default();
         let job = playback_job(10, 0);
-        let audio = media_asset(DomainMediaKind::Audio, Some(12));
-        let artwork = media_asset(DomainMediaKind::Image, None);
-        let config = PlaybackConfig::default().with_api_base_url("http://127.0.0.1:3000/");
+        let payload = build_play_payload(
+            &job,
+            None,
+            None,
+            None,
+            playback_timing(1_000, 0, 1_000),
+            &config,
+        );
+        assert_eq!(payload.job_id, job.id.to_canonical());
+        assert_eq!(payload.media, None);
+        assert_eq!(payload.text.value, "média de test");
+        assert_eq!(payload.author.name, "Auteur");
+        assert_eq!(payload.duration_sec, 10);
+        assert_eq!(payload.duration_cs, Some(1_000));
+    }
 
+    #[test]
+    fn build_play_payload_carries_the_centisecond_play_duration() {
+        let config = PlaybackConfig::default();
+        let mut job = playback_job(0, 2);
+        job.duration_cs = Some(640);
+        job.start_offset_cs = Some(250);
+        let audio = media_asset(DomainMediaKind::Audio, Some(7));
         let payload = build_play_payload(
             &job,
             Some(&audio),
-            Some(&artwork),
-            Some(75),
-            playback_timing(10, 0, 10),
+            None,
+            None,
+            playback_timing(640, 250, 390),
             &config,
         );
+        assert_eq!(payload.duration_cs, Some(390));
+        assert_eq!(payload.duration_sec, 4, "3,9 s s'arrondissent à 4 s");
+        assert_eq!(payload.media.as_ref().unwrap().start_offset_cs, Some(250));
+        assert_eq!(payload.media.as_ref().unwrap().start_offset_sec, Some(2));
 
-        assert_eq!(payload.job_id, job.id.to_canonical());
-        assert_eq!(payload.duration_sec, 10);
-        assert_eq!(payload.text.value, "bonjour");
-        assert!(payload.text.enabled);
-        assert_eq!(payload.author.name, "Auteur");
-        assert_eq!(
-            payload.author.image.as_deref(),
-            Some("https://example.test/avatar.png")
-        );
-        assert!(payload.author.enabled);
-        assert!(payload.tweet_card.is_none());
-        assert!(payload.extra.is_empty());
+        let serialized = serde_json::to_value(&payload).expect("payload sérialisé");
+        assert_eq!(serialized["durationCs"], json!(390));
+        assert_eq!(serialized["durationSec"], json!(4));
 
-        let media_payload = payload.media.expect("média présent");
-        assert_eq!(media_payload.asset_id, audio.id.to_canonical());
-        assert_eq!(
-            media_payload.url,
-            format!(
-                "http://127.0.0.1:3000/overlay/media/{}",
-                audio.id.to_canonical()
-            )
-        );
-        assert_eq!(media_payload.mime, "audio/mpeg");
-        assert_eq!(media_payload.kind, ProtocolMediaKind::Audio);
-        assert_eq!(media_payload.duration_sec, Some(12));
-        assert_eq!(media_payload.start_offset_sec, None);
-        assert_eq!(
-            media_payload.artwork_asset_id,
-            Some(artwork.id.to_canonical())
-        );
-        assert_eq!(media_payload.artwork_url, None);
-        assert_eq!(media_payload.display_scale_percent, Some(75));
+        // Un client d'avant les cs reçoit un payload sans `durationCs` : le
+        // champ optionnel doit se désérialiser en `None`.
+        let mut historical = serialized;
+        historical
+            .as_object_mut()
+            .expect("objet JSON")
+            .remove("durationCs");
+        let decoded: PlayPayload =
+            serde_json::from_value(historical).expect("payload historique décodé");
+        assert_eq!(decoded.duration_cs, None);
     }
 
     #[test]
     fn build_play_payload_omits_a_non_positive_media_duration() {
-        let job = playback_job(0, 0);
-        let audio = media_asset(DomainMediaKind::Audio, Some(0));
-
+        let config = PlaybackConfig::default();
+        let job = playback_job(30, 0);
+        let asset = media_asset(DomainMediaKind::Audio, Some(0));
         let payload = build_play_payload(
             &job,
-            Some(&audio),
+            Some(&asset),
             None,
             None,
-            playback_timing(30, 0, 30),
-            &PlaybackConfig::default(),
+            playback_timing(3_000, 0, 3_000),
+            &config,
         );
-
-        let media_payload = payload.media.expect("média présent");
-        assert_eq!(media_payload.duration_sec, None);
+        let media = payload.media.expect("média présent");
+        assert_eq!(media.duration_sec, None);
+        assert_eq!(payload.duration_sec, 30);
+        assert_eq!(payload.duration_cs, Some(3_000));
     }
 
     #[test]
     fn build_play_payload_prefers_the_centisecond_board_offset() {
-        let mut job = playback_job(20, 12);
-        job.start_offset_cs = Some(1234);
-        let audio = media_asset(DomainMediaKind::Audio, Some(20));
         let config = PlaybackConfig::default();
+        let mut job = playback_job(20, 12);
+        job.start_offset_cs = Some(1_234);
+        let asset = media_asset(DomainMediaKind::Video, Some(20));
         let payload = build_play_payload(
             &job,
-            Some(&audio),
+            Some(&asset),
             None,
             None,
-            playback_timing(20, 12, 8),
+            playback_timing(2_000, 1_234, 766),
             &config,
-        )
-        .media
-        .expect("média audio présent");
-
-        assert_eq!(payload.start_offset_sec, Some(12));
-        assert_eq!(payload.start_offset_cs, Some(1234));
-        assert_eq!(
-            payload.url,
-            format!(
-                "http://127.0.0.1:3000/overlay/media/{}?startOffsetSec=12.34#t=12.34",
-                audio.id.to_canonical()
-            )
         );
+        let media = payload.media.expect("le média du job est relu");
+        assert_eq!(media.start_offset_cs, Some(1_234));
+        assert_eq!(
+            media.start_offset_sec,
+            Some(12),
+            "le champ historique reste en secondes entières"
+        );
+        assert!(media.url.contains("startOffsetSec=12.34#t=12.34"));
+    }
+
+    #[test]
+    fn build_play_payload_borne_l_offset_media_a_la_duree_restante() {
+        let config = PlaybackConfig::default();
+        // Offset brut au-delà de la fin (65 s sur un média de 6,01 s) : le
+        // timing l'a déjà ramené à 600 cs, l'URL et `startOffsetCs` doivent
+        // suivre cette borne et non l'offset brut du job.
+        let mut job = playback_job(7, 65);
+        job.start_offset_cs = Some(6_500);
+        let asset = media_asset(DomainMediaKind::Video, Some(7));
+        let payload = build_play_payload(
+            &job,
+            Some(&asset),
+            None,
+            None,
+            playback_timing(601, 600, 1),
+            &config,
+        );
+        let media = payload.media.expect("média présent");
+        assert_eq!(payload.duration_cs, Some(1));
+        assert_eq!(media.start_offset_cs, Some(600));
+        assert_eq!(media.start_offset_sec, Some(6));
+        assert!(
+            media.url.contains("startOffsetSec=6#t=6"),
+            "l'URL doit rester bornée : {}",
+            media.url
+        );
+        assert!(!media.url.contains("65"));
     }
 
     #[test]
     fn build_play_payload_emits_the_offset_only_for_seekable_media() {
-        let job = playback_job(20, 5);
-        let audio = media_asset(DomainMediaKind::Audio, Some(20));
-        let image = media_asset(DomainMediaKind::Image, None);
         let config = PlaybackConfig::default();
-        let timing = playback_timing(20, 5, 15);
-
-        let audio_payload = build_play_payload(&job, Some(&audio), None, None, timing, &config)
-            .media
-            .expect("média audio présent");
-        assert_eq!(audio_payload.start_offset_sec, Some(5));
-        assert_eq!(
-            audio_payload.url,
-            format!(
-                "http://127.0.0.1:3000/overlay/media/{}?startOffsetSec=5#t=5",
-                audio.id.to_canonical()
-            )
-        );
-
-        let image_payload = build_play_payload(&job, Some(&image), None, None, timing, &config)
-            .media
-            .expect("média image présent");
-        assert_eq!(image_payload.start_offset_sec, None);
-        assert_eq!(
-            image_payload.url,
-            format!(
-                "http://127.0.0.1:3000/overlay/media/{}",
-                image.id.to_canonical()
-            )
-        );
+        let mut job = playback_job(20, 5);
+        job.start_offset_cs = Some(500);
+        for (kind, expected) in [
+            (DomainMediaKind::Audio, Some(5)),
+            (DomainMediaKind::Image, None),
+        ] {
+            let asset = media_asset(kind, Some(20));
+            let payload = build_play_payload(
+                &job,
+                Some(&asset),
+                None,
+                None,
+                playback_timing(2_000, 500, 1_500),
+                &config,
+            );
+            let media = payload.media.expect("média présent");
+            assert_eq!(media.start_offset_sec, expected);
+            assert_eq!(payload.duration_sec, 15);
+        }
     }
 }

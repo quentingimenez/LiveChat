@@ -34,6 +34,7 @@ struct PlaybackJobRow {
     status: String,
     resume_offset_sec: i64,
     start_offset_cs: Option<i64>,
+    duration_cs: Option<i64>,
     last_playback_state_at: Option<i64>,
     submission_date: i64,
     execution_date: i64,
@@ -62,6 +63,7 @@ impl PlaybackJobRow {
             status: decode(TABLE, "status", &self.status, JobStatus::from_db_str)?,
             resume_offset_sec: self.resume_offset_sec,
             start_offset_cs: self.start_offset_cs,
+            duration_cs: self.duration_cs,
             last_playback_state_at: from_opt_ms(
                 TABLE,
                 "last_playback_state_at",
@@ -104,10 +106,10 @@ impl PlaybackJobsRepository {
         sqlx::query(
             "INSERT INTO playback_jobs ( \
                 id, guild_id, media_asset_id, text, show_text, author_name, author_image, \
-                duration_sec, source, status, resume_offset_sec, start_offset_cs, \
+                duration_sec, duration_cs, source, status, resume_offset_sec, start_offset_cs, \
                 last_playback_state_at, submission_date, execution_date, scheduled_at, \
                 started_at, finished_at, queue_position \
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(job.id.to_canonical())
         .bind(job.guild_id.as_str())
@@ -117,6 +119,7 @@ impl PlaybackJobsRepository {
         .bind(job.author_name.as_deref())
         .bind(job.author_image.as_deref())
         .bind(job.duration_sec)
+        .bind(job.duration_cs)
         .bind(job.source.as_db_str())
         .bind(job.status.as_db_str())
         .bind(job.resume_offset_sec)
@@ -329,13 +332,17 @@ impl PlaybackJobsRepository {
     ///
     /// Efface `started_at`/`finished_at` et le marqueur de retrait
     /// (`removed_at`/`removed_by`, migration 0024) ; conserve les données
-    /// auteur et l'offset de départ. Utile pour relancer un job échoué ou
-    /// rejouer le dernier média.
+    /// auteur. La durée exacte et les offsets de départ sont remis à zéro : un
+    /// job dispatché porte la durée déjà jouée et l'offset consommé, qu'un
+    /// re-dispatch soustrairait une seconde fois. Le média est donc rejoué
+    /// depuis le début. Utile pour relancer un job échoué ou rejouer le
+    /// dernier média.
     pub async fn requeue(&self, id: PlaybackJobId, scheduled_at: UtcDateTime) -> DbResult<bool> {
         let result = sqlx::query(
             "UPDATE playback_jobs \
              SET status = 'PENDING', started_at = NULL, finished_at = NULL, \
-                 removed_at = NULL, removed_by = NULL, scheduled_at = ? \
+                 removed_at = NULL, removed_by = NULL, duration_cs = NULL, \
+                 start_offset_cs = NULL, resume_offset_sec = 0, scheduled_at = ? \
              WHERE id = ?",
         )
         .bind(to_ms(scheduled_at))

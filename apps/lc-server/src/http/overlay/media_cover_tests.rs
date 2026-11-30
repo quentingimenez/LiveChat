@@ -26,6 +26,7 @@ fn asset_row(harness: &Harness, name: &str, kind: MediaKind, mime: &str) -> Medi
         kind,
         mime: mime.to_owned(),
         duration_sec: (kind != MediaKind::Image).then_some(30),
+        duration_cs: (kind != MediaKind::Image).then_some(3000),
         width: Some(480),
         height: Some(360),
         is_vertical: false,

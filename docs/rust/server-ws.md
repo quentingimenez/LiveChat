@@ -170,7 +170,7 @@ Règles de complétude :
 | `welcome` | `{protocolVersion:2, guildId, clientId, sessionMode, serverVersion, serverTime, config:{showTextDefault, defaultMediaTime, maxMediaTime}, currentJob?}` | unicast, juste après hello |
 | `settings` | `{guildId, sessionMode, showTextDefault, defaultMediaTime, maxMediaTime}` | unicast après `welcome`, puis broadcast sur changement (API admin) |
 | `peers` | `{guildId, peers: [{clientId, label}]}` | broadcast room ; dédupliqué par `clientId`, trié (label puis clientId), tronqué à 8 |
-| `play` | `{jobId, media: {assetId, url, mime, kind, durationSec, isVertical, startOffsetSec}\|null, text, author, tweetCard: ...\|null, durationSec}` | **unicast par socket** (URL signée pour son `clientId`) ; `startOffsetSec` et `tweetCard` toujours présents (null autorisé) |
+| `play` | `{jobId, media: {assetId, url, mime, kind, durationSec, isVertical, startOffsetSec}\|null, text, author, tweetCard: ...\|null, durationSec, durationCs?}` | **unicast par socket** (URL signée pour son `clientId`) ; `startOffsetSec` et `tweetCard` toujours présents (null autorisé) ; `durationCs` (centièmes) est omis par un serveur historique et `durationSec = ceil(durationCs / 100)` |
 | `stop` | `{reason: manual\|preempt\|revoked\|purge, jobId: string\|null}` | broadcast room (moteur / admin) |
 | `ack` | `{ref, ok, error?: {code, message}}` | unicast en réponse aux requêtes le demandant |
 | `error` | `{code, message, jobId?}` | erreur **non fatale** émise effectivement (rév. 4) : `dispatch_failed` (aucun socket de la room n'a pu recevoir un `play` média) et `internal_error` (échec moteur après `ack` de `stop.request`/`media.trigger`) |

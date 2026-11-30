@@ -61,8 +61,9 @@ Conventions :
   fichiers et vérifie qu'ils se ré-sérialisent à l'identique.
 - Les chemins `/ws`, `/socket.io/`, `/overlay/...` sont relatifs à `API_URL`.
 - Les timestamps sont en **millisecondes epoch UTC** ; `exp` des URLs média en **secondes**.
-- Les nombres de durée (`durationSec`, `remainingMs`, `defaultMediaTime`, `maxMediaTime`) sont
-  des entiers ; `remainingMs` est en millisecondes.
+- Les nombres de durée (`durationSec`, `durationCs`, `remainingMs`, `defaultMediaTime`,
+  `maxMediaTime`) sont des entiers ; `durationCs` est en **centièmes de seconde**,
+  `remainingMs` en millisecondes.
 
 ---
 
@@ -550,7 +551,7 @@ choisit celui dont `startedAt` est le plus récent et journalise un `warn` — i
 ```
 
 Le payload `play` est **strictement** celui de v1 (`index.ts:26-48`,
-`messagesWorker.ts:44-113`, copie scheduler `playbackScheduler.ts:48-117`), à trois exceptions
+`messagesWorker.ts:44-113`, copie scheduler `playbackScheduler.ts:48-117`), à quatre exceptions
 près :
 
 1. `media.url` est une **URL signée** (§8), valable 300 s, signée pour le `clientId` de la
@@ -560,13 +561,31 @@ près :
    (`messagesWorker.ts:81-91`) ; `media.startOffsetCs` (entier, optionnel) l'accompagne pour un
    offset de board au centième et prime sur lui côté client.
 3. Les champs inconnus de `tweetCard` sont admis (voir §6.2.1).
+4. `payload.durationCs` (entier, optionnel, en centièmes de seconde) porte la durée réellement
+   jouée **exactement** ; `durationSec = ceil(durationCs / 100)` reste émis pour les clients
+   historiques. Un serveur historique n'émet que `durationSec` : son absence est le comportement
+   de compatibilité, pas une erreur.
+
+Champs de durée du payload :
+
+| Champ | Type | Unité | Présence | Sens |
+|---|---|---|---|---|
+| `durationCs` | entier | centièmes de seconde | optionnel ; omis par un serveur historique | durée réellement jouée, exacte |
+| `durationSec` | entier | secondes | toujours émis | `ceil(durationCs / 100)` ; fait foi quand `durationCs` est absent |
+
+`durationCs` est la **source de vérité** de la durée jouée. Le client démarre le compte à rebours
+de l'overlay sur `durationCs / 100` (6.4 s pour `640`), et seulement en son absence sur
+`durationSec` ; un `durationCs` null, nul, négatif ou non entier est ignoré au profit de
+`durationSec`. Le client ne dépasse jamais la fin réelle du média : l'affichage est plafonné par
+`duration - currentTime` de l'élément qui joue, même quand `durationCs` est plus grand.
 
 Rappels de construction v1 conservés :
 - `media.kind = asset.kind.toLowerCase()` (base en MAJUSCULES `IMAGE`/`AUDIO`/`VIDEO`) ;
   `media` = `null` si le job n'a pas de média (`messagesWorker.ts:81-91`).
 - `media.durationSec` = durée de l'asset (ou `null`), `play.durationSec` = durée effective du job
   = `job.durationSec - startOffsetSec` pour un média non `IMAGE`, minimum 1
-  (`messagesWorker.ts:26-42`).
+  (`messagesWorker.ts:26-42`) ; c'est le plafond (`ceil`) de `durationCs`, émis quand le serveur
+  connaît la durée exacte.
 - `text.value` = caption tweet si carte tweet, sinon caption riche média, sinon `job.text ?? ""` ;
   `text.enabled` = `caption.length > 0` si carte tweet, sinon `job.showText`
   (`messagesWorker.ts:66-72`).
@@ -820,6 +839,7 @@ currentJob?: CurrentJob }`
   author: { name: string, image: string|null, enabled: boolean },
   tweetCard: TweetCardPayload|null,
   durationSec: number,
+  durationCs?: number,
   ...champs inconnus tolérés
 }
 MediaPayload = {
@@ -840,6 +860,11 @@ TweetCardVideo = { url: string, mime: string|null, isVertical: boolean|null,
 ```
 (v1 `index.ts:18-48`, `messagesWorker.ts:44-113`, carte riche
 `richOverlayPayload.ts:3-19`).
+
+`durationCs` (entier, optionnel, centièmes de seconde) : durée réellement jouée exacte ;
+`durationSec = ceil(durationCs / 100)`. Omis par un serveur historique, auquel cas `durationSec`
+fait foi. Le client ne dépasse jamais la fin réelle du média même si `durationCs` est plus grand.
+`currentJob` (§6.1.1) étant un `PlayPayload`, il porte le même champ.
 
 **Clés inconnues (rév. 4)** : `lc-protocol` conserve les clés non modélisées de `PlayPayload` et
 `TweetCardPayload` dans un champ `extra` (`#[serde(flatten)] serde_json::Map`), ré-émises à
@@ -1026,7 +1051,7 @@ Aucune clé ne change de casse ; le renderer conservé lit les mêmes noms qu'en
 |---|---|---|
 | Enveloppe | `v`, `type`, `id`, `ts`, `payload` | nouvelle |
 | `hello` | `token`, `appVersion`, `clientId`, `sessionMode` | handshake.auth (`socket-service.ts:145-148`) |
-| `play` | `jobId`, `media`, `text`, `author`, `tweetCard`, `durationSec` | `index.ts:26-48` |
+| `play` | `jobId`, `media`, `text`, `author`, `tweetCard`, `durationSec`, `durationCs` (optionnel) | `index.ts:26-48` + nouveau |
 | `play.media` | `assetId`, `url`, `mime`, `kind`, `durationSec`, `isVertical`, `startOffsetSec` | `index.ts:28-36` |
 | `play.text` | `value`, `enabled` | `index.ts:37-40` |
 | `play.author` | `name`, `image`, `enabled` | `index.ts:41-45` |
@@ -1072,7 +1097,7 @@ REST conservé hors WS (rév. 2 : inventaire **22 → 21 endpoints**, `GET /over
 | envoi `stop {reason:'revoked'}` | après `revoked_at`, **diffusion room du `stop` puis close `4402`** (ordre garanti par la file du socket) ; libération moteur sans second `stop` (`Hub::close_client`, rév. 3) |
 | purge admin | `stop {reason:'purge', jobId:null}` via `broadcast_purge` (`engine.stop_all_with_reason`) + libération de tous les jobs (rév. 3 ; v1 `adminRoutes.ts:2747,2776-2831`) |
 | plafonds / origine `/ws` | vérifiés à `Hub::register` (3/client, 16/guilde) et à l'upgrade (`Origin` allowlist) ; closes `4409 too_many_connections` / `1008 origin_not_allowed` (rév. 3) |
-| dispatch d'un job | `play` émis **par socket** avec URL signée (cf. §8.2) ; `busyUntil = startedAt + durationSec*1000 + 250` (parité `playbackScheduler.ts:849-918`) ; job texte-seul = `play` `media:null` compté comme servi (§6.2) |
+| dispatch d'un job | `play` émis **par socket** avec URL signée (cf. §8.2) ; `busyUntil = startedAt + durationCs*10 + lock_padding_ms` (durée exacte en centièmes, `lock_padding_ms` inchangé ; parité `playbackScheduler.ts:849-918`) ; job texte-seul = `play` `media:null` compté comme servi (§6.2) |
 
 ---
 

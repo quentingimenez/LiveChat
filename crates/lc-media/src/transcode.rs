@@ -60,8 +60,11 @@ pub struct NormalizedMedia {
     pub kind: MediaKind,
     /// Type MIME du fichier produit.
     pub mime: String,
-    /// Durée en secondes (absente pour une image).
+    /// Durée en secondes (absente pour une image), `ceil(duration_cs / 100)`.
     pub duration_sec: Option<i64>,
+    /// Durée exacte en centièmes de seconde, telle que sondée (absente pour
+    /// une image ou un flux sans durée exploitable).
+    pub duration_cs: Option<i64>,
     /// Largeur en pixels.
     pub width: Option<u32>,
     /// Hauteur en pixels.
@@ -401,14 +404,14 @@ pub async fn normalize_audio(
         }
     }
     MediaStorage::commit_file(&staged, &output)?;
-    let duration = probed.and_then(|probed| probed.duration_ceil_sec());
+    let duration_cs = probed.and_then(|probed| probed.duration_cs());
     let mut normalized = finalize(
         MediaKind::Audio,
         AUDIO_MIME,
         &output,
         probed,
         None,
-        duration,
+        duration_cs,
     )?;
     if let Some(cover) = probed.and_then(|probed| probed.cover.as_ref()) {
         normalized.cover = extract_cover(input, output_base, cover, config).await;
@@ -598,16 +601,16 @@ pub async fn normalize_video(
             .ok()
     };
     let reference = output_probe.as_ref().or(probed);
-    let durations = reference
-        .and_then(|reference| reference.duration_ceil_sec())
-        .or_else(|| probed.and_then(|probed| probed.duration_ceil_sec()));
+    let duration_cs = reference
+        .and_then(|reference| reference.duration_cs())
+        .or_else(|| probed.and_then(|probed| probed.duration_cs()));
     finalize(
         MediaKind::Video,
         VIDEO_MIME,
         &output,
         reference,
         Some(config.video.max_height),
-        durations,
+        duration_cs,
     )
 }
 
@@ -668,13 +671,17 @@ async fn transcode_video(
 }
 
 /// Vérifie le résultat normalisé et construit [`NormalizedMedia`].
+///
+/// `duration_cs` est la durée exacte sondée en centièmes de seconde : la
+/// seconde affichée en est dérivée (`ceil(duration_cs / 100)`) pour que les
+/// deux colonnes ne divergent jamais.
 pub fn finalize(
     kind: MediaKind,
     mime: &str,
     output: &Path,
     probed: Option<&ProbeInfo>,
     max_height: Option<u32>,
-    duration_sec: Option<i64>,
+    duration_cs: Option<i64>,
 ) -> MediaResult<NormalizedMedia> {
     finalize_with_min_size(
         kind,
@@ -682,7 +689,7 @@ pub fn finalize(
         output,
         probed,
         max_height,
-        duration_sec,
+        duration_cs,
         MIN_MEDIA_BYTES,
     )
 }
@@ -693,7 +700,7 @@ fn finalize_with_min_size(
     output: &Path,
     probed: Option<&ProbeInfo>,
     max_height: Option<u32>,
-    duration_sec: Option<i64>,
+    duration_cs: Option<i64>,
     min_size_bytes: u64,
 ) -> MediaResult<NormalizedMedia> {
     let size_bytes = MediaStorage::file_size(output)?;
@@ -705,10 +712,17 @@ fn finalize_with_min_size(
         ));
     }
     let (width, height) = dimensions_for(kind, probed, max_height);
+    let duration_cs = if kind == MediaKind::Image {
+        None
+    } else {
+        duration_cs.filter(|duration_cs| *duration_cs > 0)
+    };
+    // Une durée inconnue reste une seconde : l'affichage et la lecture ne
+    // changent pas de comportement pour les anciens médias sans durée exacte.
     let duration = if kind == MediaKind::Image {
         None
     } else {
-        duration_sec.filter(|duration| *duration > 0).or(Some(1))
+        duration_cs.map(probe::seconds_from_cs).or(Some(1))
     };
     if kind == MediaKind::Video {
         let has_video = probed.map(|probed| probed.has_video).unwrap_or(true);
@@ -725,6 +739,7 @@ fn finalize_with_min_size(
         kind,
         mime: mime.to_string(),
         duration_sec: duration,
+        duration_cs,
         width,
         height,
         is_vertical,
@@ -2009,7 +2024,7 @@ mod tests {
             &path,
             Some(&probed_video()),
             Some(1080),
-            Some(5),
+            Some(500),
         )
         .unwrap_err();
         assert!(error.is(MediaErrorCode::InvalidMedia));
@@ -2027,11 +2042,12 @@ mod tests {
             &path,
             Some(&probed_video()),
             Some(1080),
-            Some(12),
+            Some(1200),
         )
         .unwrap();
         assert_eq!(normalized.kind, MediaKind::Video);
         assert_eq!(normalized.duration_sec, Some(12));
+        assert_eq!(normalized.duration_cs, Some(1200));
         assert_eq!(normalized.size_bytes, 4096);
         assert_eq!(
             (normalized.width, normalized.height),
@@ -2054,6 +2070,7 @@ mod tests {
         .unwrap();
         assert!(normalized.is_vertical);
         assert_eq!(normalized.duration_sec, Some(1));
+        assert_eq!(normalized.duration_cs, None);
         let image = finalize(
             MediaKind::Image,
             "image/png",
@@ -2064,5 +2081,40 @@ mod tests {
         )
         .unwrap();
         assert_eq!(image.duration_sec, None);
+        assert_eq!(image.duration_cs, None);
+    }
+
+    // Ce que protège ce test : la durée exacte traverse `finalize` sans perte
+    // (plus d'arrondi en secondes à l'entrée), et `duration_sec` en reste le
+    // plafond calculé, pour un audio comme pour une vidéo.
+    #[test]
+    fn finalize_keeps_the_exact_duration_in_centiseconds() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let path = directory.path().join("clip.mp4");
+        std::fs::write(&path, vec![0_u8; 4096]).unwrap();
+        for kind in [MediaKind::Audio, MediaKind::Video] {
+            let normalized = finalize(
+                kind,
+                "video/mp4",
+                &path,
+                Some(&probed_video()),
+                None,
+                Some(601),
+            )
+            .unwrap();
+            assert_eq!(normalized.duration_cs, Some(601), "kind = {kind:?}");
+            assert_eq!(normalized.duration_sec, Some(7), "kind = {kind:?}");
+        }
+        let unknown = finalize(
+            MediaKind::Audio,
+            "audio/mp4",
+            &path,
+            Some(&probed_video()),
+            None,
+            Some(0),
+        )
+        .unwrap();
+        assert_eq!(unknown.duration_cs, None);
+        assert_eq!(unknown.duration_sec, Some(1));
     }
 }

@@ -100,6 +100,7 @@ mod tests {
             kind,
             mime: "image/png".into(),
             duration_sec: None,
+            duration_cs: None,
             width: None,
             height: None,
             is_vertical: false,

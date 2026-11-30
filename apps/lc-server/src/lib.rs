@@ -227,6 +227,9 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     // Board videos without a picture get their cover (platform thumbnail, else
     // one of their own frames), including a cover row whose file disappeared.
     media::spawn_cover_backfill(&state);
+    // Assets stored before `duration_cs` keep only whole seconds: probe their
+    // files once, in the background, so playback gets the exact duration.
+    media::spawn_duration_backfill(&state);
 
     // Runtime Discord facultatif : `Disabled` (token absent) et l'absence de base
     // ne bloquent jamais le démarrage. La sonde `/health` est branchée avant la

@@ -1,6 +1,6 @@
 # Protocole v2 LiveChat — spécification GELÉE
 
-> **FROZEN rev. 5 pour l'implémentation** — 2026-11-23 — owner : `protocole-v2` — statut : gelé (Phase 0)
+> **FROZEN rev. 6 pour l'implémentation** — 2026-11-30 — owner : `protocole-v2` — statut : gelé (Phase 0)
 >
 > Révision 2 (2026-11-09, décisions Lead sur les 5 points ouverts) : TTL média adaptatif (§8.1),
 > `stop.request` avec `jobId`/`source` (§5.6), invariant « un seul job `PLAYING` » (§6.1.1),
@@ -16,6 +16,9 @@
 > `extra` (§2, §7.9, §16). Révision 5 (2026-11-23, feat/media-pause) : pause partagée de guilde
 > avec `pause.request` C→S (§5.9), `pause` S→C (§6.10) et `welcome.paused` (§6.1), sans
 > changement de `protocolVersion` (les champs sont optionnels et rétrocompatibles).
+> Révision 6 (2026-11-30, feat/overlay-shared-seek) : seek partagé de guilde avec
+> `seek.request` C→S (§5.10) et `seek` S→C (§6.11), toujours sans changement de
+> `protocolVersion`.
 > Révision 1 (2026-11-09) : version initiale gelée.
 >
 > Toute modification de ce document est une rupture de contrat : elle exige l'accord du Lead,
@@ -305,6 +308,7 @@ consommée par la boucle de la session.
 | `error` | `ClientErrorPayload` | aucune (log) |
 | `stop.request` | `StopRequestPayload` (`{}`) | `ack` puis `stop` (reason `manual`) |
 | `pause.request` | `PauseRequestPayload` | `ack` puis `pause` (état partagé de la guilde) |
+| `seek.request` | `SeekRequestPayload` | `ack` puis `seek` (position partagée de la guilde) |
 | `media.trigger` | `MediaTriggerPayload` | `ack` puis `play` quand la file le réclame (aucune interruption) |
 | `peers.request` | `PeersRequestPayload` (`{}`) | `ack` puis `peers` |
 
@@ -440,6 +444,32 @@ Une pause **n'arrête pas** le job : il reste `PLAYING` en base, le watchdog ne 
 le temps passé en pause est exclu : `started_at` est décalé d'autant pour que le `remainingMs` d'un
 client qui rejoint ensuite reste cohérent avec la position réelle du média.
 
+### 5.10 `seek.request`
+
+```json
+{"v":2,"type":"seek.request","id":"cli-seek-request-0001","ts":1794182400000,"payload":{"deltaSec":10}}
+```
+
+```json
+{"v":2,"type":"seek.request","id":"cli-seek-request-0002","ts":1794182400000,"payload":{"positionRatio":0.5}}
+```
+
+Payload (rév. 6) : exactement **un** des deux champs, l'autre omis. `deltaSec` est un déplacement
+relatif en secondes (négatif = reculer) ; `positionRatio` est une position relative dans la fenêtre
+du job, dans `[0, 1]`. Une demande avec les deux champs, aucun, une valeur non finie ou un ratio
+hors bornes est refusée (`bad_request`).
+
+Serveur : `ack {ok:true}` puis `seek` (§6.11) à la room de guilde. Erreurs sans diffusion :
+`nothing_playing` (aucun job `PLAYING`), `not_seekable` (média absent ou de kind image/texte),
+`rate_limited` (une demande par seconde maximum), `read_only` en session invitée. Le serveur borne
+toujours la cible à la fenêtre du job et lui laisse au moins une seconde à jouer ; le client n'a pas
+à recalculer les bornes.
+
+Le seek ne change ni `durationSec` ni `startOffsetSec` du job : il déplace seulement `start_at` en
+base, donc le restant (`remainingMs`) et la position de reprise des clients qui rejoignent suivent
+sans nouvelle forme de payload. Pendant une pause partagée, le seek déplace aussi le `remainingMs`
+gelé : les appareils restent figés à la nouvelle position, sans relancer la lecture.
+
 ---
 
 ## 6. Messages serveur → client (S→C)
@@ -452,7 +482,8 @@ client qui rejoint ensuite reste cohérent avec la position réelle du média.
 | `play` | `PlayPayload` | dispatch d'un job (media signé par client) |
 | `stop` | `StopPayload` | arrêt manuel, révocation, purge |
 | `pause` | `PausePayload` | pause/reprise partagée de la guilde |
-| `ack` | `AckPayload` | réponse à `stop.request`, `pause.request`, `media.trigger`, `peers.request` |
+| `seek` | `SeekPayload` | seek partagé de la guilde |
+| `ack` | `AckPayload` | réponse à `stop.request`, `pause.request`, `seek.request`, `media.trigger`, `peers.request` |
 | `error` | `ServerErrorPayload` | erreur non fatale (dispatch, média indisponible) |
 | `media.ingestion` | `MediaIngestionPayload` | fin d'une ingestion asynchrone du board, envoyée aux sockets du client demandeur |
 | `board.changed` | `BoardChangedPayload` | ajout/modification/suppression d'un item du board, diffusé à la guilde |
@@ -500,6 +531,9 @@ client qui rejoint ensuite reste cohérent avec la position réelle du média.
 
 Formule client de reprise : `elapsedSec = max(0, durationSec - ceil(remainingMs/1000))` puis
 `seekSec = (media.startOffsetCs != null ? media.startOffsetCs / 100 : media.startOffsetSec ?? 0) + elapsedSec`.
+Un seek partagé déplace `startedAt` de la même quantité que la cible : la formule reste valable pour
+un client qui rejoint après un seek, et `remainingMs` (rév. 6) reflète directement la nouvelle
+position.
 `startOffsetCs` (centièmes) porte l'offset précis d'un média de board et prime sur
 `startOffsetSec`, qui reste l'entier de compatibilité. Si `currentJob` est absent : le client
 efface tout état de lecture local et attend le prochain `play`.
@@ -630,10 +664,10 @@ maximum** (`MAX_PEERS`, dédupliqués) ; au-delà, la liste est tronquée après
 - Les trois champs sont **omis** (`skip_serializing_if`) quand ils sont absents ; un client qui ne
   les connaît pas reste compatible.
 - Codes d'erreur d'ack : `read_only`, `item_not_found`, `media_not_ready`, `invalid_payload`,
-  `rate_limited`, `nothing_playing`, `internal_error`.
+  `bad_request`, `not_seekable`, `rate_limited`, `nothing_playing`, `internal_error`.
 - Les messages de flux (`playback.state`, `playback.ended`, `heartbeat`, `error`) ne sont
   **jamais** acquittés (économie de trames) ; seules les requêtes (`stop.request`,
-  `pause.request`, `media.trigger`, `peers.request`) le sont.
+  `pause.request`, `seek.request`, `media.trigger`, `peers.request`) le sont.
 
 ### 6.7 `error` (S→C)
 
@@ -706,6 +740,23 @@ supplémentaire. `media_unavailable` reste réservé aux hooks média Phase 5.
 - La pause n'est pas un `stop` : aucun `playback.ended`, aucune libération du job. À la reprise, le
   job repart de `startedAt` comme si le temps ne s'était pas écoulé.
 
+### 6.11 `seek`
+
+```json
+{"v":2,"type":"seek","id":"srv-seek-0001","ts":1794182400000,"payload":{"jobId":"clx7q2x0b0001abcd1234efgh","positionMs":65000,"remainingMs":55000,"paused":false}}
+```
+
+- Émis à toute la room de guilde après un `seek.request` accepté (§5.10), y compris à l'appareil
+  demandeur : chaque renderer applique la position sans renvoyer de demande.
+- `jobId` : job déplacé. `positionMs` : position **absolue** dans le média, offset de départ compris
+  (`startOffsetCs/100` sinon `startOffsetSec`, plus le déplacement dans le job) : le renderer peut
+  l'affecter directement à `currentTime`. `remainingMs` : restant du job après le seek, au moins
+  1 000 ms. `paused` : `true` si la guilde était en pause partagée au moment du seek ; le renderer
+  reste alors figé et ne relance pas la lecture.
+- Le seek ne modifie ni `durationSec` ni `startOffsetSec` : la fenêtre du job reste la même, seule
+  l'ancre de lecture (`startedAt`) est déplacée. Un overlay qui rejoint ensuite reçoit un
+  `currentJob` cohérent via la formule §6.1.1, sans message supplémentaire.
+
 ---
 
 ## 7. Structures de payload — référence
@@ -741,6 +792,8 @@ absent/null = tous les jobs de la guilde ; `source` informatif, défaut serveur 
 `PauseRequestPayload = { paused: boolean, remainingMs?: number }` (rév. 5) : `paused:false` =
 reprise ; `remainingMs` borné au restant réel du job. `v2_pause_request.json` /
 `v2_resume_request.json`.
+`SeekRequestPayload = { deltaSec?: number, positionRatio?: number }` (rév. 6) : exactement un des
+deux champs ; `positionRatio` dans `[0, 1]` ; les valeurs sont finies.
 `PeersRequestPayload = {}` (objet vide obligatoire).
 
 ### 7.7 `MediaTriggerPayload`
@@ -793,10 +846,13 @@ TweetCardVideo = { url: string, mime: string|null, isVertical: boolean|null,
 l'identique lors de la sérialisation (une map vide n'émet aucune clé). Ce round-trip fidèle est
 vérifié par un test dédié des fixtures golden.
 
-### 7.10 `StopPayload` / `PausePayload`
+### 7.10 `StopPayload` / `PausePayload` / `SeekPayload`
 `StopPayload = { reason: "manual"|"preempt"|"revoked"|"purge", jobId: string|null }`.
 `PausePayload = { paused: boolean, jobId?: string, remainingMs?: number }` (rév. 5) : `remainingMs`
 présent à la pause, omis à la reprise ; `jobId` omis quand aucun job n'est visé.
+`SeekPayload = { jobId: string, positionMs: number, remainingMs: number, paused: boolean }`
+(rév. 6) : `positionMs` absolu dans le média (offset de départ inclus), `remainingMs` au moins
+1 000 ms, `paused` reflète la pause partagée au moment du seek.
 
 ### 7.11 `PeersPayload`
 `{ guildId: string, peers: { clientId: string, label: string }[] }` (`index.ts:78-86`).

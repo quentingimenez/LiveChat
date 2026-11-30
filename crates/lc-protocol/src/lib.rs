@@ -147,6 +147,8 @@ pub mod msg_type {
     pub const STOP_REQUEST: &str = "stop.request";
     /// C→S : demande de pause ou de reprise de la guilde.
     pub const PAUSE_REQUEST: &str = "pause.request";
+    /// C→S : demande de déplacement dans la lecture en cours.
+    pub const SEEK_REQUEST: &str = "seek.request";
     /// C→S : déclenchement d'un média.
     pub const MEDIA_TRIGGER: &str = "media.trigger";
     /// C→S : demande de la liste des pairs.
@@ -165,6 +167,8 @@ pub mod msg_type {
     pub const STOP: &str = "stop";
     /// S→C : la guilde est mise en pause ou en reprise pour tous ses overlays.
     pub const PAUSE: &str = "pause";
+    /// S→C : nouvelle position de lecture partagée après un seek.
+    pub const SEEK: &str = "seek";
     /// S→C : acquittement d'un `stop.request` ou `media.trigger`.
     pub const ACK: &str = "ack";
     /// S→C : result of a media ingestion requested by this overlay client.
@@ -377,6 +381,9 @@ pub enum ClientMessage {
     /// Demande de pause ou de reprise de la guilde.
     #[serde(rename = "pause.request")]
     PauseRequest(PauseRequestPayload),
+    /// Demande de déplacement dans la lecture en cours.
+    #[serde(rename = "seek.request")]
+    SeekRequest(SeekRequestPayload),
     /// Déclenchement d'un média.
     #[serde(rename = "media.trigger")]
     MediaTrigger(MediaTriggerPayload),
@@ -400,6 +407,7 @@ impl ClientMessage {
             Self::Error(_) => msg_type::ERROR,
             Self::StopRequest(_) => msg_type::STOP_REQUEST,
             Self::PauseRequest(_) => msg_type::PAUSE_REQUEST,
+            Self::SeekRequest(_) => msg_type::SEEK_REQUEST,
             Self::MediaTrigger(_) => msg_type::MEDIA_TRIGGER,
             Self::PeersRequest(_) => msg_type::PEERS_REQUEST,
             Self::DeviceSettingsState(_) => msg_type::DEVICE_SETTINGS_STATE,
@@ -429,6 +437,9 @@ pub enum ServerMessage {
     /// Pause ou reprise de la guilde.
     #[serde(rename = "pause")]
     Pause(PausePayload),
+    /// Nouvelle position de lecture partagée après un seek.
+    #[serde(rename = "seek")]
+    Seek(SeekPayload),
     /// Acquittement.
     #[serde(rename = "ack")]
     Ack(AckPayload),
@@ -466,6 +477,7 @@ impl ServerMessage {
             Self::Play(_) => msg_type::PLAY,
             Self::Stop(_) => msg_type::STOP,
             Self::Pause(_) => msg_type::PAUSE,
+            Self::Seek(_) => msg_type::SEEK,
             Self::Ack(_) => msg_type::ACK,
             Self::Error(_) => msg_type::ERROR,
             Self::MediaIngestion(_) => msg_type::MEDIA_INGESTION,
@@ -693,6 +705,35 @@ pub struct PauseRequestPayload {
     /// Temps restant estimé du job au moment de la pause, en millisecondes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remaining_ms: Option<u64>,
+}
+
+/// Payload de `seek.request`.
+///
+/// Une demande porte **soit** un déplacement relatif (`deltaSec`, négatif pour
+/// reculer), **soit** une position relative dans le job (`positionRatio`, entre
+/// 0 et 1). Le serveur borne le résultat à la fenêtre du job en cours ; la
+/// position retournée est exprimée dans le média complet via `positionMs`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SeekRequestPayload {
+    /// Déplacement relatif en secondes (négatif pour reculer).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_sec: Option<f64>,
+    /// Position relative dans le job, entre 0 et 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position_ratio: Option<f64>,
+}
+
+impl SeekRequestPayload {
+    /// Indique si la demande porte exactement une cible valide.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        match (self.delta_sec, self.position_ratio) {
+            (Some(delta), None) => delta.is_finite(),
+            (None, Some(ratio)) => ratio.is_finite() && (0.0..=1.0).contains(&ratio),
+            _ => false,
+        }
+    }
 }
 
 /// Payload de `media.trigger`.
@@ -1005,6 +1046,24 @@ pub struct PausePayload {
     /// Temps restant du job au moment de la pause, en millisecondes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remaining_ms: Option<u64>,
+}
+
+/// Payload de `seek`.
+///
+/// Diffusé à tous les overlays de la guilde après une demande `seek.request` :
+/// la lecture doit se repositionner à `positionMs` dans le média et le
+/// compte à rebours repartir de `remainingMs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SeekPayload {
+    /// Job concerné par le déplacement.
+    pub job_id: String,
+    /// Position absolue dans le média, en millisecondes.
+    pub position_ms: u64,
+    /// Temps restant du job après le déplacement, en millisecondes.
+    pub remaining_ms: u64,
+    /// `true` si la guilde était en pause au moment du déplacement.
+    pub paused: bool,
 }
 
 /// Payload de `stop`.

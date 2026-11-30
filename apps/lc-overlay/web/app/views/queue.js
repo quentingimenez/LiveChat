@@ -4,11 +4,13 @@ import { api } from '../core/api.js';
 import { performAction } from '../core/action-ui.js';
 import { openContextMenu } from '../core/contextmenu.js';
 import { h, icon } from '../core/dom.js';
+import { seekStepSeconds } from '../core/device-settings.js';
 import { formatDuration, relativeTime } from '../core/format.js';
 import { historyStatus } from '../core/history-status.js';
 import { invoke } from '../core/ipc.js';
 import { jobMeta, jobOriginLabel, jobOriginTitle, jobTitle } from '../core/job-format.js';
 import { queueClock, queueProgressStyle, resumedPlaying } from '../core/queue-clock.js';
+import { seekRatioFromPointer } from '../core/queue-seek.js';
 import { moveInQueue, moveToQueue, queueJobIds } from '../core/queue-order.js';
 import { can, describeError, state, activeGuild } from '../core/state.js';
 import { notify } from '../core/toast.js';
@@ -99,7 +101,6 @@ function pauseButton() {
       onClick: (event) => toggleGuildPause(event.currentTarget, paused),
     },
     icon(paused ? 'play' : 'pause'),
-    paused ? 'Reprendre pour tous' : 'Pause pour tous',
   );
 }
 
@@ -114,6 +115,136 @@ function sharedPause() {
 
 function sharedPaused() {
   return sharedPause().paused;
+}
+
+// Shared seek: the server moves the playback of every overlay of the guild.
+// The buttons are icon-only; their title carries the step chosen on this
+// device, and the track jumps to the clicked position.
+function seekButton(iconName, title, deltaSec) {
+  if (!can('stop')) {
+    return null;
+  }
+  return h(
+    'button',
+    {
+      class: 'btn is-quiet onair-seek',
+      title,
+      'aria-label': title,
+      onClick: (event) => seekGuild(event.currentTarget, { deltaSec }),
+    },
+    icon(iconName),
+  );
+}
+
+// Current / total, e.g. "0:12 / 0:30". `formatDuration` returns null at zero,
+// so the start of a job still reads 0:00.
+function onAirTimeText(clock) {
+  const total = Math.max(0, Math.round(clock.duration));
+  const elapsed = Math.min(total, Math.max(0, Math.round(clock.elapsed)));
+  return `${formatDuration(elapsed) || '0:00'} / ${formatDuration(total) || '0:00'}`;
+}
+
+function seekBar(playing) {
+  if (!can('stop')) {
+    return null;
+  }
+  const clock = queueClock(playing, Date.now(), sharedPause());
+  const { backSec, forwardSec } = seekStepSeconds();
+  return h(
+    'div',
+    {
+      class: 'onair-seekbar',
+      role: 'slider',
+      tabindex: '0',
+      'aria-label': 'Position de lecture partagée',
+      'aria-valuemin': '0',
+      'aria-valuemax': String(Math.max(0, Math.round(clock.duration))),
+      'aria-valuenow': String(Math.max(0, Math.round(clock.elapsed))),
+      onPointerDown: (event) => {
+        if (event.button !== 0) {
+          return;
+        }
+        event.preventDefault();
+        const slider = event.currentTarget;
+        const fill = slider.querySelector('[data-onair-progress]');
+        onAirDragging = true;
+        if (fill) {
+          fill.classList.add('is-instant');
+        }
+        const update = (clientX) => {
+          const ratio = seekRatioFromPointer(clientX, slider.getBoundingClientRect());
+          if (fill) {
+            fill.style.transform = `scaleX(${ratio})`;
+          }
+          slider.setAttribute(
+            'aria-valuenow',
+            String(Math.round(ratio * Math.max(0, clock.duration))),
+          );
+          return ratio;
+        };
+        const finish = (finishEvent) => {
+          slider.removeEventListener('pointermove', move);
+          slider.removeEventListener('pointerup', finish);
+          slider.removeEventListener('pointercancel', finish);
+          onAirDragging = false;
+          if (fill) {
+            fill.classList.remove('is-instant');
+          }
+          if (finishEvent.type === 'pointercancel') {
+            tickQueueClock();
+            return;
+          }
+          const ratio = seekRatioFromPointer(finishEvent.clientX, slider.getBoundingClientRect());
+          seekGuild(null, { positionRatio: ratio });
+        };
+        const move = (moveEvent) => update(moveEvent.clientX);
+        try {
+          slider.setPointerCapture?.(event.pointerId);
+        } catch {
+          // Synthetic pointer events (tests, automation) have no active pointer.
+        }
+        slider.addEventListener('pointermove', move);
+        slider.addEventListener('pointerup', finish);
+        slider.addEventListener('pointercancel', finish);
+        update(event.clientX);
+      },
+      onKeyDown: (event) => {
+        if (event.key === 'ArrowLeft') {
+          event.preventDefault();
+          seekGuild(null, { deltaSec: -backSec });
+        } else if (event.key === 'ArrowRight') {
+          event.preventDefault();
+          seekGuild(null, { deltaSec: forwardSec });
+        } else if (event.key === 'Home') {
+          event.preventDefault();
+          seekGuild(null, { positionRatio: 0 });
+        } else if (event.key === 'End') {
+          event.preventDefault();
+          seekGuild(null, { positionRatio: 1 });
+        }
+      },
+    },
+    h('span', {
+      class: 'onair-seekbar-fill',
+      'data-onair-progress': '',
+      style: `transform:scaleX(${clock.ratio})`,
+    }),
+  );
+}
+
+async function seekGuild(control, target) {
+  await performAction(control, 'queue-seek', async () => {
+    const response = await invoke('media_board_seek', {
+      payload: { guildId: state.activeGuildId, ...target },
+    });
+    if (response && !response.ok) {
+      throw new Error(describeError(response.reason));
+    }
+    // The seek changed `startedAt` server-side (and froze a new remaining time
+    // while paused): a fresh read supersedes the in-flight queue snapshot.
+    await loadQueue({ fresh: true, quiet: true });
+    renderOnAir();
+  });
 }
 
 // The guild is cut on this device: no media is received, so neither the
@@ -184,6 +315,16 @@ let pausedElapsed = null;
 let resumeReloadPending = false;
 let pauseGuildId = null;
 let lastPaused = null;
+let lastPausedRemaining = null;
+let onAirDragging = false;
+let lastPendingCount = 0;
+let pendingWidth = 0;
+// Kept across renders: replacing this node on every queue/guilds update would
+// cancel the entrance transition and make the seek track jump instead.
+const pendingSlot = h('span', { class: 'onair-pending-slot', 'aria-hidden': 'true' }, [
+  h('span', { class: 'meta onair-pending' }),
+]);
+const pendingText = pendingSlot.firstElementChild;
 
 function pausedClockElapsed(pause) {
   const playing = state.queue.playing;
@@ -221,6 +362,7 @@ function syncQueuePause() {
     // data, so no reload is needed here.
     pauseGuildId = guildId;
     lastPaused = pause.paused;
+    lastPausedRemaining = pause.paused ? pause.remainingMs ?? null : null;
     resumeReloadPending = false;
     pausedElapsed = pause.paused ? pausedClockElapsed(pause) : null;
     if (pause.paused) {
@@ -229,19 +371,30 @@ function syncQueuePause() {
     return;
   }
   if (pause.paused === lastPaused) {
-    if (pause.paused && pausedElapsed == null) {
-      pausedElapsed = pausedClockElapsed(pause);
+    if (pause.paused) {
+      // A shared seek keeps the pause but moves its frozen remaining time. The
+      // board learns it through the guilds update: follow it instead of keeping
+      // the position from before the seek.
+      if (pause.remainingMs != null && pause.remainingMs !== lastPausedRemaining) {
+        lastPausedRemaining = pause.remainingMs;
+        pausedElapsed = pausedClockElapsed(pause);
+        tickQueueClock();
+      } else if (pausedElapsed == null) {
+        pausedElapsed = pausedClockElapsed(pause);
+      }
     }
     return;
   }
   lastPaused = pause.paused;
   if (pause.paused) {
+    lastPausedRemaining = pause.remainingMs ?? null;
     pausedElapsed = pausedClockElapsed(pause);
     // Freeze at once rather than waiting for the next tick: the CSS animation
     // would otherwise keep advancing for up to a quarter of a second.
     tickQueueClock();
     return;
   }
+  lastPausedRemaining = null;
   const frozen = pausedElapsed;
   pausedElapsed = null;
   // Restart from the frozen position immediately: waiting for the fresh read
@@ -274,6 +427,10 @@ export function tickQueueClock(now = Date.now()) {
   if (time) {
     time.textContent = clock.text;
   }
+  const onAirTime = document.querySelector('[data-onair-time]');
+  if (onAirTime) {
+    onAirTime.textContent = onAirTimeText(clock);
+  }
   const bar = document.querySelector('[data-queue-progress]');
   if (bar) {
     // Cutting the animation is what actually freezes the fill: the transform
@@ -284,6 +441,21 @@ export function tickQueueClock(now = Date.now()) {
     // Static position only: the CSS animation drives the visible fill, and this
     // keeps the bar exact when that animation is unavailable.
     bar.style.transform = `scaleX(${clock.ratio})`;
+  }
+  // The on-air seek track is a static fill (no compositor animation): follow
+  // the same clock here so the shared position stays readable while it plays.
+  const onAirFill = document.querySelector('[data-onair-progress]');
+  if (onAirFill) {
+    // A paused seek bar must stay frozen: the instant class disables the
+    // interpolation instead of letting the fill drift toward the new value.
+    onAirFill.classList.toggle('is-instant', pause.paused);
+    if (!onAirDragging) {
+      onAirFill.style.transform = `scaleX(${clock.ratio})`;
+    }
+  }
+  const onAirSlider = document.querySelector('.onair-seekbar');
+  if (onAirSlider && !onAirDragging) {
+    onAirSlider.setAttribute('aria-valuenow', String(Math.max(0, Math.round(clock.elapsed))));
   }
 }
 
@@ -721,29 +893,103 @@ export function renderOnAir() {
   const playing = state.queue.playing;
   if (!playing || !state.activeGuildId || locallyCut()) {
     bar.hidden = true;
+    lastPendingCount = 0;
     return;
   }
   bar.hidden = false;
-  const paused = sharedPaused();
-  // replaceChildren() would render a null child as the text "null": filter first.
-  const children = [
-    h('span', { class: 'pulse' }),
-    h('span', { class: 'title ellipsis', title: jobTitle(playing) }, jobTitle(playing)),
-    paused ? h('span', { class: 'badge is-off' }, 'En pause') : null,
-    playing.authorName ? h('span', { class: 'meta onair-author' }, `par ${playing.authorName}`) : null,
-    h('span', { class: 'spacer' }),
-    state.queue.pending.length
-      ? h(
+  const pause = sharedPause();
+  const paused = pause.paused;
+  const clock = queueClock(playing, Date.now(), pause);
+  const { backSec, forwardSec } = seekStepSeconds();
+  // Do not reserve the pending slot when the queue is empty: the seek track
+  // takes the whole width. When the first media arrives, the slot expands and
+  // the track shrinks with it instead of jumping.
+  const pendingCount = state.queue.pending.length;
+  const pendingLabel = `${pendingCount} média${pendingCount > 1 ? 's' : ''} en attente`;
+  const animatePending = lastPendingCount === 0 && pendingCount > 0;
+  lastPendingCount = pendingCount;
+  pendingText.textContent = pendingCount ? pendingLabel : '';
+  if (pendingCount) {
+    pendingText.title = pendingLabel;
+    pendingSlot.removeAttribute('aria-hidden');
+  } else {
+    pendingText.removeAttribute('title');
+    pendingSlot.setAttribute('aria-hidden', 'true');
+  }
+  if (animatePending) {
+    // Measure at `auto` before the first paint, then start from zero: the
+    // stylesheet may not be applied yet on the first queue render, and a
+    // detached/zero-width slot would measure 0.
+    pendingSlot.style.transition = 'none';
+    pendingSlot.style.width = 'auto';
+    pendingSlot.classList.remove('is-visible');
+  } else if (pendingCount === 0) {
+    pendingSlot.classList.remove('is-visible');
+    pendingSlot.style.transition = 'none';
+    pendingSlot.style.width = '0px';
+    pendingWidth = 0;
+  }
+  const layout = h('div', { class: 'onair-layout' }, [
+    h('div', { class: 'onair-main' }, [
+      h('div', { class: 'onair-row onair-row-top' }, [
+        h('span', { class: 'pulse' }),
+        h('span', { class: 'title ellipsis', title: jobTitle(playing) }, jobTitle(playing)),
+        paused ? h('span', { class: 'badge is-off' }, 'En pause') : null,
+        playing.authorName ? h('span', { class: 'meta onair-author' }, `par ${playing.authorName}`) : null,
+      ]),
+      h('div', { class: 'onair-row onair-row-bottom' }, [
+        h(
           'span',
-          { class: 'meta', title: `${state.queue.pending.length} média${state.queue.pending.length > 1 ? 's' : ''} en attente` },
-          `${state.queue.pending.length} média${state.queue.pending.length > 1 ? 's' : ''} en attente`,
-        )
-      : null,
-    pauseButton(),
-    ...stopButtons(),
-  ];
-  bar.replaceChildren(...children.filter(Boolean));
+          { class: 'onair-time', 'data-onair-time': '', title: 'Temps actuel / temps total' },
+          onAirTimeText(clock),
+        ),
+        seekButton('seek-back', `Reculer de ${backSec} secondes pour tous les appareils`, -backSec),
+        pauseButton(),
+        seekButton('seek-forward', `Avancer de ${forwardSec} secondes pour tous les appareils`, forwardSec),
+        seekBar(playing),
+      ]),
+    ]),
+    h('div', { class: 'onair-side' }, [pendingSlot, ...stopButtons()]),
+  ]);
+  bar.replaceChildren(layout);
+  if (pendingCount > 0) {
+    if (animatePending) {
+      // The slot was inserted at `auto`: measure that natural width now,
+      // before any paint, then restart from zero for the entrance transition.
+      // Measuring the text alone would return 0 while the slot is still
+      // collapsed on the first render.
+      const target = Math.ceil(pendingSlot.getBoundingClientRect().width);
+      pendingSlot.style.transition = 'none';
+      pendingSlot.style.width = '0px';
+      void pendingSlot.offsetWidth;
+      // No requestAnimationFrame here: a background board tab throttles it,
+      // leaving the counter collapsed for a second. The forced reflow above
+      // already gives the transition its 0px start value.
+      pendingSlot.style.transition = '';
+      pendingSlot.style.width = `${target}px`;
+      pendingSlot.classList.add('is-visible');
+      pendingWidth = target;
+    } else {
+      // The slot must be attached to measure its text at its natural width.
+      // `max-width` would reach the final width after only a fraction of the
+      // transition and the shrink would look almost instant.
+      const target = Math.ceil(pendingText.getBoundingClientRect().width);
+      if (target !== pendingWidth) {
+        pendingSlot.style.transition = '';
+        pendingSlot.style.width = `${target}px`;
+      }
+      pendingWidth = target;
+    }
+  } else {
+    pendingSlot.style.transition = '';
+  }
 }
+
+document.addEventListener('livechat:device-settings-updated', () => {
+  // Seek steps are device settings: relabel the buttons as soon as the view
+  // arrives, without waiting for a queue or guilds event.
+  renderOnAir();
+});
 
 document.addEventListener('livechat:guilds-updated', () => {
   // A shared pause/resume arrives as a guilds update (connection.paused): the

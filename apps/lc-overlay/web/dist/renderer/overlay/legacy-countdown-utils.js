@@ -94,6 +94,17 @@ export function createOverlayLegacyCountdownUtils() {
         params.countdownState.paused = false;
         params.countdownState.lastTickAtMs = params.nowMs();
     }
+    // Shared seek: the server gives the remaining time of the job, which the
+    // local countdown adopts without touching its paused state. The interval is
+    // left untouched (it already exists while a countdown runs).
+    function seekCountdown(params) {
+        if (!isFiniteNumber(params.remainingMs)) {
+            return;
+        }
+        params.countdownState.remainingMs = Math.max(0, params.remainingMs);
+        params.countdownState.lastTickAtMs = params.nowMs();
+        params.renderCountdown();
+    }
     function clearCountdown(params) {
         params.clearCountdownTimer();
         params.countdownState.remainingMs = null;
@@ -113,6 +124,7 @@ export function createOverlayLegacyCountdownUtils() {
         startCountdown,
         pauseCountdown,
         resumeCountdown,
+        seekCountdown,
         clearCountdown,
     };
 }

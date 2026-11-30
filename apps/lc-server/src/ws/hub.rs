@@ -1340,6 +1340,7 @@ pub(crate) fn message_prefix(message: &ServerMessage) -> &'static str {
         ServerMessage::Play(_) => "play",
         ServerMessage::Stop(_) => "stop",
         ServerMessage::Pause(_) => "pause",
+        ServerMessage::Seek(_) => "seek",
         ServerMessage::Ack(_) => "ack",
         ServerMessage::Error(_) => "error",
         ServerMessage::MediaIngestion(_) => "ingestion",

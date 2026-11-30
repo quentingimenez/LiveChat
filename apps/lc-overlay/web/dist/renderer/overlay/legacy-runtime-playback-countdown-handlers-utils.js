@@ -137,6 +137,14 @@ export function createOverlayLegacyRuntimePlaybackCountdownHandlersUtils() {
                 nowMs: params.nowMs,
             });
         }
+        function seekCountdown(remainingMs) {
+            params.countdownUtils.seekCountdown({
+                countdownState: params.state.countdownState,
+                remainingMs,
+                renderCountdown,
+                nowMs: params.nowMs,
+            });
+        }
         function clearCountdown() {
             params.countdownUtils.clearCountdown({
                 countdownState: params.state.countdownState,
@@ -188,6 +196,7 @@ export function createOverlayLegacyRuntimePlaybackCountdownHandlersUtils() {
             clearCountdown,
             pauseCountdown,
             resumeCountdown,
+            seekCountdown,
             setPlaybackState,
             getRemainingCountdownMs,
             clearOverlay,

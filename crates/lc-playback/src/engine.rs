@@ -17,7 +17,7 @@ use std::time::Duration as StdDuration;
 
 use lc_db::Db;
 use lc_domain::{
-    datetime_to_ms, Clock, GuildId, JobStatus, MediaAsset, PlaybackJob, PlaybackJobId,
+    datetime_to_ms, Clock, GuildId, JobStatus, MediaAsset, MediaKind, PlaybackJob, PlaybackJobId,
 };
 use lc_protocol::{
     CurrentJobPayload, PlaybackEndedReason, PlaybackState, StopPayload, StopReason,
@@ -265,6 +265,41 @@ pub struct PauseState {
     pub remaining_ms: u64,
     /// Instant de la demande de pause, pour exclure la pause du temps restant.
     pub paused_at: UtcDateTime,
+}
+
+/// Cible d'un déplacement dans la lecture en cours.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SeekTarget {
+    /// Déplacement relatif en secondes (négatif pour reculer).
+    DeltaSec(f64),
+    /// Position relative dans le job, entre 0 et 1.
+    Ratio(f64),
+}
+
+/// Position partagée après un déplacement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SeekState {
+    /// Job concerné.
+    pub job_id: PlaybackJobId,
+    /// Position absolue dans le média, en millisecondes.
+    pub position_ms: u64,
+    /// Temps restant du job, en millisecondes.
+    pub remaining_ms: u64,
+    /// `true` si la guilde était en pause au moment du déplacement.
+    pub paused: bool,
+}
+
+/// Résultat d'une demande de déplacement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeekResult {
+    /// Le job a été repositionné.
+    Seeked(SeekState),
+    /// La guilde n'a aucun job en cours.
+    NoJob,
+    /// Le média en cours n'est pas un audio ou une vidéo déplaçable.
+    NotSeekable,
+    /// La cible demandée est invalide.
+    InvalidTarget,
 }
 
 /// État interne sérialisé par le verrou du moteur.
@@ -735,6 +770,103 @@ impl<S: PlaybackSink, C: Clock> PlaybackEngine<S, C> {
     /// Pause active d'une guilde, pour le `welcome` et les messages de session.
     pub async fn paused_state(&self, guild_id: &GuildId) -> Option<PauseState> {
         self.inner.lock().await.paused.get(guild_id).cloned()
+    }
+
+    /// Déplace la lecture en cours d'une guilde.
+    ///
+    /// La cible est bornée à la fenêtre du job : on ne peut ni reculer avant
+    /// son offset de départ, ni avancer au-delà de son temps restant. Le job
+    /// reste `PLAYING` et `started_at` est recalé pour que [`Self::run_guild`],
+    /// le watchdog et les overlays qui rejoignent voient la même position. Une
+    /// pause active reste posée : son temps restant est simplement recalé, et
+    /// sa reprise continuera d'exclure le temps passé en pause.
+    pub async fn seek(&self, guild_id: &GuildId, target: SeekTarget) -> PlaybackResult<SeekResult> {
+        let now = self.clock.now();
+        let now_ms = datetime_to_ms(now);
+        let mut playing = self.store.playing_jobs(guild_id).await?;
+        // Même sélection que `pause`/`current_job` : le job le plus récent.
+        let Some(job) = playing.pop() else {
+            return Ok(SeekResult::NoJob);
+        };
+        let Some(media) = self.load_media(&job).await? else {
+            return Ok(SeekResult::NotSeekable);
+        };
+        if !matches!(media.kind, MediaKind::Audio | MediaKind::Video) {
+            return Ok(SeekResult::NotSeekable);
+        }
+        let duration_ms = u64::try_from(job.duration_sec.max(1))
+            .unwrap_or(u64::MAX)
+            .saturating_mul(1000);
+        let start_offset_ms = job
+            .start_offset_cs
+            .map(|centiseconds| centiseconds.max(0) as f64 * 10.0)
+            .unwrap_or_else(|| job.resume_offset_sec.max(0) as f64 * 1000.0);
+        let pause = self.inner.lock().await.paused.get(guild_id).cloned();
+        let paused = pause
+            .as_ref()
+            .is_some_and(|pause| pause.job_id == Some(job.id));
+        let current_ms = if let Some(pause) = pause.as_ref().filter(|_| paused) {
+            duration_ms.saturating_sub(pause.remaining_ms.min(duration_ms))
+        } else {
+            let started_at_ms = job.started_at.map_or(now_ms, datetime_to_ms);
+            u64::try_from(now_ms.saturating_sub(started_at_ms)).unwrap_or_default()
+        };
+        let target_ms = match target {
+            SeekTarget::DeltaSec(delta) => {
+                if !delta.is_finite() {
+                    return Ok(SeekResult::InvalidTarget);
+                }
+                current_ms as f64 + delta * 1000.0
+            }
+            SeekTarget::Ratio(ratio) => {
+                if !ratio.is_finite() || !(0.0..=1.0).contains(&ratio) {
+                    return Ok(SeekResult::InvalidTarget);
+                }
+                ratio * duration_ms as f64
+            }
+        };
+        // Le job doit toujours garder au moins une seconde à jouer : la fin
+        // naturelle reste celle du média (`ended`) ou du watchdog.
+        let max_target_ms = duration_ms.saturating_sub(1000);
+        let target_ms = target_ms
+            .clamp(0.0, max_target_ms as f64)
+            .round()
+            .min(max_target_ms as f64) as u64;
+        let remaining_ms = duration_ms.saturating_sub(target_ms);
+        let target_i64 = i64::try_from(target_ms).unwrap_or(i64::MAX);
+        let new_started_at = now - TimeDuration::milliseconds(target_i64);
+        if !self.store.set_started_at(job.id, new_started_at).await? {
+            // The job left PLAYING between the read and the update (stop,
+            // watchdog): do not resurrect its busy window or its pause.
+            return Ok(SeekResult::NoJob);
+        }
+        let busy_for_ms = i64::try_from(remaining_ms.min(MAX_PLAYBACK_REMAINING_MS))
+            .unwrap_or(i64::MAX)
+            .saturating_add(self.config.lock_padding_ms);
+        self.db
+            .guilds()
+            .set_busy_until(
+                guild_id,
+                Some(now + TimeDuration::milliseconds(busy_for_ms)),
+            )
+            .await?;
+        {
+            let mut inner = self.inner.lock().await;
+            if let Some(active) = inner.paused.get_mut(guild_id) {
+                if active.job_id == Some(job.id) {
+                    active.remaining_ms = remaining_ms;
+                    active.paused_at = now;
+                }
+            }
+            inner.state_persisted_at.insert(job.id, now);
+        }
+        let position_ms = (start_offset_ms + target_ms as f64).round().max(0.0) as u64;
+        Ok(SeekResult::Seeked(SeekState {
+            job_id: job.id,
+            position_ms,
+            remaining_ms,
+            paused,
+        }))
     }
 
     /// Traite une demande d'arrêt utilisateur (`stop.request`, source

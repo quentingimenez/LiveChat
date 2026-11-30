@@ -84,6 +84,27 @@ impl PlaybackStore {
         Ok(result.rows_affected() > 0)
     }
 
+    /// Fixe `started_at` d'un job `PLAYING` à un instant absolu.
+    ///
+    /// Utilisé par le seek : `started_at` est recalculé pour que le temps
+    /// écoulé depuis le début du job corresponde à la position demandée.
+    pub(crate) async fn set_started_at(
+        &self,
+        job_id: PlaybackJobId,
+        at: UtcDateTime,
+    ) -> DbResult<bool> {
+        let at_ms = datetime_to_ms(at);
+        let result = sqlx::query(
+            "UPDATE playback_jobs SET started_at = ? \
+             WHERE id = ? AND status = 'PLAYING'",
+        )
+        .bind(at_ms)
+        .bind(job_id.to_canonical())
+        .execute(self.db.pool())
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
     /// Claim du prochain job d'une guilde, dans l'ordre de la file
     /// (`queue_position`, puis `submission_date`, `id`).
     ///

@@ -221,14 +221,94 @@
   position: relative;
   z-index: 4;
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
-  gap: 6px 12px;
-  min-height: 44px;
-  padding: 8px 24px;
+  min-height: 36px;
+  padding: 4px 20px;
   border-top: 1px solid var(--line);
   background: var(--slate-900);
-  font-size: 13px;
+  font-size: 12px;
+}
+
+/* Two rows: the media on top, its transport below. The pending count and the
+   two stop buttons form a right-hand group centered across both rows. */
+.onair-layout {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.onair-main {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.onair-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.onair-side {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+}
+
+/* The pending slot takes no room while the queue is empty. When the first
+   media arrives its measured width animates from 0 over 200 ms, so the seek
+   track shrinks smoothly and the text never overlaps it. */
+.onair-pending-slot {
+  display: block;
+  flex: none;
+  width: 0;
+  min-width: 0;
+  overflow: hidden;
+  opacity: 0;
+  transition: width 200ms ease, opacity 100ms ease;
+}
+
+.onair-pending-slot.is-visible {
+  opacity: 1;
+}
+
+.onair-pending {
+  display: block;
+  width: max-content;
+  max-width: 14rem;
+  overflow: hidden;
+  text-align: right;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* The pause badge must not make the top row taller than the title: a fixed
+   height keeps the footer identical whether the playback is paused or not. */
+.onair-row-top .badge {
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 9px;
+  font-size: 10px;
+  line-height: 16px;
+}
+
+.onair .btn {
+  min-height: 24px;
+  height: 24px;
+  padding: 0 8px;
+  font-size: 12px;
+}
+
+.onair .onair-time {
+  color: var(--text-soft);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 .onair .pulse {
@@ -243,6 +323,71 @@
   min-width: 0;
   max-width: min(46vw, 420px);
   font-weight: 600;
+}
+
+/* Shared seek: time, skip buttons and the track share the on-air row. The
+   track takes the free width up to the pending count, so a click still maps to
+   the played position without crossing the rest of the controls. */
+.onair .onair-seek {
+  padding: 2px 8px;
+  font-variant-numeric: tabular-nums;
+}
+
+.onair-seekbar {
+  position: relative;
+  flex: 1 1 120px;
+  min-width: 80px;
+  /* A 10px hit area around a 4px track: thin, still easy to click. */
+  height: 10px;
+  margin: 0;
+  border-radius: 999px;
+  background: transparent;
+  cursor: pointer;
+}
+
+.onair-seekbar::before {
+  content: '';
+  position: absolute;
+  inset: 3px 0;
+  border-radius: 999px;
+  background: var(--slate-600);
+}
+
+.onair-seekbar-fill {
+  position: absolute;
+  top: 3px;
+  left: 0;
+  width: 100%;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--amber);
+  transform-origin: left;
+  pointer-events: none;
+  /* The clock ticks every 250 ms; the transition interpolates between ticks
+     instead of jumping, like the queue progress animation. */
+  transition: transform 250ms linear;
+  will-change: transform;
+}
+
+/* The progress bar is essential status, like the queue view's fill, so it
+   keeps its interpolation even when the OS asks for reduced motion. */
+@media (prefers-reduced-motion: reduce) {
+  .onair-seekbar-fill {
+    transition: transform 250ms linear !important;
+  }
+
+  .onair-pending-slot {
+    transition: width 200ms ease, opacity 100ms ease !important;
+  }
+}
+
+.onair-seekbar-fill.is-instant {
+  transition: none !important;
+}
+
+.onair-seekbar:focus-visible {
+  outline: 2px solid var(--amber);
+  outline-offset: 2px;
 }
 
 /* The author is the first detail to go: the title and the stops stay. */

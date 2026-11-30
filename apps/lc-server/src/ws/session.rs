@@ -27,12 +27,14 @@ use lc_domain::{
     now_ms, GuildId, JobSource, JobStatus, MediaBoardItemId, MediaKind, OverlayClientId,
     PlaybackJob, PlaybackJobId,
 };
-use lc_playback::{PlaybackEndedEvent, PlaybackStateEvent, PlaybackStateOutcome};
+use lc_playback::{
+    PlaybackEndedEvent, PlaybackStateEvent, PlaybackStateOutcome, SeekResult, SeekTarget,
+};
 use lc_protocol::{
     close_code, close_reason, is_version_below, outdated_protocol_reason, AckError, AckOutcome,
     AckPayload, ClientEnvelope, ClientMessage, HelloPayload, PausePayload, PlaybackEndedPayload,
-    PlaybackEndedReason, PlaybackStatePayload, ServerEnvelope, ServerErrorPayload, ServerMessage,
-    SessionMode, SettingsPayload, StopRequestSource, WelcomeConfig, WelcomePayload,
+    PlaybackEndedReason, PlaybackStatePayload, SeekPayload, ServerEnvelope, ServerErrorPayload,
+    ServerMessage, SessionMode, SettingsPayload, StopRequestSource, WelcomeConfig, WelcomePayload,
     HELLO_TIMEOUT_MS, MAX_CLIENT_MESSAGES_PER_SECOND, MAX_FRAME_BYTES, MAX_MEDIA_TEXT_CHARS,
     MAX_PLAYBACK_REMAINING_MS, PEERS_REQUEST_MIN_INTERVAL_MS, PING_INTERVAL_MS,
     PLAYBACK_STATE_MIN_INTERVAL_MS, PROTOCOL_VERSION,
@@ -150,6 +152,7 @@ struct SessionTimers {
     last_playback_ended: Option<Instant>,
     last_stop_request: Option<Instant>,
     last_pause_request: Option<Instant>,
+    last_seek_request: Option<Instant>,
     last_peers_request: Option<Instant>,
     /// Dernier `media.trigger` accepté, pour l'idempotence des répétitions.
     last_media_trigger: Option<MediaTriggerGuard>,
@@ -1120,6 +1123,116 @@ async fn handle_client_message(
                             Some(ack_error("internal_error", "échec de la reprise demandée")),
                         );
                     }
+                }
+            }
+        }
+        ClientMessage::SeekRequest(payload) => {
+            if session_mode == SessionMode::InviteReadOnly {
+                send_ack(
+                    hub,
+                    connection_id,
+                    request_id.as_str(),
+                    false,
+                    Some(ack_error("read_only", "seek refusé en lecture seule")),
+                );
+                return Ok(());
+            }
+            if !payload.is_valid() {
+                send_ack(
+                    hub,
+                    connection_id,
+                    request_id.as_str(),
+                    false,
+                    Some(ack_error("bad_request", "cible de seek invalide")),
+                );
+                return Ok(());
+            }
+            if !throttle(
+                &mut timers.last_seek_request,
+                Duration::from_millis(PLAYBACK_STATE_MIN_INTERVAL_MS),
+            ) {
+                send_ack(
+                    hub,
+                    connection_id,
+                    request_id.as_str(),
+                    false,
+                    Some(ack_error("rate_limited", "trop de seek.request")),
+                );
+                return Ok(());
+            }
+            let target = match (payload.delta_sec, payload.position_ratio) {
+                (Some(delta), None) => SeekTarget::DeltaSec(delta),
+                (None, Some(ratio)) => SeekTarget::Ratio(ratio),
+                _ => {
+                    send_ack(
+                        hub,
+                        connection_id,
+                        request_id.as_str(),
+                        false,
+                        Some(ack_error("bad_request", "cible de seek invalide")),
+                    );
+                    return Ok(());
+                }
+            };
+            match engine.seek(&context.guild_id, target).await {
+                Ok(SeekResult::Seeked(seek)) => {
+                    let seek_payload = SeekPayload {
+                        job_id: seek.job_id.to_canonical(),
+                        position_ms: seek.position_ms,
+                        remaining_ms: seek.remaining_ms,
+                        paused: seek.paused,
+                    };
+                    send_ack(hub, connection_id, request_id.as_str(), true, None);
+                    hub.broadcast_message(&context.guild_id, ServerMessage::Seek(seek_payload));
+                    state.events.overview_changed();
+                    debug!(
+                        guild = %context.guild_id,
+                        job = %seek.job_id,
+                        position_ms = seek.position_ms,
+                        remaining_ms = seek.remaining_ms,
+                        paused = seek.paused,
+                        "seek partagé appliqué"
+                    );
+                }
+                Ok(SeekResult::NoJob) => {
+                    send_ack(
+                        hub,
+                        connection_id,
+                        request_id.as_str(),
+                        false,
+                        Some(ack_error("nothing_playing", "aucun média à déplacer")),
+                    );
+                }
+                Ok(SeekResult::NotSeekable) => {
+                    send_ack(
+                        hub,
+                        connection_id,
+                        request_id.as_str(),
+                        false,
+                        Some(ack_error(
+                            "not_seekable",
+                            "le média en cours n'est pas déplaçable",
+                        )),
+                    );
+                }
+                Ok(SeekResult::InvalidTarget) => {
+                    send_ack(
+                        hub,
+                        connection_id,
+                        request_id.as_str(),
+                        false,
+                        Some(ack_error("bad_request", "cible de seek invalide")),
+                    );
+                }
+                Err(error) => {
+                    warn!(error = %error, "échec de seek.request");
+                    send_ack(
+                        hub,
+                        connection_id,
+                        request_id.as_str(),
+                        false,
+                        Some(ack_error("internal_error", "échec du déplacement demandé")),
+                    );
                 }
             }
         }

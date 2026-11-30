@@ -10,7 +10,10 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 use tauri::{AppHandle, Manager, Wry};
 
-use crate::config::{LayoutAnchor, LayoutZone, OverlayConfig, OverlayLayout, ShortcutSettings};
+use crate::config::{
+    LayoutAnchor, LayoutZone, OverlayConfig, OverlayLayout, ShortcutSettings, MAX_SEEK_STEP_SEC,
+    MIN_SEEK_STEP_SEC,
+};
 use crate::display::DisplayInfo;
 use crate::state::AppState;
 use crate::updater::{UpdateStatus, UpdaterState};
@@ -63,6 +66,10 @@ pub struct SettingsView {
     pub preview_sound: bool,
     /// The details window starts with its sound on.
     pub detail_sound: bool,
+    /// Seconds skipped by the on-air bar's back button on this device.
+    pub seek_back_sec: u32,
+    /// Seconds skipped by the on-air bar's forward button on this device.
+    pub seek_forward_sec: u32,
     pub auto_start: bool,
     /// A downloaded update installs itself without a click.
     pub auto_update: bool,
@@ -228,6 +235,8 @@ pub fn build_settings_view(
         detail_autoplay: config.detail_autoplay,
         preview_sound: config.preview_sound,
         detail_sound: config.detail_sound,
+        seek_back_sec: config.seek_back_sec,
+        seek_forward_sec: config.seek_forward_sec,
         auto_start,
         auto_update: config.auto_update,
         shortcuts: config.shortcuts.clone(),
@@ -360,6 +369,25 @@ fn number_value(
             .map(Some)
             .ok_or_else(|| SettingsError::new(field, "nombre attendu")),
     }
+}
+
+fn seek_step_value(object: &Map<String, Value>, key: &str) -> Result<Option<u32>, SettingsError> {
+    let Some(value) = object.get(key) else {
+        return Ok(None);
+    };
+    let number = value
+        .as_f64()
+        .filter(|number| number.is_finite() && number.fract() == 0.0)
+        .filter(|number| {
+            *number >= f64::from(MIN_SEEK_STEP_SEC) && *number <= f64::from(MAX_SEEK_STEP_SEC)
+        })
+        .ok_or_else(|| {
+            SettingsError::new(
+                key,
+                format!("entier entre {MIN_SEEK_STEP_SEC} et {MAX_SEEK_STEP_SEC} attendu"),
+            )
+        })?;
+    Ok(Some(number as u32))
 }
 
 fn apply_volume_patch(
@@ -648,6 +676,12 @@ pub fn apply_settings_patch(
     }
     if let Some(detail_sound) = bool_value(object, "detailSound")? {
         config.detail_sound = detail_sound;
+    }
+    if let Some(seek_back) = seek_step_value(object, "seekBackSec")? {
+        config.seek_back_sec = seek_back;
+    }
+    if let Some(seek_forward) = seek_step_value(object, "seekForwardSec")? {
+        config.seek_forward_sec = seek_forward;
     }
     if let Some(auto_start) = bool_value(object, "autoStart")? {
         config.auto_start = auto_start;
@@ -945,6 +979,42 @@ mod tests {
         )
         .expect_err("boolean only");
         assert_eq!(error.field, "detailSound");
+    }
+
+    #[test]
+    fn settings_set_carries_the_device_seek_steps() {
+        let config = paired_config();
+        let patched = apply_settings_patch(
+            &config,
+            &json!({ "seekBackSec": 8, "seekForwardSec": 20 }),
+            &sample_displays(),
+        )
+        .expect("valid steps");
+        assert_eq!(patched.seek_back_sec, 8);
+        assert_eq!(patched.seek_forward_sec, 20);
+        let value = serde_json::to_value(build_settings_view(
+            &patched,
+            &sample_displays(),
+            Some(0),
+            true,
+            idle_update(),
+        ))
+        .expect("serializable view");
+        assert_eq!(value["seekBackSec"], json!(8));
+        assert_eq!(value["seekForwardSec"], json!(20));
+
+        for invalid in [
+            json!({ "seekBackSec": 0 }),
+            json!({ "seekForwardSec": 301 }),
+        ] {
+            let error = apply_settings_patch(&config, &invalid, &sample_displays())
+                .expect_err("out of bounds");
+            assert!(error.field.starts_with("seek"));
+        }
+        let error =
+            apply_settings_patch(&config, &json!({ "seekBackSec": 5.5 }), &sample_displays())
+                .expect_err("integer only");
+        assert_eq!(error.field, "seekBackSec");
     }
 
     #[test]

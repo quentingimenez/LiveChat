@@ -150,6 +150,8 @@
     detailAutoplay: true,
     previewSound: false,
     detailSound: false,
+    seekBackSec: 5,
+    seekForwardSec: 10,
     autoStart: false,
     autoUpdate: AUTO_UPDATE,
     shortcuts: { stop: 'CommandOrControl+Shift+S', stopLocal: null, muteAll: null, openBoard: null },
@@ -457,6 +459,16 @@
         return settingsError(key, 'Valeur booléenne attendue.');
       }
       next[key] = input[key];
+    }
+    for (const key of ['seekBackSec', 'seekForwardSec']) {
+      if (!(key in input)) {
+        continue;
+      }
+      const value = input[key];
+      if (!Number.isInteger(value) || value < 1 || value > 300) {
+        return settingsError(key, 'Entier entre 1 et 300 attendu.');
+      }
+      next[key] = value;
     }
     if ('shortcuts' in input) {
       const shortcuts = input.shortcuts;
@@ -1135,6 +1147,38 @@
     return { ok: true };
   }
 
+  // Shared seek (`media_board_seek`): the real server moves `started_at` in the
+  // database, so a late `loadQueue` sees the new position. The mock does the
+  // same; during a pause it anchors `startedAt` on the pause start, because the
+  // resume adds the paused duration back to it.
+  function seekPlaying(guildId, target) {
+    const entry = guilds.guilds.find((guild) => guild.membership.guildId === guildId);
+    if (!entry) {
+      return { ok: false, reason: 'no_active_guild' };
+    }
+    if (!queue.playing) {
+      return { ok: false, reason: 'nothing_playing' };
+    }
+    if (queue.playing.kind !== 'video' && queue.playing.kind !== 'audio') {
+      return { ok: false, reason: 'not_seekable' };
+    }
+    const durationMs = Math.max(1, Number(queue.playing.durationSec) || 1) * 1000;
+    const pausedAt = entry.connection.paused ? pauseStartedAt.get(guildId) : null;
+    const currentMs = pausedAt
+      ? durationMs - Number(entry.connection.pausedRemainingMs || 0)
+      : Math.max(0, Date.now() - new Date(queue.playing.startedAt).getTime());
+    const requested = Number.isFinite(target.deltaSec)
+      ? currentMs + target.deltaSec * 1000
+      : target.positionRatio * durationMs;
+    const targetMs = Math.min(Math.max(0, Math.round(requested)), Math.max(0, durationMs - 1000));
+    queue.playing.startedAt = new Date((pausedAt || Date.now()) - targetMs).toISOString();
+    if (pausedAt) {
+      entry.connection.pausedRemainingMs = durationMs - targetMs;
+      emit('overlay://guilds', guildsCopy());
+    }
+    return { ok: true };
+  }
+
   // Job stopped on this device only (`media_board_stop_local`).
   let locallyStoppedJobId = null;
   function finishPlaying() {
@@ -1588,6 +1632,8 @@
           return Promise.resolve({ ok: true });
         case 'media_board_pause':
           return Promise.resolve(setGuildPause(payload.guildId || guilds.activeGuildId, Boolean(payload.paused)));
+        case 'media_board_seek':
+          return Promise.resolve(seekPlaying(payload.guildId || guilds.activeGuildId, payload));
         case 'guild_select':
           guilds.activeGuildId = payload.guildId;
           guilds.guilds.forEach((guild) => {

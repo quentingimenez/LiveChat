@@ -90,6 +90,7 @@
     clearCountdown: playbackCountdownHandlers.clearCountdown,
     resumeCountdown: playbackCountdownHandlers.resumeCountdown,
     pauseCountdown: playbackCountdownHandlers.pauseCountdown,
+    seekCountdown: playbackCountdownHandlers.seekCountdown,
     setPlaybackState: playbackCountdownHandlers.setPlaybackState,
     isCountdownPaused: () => state.countdownState.paused === true,
     setTimeout: (callback, delayMs) => setTimeout(() => callback(), delayMs),
@@ -227,6 +228,57 @@
     }
   };
 
+  // Shared seek: the server moved the guild playback. Apply the absolute
+  // position to the media element and adopt the remaining time; a paused seek
+  // stays frozen (the pause itself is applied immediately, without echoing a
+  // new pause request back to the server).
+  const onSeek = (payload) => {
+    const guildId = typeof payload?.guildId === 'string' ? payload.guildId : null;
+    if (guildId && typeof state.activeGuildId === 'string' && guildId !== state.activeGuildId) {
+      return;
+    }
+    const element = state.activePlayableElement;
+    const positionMs = Number(payload?.positionMs);
+    if (element && Number.isFinite(positionMs) && positionMs >= 0) {
+      try {
+        element.currentTime = positionMs / 1000;
+      } catch (error) {
+        console.warn('Overlay seek failed:', error);
+      }
+    }
+    const remainingMs = Number(payload?.remainingMs);
+    if (Number.isFinite(remainingMs)) {
+      playbackCountdownHandlers.seekCountdown(Math.max(0, remainingMs));
+    }
+    if (payload?.paused !== true) {
+      state.guildPaused = false;
+      playbackCountdownHandlers.resumeCountdown();
+      playbackCountdownHandlers.setPlaybackState('playing');
+      // A shared seek is authoritative: if this overlay had drifted to paused
+      // (autoplay refusal, missed resume), align it on the shared playback.
+      if (element && element.paused === true && typeof element.play === 'function') {
+        state.suppressPlayBroadcast = true;
+        Promise.resolve(element.play()).catch((error) => {
+          state.suppressPlayBroadcast = false;
+          console.warn('Overlay seek resume failed:', error);
+        });
+      }
+      return;
+    }
+    state.guildPaused = true;
+    playbackCountdownHandlers.pauseCountdown();
+    playbackCountdownHandlers.setPlaybackState('paused');
+    if (element && element.paused !== true && typeof element.pause === 'function') {
+      state.suppressPauseBroadcast = true;
+      try {
+        element.pause();
+      } catch (error) {
+        state.suppressPauseBroadcast = false;
+        console.warn('Overlay seek pause failed:', error);
+      }
+    }
+  };
+
   const onPlacement = (payload) => {
     if (payload && payload.active === true) {
       placementEditor.start(payload.layout || state.overlayConfig?.layout);
@@ -257,6 +309,9 @@
       registerOnPause: (handler) => {
         window.livechatOverlay.onPause(handler);
       },
+      registerOnSeek: (handler) => {
+        window.livechatOverlay.onSeek(handler);
+      },
       onPlay: async (payload) => {
         await renderHandlers.onPlay(payload);
         // A welcome (or a queued play) while the guild is paused renders the
@@ -273,6 +328,7 @@
         }),
       onSettings,
       onPause,
+      onSeek,
       addWindowResizeListener: (handler) => {
         window.addEventListener('resize', handler);
       },

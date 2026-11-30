@@ -55,11 +55,12 @@
     play: 'overlay://play',
     stop: 'overlay://stop',
     pause: 'overlay://pause',
+    seek: 'overlay://seek',
     settings: 'overlay://settings',
     placement: 'overlay://placement'
   });
 
-  const EVENT_LIST = [EVENTS.play, EVENTS.stop, EVENTS.pause, EVENTS.settings, EVENTS.placement];
+  const EVENT_LIST = [EVENTS.play, EVENTS.stop, EVENTS.pause, EVENTS.seek, EVENTS.settings, EVENTS.placement];
 
   // ---------------------------------------------------------------------------
   // Détection Tauri 2.
@@ -607,14 +608,17 @@
       play: EVENTS.play,
       stop: EVENTS.stop,
       pause: EVENTS.pause,
+      seek: EVENTS.seek,
       settings: EVENTS.settings,
       'overlay:play': EVENTS.play,
       'overlay:stop': EVENTS.stop,
       'overlay:pause': EVENTS.pause,
+      'overlay:seek': EVENTS.seek,
       'overlay:settings': EVENTS.settings,
       'overlay://play': EVENTS.play,
       'overlay://stop': EVENTS.stop,
       'overlay://pause': EVENTS.pause,
+      'overlay://seek': EVENTS.seek,
       'overlay://settings': EVENTS.settings,
       placement: EVENTS.placement,
       'overlay:placement': EVENTS.placement,
@@ -628,7 +632,7 @@
     const eventName = normalizeEventName(rawEventName);
 
     if (!eventName) {
-      console.warn(LOG_PREFIX + ' __bridgeMockEmit : événement inconnu « ' + rawEventName + ' » (attendu : play, stop, pause, settings, placement).');
+      console.warn(LOG_PREFIX + ' __bridgeMockEmit : événement inconnu « ' + rawEventName + ' » (attendu : play, stop, pause, seek, settings, placement).');
       return 0;
     }
 
@@ -708,6 +712,10 @@
 
     onPause: function (callback) {
       return subscribeEvent('onPause', EVENTS.pause, callback);
+    },
+
+    onSeek: function (callback) {
+      return subscribeEvent('onSeek', EVENTS.seek, callback);
     },
 
     onSettings: function (callback) {

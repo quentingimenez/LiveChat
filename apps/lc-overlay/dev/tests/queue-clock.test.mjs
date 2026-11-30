@@ -45,6 +45,11 @@ test('le battement rapide met à jour le temps, pas toute la vue', () => {
   const main = readFileSync(new URL('../../web/app/main.js', import.meta.url), 'utf8');
   const block = main.match(/setInterval\(\(\) => \{[\s\S]*?tickQueueClock\(\);[\s\S]*?\}, 250\);/);
   assert.ok(block, 'le battement de 250 ms appelle tickQueueClock');
+  const tickBlock = block[0].slice(block[0].lastIndexOf('setInterval('));
+  assert.match(tickBlock, /state\.page === 'guild'/);
+  // The on-air bar also lives on the Board tab: gating the tick on the queue
+  // tab froze its seek track while the media was playing.
+  assert.doesNotMatch(tickBlock, /state\.tab/);
   assert.doesNotMatch(block[0], /renderView\(\)/);
   // The overlay countdown refreshes every 200 ms: a one-second tick made the
   // queue text lag behind it by up to a second.
@@ -88,7 +93,9 @@ test('la barre avance en continu au lieu de sauter à chaque tic', () => {
   assert.doesNotMatch(clock, /\.style\.width =/);
 
   const queue = read('views/queue.js');
-  assert.doesNotMatch(queue, /\.style\.width =/);
+  // The seek fill advances with transform; the pending counter may animate its
+  // own slot width without turning the playback bar into a width-driven bar.
+  assert.doesNotMatch(queue, /onAirFill\.style\.width =/);
 
   const css = read('styles/queue.css');
   const span = css.match(/\.progress > span \{[\s\S]*?\r?\n\}/);

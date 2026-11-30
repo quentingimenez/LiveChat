@@ -14,7 +14,7 @@ use base64::Engine as _;
 use lc_protocol::{
     AckOutcome, AckPayload, ClientMessage, MediaTrigger, MediaTriggerPayload, PauseRequestPayload,
     PlaybackEndedPayload, PlaybackEndedReason, PlaybackState as ProtocolPlaybackState,
-    PlaybackStatePayload, StopRequestPayload, StopRequestSource,
+    PlaybackStatePayload, SeekRequestPayload, StopRequestPayload, StopRequestSource,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -79,6 +79,7 @@ const COMMAND_MATRIX: &[(&str, &[&str])] = &[
             "media_board_stop",
             "media_board_stop_local",
             "media_board_pause",
+            "media_board_seek",
             "overlay_check_updates",
             "overlay_install_update",
             "open_repository",
@@ -264,6 +265,22 @@ struct GuildPauseRequest {
     /// Temps restant connu du demandeur, en millisecondes.
     #[serde(default)]
     remaining_ms: Option<u64>,
+}
+
+/// Payload de `media_board_seek` : déplacement relatif ou absolu de la lecture
+/// partagée. Un seul des deux champs est renseigné.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GuildSeekRequest {
+    /// Guilde visée ; par défaut la guilde active.
+    #[serde(default)]
+    guild_id: Option<String>,
+    /// Déplacement relatif en secondes (négatif pour reculer).
+    #[serde(default)]
+    delta_sec: Option<f64>,
+    /// Position cible dans le job, en fraction de sa durée (0.0 à 1.0).
+    #[serde(default)]
+    position_ratio: Option<f64>,
 }
 
 /// Paramètres of `media_upload_start`.
@@ -1277,6 +1294,54 @@ pub async fn media_board_pause(
     }
 }
 
+/// `media_board_seek` — moves the guild playback for every overlay of the
+/// guild (`seek.request`, acknowledged by the server). Exactly one of
+/// `deltaSec` and `positionRatio` is required.
+#[tauri::command]
+pub async fn media_board_seek(
+    window: WebviewWindow<Wry>,
+    app: AppHandle<Wry>,
+    payload: Option<Value>,
+) -> Result<MediaBoardActionResponse, String> {
+    ensure_allowed(&window, "media_board_seek")?;
+    let parsed = payload
+        .map(|payload| serde_json::from_value::<GuildSeekRequest>(payload).unwrap_or_default())
+        .unwrap_or_default();
+    let guild_id = {
+        let state = app.state::<AppState>();
+        target_guild(&state, parsed.guild_id.as_deref())
+    };
+    let Some(guild_id) = guild_id else {
+        return Ok(action_failure("no_active_guild"));
+    };
+    let (reply, receiver) = oneshot::channel();
+    let sent = ws::send_command_to(
+        &app,
+        &guild_id,
+        NetCommand::SendWithAck {
+            message: ClientMessage::SeekRequest(SeekRequestPayload {
+                delta_sec: parsed.delta_sec,
+                position_ratio: parsed.position_ratio,
+            }),
+            reply,
+        },
+    );
+    if !sent {
+        return Ok(action_failure(ws::undeliverable_reason_for(
+            &app.state::<AppState>(),
+            &guild_id,
+        )));
+    }
+    match tokio::time::timeout(TRIGGER_ACK_TIMEOUT, receiver).await {
+        Ok(Ok(ack)) => Ok(MediaBoardActionResponse {
+            ok: ack.ok,
+            reason: ack.error.map(|error| error.code),
+        }),
+        Ok(Err(_)) => Ok(action_failure("socket_unavailable")),
+        Err(_) => Ok(action_failure("ack_timeout")),
+    }
+}
+
 /// `overlay_request_guild_pause` — the renderer forwards a pause/resume
 /// requested by the OS media keys (or by the overlay itself) to the guild.
 #[tauri::command]
@@ -1933,6 +1998,12 @@ mod tests {
         assert!(!command_allowed("overlay", "media_board_pause"));
         assert!(command_allowed("overlay", "overlay_request_guild_pause"));
         assert!(!command_allowed("board", "overlay_request_guild_pause"));
+    }
+
+    #[test]
+    fn shared_seek_is_a_board_command_only() {
+        assert!(command_allowed("board", "media_board_seek"));
+        assert!(!command_allowed("overlay", "media_board_seek"));
     }
 
     #[test]

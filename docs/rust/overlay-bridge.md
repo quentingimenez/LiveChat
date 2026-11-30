@@ -314,9 +314,12 @@ Convention retenue et implémentée dans `apps/lc-overlay/web/bridge.js` (`COMMA
 | `triggerMedia` | `meme-board:trigger` | `media_board_trigger` | `{ payload: MediaBoardTriggerRequest }` | `MediaBoardTriggerResponse` (voir §13.1) |
 | `stopMediaPlayback` | `meme-board:stop` | `media_board_stop` | `{}` | `MediaBoardActionResponse` |
 | `requestGuildPause` | — (nouveau) | `overlay_request_guild_pause` | `{ payload: { paused, guildId?, remainingMs? } }` | `()` |
+| — (board) | — (nouveau) | `media_board_seek` | `{ payload: { guildId?, deltaSec?, positionRatio? } }` | `MediaBoardActionResponse` |
 
 Côté board, la pause partagée passe par `media_board_pause` (`{ payload: { guildId?, paused, remainingMs? } }`,
-réponse `MediaBoardActionResponse`), comme `media_board_stop`.
+réponse `MediaBoardActionResponse`), comme `media_board_stop`. Le seek partagé passe par `media_board_seek`
+(`{ payload: { guildId?, deltaSec?, positionRatio? } }`, un seul des deux champs de cible, réponse
+`MediaBoardActionResponse`) : la commande est réservée à la fenêtre `board`.
 
 Signatures Rust recommandées (payloads `serde` avec `rename_all = "camelCase"`, erreurs en `Result<_, String>` pour rester
 compatible avec `error.message` du renderer) :
@@ -361,6 +364,7 @@ Notes de contrat :
 | `onPlay` | `overlay:play` | `overlay://play` | `OverlayPlayPayload` | fenêtre `overlay` uniquement |
 | `onStop` | `overlay:stop` | `overlay://stop` | `OverlayStopPayload` | fenêtre `overlay` uniquement |
 | `onPause` | — (nouveau) | `overlay://pause` | `{ paused, guildId?, jobId?, remainingMs? }` | fenêtre `overlay` uniquement |
+| `onSeek` | — (nouveau) | `overlay://seek` | `{ jobId, positionMs, remainingMs, paused, guildId? }` | fenêtre `overlay` uniquement |
 | `onSettings` | `overlay:settings` | `overlay://settings` | `OverlaySettingsPayload` | fenêtre `overlay` uniquement |
 | — | — | `overlay://device-settings` | `SettingsView` complet (voir §14) | fenêtre `board` uniquement |
 | — | — | `overlay://guild-removed` | `GuildRemoval` (voir §13.2) | fenêtre `board` uniquement |
@@ -371,7 +375,7 @@ Recommandations Rust :
 
 - Préférer un emit **par fenêtre** (`WebviewWindow::emit`) pour conserver les cibles actuelles ; `app.emit(...)` diffuse à
   toutes les webviews (le pairing n'écoutant pas, ce serait inoffensif mais moins fidèle).
-- Les noms `overlay://play|stop|pause|settings` sont **conservés** (décision Lead §8.5) : Tauri 2 accepte `a-zA-Z0-9`, `-`, `_`,
+- Les noms `overlay://play|stop|pause|seek|settings` sont **conservés** (décision Lead §8.5) : Tauri 2 accepte `a-zA-Z0-9`, `-`, `_`,
   `:`, `/`. Émission/réception réelle **vérifiée par le POC Tauri en cours** ; repli `overlay:play`/`overlay:stop`/
   `overlay:settings` **uniquement si le POC l'exige**, avec le même mapping applicatif (la table `EVENTS` de
   `bridge.js:52-58` est le point unique de changement, le renderer ne voit pas la différence).
@@ -426,14 +430,14 @@ await window.livechatOverlay.consumePairing({ serverUrl: 'https://livechat.examp
 Arbitrages du Lead sur les points ouverts de la Phase 0. Ils font foi pour la Phase 8 et **remplacent les mitigations
 provisoires** du §7 pour les risques concernés. Aucun changement de `apps/lc-overlay/web/bridge.js` n'est requis.
 
-### 8.1 Bufferisation play/stop/pause (risque #2)
+### 8.1 Bufferisation play/stop/pause/seek (risque #2)
 
 **Décision : bufferiser côté Rust.** L'adaptateur Tauri garde une **file bornée par fenêtre** ; si `overlay://play`,
-`overlay://stop` ou `overlay://pause` arrive avant que la commande `overlay_renderer_ready` soit reçue pour la fenêtre
+`overlay://stop`, `overlay://pause` ou `overlay://seek` arrive avant que la commande `overlay_renderer_ready` soit reçue pour la fenêtre
 `overlay` :
 
-- conserver le **dernier play**, le **dernier stop** et la **dernière pause** (pas d'accumulation illimitée ;
-  `MAX_PENDING = 3`) ;
+- conserver le **dernier play**, le **dernier stop**, la **dernière pause** et le **dernier seek** (pas d'accumulation illimitée ;
+  `MAX_PENDING = 4`) ;
 - les rejouer **dans l'ordre d'arrivée** dès `overlay_renderer_ready` ; un `play` suivi d'une `pause` doit arriver dans
   cet ordre pour que le média soit rendu figé, pas lancé puis rattrapé ;
 - si le handshake n'arrive pas dans les **5 s**, vider la file avec un `warn` et ne pas rejouer.
@@ -794,8 +798,8 @@ Réponse `MediaBoardTriggerResponse` :
   omis quand l'`ack` (ou un serveur plus ancien) ne les fournit pas.
 - Guilde ciblée sans session active : la raison dit pourquoi
   (`undeliverable_reason` dans `src/net/ws.rs`), pour que le board indique
-  quoi faire. Mêmes raisons pour `media_board_stop`, `media_board_pause` et
-  `overlay_request_guild_pause` :
+  quoi faire. Mêmes raisons pour `media_board_stop`, `media_board_pause`,
+  `media_board_seek` et `overlay_request_guild_pause` :
   - `overlay_outdated` : serveur a refusé l'overlay (close `4403`), mise à jour
     nécessaire ;
   - `guild_connecting` : connexion ou reconnexion en cours ;
@@ -1012,6 +1016,8 @@ Aucun payload. Réponse `SettingsView` :
   ],
   "selectedDisplayKey": null,
   "volume": 0.8,
+  "seekBackSec": 5,
+  "seekForwardSec": 10,
   "guildVolumes": { "111": 1.0 },
   "generalMute": false,
   "showText": true,
@@ -1034,6 +1040,9 @@ ou `null`, fait retomber le board sur le principal. `generalMute` est
 l'inverse de `enabled`. `guildVolumes` contient toutes les guildes rejointes.
 `autoStart` reflète l'état réel du plugin autostart. `autoUpdate` est le
 réglage d'installation automatique des mises à jour (activé par défaut).
+`seekBackSec` et `seekForwardSec` sont les pas (en secondes, entiers de 1 à 300)
+des boutons −X/+Y de la barre « à l'antenne » ; ils vivent dans le
+`config.json` local, donc chaque appareil a les siens.
 
 `layout.zone` est le rectangle de l'écran choisi où le cadre média (en-tête,
 média, légende) doit tenir, en fractions de l'écran : `0,0,1,1` est l'écran
@@ -1047,7 +1056,8 @@ fractions arrondies au 1/10 000 ; une valeur non finie remet l'écran entier.
 ### 14.2 `settings_set`
 
 Le payload est un objet partiel. Seules les clés présentes sont modifiées :
-`selectedDisplayKey`, `volume`, `guildVolumes` (fusion par guilde),
+`selectedDisplayKey`, `volume`, `seekBackSec`, `seekForwardSec`,
+`guildVolumes` (fusion par guilde),
 `generalMute`, `showText`, `autoStart`, `autoUpdate`, `shortcuts` (partiel : `stop`,
 `stopLocal`, `muteAll`, `openBoard` ; `null` efface un accélérateur), `layout`
 (partiel), `profile` (partiel ; `null` efface un champ).

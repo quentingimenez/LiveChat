@@ -229,9 +229,11 @@ window.addEventListener('focus', () => {
   reloadItemsWhenVisible();
 });
 // 250 ms: the overlay countdown refreshes every 200 ms, so the queue clock must
-// not wait a whole second to show the same second as the overlay.
+// not wait a whole second to show the same second as the overlay. The on-air
+// bar is also shown on the Board tab, so the tick must not be limited to the
+// queue view.
 setInterval(() => {
-  if (state.page === 'guild' && state.tab === 'queue' && state.queue.playing && !document.hidden) {
+  if (state.page === 'guild' && state.queue.playing && !document.hidden) {
     // Only the clock moves: rebuilding the view here closed the history and
     // dropped keyboard focus on every tick.
     tickQueueClock();

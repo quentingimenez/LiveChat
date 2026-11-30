@@ -30,7 +30,13 @@ pub const CONFIG_PATH_ENV: &str = "LIVECHAT_CONFIG_PATH";
 
 const DEFAULT_VOLUME: f64 = 1.0;
 
-const KNOWN_KEYS: [&str; 31] = [
+/// Bornes et valeurs par défaut des pas de seek de la barre à l'antenne.
+pub const DEFAULT_SEEK_BACK_SEC: u32 = 5;
+pub const DEFAULT_SEEK_FORWARD_SEC: u32 = 10;
+pub const MIN_SEEK_STEP_SEC: u32 = 1;
+pub const MAX_SEEK_STEP_SEC: u32 = 300;
+
+const KNOWN_KEYS: [&str; 33] = [
     "displayId",
     "displayIndex",
     "displayKey",
@@ -49,6 +55,8 @@ const KNOWN_KEYS: [&str; 31] = [
     "detailAutoplay",
     "previewSound",
     "detailSound",
+    "seekBackSec",
+    "seekForwardSec",
     // Replaced by hoverPreview: never read, never written back.
     "hoverDetails",
     "serverUrl",
@@ -311,6 +319,10 @@ pub struct OverlayConfig {
     pub preview_sound: bool,
     /// The details window starts with its sound on (off by default).
     pub detail_sound: bool,
+    /// Seconds skipped by the on-air bar's back button, on this device.
+    pub seek_back_sec: u32,
+    /// Seconds skipped by the on-air bar's forward button, on this device.
+    pub seek_forward_sec: u32,
     pub server_url: Option<String>,
     pub client_token: Option<String>,
     pub client_id: Option<String>,
@@ -363,6 +375,8 @@ impl Default for OverlayConfig {
             detail_autoplay: true,
             preview_sound: false,
             detail_sound: false,
+            seek_back_sec: DEFAULT_SEEK_BACK_SEC,
+            seek_forward_sec: DEFAULT_SEEK_FORWARD_SEC,
             server_url: None,
             client_token: None,
             client_id: None,
@@ -435,6 +449,14 @@ impl OverlayConfig {
         config.detail_autoplay = bool_field(map, "detailAutoplay", true, &mut warnings);
         config.preview_sound = bool_field(map, "previewSound", false, &mut warnings);
         config.detail_sound = bool_field(map, "detailSound", false, &mut warnings);
+        config.seek_back_sec =
+            seek_step_field(map, "seekBackSec", DEFAULT_SEEK_BACK_SEC, &mut warnings);
+        config.seek_forward_sec = seek_step_field(
+            map,
+            "seekForwardSec",
+            DEFAULT_SEEK_FORWARD_SEC,
+            &mut warnings,
+        );
         config.server_url = string_field(map, "serverUrl", &mut warnings);
         config.client_token = string_field(map, "clientToken", &mut warnings);
         config.client_id = string_field(map, "clientId", &mut warnings);
@@ -466,6 +488,12 @@ impl OverlayConfig {
     /// Applique les normalisations legacy (volume borné, dictionnaire nettoyé).
     pub fn normalize(&mut self) {
         self.volume = normalize_volume(self.volume);
+        self.seek_back_sec = self
+            .seek_back_sec
+            .clamp(MIN_SEEK_STEP_SEC, MAX_SEEK_STEP_SEC);
+        self.seek_forward_sec = self
+            .seek_forward_sec
+            .clamp(MIN_SEEK_STEP_SEC, MAX_SEEK_STEP_SEC);
         self.media_bindings = normalize_media_bindings(&self.media_bindings);
         for membership in &mut self.memberships {
             membership.volume = normalize_volume(membership.volume);
@@ -806,6 +834,30 @@ fn volume_field(map: &Map<String, Value>, warnings: &mut Vec<String>) -> f64 {
                     "champ volume ignoré (attendu: nombre, reçu: {value})"
                 ));
                 DEFAULT_VOLUME
+            }
+        },
+    }
+}
+
+fn seek_step_field(
+    map: &Map<String, Value>,
+    key: &str,
+    default: u32,
+    warnings: &mut Vec<String>,
+) -> u32 {
+    match map.get(key) {
+        None => default,
+        Some(value) => match value.as_u64() {
+            Some(number)
+                if (MIN_SEEK_STEP_SEC as u64..=MAX_SEEK_STEP_SEC as u64).contains(&number) =>
+            {
+                number as u32
+            }
+            _ => {
+                warnings.push(format!(
+                    "champ {key} ignoré (attendu: entier entre {MIN_SEEK_STEP_SEC} et {MAX_SEEK_STEP_SEC}, reçu: {value}); défaut {default} utilisé"
+                ));
+                default
             }
         },
     }
@@ -1196,6 +1248,47 @@ mod tests {
         let (reloaded, warnings) = OverlayConfig::from_json_value(&saved);
         assert!(warnings.is_empty(), "warnings: {warnings:?}");
         assert!(!reloaded.back_to_top);
+    }
+
+    #[test]
+    fn seek_steps_default_are_device_local_and_round_trip() {
+        let (mut config, warnings) = OverlayConfig::from_json_value(&json!({ "volume": 0.5 }));
+        assert!(warnings.is_empty(), "warnings: {warnings:?}");
+        assert_eq!(config.seek_back_sec, DEFAULT_SEEK_BACK_SEC);
+        assert_eq!(config.seek_forward_sec, DEFAULT_SEEK_FORWARD_SEC);
+
+        config.seek_back_sec = 7;
+        config.seek_forward_sec = 15;
+        let saved = serde_json::to_value(&config).expect("serializable config");
+        assert_eq!(saved["seekBackSec"], json!(7));
+        assert_eq!(saved["seekForwardSec"], json!(15));
+        for key in ["seekBackSec", "seekForwardSec"] {
+            assert!(
+                !config.extra.contains_key(key),
+                "{key} is a known field, never kept as an extra"
+            );
+        }
+
+        let (reloaded, warnings) = OverlayConfig::from_json_value(&saved);
+        assert!(warnings.is_empty(), "warnings: {warnings:?}");
+        assert_eq!(reloaded.seek_back_sec, 7);
+        assert_eq!(reloaded.seek_forward_sec, 15);
+    }
+
+    #[test]
+    fn invalid_seek_steps_fall_back_to_the_defaults_with_a_warning() {
+        let (config, warnings) = OverlayConfig::from_json_value(&json!({
+            "seekBackSec": 0,
+            "seekForwardSec": "10"
+        }));
+        assert_eq!(config.seek_back_sec, DEFAULT_SEEK_BACK_SEC);
+        assert_eq!(config.seek_forward_sec, DEFAULT_SEEK_FORWARD_SEC);
+        for field in ["seekBackSec", "seekForwardSec"] {
+            assert!(
+                warnings.iter().any(|warning| warning.contains(field)),
+                "{field} missing from {warnings:?}"
+            );
+        }
     }
 
     #[test]

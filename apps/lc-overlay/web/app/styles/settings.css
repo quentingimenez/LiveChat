@@ -233,6 +233,18 @@
   text-align: right;
 }
 
+.settings-number {
+  width: 88px;
+}
+
+.settings-control > .settings-number {
+  width: 88px;
+}
+
+.settings-unit {
+  color: var(--text-soft);
+}
+
 .settings-range {
   width: min(var(--settings-field-width), 100%);
   accent-color: var(--blue);

@@ -17,6 +17,7 @@ import { run } from '../core/api.js';
 import { acceleratorFromEvent, ALTGR_HINT, BARE_KEY_MESSAGE, UNSUPPORTED_KEY, UNSUPPORTED_KEY_MESSAGE, cancelsCapture } from '../core/accelerators.js';
 import { resizeAvatar } from '../core/avatar.js';
 import { avatarNode, h, icon, markSettingsDirty, registerIcons, resetOnDoubleClick, settingsControlActive, settingsFormDirty, SLIDER_RESET_HINT } from '../core/dom.js';
+import { setDeviceSettings } from '../core/device-settings.js';
 import { invoke, listen } from '../core/ipc.js';
 import { previewPlaybackEnabled } from '../core/media-playback.js';
 import { forgetFollower, PROFILE_SYNCED_EVENT } from '../core/profile-sync.js';
@@ -172,6 +173,7 @@ export function initDeviceSettings() {
       return;
     }
     deviceSettings = payload;
+    setDeviceSettings(payload);
     // The update status lives in core/update-status.js: the « À propos »
     // section reads it back from there.
     setUpdateStatus(payload.update);
@@ -200,6 +202,7 @@ export function initDeviceSettings() {
       ...deviceSettings,
       profile: { ...(deviceSettings.profile || {}), ...patch },
     };
+    setDeviceSettings(deviceSettings);
     if (settingsShown() && !settingsControlActive() && !settingsFormDirty() && !state.switchingGuild) {
       renderView();
     }
@@ -240,6 +243,7 @@ export async function loadDeviceSettings() {
       throw new Error('Réponse inattendue du shell.');
     }
     deviceSettings = view;
+    setDeviceSettings(view);
     setUpdateStatus(view.update);
   } catch (error) {
     loadError = errorMessage(error);
@@ -258,6 +262,7 @@ async function sendSettings(patch, options = {}) {
     const response = await invoke('settings_set', { payload: patch });
     if (response && response.settings) {
       deviceSettings = response.settings;
+      setDeviceSettings(response.settings);
     }
     if (response && response.ok === false && !options.inline) {
       notify(response.message || 'Valeur invalide.', true);
@@ -363,6 +368,29 @@ export function controlRow(label, control, id) {
     ? h('label', { class: 'settings-label', for: id }, label)
     : h('span', { class: 'settings-label' }, label);
   return h('div', { class: 'settings-row' }, labelNode, h('div', { class: 'settings-control' }, control));
+}
+
+// Whole seconds, 1–300: the same bound as `OverlayConfig::seek_step_field`,
+// checked here so a typo does not reach the server as a rejected patch.
+function secondsField(id, value, fallback, onCommit) {
+  const initial = Number.isInteger(value) && value >= 1 && value <= 300 ? value : fallback;
+  return h('input', {
+    id,
+    class: 'field settings-number',
+    type: 'number',
+    min: '1',
+    max: '300',
+    step: '1',
+    value: String(initial),
+    onChange: (event) => {
+      const next = Number(event.target.value);
+      if (!Number.isInteger(next) || next < 1 || next > 300) {
+        event.target.value = String(initial);
+        return;
+      }
+      onCommit(next);
+    },
+  });
 }
 
 export function rangeControl({ id, min, max, value, format, onInput, defaultValue }) {
@@ -599,6 +627,18 @@ function renderPlayback(settings) {
     checked: settings.detailSound === true,
     onChange: (event) => applyPatch({ detailSound: event.target.checked }),
   });
+  const seekBack = secondsField(
+    'settings-seek-back',
+    settings.seekBackSec,
+    5,
+    (value) => applyPatch({ seekBackSec: value }),
+  );
+  const seekForward = secondsField(
+    'settings-seek-forward',
+    settings.seekForwardSec,
+    10,
+    (value) => applyPatch({ seekForwardSec: value }),
+  );
   const previewNote = h(
     'div',
     { class: 'settings-hint-wrap', id: 'settings-preview-disabled' },
@@ -616,8 +656,18 @@ function renderPlayback(settings) {
     switchRow('Son des aperçus', previewSound, 'settings-preview-sound'),
     switchRow('Lancer les détails automatiquement', detailAutoplay, 'settings-detail-autoplay'),
     switchRow('Son des détails', detailSound, 'settings-detail-sound'),
+    controlRow(
+      'Reculer de',
+      [seekBack, h('span', { class: 'settings-unit' }, 'secondes')],
+      'settings-seek-back',
+    ),
+    controlRow(
+      'Avancer de',
+      [seekForward, h('span', { class: 'settings-unit' }, 'secondes')],
+      'settings-seek-forward',
+    ),
     hint(
-      'Les lecteurs démarrent au plus bas des volumes général et de la guilde, sur une échelle de 0 à 100 %.',
+      'Les lecteurs démarrent au plus bas des volumes général et de la guilde, sur une échelle de 0 à 100 %. Les pas d’avance et de recul sont propres à cet appareil.',
     ),
   );
 }

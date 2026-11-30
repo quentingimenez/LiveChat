@@ -9,6 +9,7 @@ import { historyStatus } from '../core/history-status.js';
 import { invoke } from '../core/ipc.js';
 import { jobMeta, jobOriginLabel, jobOriginTitle, jobTitle } from '../core/job-format.js';
 import { queueClock, queueProgressStyle, resumedPlaying } from '../core/queue-clock.js';
+import { seekRatioFromPointer } from '../core/queue-seek.js';
 import { moveInQueue, moveToQueue, queueJobIds } from '../core/queue-order.js';
 import { can, describeError, state, activeGuild } from '../core/state.js';
 import { notify } from '../core/toast.js';
@@ -116,6 +117,87 @@ function sharedPaused() {
   return sharedPause().paused;
 }
 
+// Shared seek: the server moves the playback of every overlay of the guild.
+// The two buttons cover the usual skip sizes; the track below the bar jumps to
+// the clicked position.
+const SEEK_BACK_SEC = 5;
+const SEEK_FORWARD_SEC = 10;
+
+function seekButton(label, title, deltaSec) {
+  return h(
+    'button',
+    {
+      class: 'btn is-quiet onair-seek',
+      title,
+      onClick: (event) => seekGuild(event.currentTarget, { deltaSec }),
+    },
+    label,
+  );
+}
+
+function seekButtons() {
+  if (!can('stop')) {
+    return [];
+  }
+  return [
+    seekButton(`−${SEEK_BACK_SEC} s`, `Reculer de ${SEEK_BACK_SEC} secondes pour tous les appareils`, -SEEK_BACK_SEC),
+    seekButton(`+${SEEK_FORWARD_SEC} s`, `Avancer de ${SEEK_FORWARD_SEC} secondes pour tous les appareils`, SEEK_FORWARD_SEC),
+  ];
+}
+
+function seekBar(playing) {
+  if (!can('stop')) {
+    return null;
+  }
+  const clock = queueClock(playing, Date.now(), sharedPause());
+  return h(
+    'div',
+    {
+      class: 'onair-seekbar',
+      role: 'slider',
+      tabindex: '0',
+      'aria-label': 'Position de lecture partagée',
+      'aria-valuemin': '0',
+      'aria-valuemax': String(Math.max(0, Math.round(clock.duration))),
+      'aria-valuenow': String(Math.max(0, Math.round(clock.elapsed))),
+      title: 'Cliquer pour déplacer la lecture de tous les appareils',
+      onClick: (event) => {
+        const ratio = seekRatioFromPointer(event.clientX, event.currentTarget.getBoundingClientRect());
+        seekGuild(null, { positionRatio: ratio });
+      },
+      onKeyDown: (event) => {
+        if (event.key === 'ArrowLeft') {
+          event.preventDefault();
+          seekGuild(null, { deltaSec: -SEEK_BACK_SEC });
+        } else if (event.key === 'ArrowRight') {
+          event.preventDefault();
+          seekGuild(null, { deltaSec: SEEK_FORWARD_SEC });
+        }
+      },
+    },
+    h('span', {
+      class: 'onair-seekbar-fill',
+      'data-onair-progress': '',
+      style: `transform:scaleX(${clock.ratio})`,
+    }),
+  );
+}
+
+async function seekGuild(control, target) {
+  await performAction(control, 'queue-seek', async () => {
+    const response = await invoke('media_board_seek', {
+      payload: { guildId: state.activeGuildId, ...target },
+    });
+    if (response && !response.ok) {
+      throw new Error(describeError(response.reason));
+    }
+    // The seek changed `startedAt` server-side (and froze a new remaining time
+    // while paused): a fresh read supersedes the in-flight queue snapshot.
+    await loadQueue({ fresh: true, quiet: true });
+    renderOnAir();
+  });
+}
+
 // The guild is cut on this device: no media is received, so neither the
 // on-air bar nor the queue is shown (their stop controls would fail).
 function locallyCut() {
@@ -184,6 +266,7 @@ let pausedElapsed = null;
 let resumeReloadPending = false;
 let pauseGuildId = null;
 let lastPaused = null;
+let lastPausedRemaining = null;
 
 function pausedClockElapsed(pause) {
   const playing = state.queue.playing;
@@ -221,6 +304,7 @@ function syncQueuePause() {
     // data, so no reload is needed here.
     pauseGuildId = guildId;
     lastPaused = pause.paused;
+    lastPausedRemaining = pause.paused ? pause.remainingMs ?? null : null;
     resumeReloadPending = false;
     pausedElapsed = pause.paused ? pausedClockElapsed(pause) : null;
     if (pause.paused) {
@@ -229,19 +313,30 @@ function syncQueuePause() {
     return;
   }
   if (pause.paused === lastPaused) {
-    if (pause.paused && pausedElapsed == null) {
-      pausedElapsed = pausedClockElapsed(pause);
+    if (pause.paused) {
+      // A shared seek keeps the pause but moves its frozen remaining time. The
+      // board learns it through the guilds update: follow it instead of keeping
+      // the position from before the seek.
+      if (pause.remainingMs != null && pause.remainingMs !== lastPausedRemaining) {
+        lastPausedRemaining = pause.remainingMs;
+        pausedElapsed = pausedClockElapsed(pause);
+        tickQueueClock();
+      } else if (pausedElapsed == null) {
+        pausedElapsed = pausedClockElapsed(pause);
+      }
     }
     return;
   }
   lastPaused = pause.paused;
   if (pause.paused) {
+    lastPausedRemaining = pause.remainingMs ?? null;
     pausedElapsed = pausedClockElapsed(pause);
     // Freeze at once rather than waiting for the next tick: the CSS animation
     // would otherwise keep advancing for up to a quarter of a second.
     tickQueueClock();
     return;
   }
+  lastPausedRemaining = null;
   const frozen = pausedElapsed;
   pausedElapsed = null;
   // Restart from the frozen position immediately: waiting for the fresh read
@@ -284,6 +379,16 @@ export function tickQueueClock(now = Date.now()) {
     // Static position only: the CSS animation drives the visible fill, and this
     // keeps the bar exact when that animation is unavailable.
     bar.style.transform = `scaleX(${clock.ratio})`;
+  }
+  // The on-air seek track is a static fill (no compositor animation): follow
+  // the same clock here so the shared position stays readable while it plays.
+  const onAirFill = document.querySelector('[data-onair-progress]');
+  if (onAirFill) {
+    onAirFill.style.transform = `scaleX(${clock.ratio})`;
+  }
+  const onAirSlider = document.querySelector('.onair-seekbar');
+  if (onAirSlider) {
+    onAirSlider.setAttribute('aria-valuenow', String(Math.max(0, Math.round(clock.elapsed))));
   }
 }
 
@@ -739,8 +844,10 @@ export function renderOnAir() {
           `${state.queue.pending.length} média${state.queue.pending.length > 1 ? 's' : ''} en attente`,
         )
       : null,
+    ...seekButtons(),
     pauseButton(),
     ...stopButtons(),
+    seekBar(playing),
   ];
   bar.replaceChildren(...children.filter(Boolean));
 }

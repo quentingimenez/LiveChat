@@ -69,7 +69,8 @@ mod store;
 pub use config::PlaybackConfig;
 pub use engine::{
     EngineHealth, PlaybackEndedEvent, PlaybackEngine, PlaybackEngineState, PlaybackHealth,
-    PlaybackStateEvent, PlaybackStateOutcome, PurgeReport, ReleaseOutcome, StopOutcome, TickReport,
+    PlaybackStateEvent, PlaybackStateOutcome, PurgeReport, ReleaseOutcome, SeekResult, SeekState,
+    SeekTarget, StopOutcome, TickReport,
 };
 pub use error::{PlaybackError, PlaybackResult};
 pub use sink::PlaybackSink;

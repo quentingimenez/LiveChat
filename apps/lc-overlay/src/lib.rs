@@ -219,6 +219,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             commands::media_board_stop,
             commands::media_board_stop_local,
             commands::media_board_pause,
+            commands::media_board_seek,
             commands::guilds_list,
             commands::guild_select,
             commands::guild_set_muted,

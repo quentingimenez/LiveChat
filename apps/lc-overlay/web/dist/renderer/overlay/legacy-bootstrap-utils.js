@@ -94,6 +94,9 @@ export function createOverlayLegacyBootstrapUtils() {
         if (typeof params.registerOnPause === 'function') {
             params.registerOnPause(params.onPause);
         }
+        if (typeof params.registerOnSeek === 'function') {
+            params.registerOnSeek(params.onSeek);
+        }
         params.addWindowResizeListener(() => {
             // The shell re-fits the window to the screen (display resolution
             // change): the scaled media and the header chips follow the new

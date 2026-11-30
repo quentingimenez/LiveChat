@@ -21,8 +21,9 @@ use lc_protocol::{
     AckPayload, AdminChangedPayload, BoardChangedPayload, ClientEnvelope, ClientMessage,
     DeviceSettingsPayload, DeviceSettingsStatePayload, HeartbeatPayload, HelloPayload,
     MediaIngestionPayload, PausePayload, PeersPayload, Platform, PlayPayload, PlaybackState,
-    PlaybackStatePayload, RightsChangedPayload, ServerEnvelope, ServerErrorPayload, ServerMessage,
-    SessionChangedPayload, SessionMode, SettingsPayload, StopPayload, WelcomePayload,
+    PlaybackStatePayload, RightsChangedPayload, SeekPayload, ServerEnvelope, ServerErrorPayload,
+    ServerMessage, SessionChangedPayload, SessionMode, SettingsPayload, StopPayload,
+    WelcomePayload,
 };
 use serde::Serialize;
 use tauri::{AppHandle, Manager, Wry};
@@ -162,6 +163,8 @@ pub trait SessionEffects: Send + Sync {
     fn on_play(&self, payload: &PlayPayload);
     fn on_stop(&self, payload: &StopPayload);
     fn on_pause(&self, payload: &PausePayload);
+    /// Shared playback moved to another position (`seek`).
+    fn on_seek(&self, _payload: &SeekPayload) {}
     fn on_peers(&self, payload: &PeersPayload);
     fn on_ack(&self, payload: &AckPayload);
     fn on_server_error(&self, payload: &ServerErrorPayload);
@@ -1007,6 +1010,7 @@ async fn run_session<E: SessionEffects>(
                                     ServerMessage::Play(payload) => effects.on_play(&payload),
                                     ServerMessage::Stop(payload) => effects.on_stop(&payload),
                                     ServerMessage::Pause(payload) => effects.on_pause(&payload),
+                                    ServerMessage::Seek(payload) => effects.on_seek(&payload),
                                     ServerMessage::Peers(payload) => effects.on_peers(&payload),
                                     ServerMessage::Ack(payload) => {
                                         match pending_acks.remove(&payload.ref_id) {
@@ -1462,6 +1466,34 @@ impl SessionEffects for AppEffects {
             "pause partagée reçue"
         );
         events::deliver_or_buffer(&self.app, state.overlay_ready(), OverlayEvent::pause(value));
+        refresh_tray_from_any_thread(&self.app);
+    }
+
+    fn on_seek(&self, payload: &SeekPayload) {
+        let state = self.app.state::<AppState>();
+        state.set_net_pause(&self.guild_id, payload.paused, Some(payload.remaining_ms));
+        if let Err(error) = events::emit_guilds_changed(&self.app) {
+            tracing::debug!(%error, "échec d'émission de l'état de seek vers la board");
+        }
+        if let Err(error) = events::emit_queue_hint(&self.app, &self.guild_id) {
+            tracing::debug!(%error, "échec d'émission de l'indice de file après le seek");
+        }
+        let mut value = serde_json::to_value(payload).unwrap_or_default();
+        if let serde_json::Value::Object(map) = &mut value {
+            map.insert(
+                "guildId".to_string(),
+                serde_json::Value::String(self.guild_id.clone()),
+            );
+        }
+        tracing::info!(
+            guild_id = %self.guild_id,
+            job_id = %payload.job_id,
+            position_ms = payload.position_ms,
+            remaining_ms = payload.remaining_ms,
+            paused = payload.paused,
+            "seek partagé reçu"
+        );
+        events::deliver_or_buffer(&self.app, state.overlay_ready(), OverlayEvent::seek(value));
         refresh_tray_from_any_thread(&self.app);
     }
 

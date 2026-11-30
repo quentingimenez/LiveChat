@@ -109,6 +109,8 @@ pub trait PlaybackSink: Send + Sync {
   (constructeur `new`).
 - `PlaybackEndedEvent { guild_id, job_id, reason }` (`PlaybackEndedReason`).
 - `PlaybackStateOutcome::{Persisted, Throttled, Ignored}`.
+- `SeekTarget::{DeltaSec(f64), Ratio(f64)}`, `SeekState { job_id, position_ms, remaining_ms, paused }`,
+  `SeekResult::{Seeked(SeekState), NoJob, NotSeekable, InvalidTarget}`.
 - `ReleaseOutcome { released, next_started }` (retour de `handle_playback_ended`).
 - `StopOutcome { stopped: Vec<String>, payload: StopPayload }`.
 - `TickReport { processed_guilds, active_guilds }`.
@@ -128,6 +130,7 @@ pub trait PlaybackSink: Send + Sync {
 | `stop(&GuildId, Option<PlaybackJobId>, StopRequestSource)` | arrêt `Manual` ciblé ou global ; renvoie le payload `stop` émis |
 | `stop_with_reason(&GuildId, Option<PlaybackJobId>, StopReason)` | idem avec raison explicite (`Revoked`, `Purge`, …) |
 | `current_job(&GuildId)` | `Option<CurrentJobPayload>` pour `welcome` (reprise après reconnexion) |
+| `seek(&GuildId, SeekTarget)` | déplace l'ancre du job `PLAYING` (audio/vidéo) dans sa fenêtre, met à jour `busy_until` et le restant gelé d'une pause ; ne change ni la durée ni l'offset du job |
 | `purge(now)` | supprime les jobs terminés au-delà de `retention` + codes de pairing expirés |
 | `run_until_shutdown()` | boucle `tick` toutes les `tick_interval` jusqu'à `request_shutdown` |
 | `run(shutdown_future)` | variante pilotée par un future de shutdown |
@@ -161,6 +164,10 @@ pub trait PlaybackSink: Send + Sync {
    `started_at` est retenu et un `warn` est émis) ; `remaining_ms` =
    `started_at + duration_sec*1000 - now`. Une pause partagée décale `started_at`
    d'autant à la reprise : le temps de pause n'entame pas ce restant.
+9. **Seek partagé** : la cible est bornée à la fenêtre du job avec au moins 1 s
+   restante ; `started_at` est déplacé, `duration_sec` et `resume_offset_sec` ne
+   changent pas. Pendant une pause, le `remaining_ms` gelé est déplacé avec la
+   même cible, puis la reprise décale `started_at` du temps de pause restant.
 
 **Keep-alive de file locale.** Un overlay multi-guilde qui reçoit un `play` pendant
 qu'une autre guilde occupe l'écran garde ce job en file locale et envoie toutes les
@@ -179,9 +186,12 @@ keep-alive, la libération survient au plus 15 s après le dernier.
 5. **Pause partagée** (`pause.request`) : le job reste `PLAYING`, le watchdog et
    le dispatch sont suspendus pour la guilde ; `pause` est diffusé. La reprise
    réarme `busy_until`, décale `started_at` du temps de pause et relance la file.
-6. **Watchdog / stale** : libération des jobs expirés (hors pause partagée),
+6. **Seek partagé** (`seek.request`) : la cible relative (delta ou ratio) est
+   appliquée au job `PLAYING`, `started_at` est recalé, `busy_until` repoussé et
+   `seek` est diffusé. En pause, le restant gelé suit la cible.
+7. **Watchdog / stale** : libération des jobs expirés (hors pause partagée),
    démarrage du suivant.
-7. **Purge** : à appeler périodiquement (tick serveur) : jobs terminés > rétention,
+8. **Purge** : à appeler périodiquement (tick serveur) : jobs terminés > rétention,
    codes de pairing expirés.
 
 Équivalences legacy les plus sensibles (fichier de référence
@@ -282,6 +292,10 @@ Limitation transactionnelle : `createPlaybackJob` + `enqueue` ne sont pas atomiq
 | `claim_next_respecte_l_ordre_de_soumission` | `lc-db::claim_next` FIFO |
 | `busy_until_bloque_le_claim_puis_le_libere` | `lc-db` + `guilds.busy_until` |
 | `deux_jobs_meme_guilde_jouent_l_un_apres_l_autre` | un seul `PLAYING`, enchaînement |
+| `seek_avance_et_recule_sur_la_fenetre_du_job` | delta relatif, ancre `started_at`, restant |
+| `seek_borne_la_cible_et_refuse_les_ratios_invalides` | bornes `[0, D-1 s]`, `NaN`/ratio hors bornes |
+| `seek_pendant_la_pause_deplace_le_restant_gele` | seek en pause, restant gelé, reprise cohérente |
+| `seek_sans_job_ou_sur_un_media_non_deplacable_est_refuse` | `NoJob`, texte/image `NotSeekable` |
 
 Vérifications : `cargo fmt -p lc-playback -- --check`,
 `cargo clippy -p lc-playback --all-targets -- -D warnings`,

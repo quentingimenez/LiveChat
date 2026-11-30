@@ -5,7 +5,9 @@
 mod support;
 
 use lc_domain::{datetime_to_ms, Clock, GuildId, JobStatus};
-use lc_playback::{PlaybackEndedEvent, PlaybackStateEvent, PlaybackStateOutcome};
+use lc_playback::{
+    PlaybackEndedEvent, PlaybackStateEvent, PlaybackStateOutcome, SeekResult, SeekTarget,
+};
 use lc_protocol::{PlaybackEndedReason, PlaybackState, StopReason, StopRequestSource};
 use time::Duration as TimeDuration;
 
@@ -899,4 +901,167 @@ async fn pause_et_reprise_sans_job_sont_sans_effet() {
     let h = harness(1).await;
     assert!(h.engine.pause(&h.guild_id, None).await.unwrap().is_none());
     assert!(h.engine.resume(&h.guild_id).await.unwrap().is_none());
+}
+
+/// Un seek partagé déplace l'ancre du job PLAYING : la position absolue et le
+/// restant suivent, et le watchdog est repoussé avec eux.
+#[tokio::test]
+async fn seek_avance_et_recule_sur_la_fenetre_du_job() {
+    let h = harness(1).await;
+    let guild = h.guild_id.clone();
+    let asset = sample_media_asset(h.clock.now());
+    h.db.media_assets().insert(&asset).await.unwrap();
+    let job = sample_media_job(guild.clone(), h.clock.now(), asset.id, 12);
+    h.engine.enqueue(&job).await.unwrap();
+    h.advance(2_000);
+
+    let SeekResult::Seeked(forward) = h
+        .engine
+        .seek(&guild, SeekTarget::DeltaSec(10.0))
+        .await
+        .unwrap()
+    else {
+        panic!("le seek doit déplacer le job en cours");
+    };
+    assert_eq!(forward.job_id, job.id);
+    assert_eq!(forward.position_ms, 11_000);
+    assert_eq!(forward.remaining_ms, 1_000);
+    assert!(!forward.paused);
+
+    let SeekResult::Seeked(back) = h
+        .engine
+        .seek(&guild, SeekTarget::DeltaSec(-5.0))
+        .await
+        .unwrap()
+    else {
+        panic!("le seek doit déplacer le job en cours");
+    };
+    assert_eq!(back.position_ms, 6_000);
+    assert_eq!(back.remaining_ms, 6_000);
+    assert_eq!(
+        h.stored_job(job.id).await.started_at.map(datetime_to_ms),
+        Some(NOW_MS - 4_000),
+        "l'ancre du job doit être déplacée de la même quantité"
+    );
+    let current = h.engine.current_job(&guild).await.unwrap().unwrap();
+    assert_eq!(current.remaining_ms, 6_000);
+}
+
+/// Les bornes sont celles du job, pas du média : ratio 1 vise la dernière
+/// seconde jouable et un ratio hors [0, 1] est refusé.
+#[tokio::test]
+async fn seek_borne_la_cible_et_refuse_les_ratios_invalides() {
+    let h = harness(1).await;
+    let guild = h.guild_id.clone();
+    let asset = sample_media_asset(h.clock.now());
+    h.db.media_assets().insert(&asset).await.unwrap();
+    let job = sample_media_job(guild.clone(), h.clock.now(), asset.id, 12);
+    h.engine.enqueue(&job).await.unwrap();
+
+    let SeekResult::Seeked(start) = h.engine.seek(&guild, SeekTarget::Ratio(0.0)).await.unwrap()
+    else {
+        panic!("le seek doit déplacer le job en cours");
+    };
+    assert_eq!((start.position_ms, start.remaining_ms), (0, 12_000));
+
+    let SeekResult::Seeked(end) = h.engine.seek(&guild, SeekTarget::Ratio(1.0)).await.unwrap()
+    else {
+        panic!("le seek doit déplacer le job en cours");
+    };
+    assert_eq!((end.position_ms, end.remaining_ms), (11_000, 1_000));
+
+    assert_eq!(
+        h.engine
+            .seek(&guild, SeekTarget::Ratio(f64::NAN))
+            .await
+            .unwrap(),
+        SeekResult::InvalidTarget
+    );
+    assert_eq!(
+        h.engine.seek(&guild, SeekTarget::Ratio(1.5)).await.unwrap(),
+        SeekResult::InvalidTarget
+    );
+    assert_eq!(
+        h.engine
+            .seek(&guild, SeekTarget::DeltaSec(f64::INFINITY))
+            .await
+            .unwrap(),
+        SeekResult::InvalidTarget
+    );
+}
+
+/// Seek pendant une pause : le restant gelé est déplacé, puis la reprise décale
+/// l'ancre du temps de pause restant sans perdre le seek.
+#[tokio::test]
+async fn seek_pendant_la_pause_deplace_le_restant_gele() {
+    let h = harness(1).await;
+    let guild = h.guild_id.clone();
+    let asset = sample_media_asset(h.clock.now());
+    h.db.media_assets().insert(&asset).await.unwrap();
+    let job = sample_media_job(guild.clone(), h.clock.now(), asset.id, 20);
+    h.engine.enqueue(&job).await.unwrap();
+    h.advance(5_000);
+    let pause = h.engine.pause(&guild, None).await.unwrap().unwrap();
+    assert_eq!(pause.remaining_ms, 15_000);
+
+    let SeekResult::Seeked(seek) = h
+        .engine
+        .seek(&guild, SeekTarget::DeltaSec(-2.0))
+        .await
+        .unwrap()
+    else {
+        panic!("le seek doit déplacer le job en cours");
+    };
+    assert_eq!((seek.position_ms, seek.remaining_ms), (3_000, 17_000));
+    assert!(seek.paused);
+    let paused = h.engine.paused_state(&guild).await.unwrap();
+    assert_eq!(paused.remaining_ms, 17_000);
+
+    h.advance(10_000);
+    let resumed = h.engine.resume(&guild).await.unwrap().unwrap();
+    assert_eq!(resumed.remaining_ms, 17_000);
+    let current = h.engine.current_job(&guild).await.unwrap().unwrap();
+    assert_eq!(current.remaining_ms, 17_000);
+}
+
+/// Aucun job, média non audio/vidéo ou cible invalide ne déplacent quoi que ce
+/// soit.
+#[tokio::test]
+async fn seek_sans_job_ou_sur_un_media_non_deplacable_est_refuse() {
+    let h = harness(1).await;
+    let guild = h.guild_id.clone();
+    assert_eq!(
+        h.engine
+            .seek(&guild, SeekTarget::DeltaSec(5.0))
+            .await
+            .unwrap(),
+        SeekResult::NoJob
+    );
+
+    let text = sample_job(guild.clone(), h.clock.now());
+    h.engine.enqueue(&text).await.unwrap();
+    assert_eq!(
+        h.engine
+            .seek(&guild, SeekTarget::DeltaSec(5.0))
+            .await
+            .unwrap(),
+        SeekResult::NotSeekable
+    );
+
+    let mut image = sample_media_asset(h.clock.now());
+    image.kind = lc_domain::MediaKind::Image;
+    h.db.media_assets().insert(&image).await.unwrap();
+    let image_job = sample_media_job(guild.clone(), h.clock.now(), image.id, 5);
+    h.engine
+        .stop(&guild, None, StopRequestSource::User)
+        .await
+        .unwrap();
+    h.engine.enqueue(&image_job).await.unwrap();
+    assert_eq!(
+        h.engine
+            .seek(&guild, SeekTarget::DeltaSec(5.0))
+            .await
+            .unwrap(),
+        SeekResult::NotSeekable
+    );
 }

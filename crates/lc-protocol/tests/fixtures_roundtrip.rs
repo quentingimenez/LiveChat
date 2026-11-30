@@ -14,11 +14,11 @@ use lc_protocol::{
     close_code, close_reason, is_frame_too_large, is_version_below, media_signature_input,
     media_url_ttl_sec, msg_type, outdated_protocol_reason, parse_simple_version, AckOutcome,
     AckPayload, AdminChangeKind, AdminChangedPayload, ClientEnvelope, ClientMessage, Envelope,
-    MediaIngestionPayload, MediaKind, ServerEnvelope, ServerMessage, StopRequestSource,
-    DEFAULT_MIN_OVERLAY_VERSION, HEARTBEAT_INTERVAL_MS, HELLO_TIMEOUT_MS, HTTP_UPGRADE_REQUIRED,
-    LEGACY_SOCKET_IO_PATH, MAX_CLIENT_MESSAGES_PER_SECOND, MAX_FRAME_BYTES, MAX_MEDIA_TEXT_CHARS,
-    MAX_PLAYBACK_REMAINING_MS, MEDIA_URL_EXPIRY_MARGIN_SEC, MEDIA_URL_TTL_MAX_SEC,
-    MEDIA_URL_TTL_SEC, PEERS_REQUEST_MIN_INTERVAL_MS, PING_INTERVAL_MS,
+    MediaIngestionPayload, MediaKind, SeekRequestPayload, ServerEnvelope, ServerMessage,
+    StopRequestSource, DEFAULT_MIN_OVERLAY_VERSION, HEARTBEAT_INTERVAL_MS, HELLO_TIMEOUT_MS,
+    HTTP_UPGRADE_REQUIRED, LEGACY_SOCKET_IO_PATH, MAX_CLIENT_MESSAGES_PER_SECOND, MAX_FRAME_BYTES,
+    MAX_MEDIA_TEXT_CHARS, MAX_PLAYBACK_REMAINING_MS, MEDIA_URL_EXPIRY_MARGIN_SEC,
+    MEDIA_URL_TTL_MAX_SEC, MEDIA_URL_TTL_SEC, PEERS_REQUEST_MIN_INTERVAL_MS, PING_INTERVAL_MS,
     PLAYBACK_STATE_MIN_INTERVAL_MS, PONG_TIMEOUT_MS, PROTOCOL_VERSION, WS_PATH,
 };
 
@@ -83,6 +83,16 @@ const FIXTURES: &[(&str, Direction, &str)] = &[
         msg_type::PAUSE_REQUEST,
     ),
     (
+        "v2_seek_request_delta.json",
+        Direction::Client,
+        msg_type::SEEK_REQUEST,
+    ),
+    (
+        "v2_seek_request_ratio.json",
+        Direction::Client,
+        msg_type::SEEK_REQUEST,
+    ),
+    (
         "v2_peers_request.json",
         Direction::Client,
         msg_type::PEERS_REQUEST,
@@ -135,6 +145,7 @@ const FIXTURES: &[(&str, Direction, &str)] = &[
     ("v2_stop_purge.json", Direction::Server, msg_type::STOP),
     ("v2_pause.json", Direction::Server, msg_type::PAUSE),
     ("v2_resume.json", Direction::Server, msg_type::PAUSE),
+    ("v2_seek.json", Direction::Server, msg_type::SEEK),
     ("v2_peers.json", Direction::Server, msg_type::PEERS),
     ("v2_peers_empty.json", Direction::Server, msg_type::PEERS),
     (
@@ -619,6 +630,54 @@ fn stop_request_carries_optional_job_and_source() {
     ))
     .expect("re-sérialisation stop.request vide");
     assert_eq!(serialized.get("payload"), Some(&serde_json::json!({})));
+}
+
+/// Rév. 6 : `seek.request` accepte un delta ou un ratio, jamais les deux.
+#[test]
+fn seek_request_carries_one_bounded_target() {
+    let value = read_fixture("v2_seek_request_delta.json");
+    let envelope: ClientEnvelope = serde_json::from_value(value).expect("seek.request delta");
+    let ClientMessage::SeekRequest(request) = envelope.message else {
+        panic!("la fixture doit être un seek.request");
+    };
+    assert_eq!(request.delta_sec, Some(10.0));
+    assert!(request.position_ratio.is_none());
+    assert!(request.is_valid());
+
+    let value = read_fixture("v2_seek_request_ratio.json");
+    let envelope: ClientEnvelope = serde_json::from_value(value).expect("seek.request ratio");
+    let ClientMessage::SeekRequest(request) = envelope.message else {
+        panic!("la fixture doit être un seek.request");
+    };
+    assert_eq!(request.position_ratio, Some(0.5));
+    assert!(request.delta_sec.is_none());
+    assert!(request.is_valid());
+
+    assert!(!SeekRequestPayload::default().is_valid());
+    assert!(!SeekRequestPayload {
+        delta_sec: Some(1.0),
+        position_ratio: Some(0.5),
+    }
+    .is_valid());
+    assert!(!SeekRequestPayload {
+        delta_sec: None,
+        position_ratio: Some(1.5),
+    }
+    .is_valid());
+
+    let serialized = serde_json::to_value(Envelope::new(
+        "cli-seek-0003",
+        1_794_182_400_000,
+        ClientMessage::SeekRequest(SeekRequestPayload {
+            delta_sec: Some(-5.0),
+            position_ratio: None,
+        }),
+    ))
+    .expect("re-sérialisation seek.request");
+    assert_eq!(
+        serialized.get("payload"),
+        Some(&serde_json::json!({"deltaSec": -5.0}))
+    );
 }
 
 /// Rév. 5 : `pause.request` porte la pause et la reprise dans un seul message.

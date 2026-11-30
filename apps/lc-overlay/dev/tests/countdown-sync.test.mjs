@@ -122,6 +122,15 @@ function harness({ jobDurationSec, mediaDurationSec = null, startedAtSec = 0, pl
     });
   }
 
+  function seekCountdown(remainingMs) {
+    countdownUtils.seekCountdown({
+      countdownState: state.countdownState,
+      remainingMs,
+      renderCountdown: render,
+      nowMs: () => clock.now,
+    });
+  }
+
   function endPlayback() {
     if (clears.length > 0) {
       return;
@@ -156,6 +165,7 @@ function harness({ jobDurationSec, mediaDurationSec = null, startedAtSec = 0, pl
     start,
     tick,
     pauseCountdown,
+    seekCountdown,
     text: () => layer.textContent,
     media: () => media,
     ticks: () => ticks,
@@ -287,4 +297,30 @@ test('a frozen countdown stays frozen even if the media clock moves', () => {
   h.tick();
   assert.equal(h.paused(), true);
   assert.equal(h.text(), frozen);
+});
+
+test('a shared seek moves the countdown and preserves the pause', () => {
+  const h = harness({ jobDurationSec: 20, mediaDurationSec: 20 });
+  h.start();
+  for (let i = 0; i < 4; i += 1) {
+    h.tick(1000);
+  }
+  assert.equal(h.text(), '00:16');
+
+  const media = h.media();
+  media.currentTime = 12;
+  h.seekCountdown(8000);
+  assert.equal(h.text(), '00:08');
+  h.tick(1000);
+  assert.equal(h.text(), '00:07');
+
+  h.pauseCountdown();
+  h.tick(1000);
+  assert.equal(h.text(), '00:07');
+  media.currentTime = 15;
+  h.seekCountdown(5000);
+  assert.equal(h.text(), '00:05');
+  h.tick(1000);
+  assert.equal(h.text(), '00:05', 'le compteur reste figé pendant la pause');
+  assert.equal(h.paused(), true);
 });

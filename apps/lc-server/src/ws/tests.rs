@@ -1253,6 +1253,182 @@ async fn pause_request_without_a_playing_job_is_rejected() {
 }
 
 #[tokio::test]
+async fn seek_request_moves_the_job_clock() {
+    let server = start_server().await;
+    let guild = seed_guild(&server.db).await;
+    seed_overlay_client(&server.db, &guild, TOKEN, OverlaySessionMode::Normal).await;
+    let asset_id = seed_media_asset(&server.db, 30).await;
+    let started = UtcDateTime::now() - time::Duration::seconds(2);
+    let job_id = seed_job(
+        &server.db,
+        &guild,
+        asset_id,
+        30,
+        JobStatus::Playing,
+        Some(started),
+    )
+    .await;
+    let mut socket = connect(server.addr).await;
+    handshake(&mut socket, TOKEN).await;
+
+    send_value(
+        &mut socket,
+        &envelope(
+            "seek.request",
+            "cli-seek-forward-0001",
+            json!({ "deltaSec": 10 }),
+        ),
+    )
+    .await;
+    let ack = recv_until_type(&mut socket, "ack").await;
+    assert_eq!(ack["payload"]["ref"], "cli-seek-forward-0001");
+    assert_eq!(ack["payload"]["ok"], true);
+    let seek = recv_until_type(&mut socket, "seek").await;
+    assert_eq!(seek["payload"]["jobId"], job_id.to_canonical());
+    assert_eq!(seek["payload"]["paused"], false);
+    let position = seek["payload"]["positionMs"]
+        .as_u64()
+        .expect("position du seek");
+    let remaining = seek["payload"]["remainingMs"]
+        .as_u64()
+        .expect("restant du seek");
+    assert!(
+        (11_000..=13_000).contains(&position),
+        "position attendue autour de 12 s, reçue {position}"
+    );
+    assert_eq!(position + remaining, 30_000);
+
+    // L'ancre du job a reculé du déplacement demandé (10 s), pas de la position.
+    let stored = server
+        .db
+        .playback_jobs()
+        .get(job_id)
+        .await
+        .expect("lecture du job")
+        .expect("job présent");
+    let shift_ms = (stored.started_at.expect("job démarré") - started).whole_milliseconds();
+    assert!(
+        (shift_ms + 10_000).abs() < 1_500,
+        "started_at doit reculer d'environ 10 s, décalage reçu {shift_ms} ms"
+    );
+    assert_eq!(stored.status, JobStatus::Playing);
+}
+
+#[tokio::test]
+async fn seek_request_preserves_the_pause() {
+    let server = start_server().await;
+    let guild = seed_guild(&server.db).await;
+    seed_overlay_client(&server.db, &guild, TOKEN, OverlaySessionMode::Normal).await;
+    seed_overlay_client(&server.db, &guild, TOKEN_B, OverlaySessionMode::Normal).await;
+    let asset_id = seed_media_asset(&server.db, 30).await;
+    let job_id = seed_job(
+        &server.db,
+        &guild,
+        asset_id,
+        30,
+        JobStatus::Playing,
+        Some(UtcDateTime::now() - time::Duration::seconds(5)),
+    )
+    .await;
+    let mut socket = connect(server.addr).await;
+    handshake(&mut socket, TOKEN).await;
+
+    send_value(
+        &mut socket,
+        &envelope(
+            "pause.request",
+            "cli-seek-pause-0001",
+            json!({ "paused": true }),
+        ),
+    )
+    .await;
+    let ack = recv_until_type(&mut socket, "ack").await;
+    assert_eq!(ack["payload"]["ok"], true);
+    let pause = recv_until_type(&mut socket, "pause").await;
+    assert_eq!(pause["payload"]["paused"], true);
+
+    send_value(
+        &mut socket,
+        &envelope(
+            "seek.request",
+            "cli-seek-pause-0002",
+            json!({ "positionRatio": 0.5 }),
+        ),
+    )
+    .await;
+    let ack = recv_until_type(&mut socket, "ack").await;
+    assert_eq!(ack["payload"]["ok"], true);
+    let seek = recv_until_type(&mut socket, "seek").await;
+    assert_eq!(seek["payload"]["jobId"], job_id.to_canonical());
+    assert_eq!(seek["payload"]["paused"], true);
+    assert_eq!(seek["payload"]["positionMs"], 15_000);
+    assert_eq!(seek["payload"]["remainingMs"], 15_000);
+
+    // La pause garde son restant déplacé : la reprise ne le recalcule pas.
+    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+    send_value(
+        &mut socket,
+        &envelope(
+            "pause.request",
+            "cli-seek-pause-0003",
+            json!({ "paused": false }),
+        ),
+    )
+    .await;
+    let ack = recv_until_type(&mut socket, "ack").await;
+    assert_eq!(ack["payload"]["ok"], true);
+    let resume = recv_until_type(&mut socket, "pause").await;
+    assert_eq!(resume["payload"]["paused"], false);
+
+    let mut late = connect(server.addr).await;
+    let welcome = handshake(&mut late, TOKEN_B).await;
+    let remaining = welcome["payload"]["currentJob"]["remainingMs"]
+        .as_u64()
+        .expect("restant du job après reprise");
+    assert!(
+        (14_800..=15_200).contains(&remaining),
+        "le restant repris doit rester autour de 15 s, reçu {remaining}"
+    );
+}
+
+#[tokio::test]
+async fn seek_request_rejects_an_invalid_target_and_a_missing_job() {
+    let server = start_server().await;
+    let guild = seed_guild(&server.db).await;
+    seed_overlay_client(&server.db, &guild, TOKEN, OverlaySessionMode::Normal).await;
+    let mut socket = connect(server.addr).await;
+    handshake(&mut socket, TOKEN).await;
+
+    // Les deux cibles à la fois : refus avant même de chercher un job.
+    send_value(
+        &mut socket,
+        &envelope(
+            "seek.request",
+            "cli-seek-invalid-0001",
+            json!({ "deltaSec": 5, "positionRatio": 0.5 }),
+        ),
+    )
+    .await;
+    let ack = recv_until_type(&mut socket, "ack").await;
+    assert_eq!(ack["payload"]["ok"], false);
+    assert_eq!(ack["payload"]["error"]["code"], "bad_request");
+
+    // Cible valide mais aucun média en cours.
+    send_value(
+        &mut socket,
+        &envelope(
+            "seek.request",
+            "cli-seek-invalid-0002",
+            json!({ "positionRatio": 0.5 }),
+        ),
+    )
+    .await;
+    let ack = recv_until_type(&mut socket, "ack").await;
+    assert_eq!(ack["payload"]["ok"], false);
+    assert_eq!(ack["payload"]["error"]["code"], "nothing_playing");
+}
+
+#[tokio::test]
 async fn stop_for_everyone_is_journalled_as_an_overlay_action() {
     let server = start_server().await;
     let guild = seed_guild(&server.db).await;

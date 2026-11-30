@@ -49,7 +49,7 @@ test('la barre suit deux lignes et le groupe de droite est centré', () => {
   assert.ok(bottom.indexOf("'data-onair-time'") < bottom.indexOf("seekButton('seek-back'"));
   assert.ok(bottom.indexOf("seekButton('seek-back'") < bottom.indexOf('pauseButton()'));
   assert.ok(bottom.indexOf('pauseButton()') < bottom.indexOf("seekButton('seek-forward'"));
-  assert.ok(bottom.indexOf("seekButton('seek-forward'") < bottom.indexOf('seekBar(playing)'));
+  assert.ok(bottom.indexOf("seekButton('seek-forward'") < bottom.indexOf('seekBar(playing, visualRatio)'));
   assert.ok(side.indexOf('meta') < side.indexOf('...stopButtons()'));
   assert.match(queue, /function onAirTimeText\(clock\)/);
   assert.match(queue, /Temps actuel \/ temps total/);
@@ -111,6 +111,27 @@ test('la piste se règle au glissement et pas seulement au clic', () => {
   assert.doesNotMatch(bar, /onClick: \(event\) => \{\s*const ratio/);
   assert.match(queue, /let onAirDragging = false/);
   assert.match(queue, /if \(!onAirDragging\) \{\s*onAirFill\.style\.transform/);
+});
+
+test('un rendu reprend la position visible au lieu de sauter', () => {
+  const queue = read('views/queue.js');
+  const render = queue.slice(queue.indexOf('export function renderOnAir()'), queue.indexOf('bar.replaceChildren(layout)'));
+  assert.match(queue, /function onAirVisualRatio\(\)/);
+  assert.match(queue, /getComputedStyle\(fill\)\.transform/);
+  assert.match(render, /const visualRatio = onAirVisualRatio\(\)/);
+  assert.match(render, /seekBar\(playing, visualRatio\)/);
+  assert.match(queue, /const initialRatio = Number\.isFinite\(visualRatio\) \? visualRatio : clock\.ratio/);
+  assert.match(queue, /style: `transform:scaleX\(\$\{initialRatio\}\)`/);
+  // The first paint keeps the visible ratio, then the fill joins the live clock
+  // on the next frame: no jump, and no bar left behind when a pause stops ticks.
+  assert.match(
+    queue,
+    /requestAnimationFrame\(\(\) => \{\s*if \(fill\.isConnected\) \{\s*fill\.style\.transform = `scaleX\(\$\{clock\.ratio\}\)`/,
+  );
+  // The rebuild only happens after the visible ratio has been read.
+  assert.ok(
+    queue.indexOf('const visualRatio = onAirVisualRatio()') < queue.indexOf('bar.replaceChildren(layout)'),
+  );
 });
 
 test('le badge de pause ne fait pas grandir la barre', () => {

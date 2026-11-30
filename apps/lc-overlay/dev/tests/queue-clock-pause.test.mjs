@@ -80,3 +80,18 @@ test('la file branche la pause sur l’ancre et la relecture', () => {
   assert.match(queue, /resumedPlaying\(playing, frozenElapsed, now\)/);
   assert.match(queue, /resumeQueueAnimation\(frozen\)/);
 });
+
+test('la pause est réconciliée avant de repeindre la barre', () => {
+  const queue = read('views/queue.js');
+  const listener = queue.slice(
+    queue.indexOf("document.addEventListener('livechat:guilds-updated'"),
+    queue.indexOf("document.addEventListener('livechat:guild-mute-changed'"),
+  );
+  assert.ok(
+    listener.indexOf('syncQueuePause()') < listener.indexOf('renderOnAir()'),
+    'syncQueuePause doit ancrer la reprise avant renderOnAir',
+  );
+  // Pausing must not disable the fill transition: snapping to the server's
+  // frozen ratio is the jump the bar avoids; the 250 ms slide absorbs it.
+  assert.doesNotMatch(queue, /classList\.toggle\('is-instant', pause\.paused\)/);
+});

@@ -152,12 +152,46 @@ function onAirTimeText(clock) {
   return `${formatDuration(elapsed) || '0:00'} / ${formatDuration(total) || '0:00'}`;
 }
 
-function seekBar(playing) {
+// The seek track is rebuilt with the bar on every guilds/queue refresh. Reading
+// the fill's computed scale before that rebuild keeps the visible position: a
+// fresh fill restarted at the server ratio would otherwise look like a jump.
+function onAirVisualRatio() {
+  const fill = document.querySelector('[data-onair-progress]');
+  if (!fill) {
+    return null;
+  }
+  const transform = getComputedStyle(fill).transform;
+  const match = /^matrix\(([^,]+)/.exec(transform);
+  if (!match) {
+    return null;
+  }
+  const value = Number(match[1]);
+  return Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : null;
+}
+
+function seekBar(playing, visualRatio = null) {
   if (!can('stop')) {
     return null;
   }
   const clock = queueClock(playing, Date.now(), sharedPause());
   const { backSec, forwardSec } = seekStepSeconds();
+  const initialRatio = Number.isFinite(visualRatio) ? visualRatio : clock.ratio;
+  const fill = h('span', {
+    class: 'onair-seekbar-fill',
+    'data-onair-progress': '',
+    style: `transform:scaleX(${initialRatio})`,
+  });
+  // Start from the ratio that was on screen, then join the live clock on the
+  // next frame. Starting the new node at `clock.ratio` would show a jump, but
+  // freezing it at `initialRatio` would strand the bar when no tick follows
+  // (a pause freezes the clock): the transition absorbs the small difference.
+  if (Number.isFinite(visualRatio) && Math.abs(initialRatio - clock.ratio) > 0.002) {
+    requestAnimationFrame(() => {
+      if (fill.isConnected) {
+        fill.style.transform = `scaleX(${clock.ratio})`;
+      }
+    });
+  }
   return h(
     'div',
     {
@@ -232,11 +266,7 @@ function seekBar(playing) {
         }
       },
     },
-    h('span', {
-      class: 'onair-seekbar-fill',
-      'data-onair-progress': '',
-      style: `transform:scaleX(${clock.ratio})`,
-    }),
+    fill,
   );
 }
 
@@ -427,9 +457,8 @@ export function tickQueueClock(now = Date.now()) {
   // the same clock here so the shared position stays readable while it plays.
   const onAirFill = document.querySelector('[data-onair-progress]');
   if (onAirFill) {
-    // A paused seek bar must stay frozen: the instant class disables the
-    // interpolation instead of letting the fill drift toward the new value.
-    onAirFill.classList.toggle('is-instant', pause.paused);
+    // Keep the 250 ms interpolation while pausing: snapping the fill to the
+    // server's frozen ratio would be the jump this bar is trying to avoid.
     if (!onAirDragging) {
       onAirFill.style.transform = `scaleX(${clock.ratio})`;
     }
@@ -879,6 +908,9 @@ export function renderOnAir() {
   const pause = sharedPause();
   const paused = pause.paused;
   const clock = queueClock(playing, Date.now(), pause);
+  // Keep the currently visible position across the rebuild: pausing, resuming
+  // or reopening the queue tab must not snap the fill back to the server ratio.
+  const visualRatio = onAirVisualRatio();
   const { backSec, forwardSec } = seekStepSeconds();
   // Do not reserve the pending slot when the queue is empty: the seek track
   // takes the whole width. When the first media arrives, the slot expands and
@@ -925,7 +957,7 @@ export function renderOnAir() {
         seekButton('seek-back', `Reculer de ${backSec} secondes pour tous les appareils`, -backSec),
         pauseButton(),
         seekButton('seek-forward', `Avancer de ${forwardSec} secondes pour tous les appareils`, forwardSec),
-        seekBar(playing),
+        seekBar(playing, visualRatio),
       ]),
     ]),
     h('div', { class: 'onair-side' }, [pendingSlot, ...stopButtons()]),
@@ -971,20 +1003,11 @@ document.addEventListener('livechat:device-settings-updated', () => {
 });
 
 document.addEventListener('livechat:guilds-updated', () => {
-  // A shared pause/resume arrives as a guilds update (connection.paused): the
-  // on-air bar and its button must follow without waiting for a queue reload.
+  // Reconcile the pause/resume anchor before painting the bar: on resume the
+  // server's startedAt is shifted but the local copy is not yet, and painting
+  // first would make the fill leap forward by the whole paused duration.
+  syncQueuePause();
   renderOnAir();
-  if (state.page === 'guild' && state.tab === 'queue') {
-    syncQueuePause();
-  } else {
-    // Keep the transition tracker in step even when the queue view is not
-    // shown, so switching to the tab later does not replay a stale resume.
-    const pause = sharedPause();
-    pauseGuildId = state.activeGuildId;
-    lastPaused = pause.paused;
-    resumeReloadPending = false;
-    pausedElapsed = pause.paused ? pausedClockElapsed(pause) : null;
-  }
 });
 
 document.addEventListener('livechat:guild-mute-changed', () => {

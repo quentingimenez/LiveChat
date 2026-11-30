@@ -227,6 +227,9 @@ pub struct AppState {
     pub admin_oauth: Arc<dyn AdminOAuth>,
     /// Registre partagé des ingestions média asynchrones.
     pub ingestions: Arc<IngestionRegistry>,
+    /// Flux progressifs en cours : un MP4 direct peut être joué avant la fin de
+    /// son téléchargement (voir `media::progressive`).
+    pub progressive: Arc<crate::media::progressive::ProgressiveRegistry>,
     /// Board uploads being received in parts.
     pub uploads: Arc<crate::http::overlay::UploadSessions>,
     /// Configurable rights cache (`role_rights`), reloaded after `PUT
@@ -279,6 +282,7 @@ impl AppState {
             discord_profiles: Arc::new(DisabledProfiles),
             admin_oauth,
             ingestions: Arc::new(IngestionRegistry::with_events(events.clone())),
+            progressive: Arc::new(crate::media::progressive::ProgressiveRegistry::new()),
             uploads: Arc::default(),
             rights: RightsStore::new(),
             settings_write: Arc::new(tokio::sync::Mutex::new(())),

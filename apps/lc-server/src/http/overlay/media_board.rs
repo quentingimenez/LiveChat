@@ -299,6 +299,13 @@ pub(crate) async fn list_items_payload(
                 "mediaUrlExpiresAt".to_owned(),
                 serde_json::json!(expires_at_sec.saturating_mul(1000)),
             );
+            // Un média ajouté depuis un lien direct arrive sur le board avant
+            // la fin de sa normalisation : l'overlay affiche « en cours » mais
+            // peut déjà le jouer (le serveur sert les octets du flux).
+            object.insert(
+                "processing".to_owned(),
+                serde_json::json!(!asset.is_ready()),
+            );
             object.insert(
                 "createdByMemberId".to_owned(),
                 serde_json::json!(row.created_by_member_id),

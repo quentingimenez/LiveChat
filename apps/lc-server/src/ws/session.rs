@@ -1343,7 +1343,11 @@ async fn handle_client_message(
                 }
             };
             let now = state.clock.now();
-            if !media.is_ready() || media.is_expired_at(now) {
+            // Un média encore en cours de préparation reste jouable quand son
+            // flux progressif est ouvert : le serveur sert les octets déjà
+            // reçus (voir `media::progressive`).
+            let progressive_active = state.progressive.is_active(&media.id).await;
+            if (!media.is_ready() && !progressive_active) || media.is_expired_at(now) {
                 send_ack(
                     hub,
                     connection_id,
@@ -1410,6 +1414,19 @@ async fn handle_client_message(
                             .map(|seconds| seconds.saturating_mul(100))
                     })
                     .unwrap_or(0)
+            };
+            // Un flux progressif vient d'écrire sa durée dans la ligne asset ;
+            // si le déclenchement arrive avant cette écriture, le registre la
+            // fournit : sans elle le job prendrait la durée par défaut de la
+            // guilde et la barre serait fausse dès la première seconde.
+            let duration_cs = if duration_cs > 0 {
+                duration_cs
+            } else {
+                state
+                    .progressive
+                    .duration_cs(&media.id)
+                    .await
+                    .unwrap_or(duration_cs)
             };
             let duration_sec = seconds_from_cs(duration_cs);
             // The board stores the offset chosen for this item; it only applies

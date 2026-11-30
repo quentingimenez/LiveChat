@@ -43,6 +43,7 @@ pub mod process;
 pub mod resolve;
 pub mod source;
 pub mod storage;
+pub mod stream;
 pub mod thumbnail;
 pub mod tiktok_comment;
 pub mod title;

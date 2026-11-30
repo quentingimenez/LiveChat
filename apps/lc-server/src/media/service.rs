@@ -229,6 +229,66 @@ impl MediaService {
         Ok(ready_asset)
     }
 
+    /// Termine un flux progressif : normalise le spool complet et passe en
+    /// `READY` la ligne `PROCESSING` créée au démarrage du flux.
+    ///
+    /// Le spool contient déjà les octets servis à l'overlay ; la normalisation
+    /// (loudnorm comprise) prend donc le temps qu'il faut, hors de la requête
+    /// d'ajout. L'identité de la ligne (empreinte de la source) ne change pas :
+    /// seul le contenu normalisé et l'échéance avancent.
+    pub async fn finish_progressive(
+        &self,
+        asset_id: lc_domain::MediaAssetId,
+        spool: &Path,
+        content_type: Option<&str>,
+    ) -> MediaServiceResult<lc_domain::entities::MediaAsset> {
+        let now = self.clock.now();
+        let ttl = assets::cache_ttl(&self.config);
+        let current = self.db.media_assets().get(asset_id).await?.ok_or_else(|| {
+            MediaServiceError::Database(lc_db::DbError::Domain(lc_domain::DomainError::not_found(
+                "media_assets",
+                asset_id.to_string(),
+            )))
+        })?;
+
+        let ingested = self
+            .pipeline
+            .ingest_local_file(spool, "progressive.mp4", content_type)
+            .await
+            .map_err(MediaServiceError::Media)?;
+        let ready = ReadyAsset::from_ingested(&ingested);
+
+        // Même budget que l'ingestion classique : un flux ne contourne pas le
+        // quota du cache. La ligne écartée est celle du flux, pas le contenu
+        // normalisé (les deux empreintes diffèrent). En cas d'échec, la ligne
+        // reste `PROCESSING` et sera purgée ; l'item de board, lui, est retiré
+        // par l'appelant (voir `media_ingestion`).
+        quotas::enforce_cache_budget(
+            &self.db,
+            &self.storage,
+            &self.config,
+            ready.size_bytes_u64(),
+            Some(current.source_hash.as_str()),
+        )
+        .await?;
+
+        let ready_asset = assets::mark_ready(&self.db, asset_id, &ready, now, ttl).await?;
+        self.attach_cover(&ready_asset, &ingested).await;
+        spawn_cover_fetch(
+            &self.thumbnail_context(),
+            &ready_asset,
+            Some(ingested.source),
+            ingested.resolved,
+        );
+        tracing::info!(
+            source_hash = %ready_asset.source_hash,
+            kind = ?ready_asset.kind,
+            size_bytes = ready_asset.size_bytes,
+            "ingestion : flux progressif normalisé"
+        );
+        Ok(ready_asset)
+    }
+
     /// Source écrite en base pour une URL brute d'ingestion.
     ///
     /// Un lien court TikTok est suivi avant toute écriture : la ligne créée
@@ -238,7 +298,7 @@ impl MediaService {
     /// ligne du lien court, heurtait la contrainte `UNIQUE` et `/ingest`
     /// répondait 500. La résolution est best-effort : un lien non suivi garde
     /// son identité brute, que le pipeline résoudra de son côté.
-    async fn resolve_ingest_source(&self, raw: &str) -> MediaServiceResult<MediaSource> {
+    pub(crate) async fn resolve_ingest_source(&self, raw: &str) -> MediaServiceResult<MediaSource> {
         let fallback = MediaSource::from_raw(raw).ok_or_else(|| {
             MediaServiceError::Media(MediaError::new(
                 MediaErrorCode::UnsupportedSource,

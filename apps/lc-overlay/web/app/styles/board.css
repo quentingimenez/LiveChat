@@ -812,6 +812,51 @@
   display: none;
 }
 
+/* Média en cours de préparation : le serveur a créé l'item avant la fin du
+   téléchargement, et sert déjà les octets. La vignette et le bouton Jouer
+   gardent leurs actions ; ce bandeau dit seulement pourquoi l'image peut
+   encore bouger. Il ne prend aucun clic (`pointer-events: none`) et passe sous
+   les coins de la vignette : il est inséré avant la pastille audio et la durée,
+   et le bouton Jouer, frère postérieur dans `.card-frame`, reste au-dessus. */
+.card-processing {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 18px 8px 7px;
+  background: linear-gradient(transparent, var(--scrim) 45%);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.3;
+  text-align: center;
+  pointer-events: none;
+}
+
+/* Same ring as the in-flight buttons (loading.css), sized for the strip. */
+.card-processing-spinner {
+  flex: none;
+  width: 12px;
+  height: 12px;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  animation: pending-spin 700ms linear infinite;
+}
+
+/* Reduced motion stops the rotation, not the message: the ring and its label
+   stay, exactly where the loading buttons keep theirs. `html.force-motion` is
+   the debug escape hatch already used by the motion table. */
+@media (prefers-reduced-motion: reduce) {
+  :root:not(.force-motion) .card-processing-spinner {
+    animation: none;
+  }
+}
+
 /* Le bouton Jouer n'apparaît qu'au survol ou au focus de la carte. Il se tient
    dans un coin : le reste de la vignette ouvre les détails. */
 .play {

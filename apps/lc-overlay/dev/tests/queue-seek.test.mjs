@@ -3,9 +3,9 @@
 // pointeur sort de la piste, et un élément pas encore mesuré ne produit ni NaN
 // ni position négative.
 //
-// Le test vérifie aussi la structure de la barre (temps + pas dynamiques à
-// gauche, piste sur la même ligne jusqu’au compteur d’attente) et le spinner
-// hors flux, qui ne doit pas décaler les contrôles.
+// Le test vérifie aussi la structure en deux lignes (média au-dessus,
+// commandes de transport en dessous) et le spinner hors flux, qui ne doit pas
+// décaler les contrôles.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -35,25 +35,32 @@ test('une piste sans largeur ou un pointeur inconnu visent le début', () => {
   assert.equal(seekRatioFromPointer(Number.NaN, track), 0);
 });
 
-test('le temps, les pas de seek et la barre partagent la ligne', () => {
+test('la barre suit deux lignes et le groupe de droite est centré', () => {
   const queue = read('views/queue.js');
-  const children = queue.slice(queue.indexOf('const children = ['), queue.indexOf('bar.replaceChildren'));
-  const time = children.indexOf("'data-onair-time'");
-  const buttons = children.indexOf('...seekButtons()');
-  const pulse = children.indexOf("class: 'pulse'");
-  const track = children.indexOf('seekBar(playing)');
-  const pending = children.indexOf('state.queue.pending.length');
-  assert.ok(time >= 0, 'temps actuel / total absent');
-  assert.ok(buttons > time, 'les boutons doivent suivre le temps');
-  assert.ok(pulse > buttons, 'le titre et son pulse viennent après les contrôles');
-  assert.ok(track > pulse, 'la barre suit le titre, sur la même ligne');
-  assert.ok(pending > track, 'la barre doit s’arrêter avant le texte des médias en attente');
+  const topStart = queue.indexOf("class: 'onair-row onair-row-top'");
+  const bottomStart = queue.indexOf("class: 'onair-row onair-row-bottom'");
+  const sideStart = queue.indexOf("class: 'onair-side'");
+  const top = queue.slice(topStart, bottomStart);
+  const bottom = queue.slice(bottomStart, sideStart);
+  const side = queue.slice(sideStart, queue.indexOf('bar.replaceChildren'));
+  assert.ok(topStart >= 0 && bottomStart > topStart && sideStart > bottomStart);
+  assert.ok(top.indexOf("class: 'pulse'") < top.indexOf("class: 'title ellipsis'"));
+  assert.ok(top.indexOf("class: 'title ellipsis'") < top.indexOf('onair-author'));
+  assert.ok(bottom.indexOf("'data-onair-time'") < bottom.indexOf('...seekButtons()'));
+  assert.ok(bottom.indexOf('...seekButtons()') < bottom.indexOf('pauseButton()'));
+  assert.ok(bottom.indexOf('pauseButton()') < bottom.indexOf('seekBar(playing)'));
+  assert.ok(side.indexOf('meta') < side.indexOf('...stopButtons()'));
   assert.match(queue, /function onAirTimeText\(clock\)/);
   assert.match(queue, /Temps actuel \/ temps total/);
   assert.doesNotMatch(queue, /Temps actuel \/ temps restant/);
+  assert.match(queue, /const elapsed = Math\.min\(total, Math\.max\(0, Math\.round\(clock\.elapsed\)\)\)/);
   assert.match(queue, /formatDuration\(total\) \|\| '0:00'/);
-  assert.doesNotMatch(read('styles/queue.css'), /\.onair-seekbar\s*\{[^}]*flex: 1 0 100%/);
-  assert.match(read('styles/queue.css'), /\.onair-seekbar\s*\{[^}]*flex: 1 1 120px/);
+  const css = read('styles/queue.css');
+  assert.match(css, /\.onair-main\s*\{[^}]*flex-direction: column;/);
+  assert.match(css, /\.onair-layout\s*\{[^}]*align-items: center;/);
+  assert.match(css, /\.onair-side\s*\{[^}]*align-items: center;/);
+  assert.doesNotMatch(css, /\.onair-seekbar\s*\{[^}]*flex: 1 0 100%/);
+  assert.match(css, /\.onair-seekbar\s*\{[^}]*flex: 1 1 120px/);
 });
 
 test('les pas de seek viennent des réglages de l’appareil', () => {

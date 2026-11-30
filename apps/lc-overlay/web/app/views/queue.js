@@ -147,8 +147,8 @@ function seekButtons() {
 // Current / total, e.g. "0:12 / 0:30". `formatDuration` returns null at zero,
 // so the start of a job still reads 0:00.
 function onAirTimeText(clock) {
-  const elapsed = Math.max(0, Math.round(clock.elapsed));
   const total = Math.max(0, Math.round(clock.duration));
+  const elapsed = Math.min(total, Math.max(0, Math.round(clock.elapsed)));
   return `${formatDuration(elapsed) || '0:00'} / ${formatDuration(total) || '0:00'}`;
 }
 
@@ -845,29 +845,35 @@ export function renderOnAir() {
   const paused = pause.paused;
   const clock = queueClock(playing, Date.now(), pause);
   // replaceChildren() would render a null child as the text "null": filter first.
-  const children = [
-    h(
-      'span',
-      { class: 'onair-time', 'data-onair-time': '', title: 'Temps actuel / temps total' },
-      onAirTimeText(clock),
-    ),
-    ...seekButtons(),
-    h('span', { class: 'pulse' }),
-    h('span', { class: 'title ellipsis', title: jobTitle(playing) }, jobTitle(playing)),
-    paused ? h('span', { class: 'badge is-off' }, 'En pause') : null,
-    playing.authorName ? h('span', { class: 'meta onair-author' }, `par ${playing.authorName}`) : null,
-    seekBar(playing),
-    state.queue.pending.length
-      ? h(
+  const meta = state.queue.pending.length
+    ? h(
+        'span',
+        { class: 'meta', title: `${state.queue.pending.length} média${state.queue.pending.length > 1 ? 's' : ''} en attente` },
+        `${state.queue.pending.length} média${state.queue.pending.length > 1 ? 's' : ''} en attente`,
+      )
+    : null;
+  const layout = h('div', { class: 'onair-layout' }, [
+    h('div', { class: 'onair-main' }, [
+      h('div', { class: 'onair-row onair-row-top' }, [
+        h('span', { class: 'pulse' }),
+        h('span', { class: 'title ellipsis', title: jobTitle(playing) }, jobTitle(playing)),
+        paused ? h('span', { class: 'badge is-off' }, 'En pause') : null,
+        playing.authorName ? h('span', { class: 'meta onair-author' }, `par ${playing.authorName}`) : null,
+      ]),
+      h('div', { class: 'onair-row onair-row-bottom' }, [
+        h(
           'span',
-          { class: 'meta', title: `${state.queue.pending.length} média${state.queue.pending.length > 1 ? 's' : ''} en attente` },
-          `${state.queue.pending.length} média${state.queue.pending.length > 1 ? 's' : ''} en attente`,
-        )
-      : null,
-    pauseButton(),
-    ...stopButtons(),
-  ];
-  bar.replaceChildren(...children.filter(Boolean));
+          { class: 'onair-time', 'data-onair-time': '', title: 'Temps actuel / temps total' },
+          onAirTimeText(clock),
+        ),
+        ...seekButtons(),
+        pauseButton(),
+        seekBar(playing),
+      ]),
+    ]),
+    h('div', { class: 'onair-side' }, [meta, ...stopButtons()]),
+  ]);
+  bar.replaceChildren(layout);
 }
 
 document.addEventListener('livechat:device-settings-updated', () => {

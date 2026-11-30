@@ -84,7 +84,9 @@ pub fn media_config(config: &Config) -> MediaConfig {
                 range_lu: config.media_audio_loudnorm_lra,
                 true_peak_dbtp: config.media_audio_loudnorm_tp,
             },
-            max_duration_sec: defaults.video.max_duration_sec,
+            max_duration_sec: config
+                .media_video_max_duration_sec
+                .map(|seconds| u32::try_from(seconds).unwrap_or(u32::MAX)),
         },
         tools: ToolsConfig {
             ffmpeg: PathBuf::from(&config.ffmpeg_binary),
@@ -236,6 +238,18 @@ mod tests {
         let media = media_config(&server);
 
         assert!(media.tools.youtube_cookie.is_none());
+    }
+
+    #[test]
+    fn video_duration_limit_reaches_the_media_config() {
+        let server = config(&[
+            ("API_URL", "http://localhost:3000"),
+            ("MEDIA_VIDEO_MAX_DURATION_SEC", "90"),
+        ]);
+        assert_eq!(media_config(&server).video.max_duration_sec, Some(90));
+
+        let unlimited = config(&[("API_URL", "http://localhost:3000")]);
+        assert_eq!(media_config(&unlimited).video.max_duration_sec, None);
     }
 
     #[test]

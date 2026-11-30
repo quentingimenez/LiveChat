@@ -32,7 +32,11 @@ NormalizedMedia (chemin final sous MEDIA_STORAGE_DIR, mime, durée, dimensions, 
 
 `ingest::MediaPipeline` enchaîne ces étapes avec une concurrence bornée par un
 `sémaphore` (`MEDIA_MAX_CONCURRENT_INGESTIONS`, défaut 2) et un répertoire temporaire
-propre à chaque ingestion.
+propre à chaque ingestion. `MEDIA_INGEST_TIMEOUT_MS` ne borne que la phase réseau
+(résolution, validation de la cible, attente du permis, téléchargement) ; la
+normalisation est bornée par le budget proportionnel de chaque processus ffmpeg
+(`transcode::transcode_budget`), et une ingestion locale — sans phase réseau —
+n'est jamais coupée par cette échéance.
 
 ## API publique
 
@@ -41,7 +45,9 @@ propre à chaque ingestion.
 - `MediaErrorCode` : les 11 codes legacy
   `UNSUPPORTED_SOURCE`, `PRIVATE_OR_AUTH_REQUIRED`, `DRM_PROTECTED`, `MEDIA_NOT_FOUND`,
   `BOARD_STORAGE_LIMIT_REACHED`, `CACHE_STORAGE_LIMIT_REACHED`, `FILE_TOO_LARGE`,
-  `INVALID_MEDIA`, `TRANSCODE_FAILED`, `DOWNLOAD_TIMEOUT`, `DOWNLOAD_FAILED`.
+  `INVALID_MEDIA`, `TRANSCODE_FAILED`, `DOWNLOAD_TIMEOUT`, `DOWNLOAD_FAILED`, plus le
+  code Rust `VIDEO_TOO_LONG` (`VideoDurationLimit`), qui refuse une vidéo dépassant
+  `MEDIA_VIDEO_MAX_DURATION_SEC` (HTTP 422, absent du legacy).
   Chaque code expose `as_str()`, `priority()` (ordre de pertinence historique),
   `http_status()` et `legacy_http_status()` (422, contrat REST v1).
 - `ApiErrorLabel` : libellés JSON (`invalid_payload`, `unauthorized`,
@@ -66,7 +72,7 @@ propre à chaque ingestion.
 | `storage.cache_max_total_bytes` | `MEDIA_CACHE_MAX_TOTAL_MB` | 5120 Mo |
 | `storage.board_max_total_bytes` | `MEDIA_BOARD_MAX_TOTAL_MB` | 15360 Mo |
 | `download.timeout` | `MEDIA_DOWNLOAD_TIMEOUT_MS` | 180 s |
-| `download.ingest_timeout` | `MEDIA_INGEST_TIMEOUT_MS` | 240 s |
+| `download.ingest_timeout` | `MEDIA_INGEST_TIMEOUT_MS` | 240 s (phase réseau : résolution + téléchargement) |
 | `download.max_size_bytes` | `MEDIA_MAX_SIZE_MB` | 2048 Mo |
 | `download.max_concurrent_ingestions` | `MEDIA_MAX_CONCURRENT_INGESTIONS` | 2 |
 | `download.user_agent` | `MEDIA_USER_AGENT` | Chrome/133 |
@@ -76,7 +82,7 @@ propre à chaque ingestion.
 | `video.cpu_preset` / `video.nvenc_preset` | `MEDIA_VIDEO_PRESET` / `MEDIA_VIDEO_NVENC_PRESET` | `ultrafast` / `p4` |
 | `video.audio_normalize` | `MEDIA_AUDIO_NORMALIZE_ENABLED` | `true` |
 | `video.loudnorm` | `MEDIA_AUDIO_LOUDNORM_I`/`_LRA`/`_TP` | -18 / 11 / -1.5 |
-| `video.max_duration_sec` | `MEDIA_VIDEO_MAX_DURATION_SEC` | illimité |
+| `video.max_duration_sec` | `MEDIA_VIDEO_MAX_DURATION_SEC` | illimité (vide = aucun plafond, appliqué après la sonde) |
 | `tools.ffmpeg` / `tools.ffprobe` / `tools.ytdlp` | `FFMPEG_BINARY` / `FFPROBE_BINARY` / `YTDLP_BINARY` | `ffmpeg` / `ffprobe` / `yt-dlp` |
 | `tools.ytdlp_format` | `YTDLP_FORMAT` | sélecteur avc1/mp4 ≤ 1080 |
 | `tools.ytdlp_concurrent_fragments` | `YTDLP_CONCURRENT_FRAGMENTS` | 1 |
@@ -360,6 +366,11 @@ interprété comme une option ffprobe. Test dédié
   avec `scale=-2:1080` et `loudnorm=I=-18:LRA=11:TP=-1.5` optionnels.
 - NVENC choisi automatiquement si `ffmpeg -encoders` l'expose ; échec NVENC → nouvel
   essai `libx264`.
+- Chaque ffmpeg de normalisation (`measure_audio_level`, remux `CopyVideo`,
+  `transcode_video`, encodage MP3) tourne sous `transcode_budget(config, durée)` :
+  120 s + 2 s × durée du média, plancher `download.timeout`, plafond 4 h
+  (`TRANSCODE_TIMEOUT_CAP_SEC`) ; une durée inconnue retombe sur le plancher. Les
+  probes et la copie de fichier gardent leurs délais actuels.
 - `finalize` vérifie la taille (> 1024 o), la durée (vidéo > 0), la présence d'une piste
   vidéo et calcule `is_vertical` (hauteur > largeur).
 - `build_carousel_video_args` / `build_carousel_video` assemblent un carrousel TikTok

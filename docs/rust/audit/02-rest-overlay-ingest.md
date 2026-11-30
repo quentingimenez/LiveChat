@@ -36,7 +36,7 @@
 ### Points forts observés
 
 - **Consommation des codes d'appairage atomique** : `consume(code, now)` = UPDATE conditionnel ; probe concurrente `[200, 404]`, une seule session créée (corrige le TOCTOU legacy). 15 tests overlay + 18 tests ingest verts (`cargo test -p lc-server --lib http::overlay` → 15 passed ; `http::ingest` → 18 passed).
-- **HMAC média robuste** : signature `assetId|clientId|exp` vérifiée en temps constant (`subtle::ConstantTimeEq`, `media_url.rs:59-80`), refus des signatures malformées, expiration inclusive, TTL signé borné 300–3600 s côté serveur (`lc_protocol::media_url_ttl_sec`).
+- **HMAC média robuste** : signature `assetId|clientId|exp` vérifiée en temps constant (`subtle::ConstantTimeEq`, `media_url.rs:59-80`), refus des signatures malformées, expiration inclusive, TTL signé borné 300–86 400 s (24 h) côté serveur (`lc_protocol::media_url_ttl_sec`).
 - **Confinement média effectif quand le répertoire existe** (asset hors `MEDIA_STORAGE_DIR` → 404 `media_not_found_on_disk`, probe A).
 - **Range/HEAD/206/416 conformes** : 206 `content-range`/`content-length`, 416 `content-range: bytes */size`, `accept-ranges: bytes`, `cache-control: no-store`, `content-type: asset.mime` (fallback octet-stream).
 - **Meme board** : dédoublonnage `(guilde, asset)`, quota board 422 `BOARD_STORAGE_LIMIT_REACHED`, épinglage +100 ans, `guildId` query ≠ Bearer → 403, PATCH partiel conservant les champs absents, DELETE idempotent, pagination bornée 1..=200 (tests).

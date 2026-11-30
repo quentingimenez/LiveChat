@@ -5,8 +5,14 @@ export const VOLUME_CURVE_GAMMA = 2.2;
 export function createOverlayLegacyUtils() {
     function formatRemainingTime(remainingMs) {
         const remainingSec = Math.max(0, Math.ceil(remainingMs / 1000));
-        const minutes = Math.floor(remainingSec / 60);
+        const hours = Math.floor(remainingSec / 3600);
+        const minutes = Math.floor((remainingSec % 3600) / 60);
         const seconds = remainingSec % 60;
+        // Past an hour the counter leaves the MM:SS format: the hours stay
+        // unpadded, the minutes and seconds keep two digits ("1:30:00").
+        if (hours > 0) {
+            return `${hours}:${minutes.toString().padStart(2, '0')}:${seconds.toString().padStart(2, '0')}`;
+        }
         return `${minutes.toString().padStart(2, '0')}:${seconds.toString().padStart(2, '0')}`;
     }
     function getDurationSec(value) {

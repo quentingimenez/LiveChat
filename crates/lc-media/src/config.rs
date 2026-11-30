@@ -64,11 +64,12 @@ impl StorageConfig {
 pub struct DownloadConfig {
     /// Timeout global d'un téléchargement.
     pub timeout: Duration,
-    /// Borne totale d'une ingestion : résolution, attente du permis,
-    /// téléchargement et normalisation. Chaque étape a son propre timeout ;
-    /// celle-ci empêche une ingestion de durer indéfiniment quand les étapes
-    /// se cumulent (résolution d'une URL courte, réessais de cookie TikTok,
-    /// transcodage).
+    /// Borne de la phase réseau d'une ingestion : résolution, validation de la
+    /// cible, attente du permis et téléchargement. La normalisation n'est plus
+    /// couverte : chaque processus ffmpeg est borné par son budget
+    /// proportionnel à la durée du média
+    /// ([`crate::transcode::transcode_budget`]). Une ingestion locale, sans
+    /// phase réseau, n'est jamais coupée par cette échéance.
     pub ingest_timeout: Duration,
     /// Timeout de résolution d'une URL courte.
     pub short_url_timeout: Duration,

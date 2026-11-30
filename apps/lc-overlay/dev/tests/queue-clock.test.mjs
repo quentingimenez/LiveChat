@@ -114,3 +114,37 @@ test('le battement pose la position exacte de la piste', () => {
   assert.doesNotMatch(tick[0], /data-queue-progress/);
   assert.doesNotMatch(tick[0], /\.style\.width/);
 });
+
+test('la fin de file suit durationCs quand le serveur l’envoie', async () => {
+  // 640 cs arrive avec `durationSec: 7` (son plafond pour les clients
+  // historiques) : l'horloge et le rafraîchissement de fin de file comptent
+  // 6,4 s, pas les 7 s arrondies.
+  const playing = { startedAt: startedAgo(1), durationSec: 7, durationCs: 640 };
+  const clock = queueClock(playing, NOW);
+  assert.equal(clock.duration, 6.4, 'la file compte la durée exacte, pas les 7 s arrondies');
+  assert.equal(clock.text, '0:01 / 0:06');
+
+  const { queueEndTiming, QUEUE_END_REFRESH_MARGIN_MS } = await import('../../web/app/core/queue-clock.js');
+  const timing = queueEndTiming(playing, NOW);
+  assert.deepEqual(timing, { endAtMs: Date.parse(playing.startedAt) + 6400, remainingMs: 5400 });
+  assert.equal(
+    timing.remainingMs + QUEUE_END_REFRESH_MARGIN_MS,
+    6900,
+    'le rafraîchissement part 1,5 s après 6,4 s, pas après 7 s',
+  );
+});
+
+test('une duréeCs invalide ne change pas la durée de la file', () => {
+  for (const durationCs of ['640', '6.5', 6.5, 0, -40, null]) {
+    const clock = queueClock({ startedAt: startedAgo(10), durationSec: 7, durationCs }, NOW);
+    assert.equal(clock.duration, 7, `durationCs=${JSON.stringify(durationCs)} retombe sur durationSec`);
+  }
+});
+
+test('le rafraîchissement de fin de file utilise la durée exacte', () => {
+  const data = read('data.js');
+  const block = data.match(/function scheduleQueueEndRefresh\(\)[\s\S]*?\n\}/);
+  assert.ok(block, 'scheduleQueueEndRefresh est défini');
+  assert.match(block[0], /queueEndTiming\(playing\)/);
+  assert.match(block[0], /QUEUE_END_REFRESH_MARGIN_MS/);
+});

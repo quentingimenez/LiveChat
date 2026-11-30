@@ -230,6 +230,7 @@ async fn insert_asset(
         kind,
         mime: mime.to_owned(),
         duration_sec: Some(30),
+        duration_cs: Some(3000),
         width: None,
         height: None,
         is_vertical: false,
@@ -260,6 +261,7 @@ async fn insert_playback_job(db: &Db, guild_id: &GuildId, asset_id: MediaAssetId
         author_name: None,
         author_image: None,
         duration_sec: 30,
+        duration_cs: Some(3000),
         source: lc_domain::enums::JobSource::Board,
         status: JobStatus::Pending,
         resume_offset_sec: 0,
@@ -1470,6 +1472,7 @@ async fn signed_media_missing_or_escaped_file_is_rejected() {
         kind: MediaKind::Video,
         mime: "video/mp4".to_owned(),
         duration_sec: Some(1),
+        duration_cs: Some(100),
         width: None,
         height: None,
         is_vertical: false,
@@ -1504,6 +1507,7 @@ async fn signed_media_missing_or_escaped_file_is_rejected() {
         kind: MediaKind::Video,
         mime: "video/mp4".to_owned(),
         duration_sec: Some(1),
+        duration_cs: Some(100),
         width: None,
         height: None,
         is_vertical: false,
@@ -2892,4 +2896,71 @@ async fn media_board_patch_rejects_bad_start_offset() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body_json(&bytes)["item"]["startOffsetSec"], 5);
     assert_eq!(listed_start_offset(&app).await, json!(5));
+}
+
+/// Board item whose asset lasts exactly 6,4 s (`duration_cs` 640, legacy
+/// seconds still 7): the offset check must use the exact duration.
+async fn exact_duration_fixture(dir: &Path) -> (Router, Db, String) {
+    let (app, db) = harness(dir).await;
+    let client = make_client(
+        &guild(),
+        "Poste",
+        BEARER_TOKEN,
+        OverlaySessionMode::Normal,
+        Some("Alice"),
+    );
+    db.overlay_clients().create(&client).await.expect("client");
+    let asset = insert_asset(
+        &db,
+        dir,
+        "court.mp4",
+        "video/mp4",
+        MediaKind::Video,
+        b"aaa",
+        fixed_now() + Duration::hours(12),
+    )
+    .await;
+    db.media_assets()
+        .set_duration_cs(asset.id, 640)
+        .await
+        .expect("durée exacte");
+    let item = insert_item(&db, &guild(), &asset, Some("Titre"), None, fixed_now()).await;
+    let uri = format!("/overlay/media-board/items/{}", item.id.to_canonical());
+    (app, db, uri)
+}
+
+#[tokio::test]
+async fn media_board_patch_bounds_the_offset_by_the_exact_duration() {
+    let dir = TempDir::new().expect("tempdir");
+    let (app, _db, uri) = exact_duration_fixture(dir.path()).await;
+
+    // The media lasts 6,4 s but was announced as 7 s: 6,5 s is past its end.
+    let (status, _, bytes) = send(
+        &app,
+        request(
+            Method::PATCH,
+            &uri,
+            Some(BEARER_TOKEN),
+            Some(&json!({"startOffsetSec": 6.5})),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(&bytes)["error"], "invalid_payload");
+    assert_eq!(listed_start_offset(&app).await, Value::Null);
+
+    // 6,39 s is still inside the exact duration.
+    let (status, _, bytes) = send(
+        &app,
+        request(
+            Method::PATCH,
+            &uri,
+            Some(BEARER_TOKEN),
+            Some(&json!({"startOffsetSec": 6.39})),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body_json(&bytes)["item"]["startOffsetSec"], json!(6.39));
+    assert_eq!(listed_start_offset(&app).await, json!(6.39));
 }

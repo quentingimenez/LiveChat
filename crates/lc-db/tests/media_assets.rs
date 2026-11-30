@@ -18,7 +18,6 @@ async fn crud_media_asset() {
 
     let fetched = repo.get(asset.id).await.unwrap().expect("média inséré");
     assert_eq!(fetched, asset, "aller-retour SQL doit être fidèle");
-
     let by_hash = repo.get_by_source_hash("hash-a").await.unwrap().unwrap();
     assert_eq!(by_hash.id, asset.id);
     assert!(repo
@@ -364,4 +363,144 @@ async fn date_hors_plage_detectee_comme_corruption() {
         }
         other => panic!("erreur inattendue : {other}"),
     }
+}
+
+/// La durée exacte d'un média survit à l'aller-retour SQL ; une image sans
+/// durée connue garde `NULL`, et la durée jamais nulle reste positive.
+#[tokio::test]
+async fn duree_exacte_du_media_fait_l_aller_retour() {
+    let (db, _dir) = common::temp_db().await;
+    let repo = db.media_assets();
+    let now = common::now();
+
+    let mut asset = common::sample_asset("hash-duration", now);
+    asset.duration_sec = Some(7);
+    asset.duration_cs = Some(601);
+    repo.insert(&asset).await.unwrap();
+    let fetched = repo.get(asset.id).await.unwrap().expect("média inséré");
+    assert_eq!(fetched.duration_cs, Some(601));
+    assert_eq!(fetched.duration_sec, Some(7));
+
+    let mut image = common::sample_asset("hash-image", now);
+    image.kind = MediaKind::Image;
+    image.mime = "image/png".to_owned();
+    image.duration_sec = None;
+    image.duration_cs = None;
+    repo.insert(&image).await.unwrap();
+    let fetched_image = repo.get(image.id).await.unwrap().expect("image insérée");
+    assert_eq!(fetched_image.duration_cs, None);
+    assert_eq!(fetched_image.duration_sec, None);
+}
+
+/// Le rattrapage ne sélectionne que les audio/vidéo READY sans durée exacte,
+/// et `set_duration_cs` renseigne les deux colonnes puis sort de la sélection.
+#[tokio::test]
+async fn rattrapage_ne_voit_que_les_medias_sans_duree_exacte() {
+    let (db, _dir) = common::temp_db().await;
+    let repo = db.media_assets();
+    let now = common::now();
+
+    let mut video = common::sample_asset("hash-rattrapage", now);
+    video.duration_sec = Some(12);
+    video.duration_cs = None;
+    repo.insert(&video).await.unwrap();
+
+    let mut image = common::sample_asset("hash-rattrapage-image", now);
+    image.kind = MediaKind::Image;
+    image.mime = "image/png".to_owned();
+    image.duration_sec = None;
+    image.duration_cs = None;
+    repo.insert(&image).await.unwrap();
+
+    let missing = repo.list_missing_duration_cs(50).await.unwrap();
+    assert_eq!(missing.len(), 1, "seuls les audio/vidéo sont concernés");
+    assert_eq!(missing[0].id, video.id);
+
+    assert!(repo.set_duration_cs(video.id, 601).await.unwrap());
+    let filled = repo.get(video.id).await.unwrap().expect("média");
+    assert_eq!(filled.duration_cs, Some(601));
+    assert_eq!(filled.duration_sec, Some(7));
+    assert!(repo.list_missing_duration_cs(50).await.unwrap().is_empty());
+    assert!(!repo
+        .set_duration_cs(MediaAssetId::new_v4(), 601)
+        .await
+        .unwrap());
+    assert_eq!(repo.count_missing_duration_cs().await.unwrap(), 0);
+}
+
+/// La pagination keyset du rattrapage avance après `(created_at, id)` : un
+/// média en échec qui reste `NULL` ne fait jamais relire la même page.
+#[tokio::test]
+async fn pagination_keyset_du_rattrapage_avance_sans_doublon() {
+    let (db, _dir) = common::temp_db().await;
+    let repo = db.media_assets();
+
+    let mut inserted = Vec::new();
+    for index in 0..55 {
+        let created_at = common::date(common::NOW_MS + index);
+        let mut asset = common::sample_asset(&format!("hash-keyset-{index}"), created_at);
+        asset.duration_sec = Some(7);
+        asset.duration_cs = None;
+        repo.insert(&asset).await.unwrap();
+        inserted.push(asset.id);
+    }
+    assert_eq!(repo.count_missing_duration_cs().await.unwrap(), 55);
+
+    let first = repo.list_missing_duration_cs(50).await.unwrap();
+    assert_eq!(first.len(), 50);
+    let after_first = repo
+        .list_missing_duration_cs_after(50, &first[49])
+        .await
+        .unwrap();
+    assert_eq!(
+        after_first.len(),
+        5,
+        "le curseur passe les échecs restés NULL"
+    );
+    assert!(repo
+        .list_missing_duration_cs_after(50, &after_first[4])
+        .await
+        .unwrap()
+        .is_empty());
+
+    let mut collected: Vec<_> = first
+        .iter()
+        .chain(after_first.iter())
+        .map(|asset| asset.id)
+        .collect();
+    collected.sort();
+    inserted.sort();
+    assert_eq!(collected, inserted, "tous les médias, sans doublon ni trou");
+
+    // Une ligne remplie sort de la sélection et du compte.
+    assert!(repo.set_duration_cs(inserted[0], 640).await.unwrap());
+    assert_eq!(repo.count_missing_duration_cs().await.unwrap(), 54);
+}
+
+/// `created_at` identique : l'identifiant départage et le curseur progresse
+/// quand même (aucun média relu, aucun média sauté).
+#[tokio::test]
+async fn pagination_keyset_departage_les_medias_de_meme_date() {
+    let (db, _dir) = common::temp_db().await;
+    let repo = db.media_assets();
+    let now = common::now();
+
+    let mut inserted = Vec::new();
+    for index in 0..3 {
+        let mut asset = common::sample_asset(&format!("hash-tie-{index}"), now);
+        asset.duration_sec = Some(12);
+        asset.duration_cs = None;
+        repo.insert(&asset).await.unwrap();
+        inserted.push(asset.id);
+    }
+
+    let mut seen = Vec::new();
+    let mut page = repo.list_missing_duration_cs(1).await.unwrap();
+    while let Some(last) = page.last() {
+        seen.push(last.id);
+        page = repo.list_missing_duration_cs_after(1, last).await.unwrap();
+    }
+    seen.sort();
+    inserted.sort();
+    assert_eq!(seen, inserted, "le curseur avance à date égale");
 }

@@ -439,6 +439,7 @@ async fn handle_media_command(
         author_name: include_author.then(|| author.username.clone()),
         author_image: include_author.then(|| author.image.clone()).flatten(),
         duration_sec,
+        duration_cs: effective_duration_cs(guild.as_ref(), asset.as_ref()),
         resume_offset_sec,
         source: source.to_owned(),
     };
@@ -565,6 +566,7 @@ async fn handle_talk(
         author_name: (!ephemeral).then(|| author.username.clone()),
         author_image: (!ephemeral).then(|| author.image.clone()).flatten(),
         duration_sec,
+        duration_cs: effective_duration_cs(guild.as_ref(), Some(&asset)),
         resume_offset_sec: 0,
         source: source.to_owned(),
     };
@@ -787,6 +789,35 @@ async fn handle_stop(
 /// Job duration: video/audio play their own length (`explicit` is ignored);
 /// an image or a text uses `explicit`, else the guild default, else the bot
 /// default. The guild cap applies last.
+/// Durée exacte du média en centièmes, bornée par `maxMediaTime`.
+///
+/// `None` quand le média n'a pas de durée exacte (image, ligne legacy) : le job
+/// retombe alors sur `duration_sec * 100`. La durée exacte est la référence :
+/// l'offset de reprise n'est jamais soustrait ici, le dispatch s'en charge.
+fn effective_duration_cs(guild: Option<&Guild>, media: Option<&MediaAsset>) -> Option<i64> {
+    let asset = media.filter(|asset| asset.kind != MediaKind::Image)?;
+    let exact = asset
+        .duration_cs
+        .filter(|centiseconds| *centiseconds > 0)
+        .or_else(|| {
+            asset
+                .duration_sec
+                .filter(|seconds| *seconds > 0)
+                .map(|seconds| seconds.saturating_mul(100))
+        })?;
+    // Un job ne descend jamais sous une seconde (contrat des durées exactes).
+    let exact = exact.max(100);
+    Some(
+        match guild
+            .and_then(|guild| guild.max_media_time)
+            .filter(|max| *max > 0)
+        {
+            Some(max) => exact.min(max.saturating_mul(100)).max(100),
+            None => exact,
+        },
+    )
+}
+
 fn effective_duration(
     config: &BotConfig,
     guild: Option<&Guild>,

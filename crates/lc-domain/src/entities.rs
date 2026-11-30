@@ -96,8 +96,13 @@ pub struct MediaAsset {
     pub kind: MediaKind,
     /// Type MIME servi (`video/mp4`, `image/gif`…).
     pub mime: String,
-    /// Durée en secondes (audio/vidéo ; `None` pour une image).
+    /// Durée en secondes (audio/vidéo ; `None` pour une image) : arrondi
+    /// supérieur de `duration_cs`, conservé pour les clients historiques.
     pub duration_sec: Option<i64>,
+    /// Durée exacte en centièmes de seconde (`round(durée × 100)`), source de
+    /// vérité pour la lecture et le minuteur de l'overlay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_cs: Option<i64>,
     /// Largeur en pixels (si connue).
     pub width: Option<i64>,
     /// Hauteur en pixels (si connue).
@@ -241,6 +246,10 @@ pub struct PlaybackJob {
     /// comportement en secondes entières.
     #[serde(default)]
     pub start_offset_cs: Option<i64>,
+    /// Durée de lecture exacte en centièmes de seconde, planifiée puis réelle
+    /// (dispatch, pause, fin). `None` = job historique en secondes entières.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_cs: Option<i64>,
     /// Dernier `playback.state` reçu (`playing`/`paused`).
     #[serde(with = "ms_optional", default, skip_serializing_if = "Option::is_none")]
     pub last_playback_state_at: Option<UtcDateTime>,
@@ -664,6 +673,7 @@ mod tests {
             kind: MediaKind::Video,
             mime: "video/mp4".to_owned(),
             duration_sec: Some(12),
+            duration_cs: Some(1200),
             width: Some(1920),
             height: Some(1080),
             is_vertical: false,

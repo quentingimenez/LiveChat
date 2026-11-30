@@ -80,6 +80,7 @@ async fn asset(harness: &Harness, name: &str, kind: MediaKind, size_bytes: i64) 
             "video/mp4".to_owned()
         },
         duration_sec: (kind != MediaKind::Image).then_some(30),
+        duration_cs: (kind != MediaKind::Image).then_some(3000),
         width: Some(480),
         height: Some(360),
         is_vertical: false,

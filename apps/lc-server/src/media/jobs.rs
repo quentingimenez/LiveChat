@@ -8,9 +8,14 @@
 //! - tweet card image sans durée demandée : durée calculée à partir de la
 //!   quantité de texte (voir [`super::display_duration`]) ;
 //!
-//! then the guild cap (`maxMediaTime`) applies. L'offset de départ d'une URL YouTube est encodé
-//! dans un payload riche par la route : la durée du job est alors réduite
-//! d'autant et `resumeOffsetSec` porte l'offset.
+//! then the guild cap (`maxMediaTime`) applies. L'offset de départ (URL YouTube
+//! ou board) n'est pas soustrait de la durée : `resumeOffsetSec` porte l'offset
+//! et le dispatch retire l'offset une seule fois de la durée jouée.
+//!
+//! La durée est stockée en centièmes dans `PlaybackJob::duration_cs` (durée
+//! exacte du média quand elle est connue, sinon les secondes demandées ou
+//! résolues converties) ; `duration_sec` reste son arrondi supérieur pour
+//! l'affichage et la compatibilité.
 //!
 //! Le job est persisté par ce module ; la notification de lecture est faite par
 //! la route via [`crate::media::hook::notify_ingested`] (contrat Phase 4b :
@@ -20,10 +25,14 @@ use lc_db::Db;
 use lc_domain::entities::{MediaAsset, PlaybackJob};
 use lc_domain::enums::{JobSource, JobStatus, MediaKind};
 use lc_domain::ids::{GuildId, PlaybackJobId};
+use lc_media::probe::seconds_from_cs;
 use time::UtcDateTime;
 
 use crate::media::display_duration::card_duration_sec;
 use crate::media::errors::MediaServiceResult;
+
+/// Plancher d'une durée de job, en centièmes (une seconde).
+const MIN_JOB_DURATION_CS: i64 = 100;
 
 /// Spécification d'un job de lecture issu d'une requête d'ingestion.
 #[derive(Debug, Clone)]
@@ -66,11 +75,10 @@ pub async fn create_for_ingest(
         .media
         .is_some_and(|asset| asset.kind == MediaKind::Image);
 
-    // Offset encodé dans un payload riche `media` (route /ingest), uniquement
-    // pour une vidéo/audio et sans reprise demandée.
-    // Offset explicite (URL source ou board) : il pilote le dispatch, qui
-    // retire l'offset de la duree jouee. Sinon, offset historique encode dans
-    // un payload riche `media` (route /ingest), avec duree deja raccourcie.
+    // Offset explicite (URL source ou board) prioritaire sur l'offset encodé
+    // dans un payload riche `media` (route /ingest). Dans les deux cas la durée
+    // du job reste la durée pleine : le dispatch retire l'offset une seule fois
+    // de la durée jouée, via `resumeOffsetSec`.
     let explicit_offset = spec
         .start_offset_cs
         .filter(|centiseconds| *centiseconds > 0)
@@ -83,11 +91,8 @@ pub async fn create_for_ingest(
         0
     };
 
-    let mut duration = resolve_duration(&spec, is_image, default_duration, guild.as_ref());
-
-    if spec.media.is_some() && !is_image && embedded_offset > 0 {
-        duration = (duration - embedded_offset).max(1);
-    }
+    let duration_cs = resolve_duration_cs(&spec, is_image, default_duration, guild.as_ref());
+    let duration = seconds_from_cs(duration_cs);
 
     let resume_offset_sec = explicit_offset
         .map(|centiseconds| centiseconds.div_euclid(100))
@@ -109,6 +114,7 @@ pub async fn create_for_ingest(
         status: JobStatus::Pending,
         resume_offset_sec,
         start_offset_cs: explicit_offset,
+        duration_cs: Some(duration_cs),
         last_playback_state_at: None,
         submission_date: now,
         execution_date: now,
@@ -126,15 +132,21 @@ pub async fn create_for_ingest(
         source_label = source_label.unwrap_or(""),
         media_asset_id = job.media_asset_id.map(|id| id.to_canonical()).unwrap_or_default(),
         duration_sec = job.duration_sec,
+        duration_cs = duration_cs,
         "job de lecture créé"
     );
 
     Ok(job)
 }
 
-/// Resolves the job duration (see the module doc), then applies the guild
-/// cap.
-fn resolve_duration(
+/// Resolves the job duration in centiseconds (see the module doc), then applies
+/// the guild cap.
+///
+/// The exact duration is the reference: a media keeps its `duration_cs` and
+/// only falls back to `duration_sec * 100` (legacy rows) when it has none. A
+/// requested duration is in whole seconds, so it becomes `seconds * 100`; the
+/// guild cap is applied on centiseconds so the readable second never exceeds it.
+fn resolve_duration_cs(
     spec: &JobSpec<'_>,
     is_image: bool,
     default_duration: i64,
@@ -143,20 +155,29 @@ fn resolve_duration(
     let guild_default = guild
         .and_then(|guild| guild.default_media_time)
         .unwrap_or(default_duration);
-    let mut duration = match spec.media {
-        Some(asset) if !is_image => asset.duration_sec.unwrap_or(default_duration),
-        Some(asset) => spec
-            .duration_sec
-            .or_else(|| card_duration_sec(asset, guild_default))
-            .unwrap_or(guild_default),
-        None => spec.duration_sec.unwrap_or(guild_default),
+    let mut duration_cs = match spec.media {
+        Some(asset) if !is_image => asset
+            .duration_cs
+            .or_else(|| asset.duration_sec.map(seconds_to_cs))
+            .unwrap_or_else(|| seconds_to_cs(default_duration)),
+        Some(asset) => seconds_to_cs(
+            spec.duration_sec
+                .or_else(|| card_duration_sec(asset, guild_default))
+                .unwrap_or(guild_default),
+        ),
+        None => seconds_to_cs(spec.duration_sec.unwrap_or(guild_default)),
     };
 
     if let Some(max) = guild.and_then(|guild| guild.max_media_time) {
-        duration = duration.min(max);
+        duration_cs = duration_cs.min(seconds_to_cs(max));
     }
 
-    duration.max(1)
+    duration_cs.max(MIN_JOB_DURATION_CS)
+}
+
+/// A duration requested in whole seconds, in centiseconds.
+fn seconds_to_cs(duration_sec: i64) -> i64 {
+    duration_sec.saturating_mul(100)
 }
 
 #[cfg(test)]
@@ -217,10 +238,20 @@ mod tests {
         kind: MediaKind,
         duration_sec: Option<i64>,
     ) -> MediaAsset {
+        insert_media_with_cs(fixture, kind, duration_sec, duration_sec.map(seconds_to_cs)).await
+    }
+
+    async fn insert_media_with_cs(
+        fixture: &Fixture,
+        kind: MediaKind,
+        duration_sec: Option<i64>,
+        duration_cs: Option<i64>,
+    ) -> MediaAsset {
         insert_asset(
             fixture,
             kind,
             duration_sec,
+            duration_cs,
             "https://example.com/video",
             None,
         )
@@ -231,6 +262,7 @@ mod tests {
         fixture: &Fixture,
         kind: MediaKind,
         duration_sec: Option<i64>,
+        duration_cs: Option<i64>,
         source_url: &str,
         source_title: Option<&str>,
     ) -> MediaAsset {
@@ -242,6 +274,7 @@ mod tests {
             kind,
             mime: "video/mp4".into(),
             duration_sec,
+            duration_cs,
             width: None,
             height: None,
             is_vertical: false,
@@ -338,6 +371,17 @@ mod tests {
         explicit: Option<i64>,
         default_duration: u64,
     ) -> i64 {
+        job_for_with_default(fixture, media, explicit, default_duration)
+            .await
+            .duration_sec
+    }
+
+    async fn job_for_with_default(
+        fixture: &Fixture,
+        media: Option<&MediaAsset>,
+        explicit: Option<i64>,
+        default_duration: u64,
+    ) -> PlaybackJob {
         create_for_ingest(
             &fixture.db,
             default_duration,
@@ -357,7 +401,6 @@ mod tests {
         )
         .await
         .expect("job")
-        .duration_sec
     }
 
     #[tokio::test]
@@ -366,6 +409,67 @@ mod tests {
         insert_guild(&fixture, None, None).await;
         let media = insert_media(&fixture, MediaKind::Video, Some(20)).await;
         assert_eq!(duration_for(&fixture, Some(&media), Some(5)).await, 20);
+    }
+
+    // Ce que protège ce test : la durée exacte du média pilote le job (plus
+    // d'arrondi à la seconde près), et `duration_sec` en reste le plafond.
+    #[tokio::test]
+    async fn media_duration_keeps_its_exact_centiseconds() {
+        let fixture = fixture().await;
+        insert_guild(&fixture, None, None).await;
+        let media = insert_media_with_cs(&fixture, MediaKind::Video, Some(7), Some(640)).await;
+
+        let job = job_for_with_default(&fixture, Some(&media), None, 30).await;
+        assert_eq!(job.duration_cs, Some(640));
+        assert_eq!(job.duration_sec, 7);
+    }
+
+    #[tokio::test]
+    async fn media_duration_falls_back_to_its_whole_seconds() {
+        let fixture = fixture().await;
+        insert_guild(&fixture, None, None).await;
+        let media = insert_media_with_cs(&fixture, MediaKind::Audio, Some(20), None).await;
+
+        let job = job_for_with_default(&fixture, Some(&media), None, 30).await;
+        assert_eq!(job.duration_cs, Some(2000));
+        assert_eq!(job.duration_sec, 20);
+    }
+
+    #[tokio::test]
+    async fn requested_duration_is_stored_in_centiseconds() {
+        let fixture = fixture().await;
+        insert_guild(&fixture, None, None).await;
+
+        let text = job_for_with_default(&fixture, None, Some(30), 10).await;
+        assert_eq!(text.duration_cs, Some(3000));
+        assert_eq!(text.duration_sec, 30);
+
+        let image = insert_media(&fixture, MediaKind::Image, None).await;
+        let image_job = job_for_with_default(&fixture, Some(&image), Some(7), 10).await;
+        assert_eq!(image_job.duration_cs, Some(700));
+        assert_eq!(image_job.duration_sec, 7);
+    }
+
+    #[tokio::test]
+    async fn guild_cap_applies_in_centiseconds() {
+        let fixture = fixture().await;
+        insert_guild(&fixture, Some(10), Some(5)).await;
+        let media = insert_media_with_cs(&fixture, MediaKind::Video, Some(7), Some(640)).await;
+
+        let job = job_for_with_default(&fixture, Some(&media), None, 30).await;
+        assert_eq!(job.duration_cs, Some(500));
+        assert_eq!(job.duration_sec, 5);
+    }
+
+    #[tokio::test]
+    async fn image_job_duration_comes_from_whole_seconds() {
+        let fixture = fixture().await;
+        insert_guild(&fixture, None, None).await;
+        let image = insert_media(&fixture, MediaKind::Image, None).await;
+
+        let job = job_for_with_default(&fixture, Some(&image), None, 30).await;
+        assert_eq!(job.duration_cs, Some(3000));
+        assert_eq!(job.duration_sec, 30);
     }
 
     #[tokio::test]
@@ -418,12 +522,20 @@ mod tests {
         let fixture = fixture().await;
         insert_guild(&fixture, None, None).await;
         let tweet_url = "https://x.com/jeanne/status/1234567890";
-        let short =
-            insert_asset(&fixture, MediaKind::Image, None, tweet_url, Some("Bonjour")).await;
+        let short = insert_asset(
+            &fixture,
+            MediaKind::Image,
+            None,
+            None,
+            tweet_url,
+            Some("Bonjour"),
+        )
+        .await;
         let long_text = "a".repeat(120);
         let long = insert_asset(
             &fixture,
             MediaKind::Image,
+            None,
             None,
             "https://x.com/jeanne/status/9876543210",
             Some(&long_text),
@@ -447,12 +559,20 @@ mod tests {
         let fixture = fixture().await;
         insert_guild(&fixture, Some(12), Some(18)).await;
         let tweet_url = "https://x.com/jeanne/status/1234567890";
-        let short =
-            insert_asset(&fixture, MediaKind::Image, None, tweet_url, Some("Bonjour")).await;
+        let short = insert_asset(
+            &fixture,
+            MediaKind::Image,
+            None,
+            None,
+            tweet_url,
+            Some("Bonjour"),
+        )
+        .await;
         let long_text = "a".repeat(240);
         let long = insert_asset(
             &fixture,
             MediaKind::Image,
+            None,
             None,
             "https://x.com/jeanne/status/9876543210",
             Some(&long_text),
@@ -472,7 +592,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rich_payload_offset_shortens_the_job_duration() {
+    async fn rich_payload_offset_is_not_subtracted_from_the_job_duration() {
         let fixture = fixture().await;
         insert_guild(&fixture, None, None).await;
         let media = insert_media(&fixture, MediaKind::Video, Some(20)).await;
@@ -499,8 +619,15 @@ mod tests {
         .await
         .expect("job");
 
-        assert_eq!(job.duration_sec, 15);
+        // The job keeps the full media duration: `resumeOffsetSec` carries the
+        // offset and the dispatch subtracts it exactly once (20 s − 5 s = 15 s
+        // played from 0:05). The subtraction is pinned at the dispatch seam by
+        // `dispatch_timing_applies_the_resume_offset_to_the_remaining_duration`
+        // (crates/lc-playback/src/payload.rs:421).
+        assert_eq!(job.duration_sec, 20);
+        assert_eq!(job.duration_cs, Some(2000));
         assert_eq!(job.resume_offset_sec, 5);
+        assert_eq!(job.start_offset_cs, None);
     }
 
     #[tokio::test]
@@ -531,6 +658,7 @@ mod tests {
 
         // The dispatcher subtracts the offset; the job keeps the media length.
         assert_eq!(job.duration_sec, 20);
+        assert_eq!(job.duration_cs, Some(2000));
         assert_eq!(job.resume_offset_sec, 12);
         assert_eq!(job.start_offset_cs, Some(1_250));
 

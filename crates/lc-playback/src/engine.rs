@@ -794,9 +794,7 @@ impl<S: PlaybackSink, C: Clock> PlaybackEngine<S, C> {
         if !matches!(media.kind, MediaKind::Audio | MediaKind::Video) {
             return Ok(SeekResult::NotSeekable);
         }
-        let duration_ms = u64::try_from(job.duration_sec.max(1))
-            .unwrap_or(u64::MAX)
-            .saturating_mul(1000);
+        let duration_ms = u64::try_from(job_duration_ms(&job)).unwrap_or(u64::MAX);
         let start_offset_ms = job
             .start_offset_cs
             .map(|centiseconds| centiseconds.max(0) as f64 * 10.0)
@@ -1173,7 +1171,7 @@ impl<S: PlaybackSink, C: Clock> PlaybackEngine<S, C> {
                     .started_at
                     .map(datetime_to_ms)
                     .unwrap_or_else(|| datetime_to_ms(now))
-                    + active.duration_sec.max(1) * 1_000
+                    + job_duration_ms(&active)
                     + self.config.lock_padding_ms;
                 if datetime_to_ms(now) >= expected_end_ms + self.config.stale_release_grace_ms {
                     // Un overlay multi-guilde peut garder ce `play` en file
@@ -1251,16 +1249,11 @@ impl<S: PlaybackSink, C: Clock> PlaybackEngine<S, C> {
                 &self.config,
             );
             self.store
-                .mark_dispatched(
-                    job.id,
-                    timing.play_duration_sec,
-                    timing.start_offset_sec,
-                    now,
-                )
+                .mark_dispatched(job.id, timing.play_duration_cs, timing.start_offset_cs, now)
                 .await?;
             let busy_until = now
                 + TimeDuration::milliseconds(
-                    timing.play_duration_sec * 1_000 + self.config.lock_padding_ms,
+                    timing.play_duration_cs * 10 + self.config.lock_padding_ms,
                 );
             self.db
                 .guilds()
@@ -1285,8 +1278,8 @@ impl<S: PlaybackSink, C: Clock> PlaybackEngine<S, C> {
                 guild = %guild_id,
                 job = %job.id,
                 source = job.source.as_db_str(),
-                duration_sec = timing.play_duration_sec,
-                start_offset_sec = timing.start_offset_sec,
+                duration_cs = timing.play_duration_cs,
+                start_offset_cs = timing.start_offset_cs,
                 "job de lecture dispatché"
             );
             started = true;
@@ -1398,7 +1391,7 @@ impl<S: PlaybackSink, C: Clock> PlaybackEngine<S, C> {
     fn estimated_remaining_ms(&self, job: &PlaybackJob, now: UtcDateTime) -> i64 {
         let now_ms = datetime_to_ms(now);
         let started_at_ms = job.started_at.map(datetime_to_ms).unwrap_or(now_ms);
-        started_at_ms + job.duration_sec.max(1) * 1_000 - now_ms
+        started_at_ms + job_duration_ms(job) - now_ms
     }
 
     /// Libère inconditionnellement le verrou de guilde (le moteur le possède).
@@ -1436,6 +1429,16 @@ fn stop_payload_job_id(
             _ => None,
         },
     }
+}
+
+/// Durée attendue d'un job en millisecondes, pour le watchdog, le seek et le
+/// temps restant (`duration_cs` exact, repli `duration_sec` pour les jobs
+/// historiques).
+fn job_duration_ms(job: &PlaybackJob) -> i64 {
+    job.duration_cs
+        .filter(|duration| *duration > 0)
+        .map(|duration| duration.saturating_mul(10))
+        .unwrap_or_else(|| job.duration_sec.max(1).saturating_mul(1_000))
 }
 
 #[cfg(test)]

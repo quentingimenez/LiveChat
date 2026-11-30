@@ -148,16 +148,20 @@ pub trait PlaybackSink: Send + Sync {
    Discord, `say`) ne stoppe jamais le job en cours : il attend la fin du job actif
    (`playback.ended`, watchdog ou arrêt manuel). Aucun `stop { reason: "preempt" }`
    n'est émis.
-4. **Durée effective** : `job.duration_sec` (ou durée du média, ou défaut 30 s),
-   bornée par `guild.max_media_time` si définie, moins l'offset de départ, minimum 1 s.
-   Le payload `play.durationSec` est toujours la durée **effective**.
-5. **Verrou de guilde** : `busy_until = started_at + durée_effective*1000 + 250 ms`
-   au dispatch ; `playback.state` le repousse à `now + max(remaining, 5 s) + 250 ms`.
+4. **Durée effective** : `job.duration_cs` (> 0) sinon `job.duration_sec * 100`,
+   avec repli sur le média (`duration_cs` sinon `duration_sec * 100`) puis le
+   défaut de configuration ; bornée par `guild.max_media_time` (convertie en
+   centièmes), moins l'offset de départ exact, minimum 1 centième. Le payload
+   `play.durationCs` porte cette durée exacte,
+   `play.durationSec = ceil(durationCs / 100)`.
+5. **Verrou de guilde** : `busy_until = started_at + durée_effective_cs*10 +
+   lock_padding_ms` (250 ms) au dispatch ; `playback.state` le repousse à
+   `now + max(remaining, 5 s) + 250 ms`.
    Les claims refusent une guilde dont `busy_until > now`.
 6. **Idempotence** : un `playback.ended` pour un job qui n'est plus `PLAYING` ne
    fait rien (`ReleaseOutcome { released: false, .. }`) ; un second arrêt ne
    réémet pas de `stop` vide.
-7. **Watchdog** : un job `PLAYING` dont `started_at + durée*1000 + 250 ms + 10 s`
+7. **Watchdog** : un job `PLAYING` dont `started_at + durée_effective_cs*10 + lock_padding_ms + 10 s`
    est dépassé est libéré (`DONE`) et le suivant démarre ; couvre un crash d'overlay
    ou un `ended` perdu.
 8. **`current_job`** : au plus un `PLAYING` (anomalie → le plus récent par

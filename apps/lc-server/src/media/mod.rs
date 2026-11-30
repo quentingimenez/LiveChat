@@ -29,6 +29,7 @@
 //! aux handlers HTTP, qui les traduisent en réponses legacy.
 
 pub mod assets;
+pub mod backfill;
 pub mod board;
 pub mod confinement;
 pub mod display_duration;
@@ -45,6 +46,7 @@ pub mod tokens;
 pub mod tts;
 
 pub use assets::repin_board_assets;
+pub use backfill::spawn_duration_backfill;
 pub use confinement::ensure_storage_root;
 pub use errors::{MediaServiceError, MediaServiceResult};
 pub use hook::{install_ingest_hook, notify_ingested, IngestHook};

@@ -51,6 +51,7 @@ pub fn sample_asset(kind: MediaKind) -> MediaAsset {
         kind,
         mime: mime.to_owned(),
         duration_sec,
+        duration_cs: duration_sec.map(|seconds| seconds * 100),
         width: Some(1_920),
         height: Some(1_080),
         is_vertical: false,

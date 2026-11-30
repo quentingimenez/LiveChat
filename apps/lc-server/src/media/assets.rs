@@ -55,8 +55,11 @@ pub struct ReadyAsset {
     pub kind: MediaKind,
     /// Type MIME du fichier persisté.
     pub mime: String,
-    /// Durée en secondes (médias temporels uniquement).
+    /// Durée en secondes (médias temporels uniquement), `ceil(duration_cs / 100)`.
     pub duration_sec: Option<i64>,
+    /// Durée exacte en centièmes de seconde, telle que normalisée (absente
+    /// pour une image ou une durée inconnue).
+    pub duration_cs: Option<i64>,
     /// Largeur en pixels.
     pub width: Option<i64>,
     /// Hauteur en pixels.
@@ -98,6 +101,7 @@ impl ReadyAsset {
             kind: normalized.kind,
             mime: normalized.mime.clone(),
             duration_sec,
+            duration_cs: normalized.duration_cs,
             width: normalized.width.map(i64::from),
             height: normalized.height.map(i64::from),
             is_vertical: normalized.is_vertical,
@@ -224,6 +228,7 @@ pub async fn begin_processing(
         kind: MediaKind::Video,
         mime: "application/octet-stream".to_owned(),
         duration_sec: None,
+        duration_cs: None,
         width: None,
         height: None,
         is_vertical: false,
@@ -273,7 +278,8 @@ pub async fn mark_ready(
     sqlx::query(
         "UPDATE media_assets \
             SET source_url = ?, source_title = ?, kind = ?, mime = ?, \
-                duration_sec = ?, width = ?, height = ?, is_vertical = ?, storage_path = ?, \
+                duration_sec = ?, duration_cs = ?, width = ?, height = ?, is_vertical = ?, \
+                storage_path = ?, \
                 size_bytes = ?, status = 'READY', error = NULL, last_accessed_at = ?, \
                 expires_at = MAX(expires_at, ?) \
           WHERE id = ?",
@@ -283,6 +289,7 @@ pub async fn mark_ready(
     .bind(ready.kind.as_db_str())
     .bind(ready.mime.as_str())
     .bind(ready.duration_sec)
+    .bind(ready.duration_cs)
     .bind(ready.width)
     .bind(ready.height)
     .bind(i64::from(ready.is_vertical))
@@ -436,7 +443,8 @@ pub async fn attach_cover(
         sqlx::query(
             "UPDATE media_assets \
                 SET source_url = ?, kind = 'IMAGE', mime = ?, duration_sec = NULL, \
-                    width = ?, height = ?, is_vertical = ?, storage_path = ?, size_bytes = ?, \
+                    duration_cs = NULL, width = ?, height = ?, is_vertical = ?, \
+                    storage_path = ?, size_bytes = ?, \
                     status = 'READY', error = NULL, last_accessed_at = ?, expires_at = ? \
               WHERE id = ?",
         )
@@ -463,6 +471,7 @@ pub async fn attach_cover(
             kind: MediaKind::Image,
             mime: cover.mime.clone(),
             duration_sec: None,
+            duration_cs: None,
             width,
             height,
             is_vertical,
@@ -610,6 +619,7 @@ mod tests {
                 kind: MediaKind::Video,
                 mime: "video/mp4".into(),
                 duration_sec: Some(42),
+                duration_cs: Some(4200),
                 width: Some(1280),
                 height: Some(720),
                 is_vertical: false,
@@ -629,12 +639,14 @@ mod tests {
         input.normalized.kind = MediaKind::Image;
         input.normalized.mime = "image/png".into();
         input.normalized.duration_sec = None;
+        input.normalized.duration_cs = None;
         input.download.kind = Some(MediaKind::Image);
         input.download.text_chars = Some(240);
 
         let ready = ReadyAsset::from_ingested(&input);
         assert_eq!(ready.kind, MediaKind::Image);
         assert_eq!(ready.duration_sec, Some(30));
+        assert_eq!(ready.duration_cs, None);
     }
 
     #[test]
@@ -645,10 +657,10 @@ mod tests {
         );
         input.download.text_chars = Some(240);
 
-        // Une carte vidéo garde la durée de sa vidéo, pas celle du texte.
         let ready = ReadyAsset::from_ingested(&input);
         assert_eq!(ready.kind, MediaKind::Video);
         assert_eq!(ready.duration_sec, Some(42));
+        assert_eq!(ready.duration_cs, Some(4200));
 
         // Une image hors Twitter ne devient pas une carte texte.
         let mut image = ingested(
@@ -657,8 +669,34 @@ mod tests {
         );
         image.normalized.kind = MediaKind::Image;
         image.normalized.duration_sec = None;
+        image.normalized.duration_cs = None;
         image.download.text_chars = Some(240);
-        assert_eq!(ReadyAsset::from_ingested(&image).duration_sec, None);
+        let ready = ReadyAsset::from_ingested(&image);
+        assert_eq!(ready.duration_sec, None);
+        assert_eq!(ready.duration_cs, None);
+    }
+
+    // Ce que protège ce test : la durée exacte normalisée arrive en base par
+    // `mark_ready` (les deux colonnes cohérentes), et se relit telle quelle.
+    #[tokio::test]
+    async fn mark_ready_stores_the_exact_duration_in_centiseconds() {
+        let (_dir, db) = database().await;
+        let source = source("https://example.com/video.mp4");
+        let now = test_now();
+        let processing = begin_processing(&db, &source, now, cache_ttl(&config()))
+            .await
+            .expect("ligne PROCESSING");
+
+        let mut input = ingested("https://example.com/video.mp4", PathBuf::from("/tmp/v.mp4"));
+        input.normalized.duration_sec = Some(7);
+        input.normalized.duration_cs = Some(601);
+        let ready = ReadyAsset::from_ingested(&input);
+        let asset = mark_ready(&db, processing.id, &ready, now, cache_ttl(&config()))
+            .await
+            .expect("ligne READY");
+
+        assert_eq!(asset.duration_cs, Some(601));
+        assert_eq!(asset.duration_sec, Some(7));
     }
 
     #[tokio::test]
@@ -684,6 +722,7 @@ mod tests {
         assert_eq!(asset.kind, MediaKind::Video);
         assert_eq!(asset.mime, "video/mp4");
         assert_eq!(asset.duration_sec, Some(42));
+        assert_eq!(asset.duration_cs, Some(4200));
         assert_eq!(asset.width, Some(1280));
         assert_eq!(asset.height, Some(720));
         assert_eq!(asset.size_bytes, 1_234);
@@ -859,6 +898,7 @@ mod tests {
             kind: MediaKind::Image,
             mime: "image/jpeg".to_owned(),
             duration_sec: None,
+            duration_cs: None,
             width: Some(320),
             height: Some(240),
             is_vertical: false,
@@ -989,6 +1029,7 @@ mod tests {
             kind: MediaKind::Video,
             mime: "video/mp4".into(),
             duration_sec: Some(10),
+            duration_cs: Some(1000),
             width: None,
             height: None,
             is_vertical: false,
@@ -1043,6 +1084,7 @@ mod tests {
             kind: MediaKind::Video,
             mime: "video/mp4".into(),
             duration_sec: Some(10),
+            duration_cs: Some(1000),
             width: None,
             height: None,
             is_vertical: false,
@@ -1096,6 +1138,7 @@ mod tests {
             kind: MediaKind::Image,
             mime: "image/jpeg".into(),
             duration_sec: None,
+            duration_cs: None,
             width: None,
             height: None,
             is_vertical: false,

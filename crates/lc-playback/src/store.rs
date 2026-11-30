@@ -164,20 +164,29 @@ impl PlaybackStore {
     }
 
     /// Enregistre les durées effectives d'un job qui vient d'être dispatché.
+    ///
+    /// `duration_cs` garde la durée jouée exacte en centièmes ; `duration_sec`
+    /// n'est que son arrondi supérieur pour les clients historiques, et
+    /// `resume_offset_sec` l'offset exact ramené à la seconde plancher (colonne
+    /// legacy).
     pub(crate) async fn mark_dispatched(
         &self,
         job_id: PlaybackJobId,
-        duration_sec: i64,
-        resume_offset_sec: i64,
+        play_duration_cs: i64,
+        start_offset_cs: i64,
         now: UtcDateTime,
     ) -> DbResult<bool> {
         let now_ms = datetime_to_ms(now);
+        let duration_sec = crate::payload::ceil_seconds_from_cs(play_duration_cs);
+        let resume_offset_sec = start_offset_cs.max(0) / 100;
         let result = sqlx::query(
-            "UPDATE playback_jobs SET duration_sec = ?, resume_offset_sec = ?, \
-             execution_date = ?, scheduled_at = ?, last_playback_state_at = NULL \
+            "UPDATE playback_jobs SET duration_sec = ?, duration_cs = ?, \
+             resume_offset_sec = ?, execution_date = ?, scheduled_at = ?, \
+             last_playback_state_at = NULL \
              WHERE id = ? AND status = 'PLAYING'",
         )
         .bind(duration_sec)
+        .bind(play_duration_cs)
         .bind(resume_offset_sec)
         .bind(now_ms)
         .bind(now_ms)
@@ -266,6 +275,7 @@ mod tests {
             status: JobStatus::Pending,
             resume_offset_sec: 0,
             start_offset_cs: None,
+            duration_cs: None,
             last_playback_state_at: None,
             submission_date: now,
             execution_date: now,
@@ -381,5 +391,40 @@ mod tests {
             .await
             .expect("claim suivant");
         assert!(blocked.is_none(), "un second PLAYING est interdit");
+    }
+
+    /// Le dispatch persiste la durée jouée exacte en centièmes, son arrondi
+    /// supérieur dans la colonne historique et l'offset exact en secondes
+    /// plancher.
+    #[tokio::test]
+    async fn mark_dispatched_persiste_les_centiemes_et_arrondit_les_secondes() {
+        let (_dir, db, _guild, job) = fixture().await;
+        let store = PlaybackStore::new(db.clone());
+        store
+            .claim_next_for_guild(&job.guild_id, UtcDateTime::now())
+            .await
+            .expect("claim")
+            .expect("job réclamé");
+
+        assert!(
+            store
+                .mark_dispatched(job.id, 390, 250, UtcDateTime::now())
+                .await
+                .expect("dispatch enregistré"),
+            "le job PLAYING doit être mis à jour"
+        );
+
+        let stored = db
+            .playback_jobs()
+            .get(job.id)
+            .await
+            .expect("job relu")
+            .expect("job persisté");
+        assert_eq!(stored.duration_cs, Some(390));
+        assert_eq!(stored.duration_sec, 4, "3,9 s s'arrondissent à 4 s");
+        assert_eq!(
+            stored.resume_offset_sec, 2,
+            "l'offset legacy reste en secondes plancher"
+        );
     }
 }

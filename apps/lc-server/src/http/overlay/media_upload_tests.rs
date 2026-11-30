@@ -890,6 +890,7 @@ async fn insert_imported_item(
         kind: MediaKind::Image,
         mime: "image/png".to_owned(),
         duration_sec: None,
+        duration_cs: None,
         width: Some(1),
         height: Some(1),
         is_vertical: false,
@@ -1146,6 +1147,7 @@ async fn replacement_upload_is_refused_for_another_kind_or_a_media_already_on_th
         kind: lc_domain::MediaKind::Video,
         mime: "video/mp4".to_owned(),
         duration_sec: Some(30),
+        duration_cs: Some(3000),
         width: Some(480),
         height: Some(360),
         is_vertical: false,
@@ -1292,6 +1294,7 @@ async fn play_once_upload_uses_the_display_time_of_an_image() {
         .find(|job| job.id.to_canonical() == job_id)
         .expect("job persisté");
     assert_eq!(job.duration_sec, 12);
+    assert_eq!(job.duration_cs, Some(1200));
 }
 
 /// Le temps d'affichage d'un envoi est borné à 1..=600 s entiers et n'est
@@ -1357,6 +1360,7 @@ async fn insert_cached_upload(db: &Db, media_dir: &Path, hex: &str) -> MediaAsse
         kind: MediaKind::Video,
         mime: "video/mp4".to_owned(),
         duration_sec: Some(10),
+        duration_cs: Some(1000),
         width: Some(640),
         height: Some(360),
         is_vertical: false,

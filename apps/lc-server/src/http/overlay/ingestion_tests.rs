@@ -207,6 +207,7 @@ impl Harness {
             kind: MediaKind::Video,
             mime: "video/mp4".to_owned(),
             duration_sec: Some(10),
+            duration_cs: Some(1000),
             width: None,
             height: None,
             is_vertical: false,
@@ -281,6 +282,7 @@ impl Harness {
             kind: MediaKind::Image,
             mime: "image/png".to_owned(),
             duration_sec: None,
+            duration_cs: None,
             width: Some(10),
             height: Some(10),
             is_vertical: false,
@@ -310,6 +312,7 @@ impl Harness {
             kind: MediaKind::Video,
             mime: "video/mp4".to_owned(),
             duration_sec: Some(20),
+            duration_cs: Some(2000),
             width: Some(640),
             height: Some(360),
             is_vertical: false,
@@ -774,6 +777,7 @@ async fn play_once_link_starts_at_the_url_offset() {
     assert_eq!(job.start_offset_cs, Some(300));
     assert_eq!(job.resume_offset_sec, 3);
     assert_eq!(job.duration_sec, 20);
+    assert_eq!(job.duration_cs, Some(2000));
 }
 
 /// « Jouer une fois » d'une image : le temps d'affichage demandé porte la durée
@@ -817,6 +821,7 @@ async fn play_once_link_uses_the_display_time_of_an_image() {
         .find(|job| job.id.to_canonical() == job_id)
         .expect("job persisté");
     assert_eq!(job.duration_sec, 12, "la durée demandée est celle du job");
+    assert_eq!(job.duration_cs, Some(1200));
 }
 
 /// « Jouer une fois » d'une vidéo : elle garde sa propre durée, le temps
@@ -860,6 +865,7 @@ async fn play_once_link_ignores_the_display_time_of_a_video() {
         .find(|job| job.id.to_canonical() == job_id)
         .expect("job persisté");
     assert_eq!(job.duration_sec, 20, "la vidéo garde sa durée");
+    assert_eq!(job.duration_cs, Some(2000));
 }
 
 /// Le temps d'affichage d'un « Jouer une fois » est borné à 1..=600 s entiers :

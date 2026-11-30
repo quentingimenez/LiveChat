@@ -505,6 +505,7 @@ mod tests {
             kind: MediaKind::Image,
             mime: "image/png".to_owned(),
             duration_sec: None,
+            duration_cs: None,
             width: Some(10),
             height: Some(10),
             is_vertical: false,

@@ -1002,8 +1002,13 @@ pub struct PlayPayload {
     pub author: AuthorPayload,
     /// Carte tweet (`null` si absente).
     pub tweet_card: Option<TweetCardPayload>,
-    /// Durée effective de lecture, en secondes.
+    /// Durée effective de lecture, en secondes (`ceil(duration_cs / 100)`).
     pub duration_sec: u64,
+    /// Durée effective de lecture en centièmes de seconde, quand le serveur la
+    /// connaît (`duration_sec == ceil(duration_cs / 100)`). Absente avec un
+    /// serveur historique : le client retombe sur `duration_sec`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_cs: Option<u64>,
     /// Champs inconnus conservés tels quels (tolérance §2, ex. extensions
     /// futures de `play` ; une map vide n'émet aucune clé).
     #[serde(flatten)]
@@ -1026,6 +1031,7 @@ impl Default for PlayPayload {
             },
             tweet_card: None,
             duration_sec: 0,
+            duration_cs: None,
             extra: serde_json::Map::new(),
         }
     }

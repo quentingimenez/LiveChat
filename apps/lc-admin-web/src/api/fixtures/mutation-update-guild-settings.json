@@ -178,6 +178,7 @@
       {
         "authorImage": null,
         "authorName": "Alice",
+        "durationCs": 1200,
         "durationSec": 12,
         "finishedAt": null,
         "id": "212807f5-aeb2-4e37-8db7-a35fba9c8ba6",
@@ -198,6 +199,7 @@
     "playing": {
       "authorImage": null,
       "authorName": "Alice",
+      "durationCs": 1200,
       "durationSec": 12,
       "finishedAt": null,
       "id": "61da4916-4b5f-4b0e-812b-8739a112b41d",

@@ -62,12 +62,35 @@ impl ProbeInfo {
         }
     }
 
-    /// Durée arrondie au supérieur en secondes.
-    pub fn duration_ceil_sec(&self) -> Option<i64> {
+    /// Durée exacte en centièmes de seconde, arrondie au centième le plus proche.
+    ///
+    /// `None` sans durée exploitable (image, flux sans durée, valeur non
+    /// finie) : l'appelant décide alors de l'affichage, rien n'est inventé. Une
+    /// durée positive mais inférieure au centième vaut un centième, jamais
+    /// zéro : la colonne `duration_cs` interdit `0` et la valeur sert de
+    /// référence de lecture.
+    pub fn duration_cs(&self) -> Option<i64> {
         self.duration_sec
             .filter(|duration| duration.is_finite() && *duration > 0.0)
-            .map(|duration| duration.ceil() as i64)
+            .map(|duration| (duration * 100.0).round().max(1.0) as i64)
     }
+
+    /// Durée arrondie au supérieur en secondes, dérivée de [`Self::duration_cs`].
+    ///
+    /// L'affichage (`duration_sec`) et la lecture (`duration_cs`) restent
+    /// cohérents : `duration_sec == ceil(duration_cs / 100)` par construction.
+    pub fn duration_ceil_sec(&self) -> Option<i64> {
+        self.duration_cs().map(seconds_from_cs)
+    }
+}
+
+/// Secondes affichées pour une durée en centièmes : arrondi au supérieur.
+///
+/// `i64::div_ceil` n'est pas stable sur la toolchain du dépôt : la division
+/// entière explicite garde le même résultat sans dépendre d'une feature.
+pub fn seconds_from_cs(duration_cs: i64) -> i64 {
+    let remainder = duration_cs % 100;
+    duration_cs / 100 + if remainder == 0 { 0 } else { 1 }
 }
 
 #[derive(Debug, Deserialize)]
@@ -228,7 +251,7 @@ mod tests {
              "pix_fmt": "yuv420p", "duration": "12.345000"},
             {"codec_type": "audio", "codec_name": "aac", "duration": "12.345000"}
         ],
-        "format": {"duration": "12.345000", "format_name": "mov,mp4,m4a,3gp,3g2,mj2"}
+        "format": {"duration": "12.5", "format_name": "mov,mp4,m4a,3gp,3g2,mj2"}
     }"#;
 
     #[test]
@@ -240,8 +263,50 @@ mod tests {
         assert_eq!(info.audio_codec.as_deref(), Some("aac"));
         assert_eq!(info.pixel_format.as_deref(), Some("yuv420p"));
         assert!(info.has_video && info.has_audio);
+        assert_eq!(info.duration_cs(), Some(1250));
         assert_eq!(info.duration_ceil_sec(), Some(13));
         assert!(!info.is_vertical());
+    }
+
+    // Ce que protège ce test : la durée exacte garde les centièmes de
+    // ffprobe (plus de perte à l'arrondi supérieur en secondes) tout en
+    // laissant `duration_sec` à `ceil(cs / 100)` pour l'affichage.
+    #[test]
+    fn duration_cs_keeps_the_hundredths_of_a_probed_duration() {
+        let info = ProbeInfo {
+            duration_sec: Some(6.008),
+            ..ProbeInfo::default()
+        };
+        assert_eq!(info.duration_cs(), Some(601));
+        assert_eq!(info.duration_ceil_sec(), Some(7));
+    }
+
+    #[test]
+    fn duration_cs_never_returns_zero_for_a_positive_duration() {
+        let info = ProbeInfo {
+            duration_sec: Some(0.004),
+            ..ProbeInfo::default()
+        };
+        assert_eq!(info.duration_cs(), Some(1));
+        assert_eq!(info.duration_ceil_sec(), Some(1));
+    }
+
+    #[test]
+    fn duration_cs_is_absent_without_a_usable_duration() {
+        for duration_sec in [
+            None,
+            Some(0.0),
+            Some(-1.0),
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+        ] {
+            let info = ProbeInfo {
+                duration_sec,
+                ..ProbeInfo::default()
+            };
+            assert_eq!(info.duration_cs(), None, "duration_sec = {duration_sec:?}");
+            assert_eq!(info.duration_ceil_sec(), None);
+        }
     }
 
     #[test]
@@ -251,6 +316,7 @@ mod tests {
         )
         .unwrap();
         assert!(audio.has_audio && !audio.has_video);
+        assert_eq!(audio.duration_cs(), Some(750));
         assert_eq!(audio.duration_ceil_sec(), Some(8));
         let image = parse_probe_json(
             r#"{"streams":[{"codec_type":"video","codec_name":"png","width":300,"height":600}],"format":{"format_name":"png_pipe"}}"#,
@@ -258,6 +324,7 @@ mod tests {
         .unwrap();
         assert!(image.has_video && !image.has_audio);
         assert!(image.is_vertical());
+        assert_eq!(image.duration_cs(), None);
         assert_eq!(image.duration_ceil_sec(), None);
     }
 
@@ -278,6 +345,7 @@ mod tests {
         assert_eq!(cover.codec, "mjpeg");
         assert_eq!((cover.width, cover.height), (Some(480), Some(360)));
         assert_eq!(info.width, None);
+        assert_eq!(info.duration_cs(), Some(23317));
         assert_eq!(info.duration_ceil_sec(), Some(234));
     }
 

@@ -413,6 +413,39 @@ async fn requeue_et_set_status() {
 }
 
 #[tokio::test]
+async fn requeue_efface_la_duree_exacte_et_les_offsets() {
+    let (db, _dir) = common::temp_db().await;
+    let repo = db.playback_jobs();
+    let now = common::now();
+    let guild = common::guild("567777777777777778");
+
+    // Job déjà dispatché : `mark_dispatched` a remplacé la durée par ce qui a
+    // été joué et a arrondi l'offset en secondes. Sans reset, un re-dispatch
+    // soustrairait une seconde fois l'offset.
+    let mut job = common::sample_job(&guild, now);
+    job.duration_sec = 4;
+    job.duration_cs = Some(390);
+    job.start_offset_cs = Some(250);
+    job.resume_offset_sec = 2;
+    job.status = JobStatus::Playing;
+    job.started_at = Some(now);
+    repo.create(&job).await.unwrap();
+
+    let requeued_at = now + Duration::seconds(5);
+    assert!(repo.requeue(job.id, requeued_at).await.unwrap());
+    let requeued = repo.get(job.id).await.unwrap().unwrap();
+    assert_eq!(requeued.status, JobStatus::Pending);
+    assert_eq!(requeued.started_at, None);
+    assert_eq!(requeued.duration_cs, None, "durée exacte remise à inconnue");
+    assert_eq!(requeued.start_offset_cs, None, "offset cs effacé");
+    assert_eq!(
+        requeued.resume_offset_sec, 0,
+        "l'offset legacy ne doit pas survivre pour re-soustraire"
+    );
+    assert_eq!(requeued.scheduled_at, requeued_at);
+}
+
+#[tokio::test]
 async fn etat_de_lecture_persiste() {
     let (db, _dir) = common::temp_db().await;
     let repo = db.playback_jobs();
@@ -431,4 +464,29 @@ async fn etat_de_lecture_persiste() {
         .set_playback_state(PlaybackJobId::new_v4(), now)
         .await
         .unwrap());
+}
+
+/// La durée exacte d'un job survit à l'aller-retour SQL ; un job historique
+/// sans durée exacte (`NULL`) reste sans durée exacte.
+#[tokio::test]
+async fn duree_exacte_du_job_fait_l_aller_retour() {
+    let (db, _dir) = common::temp_db().await;
+    let repo = db.playback_jobs();
+    let now = common::now();
+    let guild = common::guild("569999999999999999");
+
+    let mut job = common::sample_job(&guild, now);
+    job.duration_sec = 7;
+    job.duration_cs = Some(601);
+    repo.create(&job).await.unwrap();
+    let fetched = repo.get(job.id).await.unwrap().expect("job inséré");
+    assert_eq!(fetched.duration_cs, Some(601));
+    assert_eq!(fetched.duration_sec, 7);
+
+    let mut legacy = common::sample_job(&guild, now);
+    legacy.duration_cs = None;
+    repo.create(&legacy).await.unwrap();
+    let fetched_legacy = repo.get(legacy.id).await.unwrap().expect("job inséré");
+    assert_eq!(fetched_legacy.duration_cs, None);
+    assert_eq!(fetched_legacy.duration_sec, legacy.duration_sec);
 }

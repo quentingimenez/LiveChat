@@ -27,6 +27,7 @@ use lc_domain::{
     now_ms, GuildId, JobSource, JobStatus, MediaBoardItemId, MediaKind, OverlayClientId,
     PlaybackJob, PlaybackJobId,
 };
+use lc_media::probe::seconds_from_cs;
 use lc_playback::{
     PlaybackEndedEvent, PlaybackStateEvent, PlaybackStateOutcome, SeekResult, SeekTarget,
 };
@@ -1372,7 +1373,7 @@ async fn handle_client_message(
             // An image has no length of its own: the time chosen for the item,
             // else the guild default (a text card scales with its text). The
             // guild cap applies at dispatch.
-            let duration_sec = if media.kind == MediaKind::Image {
+            let played_duration_sec = if media.kind == MediaKind::Image {
                 match item.display_duration_sec {
                     Some(seconds) => seconds,
                     None => {
@@ -1388,6 +1389,29 @@ async fn handle_client_message(
                     .filter(|duration| *duration > 0)
                     .unwrap_or(0)
             };
+            // Un job de board stocke la durée jouée en centièmes : la durée
+            // exacte du probe pour l'audio/vidéo (arrondie au supérieur dans la
+            // colonne legacy `duration_sec`), et les secondes choisies
+            // converties pour une image. Quand aucune durée n'est connue,
+            // `duration_cs` reste NULL — `Some(0)` violerait le CHECK de la
+            // migration 0027 — et `dispatch_timing` applique son repli (durée
+            // par défaut de la guilde). Le plafond de guilde s'applique
+            // toujours au dispatch.
+            let duration_cs = if media.kind == MediaKind::Image {
+                played_duration_sec.saturating_mul(100)
+            } else {
+                media
+                    .duration_cs
+                    .filter(|duration| *duration > 0)
+                    .or_else(|| {
+                        media
+                            .duration_sec
+                            .filter(|duration| *duration > 0)
+                            .map(|seconds| seconds.saturating_mul(100))
+                    })
+                    .unwrap_or(0)
+            };
+            let duration_sec = seconds_from_cs(duration_cs);
             // The board stores the offset chosen for this item; it only applies
             // to audio/video. The job keeps the full media duration: dispatch
             // subtracts the offset to get what is actually played, and the
@@ -1413,6 +1437,7 @@ async fn handle_client_message(
                 status: JobStatus::Pending,
                 resume_offset_sec,
                 start_offset_cs,
+                duration_cs: (duration_cs > 0).then_some(duration_cs),
                 last_playback_state_at: None,
                 submission_date: now,
                 execution_date: now,
@@ -1425,6 +1450,7 @@ async fn handle_client_message(
                 job = %job.id,
                 source = job.source.as_db_str(),
                 media_asset_id = %media.id,
+                duration_cs = job.duration_cs,
                 duration_sec = job.duration_sec,
                 "job de lecture créé"
             );

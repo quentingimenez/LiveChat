@@ -175,6 +175,12 @@ pub struct PlaybackJobRequest {
     pub author_image: Option<String>,
     /// Durée effective calculée (déjà bornée par la guilde).
     pub duration_sec: i64,
+    /// Durée exacte du média en centièmes, quand elle est connue.
+    ///
+    /// Un média de 6,4 s vaut `Some(640)` : le job garde cette précision au
+    /// lieu de la seconde arrondie. `None` pour un média sans durée exacte
+    /// (image, ligne legacy) : le job retombe alors sur `duration_sec * 100`.
+    pub duration_cs: Option<i64>,
     /// Offset de départ en secondes (URL YouTube, `!play`).
     pub resume_offset_sec: i64,
     /// Source du job (`discord_send_command`, `discord_talk_command`…).

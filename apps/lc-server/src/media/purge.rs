@@ -438,6 +438,7 @@ mod tests {
             kind: MediaKind::Video,
             mime: "video/mp4".into(),
             duration_sec: Some(10),
+            duration_cs: Some(1000),
             width: None,
             height: None,
             is_vertical: false,
@@ -612,6 +613,7 @@ mod tests {
             kind: MediaKind::Image,
             mime: "image/jpeg".into(),
             duration_sec: None,
+            duration_cs: None,
             ..asset(
                 MediaStatus::Ready,
                 "video-hash#cover",
@@ -697,6 +699,7 @@ mod tests {
             kind: MediaKind::Image,
             mime: "image/jpeg".into(),
             duration_sec: None,
+            duration_cs: None,
             ..asset(
                 MediaStatus::Ready,
                 "artwork-hash",
@@ -710,6 +713,7 @@ mod tests {
             kind: MediaKind::Image,
             mime: "image/jpeg".into(),
             duration_sec: None,
+            duration_cs: None,
             ..asset(
                 MediaStatus::Ready,
                 "cover-hash",
@@ -771,6 +775,7 @@ mod tests {
             status: JobStatus::Playing,
             resume_offset_sec: 0,
             start_offset_cs: None,
+            duration_cs: Some(1000),
             last_playback_state_at: None,
             submission_date: fixture.now,
             execution_date: fixture.now,

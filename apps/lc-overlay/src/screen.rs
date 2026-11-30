@@ -292,12 +292,18 @@ impl ScreenArbiter {
     }
 }
 
-/// Durée de lecture d'un `play` en file locale : `durationSec` en ms, 5 s par
+/// Durée de lecture d'un `play` en file locale : `durationCs` (centièmes de
+/// seconde) quand le serveur le fournit, sinon `durationSec` en ms, 5 s par
 /// défaut si absent/invalide, plafonnée par le protocole.
 fn queued_duration_ms(payload: &Value) -> u64 {
-    payload["durationSec"]
+    payload["durationCs"]
         .as_u64()
-        .map(|duration_sec| duration_sec.saturating_mul(1_000))
+        .map(|duration_cs| duration_cs.saturating_mul(10))
+        .or_else(|| {
+            payload["durationSec"]
+                .as_u64()
+                .map(|duration_sec| duration_sec.saturating_mul(1_000))
+        })
         .unwrap_or(5_000)
         .min(lc_protocol::MAX_PLAYBACK_REMAINING_MS)
 }
@@ -854,6 +860,16 @@ mod tests {
             job_id: "b4".to_string(),
             payload: serde_json::json!({ "durationSec": 1_000_000_000 }),
         });
+        arbiter.enqueue(QueuedPlay {
+            guild_id: GUILD_B.to_string(),
+            job_id: "b5".to_string(),
+            payload: serde_json::json!({ "durationCs": 640, "durationSec": 7 }),
+        });
+        arbiter.enqueue(QueuedPlay {
+            guild_id: GUILD_B.to_string(),
+            job_id: "b6".to_string(),
+            payload: serde_json::json!({ "durationCs": 1_000_000_000 }),
+        });
         assert_eq!(
             arbiter.queued_jobs_for(GUILD_B),
             vec![
@@ -861,6 +877,8 @@ mod tests {
                 ("b2".to_string(), 5_000),
                 ("b3".to_string(), 5_000),
                 ("b4".to_string(), lc_protocol::MAX_PLAYBACK_REMAINING_MS),
+                ("b5".to_string(), 6_400),
+                ("b6".to_string(), lc_protocol::MAX_PLAYBACK_REMAINING_MS),
             ]
         );
         assert!(arbiter.queued_jobs_for(GUILD_C).is_empty());

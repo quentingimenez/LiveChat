@@ -109,6 +109,7 @@ async fn item_in(harness: &Harness, guild_id: &GuildId, media: &MediaAsset) -> M
         artwork_on_overlay: false,
         display_duration_sec: None,
         display_scale_percent: None,
+        start_offset_cs: None,
     };
     harness.db.media_board().create(&item).await.unwrap();
     item
@@ -369,4 +370,30 @@ async fn import_keeps_display_settings() {
         .unwrap();
     assert_eq!(copy.display_duration_sec, Some(9));
     assert_eq!(copy.display_scale_percent, Some(250));
+}
+
+#[tokio::test]
+async fn import_keeps_start_offset() {
+    let s = setup().await;
+    let clip = asset(&s.harness, "clip.mp4", MediaKind::Video, 10).await;
+    let source = item_in(&s.harness, &s.a, &clip).await;
+    s.harness
+        .db
+        .media_board()
+        .set_start_offset(source.id, Some(7))
+        .await
+        .unwrap();
+
+    let (status, body) = import(&s, &s.b_token, Some(&s.a_token), ids(&[&source])).await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let copy = s
+        .harness
+        .db
+        .media_board()
+        .get_by_guild_and_asset(&s.b, clip.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(copy.start_offset_cs, Some(7));
 }

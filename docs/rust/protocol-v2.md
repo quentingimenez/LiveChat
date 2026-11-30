@@ -499,7 +499,9 @@ client qui rejoint ensuite reste cohérent avec la position réelle du média.
 | `remainingMs` | entier ms | restant estimé au moment du welcome |
 
 Formule client de reprise : `elapsedSec = max(0, durationSec - ceil(remainingMs/1000))` puis
-`seekSec = (media.startOffsetSec ?? 0) + elapsedSec`. Si `currentJob` est absent : le client
+`seekSec = (media.startOffsetCs != null ? media.startOffsetCs / 100 : media.startOffsetSec ?? 0) + elapsedSec`.
+`startOffsetCs` (centièmes) porte l'offset précis d'un média de board et prime sur
+`startOffsetSec`, qui reste l'entier de compatibilité. Si `currentJob` est absent : le client
 efface tout état de lecture local et attend le prochain `play`.
 
 **Invariant (rév. 2, §15.3)** : au plus **un** job `PLAYING` par guilde, garanti par le scheduler
@@ -521,7 +523,8 @@ près :
    connexion destinataire — donc `play` est émis **par socket** (`socket.emit`), pas en broadcast
    de room.
 2. `media.startOffsetSec` reste **toujours émis** (entier ou `null`) comme en v1
-   (`messagesWorker.ts:81-91`).
+   (`messagesWorker.ts:81-91`) ; `media.startOffsetCs` (entier, optionnel) l'accompagne pour un
+   offset de board au centième et prime sur lui côté client.
 3. Les champs inconnus de `tweetCard` sont admis (voir §6.2.1).
 
 Rappels de construction v1 conservés :
@@ -770,7 +773,8 @@ MediaPayload = {
   assetId: string, url: string, mime: string,
   kind: "image"|"audio"|"video",
   durationSec: number|null, isVertical: boolean,
-  startOffsetSec: number|null
+  startOffsetSec: number|null,
+  startOffsetCs?: number|null
 }
 TweetCardPayload = {
   url: string, html: string, authorName: string,

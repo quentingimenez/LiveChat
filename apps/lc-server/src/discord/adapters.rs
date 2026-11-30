@@ -228,6 +228,7 @@ impl PlaybackBackend for ServerPlaybackBackend {
             source: JobSource::Discord,
             status: JobStatus::Pending,
             resume_offset_sec: request.resume_offset_sec.max(0),
+            start_offset_cs: None,
             last_playback_state_at: None,
             submission_date: now,
             execution_date: now,
@@ -316,7 +317,7 @@ impl MediaBoardBackend for DbMediaBoardBackend {
             )));
         };
         let media_config = self.current_media_config();
-        let result = crate::media::board::add_to_board(
+        let result = crate::media::board::add_to_board_at(
             &self.db,
             &media_config,
             &request.guild_id,
@@ -325,6 +326,7 @@ impl MediaBoardBackend for DbMediaBoardBackend {
             request.created_by_discord_user_id.as_deref(),
             request.created_by_name.as_deref(),
             request.display_duration_sec,
+            request.start_offset_cs,
             self.clock.now(),
         )
         .await
@@ -582,6 +584,7 @@ mod tests {
             created_by_discord_user_id: Some("424242424242424242".to_owned()),
             created_by_name: Some("Alice".to_owned()),
             display_duration_sec: None,
+            start_offset_cs: None,
         };
         assert!(backend.add_to_board(request.clone()).await.unwrap());
         assert!(!backend.add_to_board(request).await.unwrap());
@@ -607,6 +610,7 @@ mod tests {
             created_by_discord_user_id: None,
             created_by_name: Some("Alice".to_owned()),
             display_duration_sec: None,
+            start_offset_cs: None,
         };
 
         // No guild quota: the server-wide hot limit applies. Zero megabytes

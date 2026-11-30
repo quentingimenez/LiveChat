@@ -63,7 +63,7 @@ test('the caption draft is emptied when the window opens and when it closes', ()
   // The window controller owns the opening: the hook must run before the
   // information column (and its caption field) is built.
   const before = mediaDetail.indexOf('opts.onBeforeOpen(id);');
-  const column = mediaDetail.indexOf('const info = detailColumn(desc);');
+  const column = mediaDetail.indexOf('const info = detailColumn(desc, built.player);');
   assert.ok(before >= 0 && column > before, 'the board clears the draft before the column renders');
 });
 

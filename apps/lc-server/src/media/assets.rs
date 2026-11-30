@@ -890,6 +890,7 @@ mod tests {
                 artwork_on_overlay: false,
                 display_duration_sec: None,
                 display_scale_percent: None,
+                start_offset_cs: None,
             })
             .await
             .expect("élément de board");

@@ -8,7 +8,8 @@
 
 use lc_domain::{Guild, MediaAsset, MediaKind as DomainMediaKind, PlaybackJob};
 use lc_protocol::{
-    AuthorPayload, MediaKind as ProtocolMediaKind, MediaPayload, PlayPayload, TextPayload,
+    format_offset_seconds, AuthorPayload, MediaKind as ProtocolMediaKind, MediaPayload,
+    PlayPayload, TextPayload,
 };
 
 use crate::config::PlaybackConfig;
@@ -90,7 +91,23 @@ pub(crate) fn build_play_payload(
 ) -> PlayPayload {
     let media_payload = media.map(|asset| {
         let seekable = matches!(asset.kind, DomainMediaKind::Audio | DomainMediaKind::Video);
-        let offset_sec = if seekable { timing.start_offset_sec } else { 0 };
+        // Board audio/video carries a centisecond offset; it wins over the
+        // integer seconds used by the scheduler. Legacy jobs keep their
+        // integer-only payload unchanged.
+        let offset_cs = job
+            .start_offset_cs
+            .filter(|cs| seekable && *cs > 0)
+            .and_then(|cs| u64::try_from(cs).ok());
+        let offset_sec = offset_cs.map_or_else(
+            || {
+                if seekable {
+                    timing.start_offset_sec as f64
+                } else {
+                    0.0
+                }
+            },
+            |cs| cs as f64 / 100.0,
+        );
         MediaPayload {
             asset_id: asset.id.to_canonical(),
             url: canonical_media_url(config, asset, offset_sec),
@@ -106,6 +123,7 @@ pub(crate) fn build_play_payload(
             } else {
                 None
             },
+            start_offset_cs: offset_cs,
             artwork_asset_id: artwork
                 .filter(|_| asset.kind == DomainMediaKind::Audio)
                 .map(|picture| picture.id.to_canonical()),
@@ -133,11 +151,12 @@ pub(crate) fn build_play_payload(
 }
 
 /// URL canonique du média, non signée.
-fn canonical_media_url(config: &PlaybackConfig, asset: &MediaAsset, offset_sec: i64) -> String {
+fn canonical_media_url(config: &PlaybackConfig, asset: &MediaAsset, offset_sec: f64) -> String {
     let base = config.api_base_url.trim_end_matches('/');
     let asset_id = asset.id.to_canonical();
-    if offset_sec > 0 {
-        format!("{base}/overlay/media/{asset_id}?startOffsetSec={offset_sec}#t={offset_sec}")
+    if offset_sec > 0.0 {
+        let offset = format_offset_seconds(offset_sec);
+        format!("{base}/overlay/media/{asset_id}?startOffsetSec={offset}#t={offset}")
     } else {
         format!("{base}/overlay/media/{asset_id}")
     }
@@ -179,6 +198,7 @@ mod tests {
             source: JobSource::Board,
             status: JobStatus::Pending,
             resume_offset_sec,
+            start_offset_cs: None,
             last_playback_state_at: None,
             submission_date: test_now(),
             execution_date: test_now(),
@@ -372,6 +392,34 @@ mod tests {
 
         let media_payload = payload.media.expect("média présent");
         assert_eq!(media_payload.duration_sec, None);
+    }
+
+    #[test]
+    fn build_play_payload_prefers_the_centisecond_board_offset() {
+        let mut job = playback_job(20, 12);
+        job.start_offset_cs = Some(1234);
+        let audio = media_asset(DomainMediaKind::Audio, Some(20));
+        let config = PlaybackConfig::default();
+        let payload = build_play_payload(
+            &job,
+            Some(&audio),
+            None,
+            None,
+            playback_timing(20, 12, 8),
+            &config,
+        )
+        .media
+        .expect("média audio présent");
+
+        assert_eq!(payload.start_offset_sec, Some(12));
+        assert_eq!(payload.start_offset_cs, Some(1234));
+        assert_eq!(
+            payload.url,
+            format!(
+                "http://127.0.0.1:3000/overlay/media/{}?startOffsetSec=12.34#t=12.34",
+                audio.id.to_canonical()
+            )
+        );
     }
 
     #[test]

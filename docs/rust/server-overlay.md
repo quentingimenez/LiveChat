@@ -382,6 +382,8 @@ Payload d'un item (`item_payload`, `media_board.rs:1457-1480`, complété par
   "createdByName": "…" | null,
   "createdByAuthorId": "member:<uuid>" | "discord:<snowflake>" | "name:<nom>" | null,
   "createdAt": "2026-11-10T12:00:00.000Z",
+  "displayDurationSec": null, "displayScalePercent": null,
+  "startOffsetSec": null,
   "mediaUrl": "https://api…/overlay/media-board/media/<uuid>?clientId=…&exp=…&sig=…",
   "mediaUrlExpiresAt": 1762785600000,
   "media": { "id": "<uuid>", "kind": "video", "mime": "video/mp4",
@@ -407,6 +409,24 @@ modifiable par tout membre.
 `createdAt` est en ISO-8601 UTC avec millisecondes (`to_rfc3339_opts(Millis,
 true)`) : le legacy renvoyait la sérialisation JSON de `Date` (ISO), pas un
 epoch — le renderer board tolère les deux (`toSafeDateLabel`).
+
+`displayDurationSec` (images), `displayScalePercent` (toutes natures) et
+`startOffsetSec` (audio/vidéo) sont des réglages **de l'item de board**, pas du
+fichier : `null` signifie « comportement par défaut » (durée de la guilde,
+taille naturelle, début du média) et `0` est une valeur réelle pour l'offset.
+À l'ajout d'un lien, l'offset porté par l'URL (`?t=27`, `#t=1:02.5`,
+`?start=12.5`, `#t=1m30s`, clés `t`, `start`, `startTime`, `time_continue`,
+`time`, tous hôtes) est repris automatiquement dans `start_offset_cs` ; l'ajout
+d'une lecture unique (`playOnce`) le reprend de la même façon. Un média déjà
+présent dans la board conserve son offset : un nouvel ajout ne l'écrase pas, et
+une image ignore l'offset.
+`startOffsetSec` est mémorisé pour tous et appliqué au job envoyé aux overlays
+(`resume_offset_sec` pour l'ordonnancement, `start_offset_cs` pour le seek) : la
+lecture commence à cet offset, le média n'est jamais découpé et le lecteur de la
+board reste intact. Le stockage est un **entier de centièmes** (`start_offset_cs`,
+migration 0025) ; l'API expose des secondes décimales au centième près
+(`12.34`), et le payload ajoute `startOffsetCs` (centièmes) en plus de
+`startOffsetSec` (entier de compatibilité).
 
 `mediaUrl` est une URL **absolue** construite sur l'origine de `API_URL` pour le
 client demandeur : `exp = now + 3600 s`, `mediaUrlExpiresAt = exp * 1000`.
@@ -692,15 +712,27 @@ dans le board, puis renvoyées par `upload`). Corps JSON :
   validation du corps et la lecture de l'item) ;
 - corps JSON illisible → `400 {"error":"invalid_payload","message":"corps JSON
   invalide"}` (AUD-A2-009, `Result<Json<Value>, JsonRejection>`) ;
-- corps JSON objet ; ni `title` ni `message` → `400 {"error":"invalid_payload",
-  "message":"title or message is required"}` ;
-- champ absent → conservé ; `null`/chaîne vide → effacé
+- corps JSON objet ; sans aucun champ reconnu (`title`, `message`,
+  `artworkOnOverlay`, `displayDurationSec`, `displayScalePercent`,
+  `startOffsetSec`) → `400 {"error":"invalid_payload"}` ;
+- `title`/`message` absents → conservés ; `null`/chaîne vide → effacés
   (`normalize_optional_text` :651 ; parité `hasOwnProperty` +
   `toNonEmptyString`) ;
+- `artworkOnOverlay` : booléen attendu, sinon `400` ;
+- `displayDurationSec` : image seulement, entier `1..=600`, ou `null` pour
+  effacer ; sur une autre nature → `400` ;
+- `displayScalePercent` : entier `10..=1000`, ou `null` pour effacer, toutes
+  natures ;
+- `startOffsetSec` : audio/vidéo seulement, nombre `≥ 0` avec au plus deux
+  décimales (centièmes, arrondi au centième le plus proche), ou `null` pour
+  effacer ; si la durée de l'asset est connue, l'offset doit être strictement
+  inférieur à cette durée, et `0` reste une valeur réelle ; sur une image →
+  `400` ;
 - item inconnu ou d'une autre guilde → `404 {"error":"item_not_found"}` ;
 - après une mise à jour effective, `board.changed {change:"updated", itemId}`
   est diffusé à toutes les sockets de la guilde ;
-- réponse `{"updated":true,"item":{"id","title","message"}}`.
+- réponse `{"updated":true,"item":{"id","title","message","artworkOnOverlay",
+  "displayDurationSec","displayScalePercent","startOffsetSec"}}`.
 
 ### 7.5 `DELETE /overlay/media-board/items/{itemId}` (`media_board.rs:500`)
 

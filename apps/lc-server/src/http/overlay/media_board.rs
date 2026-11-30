@@ -558,6 +558,22 @@ pub(crate) async fn complete_board_item(
     message: Option<String>,
     now: UtcDateTime,
 ) -> Result<CompletedBoardItem, IngestionFailure> {
+    complete_board_item_with_offset(state, auth, db, asset, title, message, None, now).await
+}
+
+/// Same as [`complete_board_item`], with a default start offset (centiseconds)
+/// read from the source URL. Images and non-positive offsets are ignored.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn complete_board_item_with_offset(
+    state: &AppState,
+    auth: &AuthedOverlayClient,
+    db: &Db,
+    asset: MediaAsset,
+    title: ItemTitle,
+    message: Option<String>,
+    start_offset_cs: Option<i64>,
+    now: UtcDateTime,
+) -> Result<CompletedBoardItem, IngestionFailure> {
     // Dédoublonnage board : (guilde, asset) déjà épinglé → `created:false`.
     // Le média est tout de même ré-épinglé : une ré-ingestion concurrente a pu
     // écraser son échéance avec le TTL de cache entre-temps, et le média doit
@@ -596,6 +612,8 @@ pub(crate) async fn complete_board_item(
         artwork_on_overlay: false,
         display_duration_sec: None,
         display_scale_percent: None,
+        start_offset_cs: start_offset_cs
+            .filter(|centiseconds| *centiseconds > 0 && asset.kind != MediaKind::Image),
     };
 
     let mut transaction = begin_board_write_transaction(db).await?;
@@ -1313,11 +1331,30 @@ pub(crate) async fn update_item_payload(
             _ => return Err(invalid_display_scale()),
         },
     };
+    // Absent → kept; `null` → cleared; else seconds, rounded to the centisecond.
+    let start_offset_cs = match object.get("startOffsetSec") {
+        None => None,
+        Some(serde_json::Value::Null) => Some(None),
+        Some(value) => {
+            let Some(seconds) = value.as_f64() else {
+                return Err(invalid_start_offset());
+            };
+            if !seconds.is_finite() || seconds < 0.0 {
+                return Err(invalid_start_offset());
+            }
+            let centiseconds = (seconds * 100.0).round();
+            if centiseconds > i64::MAX as f64 {
+                return Err(invalid_start_offset());
+            }
+            Some(Some(centiseconds as i64))
+        }
+    };
     if !has_title
         && !has_message
         && artwork_on_overlay.is_none()
         && display_duration.is_none()
         && display_scale.is_none()
+        && start_offset_cs.is_none()
     {
         return Err(ApiError::invalid_payload()
             .with_message("Un titre ou un message est requis.")
@@ -1336,15 +1373,35 @@ pub(crate) async fn update_item_payload(
     };
     ensure_actor_can_edit(db, actor, item_id).await?;
 
-    // Only an image takes a chosen display time. A scale applies to every
-    // kind: the overlay sizes the picture of a video, and the artwork of a
-    // sound, exactly like a picture.
-    if matches!(display_duration, Some(Some(_))) {
-        match db.media_assets().get(existing.media_asset_id).await {
-            Ok(Some(asset)) if asset.kind == MediaKind::Image => {}
-            Ok(_) => return Err(invalid_display_duration()),
+    // Only an image takes a chosen display time, and only audio/video take a
+    // start offset (bounded by the asset duration when it is known). A scale
+    // applies to every kind: the overlay sizes the picture of a video, and the
+    // artwork of a sound, exactly like a picture.
+    if matches!(display_duration, Some(Some(_))) || matches!(start_offset_cs, Some(Some(_))) {
+        let asset = match db.media_assets().get(existing.media_asset_id).await {
+            Ok(Some(asset)) => asset,
+            Ok(None) => {
+                return Err(if matches!(display_duration, Some(Some(_))) {
+                    invalid_display_duration()
+                } else {
+                    invalid_start_offset()
+                });
+            }
             Err(db_error) => {
                 return Err(db_failure("overlay_media_board.patch_asset", &db_error));
+            }
+        };
+        if matches!(display_duration, Some(Some(_))) && asset.kind != MediaKind::Image {
+            return Err(invalid_display_duration());
+        }
+        if let Some(Some(centiseconds)) = start_offset_cs {
+            if !matches!(asset.kind, MediaKind::Audio | MediaKind::Video) {
+                return Err(invalid_start_offset());
+            }
+            if let Some(duration) = asset.duration_sec {
+                if centiseconds >= duration.saturating_mul(100) {
+                    return Err(invalid_start_offset());
+                }
             }
         }
     }
@@ -1368,6 +1425,7 @@ pub(crate) async fn update_item_payload(
         artwork_on_overlay,
         display_duration_sec: display_duration,
         display_scale_percent: display_scale,
+        start_offset_cs,
     };
     // Read before the update: the author is what makes this a moderation of
     // another member's media (the item itself is not removed here).
@@ -1399,6 +1457,9 @@ pub(crate) async fn update_item_payload(
                     "artworkOnOverlay": artwork_on_overlay.unwrap_or(existing.artwork_on_overlay),
                     "displayDurationSec": display_duration.unwrap_or(existing.display_duration_sec),
                     "displayScalePercent": display_scale.unwrap_or(existing.display_scale_percent),
+                    "startOffsetSec": start_offset_cs
+                        .unwrap_or(existing.start_offset_cs)
+                        .map(start_offset_seconds_json),
                 },
             }))
         }
@@ -1686,6 +1747,26 @@ fn invalid_display_scale() -> Response {
         .into_response()
 }
 
+/// JSON seconds for a centisecond offset: whole seconds stay integers
+/// (API compatibility), fractions keep their two decimals.
+fn start_offset_seconds_json(centiseconds: i64) -> serde_json::Value {
+    if centiseconds % 100 == 0 {
+        serde_json::json!(centiseconds / 100)
+    } else {
+        serde_json::json!(centiseconds as f64 / 100.0)
+    }
+}
+
+/// `400 invalid_payload` for a start offset that is negative, set on an image,
+/// or not strictly before the end of the media.
+fn invalid_start_offset() -> Response {
+    ApiError::invalid_payload()
+        .with_message(
+            "L’offset de départ doit être un nombre positif au centième près, strictement inférieur à la durée du média.",
+        )
+        .into_response()
+}
+
 /// Payload JSON d'un item de board (format legacy exact).
 fn item_payload(item: &MediaBoardItem, asset: &MediaAsset) -> serde_json::Value {
     serde_json::json!({
@@ -1698,6 +1779,7 @@ fn item_payload(item: &MediaBoardItem, asset: &MediaAsset) -> serde_json::Value 
         "createdAt": lc_domain::time::to_rfc3339_millis(item.created_at),
         "displayDurationSec": item.display_duration_sec,
         "displayScalePercent": item.display_scale_percent,
+        "startOffsetSec": item.start_offset_cs.map(start_offset_seconds_json),
         "media": {
             "id": asset.id.to_canonical(),
             "kind": asset.kind.as_wire_str(),
@@ -1904,6 +1986,7 @@ async fn load_board_page(
         "SELECT b.id, b.guild_id, b.media_asset_id, b.title, b.message, \
                 b.created_by_discord_user_id, b.created_by_name, b.created_at, b.created_by_member_id, \
                 b.artwork_asset_id, b.artwork_on_overlay, b.display_duration_sec, b.display_scale_percent, \
+                b.start_offset_cs, \
                 a.id AS asset_id, a.source_hash AS asset_source_hash, a.source_url AS asset_source_url, \
                 a.source_title AS asset_source_title, a.kind AS asset_kind, a.mime AS asset_mime, \
                 a.duration_sec AS asset_duration_sec, a.width AS asset_width, a.height AS asset_height, \
@@ -1986,6 +2069,7 @@ async fn load_board_page(
             artwork_on_overlay: artwork_on_overlay != 0,
             display_duration_sec: raw.try_get("display_duration_sec")?,
             display_scale_percent: raw.try_get("display_scale_percent")?,
+            start_offset_cs: raw.try_get("start_offset_cs")?,
         };
         rows.push(BoardRow {
             item,
@@ -2544,6 +2628,7 @@ mod tests {
             artwork_on_overlay: false,
             display_duration_sec: None,
             display_scale_percent: None,
+            start_offset_cs: None,
         };
         db.media_board()
             .create(&item)

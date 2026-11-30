@@ -96,6 +96,7 @@ pub fn sample_job(guild_id: &GuildId, now: UtcDateTime) -> PlaybackJob {
         source: JobSource::Board,
         status: JobStatus::Pending,
         resume_offset_sec: 0,
+        start_offset_cs: None,
         last_playback_state_at: None,
         submission_date: now,
         execution_date: now,
@@ -124,6 +125,7 @@ pub fn sample_board_item(
         artwork_on_overlay: false,
         display_duration_sec: None,
         display_scale_percent: None,
+        start_offset_cs: None,
     }
 }
 

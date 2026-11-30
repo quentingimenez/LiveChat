@@ -46,6 +46,7 @@ struct MediaBoardItemRow {
     artwork_on_overlay: i64,
     display_duration_sec: Option<i64>,
     display_scale_percent: Option<i64>,
+    start_offset_cs: Option<i64>,
 }
 
 impl MediaBoardItemRow {
@@ -73,6 +74,7 @@ impl MediaBoardItemRow {
             artwork_on_overlay: from_bool(self.artwork_on_overlay),
             display_duration_sec: self.display_duration_sec,
             display_scale_percent: self.display_scale_percent,
+            start_offset_cs: self.start_offset_cs,
         })
     }
 }
@@ -90,6 +92,8 @@ pub struct BoardItemEdit<'a> {
     pub display_duration_sec: Option<Option<i64>>,
     /// New display scale: `None` keeps it, `Some(None)` clears it.
     pub display_scale_percent: Option<Option<i64>>,
+    /// New start offset: `None` keeps it, `Some(None)` clears it.
+    pub start_offset_cs: Option<Option<i64>>,
 }
 
 /// Repository du board média.
@@ -132,9 +136,9 @@ impl MediaBoardRepository {
                 id, guild_id, media_asset_id, title, message, \
                 created_by_discord_user_id, created_by_name, created_at, \
                 artwork_asset_id, artwork_on_overlay, display_duration_sec, \
-                display_scale_percent \
+                display_scale_percent, start_offset_cs \
              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, \
-                COALESCE(?, (SELECT cover_asset_id FROM media_assets WHERE id = ? AND kind = 'AUDIO')), ?, ?, ?)",
+                COALESCE(?, (SELECT cover_asset_id FROM media_assets WHERE id = ? AND kind = 'AUDIO')), ?, ?, ?, ?)",
         )
         .bind(item.id.to_canonical())
         .bind(item.guild_id.as_str())
@@ -149,6 +153,7 @@ impl MediaBoardRepository {
         .bind(to_bool(item.artwork_on_overlay))
         .bind(item.display_duration_sec)
         .bind(item.display_scale_percent)
+        .bind(item.start_offset_cs)
         .execute(&mut *connection)
         .await
         .map_err(|error| {
@@ -205,9 +210,9 @@ impl MediaBoardRepository {
 
     /// Applies a board item edit in one statement, so either every field is
     /// written or none is. `title` and `message` are always replaced (`None`
-    /// clears them); `artwork_on_overlay`, `display_duration_sec` and
-    /// `display_scale_percent` are kept when `None`. Returns `false` if the
-    /// item does not exist.
+    /// clears them); `artwork_on_overlay`, `display_duration_sec`,
+    /// `display_scale_percent` and `start_offset_cs` are kept when `None`.
+    /// Returns `false` if the item does not exist.
     pub async fn update(&self, id: MediaBoardItemId, edit: &BoardItemEdit<'_>) -> DbResult<bool> {
         let (set_duration, duration) = match edit.display_duration_sec {
             Some(seconds) => (true, seconds),
@@ -217,8 +222,17 @@ impl MediaBoardRepository {
             Some(percent) => (true, percent),
             None => (false, None),
         };
+        let (set_offset, offset) = match edit.start_offset_cs {
+            Some(seconds) => (true, seconds),
+            None => (false, None),
+        };
         let result = sqlx::query(
-            "UPDATE media_board_items SET title = ?, message = ?,              artwork_on_overlay = COALESCE(?, artwork_on_overlay),              display_duration_sec = CASE WHEN ? THEN ? ELSE display_duration_sec END,              display_scale_percent = CASE WHEN ? THEN ? ELSE display_scale_percent END              WHERE id = ?",
+            "UPDATE media_board_items SET title = ?, message = ?, \
+                artwork_on_overlay = COALESCE(?, artwork_on_overlay), \
+                display_duration_sec = CASE WHEN ? THEN ? ELSE display_duration_sec END, \
+                display_scale_percent = CASE WHEN ? THEN ? ELSE display_scale_percent END, \
+                start_offset_cs = CASE WHEN ? THEN ? ELSE start_offset_cs END \
+              WHERE id = ?",
         )
         .bind(edit.title)
         .bind(edit.message)
@@ -227,6 +241,8 @@ impl MediaBoardRepository {
         .bind(duration)
         .bind(set_scale)
         .bind(scale)
+        .bind(set_offset)
+        .bind(offset)
         .bind(id.to_canonical())
         .execute(&self.pool)
         .await?;
@@ -262,6 +278,21 @@ impl MediaBoardRepository {
                 .bind(id.to_canonical())
                 .execute(&self.pool)
                 .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Sets (or clears with `None`) the start offset of an item, in seconds.
+    /// Returns `false` if the item does not exist.
+    pub async fn set_start_offset(
+        &self,
+        id: MediaBoardItemId,
+        seconds: Option<i64>,
+    ) -> DbResult<bool> {
+        let result = sqlx::query("UPDATE media_board_items SET start_offset_cs = ? WHERE id = ?")
+            .bind(seconds)
+            .bind(id.to_canonical())
+            .execute(&self.pool)
+            .await?;
         Ok(result.rows_affected() > 0)
     }
 

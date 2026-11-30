@@ -179,6 +179,7 @@ pub async fn say(
         author_name: author_name.as_deref(),
         author_image: author_image.as_deref(),
         duration_sec: None,
+        start_offset_cs: None,
         source: JobSource::Overlay,
         source_label: Some("speech"),
     };

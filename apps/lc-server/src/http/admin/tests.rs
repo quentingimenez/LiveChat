@@ -704,6 +704,7 @@ pub(super) fn board_item(guild_id: &GuildId, media_asset_id: MediaAssetId) -> Me
         artwork_on_overlay: false,
         display_duration_sec: None,
         display_scale_percent: None,
+        start_offset_cs: None,
     }
 }
 
@@ -721,6 +722,7 @@ pub(super) fn playback_job(guild_id: &GuildId, status: JobStatus) -> PlaybackJob
         source: lc_domain::enums::JobSource::Board,
         status,
         resume_offset_sec: 0,
+        start_offset_cs: None,
         last_playback_state_at: None,
         submission_date: now,
         execution_date: now,

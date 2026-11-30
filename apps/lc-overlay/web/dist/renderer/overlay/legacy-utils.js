@@ -19,8 +19,15 @@ export function createOverlayLegacyUtils() {
         if (typeof value !== 'number' || !Number.isFinite(value)) {
             return null;
         }
-        const normalized = Math.floor(value);
+        const normalized = Math.round(value * 100) / 100;
         return normalized > 0 ? normalized : null;
+    }
+    function parseStartOffsetValue(value) {
+        if (typeof value !== 'string' || !/^\d+(?:\.\d+)?$/.test(value)) {
+            return null;
+        }
+        const parsed = Math.round(Number.parseFloat(value) * 100) / 100;
+        return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
     }
     function parseStartOffsetFromMediaUrl(rawUrl) {
         if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
@@ -28,28 +35,20 @@ export function createOverlayLegacyUtils() {
         }
         try {
             const parsed = new URL(rawUrl);
-            const queryValue = parsed.searchParams.get('startOffsetSec');
-            if (queryValue && /^\d+$/.test(queryValue)) {
-                const parsedQueryValue = Number.parseInt(queryValue, 10);
-                if (Number.isFinite(parsedQueryValue) && parsedQueryValue > 0) {
-                    return parsedQueryValue;
-                }
+            const queryValue = parseStartOffsetValue(parsed.searchParams.get('startOffsetSec'));
+            if (queryValue !== null) {
+                return queryValue;
             }
             const hash = parsed.hash.replace(/^#/, '').trim().toLowerCase();
             if (!hash) {
                 return null;
             }
-            if (/^\d+$/.test(hash)) {
-                const parsedHashValue = Number.parseInt(hash, 10);
-                return Number.isFinite(parsedHashValue) && parsedHashValue > 0 ? parsedHashValue : null;
+            const directHashValue = parseStartOffsetValue(hash);
+            if (directHashValue !== null) {
+                return directHashValue;
             }
             const hashParams = new URLSearchParams(hash);
-            const hashTValue = hashParams.get('t') || hashParams.get('start');
-            if (hashTValue && /^\d+$/.test(hashTValue)) {
-                const parsedHashTValue = Number.parseInt(hashTValue, 10);
-                return Number.isFinite(parsedHashTValue) && parsedHashTValue > 0 ? parsedHashTValue : null;
-            }
-            return null;
+            return parseStartOffsetValue(hashParams.get('t') || hashParams.get('start'));
         }
         catch {
             return null;
@@ -57,6 +56,13 @@ export function createOverlayLegacyUtils() {
     }
     function resolveStartOffsetSec(mediaPayload) {
         const payload = typeof mediaPayload === 'object' && mediaPayload !== null ? mediaPayload : {};
+        const centiseconds = payload.startOffsetCs;
+        if (typeof centiseconds === 'number' && Number.isFinite(centiseconds)) {
+            const precise = Math.round(centiseconds) / 100;
+            if (precise > 0) {
+                return precise;
+            }
+        }
         const directOffset = getStartOffsetSec(payload.startOffsetSec);
         if (directOffset !== null) {
             return directOffset;

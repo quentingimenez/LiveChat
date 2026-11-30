@@ -1275,6 +1275,18 @@ async fn handle_client_message(
                     .filter(|duration| *duration > 0)
                     .unwrap_or(0)
             };
+            // The board stores the offset chosen for this item; it only applies
+            // to audio/video. The job keeps the full media duration: dispatch
+            // subtracts the offset to get what is actually played, and the
+            // overlay seeks to it. The media itself is never trimmed.
+            let is_seekable = matches!(media.kind, MediaKind::Audio | MediaKind::Video);
+            // The precise centisecond offset drives the payload seek; the
+            // integer second offset stays the scheduling offset.
+            let start_offset_cs = is_seekable
+                .then_some(item.start_offset_cs)
+                .flatten()
+                .map(|cs| cs.max(0));
+            let resume_offset_sec = start_offset_cs.map(|cs| cs / 100).unwrap_or(0);
             let job = PlaybackJob {
                 id: PlaybackJobId::new_v4(),
                 guild_id: context.guild_id.clone(),
@@ -1286,7 +1298,8 @@ async fn handle_client_message(
                 duration_sec,
                 source: JobSource::Board,
                 status: JobStatus::Pending,
-                resume_offset_sec: 0,
+                resume_offset_sec,
+                start_offset_cs,
                 last_playback_state_at: None,
                 submission_date: now,
                 execution_date: now,

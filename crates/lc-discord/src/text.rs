@@ -4,7 +4,10 @@
 //! - `start_case` : équivalent de `lodash.startCase` utilisé par `/alive` ;
 //! - `to_optional_text` : équivalent de `toNonEmptyString(..).slice(0, max)` ;
 //! - `youtube_start_offset_sec` : équivalent de `extractMediaStartOffsetSec`
-//!   (seules les URLs YouTube sont prises en charge, comme le legacy).
+//!   (seules les URLs YouTube sont prises en charge, comme le legacy) ;
+//! - `media_start_offset_cs` : offset de départ générique (`t`, `start`,
+//!   `startTime`, `time_continue`, `time`), en centièmes, pour les URLs de
+//!   tous les médias.
 
 /// Décompose une chaîne en mots comme `lodash.words` (approximation fidèle
 /// pour les identifiants Discord usuels : séparateurs non alphanumériques,
@@ -268,12 +271,141 @@ fn offset_from_pairs<'a>(pairs: impl Iterator<Item = &'a str>) -> Option<i64> {
     None
 }
 
+/// Parse un offset « lisible » en centièmes : `90`, `90s`, `1h2m3s`, `1:30`,
+/// `1:02:03`, avec une partie décimale optionnelle (`12.5`, `1:02.5`,
+/// `1m2.5s`). Retourne `None` si la valeur est invalide ou nulle.
+pub fn parse_start_offset_cs(raw: &str) -> Option<i64> {
+    let value = raw.trim().replace(',', ".");
+    if value.is_empty() {
+        return None;
+    }
+    let seconds = if value.contains(':') {
+        parse_clock_offset_seconds(&value)?
+    } else if value.chars().any(|ch| ch.is_ascii_alphabetic()) {
+        parse_duration_offset_seconds(&value)?
+    } else {
+        parse_seconds(&value)?
+    };
+    let centiseconds = (seconds * 100.0).round();
+    if centiseconds.is_finite() && centiseconds > 0.0 {
+        Some(centiseconds as i64)
+    } else {
+        None
+    }
+}
+
+fn parse_seconds(value: &str) -> Option<f64> {
+    let seconds: f64 = value.parse().ok()?;
+    (seconds.is_finite() && seconds >= 0.0).then_some(seconds)
+}
+
+fn parse_clock_offset_seconds(value: &str) -> Option<f64> {
+    let parts: Vec<&str> = value.split(':').collect();
+    match parts.as_slice() {
+        [minutes, seconds] => {
+            let minutes = parse_seconds(minutes)?;
+            let seconds = parse_seconds(seconds)?;
+            Some(minutes * 60.0 + seconds)
+        }
+        [hours, minutes, seconds] => {
+            let hours = parse_seconds(hours)?;
+            let minutes = parse_seconds(minutes)?;
+            let seconds = parse_seconds(seconds)?;
+            Some(hours * 3_600.0 + minutes * 60.0 + seconds)
+        }
+        _ => None,
+    }
+}
+
+fn parse_duration_offset_seconds(value: &str) -> Option<f64> {
+    let mut rest = value;
+    let mut total = 0.0;
+    let mut has_unit = false;
+    while !rest.is_empty() {
+        let number_end = rest
+            .find(|ch: char| !ch.is_ascii_digit() && ch != '.')
+            .unwrap_or(rest.len());
+        if number_end == 0 {
+            return None;
+        }
+        let amount = parse_seconds(&rest[..number_end])?;
+        rest = &rest[number_end..];
+        if rest.is_empty() {
+            // « 2m30 » : le dernier nombre est en secondes implicites.
+            total += amount;
+            break;
+        }
+        let unit = rest.chars().next()?;
+        let multiplier = match unit.to_ascii_lowercase() {
+            'h' => 3_600.0,
+            'm' => 60.0,
+            's' => 1.0,
+            _ => return None,
+        };
+        total += amount * multiplier;
+        has_unit = true;
+        rest = &rest[unit.len_utf8()..];
+    }
+    has_unit.then_some(total)
+}
+
+/// Offset de départ générique d'une URL de média, en centièmes.
+///
+/// Reconnaît les paramètres `t`, `start`, `startTime`, `time_continue` et
+/// `time` dans la query string et le fragment, pour tous les hôtes (YouTube,
+/// Vimeo, SoundCloud, MP4 direct…). Les formats `90`, `90s`, `1h2m3s`,
+/// `1:30` et les décimales sont acceptés.
+pub fn media_start_offset_cs(url: Option<&str>, media: Option<&str>) -> Option<i64> {
+    [media, url]
+        .into_iter()
+        .flatten()
+        .find_map(parse_media_offset_cs)
+}
+
+fn parse_media_offset_cs(source: &str) -> Option<i64> {
+    let source = source.trim();
+    if source.is_empty() {
+        return None;
+    }
+    let mut offset = None;
+    if let Some((_, query)) = source.split_once('?') {
+        let query = query.split('#').next().unwrap_or(query);
+        offset = offset_from_pairs_cs(query.split('&'));
+    }
+    if offset.is_some() {
+        return offset;
+    }
+    if let Some((_, fragment)) = source.split_once('#') {
+        offset = offset_from_pairs_cs(fragment.split('&'));
+    }
+    offset
+}
+
+fn offset_from_pairs_cs<'a>(pairs: impl Iterator<Item = &'a str>) -> Option<i64> {
+    for pair in pairs {
+        let Some((key, value)) = pair.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        if !matches!(
+            key.to_ascii_lowercase().as_str(),
+            "t" | "start" | "starttime" | "time_continue" | "time"
+        ) {
+            continue;
+        }
+        if let Some(offset) = parse_start_offset_cs(value) {
+            return Some(offset);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::{
-        normalize_whitespace, parse_start_offset, start_case, to_optional_text,
-        youtube_start_offset_sec,
+        media_start_offset_cs, normalize_whitespace, parse_start_offset, start_case,
+        to_optional_text, youtube_start_offset_sec,
     };
 
     #[test]
@@ -323,6 +455,57 @@ mod tests {
         assert_eq!(parse_start_offset("abc"), None);
         assert_eq!(parse_start_offset("1h2x"), None);
         assert_eq!(parse_start_offset("  "), None);
+    }
+
+    #[test]
+    fn offsets_media_url() {
+        assert_eq!(
+            media_start_offset_cs(Some("https://youtu.be/_Bmg1f_cS2Y?t=27"), None),
+            Some(2_700)
+        );
+        assert_eq!(
+            media_start_offset_cs(Some("https://www.youtube.com/watch?v=abc&t=90"), None),
+            Some(9_000)
+        );
+        assert_eq!(
+            media_start_offset_cs(Some("https://www.youtube.com/watch?v=abc#t=1:02.5"), None),
+            Some(6_250)
+        );
+        assert_eq!(
+            media_start_offset_cs(Some("https://vimeo.com/123#t=1m30s"), None),
+            Some(9_000)
+        );
+        assert_eq!(
+            media_start_offset_cs(None, Some("https://cdn.example/video.mp4?start=12.5")),
+            Some(1_250)
+        );
+        assert_eq!(
+            media_start_offset_cs(Some("https://example.com/watch?startTime=2m"), None),
+            Some(12_000)
+        );
+        assert_eq!(
+            media_start_offset_cs(Some("https://example.com/watch?time_continue=3"), None),
+            Some(300)
+        );
+        assert_eq!(
+            media_start_offset_cs(
+                Some("https://example.test/video.mp4?t=5"),
+                Some("https://cdn.example/video.mp4")
+            ),
+            Some(500)
+        );
+        assert_eq!(
+            media_start_offset_cs(Some("https://youtu.be/abc?t=abc"), None),
+            None
+        );
+        assert_eq!(
+            media_start_offset_cs(Some("https://youtu.be/abc?t=0"), None),
+            None
+        );
+        assert_eq!(
+            media_start_offset_cs(Some("https://youtu.be/abc"), None),
+            None
+        );
     }
 
     #[test]

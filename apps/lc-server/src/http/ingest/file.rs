@@ -180,6 +180,7 @@ pub async fn upload(
         author_name,
         author_image,
         duration_sec,
+        offset_cs: None,
         save_to_board,
     };
     task::accept(&state, media_service, task)

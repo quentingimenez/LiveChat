@@ -20,7 +20,7 @@ use lc_domain::{
 };
 use lc_playback::{PlaybackConfig, PlaybackEngine, PlaybackSink};
 use lc_protocol::{
-    close_code, close_reason, CurrentJobPayload, DeviceSettingsStatePayload,
+    close_code, close_reason, format_offset_seconds, CurrentJobPayload, DeviceSettingsStatePayload,
     MediaKind as ProtocolMediaKind, MediaPayload, PeerInfo, PeersPayload, PlayPayload,
     ServerEnvelope, ServerMessage, SessionMode, SettingsPayload, StopPayload, StopReason,
 };
@@ -1402,16 +1402,24 @@ pub(crate) fn signed_play_payload(
         config.api_url.as_str().trim_end_matches('/'),
         media.asset_id,
     );
-    if let Some(start_offset_sec) = media.start_offset_sec {
-        let seekable = matches!(
-            media.kind,
-            ProtocolMediaKind::Audio | ProtocolMediaKind::Video
-        );
-        if start_offset_sec > 0 && seekable {
-            url.push_str(&format!(
-                "&startOffsetSec={start_offset_sec}#t={start_offset_sec}"
-            ));
-        }
+    let seekable = matches!(
+        media.kind,
+        ProtocolMediaKind::Audio | ProtocolMediaKind::Video
+    );
+    let start_offset_cs = media
+        .start_offset_cs
+        .filter(|centiseconds| *centiseconds > 0);
+    let start_offset = start_offset_cs
+        .map(|centiseconds| centiseconds as f64 / 100.0)
+        .or_else(|| {
+            media
+                .start_offset_sec
+                .filter(|seconds| *seconds > 0)
+                .map(|seconds| seconds as f64)
+        });
+    if let (true, Some(offset)) = (seekable, start_offset) {
+        let offset = format_offset_seconds(offset);
+        url.push_str(&format!("&startOffsetSec={offset}#t={offset}"));
     }
     // The picture of an audio shares the media's expiry.
     let artwork_url = media.artwork_asset_id.as_deref().and_then(|artwork_id| {

@@ -242,7 +242,10 @@ d'offset, sinon payload riche), ingestion, puis création du job avec :
 - durée : durée explicite > durée du média (sauf image) > défaut guilde >
   `DEFAULT_DURATION`, puis clamp `maxMediaTime` de la guilde, minimum 1 s ;
 - offset : `startOffsetSec` retiré de la durée restante et reporté dans
-  `resumeOffsetSec`.
+  `resumeOffsetSec`. À l'ajout au board, l'offset de l'URL (`?t=27`,
+  `#t=1m30s`, `?start=12.5`, …) est aussi enregistré sur l'item
+  (`start_offset_cs`, audio/vidéo uniquement) ; un item déjà épinglé n'est
+  jamais écrasé.
 
 Les erreurs d'ingestion/lecture sont rendues comme messages média localisés
 (rouge).

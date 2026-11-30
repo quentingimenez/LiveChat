@@ -179,6 +179,10 @@
   // the dialog can prove that re-importing its URL is not a duplicate.
   const withEdited = new URLSearchParams(location.search).has('edited');
   const REAL_MEDIA = { 0: 'sample.mp4', 1: 'media-1.jpg', 2: 'sample.mp3', 3: 'seg-3.mp4', 4: 'media-4.jpg', 5: 'seg-5.mp4', 6: 'seg-6.mp4', 8: 'media-8.jpg' };
+  // Actual durations of the fixture files (ffprobe). The driver cards and the
+  // detail player read this value, so a wrong duration makes the offset bound
+  // and the progress bar disagree with the media being played.
+  const REAL_DURATION = { 0: 6, 2: 8, 3: 1.47, 5: 1.47, 6: 1.53 };
   const titles = ['Chat qui tombe', 'Bruh', 'Vine boom', 'Directed by Robert B. Weide', 'Stonks', 'Ah shit, here we go again', null, 'Fanfare de la victoire totale et définitive', 'Nope', 'Sad violin'];
   const kinds = ['video', 'image', 'audio', 'video', 'image', 'video', 'video', 'audio', 'image', 'audio'];
   const items = titles.map((title, index) => ({
@@ -194,7 +198,7 @@
     createdByMemberId: index % 2 ? 'm-lea' : 'm-111',
     canEdit: isAdmin || (!isGuest && index % 2 === 0),
     createdAt: new Date(Date.now() - index * 86400000).toISOString(),
-    media: { id: 'a' + index, kind: kinds[index], mime: 'x', durationSec: kinds[index] === 'image' ? null : 3 + index * 7, width: sizeOf(index)[0], height: sizeOf(index)[1], isVertical: sizeOf(index)[1] > sizeOf(index)[0], sizeBytes: 420000 * (index + 1), sourceUrl: index === 2 ? 'upload:vine-boom.mp3' : index === 3 ? 'https://youtu.be/x' + index : 'https://www.tiktok.com/@x/video/' + index, edited: withEdited && index === 3 },
+    media: { id: 'a' + index, kind: kinds[index], mime: 'x', durationSec: kinds[index] === 'image' ? null : REAL_DURATION[index] ?? 3 + index * 7, width: sizeOf(index)[0], height: sizeOf(index)[1], isVertical: sizeOf(index)[1] > sizeOf(index)[0], sizeBytes: 420000 * (index + 1), sourceUrl: index === 2 ? 'upload:vine-boom.mp3' : index === 3 ? 'https://youtu.be/x' + index : 'https://www.tiktok.com/@x/video/' + index, edited: withEdited && index === 3 },
     favorite: index === 1 || index === 7,
     // « Fanfare… » and « Vine boom » (audio) have an embedded cover.
     artwork: index === 7 || (realMedia && index === 2)
@@ -219,6 +223,7 @@
     artworkOnOverlay: false,
     displayDurationSec: null,
     displayScalePercent: null,
+    startOffsetSec: null,
   }));
 
   const queue = {
@@ -737,6 +742,21 @@
           }
           items[index].displayScalePercent = percent;
         }
+        if (payload.body && 'startOffsetSec' in payload.body) {
+          const seconds = payload.body.startOffsetSec;
+          const kind = items[index].media.kind;
+          const duration = items[index].media.durationSec;
+          const valid = seconds === null
+            || (typeof seconds === 'number'
+              && Number.isFinite(seconds)
+              && seconds >= 0
+              && (kind === 'audio' || kind === 'video')
+              && (typeof duration !== 'number' || seconds < duration));
+          if (!valid) {
+            return { ok: false, status: 400, body: { error: 'invalid_payload' } };
+          }
+          items[index].startOffsetSec = seconds === null ? null : Math.round(seconds * 100) / 100;
+        }
       }
       boardChanged(payload.guildId, method === 'DELETE' ? 'deleted' : 'updated', itemId);
       return ok(method === 'DELETE' ? { deleted: true } : { updated: true, item: items[index] });
@@ -1177,6 +1197,7 @@
       media: { id: 'a' + index, kind: ['video', 'image', 'audio'].includes(kind) ? kind : 'video', mime: source.contentType || 'x', durationSec: kind === 'image' ? null : 6, width: 1280, height: 720, isVertical: false, sizeBytes: source.received, sourceUrl: null, edited: false },
       displayDurationSec: null,
       displayScalePercent: null,
+      startOffsetSec: null,
     };
     items.unshift(item);
     return item;

@@ -374,6 +374,7 @@ mod tests {
             source: lc_domain::enums::JobSource::Board,
             status: JobStatus::Pending,
             resume_offset_sec: 0,
+            start_offset_cs: None,
             last_playback_state_at: None,
             submission_date: fixture.now,
             execution_date: fixture.now,

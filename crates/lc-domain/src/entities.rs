@@ -177,6 +177,12 @@ pub struct MediaBoardItem {
     /// natural size on the overlay. `None` is 100 %, today's behaviour.
     #[serde(default)]
     pub display_scale_percent: Option<i64>,
+    /// Start offset chosen for a video or audio item, in hundredths of a
+    /// second (centiseconds). `None` plays from the beginning; `0` is an
+    /// explicit start. The media itself is never trimmed: the offset only
+    /// applies when the item is sent to overlays.
+    #[serde(default)]
+    pub start_offset_cs: Option<i64>,
 }
 
 /// Shortest display time a member can choose for an image, in seconds.
@@ -229,6 +235,12 @@ pub struct PlaybackJob {
     pub status: JobStatus,
     /// Offset de départ en secondes (départ d'une URL YouTube, `!play`…).
     pub resume_offset_sec: i64,
+    /// Offset de départ précis en centièmes de seconde, quand la source en
+    /// fournit un (offset de board audio/vidéo). Il prime sur
+    /// `resume_offset_sec` pour le seek du payload ; `None` garde le
+    /// comportement en secondes entières.
+    #[serde(default)]
+    pub start_offset_cs: Option<i64>,
     /// Dernier `playback.state` reçu (`playing`/`paused`).
     #[serde(with = "ms_optional", default, skip_serializing_if = "Option::is_none")]
     pub last_playback_state_at: Option<UtcDateTime>,

@@ -42,6 +42,10 @@ pub struct JobSpec<'a> {
     pub author_image: Option<&'a str>,
     /// Durée explicite demandée par le client, en secondes.
     pub duration_sec: Option<i64>,
+    /// Offset de départ explicite en centièmes (URL source ou champ du board).
+    /// Prioritaire sur l'offset encodé dans le payload riche ; la durée du job
+    /// n'est pas raccourcie, le dispatch applique l'offset.
+    pub start_offset_cs: Option<i64>,
     /// Origine du job (board, ingestion, overlay, Discord).
     pub source: JobSource,
     /// Libellé du client d'ingestion (extension, iOS…), journalisé avec le
@@ -64,7 +68,14 @@ pub async fn create_for_ingest(
 
     // Offset encodé dans un payload riche `media` (route /ingest), uniquement
     // pour une vidéo/audio et sans reprise demandée.
-    let embedded_offset = if spec.media.is_some() && !is_image {
+    // Offset explicite (URL source ou board) : il pilote le dispatch, qui
+    // retire l'offset de la duree jouee. Sinon, offset historique encode dans
+    // un payload riche `media` (route /ingest), avec duree deja raccourcie.
+    let explicit_offset = spec
+        .start_offset_cs
+        .filter(|centiseconds| *centiseconds > 0)
+        .filter(|_| spec.media.is_some() && !is_image);
+    let embedded_offset = if spec.media.is_some() && !is_image && explicit_offset.is_none() {
         spec.text
             .and_then(lc_discord::rich_payload::media_start_offset_sec)
             .unwrap_or(0)
@@ -77,6 +88,10 @@ pub async fn create_for_ingest(
     if spec.media.is_some() && !is_image && embedded_offset > 0 {
         duration = (duration - embedded_offset).max(1);
     }
+
+    let resume_offset_sec = explicit_offset
+        .map(|centiseconds| centiseconds.div_euclid(100))
+        .unwrap_or(embedded_offset);
 
     let spec = &spec;
     let source = spec.source;
@@ -92,7 +107,8 @@ pub async fn create_for_ingest(
         duration_sec: duration,
         source,
         status: JobStatus::Pending,
-        resume_offset_sec: embedded_offset,
+        resume_offset_sec,
+        start_offset_cs: explicit_offset,
         last_playback_state_at: None,
         submission_date: now,
         execution_date: now,
@@ -262,6 +278,7 @@ mod tests {
                 author_name: Some("auteur"),
                 author_image: None,
                 duration_sec: None,
+                start_offset_cs: None,
                 source: JobSource::Board,
                 source_label: None,
             },
@@ -293,6 +310,7 @@ mod tests {
                 author_name: None,
                 author_image: None,
                 duration_sec: None,
+                start_offset_cs: None,
                 source: JobSource::Board,
                 source_label: None,
             },
@@ -331,6 +349,7 @@ mod tests {
                 author_name: None,
                 author_image: None,
                 duration_sec: explicit,
+                start_offset_cs: None,
                 source: JobSource::Board,
                 source_label: None,
             },
@@ -382,6 +401,7 @@ mod tests {
                 author_name: None,
                 author_image: None,
                 duration_sec: None,
+                start_offset_cs: None,
                 source: JobSource::Board,
                 source_label: None,
             },
@@ -470,6 +490,7 @@ mod tests {
                 author_name: None,
                 author_image: None,
                 duration_sec: None,
+                start_offset_cs: None,
                 source: JobSource::Board,
                 source_label: None,
             },
@@ -480,5 +501,61 @@ mod tests {
 
         assert_eq!(job.duration_sec, 15);
         assert_eq!(job.resume_offset_sec, 5);
+    }
+
+    #[tokio::test]
+    async fn explicit_offset_keeps_the_full_duration_and_centiseconds() {
+        let fixture = fixture().await;
+        insert_guild(&fixture, None, None).await;
+        let media = insert_media(&fixture, MediaKind::Video, Some(20)).await;
+
+        let job = create_for_ingest(
+            &fixture.db,
+            30,
+            JobSpec {
+                guild_id: fixture.guild_id.clone(),
+                media: Some(&media),
+                text: None,
+                show_text: false,
+                author_name: None,
+                author_image: None,
+                duration_sec: None,
+                start_offset_cs: Some(1_250),
+                source: JobSource::Ingest,
+                source_label: None,
+            },
+            fixture.now,
+        )
+        .await
+        .expect("job");
+
+        // The dispatcher subtracts the offset; the job keeps the media length.
+        assert_eq!(job.duration_sec, 20);
+        assert_eq!(job.resume_offset_sec, 12);
+        assert_eq!(job.start_offset_cs, Some(1_250));
+
+        let image = insert_media(&fixture, MediaKind::Image, None).await;
+        let image_job = create_for_ingest(
+            &fixture.db,
+            30,
+            JobSpec {
+                guild_id: fixture.guild_id.clone(),
+                media: Some(&image),
+                text: None,
+                show_text: false,
+                author_name: None,
+                author_image: None,
+                duration_sec: None,
+                start_offset_cs: Some(1_250),
+                source: JobSource::Ingest,
+                source_label: None,
+            },
+            fixture.now,
+        )
+        .await
+        .expect("job");
+
+        assert_eq!(image_job.start_offset_cs, None);
+        assert_eq!(image_job.resume_offset_sec, 0);
     }
 }

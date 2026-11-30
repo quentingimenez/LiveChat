@@ -62,6 +62,36 @@ pub async fn add_to_board(
     display_duration_sec: Option<i64>,
     now: UtcDateTime,
 ) -> MediaServiceResult<BoardAddResult> {
+    add_to_board_at(
+        db,
+        config,
+        guild_id,
+        asset,
+        title,
+        created_by_user_id,
+        created_by_name,
+        display_duration_sec,
+        None,
+        now,
+    )
+    .await
+}
+
+/// Same as [`add_to_board`], with a default start offset in centiseconds read
+/// from the source URL. Only audio/video items keep it.
+#[allow(clippy::too_many_arguments)]
+pub async fn add_to_board_at(
+    db: &Db,
+    config: &MediaConfig,
+    guild_id: &GuildId,
+    asset: &MediaAsset,
+    title: Option<&str>,
+    created_by_user_id: Option<&str>,
+    created_by_name: Option<&str>,
+    display_duration_sec: Option<i64>,
+    start_offset_cs: Option<i64>,
+    now: UtcDateTime,
+) -> MediaServiceResult<BoardAddResult> {
     let repository = db.media_board();
 
     if let Some(existing) = repository
@@ -96,6 +126,8 @@ pub async fn add_to_board(
         artwork_on_overlay: false,
         display_duration_sec: display_duration_sec.filter(|_| asset.kind == MediaKind::Image),
         display_scale_percent: None,
+        start_offset_cs: start_offset_cs
+            .filter(|centiseconds| *centiseconds > 0 && asset.kind != MediaKind::Image),
     };
 
     match repository.create(&item).await {
@@ -296,6 +328,72 @@ mod tests {
         .expect("second ajout");
         assert!(!second.created);
         assert_eq!(second.item.id, first.item.id);
+    }
+
+    #[tokio::test]
+    async fn add_to_board_at_stores_the_url_offset_for_video_only() {
+        let fixture = fixture(1_000).await;
+        let guild = GuildId::parse("123456789012345678").expect("guilde");
+        let video = insert_asset(&fixture, "hash-offset-video", 10).await;
+
+        let added = add_to_board_at(
+            &fixture.db,
+            &fixture.config,
+            &guild,
+            &video,
+            Some("Vidéo"),
+            None,
+            None,
+            None,
+            Some(2_700),
+            fixture.now,
+        )
+        .await
+        .expect("ajout");
+
+        assert_eq!(added.item.start_offset_cs, Some(2_700));
+
+        // Re-adding the same asset never overwrites the stored offset.
+        let again = add_to_board_at(
+            &fixture.db,
+            &fixture.config,
+            &guild,
+            &video,
+            None,
+            None,
+            None,
+            None,
+            Some(5_000),
+            fixture.now,
+        )
+        .await
+        .expect("second ajout");
+        assert!(!again.created);
+        assert_eq!(again.item.start_offset_cs, Some(2_700));
+
+        let image = insert_asset_titled(
+            &fixture,
+            "hash-offset-image",
+            10,
+            MediaKind::Image,
+            Some("Image"),
+        )
+        .await;
+        let image_item = add_to_board_at(
+            &fixture.db,
+            &fixture.config,
+            &guild,
+            &image,
+            None,
+            None,
+            None,
+            None,
+            Some(2_700),
+            fixture.now,
+        )
+        .await
+        .expect("ajout image");
+        assert_eq!(image_item.item.start_offset_cs, None);
     }
 
     #[tokio::test]

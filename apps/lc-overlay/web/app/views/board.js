@@ -41,6 +41,13 @@ import {
 import { detailActionIds, DOUBLE_CLICK_WINDOW, previewAllowed, previewMeta } from '../core/detail-actions.js';
 import { h, icon, prefersReducedMotion, registerIcons, resetOnDoubleClick } from '../core/dom.js';
 import { formatBoardUsage, formatDuration, INVALID_DURATION_MESSAGE, MAX_DISPLAY_DURATION_SEC, parseDisplayDuration, relativeDateLabel } from '../core/format.js';
+import {
+  formatStartOffset,
+  INVALID_START_OFFSET_MESSAGE,
+  parseStartOffset,
+  playerStartOffset,
+  START_OFFSET_TOO_LONG_MESSAGE,
+} from '../core/start-offset.js';
 import { DROP_VEIL_TEXT, dropTarget } from '../core/media-drop.js';
 import { pastedMediaFiles } from '../core/media-files.js';
 import { bindRangeFill } from '../core/range-fill.js';
@@ -1681,7 +1688,7 @@ function describeItem(id) {
     volume: mediaLevel(state.activeGuildId),
     label: itemTitle(item),
     previewBody: () => previewBody(item),
-    detailBody: () => detailBody(item),
+    detailBody: (player) => detailBody(item, player),
     // The top bar's tools: the favorite toggle, at the right of the window's
     // top bar (see describe(id).tools() in media-detail.js).
     tools: () => (canFavorite() ? favoriteTool(item) : null),
@@ -1798,6 +1805,9 @@ function detailActionNode(item, action) {
 // the inline title and caption: a refresh rebuilds the column through
 // detailBody and removes the field from the page.
 let displayDurationDraft = null;
+// Start offset being typed for an audio/video item; like the display-time
+// draft, it outlives a rebuild so a refresh while typing loses nothing.
+let startOffsetDraft = null;
 
 // The information column of the detail window: the media's own facts, its
 // inline title and caption, its shortcut, the display time and picture of what
@@ -1805,12 +1815,15 @@ let displayDurationDraft = null;
 // the actions are pinned in the column's footer, so a long column never hides
 // them. Every change applies at once, like the inline fields. A board refresh
 // rebuilds only this node.
-function detailBody(item) {
+function detailBody(item, player) {
   if (inlineEdit && inlineEdit.itemId !== item.id) {
     inlineEdit = null;
   }
   if (displayDurationDraft && displayDurationDraft.itemId !== item.id) {
     displayDurationDraft = null;
+  }
+  if (startOffsetDraft && startOffsetDraft.itemId !== item.id) {
+    startOffsetDraft = null;
   }
   const kindLabel = KIND_LABELS[item.media.kind] || item.media.kind;
   const duration = formatDuration(shownDuration(item));
@@ -1938,6 +1951,256 @@ function detailBody(item) {
       });
     }
     return input;
+  }
+
+  // Start offset of an audio/video. The board stores the value and every
+  // overlay starts there; the media itself is untouched. The field follows the
+  // player position, even once a value is stored: the stored value stays on
+  // screen next to it and replacing it requires a second, explicit
+  // confirmation — a moving reader must never rewrite a chosen offset.
+  function startOffsetField() {
+    const saved = item.startOffsetSec ?? null;
+    const duration = Number(item.media.durationSec);
+    const knownDuration = Number.isFinite(duration) && duration > 0;
+    const maxOffset = () => {
+      if (!knownDuration) {
+        return null;
+      }
+      // The reader can sit exactly on the end of the media; the last offset
+      // that still plays is one centisecond before it, like the server bound.
+      return Math.round(Math.max(0, duration - 0.01) * 100) / 100;
+    };
+    const live = () => {
+      if (!player) {
+        return 0;
+      }
+      const seconds = playerStartOffset(player.currentTime);
+      const max = maxOffset();
+      return max === null ? seconds : Math.min(seconds, max);
+    };
+    const draft = startOffsetDraft && startOffsetDraft.itemId === item.id ? startOffsetDraft : null;
+    // Always two decimals in the field: with a trailing zero omitted (1.4 vs
+    // 1.37) the right-aligned text shifts on almost every other paint.
+    const fixed = (value) => Number(value).toFixed(2);
+    const input = h('input', {
+      class: 'field start-offset',
+      type: 'number',
+      min: '0',
+      max: maxOffset() !== null ? String(maxOffset()) : undefined,
+      step: '0.01',
+      inputmode: 'decimal',
+      value: draft ? draft.value : player ? fixed(live()) : saved !== null ? fixed(saved) : '',
+      'aria-label': 'Offset de départ (s)',
+    });
+    // The stored departure stays written next to the live field: the arrow is
+    // the only thing that says how to read it, no sentence.
+    const stored = saved === null
+      ? null
+      : h('span', { class: 'hp-offset-stored', 'aria-label': `Départ enregistré : ${formatStartOffset(saved)}` }, formatStartOffset(saved));
+    const actions = h('span', { class: 'hp-offset-actions' });
+    let replaceButton = null;
+    let confirming = null;
+    let busy = false;
+
+    const storedLabel = () => formatStartOffset(saved);
+    const actionButton = (label, iconName, onClick, extra = {}) => h(
+      'button',
+      {
+        class: 'btn is-quiet icon-btn hp-offset-action',
+        type: 'button',
+        title: label,
+        'aria-label': label,
+        onClick,
+        ...extra,
+      },
+      icon(iconName),
+    );
+    const parse = () => {
+      const parsed = parseStartOffset(input.value, knownDuration ? duration : null);
+      if (!parsed.ok) {
+        notify(
+          parsed.reason === 'duration' ? START_OFFSET_TOO_LONG_MESSAGE : INVALID_START_OFFSET_MESSAGE,
+          true,
+        );
+        input.focus();
+        return null;
+      }
+      return parsed.value;
+    };
+    const save = async (value) => {
+      if (busy) {
+        return;
+      }
+      busy = true;
+      input.disabled = true;
+      const body = await run(() =>
+        api('PATCH', `/overlay/media-board/items/${encodeURIComponent(item.id)}`, { startOffsetSec: value }),
+      );
+      if (!body) {
+        input.disabled = false;
+        busy = false;
+        return;
+      }
+      item.startOffsetSec = body.item && 'startOffsetSec' in body.item ? body.item.startOffsetSec : value;
+      startOffsetDraft = null;
+      notify('Média modifié.');
+      // The field itself changes shape after a save (fixed ↔ follow), so the
+      // detail column is rebuilt from the item's new state.
+      syncDetail();
+      loadItems({ quiet: true });
+    };
+    // The candidate is what the field shows: the player position read at the
+    // click (precise to the centisecond), or what the user typed while the
+    // reader follow is paused.
+    const candidate = () => (startOffsetDraft ? parse() : player ? live() : parse());
+    const confirm = (value) => {
+      confirming = value;
+      // The reader keeps moving, but the candidate must stay readable while
+      // the user decides: freeze the field on the value being confirmed.
+      input.value = fixed(value);
+      renderActions();
+    };
+    const cancel = () => {
+      confirming = null;
+      startOffsetDraft = null;
+      input.value = player ? fixed(live()) : saved !== null ? fixed(saved) : '';
+      renderActions();
+      syncLive(true);
+    };
+
+    function renderActions() {
+      replaceButton = null;
+      actions.replaceChildren();
+      if (confirming !== null) {
+        actions.append(
+          actionButton(
+            `Confirmer le départ à ${formatStartOffset(confirming)}`,
+            'check',
+            () => save(confirming),
+          ),
+          actionButton('Annuler le remplacement', 'close', cancel),
+        );
+        return;
+      }
+      if (saved === null) {
+        actions.append(
+          actionButton('Enregistrer la position actuelle', 'check', () => {
+            const value = candidate();
+            if (value !== null) {
+              save(value);
+            }
+          }),
+        );
+        return;
+      }
+      replaceButton = actionButton('Remplacer par la position actuelle', 'refresh', () => {
+        const value = candidate();
+        if (value !== null) {
+          confirm(value);
+        }
+      }, { disabled: !player });
+      actions.append(
+        replaceButton,
+        actionButton('Effacer le départ enregistré', 'close', () => save(null)),
+      );
+    }
+
+    // The reader feeds the field at 30 fps: a stopwatch-like progression, fast
+    // enough to look continuous, with no fade or slide to restart every step.
+    const PAINT_MS = 33;
+    let lastPaint = 0;
+    const paint = (value) => {
+      const text = fixed(value);
+      if (input.value !== text) {
+        input.value = text;
+      }
+    };
+    // Live reader only: it never rebuilds the action buttons (an icon rebuild
+    // would swallow a click) and never writes the stored value.
+    const syncLive = (force = false) => {
+      if (!input.isConnected) {
+        stop();
+        return;
+      }
+      if (confirming === null && !startOffsetDraft && document.activeElement !== input) {
+        const value = live();
+        const now = performance.now();
+        // Media events pass their Event as `force`: a seek lands at once,
+        // while `timeupdate` (about 4 Hz) and the frame loop never outrun the
+        // 33 ms paint cadence.
+        const seek = force && force.type && force.type !== 'timeupdate';
+        if (seek || force === true || now - lastPaint >= PAINT_MS) {
+          paint(value);
+          lastPaint = now;
+        }
+      }
+      if (confirming === null && replaceButton) {
+        const next = startOffsetDraft
+          ? `Remplacer par la saisie (${input.value})`
+          : `Remplacer par la position actuelle (${formatStartOffset(live())})`;
+        replaceButton.title = next;
+        replaceButton.setAttribute('data-tip', next);
+        replaceButton.setAttribute('aria-label', next);
+      }
+    };
+    const events = ['timeupdate', 'seeking', 'seeked', 'loadedmetadata', 'durationchange'];
+    let frame = null;
+    const stop = () => {
+      if (frame !== null) {
+        cancelAnimationFrame(frame);
+        frame = null;
+      }
+      for (const event of events) {
+        if (player) {
+          player.removeEventListener(event, syncLive);
+        }
+      }
+    };
+    input.addEventListener('input', () => {
+      startOffsetDraft = { itemId: item.id, value: input.value };
+      if (confirming !== null) {
+        confirming = null;
+      }
+      renderActions();
+    });
+    input.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        startOffsetDraft = null;
+        confirming = null;
+        input.value = player ? fixed(live()) : saved !== null ? fixed(saved) : '';
+        renderActions();
+        syncLive(true);
+      } else if (event.key === 'Enter' && !event.isComposing) {
+        event.preventDefault();
+        if (saved === null) {
+          const value = candidate();
+          if (value !== null) {
+            save(value);
+          }
+        } else {
+          const value = candidate();
+          if (value !== null) {
+            confirm(value);
+          }
+        }
+      }
+    });
+    renderActions();
+    syncLive();
+    // Register once the initial sync ran: it prunes listeners of a field that
+    // was detached, and this node is not connected yet while it is built.
+    if (player) {
+      for (const event of events) {
+        player.addEventListener(event, syncLive);
+      }
+      const tick = () => {
+        syncLive();
+        frame = requestAnimationFrame(tick);
+      };
+      frame = requestAnimationFrame(tick);
+    }
+    return h('span', { class: 'hp-offset' }, input, stored, actions);
   }
 
   // Picture of an audio: preview or audio mark, the chosen picture is uploaded
@@ -2221,6 +2484,9 @@ function detailBody(item) {
   }
   if (isImage && item.canEdit) {
     fact('Durée d’affichage', displayDurationField());
+  }
+  if (!isImage && item.canEdit) {
+    fact('Départ', startOffsetField());
   }
 
   // The caption sent with the next trigger, in its own block above the pinned

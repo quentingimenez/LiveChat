@@ -161,8 +161,15 @@ Champs acceptés : `guildId`, `url`, `media`, `text`, `showText`, `forceRefresh`
 nombre fini > 0 (arrondi supérieur).
 
 `media` est prioritaire sur `url` (comme `pickSource` legacy). L'offset de départ
-YouTube est extrait via `lc_discord::text::youtube_start_offset_sec` puis encodé
-dans le texte du job par `lc_discord::rich_payload::build_media_text_payload`.
+porté par l'URL est extrait par `lc_discord::text::media_start_offset_cs`
+(query puis fragment, clés `t`, `start`, `startTime`, `time_continue`, `time`,
+formats `90`, `90s`, `1h2m3s`, `1:30`, `1:02.5`, tous hôtes). Pour YouTube, il
+reste aussi encodé dans le texte du job par
+`lc_discord::rich_payload::build_media_text_payload` ; l'offset explicite
+(`start_offset_cs`) est prioritaire et conserve la durée pleine du média, le
+dispatch retirant l'offset. `saveToBoard` écrit cet offset sur l'item de board
+(audio/vidéo uniquement, un item existant n'est jamais écrasé) ; sans
+`saveToBoard`, il est porté par le `PlaybackJob` de la lecture unique.
 `saveToBoard` ne crée **pas** de `PlaybackJob` (retour anticipé du legacy).
 
 **Auteur du job.** L'auteur n'est jamais choisi par le client : `/ingest` et

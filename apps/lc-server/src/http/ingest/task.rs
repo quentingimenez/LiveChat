@@ -82,6 +82,8 @@ pub(super) struct IngestTask {
     pub(super) author_image: Option<String>,
     /// Requested display duration in seconds.
     pub(super) duration_sec: Option<i64>,
+    /// Default start offset read from the source URL, in centiseconds.
+    pub(super) offset_cs: Option<i64>,
     /// Store the media on the board instead of creating a playback job.
     pub(super) save_to_board: bool,
 }
@@ -200,6 +202,7 @@ async fn process(
         author_name: &task.author_name,
         author_image: task.author_image.as_deref(),
         duration_sec: task.duration_sec,
+        offset_cs: task.offset_cs,
         save_to_board: task.save_to_board,
     };
     complete_ingest(state, db, &task.client, outcome, state.clock.now()).await

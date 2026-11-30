@@ -567,6 +567,8 @@ export interface MediaBoardItem {
   displayDurationSec: number | null;
   /* Scale chosen for an image item, in percent (null: natural size). */
   displayScalePercent: number | null;
+  /* Start offset chosen for a video or audio item, in seconds (null: start). */
+  startOffsetSec: number | null;
   media: MediaAssetSummary;
   /* Favorite of the caller; the console is not a member, so always false. */
   favorite: boolean;
@@ -689,6 +691,7 @@ export interface PatchMediaBoardItemRequest {
   message?: string | null;
   artworkOnOverlay?: boolean;
   displayScalePercent?: number | null;
+  startOffsetSec?: number | null;
 }
 
 export interface PatchMediaBoardItemResponse {
@@ -700,6 +703,7 @@ export interface PatchMediaBoardItemResponse {
     artworkOnOverlay: boolean;
     displayDurationSec: number | null;
     displayScalePercent: number | null;
+    startOffsetSec: number | null;
   };
 }
 

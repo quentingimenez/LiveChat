@@ -227,6 +227,8 @@ pub async fn submit(
         request.url.as_deref(),
         request.media.as_deref(),
     );
+    let offset_cs =
+        lc_discord::text::media_start_offset_cs(request.url.as_deref(), request.media.as_deref());
     let job_text =
         lc_discord::rich_payload::build_media_text_payload(request.text.as_deref(), offset);
     let job_show_text = request.show_text.unwrap_or(request.text.is_some());
@@ -252,6 +254,7 @@ pub async fn submit(
             author_name: job_author_name,
             author_image: job_author_image,
             duration_sec: request.duration_sec,
+            offset_cs,
             save_to_board: request.save_to_board,
         };
         return task::accept(&state, media_service, task);
@@ -270,6 +273,7 @@ pub async fn submit(
         author_name: job_author_name.as_str(),
         author_image: job_author_image.as_deref(),
         duration_sec: request.duration_sec,
+        offset_cs: None,
         save_to_board: false,
     };
     match complete_ingest(&state, db, &client, outcome, now).await {
@@ -314,6 +318,8 @@ pub(super) struct IngestOutcome<'a> {
     pub(super) author_image: Option<&'a str>,
     /// Requested display duration in seconds.
     pub(super) duration_sec: Option<i64>,
+    /// Default start offset read from the source URL, in centiseconds.
+    pub(super) offset_cs: Option<i64>,
     /// Store the media on the board instead of creating a playback job.
     pub(super) save_to_board: bool,
 }
@@ -361,7 +367,7 @@ pub(super) async fn complete_ingest(
         // The item keeps the media's own title (falling back to the asset's
         // source title): the text sent with the media belongs to that play
         // only and is never stored on the board.
-        let result = board::add_to_board(
+        let result = board::add_to_board_at(
             db,
             media_service.config(),
             &guild_id,
@@ -370,6 +376,7 @@ pub(super) async fn complete_ingest(
             Some(client.created_by_discord_user_id.as_str()),
             Some(outcome.author_name),
             outcome.duration_sec,
+            outcome.offset_cs,
             now,
         )
         .await?;
@@ -397,6 +404,7 @@ pub(super) async fn complete_ingest(
         author_name: Some(outcome.author_name),
         author_image: outcome.author_image,
         duration_sec: outcome.duration_sec,
+        start_offset_cs: outcome.offset_cs,
         source: JobSource::Ingest,
         source_label: Some(client.label.as_str()),
     };
@@ -709,6 +717,88 @@ mod tests {
             created_at: now,
         };
         fixture.db.media_assets().insert(&asset).await.unwrap();
+    }
+
+    /// Puts a ready video in the media cache for `url`, so `/ingest` reuses it
+    /// without any download.
+    async fn insert_cached_video(fixture: &Fixture, url: &str) {
+        use lc_domain::{MediaAsset, MediaKind, MediaStatus};
+        let path = fixture._dir.path().join("cached.mp4");
+        tokio::fs::write(&path, b"mp4-body").await.unwrap();
+        let now = UtcDateTime::now();
+        let canonical = lc_media::source::canonicalize_source_url(url);
+        let asset = MediaAsset {
+            id: lc_domain::ids::MediaAssetId::new_v4(),
+            source_hash: lc_media::source::source_hash(&canonical),
+            source_url: url.to_owned(),
+            source_title: None,
+            kind: MediaKind::Video,
+            mime: "video/mp4".to_owned(),
+            duration_sec: Some(30),
+            width: Some(10),
+            height: Some(10),
+            is_vertical: false,
+            storage_path: path.to_string_lossy().into_owned(),
+            size_bytes: 8,
+            status: MediaStatus::Ready,
+            error: None,
+            last_accessed_at: now,
+            expires_at: now + Duration::days(1),
+            created_at: now,
+        };
+        fixture.db.media_assets().insert(&asset).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn save_to_board_stores_the_url_start_offset() {
+        let fixture = fixture().await;
+        insert_client(&fixture.db).await;
+        let url = "https://93.184.215.14/cached-video.mp4?start=12.5";
+        insert_cached_video(&fixture, url).await;
+        let (status, body) = post(
+            fixture.app.clone(),
+            Some(TOKEN),
+            json!({ "url": url, "saveToBoard": true }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let done = wait_ingestion(&fixture.app, TOKEN, &body).await;
+        assert_eq!(done["status"], "ready", "{done}");
+
+        let guild = GuildId::parse(GUILD).unwrap();
+        let items = fixture
+            .db
+            .media_board()
+            .list_by_guild(&guild)
+            .await
+            .unwrap();
+        assert_eq!(items.len(), 1, "{body}");
+        assert_eq!(items[0].start_offset_cs, Some(1_250));
+    }
+
+    #[tokio::test]
+    async fn ingest_job_starts_at_the_url_offset() {
+        let fixture = fixture().await;
+        insert_client(&fixture.db).await;
+        let url = "https://93.184.215.14/cached-play.mp4?start=12.5";
+        insert_cached_video(&fixture, url).await;
+        let (status, body) = post(fixture.app.clone(), Some(TOKEN), json!({ "url": url })).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let done = wait_ingestion(&fixture.app, TOKEN, &body).await;
+        assert_eq!(done["status"], "ready", "{done}");
+
+        let job_id = lc_domain::ids::PlaybackJobId::parse(done["jobId"].as_str().expect("jobId"))
+            .expect("job id");
+        let job = fixture
+            .db
+            .playback_jobs()
+            .get(job_id)
+            .await
+            .unwrap()
+            .expect("job");
+        assert_eq!(job.start_offset_cs, Some(1_250));
+        assert_eq!(job.resume_offset_sec, 12);
+        assert_eq!(job.duration_sec, 30);
     }
 
     #[tokio::test]

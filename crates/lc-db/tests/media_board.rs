@@ -190,6 +190,52 @@ async fn display_scale_check_rejects_out_of_range() {
 }
 
 #[tokio::test]
+async fn start_offset_round_trips() {
+    let (db, _dir) = common::temp_db().await;
+    let now = common::now();
+    let guild = common::guild("123456789012345678");
+    let asset = common::sample_asset("media-asset", now);
+    db.media_assets().insert(&asset).await.unwrap();
+    let repo = db.media_board();
+    let mut item = common::sample_board_item(&guild, asset.id, now);
+    item.start_offset_cs = Some(1234);
+    repo.create(&item).await.unwrap();
+    assert_eq!(
+        repo.get(item.id).await.unwrap().unwrap().start_offset_cs,
+        Some(1234)
+    );
+
+    // Zero is a real offset ("start at the beginning"), not an absent value.
+    assert!(repo.set_start_offset(item.id, Some(0)).await.unwrap());
+    assert_eq!(
+        repo.get(item.id).await.unwrap().unwrap().start_offset_cs,
+        Some(0)
+    );
+    assert!(repo.set_start_offset(item.id, None).await.unwrap());
+    assert_eq!(
+        repo.get(item.id).await.unwrap().unwrap().start_offset_cs,
+        None
+    );
+    assert!(!repo
+        .set_start_offset(MediaBoardItemId::new_v4(), Some(100))
+        .await
+        .unwrap());
+}
+
+#[tokio::test]
+async fn start_offset_check_rejects_negative() {
+    let (db, _dir) = common::temp_db().await;
+    let now = common::now();
+    let guild = common::guild("123456789012345678");
+    let asset = common::sample_asset("media-asset", now);
+    db.media_assets().insert(&asset).await.unwrap();
+    let repo = db.media_board();
+    let item = common::sample_board_item(&guild, asset.id, now);
+    repo.create(&item).await.unwrap();
+    assert!(repo.set_start_offset(item.id, Some(-1)).await.is_err());
+}
+
+#[tokio::test]
 async fn update_applies_every_field_or_none() {
     let (db, _dir) = common::temp_db().await;
     let now = common::now();
@@ -206,6 +252,7 @@ async fn update_applies_every_field_or_none() {
         artwork_on_overlay: Some(true),
         display_duration_sec: Some(Some(8)),
         display_scale_percent: Some(Some(250)),
+        start_offset_cs: Some(Some(1234)),
     };
     assert!(repo.update(item.id, &edit).await.unwrap());
     let saved = repo.get(item.id).await.unwrap().unwrap();
@@ -214,6 +261,7 @@ async fn update_applies_every_field_or_none() {
     assert!(saved.artwork_on_overlay);
     assert_eq!(saved.display_duration_sec, Some(8));
     assert_eq!(saved.display_scale_percent, Some(250));
+    assert_eq!(saved.start_offset_cs, Some(1234));
 
     // Absent fields are kept.
     let keep = BoardItemEdit {
@@ -222,6 +270,7 @@ async fn update_applies_every_field_or_none() {
         artwork_on_overlay: None,
         display_duration_sec: None,
         display_scale_percent: None,
+        start_offset_cs: None,
     };
     assert!(repo.update(item.id, &keep).await.unwrap());
     let saved = repo.get(item.id).await.unwrap().unwrap();
@@ -230,6 +279,7 @@ async fn update_applies_every_field_or_none() {
     assert!(saved.artwork_on_overlay);
     assert_eq!(saved.display_duration_sec, Some(8));
     assert_eq!(saved.display_scale_percent, Some(250));
+    assert_eq!(saved.start_offset_cs, Some(1234));
 
     // A value the database refuses leaves the whole item untouched.
     let refused = BoardItemEdit {
@@ -238,6 +288,7 @@ async fn update_applies_every_field_or_none() {
         artwork_on_overlay: Some(false),
         display_duration_sec: Some(Some(0)),
         display_scale_percent: None,
+        start_offset_cs: None,
     };
     assert!(repo.update(item.id, &refused).await.is_err());
     let saved = repo.get(item.id).await.unwrap().unwrap();

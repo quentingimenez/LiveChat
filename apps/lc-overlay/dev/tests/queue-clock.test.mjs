@@ -93,7 +93,9 @@ test('la barre avance en continu au lieu de sauter à chaque tic', () => {
   assert.doesNotMatch(clock, /\.style\.width =/);
 
   const queue = read('views/queue.js');
-  assert.doesNotMatch(queue, /\.style\.width =/);
+  // The seek fill advances with transform; the pending counter may animate its
+  // own slot width without turning the playback bar into a width-driven bar.
+  assert.doesNotMatch(queue, /onAirFill\.style\.width =/);
 
   const css = read('styles/queue.css');
   const span = css.match(/\.progress > span \{[\s\S]*?\r?\n\}/);

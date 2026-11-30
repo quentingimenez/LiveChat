@@ -261,19 +261,31 @@
   gap: 8px;
 }
 
-/* A fixed pending slot keeps the seek track width stable when the queue goes
-   empty or a media is added; only the text fades in, so nothing overlaps. */
+/* The pending slot takes no room while the queue is empty. When the first
+   media arrives its measured width animates from 0 over 200 ms, so the seek
+   track shrinks smoothly and the text never overlaps it. */
+.onair-pending-slot {
+  display: block;
+  flex: none;
+  width: 0;
+  min-width: 0;
+  overflow: hidden;
+  opacity: 0;
+  transition: width 200ms ease, opacity 100ms ease;
+}
+
+.onair-pending-slot.is-visible {
+  opacity: 1;
+}
+
 .onair-pending {
-  width: 128px;
+  display: block;
+  width: max-content;
+  max-width: 14rem;
   overflow: hidden;
   text-align: right;
   text-overflow: ellipsis;
   white-space: nowrap;
-  transition: opacity 140ms ease;
-}
-
-.onair-pending:empty {
-  opacity: 0;
 }
 
 /* The pause badge must not make the top row taller than the title: a fixed
@@ -362,6 +374,10 @@
 @media (prefers-reduced-motion: reduce) {
   .onair-seekbar-fill {
     transition: transform 250ms linear !important;
+  }
+
+  .onair-pending-slot {
+    transition: width 200ms ease, opacity 100ms ease !important;
   }
 }
 

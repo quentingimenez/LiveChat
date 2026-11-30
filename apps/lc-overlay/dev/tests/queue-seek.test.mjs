@@ -119,16 +119,25 @@ test('le badge de pause ne fait pas grandir la barre', () => {
   assert.match(css, /\.onair-row-top \.badge\s*\{[^}]*line-height: 16px/);
 });
 
-test('la place du compteur d’attente reste réservée', () => {
+test('le compteur d’attente ne réserve de place qu’avec des médias', () => {
   const queue = read('views/queue.js');
   const css = read('styles/queue.css');
-  assert.match(queue, /class: 'meta onair-pending'/);
-  assert.match(queue, /aria-hidden': pendingCount \? null : 'true'/);
-  assert.match(css, /\.onair-pending\s*\{[^}]*width: 128px/);
-  assert.match(css, /\.onair-pending\s*\{[^}]*overflow: hidden/);
+  assert.match(queue, /onair-pending-slot/);
+  assert.match(queue, /animatePending = lastPendingCount === 0 && pendingCount > 0/);
+  assert.match(queue, /const target = Math\.ceil\(pendingSlot\.getBoundingClientRect\(\)\.width\)/);
+  assert.match(
+    queue,
+    /void pendingSlot\.offsetWidth;[\s\S]*?pendingSlot\.style\.transition = '';\s*pendingSlot\.style\.width = `\$\{target\}px`;\s*pendingSlot\.classList\.add\('is-visible'\)/,
+  );
+  assert.match(queue, /Math\.ceil\(pendingText\.getBoundingClientRect\(\)\.width\)/);
+  assert.match(queue, /pendingSlot\.removeAttribute\('aria-hidden'\)/);
+  assert.match(queue, /pendingSlot\.setAttribute\('aria-hidden', 'true'\)/);
+  assert.match(css, /\.onair-pending-slot\s*\{[^}]*width: 0/);
+  assert.match(css, /\.onair-pending-slot\s*\{[^}]*transition: width 200ms/);
+  assert.match(css, /\.onair-pending\s*\{[^}]*max-width: 14rem/);
   assert.match(css, /\.onair-pending\s*\{[^}]*text-overflow: ellipsis/);
-  assert.match(css, /\.onair-pending\s*\{[^}]*text-align: right/);
-  assert.match(css, /\.onair-pending:empty\s*\{[^}]*opacity: 0/);
+  assert.match(css, /prefers-reduced-motion: reduce\)[\s\S]*?\.onair-pending-slot\s*\{[^}]*transition: width 200ms/);
+  assert.doesNotMatch(css, /width: 128px/);
 });
 
 test('le spinner des pas de seek ne prend pas de place dans le flux', () => {

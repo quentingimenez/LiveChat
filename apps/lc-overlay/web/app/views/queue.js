@@ -317,6 +317,14 @@ let pauseGuildId = null;
 let lastPaused = null;
 let lastPausedRemaining = null;
 let onAirDragging = false;
+let lastPendingCount = 0;
+let pendingWidth = 0;
+// Kept across renders: replacing this node on every queue/guilds update would
+// cancel the entrance transition and make the seek track jump instead.
+const pendingSlot = h('span', { class: 'onair-pending-slot', 'aria-hidden': 'true' }, [
+  h('span', { class: 'meta onair-pending' }),
+]);
+const pendingText = pendingSlot.firstElementChild;
 
 function pausedClockElapsed(pause) {
   const playing = state.queue.playing;
@@ -885,6 +893,7 @@ export function renderOnAir() {
   const playing = state.queue.playing;
   if (!playing || !state.activeGuildId || locallyCut()) {
     bar.hidden = true;
+    lastPendingCount = 0;
     return;
   }
   bar.hidden = false;
@@ -892,20 +901,34 @@ export function renderOnAir() {
   const paused = pause.paused;
   const clock = queueClock(playing, Date.now(), pause);
   const { backSec, forwardSec } = seekStepSeconds();
-  // replaceChildren() would render a null child as the text "null": filter first.
-  // Keep the pending slot even when it is empty: otherwise the seek track grows
-  // when the queue empties and shrinks again when a media is added.
+  // Do not reserve the pending slot when the queue is empty: the seek track
+  // takes the whole width. When the first media arrives, the slot expands and
+  // the track shrinks with it instead of jumping.
   const pendingCount = state.queue.pending.length;
   const pendingLabel = `${pendingCount} média${pendingCount > 1 ? 's' : ''} en attente`;
-  const meta = h(
-    'span',
-    {
-      class: 'meta onair-pending',
-      title: pendingCount ? `${pendingCount} média${pendingCount > 1 ? 's' : ''} en attente` : '',
-      'aria-hidden': pendingCount ? null : 'true',
-    },
-    pendingCount ? pendingLabel : '',
-  );
+  const animatePending = lastPendingCount === 0 && pendingCount > 0;
+  lastPendingCount = pendingCount;
+  pendingText.textContent = pendingCount ? pendingLabel : '';
+  if (pendingCount) {
+    pendingText.title = pendingLabel;
+    pendingSlot.removeAttribute('aria-hidden');
+  } else {
+    pendingText.removeAttribute('title');
+    pendingSlot.setAttribute('aria-hidden', 'true');
+  }
+  if (animatePending) {
+    // Measure at `auto` before the first paint, then start from zero: the
+    // stylesheet may not be applied yet on the first queue render, and a
+    // detached/zero-width slot would measure 0.
+    pendingSlot.style.transition = 'none';
+    pendingSlot.style.width = 'auto';
+    pendingSlot.classList.remove('is-visible');
+  } else if (pendingCount === 0) {
+    pendingSlot.classList.remove('is-visible');
+    pendingSlot.style.transition = 'none';
+    pendingSlot.style.width = '0px';
+    pendingWidth = 0;
+  }
   const layout = h('div', { class: 'onair-layout' }, [
     h('div', { class: 'onair-main' }, [
       h('div', { class: 'onair-row onair-row-top' }, [
@@ -926,9 +949,40 @@ export function renderOnAir() {
         seekBar(playing),
       ]),
     ]),
-    h('div', { class: 'onair-side' }, [meta, ...stopButtons()]),
+    h('div', { class: 'onair-side' }, [pendingSlot, ...stopButtons()]),
   ]);
   bar.replaceChildren(layout);
+  if (pendingCount > 0) {
+    if (animatePending) {
+      // The slot was inserted at `auto`: measure that natural width now,
+      // before any paint, then restart from zero for the entrance transition.
+      // Measuring the text alone would return 0 while the slot is still
+      // collapsed on the first render.
+      const target = Math.ceil(pendingSlot.getBoundingClientRect().width);
+      pendingSlot.style.transition = 'none';
+      pendingSlot.style.width = '0px';
+      void pendingSlot.offsetWidth;
+      // No requestAnimationFrame here: a background board tab throttles it,
+      // leaving the counter collapsed for a second. The forced reflow above
+      // already gives the transition its 0px start value.
+      pendingSlot.style.transition = '';
+      pendingSlot.style.width = `${target}px`;
+      pendingSlot.classList.add('is-visible');
+      pendingWidth = target;
+    } else {
+      // The slot must be attached to measure its text at its natural width.
+      // `max-width` would reach the final width after only a fraction of the
+      // transition and the shrink would look almost instant.
+      const target = Math.ceil(pendingText.getBoundingClientRect().width);
+      if (target !== pendingWidth) {
+        pendingSlot.style.transition = '';
+        pendingSlot.style.width = `${target}px`;
+      }
+      pendingWidth = target;
+    }
+  } else {
+    pendingSlot.style.transition = '';
+  }
 }
 
 document.addEventListener('livechat:device-settings-updated', () => {

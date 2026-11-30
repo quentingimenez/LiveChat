@@ -2,9 +2,9 @@
 //!
 //! Tous les tests sont `#[ignore]` : ils nécessitent un accès Internet et/ou
 //! les binaires installés sur la machine. Le nightly automatique n'exécute que
-//! `normalizes_generated_sample_with_ffmpeg` ; les 15 autres dépendent d'un
-//! service externe (YouTube, TikTok, X, Tenor, Giphy, Imgur) et se lancent à la
-//! demande, via `workflow_dispatch` avec `network_tests = true` ou avec :
+//! `normalizes_generated_sample_with_ffmpeg` ; les autres dépendent d'un
+//! service externe (YouTube, TikTok, X, Tenor, Giphy, Imgur, test-videos.co.uk) et se lancent
+//! à la demande, via `workflow_dispatch` avec `network_tests = true` ou avec :
 //! `cargo test -p lc-media --test network -- --ignored --nocapture`.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -370,4 +370,77 @@ async fn downloads_tiktok_photo_post_with_audio() {
         .unwrap();
     assert_eq!(download.kind, Some(MediaKind::Video));
     assert!(download.size_bytes > 10 * 1024);
+}
+
+/// Ce que protège ce test : une URL directe annoncée `Accept-Ranges: bytes` est
+/// réellement récupérée en segments parallèles, concaténés dans l'ordre et
+/// complets. Le journal `INFO` « segments parallèles » prouve que le découpage
+/// a servi : un repli séquentiel passerait aussi la vérification de taille.
+#[tokio::test]
+#[ignore = "nécessite un accès réseau"]
+async fn downloads_a_multi_segment_file_when_the_server_supports_ranges() {
+    static CAPTURED: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
+    static ONCE: std::sync::Once = std::sync::Once::new();
+
+    struct CapturedLog;
+
+    impl std::io::Write for CapturedLog {
+        fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+            CAPTURED.lock().unwrap().extend_from_slice(buffer);
+            Ok(buffer.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLog {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            CapturedLog
+        }
+    }
+
+    ONCE.call_once(|| {
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(CapturedLog)
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .finish();
+        let _ = tracing::subscriber::set_global_default(subscriber);
+    });
+    CAPTURED.lock().unwrap().clear();
+
+    let temp = tempfile::TempDir::new().unwrap();
+    let mut config = MediaConfig::default();
+    config.storage.directory = temp.path().join("media");
+    config.download.parallel_connections = 4;
+
+    let downloaded = lc_media::download_http(
+        &config,
+        "https://test-videos.co.uk/vids/bigbuckbunny/mp4/h264/360/Big_Buck_Bunny_360_10s_5MB.mp4",
+        temp.path(),
+        &[],
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        downloaded.size_bytes > 4 * 1024 * 1024,
+        "taille inattendue : {} octets",
+        downloaded.size_bytes
+    );
+    assert_eq!(
+        std::fs::metadata(&downloaded.path).unwrap().len(),
+        downloaded.size_bytes
+    );
+    let head = std::fs::read(&downloaded.path).unwrap();
+    assert_eq!(&head[4..8], b"ftyp", "segments concaténés hors ordre");
+    let log = String::from_utf8(CAPTURED.lock().unwrap().clone()).unwrap();
+    assert!(
+        log.contains("téléchargement : segments parallèles"),
+        "{log}"
+    );
 }

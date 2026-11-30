@@ -165,6 +165,12 @@ async fn run_ingestion(
     title: Option<String>,
     message: Option<String>,
 ) {
+    let started = std::time::Instant::now();
+    let target_label = match &target {
+        BoardTarget::NewItem => "new_item",
+        BoardTarget::Replace(_) => "replace",
+        BoardTarget::PlayOnce { .. } => "play_once",
+    };
     let service = match MediaService::for_state(&state) {
         Ok(service) => service,
         Err(service_error) => {
@@ -302,6 +308,15 @@ async fn run_ingestion(
         }
         Err(failure) => finish_failure(&state, &auth, &ingestion_id, failure),
     }
+    // Ce que protège ce log : la latence perçue est celle de la requête
+    // complète (résolution, téléchargement, normalisation, écriture du board
+    // ou du job, envoi du message), pas seulement celle du pipeline média.
+    tracing::info!(
+        ingestion_id = %ingestion_id,
+        target = target_label,
+        elapsed_ms = crate::media::service::elapsed_ms(started),
+        "ingestion : requête traitée"
+    );
 }
 
 /// Business outcome of a completed ingestion.

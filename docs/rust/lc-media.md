@@ -75,6 +75,7 @@ n'est jamais coupée par cette échéance.
 | `download.ingest_timeout` | `MEDIA_INGEST_TIMEOUT_MS` | 240 s (phase réseau : résolution + téléchargement) |
 | `download.max_size_bytes` | `MEDIA_MAX_SIZE_MB` | 2048 Mo |
 | `download.max_concurrent_ingestions` | `MEDIA_MAX_CONCURRENT_INGESTIONS` | 2 |
+| `download.parallel_connections` | `MEDIA_HTTP_PARALLEL_CONNECTIONS` | 1 (connexions `Range` parallèles pour une URL directe qui annonce `Accept-Ranges: bytes` ; `1` = flux séquentiel) |
 | `download.user_agent` | `MEDIA_USER_AGENT` | Chrome/133 |
 | `download.short_url_timeout` | — | 8 s |
 | `video.max_height` | `MEDIA_VIDEO_MAX_HEIGHT` | 1080 |
@@ -99,7 +100,7 @@ n'est jamais coupée par cette échéance.
 | `resolve.language` | `I18N` (préfixe `fr`) | `fr` |
 
 Les valeurs invalides retombent sur le défaut avec un `tracing::warn` ; les minimas sont
-forcés (1 h de TTL, 1 Mo, 1 ms, 1 ingestion, 1 fragment). `TIKTOK_COOKIE` et
+forcés (1 h de TTL, 1 Mo, 1 ms, 1 ingestion, 1 connexion, 1 fragment). `TIKTOK_COOKIE` et
 `YOUTUBE_COOKIE` sont normalisés par `sanitize_tiktok_cookie` /
 `sanitize_youtube_cookie` (task-49, AUD-A4-013) : trim, préfixe `cookie:` retiré,
 refus des valeurs vides ou contenant un caractère de contrôle (`\r`, `\n`, `\t`…),
@@ -220,6 +221,16 @@ Garde centrale (P0-1, audits AUD-A2/A4/A7/V) appliquée à **toute** requête r�
   sniffing des 32 premiers octets. Une réponse HTML est refusée pour un média résolu
   (`DOWNLOAD_FAILED`), mais la première requête d'une page web est lue via
   `http::read_text` (4 Mio) pour en extraire les balises Open Graph sans seconde requête.
+  Quand le serveur annonce `Accept-Ranges: bytes` et une taille d'au moins 4 Mo tout
+  en restant sous le plafond `download.max_size_bytes`, le
+  fichier est téléchargé en `download.parallel_connections` segments `Range`
+  (contigus, ≥ 1 Mo chacun, écrits dans des partiels puis concaténés) : la durée
+  perçue tombe du temps du fichier complet à celui du segment le plus lent. Tout
+  échec (serveur qui ignore `Range`, taille incohérente, réseau) retombe sur le flux
+  séquentiel de la réponse initiale, sans seconde requête ; `FILE_TOO_LARGE` est
+  propagé tel quel. Le découpage effectif est journalisé à `INFO`
+  (`téléchargement : segments parallèles` avec `segments` et `bytes`), un repli à
+  `DEBUG`.
 - `download_web` (URL `DirectMedia`/`Unknown`) essaie dans l'ordre : le fichier direct
   s'il répond un média ; les candidats Open Graph de la page (`web::parse_page`) — vidéo
   avant image, GIF animé préféré à une vignette WebP/JPEG — chacun via `download_http`
@@ -236,7 +247,9 @@ Garde centrale (P0-1, audits AUD-A2/A4/A7/V) appliquée à **toute** requête r�
   est ignoré, une image de page vidéo n'est retenue que si c'est un GIF animé (sinon
   vignette), et les URL media doivent être `http(s)`.
 - `yt-dlp` : la cible est validée (schéma + hôte + IP) avant tout lancement ; format
-  avc1/mp4 borné à 1080p, `--max-filesize`, fusion mp4, cookies TikTok générés au format
+  avc1/mp4 borné à 1080p, `--max-filesize`, fusion mp4, `--concurrent-fragments`
+  (piloté par `YTDLP_CONCURRENT_FRAGMENTS`, jamais passé quand la valeur vaut 1),
+  cookies TikTok générés au format
   Netscape ; sur YouTube, un échec auth/bot rejoue avec `youtube:player_client=android` et
   un échec de format rejoue avec un sélecteur relâché.
 - `download_tenor` : télécharge `ResolvedMedia.media_url` (MP4) puis, en cas d'échec ou
@@ -435,6 +448,12 @@ paramétrable en interne (`run_command_with_limit`, privé) pour les tests.
   (AUD-V2-S-004).
 - En cas d'échec, l'erreur `MediaError` remonte avec le code legacy ; Phase 5b la
   persiste en `[CODE] message` sur l'asset FAILED.
+- Une ingestion réussie publie ses durées à `INFO`, une ligne par étape : `ingestion :
+  source résolue` (`resolve_ms`), `ingestion : média prêt` (`wait_ms`, `download_ms`,
+  `download_bytes`, `normalize_ms`, `total_ms`) et, côté normalisation,
+  `normalisation : média analysé` puis `normalisation : média prêt` (`probe_ms`,
+  `encode_ms`, `total_ms`). C'est ce qui rend un délai d'ingestion imputable à la
+  résolution, au téléchargement ou à l'encodage.
 
 ### Édition (`edit`)
 
@@ -595,7 +614,8 @@ cargo test -p lc-media --test network -- --ignored   # réseau + binaires requis
    nettoyée par le worker de purge après 2 h) (exigence audit S10, partiellement
    couverte).
 4. `MediaPipeline` : brancher la file d'attente Phase 5b (workers, reprise après crash,
-   quotas globaux) et exposer des métriques `tracing`.
+   quotas globaux) et exposer des métriques `tracing` agrégées (les durées par étape
+   sont déjà loggées à `INFO`, cf. « Ingestion »).
 5. URL signées HMAC (`MEDIA_URL_SECRET`, TTL) : implémentation côté serveur Phase 3,
    hors périmètre `lc-media`.
 6. Tests réseau : ajouter un environnement de CI optionnel avec `ffmpeg`/`yt-dlp` et des

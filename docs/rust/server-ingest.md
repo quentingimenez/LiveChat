@@ -313,6 +313,34 @@ détachée de la connexion HTTP exécuter le pipeline et l'insertion board. La f
 de tâche met à jour le registre et notifie le client (`media.ingestion`) ainsi
 que la guilde (`board.changed`). Voir `docs/rust/server-overlay.md` §7.2.
 
+### Observabilité de la latence
+
+Le délai perçu entre l'envoi d'un lien et son affichage se lit dans les logs
+`INFO`, du plus fin au plus global :
+
+- `normalisation : média analysé` puis `normalisation : média prêt` (`lc-media`) :
+  `probe_ms`, `encode_ms`, `total_ms` — ce que coûte réellement la sonde et
+  l'encodage d'un média déjà téléchargé.
+- `téléchargement : segments parallèles` (`lc-media`, `download_ranges`) :
+  `segments`, `bytes` — le fichier a été récupéré en plusieurs `Range` puis
+  concaténé ; un repli séquentiel n'écrit que `téléchargement : segments
+  parallèles abandonnés, repli séquentiel` à `DEBUG`.
+- `ingestion : média prêt` (`lc-media`, `MediaPipeline`) : `resolve_ms`,
+  `wait_ms` (attente du sémaphore), `download_ms`, `download_bytes`,
+  `normalize_ms`, `total_ms`.
+- `ingestion : asset média prêt` ou `ingestion : asset média servi depuis le
+  cache` (`MediaService::ingest`) : `cache` (`"miss"`/`"hit"`), `resolve_ms`,
+  `pipeline_ms`, `total_ms`, `size_bytes` ; un échec du pipeline passe par
+  `ingestion : téléchargement ou normalisation en échec` (`WARN`).
+- `ingestion : requête traitée` (`run_ingestion`) : `ingestion_id`, `target`
+  (`new_item`/`replace`/`play_once`), `elapsed_ms` — la latence de bout en bout,
+  écriture du board ou du job et envoi des messages compris.
+
+Le delta entre `total_ms` et `pipeline_ms` isole la résolution (short link,
+cache) ; celui entre `total_ms` et la somme des étapes du pipeline borne la
+normalisation et les écritures. Aucune URL de média n'apparaît dans ces lignes,
+seulement des hashes de source.
+
 ### Confinement du stockage (fail-closed)
 
 Au démarrage (`lib.rs`), `media::ensure_storage_root(&config.media_storage_dir)`

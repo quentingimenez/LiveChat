@@ -329,6 +329,12 @@ pub struct Config {
     pub media_audio_loudnorm_tp: f64,
     /// `MEDIA_MAX_CONCURRENT_INGESTIONS` (défaut `2`, annexe C).
     pub media_max_concurrent_ingestions: u32,
+    /// `MEDIA_HTTP_PARALLEL_CONNECTIONS` (défaut `1`).
+    ///
+    /// Connexions simultanées pour un téléchargement direct par segments
+    /// `Range` ; `1` désactive le découpage et retrouve le téléchargement
+    /// séquentiel historique.
+    pub media_http_parallel_connections: u32,
     /// `MEDIA_URL_TTL_SEC` (défaut `300`, plafonné par `MEDIA_URL_TTL_MAX_SEC`).
     pub media_url_ttl_sec: u64,
     /// `MEDIA_URL_SECRET` (défaut vide : signatures média impossibles tant que non fourni).
@@ -545,6 +551,12 @@ impl Config {
             "entier positif",
             parse_u32,
         )?;
+        let media_http_parallel_connections = env.parsed(
+            "MEDIA_HTTP_PARALLEL_CONNECTIONS",
+            1,
+            "entier positif",
+            parse_u32,
+        )?;
         let media_url_ttl_sec = env.parsed(
             "MEDIA_URL_TTL_SEC",
             lc_protocol::MEDIA_URL_TTL_SEC,
@@ -638,6 +650,7 @@ impl Config {
             media_audio_loudnorm_lra,
             media_audio_loudnorm_tp,
             media_max_concurrent_ingestions,
+            media_http_parallel_connections,
             media_url_ttl_sec,
             media_url_secret,
             twitter_oembed_endpoint,
@@ -1044,6 +1057,7 @@ mod tests {
         assert!((config.media_audio_loudnorm_lra - 11.0).abs() < f64::EPSILON);
         assert!((config.media_audio_loudnorm_tp - (-1.5)).abs() < f64::EPSILON);
         assert_eq!(config.media_max_concurrent_ingestions, 2);
+        assert_eq!(config.media_http_parallel_connections, 1);
         assert_eq!(config.media_url_ttl_sec, 300);
         assert!(config.media_url_secret.is_empty());
         assert_eq!(
@@ -1109,6 +1123,7 @@ mod tests {
             ("MEDIA_AUDIO_LOUDNORM_LRA", "9"),
             ("MEDIA_AUDIO_LOUDNORM_TP", "-2"),
             ("MEDIA_MAX_CONCURRENT_INGESTIONS", "4"),
+            ("MEDIA_HTTP_PARALLEL_CONNECTIONS", "6"),
             ("MEDIA_URL_TTL_SEC", "600"),
             ("MEDIA_URL_SECRET", "url-secret"),
             ("TWITTER_OEMBED_ENDPOINT", "https://oembed.example.com"),
@@ -1206,6 +1221,7 @@ mod tests {
         assert!((config.media_audio_loudnorm_lra - 9.0).abs() < f64::EPSILON);
         assert!((config.media_audio_loudnorm_tp - (-2.0)).abs() < f64::EPSILON);
         assert_eq!(config.media_max_concurrent_ingestions, 4);
+        assert_eq!(config.media_http_parallel_connections, 6);
         assert_eq!(config.media_url_ttl_sec, 600);
         assert_eq!(config.media_url_secret.expose_secret(), "url-secret");
         assert_eq!(

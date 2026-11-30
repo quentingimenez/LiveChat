@@ -234,7 +234,8 @@ async fn normalize_downloaded_media_with_min_image_size(
             )
         })?;
     }
-    match kind {
+    let encode_started = std::time::Instant::now();
+    let normalized = match kind {
         MediaKind::Image => normalize_image_with_min_size(
             input,
             content_type,
@@ -244,7 +245,17 @@ async fn normalize_downloaded_media_with_min_image_size(
         ),
         MediaKind::Audio => normalize_audio(input, output_base, probed.as_ref(), config).await,
         MediaKind::Video => normalize_video(input, output_base, probed.as_ref(), config).await,
-    }
+    }?;
+    // Ce que protège ce log : une ingestion lente doit être imputable à une
+    // étape précise (sonde, encodage) sans instrumenter ffmpeg lui-même.
+    tracing::info!(
+        ?kind,
+        probe_ms,
+        encode_ms = crate::ingest::elapsed_ms(encode_started),
+        total_ms = crate::ingest::elapsed_ms(started),
+        "normalisation : média prêt"
+    );
+    Ok(normalized)
 }
 
 /// Normalise une image raster en la copiant avec la bonne extension.
@@ -2201,5 +2212,100 @@ mod tests {
         .unwrap();
         assert_eq!(unknown.duration_cs, None);
         assert_eq!(unknown.duration_sec, Some(1));
+    }
+
+    /// Journal de test : un writer en mémoire branché sur un subscriber local.
+    #[derive(Clone, Default)]
+    struct CapturedLog(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl CapturedLog {
+        fn text(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        }
+
+        /// Vide le journal (le reliquat d'un préchauffage ne doit pas être asserté).
+        fn clear(&self) {
+            self.0.lock().unwrap().clear();
+        }
+    }
+
+    impl std::io::Write for CapturedLog {
+        fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+            match self.0.lock() {
+                Ok(mut log) => {
+                    log.extend_from_slice(buffer);
+                    Ok(buffer.len())
+                }
+                Err(_) => Err(std::io::Error::other("journal de test empoisonné")),
+            }
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLog {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    /// Installe un subscriber local qui écrit dans `captured`.
+    ///
+    /// Le test appelant doit préchauffer le site d'appel puis appeler
+    /// `tracing::callsite::rebuild_interest_cache()` : `tracing` fige l'intérêt
+    /// d'un site à sa première émission, et un autre test du binaire peut l'avoir
+    /// émis sans subscriber avant que celui-ci soit posé.
+    fn install_captured_subscriber(captured: &CapturedLog) -> tracing::subscriber::DefaultGuard {
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(captured.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .finish();
+        tracing::subscriber::set_default(subscriber)
+    }
+
+    // Ce que protège ce test : la normalisation publie dans une seule ligne les
+    // durées par étape (sonde, encodage, total). Sans elles, un délai
+    // d'ingestion n'est pas imputable et l'optimisation se fait à l'aveugle.
+    #[tokio::test(flavor = "current_thread")]
+    async fn normalization_logs_the_stage_timings() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let mut config = video_config();
+        config.tools.ffprobe = directory.path().join("ffprobe-absent");
+        let input = directory.path().join("entree.bin");
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.resize(4096, 0);
+        std::fs::write(&input, png).unwrap();
+        let output_base = directory.path().join("stockage").join("empreinte");
+
+        let captured = CapturedLog::default();
+        let _guard = install_captured_subscriber(&captured);
+
+        // `tracing` fige l'intérêt d'un site d'appel à sa première émission : un
+        // autre test du binaire a pu l'émettre sans subscriber et le figer à
+        // « jamais ». Cette première normalisation enregistre le site, le rebuild
+        // le réévalue avec notre subscriber local, et la seconde est capturée
+        // quel que soit l'ordre d'exécution des tests.
+        normalize_downloaded_media(&input, Some("image/png"), &output_base, &config)
+            .await
+            .expect("image normalisée pour le préchauffage");
+        tracing::callsite::rebuild_interest_cache();
+        captured.clear();
+
+        let normalized =
+            normalize_downloaded_media(&input, Some("image/png"), &output_base, &config)
+                .await
+                .expect("image normalisée");
+        assert_eq!(normalized.kind, MediaKind::Image);
+
+        let log = captured.text();
+        assert!(log.contains("normalisation : média prêt"), "{log}");
+        assert!(log.contains("probe_ms="), "{log}");
+        assert!(log.contains("encode_ms="), "{log}");
+        assert!(log.contains("total_ms="), "{log}");
     }
 }

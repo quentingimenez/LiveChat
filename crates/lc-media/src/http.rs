@@ -49,7 +49,23 @@ pub async fn send_guarded(
     timeout: Duration,
     headers: &[(&str, &str)],
 ) -> MediaResult<(Response, Url)> {
-    send_guarded_with(config, method, raw_url, timeout, headers, None).await
+    let owned: Vec<(String, String)> = headers
+        .iter()
+        .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
+        .collect();
+    send_guarded_owned(config, method, raw_url, timeout, &owned, None).await
+}
+
+/// Variante de [`send_guarded`] qui accepte des en-têtes construits à
+/// l'exécution (par exemple un `Range` par segment).
+pub(crate) async fn send_guarded_headers(
+    config: &DownloadConfig,
+    method: Method,
+    raw_url: &str,
+    timeout: Duration,
+    headers: &[(String, String)],
+) -> MediaResult<(Response, Url)> {
+    send_guarded_owned(config, method, raw_url, timeout, headers, None).await
 }
 
 /// Variante de [`send_guarded`] avec un corps optionnel.
@@ -63,6 +79,22 @@ async fn send_guarded_with(
     raw_url: &str,
     timeout: Duration,
     headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+) -> MediaResult<(Response, Url)> {
+    let owned: Vec<(String, String)> = headers
+        .iter()
+        .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
+        .collect();
+    send_guarded_owned(config, method, raw_url, timeout, &owned, body).await
+}
+
+/// Cœur de l'envoi gardé : redirections revalidées, en-têtes filtrés par hôte.
+async fn send_guarded_owned(
+    config: &DownloadConfig,
+    method: Method,
+    raw_url: &str,
+    timeout: Duration,
+    headers: &[(String, String)],
     body: Option<&[u8]>,
 ) -> MediaResult<(Response, Url)> {
     let initial = guard::validate_target(raw_url).await?;
@@ -88,7 +120,7 @@ async fn send_guarded_with(
                     .iter()
                     .any(|allowed| name.eq_ignore_ascii_case(allowed))
             {
-                request = request.header(*name, *value);
+                request = request.header(name.as_str(), value.as_str());
             }
         }
         let response = request.send().await.map_err(request_error)?;

@@ -2652,6 +2652,7 @@ dependencies = [
  "tiny-skia",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "url",
 ]
 

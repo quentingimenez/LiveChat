@@ -30,6 +30,7 @@ pub use lc_domain::MediaKind;
 pub mod cache;
 pub mod card_canvas;
 pub mod config;
+pub mod cookie;
 pub mod download;
 pub mod edit;
 pub mod error;

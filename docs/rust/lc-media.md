@@ -102,10 +102,15 @@ n'est jamais coupée par cette échéance.
 Les valeurs invalides retombent sur le défaut avec un `tracing::warn` ; les minimas sont
 forcés (1 h de TTL, 1 Mo, 1 ms, 1 ingestion, 1 connexion, 1 fragment). `TIKTOK_COOKIE` et
 `YOUTUBE_COOKIE` sont normalisés par `sanitize_tiktok_cookie` /
-`sanitize_youtube_cookie` (task-49, AUD-A4-013) : trim, préfixe `cookie:` retiré,
-refus des valeurs vides ou contenant un caractère de contrôle (`\r`, `\n`, `\t`…),
-plafond 4096 caractères ; la valeur n'est **jamais** journalisée (remplacement par
-défaut + `warn` sans le contenu). Chaque cookie reste lié à son site : le cookie
+`sanitize_youtube_cookie` (task-49, AUD-A4-013) puis réécrits par l'importeur
+`cookie::import_source_cookie` sous forme d'en-tête `name=value; name=value` : il accepte
+un en-tête `Cookie`, le tableau des DevTools Chrome, un fichier Netscape ou le JSON
+Cookie-Editor, filtre les domaines du site (YouTube : `youtube.com`, `google.com`,
+`googleusercontent.com`, `googlevideo.com` ; TikTok : `tiktok.com`, `tiktokv.com`),
+refuse les noms hors jeton RFC 6265 et les valeurs vides, contenant un caractère de
+contrôle ou un `;`, plafonne une valeur à 4096 caractères et l'en-tête à 16384, et ne
+produit jamais de caractère de contrôle ; la valeur brute n'est **jamais** journalisée
+(remplacement par défaut + `warn` sans le contenu). Chaque cookie reste lié à son site : le cookie
 TikTok est envoyé à chaque URL TikTok, le cookie YouTube n'est envoyé qu'après un
 échec d'authentification (jamais pour une vidéo publique), et aucun cookie n'est
 envoyé vers un autre hôte.

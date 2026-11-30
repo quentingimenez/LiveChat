@@ -536,3 +536,123 @@ fn blocked_ipv6_reasons_pin_their_documented_labels() {
         Some("réseau privé IPv4 mappé (RFC1918)")
     );
 }
+
+/// The source-cookie importer is the only path between the admin paste and the
+/// Netscape cookie file `yt-dlp` reads: whatever the format, the accepted text
+/// must stay on one line, carry no control character, and re-import to itself.
+/// These properties hold over generated headers and DevTools tables, including
+/// hostile values (`;`, tab, LF, NUL) that must be dropped instead of pasted.
+mod cookie_import {
+    use lc_media::cookie::{import_source_cookie, MAX_COOKIE_HEADER_CHARS, YOUTUBE_COOKIE_DOMAINS};
+    use lc_media::download::parse_cookie_pairs;
+    use proptest::prelude::*;
+    use proptest::string::string_regex;
+
+    /// A value shaped like the real ones, with hostile characters mixed in.
+    fn cookie_value() -> impl Strategy<Value = String> {
+        prop::collection::vec(
+            prop_oneof![
+                Just('a'),
+                Just('Z'),
+                Just('9'),
+                Just('='),
+                Just('&'),
+                Just('%'),
+                Just('+'),
+                Just('/'),
+                Just('-'),
+                Just(' '),
+                Just(';'),
+                Just('\t'),
+                Just('\n'),
+                Just('\u{0}'),
+                Just('"'),
+                Just(','),
+                Just('\u{e9}'),
+            ],
+            0..30,
+        )
+        .prop_map(|chars| chars.into_iter().collect())
+    }
+
+    /// A cell of a pasted table: a tab or a newline would change the row shape,
+    /// so those characters are excluded here (the header property covers them).
+    fn table_cell() -> impl Strategy<Value = String> {
+        string_regex("[A-Za-z0-9%._~+/=+-]{0,20}").unwrap()
+    }
+
+    proptest! {
+        #[test]
+        fn imported_headers_stay_on_one_line_and_reparse_identically(
+            names in prop::collection::vec(string_regex("[A-Za-z_][A-Za-z0-9_.-]{0,12}").unwrap(), 1..6),
+            values in prop::collection::vec(cookie_value(), 1..6),
+        ) {
+            let header_text = names
+                .iter()
+                .zip(&values)
+                .map(|(name, value)| format!("{name}={value}"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            let Some(header) = import_source_cookie(&header_text, YOUTUBE_COOKIE_DOMAINS) else {
+                return Ok(());
+            };
+            prop_assert!(
+                !header.chars().any(char::is_control),
+                "control character survived: {header:?}"
+            );
+            prop_assert!(header.chars().count() <= MAX_COOKIE_HEADER_CHARS);
+            prop_assert!(!parse_cookie_pairs(&header).is_empty());
+            let reimported = import_source_cookie(&header, YOUTUBE_COOKIE_DOMAINS);
+            prop_assert_eq!(
+                reimported.as_deref(),
+                Some(header.as_str()),
+                "canonical header is not idempotent"
+            );
+        }
+
+        #[test]
+        fn tables_never_import_a_foreign_domain(
+            rows in prop::collection::vec(
+                (
+                    string_regex("[A-Za-z_][A-Za-z0-9_.-]{0,8}").unwrap(),
+                    table_cell(),
+                    prop::sample::select(vec![".youtube.com", ".tiktok.com", "evil.example"]),
+                ),
+                0..8,
+            ),
+            include_header in any::<bool>(),
+        ) {
+            let mut table = String::new();
+            if include_header {
+                table.push_str("Name\tValue\tDomain");
+            }
+            for (name, value, domain) in &rows {
+                if !table.is_empty() {
+                    table.push('\n');
+                }
+                table.push_str(&format!("{name}\t{value}\t{domain}"));
+            }
+            let Some(header) = import_source_cookie(&table, YOUTUBE_COOKIE_DOMAINS) else {
+                return Ok(());
+            };
+            prop_assert!(
+                !header.chars().any(char::is_control),
+                "control character survived: {header:?}"
+            );
+            let allowed: std::collections::HashSet<&str> = rows
+                .iter()
+                .filter(|row| row.2 == ".youtube.com")
+                .map(|row| row.0.as_str())
+                .collect();
+            for part in header.split("; ") {
+                let Some((name, _)) = part.split_once('=') else {
+                    continue;
+                };
+                prop_assert!(
+                    allowed.contains(name),
+                    "cookie {name} imported from a foreign domain: {header:?}"
+                );
+            }
+        }
+    }
+}

@@ -1988,7 +1988,7 @@ async fn runtime_settings_valeurs_par_defaut_puis_persistance() {
         .call_json(
             Method::PATCH,
             "/admin/api/runtime-settings",
-            &json!({ "tiktokCookie": "  cookie: abc123  " }),
+            &json!({ "tiktokCookie": "  cookie: sessionid=abc123  " }),
         )
         .await;
     assert_eq!(status, StatusCode::OK);
@@ -2122,6 +2122,69 @@ async fn runtime_settings_never_expose_the_youtube_cookie() {
         !body.to_string().contains("environment-youtube-secret"),
         "the environment YouTube cookie leaked after the runtime cookie was cleared"
     );
+}
+
+#[tokio::test]
+async fn runtime_settings_importe_un_tableau_de_cookies_devtools() {
+    let harness = Harness::new().await;
+    let table = "Name\tValue\tDomain\tPath\tExpires / Max-Age\tSize\tHttpOnly\tSecure\tSameSite\tPriority\tPartition Key\tCross-Site\r\n\
+                 SAPISID\tsapisid-value\t.youtube.com\t/\t2027-01-01T00:00:00.000Z\t42\t✓\t✓\tNone\tMedium\t\t✓\r\n\
+                 HSID\thsid-value\t.youtube.com\t/\t2027-01-01T00:00:00.000Z\t42\t✓\t✓\tNone\tMedium\t\t✓\r\n\
+                 sessionid\ttiktok-session\t.tiktok.com\t/\t2027-01-01T00:00:00.000Z\t42\t✓\t✓\tNone\tMedium\t\t✓";
+
+    let (status, body) = harness
+        .call_json(
+            Method::PATCH,
+            "/admin/api/runtime-settings",
+            &json!({ "youtubeCookie": table, "tiktokCookie": table }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["hasYouTubeCookie"], true);
+    assert_eq!(body["hasTikTokCookie"], true);
+
+    // The table is stored as the canonical one-line header, never raw: the
+    // media pipeline would reject the tabs as control characters.
+    let contents = std::fs::read_to_string(harness.path(SETTINGS_FILE_NAME))
+        .expect("admin_runtime.json lisible");
+    assert!(
+        contents.contains(r#""youtubeCookie": "SAPISID=sapisid-value; HSID=hsid-value""#),
+        "youtubeCookie absent du fichier : {contents}"
+    );
+    assert!(
+        contents.contains(r#""tiktokCookie": "sessionid=tiktok-session""#),
+        "tiktokCookie absent du fichier : {contents}"
+    );
+    assert!(!contents.contains(r"\t"), "aucune tabulation stockée");
+    assert!(!contents.contains(r"\r"), "aucun retour chariot stocké");
+}
+
+#[tokio::test]
+async fn runtime_settings_refuse_un_cookie_inexploitable() {
+    let harness = Harness::with_pairs(&[("YOUTUBE_COOKIE", "SAPISID=sapisid-value")]).await;
+
+    for unusable in ["pas un cookie", "sessionid=a\nb", "sessionid=a\u{0}b"] {
+        let (status, body) = harness
+            .call_json(
+                Method::PATCH,
+                "/admin/api/runtime-settings",
+                &json!({ "youtubeCookie": unusable }),
+            )
+            .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "contenu inexploitable accepté : {unusable:?}"
+        );
+        assert_eq!(body["error"], "invalid_source_cookie");
+    }
+
+    // A refused paste leaves the previous value untouched.
+    let (status, body) = harness
+        .call(Method::GET, "/admin/api/runtime-settings")
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["hasYouTubeCookie"], true);
 }
 
 #[tokio::test]

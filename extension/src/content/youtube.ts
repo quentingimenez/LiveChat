@@ -36,6 +36,8 @@ const STYLE_ID = 'lce-youtube-style';
 const BUTTON_ATTRIBUTE = 'data-lce-youtube-button';
 const LEGACY_FLOATING_BUTTON_ID = 'lce-youtube-floating-button';
 const SHORTS_FLOATING_BUTTON_ID = 'lce-youtube-shorts-floating-button';
+const SHORTS_SLOT_ID = 'lce-youtube-shorts-slot';
+const SHORTS_PIVOT_LOCAL_NAME = 'pivot-button-view-model';
 const WATCH_FLOATING_BUTTON_ID = 'lce-youtube-watch-floating-button';
 const WATCH_SLOT_ATTRIBUTE = 'data-lce-youtube-watch-slot';
 const DEFAULT_BUTTON_TITLE = 'Envoyer la vidéo YouTube vers LiveChat';
@@ -666,43 +668,70 @@ const clamp = (value: number, min: number, max: number): number => {
   return Math.min(max, Math.max(min, value));
 };
 
-const getShortsActionAnchorRect = (): DOMRect | null => {
-  const candidates = Array.from(
-    document.querySelectorAll<HTMLElement>(
-      'ytd-reel-player-overlay-renderer #actions button, ytd-reel-video-renderer #actions button, #shorts-container #actions button, .ytReelPlayerOverlayViewModelActionsContainer button, REEL-ACTION-BAR-VIEW-MODEL button',
-    ),
+// La rail Shorts (REEL-ACTION-BAR-VIEW-MODEL) est une colonne flex dont chaque
+// action native occupe 48 × 78 px : une pastille de 48 px, puis 8 px de
+// respiration pour son libellé. Notre bouton prend exactement cette place et se
+// glisse avant la pastille du son, comme un frère des actions J'aime, Commenter,
+// Partager et Remixer. C'est la page qui le positionne et le fait défiler avec
+// elle : plus aucune coordonnée calculée en JS, donc plus de décalage au scroll.
+// La rail étant reconstruite à chaque short, le slot et le bouton gardent leurs
+// références pour être replacés tels quels au scan suivant.
+let shortsSlot: HTMLDivElement | null = null;
+let shortsButton: HTMLButtonElement | null = null;
+
+const findShortsPivot = (container: HTMLElement): HTMLElement | null => {
+  const pivot = Array.from(container.children).find(
+    (child) => child.localName === SHORTS_PIVOT_LOCAL_NAME,
   );
 
-  const visible = candidates
-    .map((node) => ({ node, rect: node.getBoundingClientRect() }))
-    .filter(({ rect }) => {
-      if (rect.width < 16 || rect.height < 16) {
-        return false;
-      }
-
-      if (rect.bottom < 0 || rect.top > window.innerHeight) {
-        return false;
-      }
-
-      return rect.left > window.innerWidth * 0.5;
-    });
-
-  if (visible.length === 0) {
-    return null;
-  }
-
-  visible.sort((a, b) => {
-    if (Math.abs(a.rect.left - b.rect.left) > 2) {
-      return b.rect.left - a.rect.left;
-    }
-
-    return a.rect.top - b.rect.top;
-  });
-
-  return visible[0]?.rect || null;
+  return (pivot as HTMLElement | undefined) || null;
 };
 
-const removeShortsFloatingButton = (): void => {
+const ensureShortsSlot = (): { slot: HTMLDivElement; button: HTMLButtonElement } => {
+  if (!shortsSlot) {
+    shortsSlot = document.createElement('div');
+    shortsSlot.id = SHORTS_SLOT_ID;
+    shortsSlot.className = 'lce-youtube-shorts-slot';
+  }
+
+  if (!shortsButton) {
+    shortsButton = createActionButton('shorts');
+    shortsButton.setAttribute(BUTTON_ATTRIBUTE, '1');
+  }
+
+  if (shortsButton.parentElement !== shortsSlot) {
+    shortsSlot.appendChild(shortsButton);
+  }
+
+  return { slot: shortsSlot, button: shortsButton };
+};
+
+const placeShortsSlot = (container: HTMLElement, slot: HTMLDivElement): void => {
+  const pivot = findShortsPivot(container);
+
+  if (pivot) {
+    if (slot.parentElement !== container || slot.nextElementSibling !== pivot) {
+      container.insertBefore(slot, pivot);
+    }
+    return;
+  }
+
+  if (slot.parentElement !== container || container.lastElementChild !== slot) {
+    container.appendChild(slot);
+  }
+};
+
+const removeShortsSlot = (): void => {
+  const slots = Array.from(document.querySelectorAll<HTMLElement>(`#${SHORTS_SLOT_ID}`));
+
+  for (const slot of slots) {
+    slot.remove();
+  }
+};
+
+// Nettoyage de l'ancienne pastille flottante (version précédente du bouton) :
+// elle était posée sur le body avec des coordonnées calculées, d'où le bug.
+const removeLegacyShortsFloatingButton = (): void => {
   const floating = document.getElementById(SHORTS_FLOATING_BUTTON_ID);
 
   if (floating) {
@@ -765,19 +794,20 @@ const resolveWatchInlineMountContainer = (candidate: HTMLElement): HTMLElement |
   return candidate;
 };
 
-const upsertShortsFloatingButton = (targetUrl: string, container: HTMLElement | null): void => {
-  let button = document.getElementById(SHORTS_FLOATING_BUTTON_ID) as HTMLButtonElement | null;
+const upsertInlineShortsButton = (targetUrl: string, container: HTMLElement): void => {
+  const { slot, button } = ensureShortsSlot();
 
-  if (!button) {
-    button = createActionButton('shorts');
-    button.id = SHORTS_FLOATING_BUTTON_ID;
-    button.setAttribute(BUTTON_ATTRIBUTE, '1');
-    document.body.appendChild(button);
+  // Une seule pastille : si une instance précédente du content script en a
+  // laissé une autre dans le document, elle est retirée au profit de la nôtre.
+  for (const staleSlot of Array.from(document.querySelectorAll<HTMLElement>(`#${SHORTS_SLOT_ID}`))) {
+    if (staleSlot !== slot) {
+      staleSlot.remove();
+    }
   }
 
   rememberActionTarget(button, targetUrl);
   applyVariantClass(button, 'shorts');
-  button.classList.add('lce-button-youtube-shorts-floating');
+  button.classList.remove('lce-button-youtube-shorts-floating');
 
   if (!isStateClass(button)) {
     // Le balayage repasse à chaque frame : on rappelle le libellé sans
@@ -785,17 +815,7 @@ const upsertShortsFloatingButton = (targetUrl: string, container: HTMLElement | 
     setButtonLabel(button, DEFAULT_BUTTON_TITLE);
   }
 
-  const anchorRect = getShortsActionAnchorRect();
-  const fallbackRect = container?.getBoundingClientRect() || null;
-  const originLeft = anchorRect
-    ? anchorRect.left + anchorRect.width / 2 - 24
-    : fallbackRect
-      ? fallbackRect.right - 24
-      : window.innerWidth - 84;
-  const originTop = anchorRect ? anchorRect.top - 62 : fallbackRect ? fallbackRect.top + 6 : 108;
-
-  button.style.left = `${clamp(originLeft, 8, window.innerWidth - 56)}px`;
-  button.style.top = `${clamp(originTop, 8, window.innerHeight - 56)}px`;
+  placeShortsSlot(container, slot);
 };
 
 const upsertInlineWatchButton = (targetUrl: string, container: HTMLElement): void => {
@@ -870,18 +890,19 @@ const isYoutubeFullscreenActive = (): boolean => {
 
 const scanYoutubeTargets = async (): Promise<void> => {
   removeLegacyFloatingButton();
+  removeLegacyShortsFloatingButton();
 
   const isReady = await hasExtensionAuth();
 
   if (!isReady) {
-    removeShortsFloatingButton();
+    removeShortsSlot();
     removeWatchFloatingButton();
     removeInlineWatchButtons();
     return;
   }
 
   if (isYoutubeFullscreenActive()) {
-    removeShortsFloatingButton();
+    removeShortsSlot();
     removeWatchFloatingButton();
     removeInlineWatchButtons();
     return;
@@ -890,7 +911,7 @@ const scanYoutubeTargets = async (): Promise<void> => {
   const currentUrl = getCurrentYoutubeUrl();
 
   if (!currentUrl) {
-    removeShortsFloatingButton();
+    removeShortsSlot();
     removeWatchFloatingButton();
     removeInlineWatchButtons();
     return;
@@ -901,11 +922,17 @@ const scanYoutubeTargets = async (): Promise<void> => {
     removeWatchFloatingButton();
     removeInlineWatchButtons();
     const shortsContainer = resolveTargetContainer('shorts');
-    upsertShortsFloatingButton(currentUrl, shortsContainer);
+
+    if (!shortsContainer) {
+      removeShortsSlot();
+      return;
+    }
+
+    upsertInlineShortsButton(currentUrl, shortsContainer);
     return;
   }
 
-  removeShortsFloatingButton();
+  removeShortsSlot();
   removeWatchFloatingButton();
 
   const watchContainer = resolveTargetContainer('watch');

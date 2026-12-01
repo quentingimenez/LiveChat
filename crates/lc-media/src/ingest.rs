@@ -20,7 +20,7 @@ use crate::download::{self, DownloadResult};
 use crate::edit::{self, EditPlan, EditRecipe, EditSource};
 use crate::error::{MediaError, MediaErrorCode, MediaResult};
 use crate::guard;
-use crate::probe;
+use crate::probe::{self, ProbeInfo};
 use crate::resolve::{self, ResolvedMedia};
 use crate::source::{self, kind_from_mime, mime_from_extension, MediaSource, SourceKind};
 use crate::storage::MediaStorage;
@@ -124,6 +124,37 @@ pub struct MediaPipeline {
     config: MediaConfig,
 }
 
+/// Refuse une vidéo dont la durée dépasse `config.video.max_duration_sec`.
+///
+/// Un seul point d'application : le plafond vaut pour les URL et les envois
+/// locaux, après la sonde et avant toute normalisation. Audio et images ne
+/// sont pas concernés ; une durée inconnue n'est pas comparée.
+fn enforce_video_duration_limit(
+    config: &MediaConfig,
+    kind: Option<MediaKind>,
+    probed: Option<&ProbeInfo>,
+) -> MediaResult<()> {
+    let Some(max) = config.video.max_duration_sec else {
+        return Ok(());
+    };
+    if kind != Some(MediaKind::Video) {
+        return Ok(());
+    }
+    let Some(duration) = probed
+        .and_then(|probed| probed.duration_sec)
+        .filter(|duration| duration.is_finite() && *duration > 0.0)
+    else {
+        return Ok(());
+    };
+    if duration <= f64::from(max) {
+        return Ok(());
+    }
+    Err(MediaError::new(
+        MediaErrorCode::VideoDurationLimit,
+        format!("vidéo trop longue : {duration:.1} s > {max} s (MEDIA_VIDEO_MAX_DURATION_SEC)"),
+    ))
+}
+
 impl MediaPipeline {
     /// Construit le pipeline.
     pub fn new(config: MediaConfig) -> MediaResult<Self> {
@@ -143,28 +174,31 @@ impl MediaPipeline {
         &self.limiter
     }
 
-    /// Applique la borne totale d'une ingestion
+    /// Échéance absolue de la phase réseau d'une ingestion
     /// ([`crate::config::DownloadConfig::ingest_timeout`]).
     ///
-    /// Chaque étape du pipeline a son propre timeout ; celle-ci couvre
-    /// l'ensemble pour qu'une ingestion ne puisse pas enchaîner les étapes
-    /// (résolution d'URL courte, réessais de cookie TikTok, téléchargement,
-    /// transcodage) pendant des dizaines de minutes en gardant un permis du
-    /// sémaphore et une requête HTTP ouverte. L'échéance produit
-    /// [`MediaErrorCode::DownloadTimeout`] afin que le service enregistre
-    /// l'échec et nettoie les fichiers partiels.
-    async fn with_deadline<F, T>(&self, future: F) -> MediaResult<T>
+    /// Elle couvre la résolution, la validation de la cible, l'attente du
+    /// permis et le téléchargement. La normalisation n'est plus couverte : ses
+    /// processus ffmpeg sont bornés par leur budget proportionnel
+    /// ([`transcode::transcode_budget`]). Une ingestion locale n'a pas de phase
+    /// réseau et n'est donc jamais coupée par cette échéance.
+    fn network_deadline(&self) -> tokio::time::Instant {
+        tokio::time::Instant::now() + self.config.download.ingest_timeout
+    }
+
+    /// Applique l'échéance réseau et produit
+    /// [`MediaErrorCode::DownloadTimeout`] au dépassement.
+    async fn with_deadline<F, T>(&self, deadline: tokio::time::Instant, future: F) -> MediaResult<T>
     where
         F: std::future::Future<Output = MediaResult<T>>,
     {
-        let deadline = self.config.download.ingest_timeout;
-        match tokio::time::timeout(deadline, future).await {
+        match tokio::time::timeout_at(deadline, future).await {
             Ok(result) => result,
             Err(_elapsed) => Err(MediaError::new(
                 MediaErrorCode::DownloadTimeout,
                 format!(
-                    "l'ingestion a dépassé le délai total de {:.1} s",
-                    deadline.as_secs_f64()
+                    "l'ingestion a dépassé le délai réseau de {:.1} s",
+                    self.config.download.ingest_timeout.as_secs_f64()
                 ),
             )),
         }
@@ -172,33 +206,50 @@ impl MediaPipeline {
 
     /// Ingère une URL brute (résolution de source incluse).
     ///
-    /// Le travail est borné par [`crate::config::DownloadConfig::ingest_timeout`] : une
-    /// ingestion qui cumule résolution lente, téléchargement et transcodage
-    /// échoue au lieu de tourner indéfiniment.
+    /// Seule la phase réseau (résolution + téléchargement) est bornée par
+    /// [`crate::config::DownloadConfig::ingest_timeout`] ; la normalisation qui
+    /// suit a son propre budget.
     pub async fn ingest_url(&self, raw: &str) -> MediaResult<IngestedMedia> {
-        self.with_deadline(self.resolve_and_ingest(raw)).await
+        let deadline = self.network_deadline();
+        let source = self.resolve_source_bounded(raw, deadline).await?;
+        self.ingest_source_inner(&source, deadline).await
     }
 
-    /// Résout une URL brute puis l'ingère (cœur de [`Self::ingest_url`]).
-    async fn resolve_and_ingest(&self, raw: &str) -> MediaResult<IngestedMedia> {
-        let source = source::resolve_source(&self.config, raw)
-            .await?
-            .ok_or_else(|| {
-                MediaError::new(
-                    MediaErrorCode::UnsupportedSource,
-                    "aucune source média fournie",
-                )
-            })?;
-        self.ingest_source_inner(&source).await
+    /// Résout une URL brute sous l'échéance réseau (cœur de [`Self::ingest_url`]).
+    async fn resolve_source_bounded(
+        &self,
+        raw: &str,
+        deadline: tokio::time::Instant,
+    ) -> MediaResult<MediaSource> {
+        self.with_deadline(deadline, async {
+            source::resolve_source(&self.config, raw)
+                .await?
+                .ok_or_else(|| {
+                    MediaError::new(
+                        MediaErrorCode::UnsupportedSource,
+                        "aucune source média fournie",
+                    )
+                })
+        })
+        .await
     }
 
     /// Ingère une source déjà normalisée.
+    ///
+    /// La baisse de résolution et le téléchargement sont bornés par
+    /// [`crate::config::DownloadConfig::ingest_timeout`] ; la normalisation a
+    /// son propre budget.
     pub async fn ingest_source(&self, source: &MediaSource) -> MediaResult<IngestedMedia> {
-        self.with_deadline(self.ingest_source_inner(source)).await
+        let deadline = self.network_deadline();
+        self.ingest_source_inner(source, deadline).await
     }
 
-    /// Corps de [`Self::ingest_source`], sans la borne totale.
-    async fn ingest_source_inner(&self, source: &MediaSource) -> MediaResult<IngestedMedia> {
+    /// Corps de [`Self::ingest_source`], avec l'échéance réseau.
+    async fn ingest_source_inner(
+        &self,
+        source: &MediaSource,
+        deadline: tokio::time::Instant,
+    ) -> MediaResult<IngestedMedia> {
         match source.source_kind {
             SourceKind::LocalFile | SourceKind::Gtts | SourceKind::Unknown => {
                 return Err(MediaError::new(
@@ -213,44 +264,52 @@ impl MediaPipeline {
             | SourceKind::TikTok
             | SourceKind::Twitter
             | SourceKind::Tenor
-            | SourceKind::DirectMedia => {
-                guard::validate_target(&source.canonical_url).await?;
-            }
+            | SourceKind::DirectMedia => {}
         }
         let started = std::time::Instant::now();
-        let resolved = match resolve::resolve_media(&self.config, source).await {
-            Ok(resolved) => Some(resolved),
-            Err(error) => {
-                tracing::debug!(
-                    source = %source.canonical_url,
-                    "résolution de source ignorée : {error}"
-                );
-                None
-            }
-        };
+        let resolved = self
+            .with_deadline(deadline, async {
+                guard::validate_target(&source.canonical_url).await?;
+                Ok::<_, MediaError>(match resolve::resolve_media(&self.config, source).await {
+                    Ok(resolved) => Some(resolved),
+                    Err(error) => {
+                        tracing::debug!(
+                            source = %source.canonical_url,
+                            "résolution de source ignorée : {error}"
+                        );
+                        None
+                    }
+                })
+            })
+            .await?;
         tracing::info!(
             source_kind = ?source.source_kind,
             resolve_ms = elapsed_ms(started),
             "ingestion : source résolue"
         );
-        self.ingest_resolved_inner(source, resolved).await
+        self.ingest_resolved_inner(source, resolved, deadline).await
     }
 
     /// Ingère une source avec des métadonnées de résolution déjà connues.
+    ///
+    /// Seule la phase de téléchargement est bornée par
+    /// [`crate::config::DownloadConfig::ingest_timeout`] ; la normalisation a
+    /// son propre budget.
     pub async fn ingest_resolved(
         &self,
         source: &MediaSource,
         resolved: Option<ResolvedMedia>,
     ) -> MediaResult<IngestedMedia> {
-        self.with_deadline(self.ingest_resolved_inner(source, resolved))
-            .await
+        let deadline = self.network_deadline();
+        self.ingest_resolved_inner(source, resolved, deadline).await
     }
 
-    /// Corps de [`Self::ingest_resolved`], sans la borne totale.
+    /// Corps de [`Self::ingest_resolved`], avec l'échéance réseau.
     async fn ingest_resolved_inner(
         &self,
         source: &MediaSource,
         resolved: Option<ResolvedMedia>,
+        deadline: tokio::time::Instant,
     ) -> MediaResult<IngestedMedia> {
         let started = std::time::Instant::now();
         let _permit = self.limiter.acquire().await?;
@@ -264,9 +323,14 @@ impl MediaPipeline {
             )
         })?;
         let step = std::time::Instant::now();
-        let download =
-            download::download_source(source, resolved.as_ref(), &self.config, temp_dir.path())
-                .await?;
+        // Le téléchargement seul reste sous l'échéance réseau ; la
+        // normalisation qui suit n'y est plus soumise.
+        let download = self
+            .with_deadline(
+                deadline,
+                download::download_source(source, resolved.as_ref(), &self.config, temp_dir.path()),
+            )
+            .await?;
         let download_ms = elapsed_ms(step);
         let step = std::time::Instant::now();
         let normalized = self
@@ -424,27 +488,11 @@ impl MediaPipeline {
         })
     }
 
-    /// Shared body of the local-file ingestions, bounded by the total deadline.
+    /// Shared body of the local-file ingestions.
+    ///
+    /// A local upload has no network phase: `ingest_timeout` does not bound it.
+    /// The normalization is bounded by the proportional budget of each ffmpeg.
     async fn ingest_local(
-        &self,
-        path: &Path,
-        original_filename: &str,
-        content_type_hint: Option<&str>,
-        content_sha256: &str,
-        already_normalized: bool,
-    ) -> MediaResult<IngestedMedia> {
-        self.with_deadline(self.ingest_local_inner(
-            path,
-            original_filename,
-            content_type_hint,
-            content_sha256,
-            already_normalized,
-        ))
-        .await
-    }
-
-    /// Corps de [`Self::ingest_local`], sans la borne totale.
-    async fn ingest_local_inner(
         &self,
         path: &Path,
         original_filename: &str,
@@ -553,6 +601,16 @@ impl MediaPipeline {
             &self.config
         };
         let rendered_gif = already_normalized && download.mime.as_deref() == Some("image/gif");
+        if !rendered_gif && config.video.max_duration_sec.is_some() {
+            // Le plafond de durée est appliqué ici, après le téléchargement et
+            // avant toute normalisation : un seul point couvre l'URL et l'envoi
+            // local. Sans plafond configuré, aucun ffprobe supplémentaire.
+            let probed = probe::probe(&config.tools.ffprobe, &download.path, probe::PROBE_TIMEOUT)
+                .await
+                .ok();
+            let kind = transcode::detect_kind(download.mime.as_deref(), probed.as_ref());
+            enforce_video_duration_limit(config, kind, probed.as_ref())?;
+        }
         let normalized = if rendered_gif {
             // An animated GIF has a duration and would be detected as a video
             // (then encoded as a silent MP4): a GIF exported by an edit is
@@ -830,6 +888,109 @@ mod tests {
         );
     }
 
+    fn probed_media(duration_sec: f64, has_video: bool, has_audio: bool) -> probe::ProbeInfo {
+        probe::ProbeInfo {
+            duration_sec: Some(duration_sec),
+            video_codec: has_video.then(|| "h264".to_string()),
+            audio_codec: has_audio.then(|| "aac".to_string()),
+            has_video,
+            has_audio,
+            ..probe::ProbeInfo::default()
+        }
+    }
+
+    fn config_with_video_limit(max: Option<u32>) -> MediaConfig {
+        let mut config = MediaConfig::default();
+        config.video.max_duration_sec = max;
+        config
+    }
+
+    // Ce que protège ce test : une vidéo au-delà du plafond configuré est
+    // refusée avant toute normalisation, avec un message qui nomme la variable.
+    #[test]
+    fn refuses_a_video_over_the_configured_duration_limit() {
+        let config = config_with_video_limit(Some(90));
+        let probed = probed_media(91.0, true, true);
+        let kind = transcode::detect_kind(None, Some(&probed));
+        assert_eq!(kind, Some(MediaKind::Video));
+        let error = enforce_video_duration_limit(&config, kind, Some(&probed))
+            .expect_err("une vidéo de 91 s dépasse le plafond de 90 s");
+        assert_eq!(error.code(), MediaErrorCode::VideoDurationLimit);
+        assert_eq!(
+            error.message(),
+            "vidéo trop longue : 91.0 s > 90 s (MEDIA_VIDEO_MAX_DURATION_SEC)"
+        );
+    }
+
+    // Ce que protège ce test : une vidéo sous le plafond, ou exactement à la
+    // limite, passe (le contrôle est strictement supérieur).
+    #[test]
+    fn accepts_a_video_within_the_configured_duration_limit() {
+        let config = config_with_video_limit(Some(90));
+        for duration in [60.0, 90.0] {
+            let probed = probed_media(duration, true, true);
+            assert!(
+                enforce_video_duration_limit(&config, Some(MediaKind::Video), Some(&probed))
+                    .is_ok(),
+                "duration={duration}"
+            );
+        }
+    }
+
+    // Ce que protège ce test : sans variable configurée, aucune durée n'est
+    // refusée — le plafond est opt-in.
+    #[test]
+    fn no_configured_limit_means_no_check() {
+        let config = config_with_video_limit(None);
+        let probed = probed_media(36_000.0, true, true);
+        assert!(
+            enforce_video_duration_limit(&config, Some(MediaKind::Video), Some(&probed)).is_ok()
+        );
+    }
+
+    // Ce que protège ce test : la variable est `MEDIA_VIDEO_*` ; un audio ou
+    // une image de même durée ne sont jamais refusés.
+    #[test]
+    fn duration_limit_does_not_apply_to_audio_or_images() {
+        let config = config_with_video_limit(Some(90));
+        let audio = probe::ProbeInfo {
+            duration_sec: Some(600.0),
+            has_audio: true,
+            audio_codec: Some("mp3".to_string()),
+            ..probe::ProbeInfo::default()
+        };
+        let audio_kind = transcode::detect_kind(None, Some(&audio));
+        assert_eq!(audio_kind, Some(MediaKind::Audio));
+        assert!(enforce_video_duration_limit(&config, audio_kind, Some(&audio)).is_ok());
+
+        let image = probe::ProbeInfo {
+            duration_sec: Some(600.0),
+            format_name: Some("image2".to_string()),
+            video_codec: Some("png".to_string()),
+            has_video: true,
+            ..probe::ProbeInfo::default()
+        };
+        let image_kind = transcode::detect_kind(None, Some(&image));
+        assert_eq!(image_kind, Some(MediaKind::Image));
+        assert!(enforce_video_duration_limit(&config, image_kind, Some(&image)).is_ok());
+    }
+
+    // Ce que protège ce test : une durée inconnue ne peut pas être comparée au
+    // plafond ; elle n'est pas refusée (aucune valeur inventée).
+    #[test]
+    fn unknown_duration_is_not_checked_against_the_limit() {
+        let config = config_with_video_limit(Some(90));
+        let probed = probe::ProbeInfo {
+            has_video: true,
+            video_codec: Some("h264".to_string()),
+            ..probe::ProbeInfo::default()
+        };
+        assert!(
+            enforce_video_duration_limit(&config, Some(MediaKind::Video), Some(&probed)).is_ok()
+        );
+        assert!(enforce_video_duration_limit(&config, Some(MediaKind::Video), None).is_ok());
+    }
+
     fn png_bytes(min_len: usize) -> Vec<u8> {
         let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
         bytes.resize(min_len.max(bytes.len()), 0);
@@ -908,14 +1069,15 @@ mod tests {
         assert_eq!(error.code(), MediaErrorCode::InvalidMedia);
     }
 
-    /// Une ingestion qui tient dans sa borne n'est pas coupée par l'échéance.
+    /// Une ingestion locale n'a pas de phase réseau : l'échéance
+    /// `ingest_timeout` ne doit pas couper sa normalisation, même à zéro.
     #[tokio::test]
-    async fn a_local_ingestion_within_the_deadline_still_succeeds() {
+    async fn local_ingestion_ignores_the_network_deadline() {
         let directory = tempfile::TempDir::new().unwrap();
         let mut config = MediaConfig::default();
         config.storage.directory = directory.path().join("media");
         config.tools.ffprobe = directory.path().join("missing-ffprobe");
-        config.download.ingest_timeout = Duration::from_secs(60);
+        config.download.ingest_timeout = Duration::ZERO;
         let pipeline = MediaPipeline::new(config).unwrap();
         let path = directory.path().join("upload-tiny.bin");
         tokio::fs::write(&path, TINY_PNG).await.unwrap();
@@ -923,15 +1085,15 @@ mod tests {
         let ingested = pipeline
             .ingest_local_file(&path, "tiny.png", None)
             .await
-            .expect("ingestion dans les délais");
+            .expect("une ingestion locale n'a pas de phase réseau à borner");
         assert_eq!(ingested.normalized.kind, MediaKind::Image);
     }
 
-    /// Le téléchargement d'une source distante est borné aussi, sans attendre
-    /// le timeout d'une étape (aucune requête réseau n'est nécessaire : la
-    /// borne coupe avant).
+    /// Le téléchargement d'une source distante reste borné par l'échéance
+    /// réseau (résolution + téléchargement), sans attendre le timeout d'une
+    /// étape (aucune requête réseau n'est nécessaire : la borne coupe avant).
     #[tokio::test]
-    async fn url_ingestion_is_bounded_by_the_total_deadline() {
+    async fn url_ingestion_is_bounded_by_the_network_deadline() {
         let mut config = MediaConfig::default();
         config.download.ingest_timeout = Duration::ZERO;
         let pipeline = MediaPipeline::new(config).unwrap();

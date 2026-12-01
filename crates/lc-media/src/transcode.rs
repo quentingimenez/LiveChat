@@ -52,6 +52,34 @@ pub const VIDEO_MIME: &str = "video/mp4";
 /// explicit rate, the AAC encoder keeps 96 kHz, which doubles the audio
 /// decoding work of every overlay for no audible gain.
 pub const NORMALIZED_AUDIO_RATE: &str = "48000";
+/// Facteur du budget de transcodage : deux secondes par seconde de média.
+pub const TRANSCODE_TIMEOUT_FACTOR: f64 = 2.0;
+/// Marge fixe du budget de transcodage, en secondes.
+pub const TRANSCODE_TIMEOUT_MARGIN_SEC: f64 = 120.0;
+/// Plafond du budget de transcodage : 4 h.
+pub const TRANSCODE_TIMEOUT_CAP_SEC: u64 = 14_400;
+
+/// Budget d'un processus ffmpeg de normalisation pour un média de
+/// `duration_sec` secondes.
+///
+/// Le budget vaut `TRANSCODE_TIMEOUT_MARGIN_SEC` + `TRANSCODE_TIMEOUT_FACTOR` ×
+/// durée, entre le timeout de téléchargement (plancher) et
+/// [`TRANSCODE_TIMEOUT_CAP_SEC`] (plafond). Une durée inconnue ou
+/// inexploitable (nulle, négative, non finie) vaut zéro : le budget retombe sur
+/// le plancher. Un média d'une heure obtient ~2 h 02, un média de 4 h ou plus
+/// est plafonné à 4 h. Le plafond reste la borne dure, même si le plancher de
+/// configuration le dépasse.
+pub fn transcode_budget(config: &MediaConfig, duration_sec: Option<f64>) -> Duration {
+    let media_sec = duration_sec
+        .filter(|duration| duration.is_finite() && *duration > 0.0)
+        .unwrap_or(0.0);
+    let budget_sec = TRANSCODE_TIMEOUT_MARGIN_SEC + TRANSCODE_TIMEOUT_FACTOR * media_sec;
+    let budget = Duration::try_from_secs_f64(budget_sec)
+        .unwrap_or_else(|_| Duration::from_secs(TRANSCODE_TIMEOUT_CAP_SEC));
+    budget
+        .max(config.download.timeout)
+        .min(Duration::from_secs(TRANSCODE_TIMEOUT_CAP_SEC))
+}
 
 /// Résultat d'une normalisation réussie.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -206,7 +234,8 @@ async fn normalize_downloaded_media_with_min_image_size(
             )
         })?;
     }
-    match kind {
+    let encode_started = std::time::Instant::now();
+    let normalized = match kind {
         MediaKind::Image => normalize_image_with_min_size(
             input,
             content_type,
@@ -221,7 +250,17 @@ async fn normalize_downloaded_media_with_min_image_size(
             MediaErrorCode::LiveStream,
             "un direct est relayé, jamais enregistré",
         )),
-    }
+    }?;
+    // Ce que protège ce log : une ingestion lente doit être imputable à une
+    // étape précise (sonde, encodage) sans instrumenter ffmpeg lui-même.
+    tracing::info!(
+        ?kind,
+        probe_ms,
+        encode_ms = crate::ingest::elapsed_ms(encode_started),
+        total_ms = crate::ingest::elapsed_ms(started),
+        "normalisation : média prêt"
+    );
+    Ok(normalized)
 }
 
 /// Normalise une image raster en la copiant avec la bonne extension.
@@ -396,10 +435,11 @@ pub async fn normalize_audio(
         }
     } else {
         let args = build_audio_args(input, &staged, &level);
+        let timeout = transcode_budget(config, probed.and_then(|probed| probed.duration_sec));
         let output_command = process::run_command(
             &config.tools.ffmpeg,
             &args,
-            config.download.timeout,
+            timeout,
             MediaErrorCode::TranscodeFailed,
         )
         .await;
@@ -570,10 +610,11 @@ pub async fn normalize_video(
         }
         VideoPlan::CopyVideo { audio } => {
             let args = build_video_remux_args(input, &staged, audio, &level);
+            let timeout = transcode_budget(config, probed.and_then(|probed| probed.duration_sec));
             let remuxed = process::run_command(
                 &config.tools.ffmpeg,
                 &args,
-                config.download.timeout,
+                timeout,
                 MediaErrorCode::TranscodeFailed,
             )
             .await;
@@ -631,15 +672,18 @@ async fn transcode_video(
     let nvenc_available = match config.video.encoder {
         VideoEncoder::LibX264 => false,
         VideoEncoder::H264Nvenc | VideoEncoder::Auto => {
+            // Détection d'encodeur, pas un encodage : sa durée ne dépend pas du
+            // média, elle garde le timeout de téléchargement.
             has_nvenc(&config.tools.ffmpeg, config.download.timeout).await
         }
     };
     let (encoder, preset) = resolve_video_encoder(&config.video, nvenc_available);
+    let timeout = transcode_budget(config, probed.and_then(|probed| probed.duration_sec));
     let args = build_video_transcode_args(input, staged, config, probed, level, &encoder, &preset);
     let first = process::run_command(
         &config.tools.ffmpeg,
         &args,
-        config.download.timeout,
+        timeout,
         MediaErrorCode::TranscodeFailed,
     )
     .await;
@@ -664,7 +708,7 @@ async fn transcode_video(
     if let Err(fallback_error) = process::run_command(
         &config.tools.ffmpeg,
         &fallback_args,
-        config.download.timeout,
+        timeout,
         MediaErrorCode::TranscodeFailed,
     )
     .await
@@ -1088,10 +1132,11 @@ pub async fn measure_audio_level(
         return AudioLevel::Keep;
     }
     let started = std::time::Instant::now();
+    let timeout = transcode_budget(config, probed.and_then(|probed| probed.duration_sec));
     let measured = process::run_command(
         &config.tools.ffmpeg,
         &loudness_args(input),
-        config.download.timeout,
+        timeout,
         MediaErrorCode::TranscodeFailed,
     )
     .await
@@ -1380,6 +1425,57 @@ mod tests {
             has_audio: true,
             cover: None,
         }
+    }
+
+    // Ce que protège ce test : le budget de transcodage suit la durée du média
+    // (120 s de marge + 2 × la durée), sans jamais descendre sous le timeout de
+    // téléchargement ni dépasser le plafond de 4 h.
+    #[test]
+    fn transcode_budget_scales_with_the_media_duration() {
+        let config = video_config();
+        let floor = config.download.timeout;
+        assert_eq!(floor, Duration::from_secs(180));
+        assert_eq!(transcode_budget(&config, Some(10.0)), floor);
+        assert_eq!(
+            transcode_budget(&config, Some(3_600.0)),
+            Duration::from_secs(7_320)
+        );
+        assert_eq!(
+            transcode_budget(&config, Some(36_000.0)),
+            Duration::from_secs(14_400)
+        );
+        // Durée inconnue ou inexploitable : la marge seule, écrasée par le plancher.
+        for duration in [
+            None,
+            Some(0.0),
+            Some(-5.0),
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+        ] {
+            assert_eq!(
+                transcode_budget(&config, duration),
+                floor,
+                "duration={duration:?}"
+            );
+        }
+    }
+
+    // Ce que protège ce test : le plancher de configuration s'applique, mais le
+    // plafond de 4 h reste la borne dure même si le timeout de téléchargement le
+    // dépasse (une valeur démesurée ne doit pas rouvrir un transcodage sans fin).
+    #[test]
+    fn transcode_budget_never_goes_below_the_download_timeout() {
+        let mut config = video_config();
+        config.download.timeout = Duration::from_secs(600);
+        assert_eq!(
+            transcode_budget(&config, Some(10.0)),
+            config.download.timeout
+        );
+        config.download.timeout = Duration::from_secs(30 * 60 * 60);
+        assert_eq!(
+            transcode_budget(&config, Some(10.0)),
+            Duration::from_secs(TRANSCODE_TIMEOUT_CAP_SEC)
+        );
     }
 
     #[test]
@@ -2121,5 +2217,100 @@ mod tests {
         .unwrap();
         assert_eq!(unknown.duration_cs, None);
         assert_eq!(unknown.duration_sec, Some(1));
+    }
+
+    /// Journal de test : un writer en mémoire branché sur un subscriber local.
+    #[derive(Clone, Default)]
+    struct CapturedLog(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl CapturedLog {
+        fn text(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        }
+
+        /// Vide le journal (le reliquat d'un préchauffage ne doit pas être asserté).
+        fn clear(&self) {
+            self.0.lock().unwrap().clear();
+        }
+    }
+
+    impl std::io::Write for CapturedLog {
+        fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+            match self.0.lock() {
+                Ok(mut log) => {
+                    log.extend_from_slice(buffer);
+                    Ok(buffer.len())
+                }
+                Err(_) => Err(std::io::Error::other("journal de test empoisonné")),
+            }
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLog {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    /// Installe un subscriber local qui écrit dans `captured`.
+    ///
+    /// Le test appelant doit préchauffer le site d'appel puis appeler
+    /// `tracing::callsite::rebuild_interest_cache()` : `tracing` fige l'intérêt
+    /// d'un site à sa première émission, et un autre test du binaire peut l'avoir
+    /// émis sans subscriber avant que celui-ci soit posé.
+    fn install_captured_subscriber(captured: &CapturedLog) -> tracing::subscriber::DefaultGuard {
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(captured.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .finish();
+        tracing::subscriber::set_default(subscriber)
+    }
+
+    // Ce que protège ce test : la normalisation publie dans une seule ligne les
+    // durées par étape (sonde, encodage, total). Sans elles, un délai
+    // d'ingestion n'est pas imputable et l'optimisation se fait à l'aveugle.
+    #[tokio::test(flavor = "current_thread")]
+    async fn normalization_logs_the_stage_timings() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let mut config = video_config();
+        config.tools.ffprobe = directory.path().join("ffprobe-absent");
+        let input = directory.path().join("entree.bin");
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.resize(4096, 0);
+        std::fs::write(&input, png).unwrap();
+        let output_base = directory.path().join("stockage").join("empreinte");
+
+        let captured = CapturedLog::default();
+        let _guard = install_captured_subscriber(&captured);
+
+        // `tracing` fige l'intérêt d'un site d'appel à sa première émission : un
+        // autre test du binaire a pu l'émettre sans subscriber et le figer à
+        // « jamais ». Cette première normalisation enregistre le site, le rebuild
+        // le réévalue avec notre subscriber local, et la seconde est capturée
+        // quel que soit l'ordre d'exécution des tests.
+        normalize_downloaded_media(&input, Some("image/png"), &output_base, &config)
+            .await
+            .expect("image normalisée pour le préchauffage");
+        tracing::callsite::rebuild_interest_cache();
+        captured.clear();
+
+        let normalized =
+            normalize_downloaded_media(&input, Some("image/png"), &output_base, &config)
+                .await
+                .expect("image normalisée");
+        assert_eq!(normalized.kind, MediaKind::Image);
+
+        let log = captured.text();
+        assert!(log.contains("normalisation : média prêt"), "{log}");
+        assert!(log.contains("probe_ms="), "{log}");
+        assert!(log.contains("encode_ms="), "{log}");
+        assert!(log.contains("total_ms="), "{log}");
     }
 }

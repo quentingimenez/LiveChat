@@ -8,7 +8,8 @@
 //!
 //! | Méthode | Chemin | Authentification | Réponse |
 //! |---------|--------|------------------|---------|
-//! | `GET` | `/overlay/media-board/items?q=&limit=&offset=` | Bearer | `{total, limit, offset, items}` |
+//! | `GET` | `/overlay/media-board/items?q=&limit=&cursor=` | Bearer | `{items, nextCursor, total, limit}` (`total` nul dès la 2e page) |
+//! | `GET` | `/overlay/media-board/items/{itemId}` | Bearer | `{item}` (même objet que dans la liste) |
 //! | `POST` | `/overlay/media-board/items` | Bearer | `202 {ingestionId}` |
 //! | `POST` | `/overlay/media-board/uploads` (+ `PUT …/{uploadId}/parts`, `POST …/{uploadId}/complete`) | Bearer | `202 {ingestionId}` on completion (see `media_upload`) |
 //! | `POST` | `/overlay/media-board/items/{itemId}/edit` | Bearer | `202 {ingestionId}` (see [`super::media_edit`]) |
@@ -18,6 +19,13 @@
 //! | `GET` | `/overlay/media-board/media/{assetId}?clientId=&exp=&sig=` | URL signée | flux binaire (`Range` supporté) |
 //! | `PATCH` | `/overlay/media-board/items/{itemId}` | Bearer | `{updated:true, item:{id,title,message}}` |
 //! | `DELETE` | `/overlay/media-board/items/{itemId}` | Bearer | `{deleted}` |
+//!
+//! La liste est paginée par curseur : `limit` (défaut 50, borné 1..=200) et
+//! `cursor` (opaque, base64url) remplacent l'ancien `offset`. L'ordre reste
+//! `created_at DESC, id ASC` ; `nextCursor` vaut `null` sur la dernière page et
+//! `total` n'est renseigné que sur la première. Un curseur illisible répond
+//! `400 invalid_cursor`. Le même contrat sert la route admin
+//! `/admin/api/guilds/{id}/media-board/items`.
 //!
 //! ## Asynchronous ingestion
 //!
@@ -64,13 +72,14 @@
 //! peut pas être influencé par le corps de requête. Le flux média signé applique
 //! la même règle de visibilité à partir du rôle du client.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use base64::Engine as _;
 use lc_domain::rights::{Action, Surface};
 use lc_domain::{
     GuildId, GuildMember, GuildRole, MediaAsset, MediaAssetId, MediaBoardItem, MediaBoardItemId,
@@ -107,7 +116,7 @@ const AUTHOR_NAME_MAX_CHARS: usize = 120;
 /// Taille d'un mébioctet.
 const MIB: u64 = 1024 * 1024;
 
-/// Query de liste (tout optionnel, parité legacy `q/limit/offset`).
+/// Query de liste (tout optionnel : `q`, `limit`, `cursor`).
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ListQuery {
@@ -117,9 +126,9 @@ pub(crate) struct ListQuery {
     /// Taille de page demandée (défaut 50, clamp 1..=200).
     #[serde(default)]
     pub(crate) limit: Option<String>,
-    /// Décalage (défaut 0).
+    /// Curseur opaque de la page précédente (absent pour la première page).
     #[serde(default)]
-    pub(crate) offset: Option<String>,
+    pub(crate) cursor: Option<String>,
     /// Ancien filtre admin : doit correspondre à la guilde du Bearer.
     #[serde(default)]
     pub(crate) guild_id: Option<String>,
@@ -182,6 +191,73 @@ pub(crate) async fn list_items_payload(
     actor: &ActorInfo,
     query: &ListQuery,
 ) -> Result<Value, Response> {
+    let limit = normalize_limit(query.limit.as_deref());
+    let cursor = match query.cursor.as_deref() {
+        Some(raw) => Some(decode_cursor(raw).ok_or_else(invalid_cursor)?),
+        None => None,
+    };
+    let search = query
+        .q
+        .as_deref()
+        .map(|value| truncate_chars(value.trim(), TITLE_MAX_CHARS).to_lowercase())
+        .filter(|value| !value.is_empty());
+    // B-03 : filtre, tri, pagination et comptage poussés en SQL. `total` n'est
+    // calculé que pour la première page : une page suivante porte son curseur.
+    let count_total = cursor.is_none();
+    let (items, next_cursor, total) = load_board_items(
+        state,
+        actor,
+        search.as_deref(),
+        limit,
+        cursor.as_ref(),
+        None,
+        count_total,
+    )
+    .await?;
+
+    Ok(serde_json::json!({
+        "items": items,
+        "nextCursor": next_cursor,
+        "total": total,
+        "limit": limit,
+    }))
+}
+
+/// Reads one board item (`GET /overlay/media-board/items/{itemId}`).
+///
+/// It reuses the list's page query with an item-id filter and the very same
+/// per-row serialization, so the `item` object is identical to the one the list
+/// returns for that row.
+pub(crate) async fn get_item_payload(
+    state: &AppState,
+    actor: &ActorInfo,
+    item_id_raw: &str,
+) -> Result<Value, Response> {
+    let Ok(item_id) = item_id_raw.trim().parse::<MediaBoardItemId>() else {
+        return Err(item_not_found());
+    };
+    let item_key = item_id.to_canonical();
+    let (mut items, _, _) =
+        load_board_items(state, actor, None, 1, None, Some(item_key.as_str()), false).await?;
+    match items.pop() {
+        Some(item) => Ok(serde_json::json!({ "item": item })),
+        None => Err(item_not_found()),
+    }
+}
+
+/// Loads one page of serialized board entries.
+///
+/// `item_id` narrows the same query to a single row (single-item read). The
+/// total is only requested by the caller for a first page without a cursor.
+async fn load_board_items(
+    state: &AppState,
+    actor: &ActorInfo,
+    search: Option<&str>,
+    limit: usize,
+    cursor: Option<&(i64, String)>,
+    item_id: Option<&str>,
+    count_total: bool,
+) -> Result<(Vec<Value>, Option<String>, Option<usize>), Response> {
     let db = db(state)?;
     ensure_board_visible_for(state, db, actor.guild_id(), actor.role()).await?;
 
@@ -194,25 +270,35 @@ pub(crate) async fn list_items_payload(
         crate::media_url::board_url_expiry(u64::try_from(now(state).unix_timestamp()).unwrap_or(0));
     let client_id = actor.client.id.to_canonical();
 
-    let limit = normalize_limit(query.limit.as_deref());
-    let offset = normalize_offset(query.offset.as_deref());
-    let search = query
-        .q
-        .as_deref()
-        .map(|value| truncate_chars(value.trim(), TITLE_MAX_CHARS).to_lowercase())
-        .filter(|value| !value.is_empty());
-
-    // B-03 : filtre, tri, comptage et pagination poussés en SQL. Une requête
-    // pour la page (avec toutes ses jointures), une pour le total, une pour
-    // les membres actifs, une pour les favoris : nombre constant, indépendant
-    // de la taille de la board. `instr(lower(...), ?)` garde la sémantique Rust
-    // d'avant : sous-chaîne insensible à la casse, `%` et `_` littéraux.
-    let page = load_board_page(db, actor.guild_id(), search.as_deref(), limit, offset)
+    // Fetch one extra row to know whether a next page exists, then drop it.
+    let fetch_limit = limit.saturating_add(1);
+    let mut page = load_board_page(db, actor.guild_id(), search, fetch_limit, cursor, item_id)
         .await
         .map_err(|db_error| db_failure("overlay_media_board.list_items", &db_error))?;
-    let total = count_board_rows(db, actor.guild_id(), search.as_deref())
-        .await
-        .map_err(|db_error| db_failure("overlay_media_board.list_total", &db_error))?;
+    let has_more = page.len() > limit;
+    if has_more {
+        page.truncate(limit);
+    }
+    let next_cursor = if has_more {
+        page.last().map(|row| {
+            encode_cursor(
+                lc_domain::time::datetime_to_ms(row.item.created_at),
+                &row.item.id.to_canonical(),
+            )
+        })
+    } else {
+        None
+    };
+    let total = if count_total {
+        Some(
+            count_board_rows(db, actor.guild_id(), search)
+                .await
+                .map_err(|db_error| db_failure("overlay_media_board.list_total", &db_error))?,
+        )
+    } else {
+        None
+    };
+
     // L'auteur est résolu une fois pour toute la page : le filtre « Ajouté par »
     // regroupe les médias d'un même membre, même renommé ou lié à Discord.
     let members = db
@@ -221,7 +307,7 @@ pub(crate) async fn list_items_payload(
         .await
         .map_err(|db_error| db_failure("overlay_media_board.list_members", &db_error))?;
     let authors = BoardAuthors::new(&members);
-    let favorites: std::collections::HashSet<MediaBoardItemId> = match actor.member_id() {
+    let favorites: HashSet<MediaBoardItemId> = match actor.member_id() {
         Some(member_id) => db
             .media_board()
             .favorite_item_ids(member_id)
@@ -229,132 +315,161 @@ pub(crate) async fn list_items_payload(
             .map_err(|db_error| db_failure("overlay_media_board.favorites", &db_error))?
             .into_iter()
             .collect(),
-        None => std::collections::HashSet::new(),
+        None => HashSet::new(),
+    };
+    let context = BoardRowContext {
+        actor,
+        favorites: &favorites,
+        secret,
+        api_origin: &state.config.api_origin(),
+        client_id: &client_id,
+        expires_at_sec,
+    };
+    let mut items = Vec::with_capacity(page.len());
+    for row in page {
+        if let Some(payload) = board_row_payload(row, &authors, &context)? {
+            items.push(payload);
+        }
+    }
+    Ok((items, next_cursor, total))
+}
+
+/// Serialization context shared by the list and the single-item read.
+struct BoardRowContext<'a> {
+    actor: &'a ActorInfo,
+    favorites: &'a HashSet<MediaBoardItemId>,
+    secret: &'a str,
+    api_origin: &'a str,
+    client_id: &'a str,
+    expires_at_sec: u64,
+}
+
+/// Serializes one fully joined board row into its REST object.
+fn board_row_payload(
+    mut row: BoardRow,
+    authors: &BoardAuthors<'_>,
+    context: &BoardRowContext<'_>,
+) -> Result<Option<Value>, Response> {
+    row.author = authors.resolve(&row);
+    let Some(asset) = row.asset.take() else {
+        return Ok(None);
     };
     let sign = |asset_id: &str| {
         crate::media_url::sign_board_url(
-            secret.as_bytes(),
-            &state.config.api_origin(),
+            context.secret.as_bytes(),
+            context.api_origin,
             asset_id,
-            &client_id,
-            expires_at_sec,
+            context.client_id,
+            context.expires_at_sec,
         )
     };
-    let mut items = Vec::with_capacity(page.len());
-    for mut row in page {
-        row.author = authors.resolve(&row);
-        let asset = match row.asset.take() {
-            Some(asset) => asset,
-            None => continue,
-        };
-        let asset_id = asset.id.to_canonical();
-        // A live has no file to preview: the board shows its status instead.
-        let is_live = asset.kind == lc_domain::MediaKind::Live;
-        let media_url = if is_live {
-            None
-        } else {
-            match sign(&asset_id) {
-                Ok(url) => Some(url),
-                Err(error) => {
-                    tracing::warn!(%error, "signature d'une URL du board impossible");
-                    return Err(super::internal_error());
-                }
+    let asset_id = asset.id.to_canonical();
+    // A live has no file to preview: the board shows its status instead.
+    let is_live = asset.kind == lc_domain::MediaKind::Live;
+    let media_url = if is_live {
+        None
+    } else {
+        match sign(&asset_id) {
+            Ok(url) => Some(url),
+            Err(error) => {
+                tracing::warn!(%error, "signature d'une URL du board impossible");
+                return Err(super::internal_error());
             }
-        };
-        let live_status = row
-            .live_status
-            .as_deref()
-            .filter(|_| is_live)
-            .and_then(|raw| lc_domain::LiveStatus::from_db_str(raw).ok())
-            .map(lc_domain::LiveStatus::as_wire_str);
-        let artwork = match (&row.item.artwork_asset_id, &row.artwork) {
-            (Some(_), Some(artwork)) if artwork.is_ready() => {
-                match sign(&artwork.id.to_canonical()) {
-                    Ok(url) => Some(serde_json::json!({
-                        "url": url,
-                        "width": artwork.width,
-                        "height": artwork.height,
-                    })),
-                    Err(error) => {
-                        tracing::warn!(%error, "signature de l'image d'un média impossible");
-                        None
-                    }
-                }
-            }
-            _ => None,
-        };
-        // A video's thumbnail: the platform's picture of a link, fetched in
-        // the background after the import (see `media::thumbnails`).
-        let thumbnail = match (asset.kind == lc_domain::MediaKind::Video, &row.thumbnail) {
-            (true, Some(picture)) if picture.is_ready() => match sign(&picture.id.to_canonical()) {
-                Ok(url) => Some(serde_json::json!({
-                    "url": url,
-                    "width": picture.width,
-                    "height": picture.height,
-                    // A video's picture keeps its URL when it is replaced
-                    // (the editor's frame rewrites the same cover): the
-                    // size of its bytes tells the client when to fetch it
-                    // again instead of showing the cached one.
-                    "version": picture.size_bytes,
-                })),
-                Err(error) => {
-                    tracing::warn!(%error, "signature de la miniature d'une vidéo impossible");
-                    None
-                }
-            },
-            _ => None,
-        };
-        let mut payload = item_payload(&row.item, &asset);
-        if let Some(object) = payload.as_object_mut() {
-            object.insert("mediaUrl".to_owned(), serde_json::json!(media_url));
-            object.insert(
-                "mediaUrlExpiresAt".to_owned(),
-                serde_json::json!(expires_at_sec.saturating_mul(1000)),
-            );
-            object.insert(
-                "createdByMemberId".to_owned(),
-                serde_json::json!(row.created_by_member_id),
-            );
-            // Identité stable de l'auteur (membre, compte Discord, ou nom
-            // historique) : le filtre du board s'appuie dessus pour ne pas
-            // séparer un membre de son compte Discord lié.
-            object.insert(
-                "createdByAuthorId".to_owned(),
-                serde_json::json!(row.author.as_ref().map(|author| author.key.as_str())),
-            );
-            if let Some(author) = &row.author {
-                object.insert(
-                    "createdByName".to_owned(),
-                    serde_json::json!(author.name.as_str()),
-                );
-            }
-            object.insert(
-                "canEdit".to_owned(),
-                serde_json::json!(actor.can_edit_item(row.created_by_member_id.as_deref())),
-            );
-            object.insert("artwork".to_owned(), serde_json::json!(artwork));
-            object.insert("thumbnail".to_owned(), serde_json::json!(thumbnail));
-            object.insert(
-                "artworkOnOverlay".to_owned(),
-                serde_json::json!(row.item.artwork_on_overlay),
-            );
-            object.insert(
-                "favorite".to_owned(),
-                serde_json::json!(favorites.contains(&row.item.id)),
-            );
-            // `online` / `offline` for a live (what its platform said last),
-            // `null` for every other media.
-            object.insert("liveStatus".to_owned(), serde_json::json!(live_status));
         }
-        items.push(payload);
+    };
+    let live_status = row
+        .live_status
+        .as_deref()
+        .filter(|_| is_live)
+        .and_then(|raw| lc_domain::LiveStatus::from_db_str(raw).ok())
+        .map(lc_domain::LiveStatus::as_wire_str);
+    let artwork = match (&row.item.artwork_asset_id, &row.artwork) {
+        (Some(_), Some(artwork)) if artwork.is_ready() => match sign(&artwork.id.to_canonical()) {
+            Ok(url) => Some(serde_json::json!({
+                "url": url,
+                "width": artwork.width,
+                "height": artwork.height,
+            })),
+            Err(error) => {
+                tracing::warn!(%error, "signature de l'image d'un média impossible");
+                None
+            }
+        },
+        _ => None,
+    };
+    // A video's thumbnail: the platform's picture of a link, fetched in
+    // the background after the import (see `media::thumbnails`).
+    let thumbnail = match (asset.kind == lc_domain::MediaKind::Video, &row.thumbnail) {
+        (true, Some(picture)) if picture.is_ready() => match sign(&picture.id.to_canonical()) {
+            Ok(url) => Some(serde_json::json!({
+                "url": url,
+                "width": picture.width,
+                "height": picture.height,
+                // A video's picture keeps its URL when it is replaced
+                // (the editor's frame rewrites the same cover): the
+                // size of its bytes tells the client when to fetch it
+                // again instead of showing the cached one.
+                "version": picture.size_bytes,
+            })),
+            Err(error) => {
+                tracing::warn!(%error, "signature de la miniature d'une vidéo impossible");
+                None
+            }
+        },
+        _ => None,
+    };
+    let mut payload = item_payload(&row.item, &asset);
+    if let Some(object) = payload.as_object_mut() {
+        object.insert("mediaUrl".to_owned(), serde_json::json!(media_url));
+        object.insert(
+            "mediaUrlExpiresAt".to_owned(),
+            serde_json::json!(context.expires_at_sec.saturating_mul(1000)),
+        );
+        // Un média ajouté depuis un lien direct arrive sur le board avant
+        // la fin de sa normalisation : l'overlay affiche « en cours » mais
+        // peut déjà le jouer (le serveur sert les octets du flux).
+        object.insert(
+            "processing".to_owned(),
+            serde_json::json!(!asset.is_ready()),
+        );
+        object.insert(
+            "createdByMemberId".to_owned(),
+            serde_json::json!(row.created_by_member_id),
+        );
+        // Identité stable de l'auteur (membre, compte Discord, ou nom
+        // historique) : le filtre du board s'appuie dessus pour ne pas
+        // séparer un membre de son compte Discord lié.
+        object.insert(
+            "createdByAuthorId".to_owned(),
+            serde_json::json!(row.author.as_ref().map(|author| author.key.as_str())),
+        );
+        if let Some(author) = &row.author {
+            object.insert(
+                "createdByName".to_owned(),
+                serde_json::json!(author.name.as_str()),
+            );
+        }
+        object.insert(
+            "canEdit".to_owned(),
+            serde_json::json!(context
+                .actor
+                .can_edit_item(row.created_by_member_id.as_deref())),
+        );
+        object.insert("artwork".to_owned(), serde_json::json!(artwork));
+        object.insert("thumbnail".to_owned(), serde_json::json!(thumbnail));
+        object.insert(
+            "artworkOnOverlay".to_owned(),
+            serde_json::json!(row.item.artwork_on_overlay),
+        );
+        object.insert(
+            "favorite".to_owned(),
+            serde_json::json!(context.favorites.contains(&row.item.id)),
+        );
+        // `online` / `offline` for a live (what its platform said last),
+        // `null` for every other media.
+        object.insert("liveStatus".to_owned(), serde_json::json!(live_status));
     }
-
-    Ok(serde_json::json!({
-        "total": total,
-        "limit": limit,
-        "offset": offset,
-        "items": items,
-    }))
+    Ok(Some(payload))
 }
 
 /// Handler `GET /overlay/media-board/items`.
@@ -375,6 +490,19 @@ pub async fn list_items(
     }
     let actor = ActorInfo::from_auth(&state, &auth);
     match list_items_payload(&state, &actor, &query).await {
+        Ok(payload) => json_response(StatusCode::OK, payload),
+        Err(response) => response,
+    }
+}
+
+/// Handler `GET /overlay/media-board/items/{itemId}`.
+pub async fn get_item(
+    State(state): State<AppState>,
+    auth: AuthedOverlayClient,
+    Path(item_id_raw): Path<String>,
+) -> Response {
+    let actor = ActorInfo::from_auth(&state, &auth);
+    match get_item_payload(&state, &actor, &item_id_raw).await {
         Ok(payload) => json_response(StatusCode::OK, payload),
         Err(response) => response,
     }
@@ -1673,11 +1801,11 @@ pub(super) async fn guild_item(
     operation: &'static str,
 ) -> Result<MediaBoardItem, Response> {
     let Ok(item_id) = item_id_raw.trim().parse::<MediaBoardItemId>() else {
-        return Err(error(StatusCode::NOT_FOUND, "item_not_found"));
+        return Err(item_not_found());
     };
     match db.media_board().get(item_id).await {
         Ok(Some(item)) if &item.guild_id == auth.guild_id() => Ok(item),
-        Ok(_) => Err(error(StatusCode::NOT_FOUND, "item_not_found")),
+        Ok(_) => Err(item_not_found()),
         Err(db_error) => Err(db_failure(operation, &db_error)),
     }
 }
@@ -1850,11 +1978,45 @@ fn normalize_limit(raw: Option<&str>) -> usize {
         .unwrap_or(50)
 }
 
-/// Normalise `offset` (défaut 0, jamais négatif, parité legacy).
-fn normalize_offset(raw: Option<&str>) -> usize {
-    raw.and_then(|value| value.trim().parse::<i64>().ok())
-        .map(|value| value.max(0) as usize)
-        .unwrap_or(0)
+/// Longueur maximale acceptée d'un curseur brut.
+const CURSOR_MAX_CHARS: usize = 512;
+
+/// Encodes the last row of a page as an opaque base64url cursor.
+///
+/// The text is `"{created_at}:{id}"`: the same key as the SQL
+/// `ORDER BY created_at DESC, id ASC` keyset condition.
+fn encode_cursor(created_at: i64, id: &str) -> String {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(format!("{created_at}:{id}"))
+}
+
+/// Decodes a cursor without ever panicking.
+///
+/// Rejects bad base64, non-UTF-8 payloads, a missing `:`, a non-integer
+/// creation time, an empty id and anything longer than [`CURSOR_MAX_CHARS`].
+fn decode_cursor(raw: &str) -> Option<(i64, String)> {
+    if raw.is_empty() || raw.chars().count() > CURSOR_MAX_CHARS {
+        return None;
+    }
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(raw)
+        .ok()?;
+    let text = std::str::from_utf8(&bytes).ok()?;
+    let (created_at, id) = text.split_once(':')?;
+    if id.is_empty() {
+        return None;
+    }
+    let created_at = created_at.parse::<i64>().ok()?;
+    Some((created_at, id.to_owned()))
+}
+
+/// `400 invalid_cursor` for a cursor that [`decode_cursor`] refuses.
+fn invalid_cursor() -> Response {
+    ApiError::new(StatusCode::BAD_REQUEST, "invalid_cursor").into_response()
+}
+
+/// `404 item_not_found`, shared by the single-item and mutation routes.
+fn item_not_found() -> Response {
+    error(StatusCode::NOT_FOUND, "item_not_found")
 }
 
 /// B-03: map a joined `media_assets` row to a domain asset.
@@ -1996,16 +2158,29 @@ async fn load_board_page(
     guild_id: &GuildId,
     search: Option<&str>,
     limit: usize,
-    offset: usize,
+    cursor: Option<&(i64, String)>,
+    item_id: Option<&str>,
 ) -> lc_db::DbResult<Vec<BoardRow>> {
     use sqlx::Row as _;
 
     let (filter, binds) = board_filter_clause(search);
-    let (limit_ph, offset_ph) = if search.is_some() {
-        ("?3", "?4")
-    } else {
-        ("?2", "?3")
-    };
+    // `board_filter_clause` uses ?1 for the guild and ?2 for an optional search.
+    let mut next_param = if search.is_some() { 3 } else { 2 };
+    let mut conditions = String::new();
+    if cursor.is_some() {
+        // Strictly after the cursor in `created_at DESC, id ASC` order.
+        conditions.push_str(&format!(
+            " AND (b.created_at < ?{next_param} \
+                 OR (b.created_at = ?{next_param} AND b.id > ?{}))",
+            next_param + 1
+        ));
+        next_param += 2;
+    }
+    if item_id.is_some() {
+        conditions.push_str(&format!(" AND b.id = ?{next_param}"));
+        next_param += 1;
+    }
+    let limit_ph = next_param;
     let sql = format!(
         "SELECT b.id, b.guild_id, b.media_asset_id, b.title, b.message, \
                 b.created_by_discord_user_id, b.created_by_name, b.created_at, b.created_by_member_id, \
@@ -2050,17 +2225,22 @@ async fn load_board_page(
            LEFT JOIN media_assets cover ON cover.id = a.cover_asset_id \
            LEFT JOIN media_assets thumb \
                   ON thumb.id = cover.id AND thumb.status = 'READY' AND thumb.kind = 'IMAGE' \
-          WHERE {filter} \
+          WHERE {filter}{conditions} \
           ORDER BY b.created_at DESC, b.id ASC \
-          LIMIT {limit_ph} OFFSET {offset_ph}"
+          LIMIT ?{limit_ph}"
     );
     let mut query = sqlx::query(&sql).bind(guild_id.as_str());
     for value in &binds {
         query = query.bind(value.as_str());
     }
+    if let Some((created_at, id)) = cursor {
+        query = query.bind(*created_at).bind(id.as_str());
+    }
+    if let Some(item_id) = item_id {
+        query = query.bind(item_id);
+    }
     let raw_rows = query
         .bind(i64::try_from(limit).unwrap_or(i64::MAX))
-        .bind(i64::try_from(offset).unwrap_or(i64::MAX))
         .fetch_all(db.pool())
         .await
         .map_err(lc_db::DbError::from)?;
@@ -2539,8 +2719,11 @@ mod tests {
 
     use super::super::auth::{hash_token, AuthedOverlayClient};
     use super::{
-        coerce_flag, list_items_payload, normalize_limit, normalize_offset, ItemTitle, ListQuery,
+        coerce_flag, decode_cursor, encode_cursor, get_item_payload, list_items_payload,
+        normalize_limit, ItemTitle, ListQuery,
     };
+    use axum::http::StatusCode;
+
     use crate::app::AppState;
     use crate::config::Config;
     use crate::http::overlay::ActorInfo;
@@ -2646,9 +2829,21 @@ mod tests {
         author_name: Option<&str>,
         created_at: UtcDateTime,
     ) -> MediaBoardItemId {
+        insert_item_in_guild(db, &guild(), asset, title, message, author_name, created_at).await
+    }
+
+    async fn insert_item_in_guild(
+        db: &lc_db::Db,
+        guild_id: &GuildId,
+        asset: &MediaAsset,
+        title: Option<&str>,
+        message: Option<&str>,
+        author_name: Option<&str>,
+        created_at: UtcDateTime,
+    ) -> MediaBoardItemId {
         let item = MediaBoardItem {
             id: MediaBoardItemId::new_v4(),
-            guild_id: guild(),
+            guild_id: guild_id.clone(),
             media_asset_id: asset.id,
             title: title.map(str::to_owned),
             message: message.map(str::to_owned),
@@ -2703,16 +2898,42 @@ mod tests {
         }
     }
 
+    async fn list_result(
+        state: &AppState,
+        client: &OverlayClient,
+        member: Option<GuildMember>,
+        query: ListQuery,
+    ) -> Result<serde_json::Value, axum::response::Response> {
+        let actor = ActorInfo::from_auth(state, &auth(client, member));
+        list_items_payload(state, &actor, &query).await
+    }
+
     async fn list(
         state: &AppState,
         client: &OverlayClient,
         member: Option<GuildMember>,
         query: ListQuery,
     ) -> serde_json::Value {
-        let actor = ActorInfo::from_auth(state, &auth(client, member));
-        list_items_payload(state, &actor, &query)
+        list_result(state, client, member, query)
             .await
             .expect("liste du board")
+    }
+
+    async fn get_item_result(
+        state: &AppState,
+        client: &OverlayClient,
+        member: Option<GuildMember>,
+        item_id: &str,
+    ) -> Result<serde_json::Value, axum::response::Response> {
+        let actor = ActorInfo::from_auth(state, &auth(client, member));
+        get_item_payload(state, &actor, item_id).await
+    }
+
+    async fn response_json(response: axum::response::Response) -> serde_json::Value {
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("corps de réponse");
+        serde_json::from_slice(&bytes).expect("JSON d'erreur")
     }
 
     #[test]
@@ -2816,11 +3037,11 @@ mod tests {
         (state, db, client, ids)
     }
 
-    fn query(q: Option<&str>, limit: Option<&str>, offset: Option<&str>) -> ListQuery {
+    fn query(q: Option<&str>, limit: Option<&str>, cursor: Option<&str>) -> ListQuery {
         ListQuery {
             q: q.map(str::to_owned),
             limit: limit.map(str::to_owned),
-            offset: offset.map(str::to_owned),
+            cursor: cursor.map(str::to_owned),
             guild_id: None,
         }
     }
@@ -2834,11 +3055,24 @@ mod tests {
             .collect()
     }
 
-    /// `q` / `limit` / `offset` must keep the exact legacy semantics: substring
-    /// matching (with literal `%`/`_` and case insensitivity), stable order,
-    /// clamped limits, and empty pages past the end of the board.
+    fn item_ids(body: &serde_json::Value) -> Vec<String> {
+        body["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .map(|item| item["id"].as_str().expect("id").to_owned())
+            .collect()
+    }
+
+    fn next_cursor(body: &serde_json::Value) -> Option<String> {
+        body["nextCursor"].as_str().map(str::to_owned)
+    }
+
+    /// `q` and `limit` keep their legacy semantics: substring matching (with
+    /// literal `%`/`_` and case insensitivity), stable order and clamped
+    /// limits. The first page has a total; it never exposes an `offset`.
     #[tokio::test]
-    async fn board_list_keeps_legacy_filter_pagination_and_order() {
+    async fn board_list_keeps_filter_order_and_limit_semantics() {
         let dir = TempDir::new().expect("tempdir");
         let (state, _db, client, ids) = seeded_board(dir.path()).await;
         let expected_all = vec![
@@ -2847,153 +3081,430 @@ mod tests {
             "100% Alpha".to_owned(),
         ];
 
-        for (label, q, limit, offset, want_total, want_limit, want_offset, want_titles) in [
-            ("défaut", None, None, None, 3, 50, 0, expected_all.clone()),
-            (
-                "q vide",
-                Some(""),
-                None,
-                None,
-                3,
-                50,
-                0,
-                expected_all.clone(),
-            ),
-            ("q inconnu", Some("zzz"), None, None, 0, 50, 0, Vec::new()),
+        for (label, q, limit, want_total, want_limit, want_titles) in [
+            ("défaut", None, None, 3, 50, expected_all.clone()),
+            ("q vide", Some(""), None, 3, 50, expected_all.clone()),
+            ("q inconnu", Some("zzz"), None, 0, 50, Vec::new()),
             (
                 "q insensible à la casse",
                 Some("alPhA"),
                 None,
-                None,
                 1,
                 50,
-                0,
                 vec!["100% Alpha".to_owned()],
             ),
             (
                 "q avec % littéral",
                 Some("100%"),
                 None,
-                None,
                 1,
                 50,
-                0,
                 vec!["100% Alpha".to_owned()],
             ),
             (
                 "q avec _ littéral",
                 Some("note _ brute"),
                 None,
-                None,
                 1,
                 50,
-                0,
                 vec!["100% Alpha".to_owned()],
             ),
             (
                 "q sur message",
                 Some("note normale"),
                 None,
-                None,
                 1,
                 50,
-                0,
                 vec!["Beta".to_owned()],
             ),
             (
                 "q sur auteur",
                 Some("ALICE"),
                 None,
-                None,
                 2,
                 50,
-                0,
                 vec!["Gamma".to_owned(), "100% Alpha".to_owned()],
             ),
             (
                 "q sur URL source",
                 Some("beta.mp4"),
                 None,
-                None,
                 1,
                 50,
-                0,
                 vec!["Beta".to_owned()],
             ),
             (
                 "limite legacy 0",
                 None,
                 Some("0"),
-                None,
                 3,
                 1,
-                0,
                 vec!["Gamma".to_owned()],
             ),
             (
                 "limite legacy 999",
                 None,
                 Some("999"),
-                None,
                 3,
                 200,
-                0,
                 expected_all.clone(),
             ),
-            (
-                "page",
-                None,
-                Some("2"),
-                Some("1"),
-                3,
-                2,
-                1,
-                vec!["Beta".to_owned(), "100% Alpha".to_owned()],
-            ),
-            (
-                "offset > total",
-                None,
-                Some("2"),
-                Some("99"),
-                3,
-                2,
-                99,
-                Vec::new(),
-            ),
-            (
-                "offset négatif",
-                None,
-                Some("2"),
-                Some("-4"),
-                3,
-                2,
-                0,
-                vec!["Gamma".to_owned(), "Beta".to_owned()],
-            ),
         ] {
-            let body = list(&state, &client, None, query(q, limit, offset)).await;
+            let body = list(&state, &client, None, query(q, limit, None)).await;
             assert_eq!(body["total"], want_total, "{label}");
             assert_eq!(body["limit"], want_limit, "{label}");
-            assert_eq!(body["offset"], want_offset, "{label}");
             assert_eq!(titles(&body), want_titles, "{label}");
+            assert!(
+                body.get("offset").is_none(),
+                "la réponse ne doit plus exposer offset : {label}"
+            );
         }
 
         // Les identifiants et l'ordre restent stables pour la page par défaut.
         let body = list(&state, &client, None, query(None, None, None)).await;
-        let got_ids: Vec<String> = body["items"]
-            .as_array()
-            .expect("items")
-            .iter()
-            .map(|item| item["id"].as_str().unwrap_or_default().to_owned())
-            .collect();
         assert_eq!(
-            got_ids,
+            item_ids(&body),
             vec![
                 ids[2].to_canonical(),
                 ids[1].to_canonical(),
                 ids[0].to_canonical()
             ]
         );
+        assert!(next_cursor(&body).is_none(), "board complet en une page");
+    }
+
+    /// Seed `count` items with distinct creation times, oldest first.
+    async fn seed_distinct_items(
+        db: &lc_db::Db,
+        media_dir: &std::path::Path,
+        prefix: &str,
+        count: usize,
+    ) -> Vec<MediaBoardItemId> {
+        let t0 = fixed_now() - TimeDuration::hours(1);
+        let mut ids = Vec::with_capacity(count);
+        for index in 0..count {
+            let name = format!("{prefix}-{index}.mp4");
+            let asset = insert_asset(db, media_dir, &name, MediaKind::Video).await;
+            ids.push(
+                insert_item(
+                    db,
+                    &asset,
+                    Some(&format!("Item {index}")),
+                    None,
+                    Some("Alice"),
+                    t0 + TimeDuration::minutes(i64::try_from(index).expect("index i64")),
+                )
+                .await,
+            );
+        }
+        ids
+    }
+
+    /// Walk every cursor page and return the ids seen, checking the totals.
+    async fn walk_board(
+        state: &AppState,
+        client: &OverlayClient,
+        q: Option<&str>,
+        limit: usize,
+        first_total: usize,
+    ) -> (Vec<String>, usize) {
+        let mut cursor = None;
+        let mut seen = Vec::new();
+        let mut pages = 0;
+        loop {
+            let body = list(
+                state,
+                client,
+                None,
+                query(q, Some(&limit.to_string()), cursor.as_deref()),
+            )
+            .await;
+            if pages == 0 {
+                assert_eq!(body["total"], first_total, "total de la première page");
+            } else {
+                assert!(body["total"].is_null(), "total null après la première page");
+            }
+            assert_eq!(body["limit"], limit);
+            let page = item_ids(&body);
+            assert!(
+                !page.is_empty() || pages > 0,
+                "une page intermédiaire est vide"
+            );
+            seen.extend(page);
+            pages += 1;
+            assert!(pages <= 20, "la pagination ne progresse pas");
+            match next_cursor(&body) {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+        (seen, pages)
+    }
+
+    /// A walk of 7 items, 3 per page, sees every id once in order; only the
+    /// first page reports a total.
+    #[tokio::test]
+    async fn board_list_walks_seven_items_by_cursor() {
+        let dir = TempDir::new().expect("tempdir");
+        let (state, db, client) = harness(dir.path()).await;
+        let ids = seed_distinct_items(&db, dir.path(), "walk", 7).await;
+        let expected: Vec<String> = ids.iter().rev().map(|id| id.to_canonical()).collect();
+
+        let (seen, pages) = walk_board(&state, &client, None, 3, 7).await;
+        assert_eq!(pages, 3);
+        assert_eq!(seen, expected);
+    }
+
+    /// Deleting an item already read on page 2 must not shift page 3: the keyset
+    /// cursor names a row, not an offset.
+    #[tokio::test]
+    async fn board_list_deleting_a_read_item_does_not_skip_the_rest() {
+        let dir = TempDir::new().expect("tempdir");
+        let (state, db, client) = harness(dir.path()).await;
+        let ids = seed_distinct_items(&db, dir.path(), "delete", 7).await;
+
+        let first = list(&state, &client, None, query(None, Some("3"), None)).await;
+        let second_cursor = next_cursor(&first).expect("curseur page 2");
+        let second = list(
+            &state,
+            &client,
+            None,
+            query(None, Some("3"), Some(&second_cursor)),
+        )
+        .await;
+        let deleted_id = item_ids(&second)[1].clone();
+        let deleted = MediaBoardItemId::parse(&deleted_id).expect("id supprimé");
+        assert!(db.media_board().delete(deleted).await.expect("suppression"));
+        let third_cursor = next_cursor(&second).expect("curseur page 3");
+        let third = list(
+            &state,
+            &client,
+            None,
+            query(None, Some("3"), Some(&third_cursor)),
+        )
+        .await;
+
+        let deleted_page = item_ids(&third);
+        assert!(
+            !deleted_page.contains(&deleted_id),
+            "l'item supprimé ne revient pas dans la page suivante"
+        );
+        let mut seen = item_ids(&first);
+        seen.extend(item_ids(&second));
+        seen.extend(deleted_page);
+        // The deleted row was already read on page 2; every other row must
+        // still be seen exactly once, in order.
+        let expected: Vec<String> = ids.iter().rev().map(|id| id.to_canonical()).collect();
+        assert_eq!(seen, expected);
+        let remaining: Vec<&String> = expected.iter().filter(|id| *id != &deleted_id).collect();
+        for id in remaining {
+            assert_eq!(
+                seen.iter().filter(|seen_id| *seen_id == id).count(),
+                1,
+                "chaque item restant est vu une fois : {id}"
+            );
+        }
+        assert!(next_cursor(&third).is_none());
+    }
+
+    /// Items sharing one `created_at` are ordered by id and never skipped or
+    /// repeated across pages.
+    #[tokio::test]
+    async fn board_list_cursor_handles_shared_created_at() {
+        let dir = TempDir::new().expect("tempdir");
+        let (state, db, client) = harness(dir.path()).await;
+        let shared = fixed_now() - TimeDuration::hours(1);
+        let mut ids = Vec::new();
+        for index in 0..7 {
+            let name = format!("same-time-{index}.mp4");
+            let asset = insert_asset(&db, dir.path(), &name, MediaKind::Video).await;
+            ids.push(
+                insert_item(
+                    &db,
+                    &asset,
+                    Some(&format!("Item {index}")),
+                    None,
+                    Some("Alice"),
+                    shared,
+                )
+                .await,
+            );
+        }
+        ids.sort_by_key(|id| id.to_canonical());
+        let expected: Vec<String> = ids.iter().map(|id| id.to_canonical()).collect();
+
+        let (seen, pages) = walk_board(&state, &client, None, 2, 7).await;
+        assert_eq!(pages, 4);
+        assert_eq!(seen, expected);
+        let mut unique = seen.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), seen.len(), "aucun item répété");
+    }
+
+    /// Invalid cursors are a client error, never a panic or a 500.
+    #[tokio::test]
+    async fn board_list_rejects_invalid_cursors() {
+        use base64::Engine as _;
+
+        let dir = TempDir::new().expect("tempdir");
+        let (state, _db, client) = harness(dir.path()).await;
+        let b64 = |bytes: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+        let invalid = vec![
+            "!!".to_owned(),
+            "abc".to_owned(),
+            b64(b"x:1"),
+            b64(b"5:"),
+            b64(&[0xff, 0xfe]),
+            String::new(),
+            "A".repeat(513),
+        ];
+        for raw in invalid {
+            let response = list_result(&state, &client, None, query(None, Some("2"), Some(&raw)))
+                .await
+                .expect_err("curseur invalide");
+            assert_eq!(
+                response.status(),
+                StatusCode::BAD_REQUEST,
+                "curseur {raw:?}"
+            );
+            let body = response_json(response).await;
+            assert_eq!(body["error"], "invalid_cursor", "curseur {raw:?}");
+        }
+    }
+
+    /// Encoding is base64url without padding and decoding survives garbage.
+    #[test]
+    fn board_cursor_round_trips_and_never_panics() {
+        use base64::Engine as _;
+
+        let encoded = encode_cursor(1_700_000_000_123, "item-id");
+        assert!(!encoded.contains('='), "{encoded}");
+        assert_eq!(
+            decode_cursor(&encoded),
+            Some((1_700_000_000_123, "item-id".to_owned()))
+        );
+        assert_eq!(
+            decode_cursor(&encode_cursor(-7, "x")),
+            Some((-7, "x".to_owned()))
+        );
+
+        let b64 = |bytes: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+        for raw in [
+            String::new(),
+            "!!".to_owned(),
+            "abc".to_owned(),
+            b64(b"x:1"),
+            b64(b"5:"),
+            b64(b":id"),
+            b64(&[0xff, 0xfe]),
+            "A".repeat(512),
+            "A".repeat(513),
+        ] {
+            drop(decode_cursor(&raw));
+        }
+        assert_eq!(decode_cursor("!!"), None);
+        assert_eq!(decode_cursor(&b64(b"x:1")), None);
+        assert_eq!(decode_cursor(&b64(b"5:")), None);
+        assert_eq!(decode_cursor(&b64(b":id")), None);
+        assert_eq!(decode_cursor(&b64(&[0xff, 0xfe])), None);
+        assert_eq!(decode_cursor(&"A".repeat(512)), None);
+        assert_eq!(decode_cursor(&"A".repeat(513)), None);
+
+        // The length cap is exact: a well-formed 512-char cursor decodes, a
+        // well-formed 516-char one (the next valid base64 length) is refused.
+        let id_512 = "i".repeat(382);
+        let at_cap = encode_cursor(5, &id_512);
+        assert_eq!(at_cap.len(), 512);
+        assert_eq!(decode_cursor(&at_cap), Some((5, id_512)));
+        let over_cap = encode_cursor(5, &"i".repeat(385));
+        assert_eq!(over_cap.len(), 516);
+        assert_eq!(decode_cursor(&over_cap), None);
+    }
+
+    /// The text filter and the cursor compose: following `q=clip` pages returns
+    /// every matching item exactly once.
+    #[tokio::test]
+    async fn board_list_q_search_pages_with_cursors() {
+        let dir = TempDir::new().expect("tempdir");
+        let (state, db, client) = harness(dir.path()).await;
+        let t0 = fixed_now() - TimeDuration::hours(1);
+        for index in 0_i64..7 {
+            let name = format!("search-{index}.mp4");
+            let asset = insert_asset(&db, dir.path(), &name, MediaKind::Video).await;
+            let title = if index % 2 == 0 {
+                format!("Clip {index}")
+            } else {
+                format!("Autre {index}")
+            };
+            insert_item(
+                &db,
+                &asset,
+                Some(&title),
+                None,
+                Some("Alice"),
+                t0 + TimeDuration::minutes(index),
+            )
+            .await;
+        }
+
+        let all = list(
+            &state,
+            &client,
+            None,
+            query(Some("clip"), Some("200"), None),
+        )
+        .await;
+        assert_eq!(all["total"], 4);
+        let expected = item_ids(&all);
+        assert_eq!(expected.len(), 4);
+
+        let (seen, pages) = walk_board(&state, &client, Some("clip"), 2, 4).await;
+        assert_eq!(pages, 2);
+        assert_eq!(seen, expected);
+    }
+
+    /// Reading one item returns exactly its list entry; unknown and foreign ids
+    /// are a 404.
+    #[tokio::test]
+    async fn board_get_item_matches_the_list_entry_and_hides_other_guilds() {
+        let dir = TempDir::new().expect("tempdir");
+        let (state, db, client, _) = seeded_board(dir.path()).await;
+        let listed = list(&state, &client, None, query(None, Some("50"), None)).await;
+        for entry in listed["items"].as_array().expect("items") {
+            let id = entry["id"].as_str().expect("id");
+            let got = get_item_result(&state, &client, None, id)
+                .await
+                .expect("item du board");
+            assert_eq!(got["item"], *entry, "même objet que dans la liste");
+        }
+
+        let unknown = MediaBoardItemId::new_v4().to_canonical();
+        let response = get_item_result(&state, &client, None, &unknown)
+            .await
+            .expect_err("item inconnu");
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let body = response_json(response).await;
+        assert_eq!(body["error"], "item_not_found");
+
+        let other_guild = GuildId::parse("223456789012345678").expect("guilde");
+        let foreign_asset = insert_asset(&db, dir.path(), "foreign.mp4", MediaKind::Video).await;
+        let foreign_id = insert_item_in_guild(
+            &db,
+            &other_guild,
+            &foreign_asset,
+            Some("Autre guilde"),
+            None,
+            None,
+            fixed_now(),
+        )
+        .await;
+        let response = get_item_result(&state, &client, None, &foreign_id.to_canonical())
+            .await
+            .expect_err("item d'une autre guilde");
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let body = response_json(response).await;
+        assert_eq!(body["error"], "item_not_found");
     }
 
     /// B-03 (chef review) : `lower()` de SQLite ne replie que l'ASCII. Le
@@ -3076,9 +3587,10 @@ mod tests {
         assert!(titles(&body).is_empty(), "_ littéral dans le chemin replié");
     }
 
-    /// Le filtre replié doit garder la pagination SQL (limit/offset/total).
+    /// Le filtre replié doit garder la pagination par curseur (limit/nextCursor)
+    /// et le total de la première page seulement.
     #[tokio::test]
-    async fn board_list_unicode_filter_keeps_pagination() {
+    async fn board_list_unicode_filter_keeps_cursor_pagination() {
         let dir = TempDir::new().expect("tempdir");
         let (state, db, client) = harness(dir.path()).await;
         for (index, title) in ["ÉLODIE", "élodie", "CAFÉ"].iter().enumerate() {
@@ -3100,17 +3612,40 @@ mod tests {
             .await;
         }
 
-        let body = list(
+        let first = list(
             &state,
             &client,
             None,
-            query(Some("écrivain"), Some("1"), Some("1")),
+            query(Some("écrivain"), Some("1"), None),
         )
         .await;
-        assert_eq!(body["total"], 3, "total du filtre replié");
-        assert_eq!(body["limit"], 1);
-        assert_eq!(body["offset"], 1);
-        assert_eq!(titles(&body), vec!["élodie".to_owned()], "2e item accentué");
+        assert_eq!(first["total"], 3, "total du filtre replié");
+        assert_eq!(first["limit"], 1);
+        assert_eq!(titles(&first), vec!["CAFÉ".to_owned()]);
+
+        let second = list(
+            &state,
+            &client,
+            None,
+            query(Some("écrivain"), Some("1"), next_cursor(&first).as_deref()),
+        )
+        .await;
+        assert!(
+            second["total"].is_null(),
+            "pas de total après la première page"
+        );
+        assert_eq!(titles(&second), vec!["élodie".to_owned()]);
+
+        let third = list(
+            &state,
+            &client,
+            None,
+            query(Some("écrivain"), Some("1"), next_cursor(&second).as_deref()),
+        )
+        .await;
+        assert!(third["total"].is_null());
+        assert_eq!(titles(&third), vec!["ÉLODIE".to_owned()]);
+        assert!(next_cursor(&third).is_none());
     }
 
     /// Enrichissements batch (auteur membre, favori, artwork, miniature) =
@@ -3301,7 +3836,5 @@ mod tests {
         assert_eq!(normalize_limit(Some("0")), 1);
         assert_eq!(normalize_limit(Some("999")), 200);
         assert_eq!(normalize_limit(Some("abc")), 50);
-        assert_eq!(normalize_offset(None), 0);
-        assert_eq!(normalize_offset(Some("-4")), 0);
     }
 }

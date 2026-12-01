@@ -271,15 +271,15 @@ pub struct Harness {
 
 /// Construit un [`Harness`] avec `recipients` overlays simulés.
 pub async fn harness(recipients: usize) -> Harness {
+    harness_with_config(recipients, PlaybackConfig::default()).await
+}
+
+/// Construit un [`Harness`] avec une configuration de moteur donnée.
+pub async fn harness_with_config(recipients: usize, config: PlaybackConfig) -> Harness {
     let db = memory_db().await;
     let sink = FakeSink::new(recipients);
     let clock = SharedClock::new(now());
-    let engine = PlaybackEngine::new(
-        db.clone(),
-        PlaybackConfig::default(),
-        sink.clone(),
-        clock.clone(),
-    );
+    let engine = PlaybackEngine::new(db.clone(), config, sink.clone(), clock.clone());
     Harness {
         db,
         sink,

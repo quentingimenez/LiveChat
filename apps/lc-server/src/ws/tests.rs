@@ -3536,8 +3536,11 @@ async fn welcome_current_job_carries_the_exact_centisecond_duration() {
         .expect("durée exacte du média");
     // Job déjà dispatché : 6,4 s de média moins 2,5 s d'offset = 3,9 s jouées.
     // `started_at` suit l'horloge réelle du moteur : un départ antidaté serait
-    // libéré par le watchdog avant le welcome.
+    // libéré par le watchdog avant le welcome. `clock_start` est pris juste
+    // après pour mesurer le temps réel consommé par la connexion et le
+    // handshake, au lieu de supposer qu'ils tiennent dans un budget fixe.
     let started_at = time::UtcDateTime::now();
+    let clock_start = std::time::Instant::now();
     let job = PlaybackJob {
         id: PlaybackJobId::new_v4(),
         guild_id: guild.clone(),
@@ -3569,6 +3572,10 @@ async fn welcome_current_job_carries_the_exact_centisecond_duration() {
 
     let mut socket = connect(server.addr).await;
     let welcome = handshake(&mut socket, TOKEN).await;
+    // Temps réellement écoulé entre le seed et la réception du welcome : la
+    // borne basse du temps restant s'appuie dessus, sans supposer que le
+    // handshake tient dans les 400 ms qui séparaient 3 500 de 3 900.
+    let elapsed_ms = clock_start.elapsed().as_millis();
     let current = &welcome["payload"]["currentJob"];
     // `CurrentJobPayload` aplatit le payload `play` : les champs `durationCs`
     // et `media` sont directement sous `currentJob`.
@@ -3580,9 +3587,17 @@ async fn welcome_current_job_carries_the_exact_centisecond_duration() {
     let remaining = current["remainingMs"]
         .as_u64()
         .expect("remainingMs du welcome");
+    // Le serveur ne peut annoncer plus que les 390 cs exacts (3 900 ms) : c'est
+    // ce qui distingue la durée exacte de l'arrondi 400 cs / 4 s.
     assert!(
-        (3_500..=3_900).contains(&remaining),
-        "le watchdog repart de 3 900 ms exactement : {remaining}"
+        remaining <= 3_900,
+        "le welcome annonce plus que les 390 cs exacts : {remaining} ms"
+    );
+    // Et il n'a pu consommer que le temps réellement écoulé depuis le seed,
+    // mesuré ci-dessus, plus 50 ms d'arrondi entre les horloges.
+    assert!(
+        u128::from(remaining) + elapsed_ms + 50 >= 3_900,
+        "le watchdog a consommé plus que le temps mesuré ({elapsed_ms} ms) : {remaining} ms"
     );
 }
 

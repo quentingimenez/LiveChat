@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use lc_domain::MediaKind;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::config::{
     MediaConfig, BYTES_PER_MB, TIKTOK_VISUAL_YTDLP_FORMAT, YOUTUBE_RELAXED_YTDLP_FORMAT,
@@ -1108,60 +1108,94 @@ async fn download_http_response(
             ));
         }
     }
-    let mut file = match tokio::fs::File::create(&path).await {
-        Ok(file) => file,
-        Err(error) => {
-            return Err(MediaError::from_io(
-                MediaErrorCode::DownloadFailed,
-                "création du fichier temporaire",
-                &error,
-            ));
-        }
-    };
+
+    // Découpage en segments quand le serveur annonce des plages : les
+    // connexions parallèles réduisent d'autant le temps passé à attendre le
+    // dernier octet du fichier. Un serveur qui ignore `Range`, annonce une
+    // taille incohérente ou dépasse le plafond fait simplement retomber sur le
+    // flux séquentiel, qui applique le plafond octet par octet, sans seconde
+    // requête : la réponse initiale n'a pas encore été lue.
+    let ranged = ranged_plan_for_response(
+        response.headers(),
+        config.download.parallel_connections,
+        config.download.max_size_bytes,
+    );
     let mut total: u64 = 0;
     let mut header = Vec::new();
-    let mut response = response;
-    let streaming = async {
-        while let Some(chunk) = response.chunk().await.map_err(http::request_error)? {
-            total = total.saturating_add(chunk.len() as u64);
-            if total > config.download.max_size_bytes {
-                return Err(MediaError::new(
-                    MediaErrorCode::FileTooLarge,
-                    "le média dépasse la taille maximale autorisée",
+    if let Some((content_length, plan)) = ranged {
+        let segments = plan.len();
+        match download_ranges(config, &final_url, headers, &path, &plan, content_length).await {
+            Ok((ranged_total, sniffed)) => {
+                total = ranged_total;
+                header = sniffed;
+            }
+            Err(error) if error.is(MediaErrorCode::FileTooLarge) => {
+                return Err(error);
+            }
+            Err(error) => {
+                tracing::debug!(
+                    error = %error,
+                    segments,
+                    "téléchargement : segments parallèles abandonnés, repli séquentiel"
+                );
+            }
+        }
+    }
+
+    if total == 0 {
+        let mut response = response;
+        let mut file = match tokio::fs::File::create(&path).await {
+            Ok(file) => file,
+            Err(error) => {
+                return Err(MediaError::from_io(
+                    MediaErrorCode::DownloadFailed,
+                    "création du fichier temporaire",
+                    &error,
                 ));
             }
-            if header.len() < 32 {
-                let take = chunk.len().min(32 - header.len());
-                header.extend_from_slice(&chunk[..take]);
+        };
+        let streaming = async {
+            while let Some(chunk) = response.chunk().await.map_err(http::request_error)? {
+                total = total.saturating_add(chunk.len() as u64);
+                if total > config.download.max_size_bytes {
+                    return Err(MediaError::new(
+                        MediaErrorCode::FileTooLarge,
+                        "le média dépasse la taille maximale autorisée",
+                    ));
+                }
+                if header.len() < 32 {
+                    let take = chunk.len().min(32 - header.len());
+                    header.extend_from_slice(&chunk[..take]);
+                }
+                file.write_all(&chunk).await.map_err(|error| {
+                    MediaError::from_io(
+                        MediaErrorCode::DownloadFailed,
+                        "écriture du fichier téléchargé",
+                        &error,
+                    )
+                })?;
             }
-            file.write_all(&chunk).await.map_err(|error| {
+            file.flush().await.map_err(|error| {
                 MediaError::from_io(
                     MediaErrorCode::DownloadFailed,
-                    "écriture du fichier téléchargé",
+                    "finalisation du fichier téléchargé",
                     &error,
                 )
             })?;
+            Ok::<(), MediaError>(())
         }
-        file.flush().await.map_err(|error| {
-            MediaError::from_io(
-                MediaErrorCode::DownloadFailed,
-                "finalisation du fichier téléchargé",
-                &error,
-            )
-        })?;
-        Ok::<(), MediaError>(())
-    }
-    .await;
-    if let Err(error) = streaming {
-        let _removed = fs::remove_file(&path);
-        return Err(error);
-    }
-    if total == 0 {
-        let _removed = fs::remove_file(&path);
-        return Err(MediaError::new(
-            MediaErrorCode::InvalidMedia,
-            "le téléchargement n'a produit aucun octet",
-        ));
+        .await;
+        if let Err(error) = streaming {
+            let _removed = fs::remove_file(&path);
+            return Err(error);
+        }
+        if total == 0 {
+            let _removed = fs::remove_file(&path);
+            return Err(MediaError::new(
+                MediaErrorCode::InvalidMedia,
+                "le téléchargement n'a produit aucun octet",
+            ));
+        }
     }
     let kind = content_type
         .as_deref()
@@ -1180,6 +1214,309 @@ async fn download_http_response(
         title: None,
         text_chars: None,
     }))
+}
+
+/// Taille minimale d'un média pour tenter un découpage en segments.
+const RANGE_MIN_BYTES: u64 = 4 * BYTES_PER_MB;
+/// Taille minimale d'un segment `Range` : en dessous, la latence d'une
+/// connexion supplémentaire coûte plus que le temps gagné.
+const MIN_RANGE_SEGMENT_BYTES: u64 = BYTES_PER_MB;
+
+/// Plan de découpage pour une réponse `Accept-Ranges: bytes`, ou `None` quand
+/// le flux séquentiel reste le bon choix : plages non annoncées, une seule
+/// connexion, taille inconnue, ou taille annoncée au-delà du plafond (le flux
+/// séquentiel applique alors le plafond octet par octet).
+fn ranged_plan_for_response(
+    headers: &reqwest::header::HeaderMap,
+    max_connections: usize,
+    max_size_bytes: u64,
+) -> Option<(u64, Vec<(u64, u64)>)> {
+    if !accept_ranges_bytes(headers) {
+        return None;
+    }
+    let content_length = declared_content_length(headers)?;
+    if content_length > max_size_bytes {
+        return None;
+    }
+    ranged_download_plan(content_length, max_connections).map(|plan| (content_length, plan))
+}
+
+/// Plan de téléchargement parallèle pour une taille annoncée, ou `None` quand
+/// le flux séquentiel reste le bon choix (petit fichier, une seule connexion).
+///
+/// Les segments sont contigus et couvrent exactement `total_bytes` : le
+/// dernier octet du dernier segment est `total_bytes - 1`.
+fn ranged_download_plan(total_bytes: u64, max_connections: usize) -> Option<Vec<(u64, u64)>> {
+    if max_connections < 2 || total_bytes < RANGE_MIN_BYTES {
+        return None;
+    }
+    let max = u64::try_from(max_connections).unwrap_or(u64::MAX);
+    let count = (total_bytes / MIN_RANGE_SEGMENT_BYTES).clamp(2, max);
+    Some(plan_range_segments(total_bytes, count))
+}
+
+/// Découpe `total_bytes` en `count` plages inclusives `(début, fin)`.
+fn plan_range_segments(total_bytes: u64, count: u64) -> Vec<(u64, u64)> {
+    (0..count)
+        .map(|index| {
+            let start = total_bytes * index / count;
+            let end = total_bytes * (index + 1) / count;
+            (start, end.saturating_sub(1))
+        })
+        .collect()
+}
+
+/// Un serveur sait servir des plages d'octets s'il annonce `Accept-Ranges:
+/// bytes` sur la réponse initiale.
+fn accept_ranges_bytes(headers: &reqwest::header::HeaderMap) -> bool {
+    headers
+        .get(reqwest::header::ACCEPT_RANGES)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.to_ascii_lowercase().contains("bytes"))
+}
+
+/// Taille totale annoncée par `Content-Length`.
+fn declared_content_length(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    headers
+        .get(reqwest::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+}
+
+/// Chemin du fichier partiel du segment `index`.
+fn part_path(path: &Path, index: usize) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(format!(".part-{index}"));
+    PathBuf::from(name)
+}
+
+/// Télécharge les segments en parallèle puis concatène les partiels dans
+/// `path`. Renvoie la taille écrite et les premiers octets du fichier (pour
+/// reconnaître le format quand le serveur n'annonce pas de type MIME).
+async fn download_ranges(
+    config: &MediaConfig,
+    final_url: &reqwest::Url,
+    headers: &[(&str, &str)],
+    path: &Path,
+    ranges: &[(u64, u64)],
+    expected_total: u64,
+) -> MediaResult<(u64, Vec<u8>)> {
+    let url = final_url.to_string();
+    // Un en-tête `Range` fourni par l'appelant fausserait chaque segment : les
+    // tâches ci-dessous posent le leur.
+    let owned_headers: Vec<(String, String)> = headers
+        .iter()
+        .filter(|(name, _)| !name.eq_ignore_ascii_case("range"))
+        .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
+        .collect();
+    let parts: Vec<PathBuf> = (0..ranges.len())
+        .map(|index| part_path(path, index))
+        .collect();
+    let mut set = tokio::task::JoinSet::new();
+    for (index, (start, end)) in ranges.iter().copied().enumerate() {
+        let config = config.clone();
+        let url = url.clone();
+        let segment_headers = owned_headers.clone();
+        let part = parts[index].clone();
+        set.spawn(async move {
+            download_range(&config, &url, &segment_headers, &part, start, end).await
+        });
+    }
+    let mut failure: Option<MediaError> = None;
+    while let Some(joined) = set.join_next().await {
+        match joined {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                failure = Some(error);
+                set.abort_all();
+                break;
+            }
+            Err(error) => {
+                failure = Some(MediaError::new(
+                    MediaErrorCode::DownloadFailed,
+                    format!("tâche de segment interrompue : {error}"),
+                ));
+                set.abort_all();
+                break;
+            }
+        }
+    }
+    // Les tâches avortées doivent avoir rendu la main avant qu'on supprime
+    // leurs partiels, sinon elles peuvent recréer le fichier après coup.
+    while set.join_next().await.is_some() {}
+    if let Some(error) = failure {
+        remove_parts(&parts);
+        return Err(error);
+    }
+    let concatenated = concatenate_parts(&parts, path, expected_total).await;
+    remove_parts(&parts);
+    let (total, sniffed) = match concatenated {
+        Ok(concatenated) => concatenated,
+        Err(error) => {
+            let _removed = fs::remove_file(path);
+            return Err(error);
+        }
+    };
+    if total > config.download.max_size_bytes {
+        let _removed = fs::remove_file(path);
+        return Err(MediaError::new(
+            MediaErrorCode::FileTooLarge,
+            "le média dépasse la taille maximale autorisée",
+        ));
+    }
+    // Ce que protège ce log : un téléchargement découpé doit être distinguable
+    // d'un flux séquentiel, sinon une régression du découpage passe inaperçue.
+    tracing::info!(
+        segments = ranges.len(),
+        bytes = total,
+        "téléchargement : segments parallèles"
+    );
+    Ok((total, sniffed))
+}
+
+/// Télécharge une plage `Range` dans un fichier partiel et vérifie qu'elle est
+/// complète.
+async fn download_range(
+    config: &MediaConfig,
+    url: &str,
+    headers: &[(String, String)],
+    part: &Path,
+    start: u64,
+    end: u64,
+) -> MediaResult<()> {
+    let mut range_headers = headers.to_vec();
+    range_headers.push(("range".to_string(), format!("bytes={start}-{end}")));
+    let (response, _final_url) = http::send_guarded_headers(
+        &config.download,
+        reqwest::Method::GET,
+        url,
+        config.download.timeout,
+        &range_headers,
+    )
+    .await?;
+    if response.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+        return Err(MediaError::new(
+            MediaErrorCode::DownloadFailed,
+            format!(
+                "le serveur n'a pas honoré la plage demandée (HTTP {})",
+                response.status().as_u16()
+            ),
+        ));
+    }
+    let expected = end.saturating_sub(start).saturating_add(1);
+    let mut file = tokio::fs::File::create(part).await.map_err(|error| {
+        MediaError::from_io(
+            MediaErrorCode::DownloadFailed,
+            "création du fichier temporaire",
+            &error,
+        )
+    })?;
+    let mut written: u64 = 0;
+    let mut response = response;
+    while let Some(chunk) = response.chunk().await.map_err(http::request_error)? {
+        written = written.saturating_add(chunk.len() as u64);
+        if written > expected {
+            return Err(MediaError::new(
+                MediaErrorCode::DownloadFailed,
+                "le segment dépasse la plage demandée",
+            ));
+        }
+        file.write_all(&chunk).await.map_err(|error| {
+            MediaError::from_io(
+                MediaErrorCode::DownloadFailed,
+                "écriture du fichier téléchargé",
+                &error,
+            )
+        })?;
+    }
+    file.flush().await.map_err(|error| {
+        MediaError::from_io(
+            MediaErrorCode::DownloadFailed,
+            "finalisation du fichier téléchargé",
+            &error,
+        )
+    })?;
+    if written != expected {
+        return Err(MediaError::new(
+            MediaErrorCode::DownloadFailed,
+            "segment de téléchargement incomplet",
+        ));
+    }
+    Ok(())
+}
+
+/// Concatène les partiels dans `path` (ordre des segments) et vérifie la
+/// taille totale annoncée.
+async fn concatenate_parts(
+    parts: &[PathBuf],
+    path: &Path,
+    expected_total: u64,
+) -> MediaResult<(u64, Vec<u8>)> {
+    let mut out = tokio::fs::File::create(path).await.map_err(|error| {
+        MediaError::from_io(
+            MediaErrorCode::DownloadFailed,
+            "création du fichier téléchargé",
+            &error,
+        )
+    })?;
+    let mut total: u64 = 0;
+    let mut sniffed = Vec::new();
+    let mut buffer = vec![0u8; 64 * 1024];
+    for part in parts {
+        let mut input = tokio::fs::File::open(part).await.map_err(|error| {
+            MediaError::from_io(
+                MediaErrorCode::DownloadFailed,
+                "lecture du segment téléchargé",
+                &error,
+            )
+        })?;
+        loop {
+            let read = input.read(&mut buffer).await.map_err(|error| {
+                MediaError::from_io(
+                    MediaErrorCode::DownloadFailed,
+                    "lecture du segment téléchargé",
+                    &error,
+                )
+            })?;
+            if read == 0 {
+                break;
+            }
+            if sniffed.len() < 32 {
+                let take = read.min(32 - sniffed.len());
+                sniffed.extend_from_slice(&buffer[..take]);
+            }
+            out.write_all(&buffer[..read]).await.map_err(|error| {
+                MediaError::from_io(
+                    MediaErrorCode::DownloadFailed,
+                    "écriture du fichier téléchargé",
+                    &error,
+                )
+            })?;
+            total = total.saturating_add(read as u64);
+        }
+    }
+    out.flush().await.map_err(|error| {
+        MediaError::from_io(
+            MediaErrorCode::DownloadFailed,
+            "finalisation du fichier téléchargé",
+            &error,
+        )
+    })?;
+    if total != expected_total {
+        let _removed = fs::remove_file(path);
+        return Err(MediaError::new(
+            MediaErrorCode::DownloadFailed,
+            format!("taille téléchargée incohérente : {total} octets au lieu de {expected_total}"),
+        ));
+    }
+    Ok((total, sniffed))
+}
+
+/// Supprime les partiels d'un découpage (meilleur effort).
+fn remove_parts(parts: &[PathBuf]) {
+    for part in parts {
+        let _removed = fs::remove_file(part);
+    }
 }
 
 /// Une page est du HTML si son type l'annonce ; `application/xhtml+xml` est du
@@ -2182,5 +2519,116 @@ mod tests {
         assert_eq!(default_mime(MediaKind::Video), "video/mp4");
         assert_eq!(default_mime(MediaKind::Audio), "audio/mpeg");
         assert_eq!(default_mime(MediaKind::Image), "image/jpeg");
+    }
+
+    // Ce que protège ces tests : le découpage `Range` doit couvrir exactement
+    // le fichier, sinon un segment manquant produirait un média tronqué et un
+    // segment en double un fichier plus gros qu'annoncé.
+
+    #[test]
+    fn plans_contiguous_ranges_covering_the_whole_file() {
+        for total in [
+            RANGE_MIN_BYTES,
+            RANGE_MIN_BYTES + 1,
+            10 * BYTES_PER_MB,
+            1_000_000_003,
+        ] {
+            for connections in [2_usize, 3, 4, 8] {
+                let plan = ranged_download_plan(total, connections).expect("plan attendu");
+                assert_eq!(plan.first().unwrap().0, 0, "le plan doit commencer à 0");
+                assert_eq!(
+                    plan.last().unwrap().1,
+                    total - 1,
+                    "le plan doit finir au dernier octet"
+                );
+                let mut covered = 0;
+                let mut previous_end: Option<u64> = None;
+                for (start, end) in &plan {
+                    assert!(start <= end, "plage vide : {start}-{end}");
+                    if let Some(previous_end) = previous_end {
+                        assert_eq!(*start, previous_end + 1, "trou ou recouvrement");
+                    }
+                    covered += end - start + 1;
+                    previous_end = Some(*end);
+                }
+                assert_eq!(covered, total);
+                assert!(plan.len() <= connections);
+                // Un segment trop petit coûterait plus en latence qu'il ne
+                // rapporte : le plan ne descend jamais sous le seuil.
+                for (start, end) in &plan {
+                    assert!(
+                        end - start + 1 >= MIN_RANGE_SEGMENT_BYTES,
+                        "segment trop petit : {start}-{end}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn keeps_the_sequential_stream_for_small_files_and_one_connection() {
+        assert!(ranged_download_plan(RANGE_MIN_BYTES - 1, 4).is_none());
+        assert!(ranged_download_plan(100 * BYTES_PER_MB, 1).is_none());
+        assert!(ranged_download_plan(100 * BYTES_PER_MB, 0).is_none());
+        let plan = ranged_download_plan(100 * BYTES_PER_MB, 4).expect("plan attendu");
+        assert_eq!(plan.len(), 4);
+        let small = ranged_download_plan(RANGE_MIN_BYTES, 8).expect("plan attendu");
+        assert_eq!(small.len(), 4, "quatre segments d'un méga-octet minimum");
+    }
+
+    #[test]
+    fn reads_range_support_and_length_from_response_headers() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        assert!(!accept_ranges_bytes(&headers));
+        assert_eq!(declared_content_length(&headers), None);
+
+        headers.insert(
+            reqwest::header::ACCEPT_RANGES,
+            reqwest::header::HeaderValue::from_static("Bytes"),
+        );
+        headers.insert(
+            reqwest::header::CONTENT_LENGTH,
+            reqwest::header::HeaderValue::from_static("1048576"),
+        );
+        assert!(accept_ranges_bytes(&headers));
+        assert_eq!(declared_content_length(&headers), Some(1_048_576));
+
+        headers.insert(
+            reqwest::header::ACCEPT_RANGES,
+            reqwest::header::HeaderValue::from_static("none"),
+        );
+        assert!(!accept_ranges_bytes(&headers));
+
+        headers.insert(
+            reqwest::header::CONTENT_LENGTH,
+            reqwest::header::HeaderValue::from_static("pas un nombre"),
+        );
+        assert_eq!(declared_content_length(&headers), None);
+    }
+
+    // Ce que protège ce test : un serveur qui annonce une taille au-delà du
+    // plafond ne doit pas déclencher un découpage qui téléchargerait tout le
+    // média avant de le rejeter ; le flux séquentiel applique le plafond octet
+    // par octet.
+    #[test]
+    fn keeps_the_sequential_stream_above_the_size_cap() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::ACCEPT_RANGES,
+            reqwest::header::HeaderValue::from_static("bytes"),
+        );
+        headers.insert(
+            reqwest::header::CONTENT_LENGTH,
+            reqwest::header::HeaderValue::from_static("8388608"),
+        );
+        let (declared, plan) =
+            ranged_plan_for_response(&headers, 4, 16 * BYTES_PER_MB).expect("plan attendu");
+        assert_eq!(declared, 8 * BYTES_PER_MB);
+        assert_eq!(plan.len(), 4);
+        assert!(ranged_plan_for_response(&headers, 4, 4 * BYTES_PER_MB).is_none());
+        assert!(ranged_plan_for_response(&headers, 1, 16 * BYTES_PER_MB).is_none());
+
+        headers.remove(reqwest::header::ACCEPT_RANGES);
+        assert!(ranged_plan_for_response(&headers, 4, 16 * BYTES_PER_MB).is_none());
     }
 }

@@ -149,12 +149,14 @@ global) : c'est elle qu'utilisent les tests.
 | `MEDIA_CACHE_MAX_TOTAL_MB` | `5120` | |
 | `MEDIA_BOARD_MAX_TOTAL_MB` | `15360` | |
 | `MEDIA_DOWNLOAD_TIMEOUT_MS` | `180000` | |
-| `MEDIA_INGEST_TIMEOUT_MS` | `240000` | borne totale d'une ingestion |
+| `MEDIA_INGEST_TIMEOUT_MS` | `240000` | borne de la phase réseau d'une ingestion (résolution + téléchargement ; la normalisation a son propre budget) |
 | `MEDIA_TRANSLATE_ENABLED` | `true` | traduction des cartes de tweet vers `I18N` |
 | `MEDIA_TRANSLATE_ENDPOINT` | gtx Google | facultatif |
 | `MEDIA_TRANSLATE_TIMEOUT_MS` | `3000` | |
 | `MEDIA_MAX_SIZE_MB` | `2048` | |
+| `MEDIA_HTTP_PARALLEL_CONNECTIONS` | `1` | connexions `Range` parallèles pour une URL directe qui annonce `Accept-Ranges: bytes` (`1` = flux séquentiel) ; plafonné par le nombre de segments ≥ 1 Mo |
 | `MEDIA_VIDEO_MAX_HEIGHT` | `1080` | |
+| `MEDIA_VIDEO_MAX_DURATION_SEC` | — | optionnel (vide = aucun plafond) ; vidéos seulement, vérifié après la sonde avec le code `VIDEO_TOO_LONG` |
 | `MEDIA_LIVE_MAX_DURATION_SEC` | `43200` | garde-fou d'un direct, 1 à 86400 s, modifiable à chaud (`liveMaxDurationSec`) |
 | `MEDIA_VIDEO_ENCODER` | `auto` | `auto` `libx264` `h264_nvenc` |
 | `MEDIA_VIDEO_NVENC_PRESET` | `p4` | |
@@ -164,14 +166,14 @@ global) : c'est elle qu'utilisent les tests.
 | `MEDIA_AUDIO_LOUDNORM_LRA` | `11` | |
 | `MEDIA_AUDIO_LOUDNORM_TP` | `-1.5` | |
 | `MEDIA_MAX_CONCURRENT_INGESTIONS` | `2` | annexe C migration-plan |
-| `MEDIA_URL_TTL_SEC` | `300` | ≤ `MEDIA_URL_TTL_MAX_SEC` (3600) sinon erreur |
+| `MEDIA_URL_TTL_SEC` | `300` | ≤ `MEDIA_URL_TTL_MAX_SEC` (86 400) sinon erreur |
 | `MEDIA_URL_SECRET` | `""` | secret masqué |
 | `TWITTER_OEMBED_ENDPOINT` | `https://publish.twitter.com/oembed` | URL validée |
 | `TWITTER_VIDEO_RESOLVER_BASE_URL` | `https://vxtwitter.com` | URL validée |
 | `TWITTER_CARD_DURATION_SEC` | `15` | |
 | `PAIRING_CODE_TTL_MINUTES` | `5` | |
 | `YTDLP_BINARY` | `yt-dlp` | |
-| `YTDLP_CONCURRENT_FRAGMENTS` | `1` | |
+| `YTDLP_CONCURRENT_FRAGMENTS` | `1` | fragments DASH/HLS téléchargés en parallèle par `yt-dlp` (`1` = un à la fois) |
 | `YTDLP_FORMAT` | format legacy long | valeur par défaut reprise telle quelle |
 | `TIKTOK_COOKIE` | `""` | secret masqué, site-scopé, envoyé à toutes les URLs TikTok |
 | `YOUTUBE_COOKIE` | `""` | secret masqué, utilisé après un échec d'authentification YouTube |
@@ -195,7 +197,7 @@ global) : c'est elle qu'utilisent les tests.
   inchangée, voir `lc-protocol`) ;
 - Discord : token et client id ensemble ou aucun (erreur `PartialDiscord`
   sinon) ;
-- `MEDIA_URL_TTL_SEC` : plafonné à 3600 s.
+- `MEDIA_URL_TTL_SEC` : plafonné à 86 400 s (24 h).
 
 ---
 

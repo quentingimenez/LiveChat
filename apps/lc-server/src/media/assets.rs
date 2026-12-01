@@ -368,6 +368,52 @@ pub async fn mark_live(
     })
 }
 
+/// Reporte sur la ligne `PROCESSING` les métadonnées de l'en-tête d'un flux
+/// progressif ([`lc_media::stream::ProgressiveHead`]).
+///
+/// La durée vient de `mvhd` : sans elle le job de lecture prendrait la durée
+/// par défaut de la guilde, et l'overlay afficherait une barre fausse pendant
+/// toute la lecture. La colonne `duration_cs` n'accepte que `NULL` ou `> 0`
+/// (migration 0027), d'où le filtre. Les dimensions ne sont écrites que
+/// lorsqu'elles sont connues ; `is_vertical` en découle.
+pub async fn update_progressive_metadata(
+    db: &Db,
+    asset_id: MediaAssetId,
+    head: &lc_media::stream::ProgressiveHead,
+    now: UtcDateTime,
+) -> MediaServiceResult<()> {
+    let duration_cs = head.duration_cs.filter(|value| *value > 0);
+    let duration_sec = duration_cs.map(|centiseconds| (centiseconds + 99) / 100);
+    let is_vertical = match (head.width, head.height) {
+        (Some(width), Some(height)) => i64::from(width > 0 && height > 0 && width < height),
+        _ => 0,
+    };
+    let size_bytes = head
+        .total_bytes
+        .and_then(|bytes| i64::try_from(bytes).ok())
+        .unwrap_or(0);
+
+    sqlx::query(
+        "UPDATE media_assets \
+            SET duration_cs = ?, duration_sec = ?, width = ?, height = ?, \
+                is_vertical = ?, size_bytes = ?, last_accessed_at = ? \
+          WHERE id = ?",
+    )
+    .bind(duration_cs)
+    .bind(duration_sec)
+    .bind(head.width)
+    .bind(head.height)
+    .bind(is_vertical)
+    .bind(size_bytes)
+    .bind(datetime_to_ms(now))
+    .bind(asset_id.to_canonical())
+    .execute(db.pool())
+    .await
+    .map_err(lc_db::DbError::from)?;
+
+    Ok(())
+}
+
 /// Épingle un asset `READY` (expiration à 100 ans) pour sa présence au board.
 ///
 /// Parité legacy `ensurePinnedExpiry` : seules les échéances plus courtes sont

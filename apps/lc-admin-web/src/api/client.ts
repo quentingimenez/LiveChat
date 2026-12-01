@@ -222,11 +222,58 @@ export function getGuild(guildId: string, signal?: AbortSignal): Promise<GuildDe
   });
 }
 
-export function getMediaBoardItems(guildId: string, signal?: AbortSignal): Promise<MediaBoardItemsResponse> {
-  return request<MediaBoardItemsResponse>(
-    `${API_BASE}/api/guilds/${encodeURIComponent(guildId)}/media-board/items`,
-    { method: 'GET', signal },
-  );
+/** Server maximum for one media-board page. */
+const MEDIA_BOARD_PAGE_LIMIT = 200;
+
+/**
+ * Walks every page of the guild media board. The server pages by opaque cursor
+ * (default 50, clamped to 200), so keep following `nextCursor` until it is
+ * null. A cursor seen twice means the server is broken: reject instead of
+ * looping forever.
+ */
+export async function getMediaBoardItems(
+  guildId: string,
+  signal?: AbortSignal,
+): Promise<MediaBoardItemsResponse> {
+  const path = `${API_BASE}/api/guilds/${encodeURIComponent(guildId)}/media-board/items`;
+  const items: MediaBoardItem[] = [];
+  const seenItemIds = new Set<string>();
+  const seenCursors = new Set<string>();
+  let cursor: string | null = null;
+  let total: number | null = null;
+  let firstPage = true;
+
+  for (;;) {
+    // Like fetch, an aborted walk rejects with the signal's reason; the request
+    // itself also carries the signal, so a page in flight is cancelled too.
+    signal?.throwIfAborted();
+    const page: MediaBoardItemsResponse = await request<MediaBoardItemsResponse>(
+      `${path}${query({ limit: MEDIA_BOARD_PAGE_LIMIT, cursor })}`,
+      { method: 'GET', signal },
+    );
+
+    if (firstPage) {
+      total = page.total;
+      firstPage = false;
+    }
+    for (const item of page.items) {
+      if (!seenItemIds.has(item.id)) {
+        seenItemIds.add(item.id);
+        items.push(item);
+      }
+    }
+
+    if (page.nextCursor === null) {
+      break;
+    }
+    if (seenCursors.has(page.nextCursor)) {
+      throw new Error('Le serveur a renvoyé deux fois le même curseur pour le board média.');
+    }
+    seenCursors.add(page.nextCursor);
+    cursor = page.nextCursor;
+  }
+
+  return { items, nextCursor: null, total, limit: MEDIA_BOARD_PAGE_LIMIT };
 }
 
 export function getHealth(signal?: AbortSignal): Promise<Health> {

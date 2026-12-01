@@ -1,0 +1,5 @@
+# Le test de budget mesure un p95 en temps mural : il doit courir seul pour ne
+# pas mesurer la contention des autres tests lancés en parallèle par nextest.
+[[profile.default.overrides]]
+filter = 'test(=http::overlay::media_board::tests::board_list_page_of_200_stays_under_250ms_p95)'
+threads-required = "num-test-threads"

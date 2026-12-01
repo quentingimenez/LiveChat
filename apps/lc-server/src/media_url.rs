@@ -10,7 +10,7 @@
 //! La signature HMAC-SHA256 couvre `assetId|clientId|exp` (voir
 //! [`lc_protocol::media_signature_input`]) : une URL signée pour un client ne
 //! doit jamais être acceptée pour un autre client. Le TTL dépend du média
-//! ([`lc_protocol::media_url_ttl_sec`]) et ne dépasse jamais une heure.
+//! ([`lc_protocol::media_url_ttl_sec`]) et ne dépasse jamais 24 h.
 //!
 //! Module partagé entre la lane REST `/overlay` (vérification de la signature
 //! sur `GET /overlay/media/:assetId`) et la lane WebSocket (signature des URLs
@@ -369,8 +369,10 @@ mod tests {
     fn expiry_beyond_policy_max_is_rejected() {
         let now = 1_700_000_000;
         assert!(is_expiry_within_max(now, now));
-        assert!(is_expiry_within_max(now + MEDIA_URL_TTL_MAX_SEC, now));
-        assert!(!is_expiry_within_max(now + MEDIA_URL_TTL_MAX_SEC + 1, now));
+        // Bord explicite de la politique : 24 h pile acceptées, une seconde de plus refusée.
+        assert_eq!(MEDIA_URL_TTL_MAX_SEC, 86_400);
+        assert!(is_expiry_within_max(now + 86_400, now));
+        assert!(!is_expiry_within_max(now + 86_401, now));
         // Une URL déjà expirée reste acceptée par le plafond : le refus
         // « expiré » est un contrôle distinct appliqué ensuite.
         assert!(is_expiry_within_max(now - 10, now));
@@ -394,7 +396,7 @@ mod tests {
         );
         assert_eq!(
             expiry_for(lc_protocol::MediaKind::Video, Some(10_000), 1_000),
-            4_600
+            11_120
         );
     }
 }

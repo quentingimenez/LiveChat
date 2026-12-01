@@ -55,9 +55,10 @@ export function parseStartOffset(raw, durationSec) {
 }
 
 /**
- * Formats a stored offset for display at the centisecond: `0:05`, `0:05.5`
- * or `0:05.25`. `0` is a real value (explicit start), unlike `formatDuration`'s
- * "unknown" result.
+ * Formats a stored offset for display at the centisecond: `0:05`, `0:05.5`,
+ * `0:05.25` or, past an hour, `1:30:05.25`. The hours stay unpadded, like the
+ * minutes, while minutes and seconds keep two digits. `0` is a real value
+ * (explicit start), unlike `formatDuration`'s "unknown" result.
  *
  * @param {number|null|undefined} seconds
  * @returns {string}
@@ -68,11 +69,14 @@ export function formatStartOffset(seconds) {
     return '0:00';
   }
   const total = Math.round(value * CENTISECONDS);
-  const minutes = Math.floor(total / (60 * CENTISECONDS));
-  const rest = total % (60 * CENTISECONDS);
-  const whole = Math.floor(rest / CENTISECONDS);
-  const fraction = rest % CENTISECONDS;
-  const base = `${minutes}:${String(whole).padStart(2, '0')}`;
+  const hours = Math.floor(total / (3600 * CENTISECONDS));
+  const minutes = Math.floor((total % (3600 * CENTISECONDS)) / (60 * CENTISECONDS));
+  const whole = Math.floor((total % (60 * CENTISECONDS)) / CENTISECONDS);
+  const fraction = total % CENTISECONDS;
+  const base =
+    hours > 0
+      ? `${hours}:${String(minutes).padStart(2, '0')}:${String(whole).padStart(2, '0')}`
+      : `${minutes}:${String(whole).padStart(2, '0')}`;
   if (fraction === 0) {
     return base;
   }

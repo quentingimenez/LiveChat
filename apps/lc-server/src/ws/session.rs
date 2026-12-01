@@ -1356,7 +1356,15 @@ async fn handle_client_message(
                 }
             };
             let now = state.clock.now();
-            if !media.is_ready() || media.is_expired_at(now) {
+            // Un média encore en cours de préparation reste jouable quand son
+            // flux progressif est ouvert : le serveur sert les octets déjà
+            // reçus (voir `media::progressive`).
+            let progressive_active = state.progressive.is_active(&media.id).await;
+            if !triggerable(
+                media.is_ready(),
+                progressive_active,
+                media.is_expired_at(now),
+            ) {
                 send_ack(
                     hub,
                     connection_id,
@@ -1437,6 +1445,19 @@ async fn handle_client_message(
                             .map(|seconds| seconds.saturating_mul(100))
                     })
                     .unwrap_or(0)
+            };
+            // Un flux progressif vient d'écrire sa durée dans la ligne asset ;
+            // si le déclenchement arrive avant cette écriture, le registre la
+            // fournit : sans elle le job prendrait la durée par défaut de la
+            // guilde et la barre serait fausse dès la première seconde.
+            let duration_cs = if duration_cs > 0 {
+                duration_cs
+            } else {
+                state
+                    .progressive
+                    .duration_cs(&media.id)
+                    .await
+                    .unwrap_or(duration_cs)
             };
             let duration_sec = seconds_from_cs(duration_cs);
             // The board stores the offset chosen for this item; it only applies
@@ -1843,6 +1864,14 @@ impl PongLiveness {
     }
 }
 
+/// Un média encore en préparation reste déclenchable tant qu'un flux
+/// progressif est ouvert pour lui : la route média sert alors les octets déjà
+/// reçus pendant que le téléchargement se poursuit. Un média expiré reste
+/// refusé dans tous les cas.
+fn triggerable(is_ready: bool, progressive_active: bool, expired: bool) -> bool {
+    (is_ready || progressive_active) && !expired
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2037,5 +2066,32 @@ mod tests {
         }));
         let (_frame_tx, mut frame_rx) = mpsc::channel(1);
         assert!(pending_explicit_close(&mut close_rx, &mut frame_rx).is_none());
+    }
+
+    /// Un ajout board encore `PROCESSING` reste jouable grâce au flux
+    /// progressif ; sans flux ouvert, ou une fois le média expiré, la lecture
+    /// est refusée (garde `media_not_ready`).
+    #[test]
+    fn processing_media_is_triggerable_only_with_an_active_progressive_stream() {
+        assert!(
+            triggerable(true, false, false),
+            "un média prêt reste jouable"
+        );
+        assert!(
+            triggerable(false, true, false),
+            "un média en préparation est jouable tant que le flux progressif est ouvert"
+        );
+        assert!(
+            !triggerable(false, false, false),
+            "sans flux progressif, un média en préparation est refusé"
+        );
+        assert!(
+            !triggerable(true, false, true),
+            "un média expiré est refusé"
+        );
+        assert!(
+            !triggerable(false, true, true),
+            "un média expiré reste refusé"
+        );
     }
 }

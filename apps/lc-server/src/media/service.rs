@@ -128,7 +128,9 @@ impl MediaService {
             return self.ingest_live(&source, None).await;
         }
 
+        let started = std::time::Instant::now();
         let source = self.resolve_ingest_source(raw).await?;
+        let resolve_ms = elapsed_ms(started);
 
         let now = self.clock.now();
         let ttl = assets::cache_ttl(&self.config);
@@ -137,9 +139,16 @@ impl MediaService {
             if let Some(cached) =
                 assets::find_reusable(&self.db, &self.config, &source.source_hash, now).await?
             {
-                tracing::debug!(
+                // Ce que protège ce log : un média servi depuis le cache doit
+                // être distinguable d'un média téléchargé, à niveau INFO, avec
+                // ses durées — sinon une ingestion « instantanée » et une
+                // ingestion lente se ressemblent dans les journaux.
+                tracing::info!(
                     source_hash = %cached.source_hash,
-                    "asset média réutilisé depuis le cache"
+                    cache = "hit",
+                    resolve_ms,
+                    total_ms = elapsed_ms(started),
+                    "ingestion : asset média servi depuis le cache"
                 );
                 // A video cached before covers existed gets one now.
                 spawn_cover_fetch(&self.thumbnail_context(), &cached, Some(source), None);
@@ -149,6 +158,7 @@ impl MediaService {
 
         let asset = assets::begin_processing(&self.db, &source, now, ttl).await?;
 
+        let pipeline_started = std::time::Instant::now();
         let ingested = match self.pipeline.ingest_url(raw).await {
             Ok(ingested) => ingested,
             // A video link that turns out to be a running live (YouTube).
@@ -157,11 +167,20 @@ impl MediaService {
                 return self.ingest_live(&source, Some(asset.id)).await;
             }
             Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    cache = "miss",
+                    resolve_ms,
+                    pipeline_ms = elapsed_ms(pipeline_started),
+                    total_ms = elapsed_ms(started),
+                    "ingestion : téléchargement ou normalisation en échec"
+                );
                 self.record_failure(asset.id, &error, now).await;
                 self.discard_partial_files(&source.source_hash);
                 return Err(MediaServiceError::Media(error));
             }
         };
+        let pipeline_ms = elapsed_ms(pipeline_started);
 
         let ready = ReadyAsset::from_ingested(&ingested);
 
@@ -205,6 +224,80 @@ impl MediaService {
                 ingested.resolved.clone(),
             );
         }
+        // Ce que protège ce log : chaque ingestion terminée publie son
+        // décompte (résolution, pipeline, total) à niveau INFO, sur une seule
+        // ligne — la mesure qui permet de dire quelle étape coûte le délai
+        // observé entre l'envoi du lien et l'affichage.
+        tracing::info!(
+            source_hash = %ready_asset.source_hash,
+            kind = ?ready_asset.kind,
+            size_bytes = ready_asset.size_bytes,
+            cache = "miss",
+            resolve_ms,
+            pipeline_ms,
+            total_ms = elapsed_ms(started),
+            "ingestion : asset média prêt"
+        );
+        Ok(ready_asset)
+    }
+
+    /// Termine un flux progressif : normalise le spool complet et passe en
+    /// `READY` la ligne `PROCESSING` créée au démarrage du flux.
+    ///
+    /// Le spool contient déjà les octets servis à l'overlay ; la normalisation
+    /// (loudnorm comprise) prend donc le temps qu'il faut, hors de la requête
+    /// d'ajout. L'identité de la ligne (empreinte de la source) ne change pas :
+    /// seul le contenu normalisé et l'échéance avancent.
+    pub async fn finish_progressive(
+        &self,
+        asset_id: lc_domain::MediaAssetId,
+        spool: &Path,
+        content_type: Option<&str>,
+    ) -> MediaServiceResult<lc_domain::entities::MediaAsset> {
+        let now = self.clock.now();
+        let ttl = assets::cache_ttl(&self.config);
+        let current = self.db.media_assets().get(asset_id).await?.ok_or_else(|| {
+            MediaServiceError::Database(lc_db::DbError::Domain(lc_domain::DomainError::not_found(
+                "media_assets",
+                asset_id.to_string(),
+            )))
+        })?;
+
+        let ingested = self
+            .pipeline
+            .ingest_local_file(spool, "progressive.mp4", content_type)
+            .await
+            .map_err(MediaServiceError::Media)?;
+        let ready = ReadyAsset::from_ingested(&ingested);
+
+        // Même budget que l'ingestion classique : un flux ne contourne pas le
+        // quota du cache. La ligne écartée est celle du flux, pas le contenu
+        // normalisé (les deux empreintes diffèrent). En cas d'échec, la ligne
+        // reste `PROCESSING` et sera purgée ; l'item de board, lui, est retiré
+        // par l'appelant (voir `media_ingestion`).
+        quotas::enforce_cache_budget(
+            &self.db,
+            &self.storage,
+            &self.config,
+            ready.size_bytes_u64(),
+            Some(current.source_hash.as_str()),
+        )
+        .await?;
+
+        let ready_asset = assets::mark_ready(&self.db, asset_id, &ready, now, ttl).await?;
+        self.attach_cover(&ready_asset, &ingested).await;
+        spawn_cover_fetch(
+            &self.thumbnail_context(),
+            &ready_asset,
+            Some(ingested.source),
+            ingested.resolved,
+        );
+        tracing::info!(
+            source_hash = %ready_asset.source_hash,
+            kind = ?ready_asset.kind,
+            size_bytes = ready_asset.size_bytes,
+            "ingestion : flux progressif normalisé"
+        );
         Ok(ready_asset)
     }
 
@@ -271,7 +364,7 @@ impl MediaService {
     /// ligne du lien court, heurtait la contrainte `UNIQUE` et `/ingest`
     /// répondait 500. La résolution est best-effort : un lien non suivi garde
     /// son identité brute, que le pipeline résoudra de son côté.
-    async fn resolve_ingest_source(&self, raw: &str) -> MediaServiceResult<MediaSource> {
+    pub(crate) async fn resolve_ingest_source(&self, raw: &str) -> MediaServiceResult<MediaSource> {
         let fallback = MediaSource::from_raw(raw).ok_or_else(|| {
             MediaServiceError::Media(MediaError::new(
                 MediaErrorCode::UnsupportedSource,
@@ -569,6 +662,11 @@ fn shared_pipeline(config: &MediaConfig) -> MediaServiceResult<Arc<MediaPipeline
     }
 }
 
+/// Millisecondes écoulées depuis `start`, saturées (`u64` pour un champ de log).
+pub(crate) fn elapsed_ms(start: std::time::Instant) -> u64 {
+    u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -662,6 +760,110 @@ mod tests {
             .expect("cache hit");
         assert_eq!(ingested.id, asset.id);
         assert_eq!(ingested.status, MediaStatus::Ready);
+    }
+
+    /// Journal de test : un writer en mémoire branché sur un subscriber local.
+    #[derive(Clone, Default)]
+    struct CapturedLog(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl CapturedLog {
+        fn text(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        }
+
+        /// Vide le journal (le reliquat d'un préchauffage ne doit pas être asserté).
+        fn clear(&self) {
+            self.0.lock().unwrap().clear();
+        }
+    }
+
+    impl std::io::Write for CapturedLog {
+        fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+            match self.0.lock() {
+                Ok(mut log) => {
+                    log.extend_from_slice(buffer);
+                    Ok(buffer.len())
+                }
+                Err(_) => Err(std::io::Error::other("journal de test empoisonné")),
+            }
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLog {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    /// Installe un subscriber local qui écrit dans `captured`.
+    ///
+    /// Le test appelant doit préchauffer le site d'appel puis appeler
+    /// `tracing::callsite::rebuild_interest_cache()` : `tracing` fige l'intérêt
+    /// d'un site à sa première émission, et un autre test du binaire peut l'avoir
+    /// émis sans subscriber avant que celui-ci soit posé.
+    fn install_captured_subscriber(captured: &CapturedLog) -> tracing::subscriber::DefaultGuard {
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(captured.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .finish();
+        tracing::subscriber::set_default(subscriber)
+    }
+
+    // Ce que protège ce test : un cache hit publie une ligne INFO qui porte le
+    // décompte des durées et marque le cache ; sans elle, une ingestion
+    // instantanée ne se distingue pas d'une ingestion lente dans les journaux.
+    #[tokio::test(flavor = "current_thread")]
+    async fn cache_hit_logs_the_serving_timings() {
+        let fixture = fixture().await;
+        let service = MediaService::new(
+            fixture.config.clone(),
+            fixture.db.clone(),
+            Arc::new(SystemClock),
+        )
+        .expect("service");
+
+        let url = "https://example.com/video-cache-log";
+        let path = fixture._dir.path().join("cached-log.mp4");
+        tokio::fs::write(&path, b"data")
+            .await
+            .expect("fichier de cache");
+        insert_ready_asset(&fixture, url, &source_hash(url), &path).await;
+
+        let captured = CapturedLog::default();
+        let _guard = install_captured_subscriber(&captured);
+
+        // `tracing` fige l'intérêt d'un site d'appel à sa première émission : un
+        // autre test du binaire a pu l'émettre sans subscriber et le figer à
+        // « jamais ». Ce premier hit enregistre le site, le rebuild le réévalue
+        // avec notre subscriber local, et le second est capturé quel que soit
+        // l'ordre d'exécution des tests.
+        service
+            .ingest(Some(url), None, false)
+            .await
+            .expect("cache hit pour le préchauffage");
+        tracing::callsite::rebuild_interest_cache();
+        captured.clear();
+
+        service
+            .ingest(Some(url), None, false)
+            .await
+            .expect("cache hit");
+
+        let log = captured.text();
+        assert!(
+            log.contains("ingestion : asset média servi depuis le cache"),
+            "{log}"
+        );
+        assert!(log.contains("cache=\"hit\""), "{log}");
+        assert!(log.contains("resolve_ms="), "{log}");
+        assert!(log.contains("total_ms="), "{log}");
     }
 
     #[tokio::test]

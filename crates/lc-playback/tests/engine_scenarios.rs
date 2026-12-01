@@ -4,15 +4,18 @@
 
 mod support;
 
-use lc_domain::{datetime_to_ms, Clock, GuildId, JobStatus};
+use lc_domain::{datetime_to_ms, Clock, GuildId, JobStatus, MediaStatus};
 use lc_playback::{
-    PauseResult, PlaybackEndedEvent, PlaybackStateEvent, PlaybackStateOutcome, SeekResult,
-    SeekTarget,
+    PauseResult, PlaybackConfig, PlaybackEndedEvent, PlaybackStateEvent, PlaybackStateOutcome,
+    SeekResult, SeekTarget,
 };
 use lc_protocol::{PlaybackEndedReason, PlaybackState, StopReason, StopRequestSource};
 use time::Duration as TimeDuration;
 
-use support::{harness, sample_guild, sample_job, sample_media_asset, sample_media_job, NOW_MS};
+use support::{
+    harness, harness_with_config, sample_guild, sample_job, sample_media_asset, sample_media_job,
+    NOW_MS,
+};
 
 #[tokio::test]
 async fn tick_sans_job_ne_fait_rien() {
@@ -67,10 +70,47 @@ async fn dispatch_texte_puis_watchdog_passe_au_suivant() {
 }
 
 #[tokio::test]
+async fn media_processing_est_refuse_sans_autorisation() {
+    let h = harness(1).await;
+    let guild = h.guild_id.clone();
+    let mut asset = sample_media_asset(h.clock.now());
+    asset.status = MediaStatus::Processing;
+    h.db.media_assets().insert(&asset).await.unwrap();
+
+    let job = sample_media_job(guild, h.clock.now(), asset.id, 12);
+    h.engine.enqueue(&job).await.unwrap();
+
+    assert!(
+        h.sink.play_calls().is_empty(),
+        "un média PROCESSING ne doit pas être joué sans autorisation"
+    );
+    assert_eq!(h.stored_job(job.id).await.status, JobStatus::Failed);
+}
+
+#[tokio::test]
+async fn media_processing_est_joue_quand_le_hub_l_autorise() {
+    let config = PlaybackConfig::default().with_allow_processing_assets(true);
+    let h = harness_with_config(1, config).await;
+    let guild = h.guild_id.clone();
+    let mut asset = sample_media_asset(h.clock.now());
+    asset.status = MediaStatus::Processing;
+    h.db.media_assets().insert(&asset).await.unwrap();
+
+    let job = sample_media_job(guild, h.clock.now(), asset.id, 12);
+    h.engine.enqueue(&job).await.unwrap();
+
+    let plays = h.sink.play_calls();
+    assert_eq!(plays.len(), 1, "le flux progressif doit émettre play");
+    let media = plays[0].media.as_ref().expect("payload média attendu");
+    assert_eq!(media.asset_id, asset.id.to_canonical());
+    assert_eq!(media.mime, "video/mp4");
+    assert_eq!(h.stored_job(job.id).await.status, JobStatus::Playing);
+}
+
+#[tokio::test]
 async fn watchdog_ne_libere_pas_un_job_confirme_recemment() {
     let h = harness(1).await;
     let guild = h.guild_id.clone();
-
     let job = sample_job(guild.clone(), h.clock.now());
     h.engine.enqueue(&job).await.unwrap();
     assert_eq!(h.sink.play_calls().len(), 1);

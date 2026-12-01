@@ -32,7 +32,11 @@ NormalizedMedia (chemin final sous MEDIA_STORAGE_DIR, mime, durée, dimensions, 
 
 `ingest::MediaPipeline` enchaîne ces étapes avec une concurrence bornée par un
 `sémaphore` (`MEDIA_MAX_CONCURRENT_INGESTIONS`, défaut 2) et un répertoire temporaire
-propre à chaque ingestion.
+propre à chaque ingestion. `MEDIA_INGEST_TIMEOUT_MS` ne borne que la phase réseau
+(résolution, validation de la cible, attente du permis, téléchargement) ; la
+normalisation est bornée par le budget proportionnel de chaque processus ffmpeg
+(`transcode::transcode_budget`), et une ingestion locale — sans phase réseau —
+n'est jamais coupée par cette échéance.
 
 ## API publique
 
@@ -41,7 +45,9 @@ propre à chaque ingestion.
 - `MediaErrorCode` : les 11 codes legacy
   `UNSUPPORTED_SOURCE`, `PRIVATE_OR_AUTH_REQUIRED`, `DRM_PROTECTED`, `MEDIA_NOT_FOUND`,
   `BOARD_STORAGE_LIMIT_REACHED`, `CACHE_STORAGE_LIMIT_REACHED`, `FILE_TOO_LARGE`,
-  `INVALID_MEDIA`, `TRANSCODE_FAILED`, `DOWNLOAD_TIMEOUT`, `DOWNLOAD_FAILED`.
+  `INVALID_MEDIA`, `TRANSCODE_FAILED`, `DOWNLOAD_TIMEOUT`, `DOWNLOAD_FAILED`, plus le
+  code Rust `VIDEO_TOO_LONG` (`VideoDurationLimit`), qui refuse une vidéo dépassant
+  `MEDIA_VIDEO_MAX_DURATION_SEC` (HTTP 422, absent du legacy).
   Chaque code expose `as_str()`, `priority()` (ordre de pertinence historique),
   `http_status()` et `legacy_http_status()` (422, contrat REST v1).
 - `ApiErrorLabel` : libellés JSON (`invalid_payload`, `unauthorized`,
@@ -66,9 +72,10 @@ propre à chaque ingestion.
 | `storage.cache_max_total_bytes` | `MEDIA_CACHE_MAX_TOTAL_MB` | 5120 Mo |
 | `storage.board_max_total_bytes` | `MEDIA_BOARD_MAX_TOTAL_MB` | 15360 Mo |
 | `download.timeout` | `MEDIA_DOWNLOAD_TIMEOUT_MS` | 180 s |
-| `download.ingest_timeout` | `MEDIA_INGEST_TIMEOUT_MS` | 240 s |
+| `download.ingest_timeout` | `MEDIA_INGEST_TIMEOUT_MS` | 240 s (phase réseau : résolution + téléchargement) |
 | `download.max_size_bytes` | `MEDIA_MAX_SIZE_MB` | 2048 Mo |
 | `download.max_concurrent_ingestions` | `MEDIA_MAX_CONCURRENT_INGESTIONS` | 2 |
+| `download.parallel_connections` | `MEDIA_HTTP_PARALLEL_CONNECTIONS` | 1 (connexions `Range` parallèles pour une URL directe qui annonce `Accept-Ranges: bytes` ; `1` = flux séquentiel) |
 | `download.user_agent` | `MEDIA_USER_AGENT` | Chrome/133 |
 | `download.short_url_timeout` | — | 8 s |
 | `video.max_height` | `MEDIA_VIDEO_MAX_HEIGHT` | 1080 |
@@ -76,7 +83,7 @@ propre à chaque ingestion.
 | `video.cpu_preset` / `video.nvenc_preset` | `MEDIA_VIDEO_PRESET` / `MEDIA_VIDEO_NVENC_PRESET` | `ultrafast` / `p4` |
 | `video.audio_normalize` | `MEDIA_AUDIO_NORMALIZE_ENABLED` | `true` |
 | `video.loudnorm` | `MEDIA_AUDIO_LOUDNORM_I`/`_LRA`/`_TP` | -18 / 11 / -1.5 |
-| `video.max_duration_sec` | `MEDIA_VIDEO_MAX_DURATION_SEC` | illimité |
+| `video.max_duration_sec` | `MEDIA_VIDEO_MAX_DURATION_SEC` | illimité (vide = aucun plafond, appliqué après la sonde) |
 | `tools.ffmpeg` / `tools.ffprobe` / `tools.ytdlp` | `FFMPEG_BINARY` / `FFPROBE_BINARY` / `YTDLP_BINARY` | `ffmpeg` / `ffprobe` / `yt-dlp` |
 | `tools.ytdlp_format` | `YTDLP_FORMAT` | sélecteur avc1/mp4 ≤ 1080 |
 | `tools.ytdlp_concurrent_fragments` | `YTDLP_CONCURRENT_FRAGMENTS` | 1 |
@@ -93,12 +100,17 @@ propre à chaque ingestion.
 | `resolve.language` | `I18N` (préfixe `fr`) | `fr` |
 
 Les valeurs invalides retombent sur le défaut avec un `tracing::warn` ; les minimas sont
-forcés (1 h de TTL, 1 Mo, 1 ms, 1 ingestion, 1 fragment). `TIKTOK_COOKIE` et
+forcés (1 h de TTL, 1 Mo, 1 ms, 1 ingestion, 1 connexion, 1 fragment). `TIKTOK_COOKIE` et
 `YOUTUBE_COOKIE` sont normalisés par `sanitize_tiktok_cookie` /
-`sanitize_youtube_cookie` (task-49, AUD-A4-013) : trim, préfixe `cookie:` retiré,
-refus des valeurs vides ou contenant un caractère de contrôle (`\r`, `\n`, `\t`…),
-plafond 4096 caractères ; la valeur n'est **jamais** journalisée (remplacement par
-défaut + `warn` sans le contenu). Chaque cookie reste lié à son site : le cookie
+`sanitize_youtube_cookie` (task-49, AUD-A4-013) puis réécrits par l'importeur
+`cookie::import_source_cookie` sous forme d'en-tête `name=value; name=value` : il accepte
+un en-tête `Cookie`, le tableau des DevTools Chrome, un fichier Netscape ou le JSON
+Cookie-Editor, filtre les domaines du site (YouTube : `youtube.com`, `google.com`,
+`googleusercontent.com`, `googlevideo.com` ; TikTok : `tiktok.com`, `tiktokv.com`),
+refuse les noms hors jeton RFC 6265 et les valeurs vides, contenant un caractère de
+contrôle ou un `;`, plafonne une valeur à 4096 caractères et l'en-tête à 16384, et ne
+produit jamais de caractère de contrôle ; la valeur brute n'est **jamais** journalisée
+(remplacement par défaut + `warn` sans le contenu). Chaque cookie reste lié à son site : le cookie
 TikTok est envoyé à chaque URL TikTok, le cookie YouTube n'est envoyé qu'après un
 échec d'authentification (jamais pour une vidéo publique), et aucun cookie n'est
 envoyé vers un autre hôte.
@@ -214,6 +226,16 @@ Garde centrale (P0-1, audits AUD-A2/A4/A7/V) appliquée à **toute** requête r�
   sniffing des 32 premiers octets. Une réponse HTML est refusée pour un média résolu
   (`DOWNLOAD_FAILED`), mais la première requête d'une page web est lue via
   `http::read_text` (4 Mio) pour en extraire les balises Open Graph sans seconde requête.
+  Quand le serveur annonce `Accept-Ranges: bytes` et une taille d'au moins 4 Mo tout
+  en restant sous le plafond `download.max_size_bytes`, le
+  fichier est téléchargé en `download.parallel_connections` segments `Range`
+  (contigus, ≥ 1 Mo chacun, écrits dans des partiels puis concaténés) : la durée
+  perçue tombe du temps du fichier complet à celui du segment le plus lent. Tout
+  échec (serveur qui ignore `Range`, taille incohérente, réseau) retombe sur le flux
+  séquentiel de la réponse initiale, sans seconde requête ; `FILE_TOO_LARGE` est
+  propagé tel quel. Le découpage effectif est journalisé à `INFO`
+  (`téléchargement : segments parallèles` avec `segments` et `bytes`), un repli à
+  `DEBUG`.
 - `download_web` (URL `DirectMedia`/`Unknown`) essaie dans l'ordre : le fichier direct
   s'il répond un média ; les candidats Open Graph de la page (`web::parse_page`) — vidéo
   avant image, GIF animé préféré à une vignette WebP/JPEG — chacun via `download_http`
@@ -230,7 +252,9 @@ Garde centrale (P0-1, audits AUD-A2/A4/A7/V) appliquée à **toute** requête r�
   est ignoré, une image de page vidéo n'est retenue que si c'est un GIF animé (sinon
   vignette), et les URL media doivent être `http(s)`.
 - `yt-dlp` : la cible est validée (schéma + hôte + IP) avant tout lancement ; format
-  avc1/mp4 borné à 1080p, `--max-filesize`, fusion mp4, cookies TikTok générés au format
+  avc1/mp4 borné à 1080p, `--max-filesize`, fusion mp4, `--concurrent-fragments`
+  (piloté par `YTDLP_CONCURRENT_FRAGMENTS`, jamais passé quand la valeur vaut 1),
+  cookies TikTok générés au format
   Netscape ; sur YouTube, un échec auth/bot rejoue avec `youtube:player_client=android` et
   un échec de format rejoue avec un sélecteur relâché.
 - `download_tenor` : télécharge `ResolvedMedia.media_url` (MP4) puis, en cas d'échec ou
@@ -276,6 +300,34 @@ Garde centrale (P0-1, audits AUD-A2/A4/A7/V) appliquée à **toute** requête r�
   retombe sur `source_title` que pour les anciennes cartes (voir
   `docs/rust/server-ingest.md`, §7).
 - `DownloadResult { path, kind, mime, size_bytes, source_url, title, text_chars }`.
+
+### Flux progressif (`stream`)
+
+`ProgressiveStream::open(config, url, spool_dir)` ouvre un MP4 direct pour une
+lecture avant la fin du téléchargement. La source doit répondre
+`video/mp4`/`application/mp4`, annoncer sa longueur sous `download.max_size_bytes`,
+commencer par `ftyp` et placer son index `moov` **avant** `mdat` ; sinon
+`UNSUPPORTED_SOURCE` (un MP4 qui écrit `moov` en fin de fichier n'est pas lisible
+en flux, pas plus qu'une page web ou deux flux DASH). `open` lit l'en-tête — au
+plus `MAX_HEAD_SIZE` (8 Mio) — et en extrait `ProgressiveHead` : content-type,
+taille annoncée, durée `mvhd` (v0/v1) en centièmes de seconde, dimensions de la
+première piste vidéo. Le reste du flux est recopié en tâche de fond dans
+`progressive-{n}.mp4` sous `spool_dir`. `read_at(offset, max)` attend les octets
+pas encore reçus et rend `1..=max` octets (`Ok` vide à la fin normale ; les
+octets déjà couverts restent lisibles après un échec, un offset non couvert rend
+l'erreur) — c'est ce qui permet au serveur de servir un fichier incomplet en
+`200`/`206`. `finish()` attend la fin et **conserve** le spool (l'appelant le
+passe ensuite à `ingest_local_file`) ; `abort()` est idempotent et supprime le
+spool. Les tests ne touchent pas au réseau : ils construisent des boîtes MP4
+synthétiques.
+
+Mesures de référence (2026-11-30, serveur local + Brave, URLs
+`test-videos.co.uk` sans cache, première image = `loadeddata`) : un ajout board
+déclenché pendant l'ingestion affiche sa première image en **354 ms** (5 Mo) et
+**775 ms** (30 Mo), contre **1,90 s** et **10,02 s** par le chemin classique ; la
+trame `play` part en 285–299 ms. Le gain correspond au téléchargement et au
+loudnorm masqués, et suppose que le débit de la source tienne le bitrate de
+lecture.
 
 ### Cartes tweet (`tweet_card`, `tweet_card_video`)
 
@@ -360,6 +412,11 @@ interprété comme une option ffprobe. Test dédié
   avec `scale=-2:1080` et `loudnorm=I=-18:LRA=11:TP=-1.5` optionnels.
 - NVENC choisi automatiquement si `ffmpeg -encoders` l'expose ; échec NVENC → nouvel
   essai `libx264`.
+- Chaque ffmpeg de normalisation (`measure_audio_level`, remux `CopyVideo`,
+  `transcode_video`, encodage MP3) tourne sous `transcode_budget(config, durée)` :
+  120 s + 2 s × durée du média, plancher `download.timeout`, plafond 4 h
+  (`TRANSCODE_TIMEOUT_CAP_SEC`) ; une durée inconnue retombe sur le plancher. Les
+  probes et la copie de fichier gardent leurs délais actuels.
 - `finalize` vérifie la taille (> 1024 o), la durée (vidéo > 0), la présence d'une piste
   vidéo et calcule `is_vertical` (hauteur > largeur).
 - `build_carousel_video_args` / `build_carousel_video` assemblent un carrousel TikTok
@@ -424,6 +481,12 @@ paramétrable en interne (`run_command_with_limit`, privé) pour les tests.
   (AUD-V2-S-004).
 - En cas d'échec, l'erreur `MediaError` remonte avec le code legacy ; Phase 5b la
   persiste en `[CODE] message` sur l'asset FAILED.
+- Une ingestion réussie publie ses durées à `INFO`, une ligne par étape : `ingestion :
+  source résolue` (`resolve_ms`), `ingestion : média prêt` (`wait_ms`, `download_ms`,
+  `download_bytes`, `normalize_ms`, `total_ms`) et, côté normalisation,
+  `normalisation : média analysé` puis `normalisation : média prêt` (`probe_ms`,
+  `encode_ms`, `total_ms`). C'est ce qui rend un délai d'ingestion imputable à la
+  résolution, au téléchargement ou à l'encodage.
 
 ### Édition (`edit`)
 
@@ -584,7 +647,8 @@ cargo test -p lc-media --test network -- --ignored   # réseau + binaires requis
    nettoyée par le worker de purge après 2 h) (exigence audit S10, partiellement
    couverte).
 4. `MediaPipeline` : brancher la file d'attente Phase 5b (workers, reprise après crash,
-   quotas globaux) et exposer des métriques `tracing`.
+   quotas globaux) et exposer des métriques `tracing` agrégées (les durées par étape
+   sont déjà loggées à `INFO`, cf. « Ingestion »).
 5. URL signées HMAC (`MEDIA_URL_SECRET`, TTL) : implémentation côté serveur Phase 3,
    hors périmètre `lc-media`.
 6. Tests réseau : ajouter un environnement de CI optionnel avec `ffmpeg`/`yt-dlp` et des

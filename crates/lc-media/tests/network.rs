@@ -2,9 +2,9 @@
 //!
 //! Tous les tests sont `#[ignore]` : ils nécessitent un accès Internet et/ou
 //! les binaires installés sur la machine. Le nightly automatique n'exécute que
-//! `normalizes_generated_sample_with_ffmpeg` ; les 15 autres dépendent d'un
-//! service externe (YouTube, TikTok, X, Tenor, Giphy, Imgur) et se lancent à la
-//! demande, via `workflow_dispatch` avec `network_tests = true` ou avec :
+//! `normalizes_generated_sample_with_ffmpeg` ; les autres dépendent d'un
+//! service externe (YouTube, TikTok, X, Tenor, Giphy, Imgur, test-videos.co.uk) et se lancent
+//! à la demande, via `workflow_dispatch` avec `network_tests = true` ou avec :
 //! `cargo test -p lc-media --test network -- --ignored --nocapture`.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -27,6 +27,48 @@ async fn ingests_youtube_source_end_to_end() {
     assert!(media.normalized.storage_path.exists());
     assert!(media.normalized.size_bytes > 1024);
     assert_eq!(media.source.source_kind, lc_media::SourceKind::YouTube);
+}
+
+#[tokio::test]
+#[ignore = "nécessite un accès réseau (benchmark manuel du premier octet)"]
+async fn progressive_stream_delivers_its_first_bytes_in_under_one_second() {
+    // Mesure de plancher du chemin direct : connexion + analyse de l'en-tête
+    // MP4 + premiers octets servables. C'est cette durée qui sépare l'envoi du
+    // lien de l'affichage overlay (la suite du fichier arrive en tâche de fond).
+    // test-videos.co.uk expose un MP4 faststart (moov avant mdat) : éligible.
+    let temp = tempfile::TempDir::new().unwrap();
+    let config = MediaConfig::default();
+    let url =
+        "https://test-videos.co.uk/vids/bigbuckbunny/mp4/h264/360/Big_Buck_Bunny_360_10s_5MB.mp4";
+    let started = std::time::Instant::now();
+    let stream = lc_media::stream::ProgressiveStream::open(&config, url, temp.path())
+        .await
+        .unwrap();
+    let head = stream.head();
+    assert!(
+        head.content_type.starts_with("video/mp4"),
+        "type inattendu : {}",
+        head.content_type
+    );
+    assert!(
+        head.duration_cs
+            .is_some_and(|duration_cs| duration_cs > 900),
+        "durée mvhd absente : {:?}",
+        head.duration_cs
+    );
+    let first = stream.read_at(0, 64 * 1024).await.unwrap();
+    let elapsed = started.elapsed();
+    eprintln!(
+        "flux progressif : {} premiers octets en {} ms",
+        first.len(),
+        elapsed.as_millis()
+    );
+    assert!(
+        elapsed.as_millis() < 1000,
+        "premier affichage trop lent : {} ms",
+        elapsed.as_millis()
+    );
+    stream.abort();
 }
 
 #[tokio::test]
@@ -370,4 +412,251 @@ async fn downloads_tiktok_photo_post_with_audio() {
         .unwrap();
     assert_eq!(download.kind, Some(MediaKind::Video));
     assert!(download.size_bytes > 10 * 1024);
+}
+
+/// Ce que protège ce test : une URL directe annoncée `Accept-Ranges: bytes` est
+/// réellement récupérée en segments parallèles, concaténés dans l'ordre et
+/// complets. Le journal `INFO` « segments parallèles » prouve que le découpage
+/// a servi : un repli séquentiel passerait aussi la vérification de taille.
+#[tokio::test]
+#[ignore = "nécessite un accès réseau"]
+async fn downloads_a_multi_segment_file_when_the_server_supports_ranges() {
+    static CAPTURED: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
+    static ONCE: std::sync::Once = std::sync::Once::new();
+
+    struct CapturedLog;
+
+    impl std::io::Write for CapturedLog {
+        fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+            CAPTURED.lock().unwrap().extend_from_slice(buffer);
+            Ok(buffer.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLog {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            CapturedLog
+        }
+    }
+
+    ONCE.call_once(|| {
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(CapturedLog)
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .finish();
+        let _ = tracing::subscriber::set_global_default(subscriber);
+    });
+    CAPTURED.lock().unwrap().clear();
+
+    let temp = tempfile::TempDir::new().unwrap();
+    let mut config = MediaConfig::default();
+    config.storage.directory = temp.path().join("media");
+    config.download.parallel_connections = 4;
+
+    let downloaded = lc_media::download_http(
+        &config,
+        "https://test-videos.co.uk/vids/bigbuckbunny/mp4/h264/360/Big_Buck_Bunny_360_10s_5MB.mp4",
+        temp.path(),
+        &[],
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        downloaded.size_bytes > 4 * 1024 * 1024,
+        "taille inattendue : {} octets",
+        downloaded.size_bytes
+    );
+    assert_eq!(
+        std::fs::metadata(&downloaded.path).unwrap().len(),
+        downloaded.size_bytes
+    );
+    let head = std::fs::read(&downloaded.path).unwrap();
+    assert_eq!(&head[4..8], b"ftyp", "segments concaténés hors ordre");
+    let log = String::from_utf8(CAPTURED.lock().unwrap().clone()).unwrap();
+    assert!(
+        log.contains("téléchargement : segments parallèles"),
+        "{log}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Benchmark de latence : envoi du lien → média prêt (et premier octet pour le
+// flux progressif). Ignoré par défaut ; lancé à la main :
+// `cargo test -p lc-media --test network -- --ignored --nocapture reports_latency_for_sample_sources`
+// ---------------------------------------------------------------------------
+
+/// Journal en mémoire des événements `INFO` du pipeline.
+#[derive(Clone, Default)]
+struct LatencyCapture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for LatencyCapture {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buffer);
+        Ok(buffer.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LatencyCapture {
+    type Writer = LatencyCapture;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+impl LatencyCapture {
+    fn take(&self) -> String {
+        let mut sink = self.0.lock().unwrap();
+        let text = String::from_utf8_lossy(&sink).into_owned();
+        sink.clear();
+        text
+    }
+}
+
+/// Lit `champ=123` dans les journaux capturés.
+fn stage_ms(logs: &str, field: &str) -> Option<u128> {
+    let key = format!("{field}=");
+    let start = logs.find(&key)? + key.len();
+    let digits: String = logs[start..]
+        .chars()
+        .take_while(|character| character.is_ascii_digit())
+        .collect();
+    digits.parse().ok()
+}
+
+/// yt-dlp fourni par l'environnement de test (absent du PATH).
+fn ytdlp_binary() -> std::path::PathBuf {
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let candidate = std::path::PathBuf::from(local)
+            .join("Temp")
+            .join("yt-dlp.exe");
+        if candidate.exists() {
+            return candidate;
+        }
+    }
+    std::path::PathBuf::from("yt-dlp")
+}
+
+/// Cookie YouTube pour le benchmark (`BENCH_YOUTUBE_COOKIE` prioritaire), au
+/// format du produit : `name=value; name2=value2`.
+fn youtube_cookie() -> Option<String> {
+    std::env::var("BENCH_YOUTUBE_COOKIE")
+        .or_else(|_| std::env::var("YOUTUBE_COOKIE"))
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+}
+
+async fn bench_one(capture: &LatencyCapture, label: &str, url: &str, first_bytes_ms: Option<u128>) {
+    let temp = tempfile::TempDir::new().unwrap();
+    let mut config = MediaConfig::default();
+    config.storage.directory = temp.path().join("media");
+    config.download.max_size_bytes = 4 * 1024 * 1024 * 1024;
+    config.tools.ytdlp = ytdlp_binary();
+    config.tools.youtube_cookie = youtube_cookie();
+    let pipeline = MediaPipeline::new(config).unwrap();
+    capture.take();
+    let started = std::time::Instant::now();
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(300),
+        pipeline.ingest_url(url),
+    )
+    .await;
+    let wall_ms = started.elapsed().as_millis();
+    let logs = capture.take();
+    let resolve = stage_ms(&logs, "resolve_ms");
+    let download = stage_ms(&logs, "download_ms");
+    let normalize = stage_ms(&logs, "normalize_ms");
+    match outcome {
+        Ok(Ok(media)) => eprintln!(
+            "BENCH|{label}|premier_octet={}|resolve_ms={:?}|download_ms={:?}|normalize_ms={:?}|wall_ms={wall_ms}|octets={}|kind={:?}",
+            first_bytes_ms.map_or_else(|| "-".to_owned(), |ms| format!("{ms} ms")),
+            resolve,
+            download,
+            normalize,
+            media.normalized.size_bytes,
+            media.normalized.kind
+        ),
+        Ok(Err(error)) => eprintln!(
+            "BENCH|{label}|premier_octet={}|échec={:?}|wall_ms={wall_ms}",
+            first_bytes_ms.map_or_else(|| "-".to_owned(), |ms| format!("{ms} ms")),
+            error.code()
+        ),
+        Err(_) => eprintln!("BENCH|{label}|délai de 300 s dépassé"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "benchmark manuel : réseau + yt-dlp + ffmpeg"]
+async fn reports_latency_for_sample_sources() {
+    let capture = LatencyCapture::default();
+    let _subscriber = tracing_subscriber::fmt()
+        .with_writer(capture.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::INFO)
+        .try_init();
+
+    // Plancher du flux progressif : une URL directe faststart (moov avant mdat).
+    let direct =
+        "https://test-videos.co.uk/vids/bigbuckbunny/mp4/h264/360/Big_Buck_Bunny_360_10s_5MB.mp4";
+    let temp = tempfile::TempDir::new().unwrap();
+    let config = MediaConfig::default();
+    let started = std::time::Instant::now();
+    let stream = lc_media::stream::ProgressiveStream::open(&config, direct, temp.path())
+        .await
+        .unwrap();
+    let first = stream.read_at(0, 64 * 1024).await.unwrap();
+    let first_bytes_ms = started.elapsed().as_millis();
+    eprintln!(
+        "BENCH|mp4 direct 5 Mo|premier_octet={first_bytes_ms} ms|octets_lus={}",
+        first.len()
+    );
+    stream.abort();
+
+    bench_one(
+        &capture,
+        "mp4 direct 5 Mo (ingestion complète)",
+        direct,
+        Some(first_bytes_ms),
+    )
+    .await;
+    bench_one(
+        &capture,
+        "youtube court (10 s)",
+        "https://www.youtube.com/watch?v=jNQXAC9IVRw",
+        None,
+    )
+    .await;
+    bench_one(
+        &capture,
+        "youtube long (60 min)",
+        "https://www.youtube.com/watch?v=t7ogo3uobm0",
+        None,
+    )
+    .await;
+    bench_one(
+        &capture,
+        "tiktok court",
+        "https://www.tiktok.com/@scout2015/video/6718335390845095173",
+        None,
+    )
+    .await;
+    bench_one(
+        &capture,
+        "x/twitter vidéo",
+        "https://x.com/elonmusk/status/1585341984679469056",
+        None,
+    )
+    .await;
 }

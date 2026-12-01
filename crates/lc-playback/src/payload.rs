@@ -162,16 +162,8 @@ pub(crate) fn build_play_payload(
         } else {
             None
         };
-        let offset_sec = offset_cs.map_or_else(
-            || {
-                if seekable {
-                    timing.start_offset_cs as f64 / 100.0
-                } else {
-                    0.0
-                }
-            },
-            |cs| cs as f64 / 100.0,
-        );
+        // Without a positive offset the URL carries none (`offset_sec` 0).
+        let offset_sec = offset_cs.map_or(0.0, |cs| cs as f64 / 100.0);
         let legacy_offset_sec = timing.start_offset_cs / CS_PER_SEC;
         MediaPayload {
             asset_id: asset.id.to_canonical(),
@@ -209,7 +201,6 @@ pub(crate) fn build_play_payload(
             image: job.author_image.clone(),
             enabled: job.author_name.is_some(),
         },
-        tweet_card: None,
         duration_sec: u64::try_from(ceil_seconds_from_cs(timing.play_duration_cs))
             .unwrap_or_default(),
         duration_cs: Some(u64::try_from(timing.play_duration_cs).unwrap_or_default()),
@@ -500,6 +491,96 @@ mod tests {
     }
 
     #[test]
+    fn dispatch_timing_treats_zero_centisecond_columns_as_absent() {
+        let config = PlaybackConfig::default();
+
+        let mut job = playback_job(4, 0);
+        job.duration_cs = Some(0);
+        assert_eq!(
+            dispatch_timing(&job, None, None, &config),
+            playback_timing(400, 0, 400),
+            "a zero job duration_cs falls back to duration_sec"
+        );
+
+        let mut asset = media_asset(DomainMediaKind::Video, Some(5));
+        asset.duration_cs = Some(0);
+        assert_eq!(
+            dispatch_timing(&playback_job(0, 0), Some(&asset), None, &config),
+            playback_timing(500, 0, 500),
+            "a zero media duration_cs falls back to the media duration_sec"
+        );
+
+        let mut resumed = playback_job(10, 3);
+        resumed.start_offset_cs = Some(0);
+        assert_eq!(
+            dispatch_timing(&resumed, None, None, &config),
+            playback_timing(1_000, 300, 700),
+            "a zero start_offset_cs falls back to resume_offset_sec"
+        );
+    }
+
+    #[test]
+    fn persisted_timing_treats_zero_centisecond_columns_as_absent() {
+        let mut job = playback_job(4, 3);
+        job.duration_cs = Some(0);
+        job.start_offset_cs = Some(0);
+        assert_eq!(
+            persisted_timing(&job),
+            playback_timing(400, 300, 400),
+            "zero centisecond columns fall back to the legacy seconds"
+        );
+    }
+
+    #[test]
+    fn build_play_payload_keeps_a_sub_second_offset_out_of_the_legacy_field() {
+        let config = PlaybackConfig::default();
+        let asset = media_asset(DomainMediaKind::Video, Some(20));
+        let payload = build_play_payload(
+            &playback_job(20, 0),
+            Some(&asset),
+            None,
+            None,
+            playback_timing(2_000, 50, 1_950),
+            &config,
+        );
+        let media = payload.media.expect("média présent");
+        assert_eq!(media.start_offset_cs, Some(50));
+        assert_eq!(
+            media.start_offset_sec, None,
+            "0,5 s has no whole second for the legacy field"
+        );
+        assert!(
+            media.url.ends_with("?startOffsetSec=0.5#t=0.5"),
+            "{}",
+            media.url
+        );
+    }
+
+    #[test]
+    fn build_play_payload_leaves_the_url_bare_without_an_offset() {
+        let config = PlaybackConfig::default();
+        let asset = media_asset(DomainMediaKind::Video, Some(20));
+        let payload = build_play_payload(
+            &playback_job(20, 0),
+            Some(&asset),
+            None,
+            None,
+            playback_timing(2_000, 0, 2_000),
+            &config,
+        );
+        let media = payload.media.expect("média présent");
+        assert_eq!(media.start_offset_cs, None);
+        assert_eq!(media.start_offset_sec, None);
+        assert!(
+            media
+                .url
+                .ends_with(&format!("/overlay/media/{}", asset.id.to_canonical())),
+            "{}",
+            media.url
+        );
+    }
+
+    #[test]
     fn build_play_payload_pins_the_protocol_fields() {
         let config = PlaybackConfig::default();
         let job = playback_job(10, 0);
@@ -624,16 +705,10 @@ mod tests {
             "l'URL doit rester bornée : {}",
             media.url
         );
-        assert!(
-            !media.url.contains("startOffsetSec=65"),
-            "l'URL ne doit pas porter l'offset brut : {}",
-            media.url
-        );
-        assert!(
-            !media.url.contains("#t=65"),
-            "l'URL ne doit pas porter l'offset brut : {}",
-            media.url
-        );
+        // L'id du média est un UUID aléatoire : ne pas chercher « 65 » n'importe
+        // où dans l'URL (un UUID peut en contenir), seulement dans les offsets.
+        assert!(!media.url.contains("startOffsetSec=65"));
+        assert!(!media.url.contains("#t=65"));
     }
 
     #[test]

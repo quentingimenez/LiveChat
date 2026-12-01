@@ -30,6 +30,7 @@
       "mediaUrl": "http://localhost:3000/overlay/media-board/media/e3a6ca5c-c3dd-47e4-9b1a-8560345e604a?clientId=456507e6-a06f-4660-89a9-2e09523b8f17&exp=1794896100&sig=255c3761d2411c0d2ddb6ef9329189fd3aeb3b40b9e10620922b5b4e96e4468e",
       "mediaUrlExpiresAt": 1794896100000,
       "message": null,
+      "processing": false,
       "startOffsetSec": null,
       "thumbnail": null,
       "title": "Mème"
@@ -64,6 +65,7 @@
       "mediaUrl": "http://localhost:3000/overlay/media-board/media/7f9ee899-bc36-4882-8ebf-a172846aea4a?clientId=456507e6-a06f-4660-89a9-2e09523b8f17&exp=1794896100&sig=53c63bfc7624658f21336be4a713663842cbb7d2deee2012768dbc7b246b3cc8",
       "mediaUrlExpiresAt": 1794896100000,
       "message": null,
+      "processing": false,
       "startOffsetSec": null,
       "thumbnail": null,
       "title": "Applaudissements"
@@ -98,12 +100,13 @@
       "mediaUrl": "http://localhost:3000/overlay/media-board/media/b59262b0-8cdf-434b-baca-415ee31b8cea?clientId=456507e6-a06f-4660-89a9-2e09523b8f17&exp=1794896100&sig=97bfe8bcd3a4388ea55d39b6b0c0554fe4f2f50d547439448213213054017816",
       "mediaUrlExpiresAt": 1794896100000,
       "message": null,
+      "processing": false,
       "startOffsetSec": null,
       "thumbnail": null,
       "title": "Clip du but"
     }
   ],
-  "limit": 50,
-  "offset": 0,
+  "limit": 200,
+  "nextCursor": null,
   "total": 3
 }

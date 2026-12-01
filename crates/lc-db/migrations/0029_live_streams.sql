@@ -1,4 +1,4 @@
--- Migration 0028 — live streams (TikTok, YouTube, Twitch).
+-- Migration 0029 — live streams (TikTok, YouTube, Twitch).
 --
 -- A live is a media asset of kind `LIVE`: no stored file (`storage_path` is
 -- empty, `size_bytes` 0) and no length, the server relays the stream while it
@@ -41,14 +41,14 @@ PRAGMA writable_schema = RESET;
 --    replace was a no-op and the migration must fail (and roll back) rather
 --    than be recorded as applied.
 
-CREATE TEMP TABLE migration_0028_guard (applied INTEGER NOT NULL CHECK (applied = 1));
+CREATE TEMP TABLE migration_0029_guard (applied INTEGER NOT NULL CHECK (applied = 1));
 
-INSERT INTO migration_0028_guard (applied)
+INSERT INTO migration_0029_guard (applied)
 SELECT COUNT(*) FROM sqlite_schema
  WHERE type = 'table' AND name = 'media_assets'
    AND sql LIKE '%CHECK (kind IN (''IMAGE'', ''AUDIO'', ''VIDEO'', ''LIVE''))%';
 
-DROP TABLE migration_0028_guard;
+DROP TABLE migration_0029_guard;
 
 -- 4. A regular schema change bumps the schema cookie, so every other open
 --    connection reloads the relaxed definition before its next statement.

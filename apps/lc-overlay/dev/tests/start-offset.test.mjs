@@ -65,7 +65,11 @@ test('formatStartOffset displays zero as 0:00 instead of hiding it', () => {
   assert.equal(formatStartOffset(null), '0:00');
   assert.equal(formatStartOffset(5), '0:05');
   assert.equal(formatStartOffset(75), '1:15');
-  assert.equal(formatStartOffset(3600), '60:00');
+  // Past an hour the minutes are no longer counted up to 60: the hours come
+  // first, without a leading zero.
+  assert.equal(formatStartOffset(3599.5), '59:59.5');
+  assert.equal(formatStartOffset(3600), '1:00:00');
+  assert.equal(formatStartOffset(5405.25), '1:30:05.25');
 });
 
 test('formatStartOffset keeps the centiseconds without trailing zeros', () => {

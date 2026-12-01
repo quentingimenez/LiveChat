@@ -66,6 +66,9 @@ pub fn media_config(config: &Config) -> MediaConfig {
             max_concurrent_ingestions: usize::try_from(config.media_max_concurrent_ingestions)
                 .unwrap_or(usize::MAX)
                 .max(1),
+            parallel_connections: usize::try_from(config.media_http_parallel_connections)
+                .unwrap_or(1)
+                .max(1),
             user_agent: defaults.download.user_agent,
         },
         translate: TranslateConfig {
@@ -84,7 +87,9 @@ pub fn media_config(config: &Config) -> MediaConfig {
                 range_lu: config.media_audio_loudnorm_lra,
                 true_peak_dbtp: config.media_audio_loudnorm_tp,
             },
-            max_duration_sec: defaults.video.max_duration_sec,
+            max_duration_sec: config
+                .media_video_max_duration_sec
+                .map(|seconds| u32::try_from(seconds).unwrap_or(u32::MAX)),
         },
         tools: ToolsConfig {
             ffmpeg: PathBuf::from(&config.ffmpeg_binary),
@@ -170,6 +175,7 @@ mod tests {
             ("MEDIA_INGEST_TIMEOUT_MS", "9500"),
             ("MEDIA_MAX_SIZE_MB", "7"),
             ("MEDIA_MAX_CONCURRENT_INGESTIONS", "3"),
+            ("MEDIA_HTTP_PARALLEL_CONNECTIONS", "6"),
         ]);
         let media = media_config(&server);
 
@@ -181,6 +187,7 @@ mod tests {
         assert_eq!(media.download.ingest_timeout, Duration::from_millis(9500));
         assert_eq!(media.download.max_size_bytes, 7 * 1024 * 1024);
         assert_eq!(media.download.max_concurrent_ingestions, 3);
+        assert_eq!(media.download.parallel_connections, 6);
     }
 
     #[test]
@@ -236,6 +243,18 @@ mod tests {
         let media = media_config(&server);
 
         assert!(media.tools.youtube_cookie.is_none());
+    }
+
+    #[test]
+    fn video_duration_limit_reaches_the_media_config() {
+        let server = config(&[
+            ("API_URL", "http://localhost:3000"),
+            ("MEDIA_VIDEO_MAX_DURATION_SEC", "90"),
+        ]);
+        assert_eq!(media_config(&server).video.max_duration_sec, Some(90));
+
+        let unlimited = config(&[("API_URL", "http://localhost:3000")]);
+        assert_eq!(media_config(&unlimited).video.max_duration_sec, None);
     }
 
     #[test]

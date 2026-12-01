@@ -64,6 +64,8 @@
   const empty = new URLSearchParams(location.search).has('empty');
   // `?latency=1500` slows every server call (not the shell): the rail must
   // switch at once and the board/queue show their loading state.
+  // `?n=400` pads the board to N items (older and older clones of the sample
+  // ones), to check pagination and the progressive first paint.
   const latency = Math.max(0, Number(new URLSearchParams(location.search).get('latency')) || 0);
   const isAdmin = role === 'admin';
   const isGuest = role === 'guest';
@@ -253,6 +255,22 @@
       displayScalePercent: null,
       startOffsetSec: null,
     });
+  }
+
+  const paddedSize = Math.max(0, Math.trunc(Number(new URLSearchParams(location.search).get('n')) || 0));
+  if (paddedSize > items.length) {
+    const templates = items.slice();
+    for (let index = items.length; index < paddedSize; index += 1) {
+      const source = templates[index % templates.length];
+      const clone = JSON.parse(JSON.stringify(source));
+      clone.id = 'item-' + index;
+      clone.mediaAssetId = 'a' + index;
+      clone.media.id = 'a' + index;
+      clone.mediaUrl = svg(index);
+      clone.title = `${source.title || 'Sans titre'} ${index}`;
+      clone.createdAt = new Date(now - index * 86400000).toISOString();
+      items.push(clone);
+    }
   }
 
   const queue = {
@@ -962,9 +980,41 @@
         permissions,
       });
     }
+    const boardItemGet = /^\/overlay\/media-board\/items\/([^/?]+)$/.exec(path);
+    if (boardItemGet && method === 'GET') {
+      const itemId = decodeURIComponent(boardItemGet[1]);
+      const entry = items.find((candidate) => candidate.id === itemId);
+      if (!entry) {
+        return { ok: false, status: 404, body: { error: 'item_not_found' } };
+      }
+      return ok({ item: entry });
+    }
     if (path.startsWith('/overlay/media-board/items') && method === 'GET') {
-      // Copies: the board must not see the mock's arrays change under it.
-      return ok({ total: items.length, items: items.slice() });
+      const query = new URLSearchParams(path.split('?')[1] || '');
+      const rawLimit = query.get('limit');
+      const parsedLimit = rawLimit === null ? 50 : Number(rawLimit);
+      const limit = Number.isFinite(parsedLimit) ? Math.min(200, Math.max(1, Math.trunc(parsedLimit))) : 50;
+      const cursor = query.get('cursor');
+      let start = 0;
+      if (cursor) {
+        try {
+          start = Number(atob(cursor));
+        } catch {
+          return { ok: false, status: 400, body: { error: 'invalid_cursor' } };
+        }
+        if (!Number.isInteger(start) || start < 0) {
+          return { ok: false, status: 400, body: { error: 'invalid_cursor' } };
+        }
+      }
+      const page = items.slice(start, start + limit);
+      const next = start + page.length;
+      return ok({
+        items: page.slice(),
+        nextCursor: next < items.length ? btoa(String(next)) : null,
+        // The total is the board size, only known on the first page.
+        total: start === 0 ? items.length : null,
+        limit,
+      });
     }
     if (path === '/overlay/queue' && method === 'GET') {
       return ok(JSON.parse(JSON.stringify(queue)));

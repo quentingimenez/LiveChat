@@ -11,7 +11,8 @@
 //! | `POST` | `/overlay/pair/consume` | publique (code d'appairage) |
 //! | `GET` | `/overlay/media/{assetId}` | URL signée HMAC (`exp`, `sig`, `clientId`) |
 //! | `GET` | `/overlay/live/{jobId}` | URL signée HMAC du direct (`live:{jobId}`) |
-//! | `GET` | `/overlay/media-board/items` | `Authorization: Bearer` |
+//! | `GET` | `/overlay/media-board/items?q=&limit=&cursor=` | `Authorization: Bearer` — `{items, nextCursor, total, limit}`, `total` nul dès la 2e page |
+//! | `GET` | `/overlay/media-board/items/{itemId}` | `Authorization: Bearer` |
 //! | `POST` | `/overlay/media-board/items` | `Authorization: Bearer` — **écriture refusée en `invite_read_only`** |
 //! | `POST` | `/overlay/media-board/cache` | `Authorization: Bearer` — **lecture seule, refusée en `invite_read_only`** |
 //! | `POST` | `/overlay/media-board/uploads` | `Authorization: Bearer` — **writes refused in `invite_read_only`** |
@@ -267,6 +268,8 @@ mod media_edit_tests;
 #[cfg(test)]
 mod media_import_tests;
 #[cfg(test)]
+mod media_progressive_tests;
+#[cfg(test)]
 mod media_upload_tests;
 #[cfg(test)]
 mod overlay_audit_tests;
@@ -331,7 +334,9 @@ pub fn router() -> Router<AppState> {
         )
         .route(
             "/overlay/media-board/items/{item_id}",
-            axum::routing::patch(media_board::update_item).delete(media_board::delete_item),
+            axum::routing::get(media_board::get_item)
+                .patch(media_board::update_item)
+                .delete(media_board::delete_item),
         )
         .route(
             "/overlay/media-board/items/{item_id}/edit",

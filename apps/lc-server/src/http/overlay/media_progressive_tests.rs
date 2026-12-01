@@ -1,0 +1,704 @@
+//! Ce que protègent ces tests : `GET /overlay/media/{assetId}` sert un flux
+//! progressif (`state.progressive`) par tranches de 64 Kio qui attendent les
+//! octets manquants, honore `Range`/`HEAD` quand la taille totale est connue,
+//! ignore `Range` quand elle ne l'est pas, et conserve les gardes de la route
+//! (asset `PROCESSING` sans flux → `404`, liaison playback de la guilde → `403`).
+//!
+//! Sans ce contrat, un média encore en cours d'ingestion serait soit tronqué
+//! dès la première lecture vide, soit servi sans `Content-Range`/`416`, et un
+//! asset `PROCESSING` pourrait être lu sans le job de lecture qui l'autorise.
+#![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration as StdDuration;
+
+use async_trait::async_trait;
+use axum::body::{to_bytes, Body};
+use axum::http::{header, HeaderMap, HeaderValue, Method, Request, StatusCode};
+use axum::Router;
+use futures_util::StreamExt as _;
+use lc_db::{Db, DbConfig};
+use lc_domain::{
+    FixedClock, GuildId, JobStatus, MediaAsset, MediaAssetId, MediaKind, MediaStatus,
+    OverlayClient, OverlayClientId, OverlaySessionMode, PlaybackJob, PlaybackJobId,
+};
+use lc_media::error::{MediaError, MediaErrorCode, MediaResult};
+use lc_media::stream::ProgressiveHead;
+use serde_json::Value;
+use tempfile::TempDir;
+use time::{Duration, UtcDateTime};
+use tokio::sync::watch;
+use tower::ServiceExt as _;
+
+use crate::app::AppState;
+use crate::config::Config;
+use crate::media::progressive::ProgressiveSource;
+use crate::shutdown::Shutdown;
+
+use super::auth;
+use super::media::{parse_progressive_range, ProgressiveRange};
+
+/// Secret HMAC fixe des tests (jamais utilisé en production).
+const MEDIA_SECRET: &str = "secret-progressive-route-test";
+
+/// Instant figé des tests (2026-11-10T12:00:00Z).
+fn fixed_now() -> UtcDateTime {
+    time::macros::utc_datetime!(2026-11-10 12:00:00)
+}
+
+/// Secondes UNIX de l'horloge de test.
+fn fixed_now_secs() -> u64 {
+    u64::try_from(fixed_now().unix_timestamp()).expect("horodatage positif")
+}
+
+/// Guilde du client des tests.
+fn guild() -> GuildId {
+    GuildId::parse("123456789012345678").expect("guild id valide")
+}
+
+/// Autre guilde (un job de lecture qui ne lie pas le média au client).
+fn other_guild() -> GuildId {
+    GuildId::parse("987654321098765432").expect("guild id valide")
+}
+
+/// Configuration serveur minimale pointant sur un répertoire média temporaire.
+fn test_config(media_dir: &Path) -> Config {
+    let pairs: Vec<(String, String)> = vec![
+        ("API_URL".to_owned(), "http://127.0.0.1:8099".to_owned()),
+        ("MEDIA_URL_SECRET".to_owned(), MEDIA_SECRET.to_owned()),
+        (
+            "MEDIA_STORAGE_DIR".to_owned(),
+            media_dir.to_string_lossy().into_owned(),
+        ),
+        ("MEDIA_BOARD_MAX_TOTAL_MB".to_owned(), "64".to_owned()),
+    ];
+    Config::from_pairs(pairs).expect("configuration de test valide")
+}
+
+/// Base mémoire + routeur complet + état (pour enregistrer un flux progressif).
+async fn harness(media_dir: &Path) -> (Router, Db, AppState) {
+    let db = Db::open_in_memory(&DbConfig::default())
+        .await
+        .expect("base en mémoire");
+    let clock: Arc<dyn lc_domain::Clock> = Arc::new(FixedClock::new(fixed_now()));
+    let state = AppState::new(
+        Arc::new(test_config(media_dir)),
+        Some(db.clone()),
+        Shutdown::detached(),
+    )
+    .with_clock(clock);
+    let app = crate::app::router(state.clone());
+    (app, db, state)
+}
+
+/// Client overlay actif de la guilde indiquée.
+async fn insert_client(db: &Db, guild_id: &GuildId) -> OverlayClient {
+    let client = OverlayClient {
+        id: OverlayClientId::new_v4(),
+        guild_id: guild_id.clone(),
+        label: "progressive-route-test".to_owned(),
+        token_hash: auth::hash_token("progressive-route-token"),
+        session_mode: OverlaySessionMode::Normal,
+        default_author_name: Some("Alice".to_owned()),
+        default_author_image: None,
+        created_by_discord_user_id: None,
+        device_hash: None,
+        last_seen_at: None,
+        created_at: fixed_now(),
+        revoked_at: None,
+    };
+    db.overlay_clients()
+        .create(&client)
+        .await
+        .expect("client overlay");
+    client
+}
+
+/// Asset `PROCESSING` : la route ne le sert que grâce au flux progressif.
+async fn insert_processing_asset(db: &Db) -> MediaAsset {
+    let now = fixed_now();
+    let asset = MediaAsset {
+        id: MediaAssetId::new_v4(),
+        source_hash: "hash-progressive-route-test".to_owned(),
+        source_url: "https://example.test/progressive.mp4".to_owned(),
+        source_title: None,
+        kind: MediaKind::Video,
+        mime: "video/mp4".to_owned(),
+        duration_sec: Some(10),
+        duration_cs: Some(1_000),
+        width: Some(1_280),
+        height: Some(720),
+        is_vertical: false,
+        // Aucun fichier final : le corps vient uniquement de la source.
+        storage_path: String::new(),
+        size_bytes: 10,
+        status: MediaStatus::Processing,
+        error: None,
+        last_accessed_at: now,
+        expires_at: now + Duration::days(1),
+        created_at: now,
+    };
+    db.media_assets()
+        .insert(&asset)
+        .await
+        .expect("insertion média PROCESSING");
+    asset
+}
+
+/// Job de lecture `PENDING` qui lie l'asset à la guilde.
+async fn insert_playback_job(db: &Db, guild_id: &GuildId, asset_id: MediaAssetId) -> PlaybackJob {
+    let now = fixed_now();
+    let job = PlaybackJob {
+        id: PlaybackJobId::new_v4(),
+        guild_id: guild_id.clone(),
+        media_asset_id: Some(asset_id),
+        text: None,
+        show_text: false,
+        author_name: None,
+        author_image: None,
+        duration_sec: 10,
+        duration_cs: Some(1_000),
+        source: lc_domain::enums::JobSource::Board,
+        status: JobStatus::Pending,
+        resume_offset_sec: 0,
+        start_offset_cs: None,
+        last_playback_state_at: None,
+        submission_date: now,
+        execution_date: now,
+        scheduled_at: now,
+        started_at: None,
+        finished_at: None,
+    };
+    db.playback_jobs()
+        .create(&job)
+        .await
+        .expect("insertion job de lecture");
+    job
+}
+
+/// URL média signée (format protocole v2) pour le client donné.
+fn signed_uri(asset: &MediaAsset, client: &OverlayClient, exp: u64) -> String {
+    let signature = crate::media_url::sign(
+        MEDIA_SECRET.as_bytes(),
+        &asset.id.to_canonical(),
+        &client.id.to_canonical(),
+        exp,
+    )
+    .expect("signature HMAC");
+    format!(
+        "/overlay/media/{}?clientId={}&exp={}&sig={}",
+        asset.id.to_canonical(),
+        client.id.to_canonical(),
+        exp,
+        signature
+    )
+}
+
+/// Requête vide avec `Range` optionnel.
+fn get_request(uri: &str, method: Method, range: Option<&str>) -> Request<Body> {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(range) = range {
+        builder = builder.header(header::RANGE, range);
+    }
+    builder.body(Body::empty()).expect("requête valide")
+}
+
+/// Exécute une requête et renvoie statut, en-têtes et corps brut.
+async fn send(app: &Router, request: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {
+    let response = app.clone().oneshot(request).await.expect("réponse HTTP");
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("corps lisible");
+    (status, headers, bytes.to_vec())
+}
+
+/// Corps JSON décodé.
+fn body_json(bytes: &[u8]) -> Value {
+    serde_json::from_slice(bytes).expect("corps JSON")
+}
+
+/// Lit la prochaine tranche du corps, avec un délai qui transforme une attente
+/// infinie en échec explicite.
+async fn next_bytes(body: &mut axum::body::BodyDataStream) -> Vec<u8> {
+    tokio::time::timeout(StdDuration::from_secs(1), body.next())
+        .await
+        .expect("octets libérés")
+        .expect("tranche présente")
+        .expect("tranche lisible")
+        .to_vec()
+}
+
+/// Source progressive en mémoire dont les octets sont publiés par paliers.
+struct FakeSource {
+    head: ProgressiveHead,
+    spool: PathBuf,
+    data: Vec<u8>,
+    /// Nombre d'octets publiés aux lecteurs (le spool réel fait de même).
+    visible: watch::Sender<usize>,
+    /// Offset à partir duquel `read_at` échoue (flux interrompu), si demandé.
+    fail_at: Option<usize>,
+    /// Nombre de lectures qui ont dû attendre des octets.
+    waits: AtomicUsize,
+}
+
+impl FakeSource {
+    /// Source qui publie les octets au rythme des appels à [`Self::release`].
+    fn new(data: &[u8], total: Option<u64>) -> Arc<Self> {
+        Self::with_failure(data, total, None)
+    }
+
+    /// Source qui échoue à partir de `fail_at`, après avoir servi le préfixe.
+    fn with_failure(data: &[u8], total: Option<u64>, fail_at: Option<usize>) -> Arc<Self> {
+        let (visible, _receiver) = watch::channel(0_usize);
+        Arc::new(Self {
+            head: ProgressiveHead {
+                content_type: "video/mp4".to_owned(),
+                total_bytes: total,
+                duration_cs: Some(1_000),
+                width: Some(1_280),
+                height: Some(720),
+            },
+            spool: PathBuf::from("progressive-route-test.mp4"),
+            data: data.to_vec(),
+            visible,
+            fail_at,
+            waits: AtomicUsize::new(0),
+        })
+    }
+
+    /// Publie les `visible` premiers octets.
+    fn release(&self, visible: usize) {
+        self.visible.send_replace(visible.min(self.data.len()));
+    }
+
+    /// Publie tout le tampon (la source a fini d'écrire).
+    fn release_all(&self) {
+        self.release(self.data.len());
+    }
+}
+
+#[async_trait]
+impl ProgressiveSource for FakeSource {
+    fn head(&self) -> &ProgressiveHead {
+        &self.head
+    }
+
+    fn spool_path(&self) -> &Path {
+        &self.spool
+    }
+
+    fn received_bytes(&self) -> u64 {
+        u64::try_from(*self.visible.borrow()).unwrap_or(u64::MAX)
+    }
+
+    fn is_finished(&self) -> bool {
+        *self.visible.borrow() >= self.data.len()
+    }
+
+    async fn read_at(&self, offset: u64, max: usize) -> MediaResult<Vec<u8>> {
+        let offset = usize::try_from(offset).unwrap_or(usize::MAX);
+        let fail_at = self.fail_at.unwrap_or(usize::MAX);
+        if offset >= fail_at {
+            return Err(MediaError::new(
+                MediaErrorCode::DownloadFailed,
+                "flux interrompu",
+            ));
+        }
+        loop {
+            let visible = (*self.visible.borrow()).min(self.data.len());
+            if visible > offset {
+                let end = offset
+                    .saturating_add(max)
+                    .min(visible)
+                    .min(fail_at)
+                    .min(self.data.len());
+                return Ok(self.data[offset..end].to_vec());
+            }
+            if offset >= self.data.len() {
+                return Ok(Vec::new());
+            }
+            // Le vrai spool attend le téléchargement : la lecture ne doit pas
+            // rendre un corps vide, elle doit rester en attente.
+            self.waits.fetch_add(1, Ordering::SeqCst);
+            let mut receiver = self.visible.subscribe();
+            if *receiver.borrow_and_update() > offset {
+                continue;
+            }
+            if receiver.changed().await.is_err() {
+                return Ok(Vec::new());
+            }
+        }
+    }
+
+    async fn finish(&self) -> MediaResult<u64> {
+        Ok(u64::try_from(self.data.len()).unwrap_or(u64::MAX))
+    }
+
+    fn abort(&self) {}
+}
+
+// --------------------------------------------------------------------------
+// Tests unitaires de `parse_progressive_range`
+// --------------------------------------------------------------------------
+
+/// Analyse un en-tête `Range` comme le ferait la route.
+fn parsed(value: &str, total: Option<u64>) -> Option<ProgressiveRange> {
+    parse_progressive_range(
+        &HeaderValue::from_str(value).expect("en-tête Range valide"),
+        total,
+    )
+}
+
+#[test]
+fn range_without_total_is_ignored() {
+    assert_eq!(parsed("bytes=0-", None), None);
+    assert_eq!(parsed("bytes=2-5", None), None);
+    assert_eq!(parsed("bytes=-5", None), None);
+}
+
+#[test]
+fn open_ended_and_bounded_ranges_are_served() {
+    assert_eq!(
+        parsed("bytes=0-", Some(10)),
+        Some(ProgressiveRange::Partial { start: 0, end: 9 })
+    );
+    assert_eq!(
+        parsed("bytes=10-19", Some(20)),
+        Some(ProgressiveRange::Partial { start: 10, end: 19 })
+    );
+    assert_eq!(
+        parsed("bytes=0-0", Some(10)),
+        Some(ProgressiveRange::Partial { start: 0, end: 0 })
+    );
+}
+
+#[test]
+fn end_past_total_is_clamped() {
+    assert_eq!(
+        parsed("bytes=5-99", Some(10)),
+        Some(ProgressiveRange::Partial { start: 5, end: 9 })
+    );
+    assert_eq!(
+        parsed("bytes=10-19", Some(15)),
+        Some(ProgressiveRange::Partial { start: 10, end: 14 })
+    );
+}
+
+#[test]
+fn suffix_range_uses_the_tail() {
+    assert_eq!(
+        parsed("bytes=-5", Some(10)),
+        Some(ProgressiveRange::Partial { start: 5, end: 9 })
+    );
+    // Une suffixe plus longue que le média démarre à zéro.
+    assert_eq!(
+        parsed("bytes=-20", Some(10)),
+        Some(ProgressiveRange::Partial { start: 0, end: 9 })
+    );
+}
+
+#[test]
+fn empty_suffix_and_zero_total_are_unsatisfiable() {
+    assert_eq!(
+        parsed("bytes=-0", Some(10)),
+        Some(ProgressiveRange::Unsatisfiable)
+    );
+    assert_eq!(
+        parsed("bytes=-5", Some(0)),
+        Some(ProgressiveRange::Unsatisfiable)
+    );
+    assert_eq!(
+        parsed("bytes=0-", Some(0)),
+        Some(ProgressiveRange::Unsatisfiable)
+    );
+}
+
+#[test]
+fn start_at_or_past_total_is_unsatisfiable() {
+    assert_eq!(
+        parsed("bytes=10-", Some(10)),
+        Some(ProgressiveRange::Unsatisfiable)
+    );
+    assert_eq!(
+        parsed("bytes=11-12", Some(10)),
+        Some(ProgressiveRange::Unsatisfiable)
+    );
+}
+
+#[test]
+fn inverted_range_is_unsatisfiable() {
+    assert_eq!(
+        parsed("bytes=5-4", Some(10)),
+        Some(ProgressiveRange::Unsatisfiable)
+    );
+}
+
+#[test]
+fn malformed_ranges_are_ignored() {
+    for value in [
+        "items=0-1",
+        "bytes=a-b",
+        "bytes=5",
+        "bytes=",
+        "bytes=0-1,3-4",
+        "bytes=-a",
+    ] {
+        assert_eq!(parsed(value, Some(10)), None, "{value}");
+    }
+}
+
+#[test]
+fn whitespace_around_range_spec_is_tolerated() {
+    assert_eq!(
+        parsed(" bytes=2-5 ", Some(10)),
+        Some(ProgressiveRange::Partial { start: 2, end: 5 })
+    );
+    assert_eq!(
+        parsed("bytes= 2 - 5 ", Some(10)),
+        Some(ProgressiveRange::Partial { start: 2, end: 5 })
+    );
+    assert_eq!(
+        parsed("bytes= 2 - ", Some(10)),
+        Some(ProgressiveRange::Partial { start: 2, end: 9 })
+    );
+    // Le préfixe, lui, reste exact.
+    assert_eq!(parsed("bytes =2-5", Some(10)), None);
+}
+
+#[test]
+fn partial_ranges_always_keep_start_le_end_below_total() {
+    for total in 1..=64_u64 {
+        let specs = [
+            "bytes=0-".to_owned(),
+            format!("bytes=0-{}", total - 1),
+            format!("bytes={total}-"),
+            "bytes=-1".to_owned(),
+            format!("bytes=-{total}"),
+            format!("bytes={}-{}", total / 2, total / 2 + 1),
+        ];
+        for spec in specs {
+            if let Some(ProgressiveRange::Partial { start, end }) = parsed(&spec, Some(total)) {
+                assert!(start <= end, "{spec} pour {total} octets");
+                assert!(end < total, "{spec} pour {total} octets");
+            }
+        }
+    }
+}
+
+// --------------------------------------------------------------------------
+// Tests de la route progressive
+// --------------------------------------------------------------------------
+
+#[tokio::test]
+async fn progressive_get_waits_for_late_bytes_and_serves_the_whole_body() {
+    let dir = TempDir::new().expect("tempdir");
+    let (app, db, state) = harness(dir.path()).await;
+    let client = insert_client(&db, &guild()).await;
+    let asset = insert_processing_asset(&db).await;
+    insert_playback_job(&db, &guild(), asset.id).await;
+    let source = FakeSource::new(b"0123456789", Some(10));
+    state
+        .progressive
+        .insert_for_test(asset.id, guild(), source.clone(), Some(1_000))
+        .await;
+
+    let uri = signed_uri(&asset, &client, fixed_now_secs() + 300);
+    let response = app
+        .clone()
+        .oneshot(get_request(&uri, Method::GET, None))
+        .await
+        .expect("réponse HTTP");
+    assert_eq!(response.status(), StatusCode::OK);
+    let headers = response.headers().clone();
+    assert_eq!(headers[header::CONTENT_LENGTH], "10");
+    assert_eq!(headers[header::CONTENT_TYPE], "video/mp4");
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    assert_eq!(headers[header::ACCEPT_RANGES], "bytes");
+
+    let mut body = response.into_body().into_data_stream();
+    // En-têtes déjà partis, aucun octet publié : le corps doit attendre au lieu
+    // de se terminer sur une lecture vide.
+    assert!(
+        tokio::time::timeout(StdDuration::from_millis(100), body.next())
+            .await
+            .is_err(),
+        "le corps s'est terminé avant la publication des octets"
+    );
+    assert!(
+        source.waits.load(Ordering::SeqCst) > 0,
+        "le corps n'a pas attendu les octets"
+    );
+
+    source.release(4);
+    assert_eq!(next_bytes(&mut body).await, b"0123");
+    source.release(8);
+    assert_eq!(next_bytes(&mut body).await, b"4567");
+    source.release_all();
+    let mut tail = Vec::new();
+    loop {
+        match tokio::time::timeout(StdDuration::from_secs(1), body.next()).await {
+            Ok(Some(Ok(chunk))) => tail.extend_from_slice(&chunk),
+            Ok(Some(Err(error))) => panic!("tranche illisible : {error}"),
+            Ok(None) => break,
+            Err(_) => panic!("le corps n'a pas repris après publication des octets"),
+        }
+    }
+    assert_eq!(tail, b"89");
+}
+
+#[tokio::test]
+async fn progressive_range_serves_partial_content() {
+    let dir = TempDir::new().expect("tempdir");
+    let (app, db, state) = harness(dir.path()).await;
+    let client = insert_client(&db, &guild()).await;
+    let asset = insert_processing_asset(&db).await;
+    insert_playback_job(&db, &guild(), asset.id).await;
+    let source = FakeSource::new(b"0123456789", Some(10));
+    source.release_all();
+    state
+        .progressive
+        .insert_for_test(asset.id, guild(), source, Some(1_000))
+        .await;
+
+    let uri = signed_uri(&asset, &client, fixed_now_secs() + 300);
+    let (status, headers, body) =
+        send(&app, get_request(&uri, Method::GET, Some("bytes=2-5"))).await;
+    assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(headers[header::CONTENT_RANGE], "bytes 2-5/10");
+    assert_eq!(headers[header::CONTENT_LENGTH], "4");
+    assert_eq!(headers[header::CONTENT_TYPE], "video/mp4");
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    assert_eq!(headers[header::ACCEPT_RANGES], "bytes");
+    assert_eq!(body, b"2345");
+}
+
+#[tokio::test]
+async fn progressive_range_beyond_total_is_unsatisfiable() {
+    let dir = TempDir::new().expect("tempdir");
+    let (app, db, state) = harness(dir.path()).await;
+    let client = insert_client(&db, &guild()).await;
+    let asset = insert_processing_asset(&db).await;
+    insert_playback_job(&db, &guild(), asset.id).await;
+    let source = FakeSource::new(b"0123456789", Some(10));
+    source.release_all();
+    state
+        .progressive
+        .insert_for_test(asset.id, guild(), source, Some(1_000))
+        .await;
+
+    let uri = signed_uri(&asset, &client, fixed_now_secs() + 300);
+    let (status, headers, _body) =
+        send(&app, get_request(&uri, Method::GET, Some("bytes=10-14"))).await;
+    assert_eq!(status, StatusCode::RANGE_NOT_SATISFIABLE);
+    assert_eq!(headers[header::CONTENT_RANGE], "bytes */10");
+}
+
+#[tokio::test]
+async fn progressive_head_returns_headers_without_body() {
+    let dir = TempDir::new().expect("tempdir");
+    let (app, db, state) = harness(dir.path()).await;
+    let client = insert_client(&db, &guild()).await;
+    let asset = insert_processing_asset(&db).await;
+    insert_playback_job(&db, &guild(), asset.id).await;
+    let source = FakeSource::new(b"0123456789", Some(10));
+    source.release_all();
+    state
+        .progressive
+        .insert_for_test(asset.id, guild(), source, Some(1_000))
+        .await;
+
+    let uri = signed_uri(&asset, &client, fixed_now_secs() + 300);
+    let (status, headers, body) = send(&app, get_request(&uri, Method::HEAD, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.is_empty());
+    assert_eq!(headers[header::CONTENT_LENGTH], "10");
+    assert_eq!(headers[header::CONTENT_TYPE], "video/mp4");
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    assert_eq!(headers[header::ACCEPT_RANGES], "bytes");
+}
+
+#[tokio::test]
+async fn progressive_unknown_total_has_no_content_length_and_ignores_range() {
+    let dir = TempDir::new().expect("tempdir");
+    let (app, db, state) = harness(dir.path()).await;
+    let client = insert_client(&db, &guild()).await;
+    let asset = insert_processing_asset(&db).await;
+    insert_playback_job(&db, &guild(), asset.id).await;
+    let source = FakeSource::new(b"abcdef", None);
+    source.release_all();
+    state
+        .progressive
+        .insert_for_test(asset.id, guild(), source, Some(1_000))
+        .await;
+
+    let uri = signed_uri(&asset, &client, fixed_now_secs() + 300);
+    let (status, headers, body) =
+        send(&app, get_request(&uri, Method::GET, Some("bytes=2-5"))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!headers.contains_key(header::CONTENT_LENGTH));
+    assert!(!headers.contains_key(header::CONTENT_RANGE));
+    assert_eq!(headers[header::CONTENT_TYPE], "video/mp4");
+    assert_eq!(body, b"abcdef");
+}
+
+#[tokio::test]
+async fn progressive_source_error_ends_the_body_without_panicking() {
+    let dir = TempDir::new().expect("tempdir");
+    let (app, db, state) = harness(dir.path()).await;
+    let client = insert_client(&db, &guild()).await;
+    let asset = insert_processing_asset(&db).await;
+    insert_playback_job(&db, &guild(), asset.id).await;
+    let source = FakeSource::with_failure(b"abcdef", Some(6), Some(4));
+    source.release_all();
+    state
+        .progressive
+        .insert_for_test(asset.id, guild(), source, Some(1_000))
+        .await;
+
+    let uri = signed_uri(&asset, &client, fixed_now_secs() + 300);
+    let (status, headers, body) = send(&app, get_request(&uri, Method::GET, None)).await;
+    // Les en-têtes sont déjà partis : le préfixe est rendu, puis le corps
+    // s'arrête proprement sur l'erreur de lecture.
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CONTENT_LENGTH], "6");
+    assert_eq!(body, b"abcd");
+}
+
+#[tokio::test]
+async fn processing_asset_without_stream_is_not_found() {
+    let dir = TempDir::new().expect("tempdir");
+    let (app, db, _state) = harness(dir.path()).await;
+    let client = insert_client(&db, &guild()).await;
+    let asset = insert_processing_asset(&db).await;
+    insert_playback_job(&db, &guild(), asset.id).await;
+
+    let uri = signed_uri(&asset, &client, fixed_now_secs() + 300);
+    let (status, _headers, body) = send(&app, get_request(&uri, Method::GET, None)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body_json(&body)["error"], "media_not_found");
+}
+
+#[tokio::test]
+async fn processing_asset_without_playback_binding_is_forbidden() {
+    let dir = TempDir::new().expect("tempdir");
+    let (app, db, state) = harness(dir.path()).await;
+    let client = insert_client(&db, &guild()).await;
+    let asset = insert_processing_asset(&db).await;
+    // Le job existe, mais dans une autre guilde : la liaison requise manque.
+    insert_playback_job(&db, &other_guild(), asset.id).await;
+    let source = FakeSource::new(b"0123456789", Some(10));
+    source.release_all();
+    state
+        .progressive
+        .insert_for_test(asset.id, guild(), source, Some(1_000))
+        .await;
+
+    let uri = signed_uri(&asset, &client, fixed_now_secs() + 300);
+    let (status, _headers, body) = send(&app, get_request(&uri, Method::GET, None)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body_json(&body)["error"], "forbidden");
+}

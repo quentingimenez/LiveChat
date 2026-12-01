@@ -310,6 +310,12 @@ pub struct Config {
     /// `MEDIA_LIVE_MAX_DURATION_SEC` (default `43200`, 12 h): how long a live
     /// may play before the server stops it, from 1 s to 24 h.
     pub media_live_max_duration_sec: u64,
+    /// `MEDIA_VIDEO_MAX_DURATION_SEC` (facultatif, aucun plafond par défaut).
+    ///
+    /// Vérifié après la sonde du média, avant toute normalisation : une vidéo
+    /// plus longue est refusée avec le code `VIDEO_TOO_LONG`. Les autres kinds
+    /// ne sont pas concernés (le nom legacy dit bien « VIDEO »).
+    pub media_video_max_duration_sec: Option<u64>,
     /// `MEDIA_VIDEO_ENCODER` (défaut `auto`).
     pub media_video_encoder: VideoEncoder,
     /// `MEDIA_VIDEO_NVENC_PRESET` (défaut `p4`).
@@ -326,6 +332,12 @@ pub struct Config {
     pub media_audio_loudnorm_tp: f64,
     /// `MEDIA_MAX_CONCURRENT_INGESTIONS` (défaut `2`, annexe C).
     pub media_max_concurrent_ingestions: u32,
+    /// `MEDIA_HTTP_PARALLEL_CONNECTIONS` (défaut `1`).
+    ///
+    /// Connexions simultanées pour un téléchargement direct par segments
+    /// `Range` ; `1` désactive le découpage et retrouve le téléchargement
+    /// séquentiel historique.
+    pub media_http_parallel_connections: u32,
     /// `MEDIA_URL_TTL_SEC` (défaut `300`, plafonné par `MEDIA_URL_TTL_MAX_SEC`).
     pub media_url_ttl_sec: u64,
     /// `MEDIA_URL_SECRET` (défaut vide : signatures média impossibles tant que non fourni).
@@ -513,6 +525,11 @@ impl Config {
             "entier de 1 à 86400",
             parse_live_max_duration,
         )?;
+        let media_video_max_duration_sec = env.optional_parsed(
+            "MEDIA_VIDEO_MAX_DURATION_SEC",
+            "entier strictement positif (durée en secondes)",
+            parse_positive_u64,
+        )?;
         let media_video_encoder = env.parsed(
             "MEDIA_VIDEO_ENCODER",
             VideoEncoder::Auto,
@@ -543,6 +560,12 @@ impl Config {
             "entier positif",
             parse_u32,
         )?;
+        let media_http_parallel_connections = env.parsed(
+            "MEDIA_HTTP_PARALLEL_CONNECTIONS",
+            1,
+            "entier positif",
+            parse_u32,
+        )?;
         let media_url_ttl_sec = env.parsed(
             "MEDIA_URL_TTL_SEC",
             lc_protocol::MEDIA_URL_TTL_SEC,
@@ -553,7 +576,7 @@ impl Config {
             return Err(ConfigError::Invalid {
                 name: "MEDIA_URL_TTL_SEC",
                 value: media_url_ttl_sec.to_string(),
-                expected: "durée inférieure ou égale à 3600 secondes (MEDIA_URL_TTL_MAX_SEC)",
+                expected: "durée inférieure ou égale à 86400 secondes (MEDIA_URL_TTL_MAX_SEC)",
             });
         }
         let media_url_secret = env.secret("MEDIA_URL_SECRET");
@@ -628,6 +651,7 @@ impl Config {
             media_max_size_mb,
             media_video_max_height,
             media_live_max_duration_sec,
+            media_video_max_duration_sec,
             media_video_encoder,
             media_video_nvenc_preset,
             media_video_preset,
@@ -636,6 +660,7 @@ impl Config {
             media_audio_loudnorm_lra,
             media_audio_loudnorm_tp,
             media_max_concurrent_ingestions,
+            media_http_parallel_connections,
             media_url_ttl_sec,
             media_url_secret,
             twitter_oembed_endpoint,
@@ -780,6 +805,26 @@ impl EnvReader {
         }
     }
 
+    /// Valeur facultative : `None` si la variable est absente ou vide, erreur si
+    /// elle est présente mais invalide (jamais de repli silencieux).
+    fn optional_parsed<T>(
+        &self,
+        name: &'static str,
+        expected: &'static str,
+        parse: impl Fn(&str) -> Option<T>,
+    ) -> Result<Option<T>, ConfigError> {
+        match self.opt_raw(name) {
+            Some(raw) => parse(raw.trim())
+                .map(Some)
+                .ok_or_else(|| ConfigError::Invalid {
+                    name,
+                    value: raw.to_owned(),
+                    expected,
+                }),
+            None => Ok(None),
+        }
+    }
+
     fn required_url(&self, name: &'static str) -> Result<Url, ConfigError> {
         let raw = self.opt_raw(name).ok_or(ConfigError::Missing { name })?;
         parse_http_url(name, raw)
@@ -849,6 +894,12 @@ fn parse_live_max_duration(raw: &str) -> Option<u64> {
 /// `true` when `seconds` is an acceptable live guard.
 pub fn is_valid_live_max_duration(seconds: u64) -> bool {
     (1..=lc_protocol::LIVE_MAX_DURATION_LIMIT_SEC).contains(&seconds)
+}
+
+/// Entier strictement positif : `0` est refusé (un plafond de zéro seconde
+/// rejetterait toutes les vidéos, ce n'est pas une configuration utile).
+fn parse_positive_u64(raw: &str) -> Option<u64> {
+    parse_u64(raw).filter(|value| *value > 0)
 }
 
 fn parse_f64(raw: &str) -> Option<f64> {
@@ -1017,6 +1068,7 @@ mod tests {
         assert_eq!(config.media_translate_timeout_ms, 3_000);
         assert_eq!(config.media_max_size_mb, 2048);
         assert_eq!(config.media_video_max_height, 1080);
+        assert_eq!(config.media_video_max_duration_sec, None);
         assert_eq!(config.media_video_encoder, VideoEncoder::Auto);
         assert_eq!(config.media_video_nvenc_preset, "p4");
         assert_eq!(config.media_video_preset, "ultrafast");
@@ -1025,6 +1077,7 @@ mod tests {
         assert!((config.media_audio_loudnorm_lra - 11.0).abs() < f64::EPSILON);
         assert!((config.media_audio_loudnorm_tp - (-1.5)).abs() < f64::EPSILON);
         assert_eq!(config.media_max_concurrent_ingestions, 2);
+        assert_eq!(config.media_http_parallel_connections, 1);
         assert_eq!(config.media_url_ttl_sec, 300);
         assert!(config.media_url_secret.is_empty());
         assert_eq!(
@@ -1090,6 +1143,7 @@ mod tests {
             ("MEDIA_AUDIO_LOUDNORM_LRA", "9"),
             ("MEDIA_AUDIO_LOUDNORM_TP", "-2"),
             ("MEDIA_MAX_CONCURRENT_INGESTIONS", "4"),
+            ("MEDIA_HTTP_PARALLEL_CONNECTIONS", "6"),
             ("MEDIA_URL_TTL_SEC", "600"),
             ("MEDIA_URL_SECRET", "url-secret"),
             ("TWITTER_OEMBED_ENDPOINT", "https://oembed.example.com"),
@@ -1187,6 +1241,7 @@ mod tests {
         assert!((config.media_audio_loudnorm_lra - 9.0).abs() < f64::EPSILON);
         assert!((config.media_audio_loudnorm_tp - (-2.0)).abs() < f64::EPSILON);
         assert_eq!(config.media_max_concurrent_ingestions, 4);
+        assert_eq!(config.media_http_parallel_connections, 6);
         assert_eq!(config.media_url_ttl_sec, 600);
         assert_eq!(config.media_url_secret.expose_secret(), "url-secret");
         assert_eq!(
@@ -1478,19 +1533,53 @@ mod tests {
     }
 
     #[test]
+    fn media_video_max_duration_is_optional_and_positive() {
+        let config = Config::from_pairs(pairs(&[
+            ("API_URL", "http://localhost:3000"),
+            ("MEDIA_VIDEO_MAX_DURATION_SEC", "90"),
+        ]))
+        .expect("plafond optionnel accepté");
+        assert_eq!(config.media_video_max_duration_sec, Some(90));
+
+        let zero = Config::from_pairs(pairs(&[
+            ("API_URL", "http://localhost:3000"),
+            ("MEDIA_VIDEO_MAX_DURATION_SEC", "0"),
+        ]))
+        .expect_err("un plafond nul rejetterait toutes les vidéos");
+        assert!(matches!(
+            &zero,
+            ConfigError::Invalid {
+                name: "MEDIA_VIDEO_MAX_DURATION_SEC",
+                ..
+            }
+        ));
+
+        let invalid = Config::from_pairs(pairs(&[
+            ("API_URL", "http://localhost:3000"),
+            ("MEDIA_VIDEO_MAX_DURATION_SEC", "1h"),
+        ]))
+        .expect_err("valeur non numérique refusée");
+        assert!(matches!(invalid, ConfigError::Invalid { .. }));
+    }
+
+    #[test]
     fn media_url_ttl_is_capped_by_protocol_maximum() {
         let error = Config::from_pairs(pairs(&[
             ("API_URL", "http://localhost:3000"),
-            ("MEDIA_URL_TTL_SEC", "9999"),
+            ("MEDIA_URL_TTL_SEC", "86401"),
         ]))
         .expect_err("TTL au-delà du maximum refusé");
         assert!(matches!(
-            error,
+            &error,
             ConfigError::Invalid {
                 name: "MEDIA_URL_TTL_SEC",
                 ..
             }
         ));
+        assert!(
+            error.to_string().contains("86400 secondes"),
+            "le message doit annoncer le nouveau plafond, pas 3600 : {error}"
+        );
     }
 
     #[test]

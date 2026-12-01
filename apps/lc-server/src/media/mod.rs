@@ -38,6 +38,9 @@ pub mod hook;
 pub mod html;
 pub mod jobs;
 pub mod live;
+pub mod progressive;
+#[cfg(test)]
+mod progressive_tests;
 pub mod purge;
 pub mod quotas;
 pub mod service;

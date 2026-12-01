@@ -23,6 +23,7 @@ import { invoke, listen } from './core/ipc.js';
 import { activeGuild, state } from './core/state.js';
 import { notify } from './core/toast.js';
 import {
+  applyBoardChange,
   applyGuilds,
   clearQueueEndTimer,
   guildInfoAge,
@@ -31,7 +32,6 @@ import {
   loadQueue,
   refreshQueueAutomatically,
   reloadItemsWhenVisible,
-  requestItemsReload,
 } from './data.js';
 import { initGuildRemovalNotices } from './views/notices.js';
 import { tickQueueClock } from './views/queue.js';
@@ -103,11 +103,10 @@ listen('overlay://queue-hint', (payload) => {
 });
 
 // A media was added, edited or deleted on the active guild's board (by anyone,
-// from the board or from Discord): reload the items once, coalesced.
+// from the board or from Discord): apply just that item, or fall back to the
+// coalesced full reload when the hint cannot be trusted on its own.
 listen('overlay://board-changed', (payload) => {
-  if (payload && payload.guildId === state.activeGuildId) {
-    requestItemsReload();
-  }
+  applyBoardChange(payload);
 });
 
 // A member, invite, pairing code, ban or audit entry changed on another board

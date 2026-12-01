@@ -335,7 +335,7 @@ fn protocol_constants_are_frozen() {
     assert_eq!(PONG_TIMEOUT_MS, 45_000);
     assert_eq!(MEDIA_URL_TTL_SEC, 300);
     assert_eq!(MEDIA_URL_EXPIRY_MARGIN_SEC, 120);
-    assert_eq!(MEDIA_URL_TTL_MAX_SEC, 3_600);
+    assert_eq!(MEDIA_URL_TTL_MAX_SEC, 86_400);
     assert_eq!(DEFAULT_MIN_OVERLAY_VERSION, "3.0.0");
     assert_eq!(PEERS_REQUEST_MIN_INTERVAL_MS, 2_000);
     assert_eq!(MAX_PLAYBACK_REMAINING_MS, 86_400_000);
@@ -551,7 +551,7 @@ fn envelope_direction_is_enforced() {
     }
 }
 
-/// Rév. 2, §15.1 : TTL média adaptatif (300 s plancher, durée + 120 s, 3600 s plafond).
+/// Rév. 2, §15.1 : TTL média adaptatif (300 s plancher, durée + 120 s, 86 400 s plafond).
 #[test]
 fn media_url_ttl_follows_lead_revision_2() {
     assert_eq!(media_url_ttl_sec(MediaKind::Image, None), 300);
@@ -561,9 +561,22 @@ fn media_url_ttl_follows_lead_revision_2() {
     assert_eq!(media_url_ttl_sec(MediaKind::Audio, Some(120)), 300);
     assert_eq!(media_url_ttl_sec(MediaKind::Video, Some(600)), 720);
     assert_eq!(
-        media_url_ttl_sec(MediaKind::Audio, Some(9_999)),
+        media_url_ttl_sec(MediaKind::Audio, Some(90_000)),
         MEDIA_URL_TTL_MAX_SEC
     );
+}
+
+/// Un média de plus d'une heure garde une URL de lecture valide jusqu'à la fin
+/// (plafond 24 h aligné sur `MAX_PLAYBACK_REMAINING_MS`), sans changer le TTL
+/// du board ni le plancher de 300 s.
+#[test]
+fn media_url_ttl_covers_long_media_up_to_24_hours() {
+    assert_eq!(media_url_ttl_sec(MediaKind::Video, Some(3_600)), 3_720);
+    assert_eq!(media_url_ttl_sec(MediaKind::Audio, Some(7_200)), 7_320);
+    assert_eq!(media_url_ttl_sec(MediaKind::Video, Some(90_000)), 86_400);
+    // Bord exact : durée + marge tombe pile sur le plafond, puis un cran au-dessus.
+    assert_eq!(media_url_ttl_sec(MediaKind::Video, Some(86_280)), 86_400);
+    assert_eq!(media_url_ttl_sec(MediaKind::Video, Some(86_281)), 86_400);
 }
 
 /// Rév. 2, §1.6 / §15.5 : comparaison semver simple et plancher de version.

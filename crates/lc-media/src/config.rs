@@ -64,11 +64,12 @@ impl StorageConfig {
 pub struct DownloadConfig {
     /// Timeout global d'un téléchargement.
     pub timeout: Duration,
-    /// Borne totale d'une ingestion : résolution, attente du permis,
-    /// téléchargement et normalisation. Chaque étape a son propre timeout ;
-    /// celle-ci empêche une ingestion de durer indéfiniment quand les étapes
-    /// se cumulent (résolution d'une URL courte, réessais de cookie TikTok,
-    /// transcodage).
+    /// Borne de la phase réseau d'une ingestion : résolution, validation de la
+    /// cible, attente du permis et téléchargement. La normalisation n'est plus
+    /// couverte : chaque processus ffmpeg est borné par son budget
+    /// proportionnel à la durée du média
+    /// ([`crate::transcode::transcode_budget`]). Une ingestion locale, sans
+    /// phase réseau, n'est jamais coupée par cette échéance.
     pub ingest_timeout: Duration,
     /// Timeout de résolution d'une URL courte.
     pub short_url_timeout: Duration,
@@ -76,6 +77,14 @@ pub struct DownloadConfig {
     pub max_size_bytes: u64,
     /// Nombre maximal d'ingestions simultanées (sémaphore du worker Phase 5b).
     pub max_concurrent_ingestions: usize,
+    /// Nombre maximal de connexions HTTP pour un téléchargement direct
+    /// (`MEDIA_HTTP_PARALLEL_CONNECTIONS`, défaut `1`).
+    ///
+    /// Au-delà de 1, un fichier dont la taille est connue et dont le serveur
+    /// annonce `Accept-Ranges: bytes` est récupéré par segments contigus ; les
+    /// serveurs qui ignorent `Range` font retomber le téléchargement sur une
+    /// connexion unique, sans erreur pour l'utilisateur.
+    pub parallel_connections: usize,
     /// User-agent par défaut des requêtes HTTP.
     pub user_agent: String,
 }
@@ -299,6 +308,10 @@ impl MediaConfig {
                 u64_var(&vars, "MEDIA_MAX_CONCURRENT_INGESTIONS", 2).max(1),
             )
             .unwrap_or(2),
+            parallel_connections: usize::try_from(
+                u64_var(&vars, "MEDIA_HTTP_PARALLEL_CONNECTIONS", 1).max(1),
+            )
+            .unwrap_or(1),
             user_agent: string_var(&vars, "MEDIA_USER_AGENT", TIKTOK_PAGE_USER_AGENT),
         };
 
@@ -405,6 +418,7 @@ pub const ENV_KEYS: &[&str] = &[
     "MEDIA_INGEST_TIMEOUT_MS",
     "MEDIA_MAX_SIZE_MB",
     "MEDIA_MAX_CONCURRENT_INGESTIONS",
+    "MEDIA_HTTP_PARALLEL_CONNECTIONS",
     "MEDIA_USER_AGENT",
     "MEDIA_VIDEO_MAX_HEIGHT",
     "MEDIA_VIDEO_ENCODER",
@@ -521,20 +535,18 @@ fn strip_cookie_prefix(cookie: &str) -> String {
     without_prefix.trim().to_string()
 }
 
-/// Longueur maximale acceptée pour les cookies de sources (`TIKTOK_COOKIE`,
-/// `YOUTUBE_COOKIE`).
-const MAX_SOURCE_COOKIE_CHARS: usize = 4096;
-
 /// Nettoie et valide le cookie TikTok (`TIKTOK_COOKIE`).
 ///
-/// La valeur est écrite dans un fichier de cookies pour yt-dlp : un caractère
-/// de contrôle (CR, LF, TAB…) ou une valeur démesurée est refusé plutôt
-/// qu'échappé silencieusement (AUD-A4-013). La valeur n'est jamais loguée.
+/// Accepte l'en-tête `Cookie` historique, le tableau copié des DevTools, le
+/// fichier Netscape et le JSON Cookie-Editor ; la valeur est ramenée à un
+/// en-tête `name=value; name=value` d'une ligne sur les domaines TikTok. Un
+/// caractère de contrôle ne peut donc pas atteindre le fichier de cookies de
+/// `yt-dlp` (AUD-A4-013). La valeur n'est jamais loguée.
 ///
 /// Utilisé pour la valeur d'environnement comme pour l'override runtime de la
 /// console admin, afin que les deux chemins appliquent la même validation.
 pub fn sanitize_tiktok_cookie(raw: &str) -> Option<String> {
-    sanitize_source_cookie(raw, "TikTok")
+    sanitize_source_cookie(raw, "TikTok", crate::cookie::TIKTOK_COOKIE_DOMAINS)
 }
 
 /// Nettoie et valide le cookie YouTube (`YOUTUBE_COOKIE`).
@@ -543,22 +555,31 @@ pub fn sanitize_tiktok_cookie(raw: &str) -> Option<String> {
 /// fichier de cookies Netscape, donc les caractères de contrôle et les valeurs
 /// démesurées sont refusés sans jamais journaliser le contenu.
 pub fn sanitize_youtube_cookie(raw: &str) -> Option<String> {
-    sanitize_source_cookie(raw, "YouTube")
+    sanitize_source_cookie(raw, "YouTube", crate::cookie::YOUTUBE_COOKIE_DOMAINS)
 }
 
-fn sanitize_source_cookie(raw: &str, provider: &str) -> Option<String> {
+fn sanitize_source_cookie(raw: &str, provider: &str, domains: &[&str]) -> Option<String> {
     let cookie = strip_cookie_prefix(raw);
-    if cookie.is_empty() || cookie.chars().count() > MAX_SOURCE_COOKIE_CHARS {
+    if cookie.is_empty() {
         return None;
     }
-    if cookie.chars().any(char::is_control) {
-        tracing::warn!(
-            provider = provider,
-            "Cookie ignoré : caractères de contrôle interdits dans la valeur"
-        );
-        return None;
+    match crate::cookie::import_source_cookie(&cookie, domains) {
+        Some(header) => Some(header),
+        None => {
+            if cookie.chars().any(char::is_control) {
+                tracing::warn!(
+                    provider = provider,
+                    "Cookie ignoré : caractères de contrôle interdits dans la valeur"
+                );
+            } else {
+                tracing::warn!(
+                    provider = provider,
+                    "Cookie ignoré : aucun cookie exploitable dans la valeur fournie"
+                );
+            }
+            None
+        }
     }
-    Some(cookie)
 }
 
 fn normalize_cpu_preset(preset: &str) -> String {
@@ -604,6 +625,7 @@ mod tests {
         assert_eq!(config.download.short_url_timeout, Duration::from_secs(8));
         assert_eq!(config.download.max_size_bytes, 2048 * BYTES_PER_MB);
         assert_eq!(config.download.max_concurrent_ingestions, 2);
+        assert_eq!(config.download.parallel_connections, 1);
         assert_eq!(config.video.max_height, 1080);
         assert_eq!(config.video.encoder, VideoEncoder::Auto);
         assert_eq!(config.video.cpu_preset, "ultrafast");
@@ -652,6 +674,7 @@ mod tests {
             ("MEDIA_INGEST_TIMEOUT_MS", "120000"),
             ("MEDIA_MAX_SIZE_MB", "512"),
             ("MEDIA_MAX_CONCURRENT_INGESTIONS", "4"),
+            ("MEDIA_HTTP_PARALLEL_CONNECTIONS", "8"),
             ("MEDIA_VIDEO_MAX_HEIGHT", "720"),
             ("MEDIA_VIDEO_ENCODER", "h264_nvenc"),
             ("MEDIA_VIDEO_PRESET", "superfast"),
@@ -681,6 +704,7 @@ mod tests {
         assert_eq!(config.download.ingest_timeout, Duration::from_secs(120));
         assert_eq!(config.download.max_size_bytes, 512 * BYTES_PER_MB);
         assert_eq!(config.download.max_concurrent_ingestions, 4);
+        assert_eq!(config.download.parallel_connections, 8);
         assert_eq!(config.video.max_height, 720);
         assert_eq!(config.video.encoder, VideoEncoder::H264Nvenc);
         assert_eq!(config.video.cpu_preset, "ultrafast");
@@ -742,6 +766,7 @@ mod tests {
             ("MEDIA_INGEST_TIMEOUT_MS", "0"),
             ("MEDIA_MAX_SIZE_MB", "0"),
             ("MEDIA_MAX_CONCURRENT_INGESTIONS", "0"),
+            ("MEDIA_HTTP_PARALLEL_CONNECTIONS", "0"),
             ("YTDLP_CONCURRENT_FRAGMENTS", "0"),
             ("TWITTER_CARD_DURATION_SEC", "0"),
         ]);
@@ -752,6 +777,7 @@ mod tests {
         assert_eq!(config.download.ingest_timeout, Duration::from_millis(1));
         assert_eq!(config.download.max_size_bytes, BYTES_PER_MB);
         assert_eq!(config.download.max_concurrent_ingestions, 1);
+        assert_eq!(config.download.parallel_connections, 1);
         assert_eq!(config.tools.ytdlp_concurrent_fragments, 1);
         assert_eq!(config.resolve.twitter_card_duration, Duration::from_secs(1));
     }
@@ -854,12 +880,42 @@ mod tests {
 
     #[test]
     fn source_cookies_reject_oversized_values() {
-        let huge = format!("sessionid={}", "a".repeat(MAX_SOURCE_COOKIE_CHARS));
+        let huge = format!(
+            "sessionid={}",
+            "a".repeat(crate::cookie::MAX_COOKIE_VALUE_CHARS + 1)
+        );
         let config = MediaConfig::from_pairs([
             ("TIKTOK_COOKIE", huge.as_str()),
             ("YOUTUBE_COOKIE", huge.as_str()),
         ]);
         assert_eq!(config.tools.tiktok_cookie, None);
         assert_eq!(config.tools.youtube_cookie, None);
+    }
+
+    #[test]
+    fn source_cookies_accept_a_devtools_cookie_table() {
+        // Le collage qui échouait : tableau DevTools complet, plusieurs lignes,
+        // plus de 4096 caractères une fois réassemblé.
+        let mut table = String::from("Name\tValue\tDomain");
+        for index in 0..40 {
+            table.push_str(&format!(
+                "\r\nCOOKIE_{index}\t{}\t.youtube.com",
+                "v".repeat(100)
+            ));
+        }
+        table.push_str("\r\nsessionid\ttiktok-session\t.tiktok.com");
+
+        let config = MediaConfig::from_pairs([
+            ("YOUTUBE_COOKIE", table.as_str()),
+            ("TIKTOK_COOKIE", table.as_str()),
+        ]);
+        let youtube = config.tools.youtube_cookie.as_deref().unwrap_or_default();
+        assert!(youtube.starts_with("COOKIE_0=vvv"));
+        assert!(!youtube.contains("tiktok-session"));
+        assert!(!youtube.contains('\r') && !youtube.contains('\n') && !youtube.contains('\t'));
+        assert_eq!(
+            config.tools.tiktok_cookie.as_deref(),
+            Some("sessionid=tiktok-session")
+        );
     }
 }

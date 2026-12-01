@@ -22,6 +22,9 @@ export const state = {
   items: [],
   itemsLoaded: false,
   itemsError: null,
+  // `false` while a first page is painted but the rest of the board is still
+  // being walked: the view can then say more media are loading.
+  itemsComplete: true,
 
   search: '',
   kind: 'all',

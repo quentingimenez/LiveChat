@@ -496,14 +496,14 @@ export function SettingsScreen() {
                     class="field is-after-label mono"
                     id="tiktok-cookie"
                     rows={2}
-                    placeholder="sessionid=…"
+                    placeholder="sessionid=… ou tableau DevTools"
                     value={cookieText}
                     onInput={(event) => setCookieText(event.currentTarget.value)}
                   />
                   <p class="hint">
                     {legacyCookieConfigured && settings.data?.hasTikTokCookie !== true
                       ? 'Ancien serveur : la valeur affichée est encore renvoyée en clair pour compatibilité. Laisser vide pour la conserver, saisir une nouvelle valeur pour la remplacer. Appliqué immédiatement après enregistrement.'
-                      : 'Cookie de session TikTok, envoyé uniquement aux URLs TikTok (utile pour les contenus restreints). La valeur existante n’est jamais renvoyée : laisser vide pour la conserver, saisir une nouvelle valeur pour la remplacer. Appliqué immédiatement après enregistrement.'}
+                      : 'Cookie de session TikTok, envoyé uniquement aux URLs TikTok (utile pour les contenus restreints). Formats acceptés : en-tête Cookie, tableau copié des DevTools, fichier Netscape ou JSON Cookie-Editor. La valeur existante n’est jamais renvoyée : saisir une nouvelle valeur pour la remplacer, ou utiliser « Supprimer le cookie ». Appliqué immédiatement après enregistrement.'}
                   </p>
                   <p class="hint">
                     État :{' '}
@@ -542,14 +542,14 @@ export function SettingsScreen() {
                     class="field is-after-label mono"
                     id="youtube-cookie"
                     rows={2}
-                    placeholder="SAPISID=…"
+                    placeholder="SAPISID=… ou tableau DevTools"
                     value={youtubeCookieText}
                     onInput={(event) => setYoutubeCookieText(event.currentTarget.value)}
                   />
                   <p class="hint">
                     {legacyYoutubeCookieConfigured && settings.data?.hasYouTubeCookie !== true
                       ? 'Ancien serveur : la valeur affichée est encore renvoyée en clair pour compatibilité. Laisser vide pour la conserver, saisir une nouvelle valeur pour la remplacer. Appliqué immédiatement après enregistrement.'
-                      : 'Utilisé uniquement après un échec d’authentification YouTube (contrôle d’âge, vidéo privée). Jamais envoyé pour une vidéo publique. La valeur existante n’est jamais renvoyée : laisser vide pour la conserver, saisir une nouvelle valeur pour la remplacer. Appliqué immédiatement après enregistrement.'}
+                      : 'Utilisé uniquement après un échec d’authentification YouTube (contrôle d’âge, vidéo privée). Jamais envoyé pour une vidéo publique. Formats acceptés : en-tête Cookie, tableau copié des DevTools, fichier Netscape ou JSON Cookie-Editor. La valeur existante n’est jamais renvoyée : saisir une nouvelle valeur pour la remplacer, ou utiliser « Supprimer le cookie ». Appliqué immédiatement après enregistrement.'}
                   </p>
                   <p class="hint">
                     État :{' '}

@@ -45,6 +45,12 @@ pub struct PlaybackConfig {
     /// Safety guard of a live: its longest play, changed while the engine
     /// runs (administration).
     pub live_guard: LiveGuard,
+    /// Autorise la lecture d'un média encore `PROCESSING` (flux progressif).
+    ///
+    /// Réservé au hub : un job `playOnce` ou board progressif est créé pendant
+    /// que le média se télécharge, et le serveur sert les octets au fil de
+    /// l'eau. Laisser `false` ailleurs garde la garde « média non prêt ».
+    pub allow_processing_assets: bool,
 }
 
 /// Longest play of a live, in seconds, shared between the engine and
@@ -105,6 +111,7 @@ impl Default for PlaybackConfig {
             min_busy_lock_ms: MIN_ACTIVE_PLAYBACK_BUSY_LOCK_MS,
             state_snapshot_max_age_ms: PLAYBACK_STATE_MAX_AGE_MS,
             live_guard: LiveGuard::default(),
+            allow_processing_assets: false,
         }
     }
 }
@@ -137,6 +144,12 @@ impl PlaybackConfig {
     /// Remplace la durée de lecture par défaut.
     pub fn with_default_duration_sec(mut self, default_duration_sec: i64) -> Self {
         self.default_duration_sec = default_duration_sec.max(1);
+        self
+    }
+
+    /// Autorise la lecture d'un média `PROCESSING` (flux progressif du hub).
+    pub fn with_allow_processing_assets(mut self, allow: bool) -> Self {
+        self.allow_processing_assets = allow;
         self
     }
 }

@@ -553,7 +553,7 @@ async fn migration_0020_vers_0021_ajoute_les_appareils_sans_perdre_les_clients()
     assert!(violations.is_empty(), "PRAGMA foreign_key_check non vide");
 }
 
-/// Columns copied by migration 0028, in a stable order for comparisons.
+/// Columns copied by migration 0029, in a stable order for comparisons.
 const MEDIA_ASSET_COLUMNS: &str = "id, source_hash, source_url, kind, mime, duration_sec, \
     width, height, is_vertical, storage_path, size_bytes, status, error, last_accessed_at, \
     expires_at, created_at, cover_asset_id, source_title, duration_cs";
@@ -569,13 +569,13 @@ async fn media_asset_rows(pool: &sqlx::SqlitePool) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn migration_0028_accepte_les_lives_sans_perdre_le_board_ni_la_file() {
+async fn migration_0029_accepte_les_lives_sans_perdre_le_board_ni_la_file() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("livechat.db");
 
-    // Base au schéma 0027 : une vidéo avec sa pochette (auto-référence), un
+    // Base au schéma 0028 : une vidéo avec sa pochette (auto-référence), un
     // élément de board avec image, une entrée de file qui joue la vidéo.
-    let pool = pool_at_version(&dir, 27).await;
+    let pool = pool_at_version(&dir, 28).await;
     for (id, kind, cover, title, duration_cs) in [
         ("cover-0027", "IMAGE", None, None, None),
         (
@@ -639,7 +639,7 @@ async fn migration_0028_accepte_les_lives_sans_perdre_le_board_ni_la_file() {
     // cached: it must see the relaxed CHECK afterwards (schema cookie bump).
     let stale_connection = pool;
 
-    // Ouvre la même base avec les migrations embarquées : seule 0028 manque.
+    // Ouvre la même base avec les migrations embarquées : seule 0029 manque.
     let db = Db::open(&path, &DbConfig::default()).await.unwrap();
 
     assert_eq!(
@@ -687,7 +687,7 @@ async fn migration_0028_accepte_les_lives_sans_perdre_le_board_ni_la_file() {
         .unwrap();
     assert_eq!(integrity, "ok");
     let guard_left: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM sqlite_temp_schema WHERE name = 'migration_0028_guard'",
+        "SELECT COUNT(*) FROM sqlite_temp_schema WHERE name = 'migration_0029_guard'",
     )
     .fetch_one(db.pool())
     .await

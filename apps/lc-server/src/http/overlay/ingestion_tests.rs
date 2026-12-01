@@ -2,7 +2,8 @@
 //! `board.changed` broadcasts.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration as StdDuration, Instant};
 
@@ -16,10 +17,15 @@ use lc_domain::{
     MediaBoardItem, MediaBoardItemId, MediaKind, MediaStatus, OverlayClient, OverlayClientId,
     OverlaySessionMode,
 };
+use lc_media::config::MediaConfig;
+use lc_media::error::{MediaError, MediaErrorCode, MediaResult};
+use lc_media::source::MediaSource;
+use lc_media::stream::ProgressiveHead;
 use lc_protocol::{BoardChange, ServerMessage};
 use serde_json::{json, Value};
 use tempfile::TempDir;
 use time::{Duration, UtcDateTime};
+use tokio::sync::Semaphore;
 use tower::ServiceExt as _;
 use uuid::Uuid;
 
@@ -27,6 +33,7 @@ use crate::app::AppState;
 use crate::config::Config;
 use crate::http::admin::hub::AdminHub;
 use crate::ingestions::{IngestionEntry, IngestionSource, IngestionStatus};
+use crate::media::progressive::{ProgressiveOpener, ProgressiveSource};
 use crate::shutdown::Shutdown;
 
 use super::auth;
@@ -148,19 +155,31 @@ struct Harness {
 
 impl Harness {
     async fn new() -> Self {
+        Self::build(None).await
+    }
+
+    /// Harness with a network-free progressive stream opener installed.
+    async fn with_progressive_opener(opener: Arc<dyn ProgressiveOpener>) -> Self {
+        Self::build(Some(opener)).await
+    }
+
+    async fn build(opener: Option<Arc<dyn ProgressiveOpener>>) -> Self {
         let media = TempDir::new().unwrap();
         let media_dir = media.path().join("media");
         std::fs::create_dir_all(&media_dir).unwrap();
         let db = Db::open_in_memory(&DbConfig::default()).await.unwrap();
         let clock = Arc::new(FixedClock::new(fixed_now()));
         let hub = Arc::new(RecordingHub::default());
-        let state = AppState::new(
+        let mut state = AppState::new(
             Arc::new(test_config(&media_dir)),
             Some(db.clone()),
             Shutdown::detached(),
         )
         .with_clock(clock.clone())
         .with_admin_hub(hub.clone());
+        if let Some(opener) = opener {
+            state = state.with_progressive_opener(opener);
+        }
         let app = crate::app::router(state.clone());
         Self {
             app,
@@ -329,6 +348,184 @@ impl Harness {
     }
 }
 
+/// Valid 1×1 PNG (68 bytes): the normalization copies it without ffmpeg, so a
+/// stream can really finish in these tests.
+const TINY_PNG: &[u8] = &[
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x04, 0x00, 0x00, 0x00, 0xB5, 0x1C, 0x0C,
+    0x02, 0x00, 0x00, 0x00, 0x0B, 0x49, 0x44, 0x41, 0x54, 0x78, 0xDA, 0x63, 0x64, 0xF8, 0x0F, 0x00,
+    0x01, 0x05, 0x01, 0x01, 0x27, 0x18, 0xE3, 0x66, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44,
+    0xAE, 0x42, 0x60, 0x82,
+];
+
+/// What the fake stream opener must do, and how many times it was called.
+struct ProgressivePlan {
+    opens: AtomicUsize,
+    finish_error: Option<String>,
+    fail_open: bool,
+    /// Porte tenue par `finish()` : permet au test d'ordonner la fin du flux.
+    finish_gate: Option<Arc<Semaphore>>,
+    /// Vrai dès que la tâche de fin a appelé `finish()`.
+    finish_started: AtomicBool,
+    aborted: Mutex<Vec<Arc<AtomicBool>>>,
+}
+
+impl ProgressivePlan {
+    fn success() -> Self {
+        Self {
+            opens: AtomicUsize::new(0),
+            finish_error: None,
+            fail_open: false,
+            finish_gate: None,
+            finish_started: AtomicBool::new(false),
+            aborted: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn failing_finish(message: &str) -> Self {
+        Self {
+            finish_error: Some(message.to_owned()),
+            ..Self::success()
+        }
+    }
+
+    fn failing_open() -> Self {
+        Self {
+            fail_open: true,
+            ..Self::success()
+        }
+    }
+
+    fn with_finish_gate(mut self, gate: Arc<Semaphore>) -> Self {
+        self.finish_gate = Some(gate);
+        self
+    }
+
+    fn opens(&self) -> usize {
+        self.opens.load(Ordering::SeqCst)
+    }
+
+    fn finish_started(&self) -> bool {
+        self.finish_started.load(Ordering::SeqCst)
+    }
+
+    fn aborted_flags(&self) -> Vec<Arc<AtomicBool>> {
+        self.aborted.lock().unwrap().clone()
+    }
+}
+
+struct TestProgressiveSource {
+    head: ProgressiveHead,
+    spool: PathBuf,
+    plan: Arc<ProgressivePlan>,
+    aborted: Arc<AtomicBool>,
+}
+
+#[async_trait::async_trait]
+impl ProgressiveSource for TestProgressiveSource {
+    fn head(&self) -> &ProgressiveHead {
+        &self.head
+    }
+
+    fn spool_path(&self) -> &std::path::Path {
+        &self.spool
+    }
+
+    fn received_bytes(&self) -> u64 {
+        u64::try_from(TINY_PNG.len()).unwrap()
+    }
+
+    fn is_finished(&self) -> bool {
+        true
+    }
+
+    async fn read_at(&self, offset: u64, max: usize) -> MediaResult<Vec<u8>> {
+        let start = usize::try_from(offset)
+            .unwrap_or(usize::MAX)
+            .min(TINY_PNG.len());
+        let end = start.saturating_add(max).min(TINY_PNG.len());
+        Ok(TINY_PNG[start..end].to_vec())
+    }
+
+    async fn finish(&self) -> MediaResult<u64> {
+        self.plan.finish_started.store(true, Ordering::SeqCst);
+        // La porte n'est ouverte que par le test : elle fige la fin du flux
+        // jusqu'à ce que l'ordre voulu soit établi.
+        let _permit = match &self.plan.finish_gate {
+            Some(gate) => Some(gate.acquire().await.map_err(|error| {
+                MediaError::new(
+                    MediaErrorCode::DownloadFailed,
+                    format!("porte de fin fermée : {error}"),
+                )
+            })?),
+            None => None,
+        };
+        match &self.plan.finish_error {
+            Some(message) => Err(MediaError::new(
+                MediaErrorCode::DownloadFailed,
+                message.clone(),
+            )),
+            None => Ok(u64::try_from(TINY_PNG.len()).unwrap()),
+        }
+    }
+
+    fn abort(&self) {
+        self.aborted.store(true, Ordering::SeqCst);
+        let _removed = std::fs::remove_file(&self.spool);
+    }
+}
+
+struct TestProgressiveOpener {
+    plan: Arc<ProgressivePlan>,
+}
+
+#[async_trait::async_trait]
+impl ProgressiveOpener for TestProgressiveOpener {
+    async fn open(
+        &self,
+        _config: &MediaConfig,
+        _url: &str,
+        spool_dir: &Path,
+    ) -> MediaResult<Arc<dyn ProgressiveSource>> {
+        let index = self.plan.opens.fetch_add(1, Ordering::SeqCst);
+        if self.plan.fail_open {
+            return Err(MediaError::new(
+                MediaErrorCode::UnsupportedSource,
+                "flux progressif refusé (test)",
+            ));
+        }
+        tokio::fs::create_dir_all(spool_dir)
+            .await
+            .map_err(|error| {
+                MediaError::new(
+                    MediaErrorCode::DownloadFailed,
+                    format!("dossier spool : {error}"),
+                )
+            })?;
+        let spool = spool_dir.join(format!("progressive-ingestion-{index}.mp4"));
+        tokio::fs::write(&spool, TINY_PNG).await.map_err(|error| {
+            MediaError::new(
+                MediaErrorCode::DownloadFailed,
+                format!("écriture spool : {error}"),
+            )
+        })?;
+        let aborted = Arc::new(AtomicBool::new(false));
+        self.plan.aborted.lock().unwrap().push(Arc::clone(&aborted));
+        Ok(Arc::new(TestProgressiveSource {
+            head: ProgressiveHead {
+                content_type: "video/mp4".to_owned(),
+                total_bytes: Some(u64::try_from(TINY_PNG.len()).unwrap()),
+                duration_cs: Some(4_200),
+                width: Some(1_280),
+                height: Some(720),
+            },
+            spool,
+            plan: Arc::clone(&self.plan),
+            aborted,
+        }))
+    }
+}
+
 fn request(method: Method, uri: &str, token: Option<&str>, body: Option<&Value>) -> Request<Body> {
     let mut builder = Request::builder().method(method).uri(uri);
     if let Some(token) = token {
@@ -359,9 +556,18 @@ async fn send_json(app: &Router, request: Request<Body>) -> (StatusCode, Value) 
 
 /// Waits (bounded) for `count` guild broadcasts.
 async fn wait_broadcasts(hub: &RecordingHub, count: usize) -> Vec<ServerMessage> {
+    wait_guild_broadcasts(hub, &guild(), count).await
+}
+
+/// Same wait, for a guild other than the default one.
+async fn wait_guild_broadcasts(
+    hub: &RecordingHub,
+    guild_id: &GuildId,
+    count: usize,
+) -> Vec<ServerMessage> {
     let deadline = Instant::now() + StdDuration::from_secs(5);
     loop {
-        let messages = hub.messages(&guild());
+        let messages = hub.messages(guild_id);
         if messages.len() >= count {
             return messages;
         }
@@ -565,6 +771,59 @@ async fn wait_ingestion(state: &AppState, client_id: Uuid, ingestion_id: &str) -
         );
         tokio::time::sleep(StdDuration::from_millis(10)).await;
     }
+}
+
+/// Adds a link to the board and returns its ingestion id (`202` expected).
+async fn add_board_link(harness: &Harness, token: &str, url: &str) -> String {
+    let (status, body) = send_json(
+        &harness.app,
+        request(
+            Method::POST,
+            "/overlay/media-board/items",
+            Some(token),
+            Some(&json!({ "url": url })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    body["ingestionId"].as_str().unwrap().to_owned()
+}
+
+/// Bounded wait for the stream task to have called `finish()`; at that point
+/// the ingestion has registered its board item.
+async fn wait_finish_started(plan: &ProgressivePlan) {
+    let deadline = Instant::now() + StdDuration::from_secs(10);
+    while !plan.finish_started() {
+        assert!(
+            Instant::now() < deadline,
+            "la fin du flux progressif ne démarre pas"
+        );
+        tokio::time::sleep(StdDuration::from_millis(5)).await;
+    }
+}
+
+/// Bounded wait for a progressive stream to leave the registry (abandon).
+async fn wait_stream_inactive(harness: &Harness, asset_id: &MediaAssetId) {
+    let deadline = Instant::now() + StdDuration::from_secs(10);
+    while harness.state.progressive.is_active(asset_id).await {
+        assert!(
+            Instant::now() < deadline,
+            "le flux progressif abandonné reste dans le registre"
+        );
+        tokio::time::sleep(StdDuration::from_millis(5)).await;
+    }
+}
+
+/// The progressive asset row of a link, once `start` has written it.
+async fn asset_of_url(harness: &Harness, url: &str) -> MediaAsset {
+    let source = MediaSource::from_raw(url).unwrap();
+    harness
+        .db
+        .media_assets()
+        .get_by_source_hash(&source.source_hash)
+        .await
+        .unwrap()
+        .expect("ligne de l'asset progressif")
 }
 
 /// The cached image of the play-once tests: the ingestion of that link reuses
@@ -1206,6 +1465,476 @@ async fn cache_lookup_requires_a_writable_registered_session() {
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+/// Fin d'un flux progressif : l'item créé reste au board, l'asset passe
+/// `READY`, et la guilde reçoit `board.changed updated`.
+#[tokio::test]
+async fn progressive_finish_keeps_the_item_and_broadcasts_updated() {
+    let plan = Arc::new(ProgressivePlan::success());
+    let harness = Harness::with_progressive_opener(Arc::new(TestProgressiveOpener {
+        plan: Arc::clone(&plan),
+    }))
+    .await;
+    let client = harness
+        .insert_client(OverlaySessionMode::Normal, TOKEN, &guild())
+        .await;
+    let url = "https://example.test/progressive-finish.mp4";
+
+    let (status, body) = send_json(
+        &harness.app,
+        request(
+            Method::POST,
+            "/overlay/media-board/items",
+            Some(TOKEN),
+            Some(&json!({ "url": url, "title": "Flux" })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let ingestion_id = body["ingestionId"].as_str().unwrap().to_owned();
+    let entry = wait_ingestion(&harness.state, client.id.as_uuid(), &ingestion_id).await;
+    assert_eq!(entry.status, IngestionStatus::Ready, "{entry:?}");
+    let canonical = entry.item_id.expect("item de board");
+    let item_id = MediaBoardItemId::parse(&canonical).unwrap();
+
+    let messages = wait_broadcasts(&harness.hub, 2).await;
+    assert!(
+        matches!(
+            &messages[0],
+            ServerMessage::BoardChanged(payload)
+                if payload.change == BoardChange::Added && payload.item_id == canonical
+        ),
+        "{messages:?}"
+    );
+    assert!(
+        matches!(
+            &messages[1],
+            ServerMessage::BoardChanged(payload)
+                if payload.change == BoardChange::Updated && payload.item_id == canonical
+        ),
+        "{messages:?}"
+    );
+
+    let item = harness
+        .db
+        .media_board()
+        .get(item_id)
+        .await
+        .unwrap()
+        .expect("l'item fini reste au board");
+    let asset = harness
+        .db
+        .media_assets()
+        .get(item.media_asset_id)
+        .await
+        .unwrap()
+        .expect("asset du flux");
+    assert_eq!(asset.status, MediaStatus::Ready);
+    // B1 : le spool reste servi pendant le délai de drainage.
+    assert!(
+        harness
+            .state
+            .progressive
+            .is_active(&item.media_asset_id)
+            .await,
+        "le flux doit rester en drainage après la normalisation"
+    );
+    assert_eq!(plan.opens(), 1);
+}
+
+/// Échec d'un flux progressif : l'item est retiré (`board.changed deleted`) et
+/// l'asset passe `FAILED` au lieu de rester `PROCESSING` (B6).
+#[tokio::test]
+async fn progressive_finish_failure_deletes_the_item_and_fails_the_asset() {
+    let plan = Arc::new(ProgressivePlan::failing_finish("flux interrompu"));
+    let harness = Harness::with_progressive_opener(Arc::new(TestProgressiveOpener {
+        plan: Arc::clone(&plan),
+    }))
+    .await;
+    let client = harness
+        .insert_client(OverlaySessionMode::Normal, TOKEN, &guild())
+        .await;
+    let url = "https://example.test/progressive-failure.mp4";
+
+    let (status, body) = send_json(
+        &harness.app,
+        request(
+            Method::POST,
+            "/overlay/media-board/items",
+            Some(TOKEN),
+            Some(&json!({ "url": url })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let ingestion_id = body["ingestionId"].as_str().unwrap().to_owned();
+    let entry = wait_ingestion(&harness.state, client.id.as_uuid(), &ingestion_id).await;
+    assert_eq!(entry.status, IngestionStatus::Ready, "{entry:?}");
+    let canonical = entry.item_id.expect("item de board");
+    let item_id = MediaBoardItemId::parse(&canonical).unwrap();
+
+    let messages = wait_broadcasts(&harness.hub, 2).await;
+    assert!(
+        matches!(
+            &messages[0],
+            ServerMessage::BoardChanged(payload)
+                if payload.change == BoardChange::Added && payload.item_id == canonical
+        ),
+        "{messages:?}"
+    );
+    assert!(
+        matches!(
+            &messages[1],
+            ServerMessage::BoardChanged(payload)
+                if payload.change == BoardChange::Deleted && payload.item_id == canonical
+        ),
+        "{messages:?}"
+    );
+    assert!(harness
+        .db
+        .media_board()
+        .get(item_id)
+        .await
+        .unwrap()
+        .is_none());
+
+    let source = lc_media::source::MediaSource::from_raw(url).unwrap();
+    let asset = harness
+        .db
+        .media_assets()
+        .get_by_source_hash(&source.source_hash)
+        .await
+        .unwrap()
+        .expect("ligne du flux");
+    assert_eq!(asset.status, MediaStatus::Failed);
+    assert!(
+        asset
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("DOWNLOAD_FAILED"),
+        "{:?}",
+        asset.error
+    );
+}
+
+/// Un flux que l'opener refuse retombe sur l'ingestion classique : une ligne
+/// d'asset est bien créée par le chemin classique (pas par le registre).
+#[tokio::test]
+async fn a_refused_progressive_stream_falls_back_to_classic_ingestion() {
+    let plan = Arc::new(ProgressivePlan::failing_open());
+    let harness = Harness::with_progressive_opener(Arc::new(TestProgressiveOpener {
+        plan: Arc::clone(&plan),
+    }))
+    .await;
+    let client = harness
+        .insert_client(OverlaySessionMode::Normal, TOKEN, &guild())
+        .await;
+    let url = "https://example.invalid/progressive-fallback.mp4";
+
+    let (status, body) = send_json(
+        &harness.app,
+        request(
+            Method::POST,
+            "/overlay/media-board/items",
+            Some(TOKEN),
+            Some(&json!({ "url": url })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let ingestion_id = body["ingestionId"].as_str().unwrap().to_owned();
+    let entry = wait_ingestion(&harness.state, client.id.as_uuid(), &ingestion_id).await;
+    assert_eq!(entry.status, IngestionStatus::Failed, "{entry:?}");
+    assert_eq!(plan.opens(), 1, "l'opener a bien été tenté une fois");
+
+    let source = lc_media::source::MediaSource::from_raw(url).unwrap();
+    let asset = harness
+        .db
+        .media_assets()
+        .get_by_source_hash(&source.source_hash)
+        .await
+        .unwrap()
+        .expect("l'ingestion classique a créé la ligne");
+    assert_eq!(asset.status, MediaStatus::Failed);
+}
+
+/// Un ajout joint après que la fin du flux est décidée : son item est conservé
+/// et rafraîchi (`board.changed updated`) quand l'asset est READY.
+#[tokio::test]
+async fn a_joined_add_after_the_stream_finish_keeps_a_ready_item() {
+    let gate = Arc::new(Semaphore::new(0));
+    let plan = Arc::new(ProgressivePlan::success().with_finish_gate(gate));
+    let harness = Harness::with_progressive_opener(Arc::new(TestProgressiveOpener {
+        plan: Arc::clone(&plan),
+    }))
+    .await;
+    let first_client = harness
+        .insert_client(OverlaySessionMode::Normal, TOKEN, &guild())
+        .await;
+    let second_client = harness
+        .insert_client(OverlaySessionMode::Normal, OTHER_TOKEN, &other_guild())
+        .await;
+    let url = "https://example.test/progressive-late-join-ready.mp4";
+
+    let first_ingestion = add_board_link(&harness, TOKEN, url).await;
+    let first_entry =
+        wait_ingestion(&harness.state, first_client.id.as_uuid(), &first_ingestion).await;
+    assert_eq!(
+        first_entry.status,
+        IngestionStatus::Ready,
+        "{first_entry:?}"
+    );
+    let first_item = MediaBoardItemId::parse(first_entry.item_id.as_deref().unwrap()).unwrap();
+    // La tâche de fin a rejoint le flux : l'item du premier ajout est enregistré
+    // et la normalisation reste bloquée sur la porte.
+    wait_finish_started(&plan).await;
+    let asset_id = harness
+        .db
+        .media_board()
+        .get(first_item)
+        .await
+        .unwrap()
+        .expect("item du premier ajout")
+        .media_asset_id;
+
+    // La fin est décidée avant le second ajout ; l'asset reste PROCESSING, donc
+    // ce second `start` rejoint le flux fini au lieu de le rouvrir.
+    let _waiters = harness.state.progressive.finish_waiters(&asset_id).await;
+
+    // L'insertion de l'item du second ajout rend l'asset READY, comme le ferait
+    // la normalisation concurrente du flux avant `register_waiter`.
+    sqlx::query(
+        "CREATE TRIGGER progressive_ready_on_board_insert \
+           AFTER INSERT ON media_board_items \
+         BEGIN UPDATE media_assets SET status = 'READY' WHERE id = NEW.media_asset_id; END",
+    )
+    .execute(harness.db.pool())
+    .await
+    .unwrap();
+
+    let second_ingestion = add_board_link(&harness, OTHER_TOKEN, url).await;
+    let second_entry = wait_ingestion(
+        &harness.state,
+        second_client.id.as_uuid(),
+        &second_ingestion,
+    )
+    .await;
+    assert_eq!(
+        second_entry.status,
+        IngestionStatus::Ready,
+        "{second_entry:?}"
+    );
+    let second_item_raw = second_entry.item_id.expect("item du second ajout");
+    let second_item = MediaBoardItemId::parse(&second_item_raw).unwrap();
+
+    let messages = wait_guild_broadcasts(&harness.hub, &other_guild(), 2).await;
+    assert!(
+        matches!(
+            &messages[0],
+            ServerMessage::BoardChanged(payload)
+                if payload.change == BoardChange::Added && payload.item_id == second_item_raw
+        ),
+        "{messages:?}"
+    );
+    assert!(
+        matches!(
+            &messages[1],
+            ServerMessage::BoardChanged(payload)
+                if payload.change == BoardChange::Updated && payload.item_id == second_item_raw
+        ),
+        "l'item READY doit être conservé et rafraîchi : {messages:?}"
+    );
+
+    let kept = harness
+        .db
+        .media_board()
+        .get(second_item)
+        .await
+        .unwrap()
+        .expect("l'item READY est conservé");
+    assert_eq!(kept.media_asset_id, asset_id);
+    assert_eq!(
+        harness
+            .db
+            .media_assets()
+            .get(asset_id)
+            .await
+            .unwrap()
+            .expect("asset du flux")
+            .status,
+        MediaStatus::Ready
+    );
+    assert_eq!(
+        plan.opens(),
+        1,
+        "le second ajout ne doit pas rouvrir de flux"
+    );
+}
+
+/// Même arrivée tardive, mais l'asset est FAILED : l'item créé est retiré
+/// (`board.changed deleted`) au lieu de rester une carte morte.
+#[tokio::test]
+async fn a_joined_add_after_the_stream_finish_deletes_a_failed_item() {
+    let gate = Arc::new(Semaphore::new(0));
+    let plan = Arc::new(ProgressivePlan::success().with_finish_gate(gate));
+    let harness = Harness::with_progressive_opener(Arc::new(TestProgressiveOpener {
+        plan: Arc::clone(&plan),
+    }))
+    .await;
+    let first_client = harness
+        .insert_client(OverlaySessionMode::Normal, TOKEN, &guild())
+        .await;
+    let second_client = harness
+        .insert_client(OverlaySessionMode::Normal, OTHER_TOKEN, &other_guild())
+        .await;
+    let url = "https://example.test/progressive-late-join-failed.mp4";
+
+    let first_ingestion = add_board_link(&harness, TOKEN, url).await;
+    let first_entry =
+        wait_ingestion(&harness.state, first_client.id.as_uuid(), &first_ingestion).await;
+    assert_eq!(
+        first_entry.status,
+        IngestionStatus::Ready,
+        "{first_entry:?}"
+    );
+    let first_item = MediaBoardItemId::parse(first_entry.item_id.as_deref().unwrap()).unwrap();
+    wait_finish_started(&plan).await;
+    let asset_id = harness
+        .db
+        .media_board()
+        .get(first_item)
+        .await
+        .unwrap()
+        .expect("item du premier ajout")
+        .media_asset_id;
+
+    let _waiters = harness.state.progressive.finish_waiters(&asset_id).await;
+
+    sqlx::query(
+        "CREATE TRIGGER progressive_failed_on_board_insert \
+           AFTER INSERT ON media_board_items \
+         BEGIN UPDATE media_assets SET status = 'FAILED' WHERE id = NEW.media_asset_id; END",
+    )
+    .execute(harness.db.pool())
+    .await
+    .unwrap();
+
+    let second_ingestion = add_board_link(&harness, OTHER_TOKEN, url).await;
+    let second_entry = wait_ingestion(
+        &harness.state,
+        second_client.id.as_uuid(),
+        &second_ingestion,
+    )
+    .await;
+    assert_eq!(
+        second_entry.status,
+        IngestionStatus::Ready,
+        "{second_entry:?}"
+    );
+    let second_item_raw = second_entry.item_id.expect("item du second ajout");
+    let second_item = MediaBoardItemId::parse(&second_item_raw).unwrap();
+
+    let messages = wait_guild_broadcasts(&harness.hub, &other_guild(), 2).await;
+    assert!(
+        matches!(
+            &messages[0],
+            ServerMessage::BoardChanged(payload)
+                if payload.change == BoardChange::Added && payload.item_id == second_item_raw
+        ),
+        "{messages:?}"
+    );
+    assert!(
+        matches!(
+            &messages[1],
+            ServerMessage::BoardChanged(payload)
+                if payload.change == BoardChange::Deleted && payload.item_id == second_item_raw
+        ),
+        "l'item FAILED doit être retiré : {messages:?}"
+    );
+    assert!(
+        harness
+            .db
+            .media_board()
+            .get(second_item)
+            .await
+            .unwrap()
+            .is_none(),
+        "l'item FAILED est resté au board"
+    );
+    assert_eq!(
+        harness
+            .db
+            .media_assets()
+            .get(asset_id)
+            .await
+            .unwrap()
+            .expect("asset du flux")
+            .status,
+        MediaStatus::Failed
+    );
+    assert_eq!(
+        plan.opens(),
+        1,
+        "le second ajout ne doit pas rouvrir de flux"
+    );
+}
+
+/// Le propriétaire d'un flux qui ne peut pas créer son item l'abandonne :
+/// asset FAILED, source coupée et plus rien dans le registre.
+#[tokio::test]
+async fn a_stream_whose_owner_cannot_add_its_item_is_abandoned() {
+    let plan = Arc::new(ProgressivePlan::success());
+    let harness = Harness::with_progressive_opener(Arc::new(TestProgressiveOpener {
+        plan: Arc::clone(&plan),
+    }))
+    .await;
+    let client = harness
+        .insert_client(OverlaySessionMode::Normal, TOKEN, &guild())
+        .await;
+    let url = "https://example.test/progressive-abandon.mp4";
+    sqlx::query(
+        "CREATE TRIGGER fail_board_insert \
+           BEFORE INSERT ON media_board_items \
+         BEGIN SELECT RAISE(ABORT, 'board boom'); END",
+    )
+    .execute(harness.db.pool())
+    .await
+    .unwrap();
+
+    let ingestion_id = add_board_link(&harness, TOKEN, url).await;
+    let entry = wait_ingestion(&harness.state, client.id.as_uuid(), &ingestion_id).await;
+    assert_eq!(entry.status, IngestionStatus::Failed, "{entry:?}");
+
+    let asset = asset_of_url(&harness, url).await;
+    wait_stream_inactive(&harness, &asset.id).await;
+
+    let asset = harness
+        .db
+        .media_assets()
+        .get(asset.id)
+        .await
+        .unwrap()
+        .expect("ligne de l'asset abandonné");
+    assert_eq!(asset.status, MediaStatus::Failed);
+    assert!(
+        asset
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("DOWNLOAD_FAILED"),
+        "{:?}",
+        asset.error
+    );
+    assert_eq!(plan.opens(), 1);
+    assert!(
+        plan.aborted_flags()
+            .first()
+            .expect("source ouverte")
+            .load(Ordering::SeqCst),
+        "la source du flux abandonné n'a pas été coupée"
+    );
 }
 
 /// Mesure la latence réelle d'un lien direct sans cache : POST « jouer une

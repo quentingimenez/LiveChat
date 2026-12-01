@@ -192,13 +192,16 @@ fn parse_devtools(raw: &str) -> Vec<Cookie> {
     rows.into_iter()
         .filter_map(|line| {
             let fields = split_tsv(line);
+            // A row without its domain could belong to any site: dropped, so
+            // that every cookie imported from a table went through the filter.
+            let domain = domain_index
+                .and_then(|index| fields.get(index))
+                .map(|domain| domain.trim().trim_start_matches('#').to_owned())
+                .filter(|domain| !domain.is_empty())?;
             Some(Cookie {
                 name: fields.get(name_index)?.trim().to_owned(),
                 value: fields.get(value_index)?.trim().to_owned(),
-                domain: domain_index
-                    .and_then(|index| fields.get(index))
-                    .map(|domain| domain.trim().trim_start_matches('#').to_owned())
-                    .filter(|domain| !domain.is_empty()),
+                domain: Some(domain),
             })
         })
         .collect()
@@ -404,6 +407,28 @@ mod tests {
         assert_eq!(
             import_source_cookie(own, YOUTUBE_COOKIE_DOMAINS).as_deref(),
             Some("SAPISID==value")
+        );
+    }
+
+    #[test]
+    fn table_rows_without_a_domain_are_dropped() {
+        // A table always carries the cookie's domain: a row that lost it could
+        // come from any site, so it is never imported.
+        for raw in [
+            "Name\tValue\nSAPISID\tvalue-a",
+            "SAPISID\tvalue-a\t\t/",
+            "SAPISID\tvalue-a\t\nHSID\tvalue-b",
+        ] {
+            assert_eq!(
+                import_source_cookie(raw, YOUTUBE_COOKIE_DOMAINS),
+                None,
+                "content accepted: {raw:?}"
+            );
+        }
+        let mixed = "Name\tValue\tDomain\nSAPISID\tvalue-a\nHSID\tvalue-b\t.youtube.com";
+        assert_eq!(
+            import_source_cookie(mixed, YOUTUBE_COOKIE_DOMAINS).as_deref(),
+            Some("HSID=value-b")
         );
     }
 

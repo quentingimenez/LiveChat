@@ -1,30 +1,65 @@
-// Board pagination: the board list is served page by page (`limit`/`offset`),
-// and the client must walk every page to see the whole board. The server caps
-// `limit` at 200, so a single request never returns more than 200 items.
+// Board pagination: the board is served page by page with an opaque cursor.
+// The first page is small so the board paints quickly, the next ones take the
+// server's maximum. The client walks every page to see the whole board.
+//
+// Pure functions only (no DOM, no app state): `data.js` owns the state and the
+// network.
 
+export const BOARD_FIRST_PAGE_SIZE = 48;
 export const BOARD_PAGE_SIZE = 200;
 
-// Fetches every page of the board and returns the items in server order.
+// A broken server must not keep the walk running forever. A cursor is supposed
+// to move forward, so seeing one twice is a loop; the page cap catches a server
+// that invents a new cursor on every page.
+const MAX_PAGES = 10000;
+
+export function boardItemsPath({ limit, cursor } = {}) {
+  let path = `/overlay/media-board/items?limit=${limit}`;
+  if (typeof cursor === 'string' && cursor.length > 0) {
+    path += `&cursor=${encodeURIComponent(cursor)}`;
+  }
+  return path;
+}
+
+function paginationLoopError() {
+  const error = new Error('Board pagination loop detected.');
+  error.code = 'pagination_loop';
+  return error;
+}
+
+// Fetches every page of the board and returns `{ items, total }` in server
+// order (`createdAt` descending, then `id` ascending).
 //
-// `fetchPage({ limit, offset })` resolves to the list payload
-// `{ total, limit, offset, items }`. The walk follows `total` (the number of
-// board rows, which includes rows the server may skip when their asset is
-// missing) and advances `offset` by the effective limit it served: stopping on
-// a short page would hide those skipped rows' tail. Ids are deduplicated
-// because a board change between two pages shifts the window and can repeat an
-// item.
-export async function fetchAllBoardItems(fetchPage, pageSize = BOARD_PAGE_SIZE) {
+// `fetchPage({ limit, cursor })` resolves to
+// `{ items, nextCursor, total, limit }`. The first page is fetched with
+// `firstPageSize` and a null cursor, the following ones with `pageSize` and the
+// previous `nextCursor`, until `nextCursor` is null. `onFirstPage` is called
+// once with a copy of the items read so far, the first page's `total`, and
+// whether the walk is already complete, so the board can paint early.
+//
+// Ids are deduplicated (the first occurrence wins) because a board change
+// between two pages can repeat an item. A rejected page rejects the whole walk:
+// a partial board must never be mistaken for the complete one.
+export async function fetchBoardItems(fetchPage, options = {}) {
+  const firstPageSize = options.firstPageSize ?? BOARD_FIRST_PAGE_SIZE;
+  const pageSize = options.pageSize ?? BOARD_PAGE_SIZE;
+  const onFirstPage = options.onFirstPage;
   const items = [];
   const seen = new Set();
-  let offset = 0;
-  let total = Infinity;
+  const usedCursors = new Set();
+  let total = null;
+  let cursor = null;
+  let pages = 0;
 
-  while (offset < total) {
-    const body = await fetchPage({ limit: pageSize, offset });
+  while (true) {
+    pages += 1;
+    const body = (await fetchPage({
+      limit: pages === 1 ? firstPageSize : pageSize,
+      cursor,
+    })) || {};
     const page = Array.isArray(body.items) ? body.items : [];
-    const reported = Number(body.total);
-    if (Number.isFinite(reported) && reported >= 0) {
-      total = reported;
+    if (pages === 1) {
+      total = typeof body.total === 'number' && Number.isFinite(body.total) ? body.total : null;
     }
     for (const item of page) {
       if (!item) {
@@ -38,15 +73,62 @@ export async function fetchAllBoardItems(fetchPage, pageSize = BOARD_PAGE_SIZE) 
       }
       items.push(item);
     }
-    // The server clamps `limit`, so its answer is the step that matters.
-    const served = Number(body.limit);
-    const step = Number.isFinite(served) && served > 0 ? served : page.length || pageSize;
-    offset += step;
-    // A payload without `total` can only be walked up to its last page.
-    if (page.length === 0 || (!Number.isFinite(total) && page.length < pageSize)) {
+    const nextCursor = body.nextCursor;
+    const hasNext = typeof nextCursor === 'string' && nextCursor.length > 0;
+    if (pages === 1 && typeof onFirstPage === 'function') {
+      onFirstPage({ items: items.slice(), total, complete: !hasNext });
+    }
+    if (!hasNext) {
       break;
     }
+    if (usedCursors.has(nextCursor) || pages >= MAX_PAGES) {
+      throw paginationLoopError();
+    }
+    usedCursors.add(nextCursor);
+    cursor = nextCursor;
   }
 
-  return items;
+  return { items, total };
+}
+
+// Inserts `item` in the board order on a new array: `createdAt` descending
+// (ISO strings compare chronologically), then `id` ascending. An item whose
+// date cannot be parsed goes first, where an unknown age is least surprising.
+export function upsertBoardItem(items, item) {
+  const list = Array.isArray(items) ? items.slice() : [];
+  if (!item) {
+    return list;
+  }
+  const existing = list.findIndex((entry) => entry && entry.id === item.id);
+  if (existing !== -1) {
+    list[existing] = item;
+    return list;
+  }
+  const at = Date.parse(item.createdAt);
+  if (Number.isNaN(at)) {
+    list.unshift(item);
+    return list;
+  }
+  let index = 0;
+  while (index < list.length) {
+    const candidate = list[index];
+    const candidateAt = Date.parse(candidate && candidate.createdAt);
+    // Entries with an unknown date already sort first: keep the new item
+    // behind them.
+    if (Number.isNaN(candidateAt)) {
+      index += 1;
+      continue;
+    }
+    if (at > candidateAt || (at === candidateAt && String(item.id) < String(candidate.id))) {
+      break;
+    }
+    index += 1;
+  }
+  list.splice(index, 0, item);
+  return list;
+}
+
+// Returns a new array without `id`, even when the item is absent.
+export function removeBoardItem(items, id) {
+  return (Array.isArray(items) ? items : []).filter((item) => !item || item.id !== id);
 }

@@ -30,3 +30,11 @@
 /* Thème clair : surcharges de tokens, importé en dernier pour que ses règles
    composants (chevron des selects) passent devant. */
 @import url('./styles/theme-light.css');
+
+/* Board pagination : la première page est déjà peinte pendant que le reste du
+   board défile. Petit statut discret, centré sous la grille. */
+.board-loading-more {
+  color: var(--text-soft);
+  font-size: var(--text-sm);
+  text-align: center;
+}

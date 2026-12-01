@@ -1601,7 +1601,8 @@ async fn media_board_requires_bearer_token_only() {
     let body = body_json(&bytes);
     assert_eq!(body["total"], 0);
     assert_eq!(body["limit"], 50);
-    assert_eq!(body["offset"], 0);
+    assert!(body["nextCursor"].is_null());
+    assert!(body.get("offset").is_none());
 
     // `guildId` d'une autre guilde → 403.
     let (status, _, bytes) = send(
@@ -1781,23 +1782,42 @@ async fn media_board_lists_filters_and_paginates() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body_json(&bytes)["total"], 1);
 
-    // Pagination.
+    // Pagination par curseur : la première page porte le total, la suivante
+    // porte `total: null` et s'arrête sur `nextCursor: null`.
     let (status, _, bytes) = send(
         &app,
         request(
             Method::GET,
-            "/overlay/media-board/items?limit=2&offset=1",
+            "/overlay/media-board/items?limit=2",
             Some(BEARER_TOKEN),
             None,
         ),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let body = body_json(&bytes);
-    assert_eq!(body["total"], 3);
-    assert_eq!(body["limit"], 2);
-    assert_eq!(body["offset"], 1);
-    assert_eq!(body["items"].as_array().expect("items").len(), 2);
+    let first_page = body_json(&bytes);
+    assert_eq!(first_page["total"], 3);
+    assert_eq!(first_page["limit"], 2);
+    assert_eq!(first_page["items"].as_array().expect("items").len(), 2);
+    let cursor = first_page["nextCursor"]
+        .as_str()
+        .expect("curseur de la page suivante")
+        .to_owned();
+    let (status, _, bytes) = send(
+        &app,
+        request(
+            Method::GET,
+            &format!("/overlay/media-board/items?limit=2&cursor={cursor}"),
+            Some(BEARER_TOKEN),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let second_page = body_json(&bytes);
+    assert!(second_page["total"].is_null());
+    assert!(second_page["nextCursor"].is_null());
+    assert_eq!(second_page["items"].as_array().expect("items").len(), 1);
 
     // Clamp legacy : limit=0 → 1, limit=999 → 200.
     let (status, _, bytes) = send(
@@ -1824,6 +1844,129 @@ async fn media_board_lists_filters_and_paginates() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body_json(&bytes)["limit"], 200);
+}
+
+/// GET one item returns the exact list entry, hides another guild's item and
+/// rejects an unreadable list cursor over HTTP.
+#[tokio::test]
+async fn media_board_get_item_and_invalid_cursor_routes() {
+    let dir = TempDir::new().expect("tempdir");
+    let (app, db) = harness(dir.path()).await;
+    let client = make_client(
+        &guild(),
+        "Poste",
+        BEARER_TOKEN,
+        OverlaySessionMode::Normal,
+        Some("Alice"),
+    );
+    db.overlay_clients()
+        .create(&client)
+        .await
+        .expect("client board");
+    let asset = insert_asset(
+        &db,
+        dir.path(),
+        "item.mp4",
+        "video/mp4",
+        MediaKind::Video,
+        b"item",
+        fixed_now() + Duration::hours(12),
+    )
+    .await;
+    let item = insert_item(
+        &db,
+        &guild(),
+        &asset,
+        Some("Titre"),
+        None,
+        fixed_now() - Duration::minutes(1),
+    )
+    .await;
+
+    let (status, _, bytes) = send(
+        &app,
+        request(
+            Method::GET,
+            "/overlay/media-board/items",
+            Some(BEARER_TOKEN),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let listed = body_json(&bytes);
+    let entry = listed["items"][0].clone();
+
+    let item_uri = format!("/overlay/media-board/items/{}", item.id.to_canonical());
+    let (status, _, bytes) = send(
+        &app,
+        request(Method::GET, &item_uri, Some(BEARER_TOKEN), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let body = body_json(&bytes);
+    assert_eq!(body["item"], entry, "même objet que l'entrée de liste");
+
+    let unknown = MediaBoardItemId::new_v4().to_canonical();
+    let (status, _, bytes) = send(
+        &app,
+        request(
+            Method::GET,
+            &format!("/overlay/media-board/items/{unknown}"),
+            Some(BEARER_TOKEN),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body_json(&bytes)["error"], "item_not_found");
+
+    let foreign_asset = insert_asset(
+        &db,
+        dir.path(),
+        "foreign.mp4",
+        "video/mp4",
+        MediaKind::Video,
+        b"foreign",
+        fixed_now() + Duration::hours(12),
+    )
+    .await;
+    let foreign = insert_item(
+        &db,
+        &other_guild(),
+        &foreign_asset,
+        Some("Autre guilde"),
+        None,
+        fixed_now(),
+    )
+    .await;
+    let (status, _, bytes) = send(
+        &app,
+        request(
+            Method::GET,
+            &format!("/overlay/media-board/items/{}", foreign.id.to_canonical()),
+            Some(BEARER_TOKEN),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body_json(&bytes)["error"], "item_not_found");
+
+    for cursor in ["!!", "abc", "eDox", "NTo"] {
+        let (status, _, bytes) = send(
+            &app,
+            request(
+                Method::GET,
+                &format!("/overlay/media-board/items?cursor={cursor}"),
+                Some(BEARER_TOKEN),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "curseur {cursor}");
+        assert_eq!(body_json(&bytes)["error"], "invalid_cursor");
+    }
 }
 
 /// Le board doit voir un membre et son compte Discord lié comme un seul auteur :

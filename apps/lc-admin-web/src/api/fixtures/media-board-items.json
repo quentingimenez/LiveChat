@@ -103,7 +103,7 @@
       "title": "Clip du but"
     }
   ],
-  "limit": 50,
-  "offset": 0,
+  "limit": 200,
+  "nextCursor": null,
   "total": 3
 }

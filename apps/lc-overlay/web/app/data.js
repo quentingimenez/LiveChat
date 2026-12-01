@@ -2,7 +2,13 @@
 // lists) and applying the shell's guild list.
 
 import { apiForGuild } from './core/api.js';
-import { fetchAllBoardItems } from './core/board-pagination.js';
+import {
+  BOARD_FIRST_PAGE_SIZE,
+  BOARD_PAGE_SIZE,
+  boardItemsPath,
+  fetchBoardItems,
+} from './core/board-pagination.js';
+import { createBoardChangeApplier } from './core/board-changes.js';
 import { readGuildCache, writeGuildCache, invalidateGuildCache, pruneGuildCache } from './core/guild-cache.js';
 import { settingsControlActive, settingsFormDirty } from './core/dom.js';
 import { syncProfileFromDiscord } from './core/profile-sync.js';
@@ -39,6 +45,15 @@ const prefetching = new Set();
 let adminForcedSeq = 0;
 // Token of the newest admin read. Older reads discard their late responses.
 let adminReadToken = 0;
+// Bumped by forced board reads so they cannot join a read that started before
+// the change they are refreshing.
+let itemsRequestSeq = 0;
+// Bumped when a full board load starts: a single-item change that started
+// before it must not paint over the newer full list.
+let itemsLoadEpoch = 0;
+// Full board loads in flight: a single-item change falls back to a full reload
+// while one is running, since that list is the more recent truth.
+let itemsLoadsInFlight = 0;
 
 // Board changes are coalesced: nearby requests share one debounced loadItems()
 // and the same promise.
@@ -60,7 +75,7 @@ function runItemsReload() {
   const resolve = itemsReloadResolve;
   itemsReloadPromise = null;
   itemsReloadResolve = null;
-  loadItems()
+  loadItems({ force: true })
     .catch(() => {})
     .finally(() => {
       if (resolve) {
@@ -219,6 +234,7 @@ function resetGuildData() {
   state.items = [];
   state.itemsLoaded = false;
   state.itemsError = null;
+  state.itemsComplete = true;
   // The detail window belongs to the guild being left: close it through the
   // board (data.js <-> board.js is the cycle view.js already creates).
   closeDetail();
@@ -264,6 +280,8 @@ function adoptGuild(guildId) {
     state.items = items.value || [];
     state.itemsLoaded = true;
     state.itemsError = null;
+    // The cache is only written from a fully walked board.
+    state.itemsComplete = true;
     state.selection = pruneSelection(state.selection, state.items.map((item) => item.id));
   }
   const queue = readGuildCache(guildId, 'queue');
@@ -427,22 +445,52 @@ export async function loadGuild(options = {}) {
   await hydrateGuild(guildId, options);
 }
 
-// `options` may be a click event (toolbar button): only `quiet === true` and
-// `guildId` count.
+// `options` may be a click event (toolbar button): only `quiet === true`,
+// `guildId` and `force` count.
 export function loadItems(options = {}) {
   const guildId = options.guildId || state.activeGuildId;
   if (!guildId) {
     return Promise.resolve();
   }
   const quiet = options.quiet === true;
-  return dedupe(`items:${guildId}`, () => loadItemsForGuild(guildId, quiet));
+  // A board change must start a read after the change instead of joining one
+  // that started before it and would miss it: `force` gives the read its own
+  // dedupe key.
+  const key = options.force
+    ? `items:${guildId}:fresh:${++itemsRequestSeq}`
+    : `items:${guildId}`;
+  return dedupe(key, () => loadItemsForGuild(guildId, quiet));
 }
 
 async function loadItemsForGuild(guildId, quiet) {
   const token = requestToken(`items:${guildId}`);
+  // Nothing is on screen yet for this guild: paint the first page as soon as
+  // it lands instead of keeping the skeleton until the whole walk is done. A
+  // background reload (items already shown) swaps the list once, at the end.
+  const progressive = !state.itemsLoaded;
+  itemsLoadEpoch += 1;
+  itemsLoadsInFlight += 1;
   try {
-    const items = await fetchAllBoardItems(({ limit, offset }) =>
-      apiForGuild(guildId, 'GET', `/overlay/media-board/items?limit=${limit}&offset=${offset}`),
+    const { items } = await fetchBoardItems(
+      ({ limit, cursor }) => apiForGuild(guildId, 'GET', boardItemsPath({ limit, cursor })),
+      {
+        firstPageSize: BOARD_FIRST_PAGE_SIZE,
+        pageSize: BOARD_PAGE_SIZE,
+        onFirstPage: progressive
+          ? ({ items: firstPageItems, complete }) => {
+              if (complete || !isLatest(token) || guildId !== state.activeGuildId) {
+                return;
+              }
+              state.items = firstPageItems;
+              state.itemsLoaded = true;
+              state.itemsError = null;
+              state.itemsComplete = false;
+              if (state.tab === 'board' && state.page === 'guild') {
+                renderView();
+              }
+            }
+          : undefined,
+      },
     );
     if (!isLatest(token) || guildId !== state.activeGuildId) {
       return;
@@ -450,7 +498,10 @@ async function loadItemsForGuild(guildId, quiet) {
     state.items = items;
     state.itemsLoaded = true;
     state.itemsError = null;
+    state.itemsComplete = true;
     state.selection = pruneSelection(state.selection, state.items.map((item) => item.id));
+    // Only a complete walk is worth caching: a partial board would be restored
+    // as if it were the whole guild board.
     writeGuildCache(guildId, 'items', state.items);
     scheduleItemsRefresh();
   } catch (error) {
@@ -458,6 +509,7 @@ async function loadItemsForGuild(guildId, quiet) {
       return;
     }
     state.itemsLoaded = true;
+    state.itemsComplete = true;
     if (error.code === 'forbidden') {
       state.items = [];
       state.itemsError = null;
@@ -470,10 +522,49 @@ async function loadItemsForGuild(guildId, quiet) {
         notify(error.message, true);
       }
     }
+  } finally {
+    itemsLoadsInFlight = Math.max(0, itemsLoadsInFlight - 1);
   }
   if (state.tab === 'board' && state.page === 'guild') {
     renderView();
   }
+}
+
+function repaintBoard() {
+  if (state.tab === 'board' && state.page === 'guild') {
+    renderView();
+  }
+}
+
+// Applies one `overlay://board-changed` hint without reloading the whole board:
+// a deletion leaves at once, an addition/update reads that single item and
+// upserts it. Anything uncertain falls back to the coalesced full reload. The
+// decision table lives in board-changes.js so it can be unit-tested.
+const applyBoardChangeWith = createBoardChangeApplier({
+  getState: () => ({
+    activeGuildId: state.activeGuildId,
+    itemsLoaded: state.itemsLoaded,
+    itemsComplete: state.itemsComplete,
+    items: state.items,
+  }),
+  loadsInFlight: () => itemsLoadsInFlight,
+  loadEpoch: () => itemsLoadEpoch,
+  fetchItem: (guildId, itemId) =>
+    apiForGuild(guildId, 'GET', `/overlay/media-board/items/${encodeURIComponent(itemId)}`, null, {
+      silent: true,
+    }),
+  reload: requestItemsReload,
+  commit(guildId, items) {
+    state.items = items;
+    state.selection = pruneSelection(state.selection, state.items.map((item) => item.id));
+    writeGuildCache(guildId, 'items', state.items);
+    repaintBoard();
+  },
+  afterUpsert: scheduleItemsRefresh,
+});
+
+export function applyBoardChange(payload) {
+  return applyBoardChangeWith(payload);
 }
 
 // Signed media URLs expire about an hour after they are issued: reload the

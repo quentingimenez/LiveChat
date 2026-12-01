@@ -16,6 +16,7 @@ fn migrations_embedded_equal_schema_contract() {
         include_str!("../migrations/0005_media_board.sql"),
         include_str!("../migrations/0006_guild_discord_icon.sql"),
         include_str!("../migrations/0007_pairing_code_admin.sql"),
+        include_str!("../migrations/0028_board_items_keyset_index.sql"),
     );
     let contract = include_str!("../../../docs/rust/schema-v3.sql");
     assert_eq!(

@@ -13,6 +13,7 @@
       "favorite": false,
       "guildId": "112233445566778899",
       "id": "f7d59867-7146-46ed-a7d0-5261d6cad38f",
+      "liveStatus": null,
       "media": {
         "durationSec": null,
         "height": 360,
@@ -47,6 +48,7 @@
       "favorite": false,
       "guildId": "112233445566778899",
       "id": "997120f2-f124-42ce-a7b8-ec497ae00ad1",
+      "liveStatus": null,
       "media": {
         "durationSec": null,
         "height": 360,
@@ -81,6 +83,7 @@
       "favorite": false,
       "guildId": "112233445566778899",
       "id": "a84a99f2-204b-48b0-bbaa-315d5ec0ea25",
+      "liveStatus": null,
       "media": {
         "durationSec": null,
         "height": 360,

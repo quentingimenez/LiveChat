@@ -37,6 +37,7 @@ pub mod errors;
 pub mod hook;
 pub mod html;
 pub mod jobs;
+pub mod live;
 pub mod progressive;
 #[cfg(test)]
 mod progressive_tests;

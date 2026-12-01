@@ -20,6 +20,11 @@
       "source": "env",
       "value": 5
     },
+    "liveMaxDurationSec": {
+      "default": 43200,
+      "source": "env",
+      "value": 43200
+    },
     "mediaBoardMaxTotalMb": {
       "default": 15360,
       "source": "env",

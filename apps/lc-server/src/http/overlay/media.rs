@@ -83,6 +83,17 @@ pub(super) struct SignedMediaQuery {
     sig: Option<String>,
 }
 
+impl SignedMediaQuery {
+    /// `clientId`, `exp` and `sig`, when all three are present.
+    pub(super) fn parts(&self) -> Option<(&str, &str, &str)> {
+        Some((
+            self.client_id.as_deref()?,
+            self.exp.as_deref()?,
+            self.sig.as_deref()?,
+        ))
+    }
+}
+
 /// Handler `GET /overlay/media/{assetId}`.
 pub async fn get_media(
     State(state): State<AppState>,

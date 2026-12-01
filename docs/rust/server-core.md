@@ -157,6 +157,7 @@ global) : c'est elle qu'utilisent les tests.
 | `MEDIA_HTTP_PARALLEL_CONNECTIONS` | `1` | connexions `Range` parallèles pour une URL directe qui annonce `Accept-Ranges: bytes` (`1` = flux séquentiel) ; plafonné par le nombre de segments ≥ 1 Mo |
 | `MEDIA_VIDEO_MAX_HEIGHT` | `1080` | |
 | `MEDIA_VIDEO_MAX_DURATION_SEC` | — | optionnel (vide = aucun plafond) ; vidéos seulement, vérifié après la sonde avec le code `VIDEO_TOO_LONG` |
+| `MEDIA_LIVE_MAX_DURATION_SEC` | `43200` | garde-fou d'un direct, 1 à 86400 s, modifiable à chaud (`liveMaxDurationSec`) |
 | `MEDIA_VIDEO_ENCODER` | `auto` | `auto` `libx264` `h264_nvenc` |
 | `MEDIA_VIDEO_NVENC_PRESET` | `p4` | |
 | `MEDIA_VIDEO_PRESET` | `ultrafast` | |

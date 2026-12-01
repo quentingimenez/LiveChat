@@ -29,7 +29,8 @@ use lc_domain::{
 };
 use lc_media::probe::seconds_from_cs;
 use lc_playback::{
-    PlaybackEndedEvent, PlaybackStateEvent, PlaybackStateOutcome, SeekResult, SeekTarget,
+    PauseResult, PlaybackEndedEvent, PlaybackStateEvent, PlaybackStateOutcome, SeekResult,
+    SeekTarget,
 };
 use lc_protocol::{
     close_code, close_reason, is_version_below, outdated_protocol_reason, AckError, AckOutcome,
@@ -1055,7 +1056,7 @@ async fn handle_client_message(
                     )
                     .await
                 {
-                    Ok(Some(pause)) => {
+                    Ok(PauseResult::Paused(pause)) => {
                         let pause_payload = PausePayload {
                             paused: true,
                             job_id: pause.job_id.map(|job_id| job_id.to_canonical()),
@@ -1074,7 +1075,7 @@ async fn handle_client_message(
                             "pause partagée posée"
                         );
                     }
-                    Ok(None) => {
+                    Ok(PauseResult::NoJob) => {
                         send_ack(
                             hub,
                             connection_id,
@@ -1083,6 +1084,18 @@ async fn handle_client_message(
                             Some(ack_error(
                                 "nothing_playing",
                                 "aucun média à mettre en pause",
+                            )),
+                        );
+                    }
+                    Ok(PauseResult::NotPausable) => {
+                        send_ack(
+                            hub,
+                            connection_id,
+                            request_id.as_str(),
+                            false,
+                            Some(ack_error(
+                                "not_pausable",
+                                "un direct ne se met pas en pause",
                             )),
                         );
                     }
@@ -1361,6 +1374,20 @@ async fn handle_client_message(
                 );
                 return Ok(());
             }
+            // A live plays only while it runs: it is checked first, and a live
+            // that is over plays nothing.
+            if media.kind == MediaKind::Live {
+                if let Err(refusal) = check_live_is_running(state, db, &media).await {
+                    send_ack(
+                        hub,
+                        connection_id,
+                        request_id.as_str(),
+                        false,
+                        Some(refusal),
+                    );
+                    return Ok(());
+                }
+            }
             // The board now sends its transient caption with the trigger.
             // `Some("")` explicitly means no caption; `None` comes from an
             // older client and keeps the item's stored message, so existing
@@ -1591,6 +1618,62 @@ async fn handle_client_message(
         }
     }
     Ok(())
+}
+
+/// Longest wait for the check of a live launched from the board: the session
+/// reads nothing else meanwhile (a check takes a few seconds).
+const TRIGGER_LIVE_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Checks with its platform that a live runs, and records what it said.
+///
+/// A running live keeps its probe for the relay about to start; one that is
+/// over is marked `OFFLINE` and refused with `live_offline`.
+async fn check_live_is_running(
+    state: &crate::app::AppState,
+    db: &Db,
+    media: &lc_domain::MediaAsset,
+) -> Result<(), AckError> {
+    let config = crate::media::settings::media_config_for_state(state);
+    let probe = tokio::time::timeout(
+        TRIGGER_LIVE_PROBE_TIMEOUT,
+        lc_media::live::probe_live(&config, &media.source_url),
+    )
+    .await;
+    let (status, outcome) = match probe {
+        Ok(Ok(lc_media::live::LiveProbe::Online(stream))) => {
+            crate::media::live::remember_probe(media.id, stream);
+            (lc_domain::LiveStatus::Online, Ok(()))
+        }
+        Ok(Ok(lc_media::live::LiveProbe::Offline)) => (
+            lc_domain::LiveStatus::Offline,
+            Err(ack_error(
+                "live_offline",
+                "Ce direct n'est pas en cours : rien n'a été joué.",
+            )),
+        ),
+        Ok(Err(error)) => {
+            warn!(asset = %media.id, "vérification du direct en échec : {error}");
+            return Err(ack_error(
+                "live_check_failed",
+                "Le direct n'a pas pu être vérifié. Réessayez.",
+            ));
+        }
+        Err(_) => {
+            warn!(asset = %media.id, "vérification du direct trop longue");
+            return Err(ack_error(
+                "live_check_failed",
+                "Le direct n'a pas pu être vérifié. Réessayez.",
+            ));
+        }
+    };
+    if let Err(error) = db
+        .media_assets()
+        .set_live_status(media.id, status, state.clock.now())
+        .await
+    {
+        warn!(asset = %media.id, error = %error, "statut du direct non enregistré");
+    }
+    outcome
 }
 
 /// Current stream author of an overlay socket, read from the database.

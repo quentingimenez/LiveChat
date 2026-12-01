@@ -12,7 +12,7 @@
 # or `network` (needs a third party service or real credentials, manual dispatch
 # only). It must
 # match the real inventory: a new, renamed or removed ignored test fails here
-# until the manifest and the documented total (42+14+2=58) are updated. Network
+# until the manifest and the documented total (42+15+2=59) are updated. Network
 # tests are not deleted: they stay listed in the report and run with
 # workflow_dispatch `network_tests=true`.
 
@@ -178,7 +178,7 @@ Test-Case 'ignored job publishes a per-crate report with the real inventory' {
 Test-Case 'ignored tests are classified in the manifest and match the real inventory' {
     Assert-True ($null -ne $manifest) ("the ignored-test manifest is missing or invalid: " + $manifestError)
     $entries = @($manifest.tests)
-    Assert-Equal 58 $entries.Count 'the manifest must list every ignored test (42+14+2)'
+    Assert-Equal 59 $entries.Count 'the manifest must list every ignored test (42+15+2)'
 
     $counts = @{ 'lc-media' = 0; 'lc-server' = 0; 'xtask' = 0 }
     $outside = @()
@@ -211,7 +211,7 @@ Test-Case 'ignored tests are classified in the manifest and match the real inven
     }
     Assert-Equal 0 $outside.Count ("ignored tests outside the three nightly crates: " + (($outside | Select-Object -Unique) -join ', '))
     Assert-Equal 42 $counts['lc-media'] 'lc-media ignored-test inventory changed; update the manifest and documented counts'
-    Assert-Equal 14 $counts['lc-server'] 'lc-server ignored-test inventory changed; update the manifest and documented counts'
+    Assert-Equal 15 $counts['lc-server'] 'lc-server ignored-test inventory changed; update the manifest and documented counts'
     Assert-Equal 2 $counts['xtask'] 'xtask ignored-test inventory changed; update the manifest and documented counts'
 
     $source = @(Get-IgnoredSourceTests)
@@ -228,9 +228,9 @@ Test-Case 'ignored tests are classified in the manifest and match the real inven
 
     $network = @($entries | Where-Object { $_.category -eq 'network' })
     $local = @($entries | Where-Object { $_.category -eq 'local' })
-    Assert-Equal 23 $network.Count 'the network category must pin the 23 external-service or credential tests'
+    Assert-Equal 24 $network.Count 'the network category must pin the 24 external-service or credential tests'
     Assert-Equal 35 $local.Count 'every other ignored test must stay in the automatic run'
-    Assert-Equal 58 ($network.Count + $local.Count) 'each manifest entry must be local or network; no unclassified test'
+    Assert-Equal 59 ($network.Count + $local.Count) 'each manifest entry must be local or network; no unclassified test'
     $tiktokNetwork = @('renders_a_carousel_comment', 'renders_the_shared_comment_from_the_user_link', 'resolves_the_short_link_to_a_comment_card')
     foreach ($entry in $entries) {
         if ($entry.file -eq 'crates/lc-media/tests/network.rs') {
@@ -242,6 +242,8 @@ Test-Case 'ignored tests are classified in the manifest and match the real inven
             Assert-Equal 'network' $entry.category 'the Discord gateway test needs real credentials: keep it network'
         } elseif ($entry.file -eq 'apps/lc-server/src/http/overlay/ingestion_tests.rs' -and $entry.function -eq 'measures_uncached_direct_link_to_first_byte') {
             Assert-Equal 'network' $entry.category 'the end-to-end latency test downloads a real media: keep it network'
+        } elseif ($entry.file -eq 'apps/lc-server/src/ws/tests.rs' -and $entry.function -eq 'real_live_plays_through_the_relay_until_stopped') {
+            Assert-Equal 'network' $entry.category 'the real live relay test needs a live running now: keep it network'
         } else {
             Assert-Equal 'local' $entry.category "only the network suites may be classified network: $($entry.file)::$($entry.function)"
         }
@@ -254,6 +256,10 @@ Test-Case 'ignored tests are classified in the manifest and match the real inven
     Assert-True ($discordSource -notmatch 'let Ok\(token\) = std::env::var\("DISCORD_TOKEN"\)') 'the Discord gateway test must fail without DISCORD_TOKEN, not return silently'
     Assert-True ($discordSource -match 'DISCORD_TOKEN absent') 'the Discord gateway test must explain why it cannot run without credentials'
     Assert-True ($discordSource -match 'discord\.com/api/v10/users/@me') 'the Discord gateway test must actually call the Discord API'
+
+    $liveRelayPath = Join-Path $script:RepoRoot 'apps/lc-server/src/ws/tests.rs'
+    $liveRelaySource = Get-Content -Raw $liveRelayPath
+    Assert-True ($liveRelaySource.Contains('std::env::var("LC_LIVE_E2E_URL").expect(')) 'the real live relay test must fail without LC_LIVE_E2E_URL, not pass silently'
 
     Assert-True (-not [string]::IsNullOrWhiteSpace($manifest.network_filter)) 'the manifest must publish its network filter'
     Assert-True ($manifest.network_filter -notmatch '^\s*not\b') 'network_filter lists the network tests positively; the workflow applies the negation'

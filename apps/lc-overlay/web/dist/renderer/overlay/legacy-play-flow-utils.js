@@ -71,6 +71,12 @@ export function createOverlayLegacyPlayFlowUtils() {
             params.clearOverlay();
             return;
         }
+        // A live has no known end: no countdown, no timer. Its duration is
+        // only the server's safety guard, and the server's stop clears it.
+        if (params.payload?.media?.kind === 'live') {
+            params.clearCountdown();
+            return;
+        }
         // The exact played duration (`durationCs`, centiseconds) wins over the
         // rounded `durationSec` a historical server sends alone.
         const countdownDurationSec = resolveCountdownDurationSec(params.payload);

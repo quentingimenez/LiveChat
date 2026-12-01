@@ -287,3 +287,30 @@ async fn a_guest_cannot_change_a_picture() {
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
+
+#[tokio::test]
+async fn a_live_is_listed_with_its_status_and_no_media_url() {
+    let harness = Harness::new().await;
+    let admin = token(
+        &harness
+            .join(&harness.server_invite(GuildRole::Admin).await, "Admin")
+            .await,
+    );
+    let live = asset(&harness, "live", MediaKind::Live, "video/mp4").await;
+    harness
+        .db
+        .media_assets()
+        .set_live_status(live.id, lc_domain::LiveStatus::Online, fixed_now())
+        .await
+        .unwrap();
+    let entry = item(&harness, &live).await;
+    let payload = listed(&harness, &admin, entry.id).await;
+    assert_eq!(payload["liveStatus"], "online", "{payload}");
+    assert_eq!(payload["mediaUrl"], Value::Null, "{payload}");
+
+    let video = asset(&harness, "d.mp4", MediaKind::Video, "video/mp4").await;
+    let other = item(&harness, &video).await;
+    let payload = listed(&harness, &admin, other.id).await;
+    assert_eq!(payload["liveStatus"], Value::Null);
+    assert!(payload["mediaUrl"].is_string(), "{payload}");
+}

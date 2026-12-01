@@ -409,7 +409,7 @@ impl EditPlan {
         match self.output_kind() {
             MediaKind::Audio => "mp3",
             MediaKind::Image => "gif",
-            MediaKind::Video => "mp4",
+            MediaKind::Video | MediaKind::Live => "mp4",
         }
     }
 
@@ -418,7 +418,7 @@ impl EditPlan {
         match self.output_kind() {
             MediaKind::Audio => "audio/mpeg",
             MediaKind::Image => "image/gif",
-            MediaKind::Video => "video/mp4",
+            MediaKind::Video | MediaKind::Live => "video/mp4",
         }
     }
 }
@@ -1153,7 +1153,7 @@ fn edit_args(
         args.push("-an".to_string());
     }
     match plan.output_kind() {
-        MediaKind::Video => {
+        MediaKind::Video | MediaKind::Live => {
             args.extend(["-c:v", encoder, "-preset", preset].map(str::to_string));
             if encoder == crate::transcode::NVENC_ENCODER {
                 args.extend(crate::transcode::nvenc_quality_args());

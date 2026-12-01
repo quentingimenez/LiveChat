@@ -38,6 +38,7 @@ pub mod guard;
 pub mod html;
 pub mod http;
 pub mod ingest;
+pub mod live;
 pub mod poster;
 pub mod probe;
 pub mod process;
@@ -52,6 +53,7 @@ pub mod transcode;
 pub mod translate;
 pub mod tweet_card;
 pub mod tweet_card_video;
+pub mod twitch;
 pub mod web;
 
 pub use crate::cache::{

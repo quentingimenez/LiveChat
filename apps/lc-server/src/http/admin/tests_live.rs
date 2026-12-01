@@ -305,6 +305,7 @@ async fn runtime_settings_expose_values_sources_and_read_only_settings() {
         "mediaBoardMaxTotalMb",
         "mediaMaxSizeMb",
         "mediaVideoMaxHeight",
+        "liveMaxDurationSec",
         "minOverlayVersion",
         "ttsEnabled",
     ] {
@@ -317,6 +318,7 @@ async fn runtime_settings_expose_values_sources_and_read_only_settings() {
     }
     assert_eq!(body["settings"]["defaultDuration"]["value"], 5);
     assert_eq!(body["settings"]["defaultDuration"]["default"], 5);
+    assert_eq!(body["settings"]["liveMaxDurationSec"]["value"], 43_200);
     assert_eq!(body["settings"]["minOverlayVersion"]["value"], "3.0.0");
     assert_eq!(body["settings"]["ttsEnabled"]["value"], true);
 
@@ -425,6 +427,8 @@ async fn runtime_settings_reject_invalid_payloads() {
         json!({ "defaultDuration": "neuf" }),
         json!({ "mediaVideoMaxHeight": -1 }),
         json!({ "mediaVideoMaxHeight": 4_294_967_296_u64 }),
+        json!({ "liveMaxDurationSec": 0 }),
+        json!({ "liveMaxDurationSec": 86_401 }),
         json!({ "minOverlayVersion": "3.0" }),
         json!({ "ttsEnabled": "oui" }),
         json!({ "unknownSetting": 1 }),
@@ -692,4 +696,35 @@ async fn media_board_quota_fallback_refuses_an_upload_over_the_hot_limit() {
         .await
         .expect("board items");
     assert!(items.is_empty());
+}
+
+#[tokio::test]
+async fn live_guard_setting_reaches_the_playback_engine_at_once() {
+    let harness = Harness::new().await;
+    let guard = harness.state.runtime().live_guard();
+    assert_eq!(guard.seconds(), 43_200);
+
+    let (status, body) = harness
+        .call_json(
+            Method::PATCH,
+            "/admin/api/runtime-settings",
+            &json!({ "liveMaxDurationSec": 3_600 }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["settings"]["liveMaxDurationSec"]["value"], 3_600);
+    assert_eq!(body["settings"]["liveMaxDurationSec"]["source"], "runtime");
+    // The guard the engine holds is the same one: no restart needed.
+    assert_eq!(guard.seconds(), 3_600);
+
+    let (status, body) = harness
+        .call_json(
+            Method::PATCH,
+            "/admin/api/runtime-settings",
+            &json!({ "liveMaxDurationSec": null }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["settings"]["liveMaxDurationSec"]["value"], 43_200);
+    assert_eq!(guard.seconds(), 43_200);
 }

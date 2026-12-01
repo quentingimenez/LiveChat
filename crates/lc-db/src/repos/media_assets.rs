@@ -1,7 +1,7 @@
 //! Repository `media_assets` (cache média et cycle de vie du pipeline).
 
 use lc_domain::entities::MediaAsset;
-use lc_domain::enums::{MediaKind, MediaStatus};
+use lc_domain::enums::{LiveStatus, MediaKind, MediaStatus};
 use lc_domain::ids::MediaAssetId;
 use sqlx::SqlitePool;
 use time::UtcDateTime;
@@ -309,6 +309,49 @@ impl MediaAssetsRepository {
                 .execute(&self.pool)
                 .await?;
         Ok(result.rows_affected() > 0)
+    }
+
+    /// Records what a check of a live's platform said, and when.
+    ///
+    /// Only a `LIVE` asset carries a status: returns `false` when the id names
+    /// no live (another kind, or a purged asset).
+    pub async fn set_live_status(
+        &self,
+        id: MediaAssetId,
+        status: LiveStatus,
+        checked_at: UtcDateTime,
+    ) -> DbResult<bool> {
+        let result = sqlx::query(
+            "UPDATE media_assets SET live_status = ?, live_checked_at = ? \
+              WHERE id = ? AND kind = 'LIVE'",
+        )
+        .bind(status.as_db_str())
+        .bind(to_ms(checked_at))
+        .bind(id.to_canonical())
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Last known status of a live and when it was checked (`None` for another
+    /// kind, an unchecked live or an unknown id).
+    pub async fn live_status(
+        &self,
+        id: MediaAssetId,
+    ) -> DbResult<Option<(LiveStatus, UtcDateTime)>> {
+        let row: Option<(Option<String>, Option<i64>)> = sqlx::query_as(
+            "SELECT live_status, live_checked_at FROM media_assets \
+              WHERE id = ? AND kind = 'LIVE'",
+        )
+        .bind(id.to_canonical())
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some((Some(status), Some(checked_at))) = row else {
+            return Ok(None);
+        };
+        let status = decode(TABLE, "live_status", &status, LiveStatus::from_db_str)?;
+        let checked_at = from_ms(TABLE, "live_checked_at", checked_at)?;
+        Ok(Some((status, checked_at)))
     }
 
     /// Récupère un média par identifiant.

@@ -63,6 +63,18 @@ pub const PEERS_REQUEST_MIN_INTERVAL_MS: u64 = 2_000;
 /// Borne haute de `remainingMs` acceptée (24 heures).
 pub const MAX_PLAYBACK_REMAINING_MS: u64 = 86_400_000;
 
+/// Default maximum duration of a live stream, in seconds (12 h): past it the
+/// server stops the live even if it is still running on its platform.
+pub const DEFAULT_LIVE_MAX_DURATION_SEC: u64 = 43_200;
+
+/// Highest accepted maximum live duration, in seconds (24 h, the playback
+/// remaining-time bound).
+pub const LIVE_MAX_DURATION_LIMIT_SEC: u64 = 86_400;
+
+/// Longest TTL of a signed live URL: the highest live duration plus the
+/// expiry margin.
+pub const LIVE_URL_TTL_MAX_SEC: u64 = LIVE_MAX_DURATION_LIMIT_SEC + MEDIA_URL_EXPIRY_MARGIN_SEC;
+
 /// Longueur maximale du texte d'un média déclenché depuis l'overlay.
 pub const MAX_MEDIA_TEXT_CHARS: usize = 500;
 
@@ -213,6 +225,10 @@ pub fn media_signature_input(asset_id: &str, client_id: &str, exp_sec: u64) -> S
 /// `MEDIA_URL_TTL_SEC` ; une vidéo/audio dont la durée est connue reçoit
 /// `clamp(durationSec + MEDIA_URL_EXPIRY_MARGIN_SEC, MEDIA_URL_TTL_SEC,
 /// MEDIA_URL_TTL_MAX_SEC)`.
+///
+/// A live URL is reopened by the overlay for as long as the live lasts: it
+/// gets the live's playback window (`durationSec`, the server's live limit)
+/// plus the margin, bounded by [`LIVE_URL_TTL_MAX_SEC`].
 #[must_use]
 pub fn media_url_ttl_sec(kind: MediaKind, duration_sec: Option<u64>) -> u64 {
     match kind {
@@ -221,6 +237,11 @@ pub fn media_url_ttl_sec(kind: MediaKind, duration_sec: Option<u64>) -> u64 {
             duration
                 .saturating_add(MEDIA_URL_EXPIRY_MARGIN_SEC)
                 .clamp(MEDIA_URL_TTL_SEC, MEDIA_URL_TTL_MAX_SEC)
+        }),
+        MediaKind::Live => duration_sec.map_or(MEDIA_URL_TTL_SEC, |duration| {
+            duration
+                .saturating_add(MEDIA_URL_EXPIRY_MARGIN_SEC)
+                .clamp(MEDIA_URL_TTL_SEC, LIVE_URL_TTL_MAX_SEC)
         }),
     }
 }
@@ -546,6 +567,10 @@ pub enum MediaKind {
     Audio,
     /// Vidéo.
     Video,
+    /// Live stream relayed by the server (`url` points at
+    /// `/overlay/live/{jobId}`): no known length, no seeking, ended by the
+    /// server.
+    Live,
 }
 
 /// État de lecture transmis par l'overlay.
@@ -586,6 +611,13 @@ pub enum StopReason {
     Revoked,
     /// Médias purgés par l'administration.
     Purge,
+    /// The live stream stopped on its platform (or could no longer be
+    /// relayed).
+    #[serde(rename = "live_ended")]
+    LiveEnded,
+    /// The live stream reached the server's maximum live duration.
+    #[serde(rename = "live_limit")]
+    LiveLimit,
 }
 
 /// Origine d'un déclenchement de média.

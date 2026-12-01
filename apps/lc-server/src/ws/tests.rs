@@ -3792,3 +3792,472 @@ async fn hello_version_matrix_against_min_3_0_0() {
         );
     }
 }
+
+/// A live is read from its relay: the URL names the job, is signed in the
+/// `live:` namespace and lasts as long as the live may play; no offset.
+#[test]
+fn signed_play_points_a_live_at_its_relay() {
+    let config = Config::from_pairs(vec![
+        ("API_URL".to_owned(), "http://127.0.0.1:3000".to_owned()),
+        ("MEDIA_URL_SECRET".to_owned(), MEDIA_SECRET.to_owned()),
+    ])
+    .expect("configuration de test");
+    let job_id = "0b1c2d3e-4f50-4a61-8b72-c3d4e5f60718";
+    let payload = lc_protocol::PlayPayload {
+        job_id: job_id.to_owned(),
+        media: Some(lc_protocol::MediaPayload {
+            asset_id: "live-1".to_owned(),
+            url: String::new(),
+            mime: "video/mp4".to_owned(),
+            kind: ProtocolMediaKind::Live,
+            duration_sec: None,
+            is_vertical: false,
+            start_offset_sec: Some(12),
+            start_offset_cs: Some(1_200),
+            artwork_asset_id: Some("art-1".to_owned()),
+            artwork_url: Some("https://stale.example/art".to_owned()),
+            display_scale_percent: None,
+        }),
+        duration_sec: 43_200,
+        duration_cs: Some(4_320_000),
+        ..Default::default()
+    };
+    let now_sec = 1_700_000_000;
+    let signed =
+        hub::signed_play_payload(&payload, "client-1", &config, now_sec).expect("payload signé");
+    let media = signed.media.expect("média signé");
+    let exp = now_sec + 43_200 + crate::media_url::MEDIA_URL_EXPIRY_MARGIN_SEC;
+    let signature = media.url.rsplit("sig=").next().expect("signature");
+    assert_eq!(
+        media.url,
+        format!(
+            "http://127.0.0.1:3000/overlay/live/{job_id}?clientId=client-1&exp={exp}&sig={signature}"
+        )
+    );
+    assert_eq!(
+        (media.start_offset_sec, media.start_offset_cs),
+        (None, None)
+    );
+    assert_eq!(media.artwork_url, None, "a live has no picture");
+    assert!(crate::media_url::verify_live(
+        MEDIA_SECRET.as_bytes(),
+        job_id,
+        "client-1",
+        exp,
+        signature
+    ));
+}
+
+/// Test server whose yt-dlp is one of the live test doubles.
+async fn start_server_with_ytdlp(fake: &str) -> TestServer {
+    let extension = if cfg!(windows) { "cmd" } else { "sh" };
+    let ytdlp = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("src/media/fixtures")
+        .join(format!("{fake}.{extension}"));
+    let config = Config::from_pairs(vec![
+        ("API_URL".to_owned(), "http://127.0.0.1:3000".to_owned()),
+        ("MIN_OVERLAY_VERSION".to_owned(), APP_VERSION.to_owned()),
+        ("NODE_ENV".to_owned(), "test".to_owned()),
+        ("MEDIA_URL_SECRET".to_owned(), MEDIA_SECRET.to_owned()),
+        ("YTDLP_BINARY".to_owned(), ytdlp.display().to_string()),
+    ])
+    .expect("configuration de test");
+    start_server_with(Arc::new(config)).await
+}
+
+/// A live board item, as the ingestion leaves it.
+async fn seed_live_asset(db: &Db) -> MediaAssetId {
+    let asset = MediaAsset {
+        id: MediaAssetId::new_v4(),
+        source_hash: format!("hash-{}", MediaAssetId::new_v4()),
+        source_url: "https://www.twitch.tv/somechannel".to_owned(),
+        source_title: Some("lofi radio".to_owned()),
+        kind: DomainMediaKind::Live,
+        mime: "video/mp4".to_owned(),
+        duration_sec: None,
+        duration_cs: None,
+        width: Some(1280),
+        height: Some(720),
+        is_vertical: false,
+        storage_path: String::new(),
+        size_bytes: 0,
+        status: MediaStatus::Ready,
+        error: None,
+        last_accessed_at: now(),
+        expires_at: now() + time::Duration::hours(24),
+        created_at: now(),
+    };
+    let id = asset.id;
+    db.media_assets()
+        .insert(&asset)
+        .await
+        .expect("direct de test");
+    id
+}
+
+/// A live that is over plays nothing: the board is told why, no job is
+/// created and the item shows « hors ligne ».
+#[tokio::test]
+async fn media_trigger_of_an_offline_live_plays_nothing() {
+    let server = start_server_with_ytdlp("fake-ytdlp-probe-offline").await;
+    let guild = seed_guild(&server.db).await;
+    seed_overlay_client(&server.db, &guild, TOKEN, OverlaySessionMode::Normal).await;
+    let asset_id = seed_live_asset(&server.db).await;
+    let item_id = seed_ready_board_item(&server.db, &guild, asset_id).await;
+    let mut socket = connect(server.addr).await;
+    handshake(&mut socket, TOKEN).await;
+
+    send_value(
+        &mut socket,
+        &envelope(
+            "media.trigger",
+            "cli-media-trigger-live-off",
+            json!({ "itemId": item_id.to_canonical(), "trigger": "shortcut" }),
+        ),
+    )
+    .await;
+
+    let ack = recv_until_type(&mut socket, "ack").await;
+    assert_eq!(ack["payload"]["ok"], false, "{ack}");
+    assert_eq!(ack["payload"]["error"]["code"], "live_offline");
+    assert!(server
+        .db
+        .playback_jobs()
+        .list_pending_by_guild(&guild)
+        .await
+        .unwrap()
+        .is_empty());
+    let (status, _) = server
+        .db
+        .media_assets()
+        .live_status(asset_id)
+        .await
+        .unwrap()
+        .expect("statut enregistré");
+    assert_eq!(status, lc_domain::LiveStatus::Offline);
+}
+
+/// A running live plays at once, read from the relay of its job.
+#[tokio::test]
+async fn media_trigger_of_a_running_live_plays_it_from_its_relay() {
+    let server = start_server_with_ytdlp("fake-ytdlp-probe-online").await;
+    let guild = seed_guild(&server.db).await;
+    seed_overlay_client(&server.db, &guild, TOKEN, OverlaySessionMode::Normal).await;
+    let asset_id = seed_live_asset(&server.db).await;
+    let item_id = seed_ready_board_item(&server.db, &guild, asset_id).await;
+    let mut socket = connect(server.addr).await;
+    handshake(&mut socket, TOKEN).await;
+
+    send_value(
+        &mut socket,
+        &envelope(
+            "media.trigger",
+            "cli-media-trigger-live-on",
+            json!({ "itemId": item_id.to_canonical(), "trigger": "shortcut" }),
+        ),
+    )
+    .await;
+
+    let play = recv_until_type(&mut socket, "play").await;
+    let job_id = play["payload"]["jobId"].as_str().expect("jobId").to_owned();
+    assert_eq!(play["payload"]["media"]["kind"], "live", "{play}");
+    let url = play["payload"]["media"]["url"].as_str().expect("url");
+    assert!(
+        url.starts_with(&format!(
+            "http://127.0.0.1:3000/overlay/live/{job_id}?clientId="
+        )),
+        "{url}"
+    );
+    let ack = recv_until_type(&mut socket, "ack").await;
+    assert_eq!(ack["payload"]["ok"], true, "{ack}");
+    assert_eq!(ack["payload"]["outcome"], "playing");
+    let (status, _) = server
+        .db
+        .media_assets()
+        .live_status(asset_id)
+        .await
+        .unwrap()
+        .expect("statut enregistré");
+    assert_eq!(status, lc_domain::LiveStatus::Online);
+}
+
+/// End to end on a real live: board trigger, platform check, relay, stop.
+///
+/// Needs the network, yt-dlp, ffmpeg and a live running now:
+/// `LC_LIVE_E2E_URL=<live link> LC_LIVE_E2E_YTDLP=<yt-dlp> LC_LIVE_E2E_FFMPEG=<ffmpeg>
+/// cargo test -p lc-server --lib real_live -- --ignored --nocapture`.
+/// `LC_LIVE_E2E_SAVE=<file>` keeps the first bytes the overlay received.
+/// `LC_LIVE_E2E_HOLD_SEC=<n>` keeps the live on and prints its URL for a browser.
+/// `LC_LIVE_E2E_PORT=<port>` serves on that port (signed URLs included), so a
+/// real overlay can join the guild with the test token while the live is held.
+#[tokio::test]
+#[ignore = "needs the network, yt-dlp, ffmpeg and a live running now"]
+async fn real_live_plays_through_the_relay_until_stopped() {
+    let url = std::env::var("LC_LIVE_E2E_URL").expect("LC_LIVE_E2E_URL");
+    let port: u16 = std::env::var("LC_LIVE_E2E_PORT")
+        .ok()
+        .and_then(|raw| raw.parse().ok())
+        .unwrap_or(0);
+    let api_url = if port == 0 {
+        "http://127.0.0.1:3000".to_owned()
+    } else {
+        format!("http://127.0.0.1:{port}")
+    };
+    let mut pairs = vec![
+        ("API_URL".to_owned(), api_url.clone()),
+        ("MIN_OVERLAY_VERSION".to_owned(), APP_VERSION.to_owned()),
+        ("NODE_ENV".to_owned(), "test".to_owned()),
+        ("MEDIA_URL_SECRET".to_owned(), MEDIA_SECRET.to_owned()),
+    ];
+    for (env, key) in [
+        ("LC_LIVE_E2E_YTDLP", "YTDLP_BINARY"),
+        ("LC_LIVE_E2E_FFMPEG", "FFMPEG_BINARY"),
+    ] {
+        if let Ok(value) = std::env::var(env) {
+            pairs.push((key.to_owned(), value));
+        }
+    }
+    let config = Arc::new(Config::from_pairs(pairs).expect("configuration"));
+    let dir = tempfile::tempdir().expect("répertoire temporaire");
+    let db = Db::open(
+        dir.path().join("e2e.sqlite3").as_path(),
+        &lc_db::DbConfig::default(),
+    )
+    .await
+    .expect("base");
+    let shutdown = Shutdown::new().0;
+    let hub = Arc::new(Hub::new());
+    let state = AppState::new(Arc::clone(&config), Some(db.clone()), shutdown.clone())
+        .with_admin_hub(Arc::clone(&hub) as Arc<dyn crate::http::admin::AdminHub>);
+    // The full router: `/ws` and `/overlay/live`, with the relays installed.
+    let app = crate::app::router_with_hub(state.clone(), Arc::clone(&hub));
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("adresse");
+    let serve = tokio::spawn(async move {
+        drop(axum::serve(listener, app).await);
+    });
+
+    // The board adds the link: the platform says it runs.
+    let started = std::time::Instant::now();
+    let asset = crate::media::service::MediaService::for_state(&state)
+        .expect("service média")
+        .ingest(Some(&url), None, false)
+        .await
+        .expect("le direct est accepté");
+    assert_eq!(asset.kind, DomainMediaKind::Live, "{asset:?}");
+    eprintln!(
+        "ingestion: {:?} ({:?})",
+        asset.source_title,
+        started.elapsed()
+    );
+
+    let guild = seed_guild(&db).await;
+    seed_overlay_client(&db, &guild, TOKEN, OverlaySessionMode::Normal).await;
+    let item_id = seed_ready_board_item(&db, &guild, asset.id).await;
+    let mut socket = connect(addr).await;
+    handshake(&mut socket, TOKEN).await;
+    send_value(
+        &mut socket,
+        &envelope(
+            "media.trigger",
+            "cli-e2e-live",
+            json!({ "itemId": item_id.to_canonical(), "trigger": "ui" }),
+        ),
+    )
+    .await;
+    let play = loop {
+        let frame = timeout(Duration::from_secs(30), socket.next())
+            .await
+            .expect("play dans les 30 s")
+            .expect("flux")
+            .expect("trame");
+        let Message::Text(text) = frame else { continue };
+        let value: Value = serde_json::from_str(text.as_str()).expect("JSON");
+        if value["type"] == "ack" {
+            assert_eq!(value["payload"]["ok"], true, "{value}");
+        }
+        if value["type"] == "play" {
+            break value;
+        }
+    };
+    let live_url = play["payload"]["media"]["url"].as_str().expect("url");
+    let path = live_url
+        .strip_prefix(api_url.as_str())
+        .expect("URL de l'API");
+
+    // The overlay reads the relay: an MP4 that starts with its init segment.
+    let mut response = reqwest::get(format!("http://{addr}{path}"))
+        .await
+        .expect("GET du direct");
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["content-type"], "video/mp4");
+    let mut bytes = Vec::new();
+    let read = timeout(Duration::from_secs(60), async {
+        while bytes.len() < 2_000_000 {
+            match response.chunk().await.expect("lecture du flux") {
+                Some(chunk) => bytes.extend_from_slice(&chunk),
+                None => break,
+            }
+        }
+    })
+    .await;
+    assert!(read.is_ok(), "2 Mo en 60 s ({} reçus)", bytes.len());
+    assert_eq!(&bytes[4..8], b"ftyp");
+    assert!(
+        bytes.windows(4).any(|window| window == b"moof"),
+        "au moins un fragment"
+    );
+    eprintln!("relais: {} octets ({:?})", bytes.len(), started.elapsed());
+    if let Ok(save) = std::env::var("LC_LIVE_E2E_SAVE") {
+        std::fs::write(save, &bytes).expect("copie du flux");
+    }
+
+    // `LC_LIVE_E2E_HOLD_SEC`: the live stays on for that long, so a browser
+    // can play the printed URL as an overlay would.
+    if let Some(hold) = std::env::var("LC_LIVE_E2E_HOLD_SEC")
+        .ok()
+        .and_then(|raw| raw.parse::<u64>().ok())
+    {
+        eprintln!("LIVE_URL=http://{addr}{path}");
+        eprintln!("OVERLAY_GUILD={} OVERLAY_TOKEN={TOKEN}", guild.as_str());
+        // The socket keeps being read, so its pings are answered.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(hold);
+        while let Ok(frame) = tokio::time::timeout_at(deadline, socket.next()).await {
+            frame.expect("flux").expect("trame");
+        }
+    }
+
+    // Stop: every overlay is told, the relay ends the stream.
+    send_value(
+        &mut socket,
+        &envelope("stop.request", "cli-e2e-stop", json!({})),
+    )
+    .await;
+    let stop = loop {
+        let frame = timeout(Duration::from_secs(10), socket.next())
+            .await
+            .expect("stop dans les 10 s")
+            .expect("flux")
+            .expect("trame");
+        let Message::Text(text) = frame else { continue };
+        let value: Value = serde_json::from_str(text.as_str()).expect("JSON");
+        if value["type"] == "stop" {
+            break value;
+        }
+    };
+    assert_eq!(stop["payload"]["reason"], "manual", "{stop}");
+    let ended = timeout(Duration::from_secs(10), async {
+        while let Ok(Some(_)) = response.chunk().await {}
+    })
+    .await;
+    assert!(ended.is_ok(), "le flux se ferme après le stop");
+    assert_eq!(state.live.running(), 0, "aucun relais ne reste");
+
+    shutdown.trigger();
+    serve.abort();
+}
+
+/// Full router (`/ws` and `/overlay/live`, relays and their ender installed)
+/// whose yt-dlp and ffmpeg are the relay test doubles.
+async fn start_live_relay_server(
+    tools: &crate::media::live::fake_tools::FakeLiveTools,
+) -> TestServer {
+    let mut pairs = vec![
+        ("API_URL".to_owned(), "http://127.0.0.1:3000".to_owned()),
+        ("MIN_OVERLAY_VERSION".to_owned(), APP_VERSION.to_owned()),
+        ("NODE_ENV".to_owned(), "test".to_owned()),
+        ("MEDIA_URL_SECRET".to_owned(), MEDIA_SECRET.to_owned()),
+    ];
+    pairs.extend(tools.config_pairs());
+    let config = Arc::new(Config::from_pairs(pairs).expect("configuration de test"));
+    let dir = tempfile::tempdir().expect("répertoire temporaire");
+    let db = Db::open(
+        dir.path().join("live.sqlite3").as_path(),
+        &lc_db::DbConfig::default(),
+    )
+    .await
+    .expect("base de test");
+    let shutdown = Shutdown::new().0;
+    let hub = Arc::new(Hub::new());
+    let state = AppState::new(Arc::clone(&config), Some(db.clone()), shutdown.clone())
+        .with_admin_hub(Arc::clone(&hub) as Arc<dyn crate::http::admin::AdminHub>);
+    let app = crate::app::router_with_hub(state.clone(), Arc::clone(&hub));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind du serveur de test");
+    let addr = listener.local_addr().expect("adresse locale");
+    let serve = tokio::spawn(async move {
+        drop(axum::serve(listener, app).await);
+    });
+    TestServer {
+        addr,
+        db,
+        config,
+        state,
+        hub,
+        shutdown,
+        serve,
+        _dir: dir,
+    }
+}
+
+/// Launches a live board item and returns its job id.
+async fn launch_live(server: &TestServer, socket: &mut WsClient) -> PlaybackJobId {
+    let guild = seed_guild(&server.db).await;
+    seed_overlay_client(&server.db, &guild, TOKEN, OverlaySessionMode::Normal).await;
+    let asset_id = seed_live_asset(&server.db).await;
+    let item_id = seed_ready_board_item(&server.db, &guild, asset_id).await;
+    handshake(socket, TOKEN).await;
+    send_value(
+        socket,
+        &envelope(
+            "media.trigger",
+            "cli-live-relay",
+            json!({ "itemId": item_id.to_canonical(), "trigger": "ui" }),
+        ),
+    )
+    .await;
+    let play = recv_until_type(socket, "play").await;
+    PlaybackJobId::parse(play["payload"]["jobId"].as_str().expect("jobId")).expect("jobId")
+}
+
+/// The relay of a live starts with its job and stops with it.
+#[tokio::test]
+async fn a_live_relay_lives_as_long_as_its_job() {
+    let tools = crate::media::live::fake_tools::FakeLiveTools::new();
+    tools.set("hold", true);
+    let server = start_live_relay_server(&tools).await;
+    let mut socket = connect(server.addr).await;
+    let job_id = launch_live(&server, &mut socket).await;
+    assert!(
+        server.state.live.is_running(job_id),
+        "relais démarré avec le job, avant toute lecture"
+    );
+
+    send_value(
+        &mut socket,
+        &envelope("stop.request", "cli-live-relay-stop", json!({})),
+    )
+    .await;
+    let stop = recv_until_type(&mut socket, "stop").await;
+    assert_eq!(stop["payload"]["reason"], "manual", "{stop}");
+    assert_eq!(server.state.live.running(), 0, "relais arrêté avec le job");
+}
+
+/// A live over on its platform stops its job on every overlay.
+#[tokio::test]
+async fn a_live_over_on_its_platform_stops_everywhere() {
+    let tools = crate::media::live::fake_tools::FakeLiveTools::new();
+    let server = start_live_relay_server(&tools).await;
+    let mut socket = connect(server.addr).await;
+    // The board's check says the live runs; once ffmpeg's stream ends the
+    // platform says it is over.
+    let job_id = launch_live(&server, &mut socket).await;
+    tools.set("offline", true);
+    let stop = recv_until_type(&mut socket, "stop").await;
+    assert_eq!(stop["payload"]["reason"], "live_ended", "{stop}");
+    assert_eq!(stop["payload"]["jobId"], job_id.to_canonical(), "{stop}");
+    assert_eq!(server.state.live.running(), 0);
+}

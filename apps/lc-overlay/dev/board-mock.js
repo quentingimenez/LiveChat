@@ -229,6 +229,33 @@
     displayScalePercent: null,
     startOffsetSec: null,
   }));
+  // Two lives (docs/directs-live.md): no file, a LIVE badge and the last
+  // status their platform gave. Launching the offline one is refused.
+  for (const [index, title, liveStatus] of [[10, 'Lofi Girl en direct', 'online'], [11, 'Twitch du soir', 'offline']]) {
+    items.push({
+      id: 'item-' + index,
+      guildId: '111',
+      mediaAssetId: 'a' + index,
+      mediaUrl: null,
+      mediaUrlExpiresAt: null,
+      title,
+      message: null,
+      createdByName: 'Quentin',
+      createdByAuthorId: 'member:m-111',
+      createdByMemberId: 'm-111',
+      canEdit: !isGuest,
+      createdAt: new Date(Date.now() - index * 86400000).toISOString(),
+      media: { id: 'a' + index, kind: 'live', mime: 'video/mp4', durationSec: null, width: 1280, height: 720, isVertical: false, sizeBytes: 0, sourceUrl: index === 10 ? 'https://www.youtube.com/@LofiGirl/live' : 'https://www.twitch.tv/lofigirl', edited: false },
+      liveStatus,
+      favorite: false,
+      artwork: null,
+      thumbnail: null,
+      artworkOnOverlay: false,
+      displayDurationSec: null,
+      displayScalePercent: null,
+      startOffsetSec: null,
+    });
+  }
 
   const paddedSize = Math.max(0, Math.trunc(Number(new URLSearchParams(location.search).get('n')) || 0));
   if (paddedSize > items.length) {
@@ -1152,6 +1179,9 @@
     }
     if (item.title === 'Sad violin') {
       return { ok: false, reason: 'media_not_ready' };
+    }
+    if (item.media.kind === 'live' && item.title === 'Twitch du soir') {
+      return { ok: false, reason: 'live_offline', message: 'Ce direct n’est pas en cours : rien n’a été joué.' };
     }
     const job = { id: 'j' + nextJob++, title: item.title, sourceTitle: null, text: item.message, authorName: 'Quentin', durationSec: item.media.durationSec || 8, kind: item.media.kind, origin: 'board', mediaAssetId: item.mediaAssetId, media: item.media };
     queueHint();

@@ -105,6 +105,20 @@ text_enum! {
         Audio => ("AUDIO", "audio"),
         /// Vidéo.
         Video => ("VIDEO", "video"),
+        /// Live stream (TikTok, YouTube, Twitch): no stored file, no known
+        /// length; the server relays it while it lasts.
+        Live => ("LIVE", "live"),
+    }
+}
+
+text_enum! {
+    /// What the last check of a live's platform said
+    /// (`media_assets.live_status`, `LIVE` assets only).
+    LiveStatus {
+        /// The streamer was live.
+        Online => ("ONLINE", "online"),
+        /// The live was over, not started, or not reachable.
+        Offline => ("OFFLINE", "offline"),
     }
 }
 

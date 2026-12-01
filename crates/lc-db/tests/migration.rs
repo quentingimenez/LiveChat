@@ -426,14 +426,15 @@ async fn base_en_memoire_utilisable() {
     assert_eq!(db.config().max_connections, 1);
 }
 
-#[tokio::test]
-async fn migration_0020_vers_0021_ajoute_les_appareils_sans_perdre_les_clients() {
-    let dir = tempfile::tempdir().unwrap();
+/// Opens `dir/livechat.db` migrated up to `last_version` only (the embedded
+/// migrations after it are left for [`Db::open`]), on one connection with the
+/// production foreign key setting.
+async fn pool_at_version(dir: &tempfile::TempDir, last_version: u32) -> sqlx::SqlitePool {
     let path = dir.path().join("livechat.db");
     let all_migrations = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
-    let old_migrations = dir.path().join("migrations-0020");
+    let old_migrations = dir.path().join(format!("migrations-{last_version:04}"));
     std::fs::create_dir(&old_migrations).unwrap();
-    for version in 1..=20 {
+    for version in 1..=last_version {
         let prefix = format!("{version:04}_");
         let file = std::fs::read_dir(&all_migrations)
             .unwrap()
@@ -447,11 +448,10 @@ async fn migration_0020_vers_0021_ajoute_les_appareils_sans_perdre_les_clients()
             .unwrap_or_else(|| panic!("migration {prefix}* introuvable"));
         std::fs::copy(&file, old_migrations.join(file.file_name().unwrap())).unwrap();
     }
-
-    // Base au schéma 0020, avec un client existant.
     let options = sqlx::sqlite::SqliteConnectOptions::new()
         .filename(&path)
-        .create_if_missing(true);
+        .create_if_missing(true)
+        .foreign_keys(true);
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
         .max_connections(1)
         .connect_with(options)
@@ -463,6 +463,16 @@ async fn migration_0020_vers_0021_ajoute_les_appareils_sans_perdre_les_clients()
         .run(&pool)
         .await
         .unwrap();
+    pool
+}
+
+#[tokio::test]
+async fn migration_0020_vers_0021_ajoute_les_appareils_sans_perdre_les_clients() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("livechat.db");
+
+    // Base au schéma 0020, avec un client existant.
+    let pool = pool_at_version(&dir, 20).await;
     sqlx::query(
         "INSERT INTO overlay_clients ( \
             id, guild_id, label, token_hash, session_mode, default_author_name, \
@@ -535,6 +545,256 @@ async fn migration_0020_vers_0021_ajoute_les_appareils_sans_perdre_les_clients()
         .await
         .unwrap();
     assert_eq!(remaining, 0, "la cascade doit supprimer les appareils");
+
+    let violations = sqlx::query("PRAGMA foreign_key_check")
+        .fetch_all(db.pool())
+        .await
+        .unwrap();
+    assert!(violations.is_empty(), "PRAGMA foreign_key_check non vide");
+}
+
+/// Columns copied by migration 0029, in a stable order for comparisons.
+const MEDIA_ASSET_COLUMNS: &str = "id, source_hash, source_url, kind, mime, duration_sec, \
+    width, height, is_vertical, storage_path, size_bytes, status, error, last_accessed_at, \
+    expires_at, created_at, cover_asset_id, source_title, duration_cs";
+
+/// Every `media_assets` row rendered as text, ordered by id.
+async fn media_asset_rows(pool: &sqlx::SqlitePool) -> Vec<String> {
+    sqlx::query_scalar(&format!(
+        "SELECT json_array({MEDIA_ASSET_COLUMNS}) FROM media_assets ORDER BY id"
+    ))
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn migration_0029_accepte_les_lives_sans_perdre_le_board_ni_la_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("livechat.db");
+
+    // Base au schéma 0028 : une vidéo avec sa pochette (auto-référence), un
+    // élément de board avec image, une entrée de file qui joue la vidéo.
+    let pool = pool_at_version(&dir, 28).await;
+    for (id, kind, cover, title, duration_cs) in [
+        ("cover-0027", "IMAGE", None, None, None),
+        (
+            "video-0027",
+            "VIDEO",
+            Some("cover-0027"),
+            Some("Clip"),
+            Some(640),
+        ),
+        ("audio-0027", "AUDIO", None, None, Some(1_234)),
+    ] {
+        sqlx::query(
+            "INSERT INTO media_assets ( \
+                id, source_hash, source_url, kind, mime, duration_sec, width, height, \
+                is_vertical, storage_path, size_bytes, status, error, last_accessed_at, \
+                expires_at, created_at, cover_asset_id, source_title, duration_cs \
+             ) VALUES (?, 'hash-' || ?, 'https://example.test/' || ?, ?, 'video/mp4', 7, \
+                1280, 720, 0, 'media/' || ?, 2048, 'READY', NULL, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id)
+        .bind(id)
+        .bind(id)
+        .bind(kind)
+        .bind(id)
+        .bind(common::NOW_MS)
+        .bind(common::NOW_MS + 3_600_000)
+        .bind(common::NOW_MS)
+        .bind(cover)
+        .bind(title)
+        .bind(duration_cs)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO media_board_items ( \
+            id, guild_id, media_asset_id, title, created_at, artwork_asset_id, \
+            artwork_on_overlay, display_duration_sec, display_scale_percent, start_offset_cs \
+         ) VALUES ('item-0027', '123456789012345678', 'video-0027', 'Mon clip', ?, \
+            'cover-0027', 1, 12, 150, 250)",
+    )
+    .bind(common::NOW_MS)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO playback_jobs ( \
+            id, guild_id, media_asset_id, duration_sec, submission_date, execution_date, \
+            scheduled_at, duration_cs \
+         ) VALUES ('job-0027', '123456789012345678', 'audio-0027', 13, ?, ?, ?, 1234)",
+    )
+    .bind(common::NOW_MS)
+    .bind(common::NOW_MS)
+    .bind(common::NOW_MS)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let assets_before = media_asset_rows(&pool).await;
+    assert_eq!(assets_before.len(), 3);
+    // This connection stays open across the migration with the old schema
+    // cached: it must see the relaxed CHECK afterwards (schema cookie bump).
+    let stale_connection = pool;
+
+    // Ouvre la même base avec les migrations embarquées : seule 0029 manque.
+    let db = Db::open(&path, &DbConfig::default()).await.unwrap();
+
+    assert_eq!(
+        media_asset_rows(db.pool()).await,
+        assets_before,
+        "chaque média garde ses valeurs, pochette comprise"
+    );
+    let item: (
+        String,
+        Option<String>,
+        i64,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+    ) = sqlx::query_as(
+        "SELECT media_asset_id, artwork_asset_id, artwork_on_overlay, \
+                    display_duration_sec, display_scale_percent, start_offset_cs \
+             FROM media_board_items WHERE id = 'item-0027'",
+    )
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        item,
+        (
+            "video-0027".to_owned(),
+            Some("cover-0027".to_owned()),
+            1,
+            Some(12),
+            Some(150),
+            Some(250)
+        ),
+        "l'élément du board survit à la migration de media_assets"
+    );
+    let job_media: Option<String> =
+        sqlx::query_scalar("SELECT media_asset_id FROM playback_jobs WHERE id = 'job-0027'")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(job_media.as_deref(), Some("audio-0027"));
+
+    let integrity: String = sqlx::query_scalar("PRAGMA integrity_check")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(integrity, "ok");
+    let guard_left: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_temp_schema WHERE name = 'migration_0029_guard'",
+    )
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(guard_left, 0, "la table de garde est supprimée");
+    let strict: i64 =
+        sqlx::query_scalar("SELECT \"strict\" FROM pragma_table_list WHERE name = 'media_assets'")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(strict, 1, "media_assets reste STRICT");
+    for index in [
+        "idx_media_assets_expires_at",
+        "idx_media_assets_status",
+        "idx_media_assets_cover_asset",
+        "idx_media_assets_kind",
+    ] {
+        let found: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pragma_index_list('media_assets') WHERE name = ?",
+        )
+        .bind(index)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(found, 1, "index {index} présent");
+    }
+    for child in ["media_board_items", "playback_jobs", "media_assets"] {
+        let parents: Vec<String> = sqlx::query_scalar(&format!(
+            "SELECT DISTINCT \"table\" FROM pragma_foreign_key_list('{child}') \
+             WHERE \"from\" IN ('media_asset_id', 'artwork_asset_id', 'cover_asset_id')"
+        ))
+        .fetch_all(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(parents, ["media_assets"], "clés de {child}");
+    }
+    let writable_schema: i64 = sqlx::query_scalar("PRAGMA writable_schema")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(writable_schema, 0, "writable_schema est refermé");
+
+    // Un live est accepté, un genre inconnu et un statut inconnu refusés.
+    let insert_live = |kind: &'static str, status: Option<&'static str>| {
+        sqlx::query(
+            "INSERT INTO media_assets ( \
+                id, source_hash, source_url, kind, mime, storage_path, size_bytes, status, \
+                last_accessed_at, expires_at, created_at, live_status, live_checked_at \
+             ) VALUES (lower(hex(randomblob(8))), lower(hex(randomblob(8))), \
+                'https://www.twitch.tv/streamer', ?, 'video/mp4', '', 0, 'READY', ?, ?, ?, ?, ?)",
+        )
+        .bind(kind)
+        .bind(common::NOW_MS)
+        .bind(common::NOW_MS)
+        .bind(common::NOW_MS)
+        .bind(status)
+        .bind(common::NOW_MS)
+    };
+    insert_live("LIVE", Some("ONLINE"))
+        .execute(db.pool())
+        .await
+        .expect("un live en ligne est accepté");
+    insert_live("LIVE", Some("OFFLINE"))
+        .execute(db.pool())
+        .await
+        .expect("un live hors ligne est accepté");
+    insert_live("LIVE", None)
+        .execute(&stale_connection)
+        .await
+        .expect("une connexion ouverte avant la migration voit le CHECK élargi");
+    stale_connection.close().await;
+    assert!(insert_live("GIF", None).execute(db.pool()).await.is_err());
+    assert!(insert_live("LIVE", Some("PAUSED"))
+        .execute(db.pool())
+        .await
+        .is_err());
+
+    // Les actions des clés étrangères vers la nouvelle table fonctionnent.
+    sqlx::query("DELETE FROM media_assets WHERE id = 'cover-0027'")
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let cover: Option<String> =
+        sqlx::query_scalar("SELECT cover_asset_id FROM media_assets WHERE id = 'video-0027'")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(cover, None, "ON DELETE SET NULL de la pochette");
+    sqlx::query("DELETE FROM media_assets WHERE id = 'video-0027'")
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let items: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM media_board_items")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(items, 0, "ON DELETE CASCADE du board");
+    sqlx::query("DELETE FROM media_assets WHERE id = 'audio-0027'")
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let job_media: Option<String> =
+        sqlx::query_scalar("SELECT media_asset_id FROM playback_jobs WHERE id = 'job-0027'")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(job_media, None, "ON DELETE SET NULL de la file");
 
     let violations = sqlx::query("PRAGMA foreign_key_check")
         .fetch_all(db.pool())

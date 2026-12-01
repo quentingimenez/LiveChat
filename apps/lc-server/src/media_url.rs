@@ -22,8 +22,8 @@ use sha2::Sha256;
 use subtle::ConstantTimeEq;
 
 pub use lc_protocol::{
-    media_signature_input, media_url_ttl_sec, MEDIA_URL_EXPIRY_MARGIN_SEC, MEDIA_URL_TTL_MAX_SEC,
-    MEDIA_URL_TTL_SEC,
+    media_signature_input, media_url_ttl_sec, LIVE_URL_TTL_MAX_SEC, MEDIA_URL_EXPIRY_MARGIN_SEC,
+    MEDIA_URL_TTL_MAX_SEC, MEDIA_URL_TTL_SEC,
 };
 
 type HmacSha256 = Hmac<Sha256>;
@@ -50,6 +50,11 @@ pub fn board_url_expiry(now_sec: u64) -> u64 {
 /// (`/overlay/media/{assetId}`) ne vérifie jamais sur la route du board, et
 /// inversement.
 const BOARD_SIGNATURE_PREFIX: &str = "board:";
+
+/// Prefix of the signed key of a live relay (`live:{jobId}`): a live URL is
+/// bound to the job that plays it, and never verifies as a media or board
+/// URL.
+const LIVE_SIGNATURE_PREFIX: &str = "live:";
 
 /// Erreur de signature : secret HMAC inutilisable.
 ///
@@ -159,6 +164,54 @@ pub fn sign_board_url(
         exp_sec,
         signature
     ))
+}
+
+/// Signed key of a live relay (`live:{jobId}`).
+#[must_use]
+pub fn live_signature_key(job_id: &str) -> String {
+    format!("{LIVE_SIGNATURE_PREFIX}{job_id}")
+}
+
+/// Builds the absolute URL of a live relay, signed for a client.
+///
+/// ```text
+/// {apiUrl}/overlay/live/{jobId}?clientId={clientId}&exp={exp}&sig={hex}
+/// ```
+pub fn sign_live_url(
+    secret: &[u8],
+    api_url: &str,
+    job_id: &str,
+    client_id: &str,
+    exp_sec: u64,
+) -> Result<String, MediaUrlError> {
+    let signature = sign(secret, &live_signature_key(job_id), client_id, exp_sec)?;
+    Ok(format!(
+        "{}/overlay/live/{job_id}?clientId={client_id}&exp={exp_sec}&sig={signature}",
+        api_url.trim_end_matches('/'),
+    ))
+}
+
+/// Verifies in constant time the signature of a live relay URL.
+pub fn verify_live(
+    secret: &[u8],
+    job_id: &str,
+    client_id: &str,
+    exp_sec: u64,
+    signature_hex: &str,
+) -> bool {
+    verify(
+        secret,
+        &live_signature_key(job_id),
+        client_id,
+        exp_sec,
+        signature_hex,
+    )
+}
+
+/// Like [`is_expiry_within_max`] for a live URL, which lasts as long as the
+/// live may play ([`LIVE_URL_TTL_MAX_SEC`]).
+pub fn is_live_expiry_within_max(exp_sec: u64, now_sec: u64) -> bool {
+    exp_sec <= now_sec.saturating_add(LIVE_URL_TTL_MAX_SEC)
 }
 
 /// Vérifie que l'expiration fournie reste dans la politique serveur.
@@ -271,6 +324,38 @@ mod tests {
             &playback
         ));
         assert_eq!(board_signature_key(ASSET), format!("board:{ASSET}"));
+    }
+
+    #[test]
+    fn live_url_uses_the_live_signature_namespace() {
+        let job = "0b1c2d3e-4f50-4a61-8b72-c3d4e5f60718";
+        let url = sign_live_url(SECRET, "https://api.example.test/", job, CLIENT, EXP)
+            .expect("URL de direct signée");
+        assert!(url.starts_with(&format!(
+            "https://api.example.test/overlay/live/{job}?clientId={CLIENT}&exp={EXP}&sig="
+        )));
+        let signature = url.rsplit("sig=").next().expect("signature");
+        assert!(verify_live(SECRET, job, CLIENT, EXP, signature));
+        assert!(!verify_live(SECRET, job, CLIENT, EXP + 1, signature));
+        assert!(!verify_live(SECRET, ASSET, CLIENT, EXP, signature));
+        // Neither a media nor a board URL of the same id verifies as a live.
+        assert!(!verify(SECRET, job, CLIENT, EXP, signature));
+        assert!(!verify_board(SECRET, job, CLIENT, EXP, signature));
+        let playback = sign(SECRET, job, CLIENT, EXP).expect("signature lecture");
+        assert!(!verify_live(SECRET, job, CLIENT, EXP, &playback));
+        assert_eq!(live_signature_key(job), format!("live:{job}"));
+    }
+
+    #[test]
+    fn a_live_url_may_last_as_long_as_the_longest_live() {
+        let now = 1_700_000_000;
+        assert!(is_live_expiry_within_max(now + LIVE_URL_TTL_MAX_SEC, now));
+        assert!(!is_live_expiry_within_max(
+            now + LIVE_URL_TTL_MAX_SEC + 1,
+            now
+        ));
+        assert!(!is_live_expiry_within_max(u64::MAX, now));
+        assert!(!is_expiry_within_max(now + LIVE_URL_TTL_MAX_SEC, now));
     }
 
     #[test]

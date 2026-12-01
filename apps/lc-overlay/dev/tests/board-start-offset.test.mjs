@@ -29,7 +29,8 @@ test('the board detail receives the player so the field can follow it', () => {
 });
 
 test('the offset row only exists for an editable audio or video, on one compact line', () => {
-  assert.match(board, /if \(!isImage && item\.canEdit\) \{\s*fact\('Départ', startOffsetField\(\)\);\s*\}/);
+  // A live is joined where its stream is: it never gets a start.
+  assert.match(board, /if \(!isImage && !isLive\(item\) && item\.canEdit\) \{\s*fact\('Départ', startOffsetField\(\)\);\s*\}/);
   assert.match(board, /function startOffsetField\(\) \{/);
   assert.match(detailCss, /\.hp-page-facts \.hp-offset \{[\s\S]*?flex-wrap: nowrap;/);
   assert.match(detailCss, /\.hp-page-facts \.hp-offset \.start-offset \{[\s\S]*?width: 64px;/);

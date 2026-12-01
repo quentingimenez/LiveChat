@@ -121,6 +121,8 @@ pub fn message_for(code: &str) -> Option<&'static str> {
         "media_url_expired" => "Le lien du média a expiré.",
         "media_not_found" => "Média introuvable.",
         "media_not_found_on_disk" => "Le fichier du média est introuvable sur le serveur.",
+        "live_not_playing" => "Ce direct n'est plus en cours de lecture.",
+        "live_unavailable" => "Le flux du direct n'est pas disponible pour le moment.",
         "text_too_long" => "Le texte est trop long.",
         "speech_failed" => "La synthèse vocale a échoué.",
         "too_many_ingestions" => "Trop d'ingestions simultanées. Réessayez dans un instant.",
@@ -460,6 +462,8 @@ mod tests {
             "unauthorized",
             "overlay_client_not_found",
             "ingest_token_expired",
+            "live_not_playing",
+            "live_unavailable",
         ] {
             let message = message_for(code).unwrap_or_else(|| panic!("message absent pour {code}"));
             assert!(!message.trim().is_empty(), "{code}");

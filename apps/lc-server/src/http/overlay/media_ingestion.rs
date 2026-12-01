@@ -23,15 +23,17 @@ use lc_domain::entities::{MediaAsset, PlaybackJob};
 use lc_domain::enums::JobSource;
 use lc_domain::{MediaAssetId, MediaBoardItemId, MediaKind};
 use lc_media::edit::EditRecipe;
+use lc_media::error::{MediaError, MediaErrorCode};
 use lc_protocol::{
     BoardChange, BoardChangedPayload, MediaIngestionError, MediaIngestionPayload, ServerMessage,
     MAX_MEDIA_TEXT_CHARS,
 };
 
 use crate::app::AppState;
+use crate::media::assets;
 use crate::media::hook;
 use crate::media::jobs::{self, JobSpec};
-use crate::media::progressive::ProgressiveStart;
+use crate::media::progressive::{ProgressiveStart, ProgressiveWaiter};
 use crate::media::service::MediaService;
 
 use super::auth::AuthedOverlayClient;
@@ -193,6 +195,9 @@ async fn run_ingestion(
     // Une source qui ne s'y prête pas retombe silencieusement sur l'ingestion
     // complète.
     let mut progressive_asset: Option<MediaAssetId> = None;
+    // Seul le `start` qui a ouvert le flux doit lancer sa tâche de fin : un
+    // second ajout rejoint le même flux et se contente d'y accrocher son item.
+    let mut progressive_owned = false;
     let ingested = match input {
         IngestionInput::Link { url, force_refresh } => {
             let streamable = !force_refresh
@@ -205,6 +210,11 @@ async fn run_ingestion(
                 {
                     Ok(ProgressiveStart::Cached(asset)) => Ok(asset),
                     Ok(ProgressiveStart::Streaming { asset, .. }) => {
+                        progressive_asset = Some(asset.id);
+                        progressive_owned = true;
+                        Ok(asset)
+                    }
+                    Ok(ProgressiveStart::Joined { asset }) => {
                         progressive_asset = Some(asset.id);
                         Ok(asset)
                     }
@@ -355,10 +365,28 @@ async fn run_ingestion(
     // normalisation complète suit et mettra l'asset `READY`.
     if let Some(asset_id) = progressive_asset {
         if dispatch_ok {
-            spawn_progressive_finish(state.clone(), asset_id, progressive_item);
-        } else {
-            // Rien n'a pu être créé : le flux ne sert plus à personne.
-            state.progressive.close(&asset_id).await;
+            // Chaque item créé (y compris sur un flux déjà ouvert par un autre
+            // ajout) rejoint les waiters avant le lancement de la fin.
+            let registered = state
+                .progressive
+                .register_waiter(&asset_id, auth.guild_id(), progressive_item)
+                .await;
+            if progressive_owned {
+                if registered {
+                    spawn_progressive_finish(state.clone(), asset_id);
+                } else {
+                    settle_without_stream(&state, auth.guild_id(), asset_id, progressive_item)
+                        .await;
+                }
+            } else if !registered {
+                // Le flux a fini entre le `start` et l'item : son statut dit
+                // s'il faut rafraîchir la carte ou la retirer.
+                settle_without_stream(&state, auth.guild_id(), asset_id, progressive_item).await;
+            }
+        } else if progressive_owned {
+            // Rien n'a pu être créé par le propriétaire du flux : les items
+            // joints n'ont plus de média non plus.
+            abandon_progressive(&state, asset_id).await;
         }
     }
     // Ce que protège ce log : la latence perçue est celle de la requête
@@ -552,40 +580,48 @@ fn finish_failure(
 /// Termine un flux progressif hors de la requête d'ajout.
 ///
 /// La normalisation complète du média (loudnorm comprise) prend le relais
-/// pendant que l'overlay lit déjà : à la fin l'asset passe `READY` et la guilde
-/// reçoit `board.changed` (vignette et cache) ; en cas d'échec l'item créé est
-/// retiré pour ne pas laisser une carte morte.
+/// pendant que l'overlay lit déjà : à la fin l'asset passe `READY`, chaque item
+/// qui attendait ce flux reçoit `board.changed updated` (vignette et cache) ;
+/// en cas d'échec l'asset passe `FAILED` et les items sont retirés pour ne pas
+/// laisser une carte morte.
 ///
-/// Le flux reste dans le registre pendant toute la normalisation : la route
-/// média continue de servir le spool, et l'entrée n'est retirée qu'une fois
-/// l'asset `READY` (ou l'échec acté) — sinon l'asset `PROCESSING` serait
-/// injouable pendant les dizaines de secondes du loudnorm.
-fn spawn_progressive_finish(
-    state: AppState,
-    asset_id: MediaAssetId,
-    item: Option<MediaBoardItemId>,
-) {
+/// Le flux reste dans le registre pendant la normalisation *et* après elle :
+/// la route média continue de servir exactement les mêmes octets du spool tant
+/// qu'un lecteur le tient, puis attend le délai d'inactivité avant de retirer
+/// l'entrée (voir
+/// [`retire_when_idle`](crate::media::progressive::ProgressiveRegistry::retire_when_idle)).
+fn spawn_progressive_finish(state: AppState, asset_id: MediaAssetId) {
     tokio::spawn(async move {
         let Some(source) = state.progressive.source(&asset_id).await else {
             return;
         };
-        let Some(guild_id) = state.progressive.guild_of(&asset_id).await else {
-            state.progressive.close(&asset_id).await;
-            return;
-        };
         let spool = source.spool_path().to_path_buf();
         let content_type = source.head().content_type.clone();
-        if let Err(error) = source.finish().await {
+        let finished = source.finish().await;
+        // Le clone du registre doit être le dernier avant l'attente de retrait :
+        // sans ce drop, `retire_when_idle` ne verrait jamais `strong_count == 1`.
+        drop(source);
+
+        if let Err(error) = finished {
             tracing::warn!(error = %error, asset_id = %asset_id, "flux progressif interrompu");
-            fail_progressive_item(&state, &guild_id, item).await;
-            state.progressive.close(&asset_id).await;
+            fail_progressive_stream(&state, asset_id, &error).await;
             return;
         }
-        let Ok(service) = MediaService::for_state(&state) else {
-            tracing::warn!(asset_id = %asset_id, "service média indisponible après le flux");
-            fail_progressive_item(&state, &guild_id, item).await;
-            state.progressive.close(&asset_id).await;
-            return;
+        let service = match MediaService::for_state(&state) {
+            Ok(service) => service,
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    asset_id = %asset_id,
+                    "service média indisponible après le flux"
+                );
+                let failure = MediaError::new(
+                    MediaErrorCode::TranscodeFailed,
+                    format!("service média indisponible après le flux : {error}"),
+                );
+                fail_progressive_stream(&state, asset_id, &failure).await;
+                return;
+            }
         };
         match service
             .finish_progressive(asset_id, &spool, Some(content_type.as_str()))
@@ -593,15 +629,18 @@ fn spawn_progressive_finish(
         {
             Ok(asset) => {
                 tracing::info!(asset_id = %asset.id, "ingestion : flux progressif prêt");
-                if let Some(item_id) = item {
-                    state.admin_hub.broadcast_to_guild(
-                        &guild_id,
-                        ServerMessage::BoardChanged(BoardChangedPayload {
-                            change: BoardChange::Updated,
-                            item_id: item_id.to_canonical(),
-                        }),
-                    );
-                }
+                let waiters = state.progressive.finish_waiters(&asset_id).await;
+                notify_progressive_ready(&state, &waiters);
+                // B1 : le spool n'est libéré qu'une fois plus aucun lecteur ne
+                // le tient et que le délai d'inactivité est passé.
+                state
+                    .progressive
+                    .retire_when_idle(
+                        &asset_id,
+                        crate::media::progressive::PROGRESSIVE_DRAIN_IDLE,
+                        crate::media::progressive::PROGRESSIVE_DRAIN_POLL,
+                    )
+                    .await;
             }
             Err(error) => {
                 tracing::warn!(
@@ -609,11 +648,116 @@ fn spawn_progressive_finish(
                     asset_id = %asset_id,
                     "normalisation du flux progressif en échec"
                 );
-                fail_progressive_item(&state, &guild_id, item).await;
+                let failure = error.media_error().cloned().unwrap_or_else(|| {
+                    MediaError::new(MediaErrorCode::TranscodeFailed, error.to_string())
+                });
+                fail_progressive_stream(&state, asset_id, &failure).await;
             }
         }
-        state.progressive.close(&asset_id).await;
     });
+}
+
+/// Signale à chaque guilde l'item devenu lisible après la normalisation.
+fn notify_progressive_ready(state: &AppState, waiters: &[ProgressiveWaiter]) {
+    let mut seen: Vec<(String, String)> = Vec::new();
+    for (guild_id, item) in waiters {
+        let Some(item_id) = item else {
+            // Une lecture unique n'a pas d'item de board à rafraîchir.
+            continue;
+        };
+        let canonical = item_id.to_canonical();
+        let key = (guild_id.as_str().to_owned(), canonical.clone());
+        // Deux ajouts du même média peuvent retomber sur le même item dédupliqué.
+        if seen.contains(&key) {
+            continue;
+        }
+        seen.push(key);
+        state.admin_hub.broadcast_to_guild(
+            guild_id,
+            ServerMessage::BoardChanged(BoardChangedPayload {
+                change: BoardChange::Updated,
+                item_id: canonical,
+            }),
+        );
+    }
+}
+
+/// Acte l'échec d'un flux : asset `FAILED`, items retirés, spool supprimé.
+///
+/// B6 : marquer la ligne `FAILED` avant de fermer évite qu'un job de lecture
+/// déjà envoyé (l'engine accepte `PROCESSING` pendant le flux) ne soit dépêché
+/// vers un média qui n'existe plus.
+async fn fail_progressive_stream(state: &AppState, asset_id: MediaAssetId, error: &MediaError) {
+    mark_progressive_failed(state, asset_id, error).await;
+    let waiters = state.progressive.finish_waiters(&asset_id).await;
+    for (guild_id, item) in waiters {
+        fail_progressive_item(state, &guild_id, item).await;
+    }
+    state.progressive.close(&asset_id).await;
+}
+
+/// Marque l'asset d'un flux en échec, au mieux (le retrait continue ensuite).
+async fn mark_progressive_failed(state: &AppState, asset_id: MediaAssetId, error: &MediaError) {
+    let service = match MediaService::for_state(state) {
+        Ok(service) => service,
+        Err(service_error) => {
+            tracing::warn!(
+                error = %service_error,
+                asset_id = %asset_id,
+                "service média indisponible : asset progressif laissé PROCESSING"
+            );
+            return;
+        }
+    };
+    if let Err(db_error) =
+        assets::mark_failed(service.db(), asset_id, error, state.clock.now()).await
+    {
+        tracing::warn!(
+            error = %db_error,
+            asset_id = %asset_id,
+            "marquage FAILED de l'asset progressif impossible"
+        );
+    }
+}
+
+/// Le flux a disparu avant que son item soit enregistré : applique son statut.
+async fn settle_without_stream(
+    state: &AppState,
+    guild_id: &lc_domain::GuildId,
+    asset_id: MediaAssetId,
+    item: Option<MediaBoardItemId>,
+) {
+    let Some(item_id) = item else {
+        return;
+    };
+    let service = match MediaService::for_state(state) {
+        Ok(service) => service,
+        Err(_) => {
+            fail_progressive_item(state, guild_id, Some(item_id)).await;
+            return;
+        }
+    };
+    match service.db().media_assets().get(asset_id).await {
+        Ok(Some(asset)) if asset.is_ready() => {
+            state.admin_hub.broadcast_to_guild(
+                guild_id,
+                ServerMessage::BoardChanged(BoardChangedPayload {
+                    change: BoardChange::Updated,
+                    item_id: item_id.to_canonical(),
+                }),
+            );
+        }
+        _ => fail_progressive_item(state, guild_id, Some(item_id)).await,
+    }
+}
+
+/// Abandonne un flux dont le propriétaire n'a pas pu créer son item.
+async fn abandon_progressive(state: &AppState, asset_id: MediaAssetId) {
+    let failure = MediaError::new(
+        MediaErrorCode::DownloadFailed,
+        "ajout au board impossible après l'ouverture du flux progressif",
+    );
+    fail_progressive_stream(state, asset_id, &failure).await;
 }
 
 /// Retire de la board l'item d'un flux dont la fin a échoué.

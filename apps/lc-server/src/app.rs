@@ -318,6 +318,18 @@ impl AppState {
         self
     }
 
+    /// Remplace l'ouvreur de flux progressifs (tests sans réseau).
+    #[must_use]
+    pub fn with_progressive_opener(
+        mut self,
+        opener: Arc<dyn crate::media::progressive::ProgressiveOpener>,
+    ) -> Self {
+        self.progressive = Arc::new(crate::media::progressive::ProgressiveRegistry::with_opener(
+            opener,
+        ));
+        self
+    }
+
     /// Remplace le client de départ Discord (Phase 7c ou tests).
     #[must_use]
     pub fn with_discord_leaver(mut self, leaver: Arc<dyn DiscordGuildLeaver>) -> Self {

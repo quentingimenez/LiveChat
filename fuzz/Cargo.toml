@@ -42,6 +42,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "mp4_head"
+path = "fuzz_targets/mp4_head.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "html_parsers"
 path = "fuzz_targets/html_parsers.rs"
 test = false

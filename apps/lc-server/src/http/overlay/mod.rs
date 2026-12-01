@@ -265,6 +265,8 @@ mod media_edit_tests;
 #[cfg(test)]
 mod media_import_tests;
 #[cfg(test)]
+mod media_progressive_tests;
+#[cfg(test)]
 mod media_upload_tests;
 #[cfg(test)]
 mod overlay_audit_tests;

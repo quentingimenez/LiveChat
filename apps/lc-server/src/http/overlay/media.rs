@@ -396,10 +396,9 @@ pub(super) async fn resolve_media_file(
     Ok(canonical)
 }
 
-/// How a browser may keep a served media.
-#[derive(Debug, Clone, Copy)]
 /// Plage `Range` d'une requête de flux progressif.
-enum ProgressiveRange {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ProgressiveRange {
     /// Plage servie en `206`.
     Partial { start: u64, end: u64 },
     /// Plage au-delà de la taille annoncée : `416`.
@@ -445,8 +444,13 @@ fn serve_progressive(
         None => (StatusCode::OK, 0, u64::MAX),
     };
     let known_total = total.is_some();
-    let content_length = (known_total || status == StatusCode::PARTIAL_CONTENT)
-        .then(|| end.saturating_sub(start).saturating_add(1));
+    // Une réponse complète annonce la taille totale ; une réponse partielle
+    // annonce la longueur de la plage demandée.
+    let content_length = if status == StatusCode::PARTIAL_CONTENT {
+        Some(end.saturating_sub(start).saturating_add(1))
+    } else {
+        total
+    };
 
     let mut response = if method == Method::HEAD {
         Response::new(Body::empty())
@@ -504,7 +508,10 @@ fn serve_progressive(
 }
 
 /// Lit une plage `bytes=` d'une requête de flux, sans support multi-plages.
-fn parse_progressive_range(value: &HeaderValue, total: Option<u64>) -> Option<ProgressiveRange> {
+pub(super) fn parse_progressive_range(
+    value: &HeaderValue,
+    total: Option<u64>,
+) -> Option<ProgressiveRange> {
     let total = total?;
     let raw = value.to_str().ok()?.trim();
     let spec = raw.strip_prefix("bytes=")?;
@@ -534,6 +541,8 @@ fn parse_progressive_range(value: &HeaderValue, total: Option<u64>) -> Option<Pr
     Some(ProgressiveRange::Partial { start, end })
 }
 
+/// How a browser may keep a served media.
+#[derive(Debug, Clone, Copy)]
 pub(super) enum MediaCache {
     /// Playback URLs (`/overlay/media/{id}`): never stored.
     NoStore,

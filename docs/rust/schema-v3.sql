@@ -320,3 +320,12 @@ ALTER TABLE guilds ADD COLUMN discord_icon_hash TEXT;
 -- pairing time: existing members are never re-synced from Discord permissions.
 ALTER TABLE pairing_codes ADD COLUMN grants_admin INTEGER NOT NULL
     DEFAULT 0 CHECK (grants_admin IN (0, 1));
+-- Migration 0028 — index keyset de la liste du board média.
+--
+-- La liste pagine désormais par (created_at DESC, id ASC) : l'index composite
+-- (guild_id, created_at DESC, id) couvre le filtre de guilde, l'ordre et le
+-- curseur. L'ancien index (guild_id, created_at) ne servait qu'à cette liste.
+DROP INDEX idx_media_board_items_guild_created;
+
+CREATE INDEX idx_media_board_items_guild_created_id
+    ON media_board_items (guild_id, created_at DESC, id);

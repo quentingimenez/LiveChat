@@ -525,12 +525,22 @@ async fn migration_0005_renomme_la_table_et_conserve_les_elements() {
 
     let new_indexes: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' \
-         AND name IN ('idx_media_board_items_guild_created', 'idx_media_board_items_media_asset')",
+         AND name IN ('idx_media_board_items_guild_created_id', 'idx_media_board_items_media_asset')",
     )
     .fetch_one(db.pool())
     .await
     .unwrap();
-    assert_eq!(new_indexes, 2, "les deux index doivent être recréés");
+    assert_eq!(new_indexes, 2, "les deux index doivent être présents");
+
+    // La migration keyset remplace l'ancien index (guilde, date de création).
+    let old_index: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' \
+         AND name = 'idx_media_board_items_guild_created'",
+    )
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(old_index, 0, "l'ancien index doit être supprimé");
 
     let versions: Vec<i64> =
         sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")

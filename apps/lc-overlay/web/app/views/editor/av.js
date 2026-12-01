@@ -55,11 +55,22 @@ import {
 } from '../../core/editor-helpers.js';
 import { DEFAULT_VOLUME_PERCENT, previewVolume } from '../../core/sound.js';
 import { state } from '../../core/state.js';
+import { notify } from '../../core/toast.js';
 import { defaultAdjust } from './annotations.js';
+import {
+  clampSelectionToRange,
+  clipKeptDuration,
+  clipRangePlaceholders,
+  clipResultDuration,
+  selectionRange,
+} from './clip-range.js';
 import { createCropOverlay } from './crop-overlay.js';
 import { createDisplayPreview } from './display-preview.js';
 import { choices, facts, section, slider, toggle } from './frame.js';
 import { createMiddlePan } from './middle-pan.js';
+import { findClip, findSource } from './montage-model.js';
+import { createMontagePlayback } from './montage-playback.js';
+import { createMontageTimeline } from './montage-timeline.js';
 import { createPreviewFramePump } from './preview-frames.js';
 import { createStageZoom } from './stage-zoom.js';
 import { panelKeys, railGroups, toolHint } from './tools.js';
@@ -122,11 +133,11 @@ async function readPeaks(blob) {
 // overlay, with a live preview of it. `onCover(atSec)` adds "use the frame on
 // screen as the video's thumbnail" (only a video edited on the board has one).
 // Rejects when the media cannot be played.
-export async function createAvEditor({ src, blob, kind, durationHint, artworkUrl, title, frame, onChange, allowDisplayScale = false, displayScalePercent = null, displayZone = null, onCover = null }) {
+export async function createAvEditor({ src, blob, kind, durationHint, artworkUrl, title, frame, onChange, allowDisplayScale = false, displayScalePercent = null, displayZone = null, onCover = null, boardItemId = null }) {
   const isVideo = kind === 'video';
   const media = h(isVideo ? 'video' : 'audio', { src, preload: 'auto', playsinline: true });
   await loadMetadata(media);
-  const duration = Number.isFinite(media.duration) && media.duration > 0 ? media.duration : Number(durationHint) || 0;
+  let duration = Number.isFinite(media.duration) && media.duration > 0 ? media.duration : Number(durationHint) || 0;
   if (!(duration > 0)) {
     throw new Error('unknown duration');
   }
@@ -192,6 +203,9 @@ export async function createAvEditor({ src, blob, kind, durationHint, artworkUrl
     });
   }
   frame.stage.replaceChildren(...(stageZoom ? [stageZoom.node, stageZoom.chip] : [stageContent]));
+  // Shown instead of the picture when no clip is under the playhead.
+  const emptyNote = h('p', { class: 'av-empty', hidden: true });
+  frame.stage.append(emptyNote);
 
   // --- display preview ---
   // The overlay sizes the picture of a video, and the artwork of a sound, the
@@ -474,6 +488,261 @@ export async function createAvEditor({ src, blob, kind, durationHint, artworkUrl
     track,
   );
   frame.timeline.hidden = false;
+
+  // The historical footer is replaced by the layered timeline. The legacy
+  // canvas and track stay detached: the cut tool still works on them.
+  //
+  // What the stage shows is decided by `montage-playback.js` from the model's
+  // playhead alone; this editor only knows how to put one clip on stage
+  // (`showClip`) and which clip its tools are editing (`editedClipId`).
+  let montageTimeline = null;
+  let playback = null;
+  let editedClipId = null;
+  let showToken = 0;
+  // The media summary node, built by `infoPanel` with the panel: a model change
+  // can ask for a refresh before the panel exists.
+  let infoNode = null;
+  // Set once the trim fields exist: a model change that fires while the editor
+  // is still being built must not reach them.
+  let syncClipRange = () => {};
+
+  // The recipe of the state currently displayed, exactly what the server needs
+  // for this clip. The drawing is one PNG of the frame, as for a board edit.
+  function currentRecipe() {
+    if (annotations && edit.output !== 'audio') {
+      return buildRecipe(edit, duration, {
+        width: media.videoWidth,
+        height: media.videoHeight,
+        overlay: annotations.overlay(),
+      });
+    }
+    const recipe = buildRecipe(edit, duration);
+    delete recipe.masks;
+    delete recipe.overlay;
+    delete recipe.adjust;
+    return recipe;
+  }
+
+  // The clip the tools edit, if one is on stage.
+  function displayedClip() {
+    return montageTimeline && editedClipId ? findClip(montageTimeline.model, editedClipId) : null;
+  }
+
+  // Saves the tools' current state on the clip they edit. An untouched clip
+  // keeps `edit: null`, which is what tells the timeline that no montage is
+  // needed. A clip removed meanwhile has nothing left to save. The recipe
+  // goes through the timeline, which applies the model's placement rules:
+  // returns false when the clip would no longer fit, the clip unchanged. An
+  // unchanged recipe is not stored again, so putting another clip on stage
+  // never redraws the lanes under a drag.
+  function saveEditedClip() {
+    const clip = displayedClip();
+    if (!clip) {
+      return true;
+    }
+    const recipe = currentRecipe();
+    const edited = Object.keys(recipe).length > 0 || edit.objects.length > 0;
+    const next = edited ? recipe : null;
+    if (JSON.stringify(next) !== JSON.stringify(clip.edit ?? null) && !montageTimeline.setClipEdit(clip.id, next)) {
+      return false;
+    }
+    clip.editorState = edited ? { edit: structuredClone(edit) } : null;
+    return true;
+  }
+
+  function refuseClipEdit() {
+    notify('Ce clip ne tient plus à sa place avec ce réglage : il chevaucherait le clip suivant ou dépasserait la durée du montage.', true);
+  }
+
+  // Rebuilds the editor state from a stored `edit` recipe when the clip was
+  // edited in another session: the drawing objects cannot be rebuilt from the
+  // flattened PNG, but crop, speed, fades and colour adjustments come back.
+  function editFromRecipe(recipe, sourceDuration) {
+    const base = defaultAvEdit(sourceDuration);
+    if (!recipe) {
+      return base;
+    }
+    if (Array.isArray(recipe.segments) && recipe.segments.length > 0) {
+      base.segments = normalizeSegments(recipe.segments, sourceDuration);
+    }
+    base.speed = Number(recipe.speed) || 1;
+    base.volume = Number(recipe.volume) || 1;
+    base.mute = Boolean(recipe.mute);
+    base.fadeIn = Number(recipe.fadeInSec) || 0;
+    base.fadeOut = Number(recipe.fadeOutSec) || 0;
+    base.reverse = Boolean(recipe.reverse);
+    base.crop = recipe.crop ? { ...recipe.crop } : null;
+    base.rotate = Number(recipe.rotate) || 0;
+    base.flipH = Boolean(recipe.flipH);
+    base.flipV = Boolean(recipe.flipV);
+    base.output = recipe.output || 'same';
+    base.adjust = recipe.adjust ? { ...defaultAdjust(), ...recipe.adjust } : defaultAdjust();
+    return base;
+  }
+
+  function setStageEmpty(empty) {
+    stageContent.classList.toggle('is-empty', empty);
+    emptyNote.hidden = !empty;
+    emptyNote.textContent =
+      montageTimeline.model.clips.length === 0
+        ? 'La timeline est vide : ajoute un média (clic droit sur la timeline).'
+        : 'Aucun clip sous la tête de lecture.';
+  }
+
+  function sameUrl(left, right) {
+    try {
+      return new URL(left, location.href).href === new URL(right, location.href).href;
+    } catch {
+      return left === right;
+    }
+  }
+
+  // Puts `clip` on stage, or nothing. Called by the playback controller only,
+  // whenever the clip under the playhead changes. The tools then edit it.
+  async function showClip(clip) {
+    saveEditedClip();
+    const token = ++showToken;
+    if (!clip) {
+      editedClipId = null;
+      syncClipRange();
+      syncResultLine();
+      setStageEmpty(true);
+      return true;
+    }
+    const source = findSource(montageTimeline.model, clip.source);
+    if (!source) {
+      return false;
+    }
+    try {
+      if (!sameUrl(media.currentSrc || media.src, source.mediaUrl)) {
+        media.src = source.mediaUrl;
+        media.load();
+        await loadMetadata(media);
+      }
+    } catch {
+      if (token === showToken) {
+        editedClipId = null;
+        syncClipRange();
+        syncResultLine();
+        setStageEmpty(true);
+        notify('Impossible de lire ce média.', true);
+      }
+      return false;
+    }
+    if (token !== showToken || destroyed) {
+      return false;
+    }
+    const loaded = Number(media.duration);
+    duration = Number.isFinite(loaded) && loaded > 0 ? loaded : source.durationSec;
+    editedClipId = clip.id;
+    edit = clip.editorState?.edit ? structuredClone(clip.editorState.edit) : editFromRecipe(clip.edit, duration);
+    edit.objects = Array.isArray(edit.objects) ? edit.objects : [];
+    edit.adjust = edit.adjust || defaultAdjust();
+    history = [JSON.stringify(edit)];
+    historyIndex = 0;
+    selection = null;
+    // The clip's own range bounds the cut tool and labels the trim fields.
+    syncClipRange();
+    if (cropMode) {
+      setCropMode(false, true);
+    }
+    setStageEmpty(false);
+    timelineView = defaultTimelineView(duration);
+    layoutVideo();
+    if (annotations) {
+      annotations.sync();
+    }
+    renderPanel();
+    updateCutControls();
+    updateClock();
+    paintTimeline(true);
+    syncInfoNode();
+    syncResultLine();
+    frame.refreshHistory();
+    // The selected clip is the one the tools edit.
+    montageTimeline.markSelected(clip.id);
+    return true;
+  }
+
+  // A pause the controller did not ask for (a media key, the end of the
+  // file) stops the montage playback too.
+  let expectedPause = false;
+  const player = {
+    show: showClip,
+    seek: (seconds) => seek(seconds),
+    play(clip) {
+      ensureGraph();
+      if (graph && graph.context.state === 'suspended') {
+        graph.context.resume().catch(() => {});
+      }
+      media.playbackRate = edit.speed * clip.speed;
+      if (media.paused) {
+        media.play().catch(() => playback.pause());
+      }
+    },
+    pause() {
+      if (!media.paused) {
+        expectedPause = true;
+        media.pause();
+      }
+    },
+    time: () => media.currentTime,
+    isEnded: () => media.ended,
+    keptFrom: (seconds) => nextKeptTime(edit.segments, seconds),
+  };
+
+  montageTimeline = createMontageTimeline({
+    guildId: state.activeGuildId,
+    initialSource: {
+      itemId: boardItemId || `edit:${isVideo ? 'video' : 'audio'}`,
+      title: title || (isVideo ? 'Vidéo' : 'Son'),
+      kind,
+      durationSec: duration,
+      mediaUrl: src,
+    },
+    // The timeline builds its first clip before the controller exists; the
+    // controller syncs once the editor is ready (end of this function).
+    onChange: () => {
+      // A trim changes the clip on stage without replacing it: its range, its
+      // length and the trim fields follow the model.
+      syncClipRange();
+      syncResultLine();
+      syncInfoNode();
+      if (playback) {
+        void playback.refresh();
+      }
+      onChange();
+    },
+    // Selecting a clip of this editor's kind brings the playhead into it, so
+    // the stage shows, and the tools edit, the clip that was picked. A clip of
+    // the other kind keeps its timeline selection (move, cut, delete still
+    // apply to it), but the stage and the tools do not change: they edit the
+    // displayed media.
+    onSelect: (clip) => {
+      if (!clip) {
+        return;
+      }
+      if (clip.track !== kind) {
+        notify(
+          kind === 'video'
+            ? 'Les outils modifient le clip affiché ; ce clip son se déplace, se coupe ou se supprime sur la frise.'
+            : 'Les outils modifient le son affiché ; ce clip vidéo se déplace, se coupe ou se supprime sur la frise.',
+        );
+        return;
+      }
+      if (playback) {
+        void playback.select(clip.id);
+      }
+    },
+    onSeek: (time) => {
+      if (playback) {
+        void playback.seek(time);
+      }
+    },
+    onTogglePlay: () => togglePlay(),
+  });
+  frame.timeline.replaceChildren(montageTimeline.element);
+  frame.node.classList.add('has-layered-timeline');
 
   // The visible slice of the media. Wheel + Ctrl zooms around the pointer;
   // without zoom it is the whole media, exactly as before.
@@ -771,30 +1040,27 @@ export async function createAvEditor({ src, blob, kind, durationHint, artworkUrl
     }
   }
 
-  function setPlayIcon() {
-    playButton.replaceChildren(icon(media.paused ? 'play' : 'pause'));
+  // Runs on every playback update: the icons only change with the state.
+  let shownPlaying = null;
+  function setPlayIcon(playing) {
+    if (playing === shownPlaying) {
+      return;
+    }
+    shownPlaying = playing;
+    playButton.replaceChildren(icon(playing ? 'pause' : 'play'));
+    montageTimeline.setPlaying(playing);
   }
 
   function togglePlay() {
-    if (!media.paused) {
-      media.pause();
-      return;
-    }
-    ensureGraph();
-    if (graph && graph.context.state === 'suspended') {
-      graph.context.resume().catch(() => {});
-    }
-    const start = nextKeptTime(edit.segments, media.currentTime);
-    if (start === null) {
-      seek(edit.segments.length > 0 ? edit.segments[0][0] : 0);
-    } else if (start > media.currentTime) {
-      seek(start);
-    }
-    media.playbackRate = edit.speed;
-    media.play().catch(() => {});
+    void playback.toggle();
   }
-  media.addEventListener('play', setPlayIcon);
-  media.addEventListener('pause', setPlayIcon);
+  media.addEventListener('pause', () => {
+    if (expectedPause) {
+      expectedPause = false;
+    } else if (playback.isPlaying() && !media.ended) {
+      playback.pause();
+    }
+  });
 
   function updateClock() {
     clock.textContent = `${formatClock(media.currentTime)} / ${formatClock(duration)}`;
@@ -804,15 +1070,7 @@ export async function createAvEditor({ src, blob, kind, durationHint, artworkUrl
     if (destroyed) {
       return;
     }
-    if (!media.paused) {
-      const next = nextKeptTime(edit.segments, media.currentTime);
-      if (next === null) {
-        media.pause();
-        seek(edit.segments.length > 0 ? edit.segments[0][0] : 0);
-      } else if (next > media.currentTime + 0.02) {
-        seek(next);
-      }
-    }
+    void playback.tick();
     // Without `requestVideoFrameCallback` the animation loop redraws the
     // preview while it plays.
     if (isVideo && preview && previewShown && !media.paused && !previewFrames.supported) {
@@ -834,10 +1092,35 @@ export async function createAvEditor({ src, blob, kind, durationHint, artworkUrl
   }
 
   // --- history ---
+  // What the media summary and the result line report: the source range the
+  // clip on stage keeps and the length its edit leaves, or the whole source
+  // when no clip is shown (the editor's behaviour before the montage).
+  function displayedDurations() {
+    const clip = displayedClip();
+    if (!clip) {
+      return { source: duration, result: outputDuration(edit.segments, edit.speed) };
+    }
+    return { source: clipKeptDuration(clip), result: clipResultDuration(clip) };
+  }
+
+  // "Durée : 0:02,6", or the rendered length when the edit changes it. With a
+  // clip, the comparison uses the range it keeps, never the source's length.
+  function syncResultLine() {
+    const summary = displayedDurations();
+    const sourceClock = formatClock(summary.source);
+    const resultClock = formatClock(summary.result);
+    result.textContent =
+      sourceClock === resultClock
+        ? `Durée\u00A0: ${sourceClock}`
+        : `Résultat\u00A0: ${resultClock} (au lieu de ${sourceClock})`;
+  }
+
   function afterChange() {
+    // The tools edit the clip on stage: keep its recipe in sync so the
+    // layered timeline exports the per-clip state.
+    saveEditedClip();
     media.playbackRate = edit.speed;
-    const kept = outputDuration(edit.segments, edit.speed);
-    result.textContent = isWhole(edit.segments, duration) && edit.speed === 1 ? `Durée\u00A0: ${formatClock(duration)}` : `Résultat\u00A0: ${formatClock(kept)} (au lieu de ${formatClock(duration)})`;
+    syncResultLine();
     layoutVideo();
     updateCutControls();
     paintTimeline(true);
@@ -857,6 +1140,13 @@ export async function createAvEditor({ src, blob, kind, durationHint, artworkUrl
     edit.segments = normalizeSegments(edit.segments, duration);
     const saved = JSON.stringify(edit);
     if (saved !== history[historyIndex]) {
+      // A change the montage cannot hold (a slower speed running into the next
+      // clip) is undone at once rather than left for the server to refuse.
+      if (!saveEditedClip()) {
+        refuseClipEdit();
+        restore(historyIndex);
+        return;
+      }
       history = history.slice(0, historyIndex + 1);
       history.push(saved);
       historyIndex = history.length - 1;
@@ -865,8 +1155,16 @@ export async function createAvEditor({ src, blob, kind, durationHint, artworkUrl
   }
 
   function restore(index) {
+    const previous = historyIndex;
     historyIndex = index;
     edit = JSON.parse(history[index]);
+    // Undo and redo obey the same placement rules: a clip moved since may no
+    // longer leave room for the restored length.
+    if (!saveEditedClip()) {
+      refuseClipEdit();
+      historyIndex = previous;
+      edit = JSON.parse(history[previous]);
+    }
     selection = null;
     setCropMode(false, true);
     if (annotations) {
@@ -882,17 +1180,24 @@ export async function createAvEditor({ src, blob, kind, durationHint, artworkUrl
   }
 
   // --- cutting ---
-  const startField = h('input', { class: 'field tl-time', inputmode: 'decimal', 'aria-label': 'Début de la sélection', placeholder: '0:00,0', onChange: () => typedSelection() });
-  const endField = h('input', { class: 'field tl-time', inputmode: 'decimal', 'aria-label': 'Fin de la sélection', placeholder: formatClock(duration), onChange: () => typedSelection() });
+  const startField = h('input', { class: 'field tl-time', inputmode: 'decimal', 'aria-label': 'Début de la sélection', onChange: () => typedSelection() });
+  const endField = h('input', { class: 'field tl-time', inputmode: 'decimal', 'aria-label': 'Fin de la sélection', onChange: () => typedSelection() });
+  // The placeholders follow the clip on stage: its kept range, refreshed when
+  // the clip changes and after a trim. They are not frozen at creation.
+  syncClipRange = () => {
+    const placeholders = clipRangePlaceholders(displayedClip(), duration);
+    startField.placeholder = placeholders.start;
+    endField.placeholder = placeholders.end;
+  };
+  syncClipRange();
   const keepButton = h('button', { class: 'btn is-primary', type: 'button', title: 'Ne garder que la sélection (Entrée)', onClick: () => keepSelection() }, icon('crop'), 'Garder la sélection');
   const cutButton = h('button', { class: 'btn', type: 'button', title: 'Retirer la sélection (Suppr)', onClick: () => cutSelection() }, icon('scissors'), 'Supprimer la sélection');
   const resetCutButton = h('button', { class: 'btn is-quiet', type: 'button', onClick: () => { edit.segments = [[0, duration]]; selection = null; commit(); } }, 'Tout rétablir');
 
   function setSelection(next) {
     if (next) {
-      const start = clamp(Math.min(next[0], next[1]), 0, duration);
-      const end = clamp(Math.max(next[0], next[1]), 0, duration);
-      selection = end - start >= 0.02 ? [start, end] : null;
+      const clamped = clampSelectionToRange(next, selectionRange(displayedClip(), duration));
+      selection = clamped && clamped[1] - clamped[0] >= 0.02 ? clamped : null;
     } else {
       selection = null;
     }
@@ -1240,13 +1545,14 @@ export async function createAvEditor({ src, blob, kind, durationHint, artworkUrl
 
   function mediaFacts() {
     const result = resultPixelSize();
+    const summary = displayedDurations();
     return mediaInfoFacts({
       name: sourceName(),
       mime: blob ? blob.type : '',
       bytes: blob && blob.size > 0 ? blob.size : 0,
       kind: mediaType(),
-      duration,
-      resultDuration: outputDuration(edit.segments, edit.speed),
+      duration: summary.source,
+      resultDuration: summary.result,
       width: isVideo ? media.videoWidth || 0 : 0,
       height: isVideo ? media.videoHeight || 0 : 0,
       resultWidth: result ? result.width : 0,
@@ -1256,8 +1562,6 @@ export async function createAvEditor({ src, blob, kind, durationHint, artworkUrl
       artworkHeight: artwork ? artwork.naturalHeight : 0,
     });
   }
-
-  let infoNode = null;
 
   function syncInfoNode() {
     if (!infoNode) {
@@ -1642,7 +1946,16 @@ export async function createAvEditor({ src, blob, kind, durationHint, artworkUrl
 
   renderPanel();
   afterChange();
-  setPlayIcon();
+  playback = createMontagePlayback({
+    montage: montageTimeline.model,
+    kind,
+    player,
+    onUpdate: ({ playing }) => {
+      montageTimeline.setPlayhead();
+      setPlayIcon(playing);
+    },
+  });
+  void playback.seek(0);
   requestAnimationFrame(tick);
   readPeaks(blob)
     .then((found) => {
@@ -1667,29 +1980,24 @@ export async function createAvEditor({ src, blob, kind, durationHint, artworkUrl
         restore(historyIndex + 1);
       }
     },
-    isDirty: () => history[historyIndex] !== history[0] || displayScale !== initialScale,
+    isDirty: () =>
+      history[historyIndex] !== history[0] ||
+      displayScale !== initialScale ||
+      montageTimeline.isEdited(),
     pixelsDirty: () => history[historyIndex] !== history[0],
     scaleDirty: () => displayScale !== initialScale,
     displayScalePercent: () => displayScaleForStorage(displayScale),
-    recipe: () => {
-      // The drawing goes to the server as masks (fractions of the frame) and
-      // as one PNG of the strokes, shapes, texts and emojis. A sound keeps
-      // none of it: the picture is dropped with the annotations.
-      if (annotations && edit.output !== 'audio') {
-        return buildRecipe(edit, duration, {
-          width: media.videoWidth,
-          height: media.videoHeight,
-          overlay: annotations.overlay(),
-        });
-      }
-      const recipe = buildRecipe(edit, duration);
-      delete recipe.masks;
-      delete recipe.overlay;
-      delete recipe.adjust;
-      return recipe;
-    },
-    problem: () => avEditProblem(edit, duration),
+    recipe: currentRecipe,
+    problem: () =>
+      montageTimeline.model.clips.length === 0
+        ? 'La timeline est vide.'
+        : avEditProblem(edit, duration),
     output: () => edit.output,
+    montageEdited: () => montageTimeline.isEdited(),
+    montagePayload: (options) => montageTimeline.composePayload(options),
+    // Called once the compose request is accepted: the queued job then owns
+    // the temporary uploads, so closing the editor must not delete them.
+    keepSources: () => montageTimeline.keepSources(),
     onKey(event, typing) {
       if (typing) {
         return false;
@@ -1717,8 +2025,18 @@ export async function createAvEditor({ src, blob, kind, durationHint, artworkUrl
         markSelection('end');
         return true;
       }
-      if ((event.key === 'Delete' || event.key === 'Backspace') && selection) {
-        cutSelection();
+      if (event.key === 'Delete' || event.key === 'Backspace') {
+        // A range picked with the cut tool goes first; otherwise the key
+        // removes the selected clip of the timeline.
+        if (selection) {
+          cutSelection();
+        } else {
+          montageTimeline.deleteSelected();
+        }
+        return true;
+      }
+      if (key === 's' && !event.ctrlKey && !event.metaKey && !event.altKey) {
+        montageTimeline.splitAtPlayhead();
         return true;
       }
       if (event.key === 'Enter' && selection && !(event.target instanceof HTMLButtonElement)) {
@@ -1727,7 +2045,7 @@ export async function createAvEditor({ src, blob, kind, durationHint, artworkUrl
       }
       if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
         const step = (event.shiftKey ? 1 : 0.1) * (event.key === 'ArrowLeft' ? -1 : 1);
-        seek(media.currentTime + step);
+        void playback.seek(playback.time() + step);
         return true;
       }
       if (event.key === 'Escape') {
@@ -1745,6 +2063,8 @@ export async function createAvEditor({ src, blob, kind, durationHint, artworkUrl
     },
     destroy() {
       destroyed = true;
+      playback.pause();
+      montageTimeline.destroy();
       resizeObserver.disconnect();
       timelinePan.destroy();
       if (stageZoom) {

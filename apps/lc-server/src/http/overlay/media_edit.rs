@@ -295,7 +295,7 @@ fn parse_request(body: serde_json::Value) -> Result<EditRequest, &'static str> {
 
 /// Display name of the edited file, without extension: the title without
 /// path separators, control characters or `..`.
-fn filename_stem(title: &str) -> String {
+pub(super) fn filename_stem(title: &str) -> String {
     let mut stem: String = title
         .chars()
         .map(|character| {
@@ -325,7 +325,7 @@ fn filename_stem(title: &str) -> String {
 }
 
 /// `400 invalid_payload` with a message.
-fn invalid_payload(message: impl Into<String>) -> Response {
+pub(super) fn invalid_payload(message: impl Into<String>) -> Response {
     ApiError::invalid_payload()
         .with_owned_message(message.into())
         .into_response()

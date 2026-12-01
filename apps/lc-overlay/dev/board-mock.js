@@ -699,6 +699,34 @@
         return ok({ queued: true, jobId: job.id, durationSec: job.durationSec });
       });
     }
+    if (path === '/overlay/media-board/compose' && method === 'POST') {
+      const body = payload.body || {};
+      requests.push({ method, path, body });
+      const clips = Array.isArray(body.recipe && body.recipe.clips) ? body.recipe.clips : [];
+      if (!clips.length) {
+        return { ok: false, status: 400, body: { error: 'invalid_payload', message: 'Le montage ne contient aucun clip.' } };
+      }
+      const firstToken = Array.isArray(body.sources) ? String(body.sources[0] || '') : '';
+      const first = firstToken.startsWith('upload:')
+        ? montageSources.get(firstToken.slice('upload:'.length)) || null
+        : items.find((item) => item.id === firstToken) || null;
+      const duration = clips.reduce(
+        (longest, clip) => Math.max(longest, (Number(clip.startSec) || 0) + ((Number(clip.outSec) || 0) - (Number(clip.inSec) || 0)) / (Number(clip.speed) || 1)),
+        0,
+      );
+      // The client sends no output kind: like the server, a visible clip on
+      // the video track makes a video, anything else an audio.
+      const kind = clips.some((clip) => clip.track === 'video' && !clip.hidden) ? 'video' : 'audio';
+      return acceptIngestion({
+        guildId: payload.guildId,
+        name: 'montage',
+        title: body.title || 'Montage',
+        contentType: kind + '/x',
+        received: first && first.media ? first.media.sizeBytes : 0,
+        mediaUrl: first ? first.mediaUrl : null,
+        durationSec: Math.max(1, Math.ceil(duration)),
+      });
+    }
     if (path === '/overlay/media-board/ingestions' && method === 'GET') {
       return ok({ items: ingestionList(payload.guildId) });
     }
@@ -1287,6 +1315,8 @@
 
   // Local file uploads: chunks are counted, finish answers like the server.
   const uploads = new Map();
+  // Files uploaded only for a montage: never added to `items`.
+  const montageSources = new Map();
   let nextUpload = 1;
   const delay = (ms, value) => new Promise((resolve) => setTimeout(() => resolve(value), ms));
 
@@ -1471,7 +1501,15 @@
     if (name.toLowerCase().includes('big')) {
       return { ok: false, status: 413, body: { error: 'payload_too_large', maxBytes: 2048 * 1024 * 1024 } };
     }
-    return acceptIngestion({ guildId: upload.guildId, name, title: upload.title, message: upload.playOnce ? upload.message : null, contentType: upload.contentType, received: upload.received, replaceItemId: upload.replaceItemId || null, playOnce: Boolean(upload.playOnce), displayDurationSec: duration.value });
+    const mediaUrl = upload.parts && upload.parts.length
+      ? URL.createObjectURL(new Blob(upload.parts, { type: upload.contentType || 'application/octet-stream' }))
+      : null;
+    if (upload.purpose === 'montage') {
+      const sourceId = 'src-' + nextUpload++;
+      montageSources.set(sourceId, { sourceId, guildId: upload.guildId, filename: name, mediaUrl });
+      return { ok: true, status: 201, body: { sourceId } };
+    }
+    return acceptIngestion({ guildId: upload.guildId, name, title: upload.title, message: upload.playOnce ? upload.message : null, contentType: upload.contentType, received: upload.received, mediaUrl, replaceItemId: upload.replaceItemId || null, playOnce: Boolean(upload.playOnce), displayDurationSec: duration.value });
   }
   // The shell sends a fresh copy with every event, never the object the board
   // already holds: the board compares the old and new connection states.
@@ -1607,7 +1645,7 @@
             return delay(100, startCachedUpload(payload));
           }
           const uploadId = 'up-' + nextUpload++;
-          uploads.set(uploadId, Object.assign({ received: 0, chunks: 0 }, payload));
+          uploads.set(uploadId, Object.assign({ received: 0, chunks: 0, parts: [] }, payload));
           return delay(100, { uploadId });
         }
         case 'media_upload_chunk': {
@@ -1617,6 +1655,9 @@
           }
           upload.received += (args && args.byteLength) || 0;
           upload.chunks += 1;
+          if (args instanceof Uint8Array) {
+            upload.parts.push(new Uint8Array(args));
+          }
           return delay(400, null);
         }
         case 'media_upload_finish': {

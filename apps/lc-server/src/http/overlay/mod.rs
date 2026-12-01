@@ -22,6 +22,8 @@
 //! | `POST` | `/overlay/media-board/items/{itemId}/edit` | `Authorization: Bearer` — **writes refused in `invite_read_only`** |
 //! | `POST` | `/overlay/media-board/items/{itemId}/cover` | `Authorization: Bearer` — **writes refused in `invite_read_only`** |
 //! | `POST` | `/overlay/media-board/import` | `Authorization: Bearer` (target) + `X-LiveChat-Source-Token` (source) — **writes refused in `invite_read_only`** |
+//! | `POST` | `/overlay/media-board/compose` | `Authorization: Bearer` — **writes refused in `invite_read_only`** |
+//! | `DELETE` | `/overlay/media-board/montage-sources/{sourceId}` | `Authorization: Bearer` — **writes refused in `invite_read_only`** |
 //! | `GET` | `/overlay/media-board/ingestions` | `Authorization: Bearer` |
 //! | `GET` | `/overlay/media-board/media/{assetId}` | URL signée (`clientId`, `exp`, `sig`) |
 //! | `PATCH` | `/overlay/media-board/items/{itemId}` | `Authorization: Bearer` — **écriture refusée en `invite_read_only`** |
@@ -101,12 +103,13 @@ mod live;
 mod media;
 pub(crate) mod media_board;
 mod media_cache;
+pub(crate) mod media_compose;
 pub(crate) mod media_cover;
 pub(crate) mod media_edit;
 mod media_import;
 mod media_ingestion;
 mod media_upload;
-pub use media_upload::{UploadSessions, MAX_PART_BYTES};
+pub use media_upload::{spawn_upload_cleanup, UploadSessions, MAX_PART_BYTES};
 mod pair;
 mod personal_devices;
 mod profile_discord;
@@ -262,6 +265,8 @@ mod guild_tests;
 #[cfg(test)]
 mod ingestion_tests;
 #[cfg(test)]
+mod media_compose_tests;
+#[cfg(test)]
 mod media_cover_tests;
 #[cfg(test)]
 mod media_edit_tests;
@@ -327,6 +332,15 @@ pub fn router() -> Router<AppState> {
         .route(
             "/overlay/media-board/import",
             post(media_import::import_items),
+        )
+        .route(
+            "/overlay/media-board/compose",
+            post(media_compose::compose_items)
+                .layer(DefaultBodyLimit::max(media_compose::MAX_COMPOSE_BODY_BYTES)),
+        )
+        .route(
+            "/overlay/media-board/montage-sources/{source_id}",
+            axum::routing::delete(media_compose::discard_montage_source),
         )
         .route(
             "/overlay/media-board/ingestions",

@@ -20,6 +20,16 @@
 //!    [`super::media_ingestion`] task and removed when that task ends.
 //! 4. `DELETE /overlay/media-board/uploads/{uploadId}` abandons a session.
 //!
+//! An upload opened with `purpose: "montage"` is not added to the board: its
+//! completion probes the file, answers `201 {sourceId}` instead of
+//! `202 {ingestionId}` and keeps the file in a temporary registry until
+//! `POST /overlay/media-board/compose` consumes it (or
+//! `DELETE .../montage-sources/{sourceId}` discards it). The registry is
+//! guild-scoped, a source is readable once, and unused sources expire after six
+//! hours. A guild may keep at most [`MAX_MONTAGE_SOURCES_PER_GUILD`] sources for
+//! at most four maximal uploads in total; the creation of a montage upload is
+//! refused `429 montage_sources_full` beyond those caps.
+//!
 //! A session belongs to the overlay client that opened it. Parts are streamed
 //! to a temporary file with an incremental SHA-256, so a failed part cannot be
 //! sent again: any part error discards the session and the client starts over.
@@ -30,21 +40,21 @@
 //! is exempt from the global timeout because a part can take longer than the
 //! ordinary request budget on a slow link.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use axum::body::Body;
 use axum::extract::rejection::{JsonRejection, QueryRejection};
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse as _, Response};
 use axum::Json;
 use futures_util::StreamExt as _;
 use lc_domain::rights::{Action, Surface};
-use lc_domain::{GuildId, Permission};
+use lc_domain::{GuildId, MediaKind, Permission};
 use lc_media::error::MediaErrorCode;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -73,12 +83,56 @@ pub const MAX_PART_BYTES: u64 = 90 * 1024 * 1024;
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 /// Open sessions allowed per overlay client.
 pub const MAX_SESSIONS_PER_CLIENT: usize = 8;
+/// Montage sources a guild may keep at once: registered sources plus montage
+/// upload sessions still open.
+pub const MAX_MONTAGE_SOURCES_PER_GUILD: usize = 50;
+/// Bytes of montage sources a guild may keep, as a multiple of the largest
+/// file one upload may declare. Four maximal files (or any mix) fit.
+const MONTAGE_BYTES_PER_UPLOAD: u64 = 4;
+/// Message of a guild whose montage sources reached a cap.
+const MONTAGE_FULL_MESSAGE: &str =
+    "Trop de médias importés pour des montages en cours. Termine ou ferme un montage, puis réessaie.";
+/// Message of a montage upload whose extension can never be a montage clip.
+const MONTAGE_FORMAT_MESSAGE: &str = "Ce format ne peut pas servir dans un montage.";
+/// Message of a completed montage upload without any readable stream.
+const MONTAGE_UNREADABLE_MESSAGE: &str = "Ce fichier n’a ni image ni son lisible.";
 /// Maximum filename length (Unicode scalar values).
 const MAX_FILENAME_CHARS: usize = 255;
 /// Prefix of temporary upload directories.
 const UPLOAD_TEMP_PREFIX: &str = "lc-media-upload-";
 /// Number of attempts to create a unique temporary directory.
 const TEMP_CREATE_ATTEMPTS: usize = 8;
+
+/// Byte cap of the montage sources of one guild: four maximal uploads.
+///
+/// The per-file limit comes from the server configuration, so the cap is
+/// computed from it on each request rather than frozen in a constant.
+#[must_use]
+pub fn max_montage_bytes_per_guild(max_upload_bytes: u64) -> u64 {
+    max_upload_bytes.saturating_mul(MONTAGE_BYTES_PER_UPLOAD)
+}
+
+/// Montage limits applied to one guild.
+#[derive(Clone, Copy, Debug)]
+struct MontageQuota {
+    max_sources: usize,
+    max_bytes: u64,
+}
+
+impl MontageQuota {
+    /// Limits for a server whose largest upload is `max_upload_bytes`.
+    fn for_upload_limit(max_upload_bytes: u64) -> Self {
+        Self {
+            max_sources: MAX_MONTAGE_SOURCES_PER_GUILD,
+            max_bytes: max_montage_bytes_per_guild(max_upload_bytes),
+        }
+    }
+
+    /// Whether one more source of `declared` bytes still fits.
+    fn admits(self, sources: usize, bytes: u64, declared: u64) -> bool {
+        sources < self.max_sources && bytes.saturating_add(declared) <= self.max_bytes
+    }
+}
 
 /// Body of `POST /overlay/media-board/uploads`.
 #[derive(Debug, Default, Deserialize)]
@@ -121,6 +175,10 @@ pub(super) struct CreateUploadBody {
     /// Re-run the pipeline instead of reusing the cached asset.
     #[serde(default)]
     force_refresh: bool,
+    /// `"montage"` : le fichier reste un média temporaire du montage, sans
+    /// item de board. La réponse de `complete` est alors `201 {sourceId}`.
+    #[serde(default)]
+    purpose: Option<String>,
 }
 
 /// Query of `PUT /overlay/media-board/uploads/{uploadId}/parts`.
@@ -134,6 +192,8 @@ pub(super) struct PartQuery {
 /// An upload being received.
 struct UploadSession {
     target: BoardTarget,
+    /// Uploaded only for a montage: completed without a board item.
+    montage_source: bool,
     /// Re-run the pipeline instead of reusing the cached asset.
     force_refresh: bool,
     filename: String,
@@ -155,6 +215,11 @@ struct UploadSession {
 struct SessionSlot {
     guild_id: GuildId,
     client_id: Uuid,
+    /// `true` for an upload that only serves a montage: it counts toward the
+    /// guild's montage quota.
+    montage_source: bool,
+    /// Declared total size, also counted by the guild's montage byte cap.
+    size: u64,
     touched: StdMutex<Instant>,
     session: tokio::sync::Mutex<Option<UploadSession>>,
 }
@@ -218,17 +283,42 @@ impl UploadSessions {
         });
     }
 
-    /// Registers a session; `None` once the client has
-    /// [`MAX_SESSIONS_PER_CLIENT`] open sessions.
-    fn insert(&self, guild_id: GuildId, client_id: Uuid, session: UploadSession) -> Option<Uuid> {
+    /// Registers a session, or reports why it cannot be opened.
+    ///
+    /// A montage session is checked against `montage_quota` under the same
+    /// locks that insert it: two uploads cannot both take the last slot.
+    fn insert(
+        &self,
+        guild_id: GuildId,
+        client_id: Uuid,
+        session: UploadSession,
+        montage_quota: Option<MontageQuota>,
+    ) -> Result<Uuid, SessionInsertError> {
         self.purge_idle(Instant::now());
+        // Lock order: the montage registry, then the session map. The sweep and
+        // a source take use the same order, so checking and inserting cannot
+        // interleave with a completed upload.
+        let registry = montage_quota.map(|_| {
+            montage_sources()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        });
         let mut slots = self.lock();
         let open = slots
             .values()
             .filter(|slot| slot.client_id == client_id)
             .count();
         if open >= MAX_SESSIONS_PER_CLIENT {
-            return None;
+            return Err(SessionInsertError::TooManySessions);
+        }
+        if let (Some(quota), Some(registry)) = (montage_quota, registry.as_ref()) {
+            let (count, bytes) = registered_usage(registry, &guild_id);
+            let (open_count, open_bytes) = open_montage_usage(&slots, &guild_id);
+            let count = count.saturating_add(open_count);
+            let bytes = bytes.saturating_add(open_bytes);
+            if !quota.admits(count, bytes, session.size) {
+                return Err(SessionInsertError::MontageFull);
+            }
         }
         let upload_id = Uuid::new_v4();
         slots.insert(
@@ -236,11 +326,18 @@ impl UploadSessions {
             Arc::new(SessionSlot {
                 guild_id,
                 client_id,
+                montage_source: session.montage_source,
+                size: session.size,
                 touched: StdMutex::new(Instant::now()),
                 session: tokio::sync::Mutex::new(Some(session)),
             }),
         );
-        Some(upload_id)
+        Ok(upload_id)
+    }
+
+    /// Count and declared bytes of this guild's open montage sessions.
+    fn montage_usage(&self, guild_id: &GuildId) -> (usize, u64) {
+        open_montage_usage(&self.lock(), guild_id)
     }
 
     /// The session if it belongs to this client.
@@ -257,6 +354,48 @@ impl UploadSessions {
     fn remove(&self, upload_id: Uuid) {
         self.lock().remove(&upload_id);
     }
+}
+
+/// Why a new upload session could not be opened.
+enum SessionInsertError {
+    /// The client already holds [`MAX_SESSIONS_PER_CLIENT`] open sessions.
+    TooManySessions,
+    /// The guild reached a cap on its montage sources.
+    MontageFull,
+}
+
+/// Count and declared bytes of the open montage sessions of `guild_id`.
+fn open_montage_usage(slots: &HashMap<Uuid, Arc<SessionSlot>>, guild_id: &GuildId) -> (usize, u64) {
+    slots
+        .values()
+        .filter(|slot| slot.montage_source && &slot.guild_id == guild_id)
+        .fold((0, 0), |(count, bytes), slot| {
+            (count + 1, bytes.saturating_add(slot.size))
+        })
+}
+
+/// Whether a montage upload of `declared` bytes still fits this guild.
+///
+/// The authoritative check happens in [`UploadSessions::insert`]; this early
+/// one refuses before a temporary directory is created.
+fn montage_has_room(
+    state: &AppState,
+    guild_id: &GuildId,
+    declared: u64,
+    quota: MontageQuota,
+) -> bool {
+    let (registered_count, registered_bytes) = {
+        let sources = montage_sources()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        registered_usage(&sources, guild_id)
+    };
+    let (open_count, open_bytes) = state.uploads.montage_usage(guild_id);
+    quota.admits(
+        registered_count.saturating_add(open_count),
+        registered_bytes.saturating_add(open_bytes),
+        declared,
+    )
 }
 
 /// Whether this guild may import `source_hash` without sending the bytes.
@@ -343,6 +482,23 @@ pub async fn create_upload(
             return invalid_payload("La description de l’upload est invalide.");
         }
     };
+    let montage_source = match body.purpose.as_deref().map(str::trim) {
+        None | Some("") => false,
+        Some("montage") => true,
+        Some(_) => return invalid_payload("Le paramètre purpose doit valoir « montage »."),
+    };
+    // Un média de montage n'est pas un ajout au board : il reste temporaire et
+    // disparaît avec le rendu. Le droit d'export est vérifié par `compose`.
+    if montage_source && (body.play_once || body.replace_item_id.is_some()) {
+        return invalid_payload("Un média de montage ne peut ni remplacer ni jouer une fois.");
+    }
+    // A montage source stays on disk until the composition reads it: opening
+    // one is already an AddMedia operation, even before `compose` runs.
+    if montage_source {
+        if let Err(response) = require(&state, &auth, Permission::AddMedia) {
+            return response;
+        }
+    }
     // « Jouer une fois » déclenche une lecture au lieu d'ajouter au board :
     // c'est le droit d'un déclenchement manuel (`TriggerPlayback`), pas
     // `AddMedia` (403 comme les autres refus).
@@ -367,6 +523,12 @@ pub async fn create_upload(
         Ok(filename) => filename,
         Err(response) => return response,
     };
+    // A montage source is rendered on a video or audio track: an extension
+    // `montage_kind` does not know could never be used and must be refused
+    // before its bytes are received.
+    if montage_source && montage_kind(&filename).is_none() {
+        return unsupported_montage_format();
+    }
     let size = match body.size {
         Some(0) => return invalid_payload("Le fichier est vide."),
         Some(size) => size,
@@ -390,6 +552,12 @@ pub async fn create_upload(
     let max_size_bytes = service.config().download.max_size_bytes;
     if size > max_size_bytes {
         return payload_too_large(max_size_bytes);
+    }
+    let montage_quota = montage_source.then(|| MontageQuota::for_upload_limit(max_size_bytes));
+    if let Some(quota) = montage_quota {
+        if !montage_has_room(&state, auth.guild_id(), size, quota) {
+            return montage_sources_full();
+        }
     }
     // A play-once never touches the board, so it has nothing to replace.
     let replace_item_id = body
@@ -442,8 +610,10 @@ pub async fn create_upload(
 
     // A file already imported by this guild does not need its bytes again.
     // The ownership table and the board both prove access; a bare global hash
-    // must never be enough (it would leak another guild's private media).
-    if !body.force_refresh {
+    // must never be enough (it would leak another guild's private media). A
+    // montage source never takes that shortcut: it would add the cached media
+    // to the board instead of keeping a temporary source.
+    if !body.force_refresh && !montage_source {
         if let Some(source_hash) = sha256.as_deref() {
             match upload_cache_accessible(&state, db, auth.guild_id(), source_hash).await {
                 Ok(access) if access.cached => {
@@ -496,6 +666,7 @@ pub async fn create_upload(
     };
     let session = UploadSession {
         target,
+        montage_source,
         force_refresh: body.force_refresh,
         filename,
         content_type,
@@ -507,12 +678,18 @@ pub async fn create_upload(
         file,
         temp,
     };
-    let Some(upload_id) =
-        state
-            .uploads
-            .insert(auth.guild_id().clone(), auth.client.id.as_uuid(), session)
-    else {
-        return ApiError::new(StatusCode::TOO_MANY_REQUESTS, "too_many_uploads").into_response();
+    let upload_id = match state.uploads.insert(
+        auth.guild_id().clone(),
+        auth.client.id.as_uuid(),
+        session,
+        montage_quota,
+    ) {
+        Ok(upload_id) => upload_id,
+        Err(SessionInsertError::TooManySessions) => {
+            return ApiError::new(StatusCode::TOO_MANY_REQUESTS, "too_many_uploads")
+                .into_response();
+        }
+        Err(SessionInsertError::MontageFull) => return montage_sources_full(),
     };
     json_response(
         StatusCode::CREATED,
@@ -587,7 +764,7 @@ pub async fn lookup_upload(
 pub async fn put_part(
     State(state): State<AppState>,
     auth: AuthedOverlayClient,
-    Path(upload_id): Path<String>,
+    AxumPath(upload_id): AxumPath<String>,
     query: Result<Query<PartQuery>, QueryRejection>,
     body: Body,
 ) -> Response {
@@ -666,7 +843,7 @@ async fn receive_part(session: &mut UploadSession, body: Body) -> Result<(), Res
 pub async fn complete_upload(
     State(state): State<AppState>,
     auth: AuthedOverlayClient,
-    Path(upload_id): Path<String>,
+    AxumPath(upload_id): AxumPath<String>,
 ) -> Response {
     if let Err(response) = ensure_writable(&auth) {
         return response;
@@ -680,23 +857,65 @@ pub async fn complete_upload(
     let Some(session) = guard.take() else {
         return upload_not_found();
     };
-    state.uploads.remove(upload_id);
     if session.received != session.size {
+        state.uploads.remove(upload_id);
         return invalid_payload("Le fichier n’a pas été reçu en totalité.");
     }
     let UploadSession {
         target,
+        montage_source,
         force_refresh,
         filename,
         content_type,
         title,
         play_text,
+        size,
         hasher,
         file,
         temp,
         ..
     } = session;
     drop(file);
+
+    if montage_source {
+        // The extension only says what the file claims to be: decide the kind
+        // from the real streams, so an audio-only `.mp4` is not put on the
+        // video track and a file without any stream never reaches a render.
+        // The session keeps counting against the guild quota until the source
+        // is registered: a concurrent upload cannot take the slot being freed.
+        let path = temp.file_path();
+        let Some(kind) = probe_montage_kind(&state, &path).await else {
+            tracing::debug!(
+                filename = %filename,
+                "média de montage sans flux lisible refusé"
+            );
+            state.uploads.remove(upload_id);
+            // `temp` is dropped here, deleting the received directory.
+            return invalid_payload(MONTAGE_UNREADABLE_MESSAGE);
+        };
+        let path = temp.keep();
+        let source_id = Uuid::new_v4();
+        montage_sources()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                source_id,
+                MontageSource {
+                    path,
+                    guild_id: auth.guild_id().clone(),
+                    created: Instant::now(),
+                    size,
+                    kind,
+                },
+            );
+        state.uploads.remove(upload_id);
+        return json_response(
+            StatusCode::CREATED,
+            serde_json::json!({ "sourceId": source_id }),
+        );
+    }
+
+    state.uploads.remove(upload_id);
 
     let ingestion_id = match state.ingestions.start(
         auth.guild_id().clone(),
@@ -736,7 +955,7 @@ pub async fn complete_upload(
 pub async fn cancel_upload(
     State(state): State<AppState>,
     auth: AuthedOverlayClient,
-    Path(upload_id): Path<String>,
+    AxumPath(upload_id): AxumPath<String>,
 ) -> Response {
     let Some((upload_id, _slot)) = session_slot(&state, &auth, &upload_id) else {
         return upload_not_found();
@@ -799,6 +1018,46 @@ fn default_title(filename: &str) -> String {
         .to_owned()
 }
 
+/// Kind a montage source may have from its filename extension.
+///
+/// This is the cheap gate of `create_upload`; the real kind is decided by the
+/// probe once the file is on disk.
+fn montage_kind(filename: &str) -> Option<MediaKind> {
+    let extension = Path::new(filename)
+        .extension()
+        .and_then(|extension| extension.to_str())?
+        .to_ascii_lowercase();
+    match extension.as_str() {
+        "mp4" | "mov" | "m4v" | "mkv" | "webm" | "avi" => Some(MediaKind::Video),
+        "mp3" | "wav" | "ogg" | "m4a" | "aac" | "flac" | "opus" => Some(MediaKind::Audio),
+        _ => None,
+    }
+}
+
+/// Kind of a completed montage upload, decided by `ffprobe` on its streams.
+///
+/// A video stream wins over an audio stream (a video with sound is a video); a
+/// lone audio stream is an audio; an embedded cover does not count as a video
+/// stream (`ProbeInfo::has_video` already excludes it). `None` when the file
+/// has neither stream or cannot be probed: the caller refuses it.
+async fn probe_montage_kind(state: &AppState, path: &Path) -> Option<MediaKind> {
+    let config = crate::media::settings::media_config_for_state(state);
+    match lc_media::probe::probe(&config.tools.ffprobe, path, lc_media::probe::PROBE_TIMEOUT).await
+    {
+        Ok(info) if info.has_video => Some(MediaKind::Video),
+        Ok(info) if info.has_audio => Some(MediaKind::Audio),
+        Ok(_) => None,
+        Err(error) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %error,
+                "sonde ffprobe d'un média de montage impossible"
+            );
+            None
+        }
+    }
+}
+
 /// Maps upload ingestion errors for the asynchronous `media.ingestion` report.
 ///
 /// An unsupported type is distinguishable (`UNSUPPORTED_SOURCE`) →
@@ -821,6 +1080,20 @@ fn invalid_payload(message: &'static str) -> Response {
         .into_response()
 }
 
+/// `415 unsupported_media`: the extension can never be used in a montage.
+fn unsupported_montage_format() -> Response {
+    ApiError::new(StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_media")
+        .with_message(MONTAGE_FORMAT_MESSAGE)
+        .into_response()
+}
+
+/// `429 montage_sources_full`: the guild reached a montage-source cap.
+fn montage_sources_full() -> Response {
+    ApiError::new(StatusCode::TOO_MANY_REQUESTS, "montage_sources_full")
+        .with_message(MONTAGE_FULL_MESSAGE)
+        .into_response()
+}
+
 /// `413 payload_too_large` with the server's limit.
 fn payload_too_large(max_bytes: u64) -> Response {
     ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large")
@@ -840,6 +1113,409 @@ fn upload_conflict(code: &'static str, received: Option<u64>) -> Response {
         Some(received) => error.detail("received", received).into_response(),
         None => error.into_response(),
     }
+}
+
+/// A file uploaded only for a montage, kept until the composition reads it.
+#[derive(Clone)]
+pub(super) struct MontageSource {
+    /// Path of the temporary file.
+    path: PathBuf,
+    /// Guild that uploaded it: another guild must never read it.
+    guild_id: GuildId,
+    /// When it was received, for the idle cleanup.
+    created: Instant,
+    /// Declared size, for the guild's byte cap.
+    size: u64,
+    /// Kind decided from the probed streams, used by the composition.
+    kind: MediaKind,
+}
+
+impl MontageSource {
+    /// Directory holding the source file, as protected from the sweep.
+    fn directory(&self) -> Option<PathBuf> {
+        self.path.parent().map(Path::to_path_buf)
+    }
+}
+
+/// Upper bound for a montage source left unused by a crashed editor.
+const MONTAGE_SOURCE_TTL: Duration = Duration::from_secs(6 * 60 * 60);
+/// Delay between two upload-cleanup passes.
+const UPLOAD_CLEANUP_INTERVAL: Duration = Duration::from_secs(60 * 60);
+
+/// Starts the upload cleanup worker: one pass now, then every hour.
+///
+/// The pass expires unused montage sources and sweeps upload directories left
+/// in the system temporary folder by a crash. The returned handle is detached
+/// by the caller: the worker stops with the runtime.
+pub fn spawn_upload_cleanup() -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            // Directory scans and deletions block: off the async workers.
+            let pass = tokio::task::spawn_blocking(|| {
+                let expired = {
+                    let mut sources = montage_sources()
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    expire_montage_sources(&mut sources, Instant::now())
+                };
+                // The registry lock is released: the directories are deleted
+                // without blocking a compose request.
+                for source in expired {
+                    remove_montage_dir(&source.path);
+                }
+                sweep_stale_upload_dirs(&std::env::temp_dir(), SystemTime::now())
+            })
+            .await;
+            match pass {
+                Ok(0) => {}
+                Ok(removed) => tracing::info!(removed, "dossiers d'upload périmés supprimés"),
+                Err(error) => tracing::warn!(%error, "nettoyage des uploads interrompu"),
+            }
+            tokio::time::sleep(UPLOAD_CLEANUP_INTERVAL).await;
+        }
+    })
+}
+
+/// One montage source taken out of the registry by a render.
+///
+/// The source directory stays in the in-use set until this guard is released,
+/// so [`sweep_stale_upload_dirs`] never deletes a file a running render is
+/// still reading. Dropping the guard only releases the protection: the holder
+/// decides whether the source goes back to the registry (failed render) or is
+/// deleted (successful render).
+struct TakenMontageSource {
+    id: Uuid,
+    source: MontageSource,
+    /// `false` once the holder released the directory under the lock.
+    protected: bool,
+}
+
+impl TakenMontageSource {
+    /// Releases the in-use protection; the caller holds the in-use set lock.
+    fn release(&mut self, in_use: &mut HashSet<PathBuf>) {
+        if !self.protected {
+            return;
+        }
+        if let Some(directory) = self.source.directory() {
+            in_use.remove(&directory);
+        }
+        self.protected = false;
+    }
+}
+
+impl Drop for TakenMontageSource {
+    fn drop(&mut self) {
+        if !self.protected {
+            return;
+        }
+        let mut in_use = montage_in_use()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.release(&mut in_use);
+    }
+}
+
+/// Montage sources taken out of the registry by one compose request.
+///
+/// A request refused before its render (unknown item, invalid recipe, too many
+/// ingestions...) gives its sources back on drop: the editor fixes the recipe
+/// and exports again with the same files, and an abandoned source still ends
+/// with the TTL or `DELETE .../montage-sources/{sourceId}`. The guard is handed
+/// to the ingestion task: [`Self::finish`] deletes the files of a successful
+/// render, while any failure drops it and returns the sources to the registry.
+pub(super) struct TempMontageSources(Vec<TakenMontageSource>);
+
+impl TempMontageSources {
+    pub(super) fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    /// Takes the montage source `raw_id` of `guild_id` for this request: its
+    /// path and kind, or `None` when it is unknown, expired, already taken or
+    /// uploaded by another guild.
+    pub(super) fn take(
+        &mut self,
+        raw_id: &str,
+        guild_id: &GuildId,
+    ) -> Option<(PathBuf, MediaKind)> {
+        let taken = take_montage_source(raw_id, guild_id)?;
+        let answer = (taken.source.path.clone(), taken.source.kind);
+        self.0.push(taken);
+        Some(answer)
+    }
+
+    /// The render succeeded: deletes the temporary directories and forgets the
+    /// sources. A failure path must drop the guard instead, which gives the
+    /// sources back to the registry for a retry.
+    pub(super) fn finish(mut self) {
+        for taken in std::mem::take(&mut self.0) {
+            remove_montage_dir(&taken.source.path);
+            // Dropping releases the in-use protection after the deletion.
+            drop(taken);
+        }
+    }
+}
+
+impl Drop for TempMontageSources {
+    fn drop(&mut self) {
+        if self.0.is_empty() {
+            return;
+        }
+        // Both locks are held while the sources go back and lose their in-use
+        // protection: the sweep cannot observe a taken source in neither set.
+        let mut sources = montage_sources()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut in_use = montage_in_use()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for taken in &mut self.0 {
+            sources.insert(taken.id, taken.source.clone());
+            taken.release(&mut in_use);
+        }
+    }
+}
+
+fn montage_sources() -> &'static StdMutex<HashMap<Uuid, MontageSource>> {
+    static SOURCES: OnceLock<StdMutex<HashMap<Uuid, MontageSource>>> = OnceLock::new();
+    SOURCES.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+/// Directories a running render reads: the sweep must leave them alone.
+fn montage_in_use() -> &'static StdMutex<HashSet<PathBuf>> {
+    static IN_USE: OnceLock<StdMutex<HashSet<PathBuf>>> = OnceLock::new();
+    IN_USE.get_or_init(|| StdMutex::new(HashSet::new()))
+}
+
+/// Count and declared bytes of the registered sources of `guild_id`.
+fn registered_usage(sources: &HashMap<Uuid, MontageSource>, guild_id: &GuildId) -> (usize, u64) {
+    sources
+        .values()
+        .filter(|source| &source.guild_id == guild_id)
+        .fold((0, 0), |(count, bytes), source| {
+            (count + 1, bytes.saturating_add(source.size))
+        })
+}
+
+/// `true` once a montage source received at `created` has outlived
+/// [`MONTAGE_SOURCE_TTL`].
+fn is_expired(created: Instant, now: Instant) -> bool {
+    now.duration_since(created) > MONTAGE_SOURCE_TTL
+}
+
+/// Removes every montage source older than [`MONTAGE_SOURCE_TTL`] at `now`.
+///
+/// The expired sources are returned, not deleted: the caller releases the lock
+/// before touching the disk.
+fn expire_montage_sources(
+    sources: &mut HashMap<Uuid, MontageSource>,
+    now: Instant,
+) -> Vec<MontageSource> {
+    let expired: Vec<Uuid> = sources
+        .iter()
+        .filter(|(_, source)| is_expired(source.created, now))
+        .map(|(id, _)| *id)
+        .collect();
+    expired
+        .into_iter()
+        .filter_map(|id| sources.remove(&id))
+        .collect()
+}
+
+/// Takes a montage source uploaded by `guild_id`, if it still exists.
+///
+/// The entry is consumed: a source belongs to a single composition. Expired
+/// entries are removed and their directory deleted before the lookup. The
+/// returned source is protected from the sweep until the guard is dropped.
+fn take_montage_source(raw_id: &str, guild_id: &GuildId) -> Option<TakenMontageSource> {
+    let source_id = raw_id.trim().parse::<Uuid>().ok()?;
+    let (taken, expired) = {
+        let mut sources = montage_sources()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let expired = expire_montage_sources(&mut sources, Instant::now());
+        let taken = match sources.get(&source_id) {
+            Some(source) if source.guild_id == *guild_id => sources.remove(&source_id),
+            _ => None,
+        };
+        if let Some(source) = taken.as_ref() {
+            // Marked before the registry lock is released: the sweep can never
+            // see the entry in neither set.
+            let mut in_use = montage_in_use()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(directory) = source.directory() {
+                in_use.insert(directory);
+            }
+        }
+        (taken, expired)
+    };
+    // The registry lock is released: expired directories are deleted without
+    // blocking another compose request.
+    for source in expired {
+        remove_montage_dir(&source.path);
+    }
+    taken.map(|source| TakenMontageSource {
+        id: source_id,
+        source,
+        protected: true,
+    })
+}
+
+/// Gives up a montage source that will never be rendered (editor closed).
+pub(super) fn discard_montage_source(raw_id: &str, guild_id: &GuildId) -> bool {
+    let Ok(source_id) = raw_id.trim().parse::<Uuid>() else {
+        return false;
+    };
+    let discarded = {
+        let mut sources = montage_sources()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match sources.get(&source_id) {
+            Some(source) if source.guild_id == *guild_id => sources.remove(&source_id),
+            _ => None,
+        }
+    };
+    // The registry lock is released before the blocking deletion.
+    match discarded {
+        Some(source) => {
+            remove_montage_dir(&source.path);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Deletes the temporary file of a montage source once the render is over.
+pub(super) fn remove_montage_dir(path: &std::path::Path) {
+    if let Some(parent) = path.parent() {
+        if let Err(error) = std::fs::remove_dir_all(parent) {
+            if error.kind() != io::ErrorKind::NotFound {
+                tracing::warn!(
+                    path = %parent.display(),
+                    error = %error,
+                    "nettoyage d'un média de montage impossible"
+                );
+            }
+        }
+    }
+}
+
+/// Removes upload directories left in `base` by a crashed process.
+///
+/// Only direct child directories (never symlinks) whose name starts with
+/// [`UPLOAD_TEMP_PREFIX`] are considered. A directory is stale when both it and
+/// its direct files are older than [`MONTAGE_SOURCE_TTL`] at `now`; a live
+/// upload is always younger, a source still registered in [`montage_sources`]
+/// is always kept, and so is a source a running render took out of it
+/// ([`montage_in_use`]). Returns the number of directories removed; a deletion
+/// failure is logged and does not stop the sweep.
+fn sweep_stale_upload_dirs(base: &std::path::Path, now: SystemTime) -> usize {
+    let Some(cutoff) = now.checked_sub(MONTAGE_SOURCE_TTL) else {
+        return 0;
+    };
+    // Owned copies: neither lock is held during the disk scan, which a compose
+    // request would otherwise wait for. Both are taken in the same order as the
+    // other users of the registry.
+    let (registered, in_use): (HashSet<PathBuf>, HashSet<PathBuf>) = {
+        let sources = montage_sources()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let in_use = montage_in_use()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (
+            sources
+                .values()
+                .filter_map(MontageSource::directory)
+                .collect(),
+            in_use.clone(),
+        )
+    };
+    let entries = match std::fs::read_dir(base) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return 0,
+        Err(error) => {
+            tracing::warn!(
+                path = %base.display(),
+                error = %error,
+                "lecture du dossier temporaire d'upload impossible"
+            );
+            return 0;
+        }
+    };
+
+    let mut removed = 0;
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                tracing::warn!(error = %error, "entrée du dossier temporaire illisible");
+                continue;
+            }
+        };
+        let file_type = match entry.file_type() {
+            Ok(file_type) => file_type,
+            Err(error) => {
+                tracing::warn!(
+                    path = %entry.path().display(),
+                    error = %error,
+                    "type d'entrée temporaire illisible"
+                );
+                continue;
+            }
+        };
+        if file_type.is_symlink() || !file_type.is_dir() {
+            continue;
+        }
+        if !entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(UPLOAD_TEMP_PREFIX)
+        {
+            continue;
+        }
+        let path = entry.path();
+        if registered.contains(&path) || in_use.contains(&path) {
+            continue;
+        }
+        let Some(newest) = newest_upload_modification(&path) else {
+            continue;
+        };
+        if newest >= cutoff {
+            continue;
+        }
+        match std::fs::remove_dir_all(&path) {
+            Ok(()) => removed += 1,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %error,
+                    "nettoyage d'un dossier temporaire d'upload impossible"
+                );
+            }
+        }
+    }
+    removed
+}
+
+/// Newest modification time of `directory` itself and its direct files.
+fn newest_upload_modification(directory: &std::path::Path) -> Option<SystemTime> {
+    let mut newest = std::fs::metadata(directory).ok()?.modified().ok()?;
+    let entries = std::fs::read_dir(directory).ok()?;
+    for entry in entries {
+        let entry = entry.ok()?;
+        let file_type = entry.file_type().ok()?;
+        if !file_type.is_file() {
+            continue;
+        }
+        let modified = entry.metadata().ok()?.modified().ok()?;
+        if modified > newest {
+            newest = modified;
+        }
+    }
+    Some(newest)
 }
 
 /// Temporary upload directory, removed on drop.
@@ -873,6 +1549,13 @@ impl UploadTempDir {
     pub(super) fn file_path(&self) -> PathBuf {
         self.path.join("upload.bin")
     }
+
+    /// Gives up the automatic deletion: the caller now owns the directory.
+    pub(super) fn keep(mut self) -> PathBuf {
+        let path = std::mem::take(&mut self.path);
+        std::mem::forget(self);
+        path.join("upload.bin")
+    }
 }
 
 impl Drop for UploadTempDir {
@@ -886,5 +1569,365 @@ impl Drop for UploadTempDir {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use std::time::SystemTime;
+
+    use super::*;
+
+    fn source_for(guild_id: &GuildId) -> (Uuid, PathBuf) {
+        let directory = std::env::temp_dir().join(format!("lc-montage-test-{}", Uuid::new_v4()));
+        assert!(std::fs::create_dir_all(&directory).is_ok());
+        let path = directory.join("upload.bin");
+        assert!(std::fs::write(&path, b"contenu").is_ok());
+        let id = Uuid::new_v4();
+        let mut sources = match montage_sources().lock() {
+            Ok(sources) => sources,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        sources.insert(
+            id,
+            MontageSource {
+                path: path.clone(),
+                guild_id: guild_id.clone(),
+                created: Instant::now(),
+                size: 7,
+                kind: MediaKind::Audio,
+            },
+        );
+        (id, path)
+    }
+
+    #[test]
+    fn a_montage_source_is_readable_once_by_its_guild() {
+        let guild = GuildId::generate();
+        let other_guild = GuildId::generate();
+        let (id, path) = source_for(&guild);
+        let raw = id.to_string();
+
+        assert!(
+            take_montage_source(&raw, &other_guild).is_none(),
+            "une autre guilde ne doit pas lire la source"
+        );
+        let taken = take_montage_source(&raw, &guild);
+        assert!(taken.is_some(), "la source appartient à la guilde");
+        if let Some(taken) = taken {
+            assert_eq!(taken.id, id);
+            assert_eq!(taken.source.path, path);
+            assert_eq!(taken.source.kind, MediaKind::Audio);
+        }
+        assert!(
+            take_montage_source(&raw, &guild).is_none(),
+            "source consommée"
+        );
+        remove_montage_dir(&path);
+    }
+
+    #[test]
+    fn a_refused_request_gives_its_sources_back() {
+        let guild = GuildId::generate();
+        let (id, path) = source_for(&guild);
+        let raw = id.to_string();
+        {
+            let mut request = TempMontageSources::new();
+            assert_eq!(
+                request.take(&raw, &guild),
+                Some((path.clone(), MediaKind::Audio))
+            );
+            assert!(request.take(&raw, &guild).is_none(), "déjà prise");
+        }
+        assert!(path.exists(), "un refus ne supprime pas le fichier");
+        assert!(
+            take_montage_source(&raw, &guild).is_some(),
+            "la source refusée est rendue au registre"
+        );
+        remove_montage_dir(&path);
+    }
+
+    #[test]
+    fn a_successful_render_deletes_its_sources_and_forgets_them() {
+        let guild = GuildId::generate();
+        let (id, path) = source_for(&guild);
+        let raw = id.to_string();
+        let mut render = TempMontageSources::new();
+        assert!(render.take(&raw, &guild).is_some());
+        render.finish();
+        assert!(!path.exists(), "un rendu réussi supprime le fichier");
+        assert!(
+            take_montage_source(&raw, &guild).is_none(),
+            "un rendu réussi ne rend pas la source"
+        );
+    }
+
+    #[test]
+    fn a_taken_source_is_not_swept_while_its_render_runs() {
+        let base = tempfile::TempDir::new().expect("dossier temporaire");
+        let guild = GuildId::generate();
+        let directory = base
+            .path()
+            .join(format!("{UPLOAD_TEMP_PREFIX}{}", Uuid::new_v4()));
+        assert!(std::fs::create_dir_all(&directory).is_ok());
+        let path = directory.join("upload.bin");
+        assert!(std::fs::write(&path, b"taken").is_ok());
+        let id = Uuid::new_v4();
+        {
+            let mut sources = montage_sources()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            sources.insert(
+                id,
+                MontageSource {
+                    path: path.clone(),
+                    guild_id: guild.clone(),
+                    created: Instant::now(),
+                    size: 5,
+                    kind: MediaKind::Audio,
+                },
+            );
+        }
+        let raw = id.to_string();
+        let taken = take_montage_source(&raw, &guild).expect("source prise");
+        let later = SystemTime::now() + MONTAGE_SOURCE_TTL + Duration::from_secs(60);
+
+        assert_eq!(
+            sweep_stale_upload_dirs(base.path(), later),
+            0,
+            "un média lu par un rendu n'est pas balayé"
+        );
+        assert!(path.exists());
+
+        drop(taken);
+        assert_eq!(
+            sweep_stale_upload_dirs(base.path(), later),
+            1,
+            "le média redevient balayable une fois le rendu fini"
+        );
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_montage_source_expires_six_hours_after_its_upload() {
+        let created = Instant::now();
+        let six_hours = Duration::from_secs(6 * 60 * 60);
+        let minute = Duration::from_secs(60);
+        assert!(!is_expired(created, created + six_hours - minute));
+        assert!(!is_expired(created, created + six_hours));
+        assert!(is_expired(created, created + six_hours + minute));
+    }
+
+    #[test]
+    fn expired_montage_sources_are_removed_with_their_directory() {
+        let base = tempfile::TempDir::new().expect("dossier temporaire");
+        let guild = GuildId::generate();
+        let created = Instant::now();
+        let mut sources = HashMap::new();
+
+        let old_dir = base
+            .path()
+            .join(format!("lc-montage-test-{}", Uuid::new_v4()));
+        assert!(std::fs::create_dir_all(&old_dir).is_ok());
+        let old_file = old_dir.join("upload.bin");
+        assert!(std::fs::write(&old_file, b"old").is_ok());
+        let old_id = Uuid::new_v4();
+        sources.insert(
+            old_id,
+            MontageSource {
+                path: old_file.clone(),
+                guild_id: guild.clone(),
+                created,
+                size: 3,
+                kind: MediaKind::Audio,
+            },
+        );
+
+        let young_dir = base
+            .path()
+            .join(format!("lc-montage-test-{}", Uuid::new_v4()));
+        assert!(std::fs::create_dir_all(&young_dir).is_ok());
+        let young_file = young_dir.join("upload.bin");
+        assert!(std::fs::write(&young_file, b"young").is_ok());
+        let young_id = Uuid::new_v4();
+        sources.insert(
+            young_id,
+            MontageSource {
+                path: young_file.clone(),
+                guild_id: guild,
+                created: created + Duration::from_secs(60),
+                size: 5,
+                kind: MediaKind::Audio,
+            },
+        );
+
+        let expired = expire_montage_sources(
+            &mut sources,
+            created + MONTAGE_SOURCE_TTL + Duration::from_secs(60),
+        );
+        for source in &expired {
+            remove_montage_dir(&source.path);
+        }
+
+        assert!(!sources.contains_key(&old_id), "entrée expirée retirée");
+        assert!(!old_file.exists(), "dossier expiré supprimé");
+        assert!(
+            sources.contains_key(&young_id),
+            "une entrée plus jeune reste"
+        );
+        assert!(young_file.exists(), "le fichier plus jeune reste");
+    }
+
+    #[test]
+    fn sweep_removes_only_stale_unregistered_upload_directories() {
+        let base = tempfile::TempDir::new().expect("dossier temporaire");
+        let guild = GuildId::generate();
+
+        let first_upload = base
+            .path()
+            .join(format!("{UPLOAD_TEMP_PREFIX}{}", Uuid::new_v4()));
+        assert!(std::fs::create_dir_all(&first_upload).is_ok());
+        assert!(std::fs::write(first_upload.join("upload.bin"), b"first").is_ok());
+
+        let second_upload = base
+            .path()
+            .join(format!("{UPLOAD_TEMP_PREFIX}{}", Uuid::new_v4()));
+        assert!(std::fs::create_dir_all(&second_upload).is_ok());
+        assert!(std::fs::write(second_upload.join("upload.bin"), b"second").is_ok());
+
+        let unprefixed = base.path().join(format!("other-{}", Uuid::new_v4()));
+        assert!(std::fs::create_dir_all(&unprefixed).is_ok());
+        assert!(std::fs::write(unprefixed.join("upload.bin"), b"other").is_ok());
+
+        let prefixed_file = base
+            .path()
+            .join(format!("{UPLOAD_TEMP_PREFIX}regular-file"));
+        assert!(std::fs::write(&prefixed_file, b"not a directory").is_ok());
+
+        let registered = base.path().join(format!("{UPLOAD_TEMP_PREFIX}registered"));
+        assert!(std::fs::create_dir_all(&registered).is_ok());
+        let registered_file = registered.join("upload.bin");
+        assert!(std::fs::write(&registered_file, b"registered").is_ok());
+        let registered_id = Uuid::new_v4();
+        {
+            let mut sources = montage_sources()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            sources.insert(
+                registered_id,
+                MontageSource {
+                    path: registered_file.clone(),
+                    guild_id: guild,
+                    created: Instant::now(),
+                    size: 10,
+                    kind: MediaKind::Audio,
+                },
+            );
+        }
+
+        assert_eq!(
+            sweep_stale_upload_dirs(base.path(), SystemTime::now()),
+            0,
+            "aucun dossier n'est encore périmé"
+        );
+        assert!(first_upload.exists());
+        assert!(second_upload.exists());
+
+        assert_eq!(
+            sweep_stale_upload_dirs(
+                base.path(),
+                SystemTime::now() + MONTAGE_SOURCE_TTL + Duration::from_secs(60),
+            ),
+            2,
+            "les deux dossiers d'upload non enregistrés sont périmés"
+        );
+        assert!(!first_upload.exists());
+        assert!(!second_upload.exists());
+        assert!(unprefixed.exists(), "un dossier sans préfixe est ignoré");
+        assert!(
+            prefixed_file.exists(),
+            "un fichier préfixé n'est pas un dossier"
+        );
+        assert!(
+            registered_file.exists(),
+            "un dossier enregistré dans le registre est conservé"
+        );
+
+        {
+            let mut sources = montage_sources()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            sources.remove(&registered_id);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_kept_upload_directory_outlives_its_session() {
+        let created = UploadTempDir::create().await;
+        assert!(created.is_ok(), "dossier temporaire");
+        let Ok(temp) = created else { return };
+        assert!(std::fs::write(temp.file_path(), b"contenu").is_ok());
+        let path = temp.keep();
+        assert!(path.ends_with("upload.bin"), "{}", path.display());
+        assert!(path.exists(), "le fichier survit à la session");
+        remove_montage_dir(&path);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_recent_file_keeps_its_upload_directory_alive() {
+        // An upload still being written: its directory was created long ago,
+        // but its file was just touched. The newest of both decides.
+        let base = tempfile::TempDir::new().expect("dossier temporaire");
+        let upload = base
+            .path()
+            .join(format!("{UPLOAD_TEMP_PREFIX}{}", Uuid::new_v4()));
+        assert!(std::fs::create_dir_all(&upload).is_ok());
+        let file = upload.join("upload.bin");
+        assert!(std::fs::write(&file, b"partie").is_ok());
+        let later = SystemTime::now() + MONTAGE_SOURCE_TTL * 2;
+        let opened = std::fs::File::options().write(true).open(&file);
+        assert!(opened.is_ok_and(|handle| handle.set_modified(later).is_ok()));
+
+        let now = SystemTime::now() + MONTAGE_SOURCE_TTL + Duration::from_secs(60);
+        assert_eq!(sweep_stale_upload_dirs(base.path(), now), 0);
+        assert!(file.exists(), "le fichier récent garde son dossier");
+    }
+
+    #[test]
+    fn a_montage_extension_selects_the_candidate_kind() {
+        assert_eq!(montage_kind("clip.MP4"), Some(MediaKind::Video));
+        assert_eq!(montage_kind("voix.mp3"), Some(MediaKind::Audio));
+        assert_eq!(montage_kind("clip.ts"), None);
+        assert_eq!(montage_kind("photo.png"), None);
+        assert_eq!(montage_kind("sans-extension"), None);
+    }
+
+    #[test]
+    fn the_montage_byte_cap_is_four_maximal_uploads() {
+        assert_eq!(max_montage_bytes_per_guild(1024), 4 * 1024);
+        assert_eq!(max_montage_bytes_per_guild(u64::MAX), u64::MAX);
+        let quota = MontageQuota::for_upload_limit(1024);
+        assert!(quota.admits(0, 0, 1024));
+        assert!(quota.admits(0, 3 * 1024, 1024));
+        assert!(!quota.admits(0, 4 * 1024, 1));
+        assert!(quota.admits(MAX_MONTAGE_SOURCES_PER_GUILD - 1, 0, 1));
+        assert!(!quota.admits(MAX_MONTAGE_SOURCES_PER_GUILD, 0, 1));
+    }
+
+    #[test]
+    fn discarding_a_montage_source_deletes_its_file() {
+        let guild = GuildId::generate();
+        let other_guild = GuildId::generate();
+        let (id, path) = source_for(&guild);
+        let raw = id.to_string();
+
+        assert!(!discard_montage_source(&raw, &other_guild));
+        assert!(path.exists(), "une autre guilde ne doit rien supprimer");
+        assert!(discard_montage_source(&raw, &guild));
+        assert!(!path.exists(), "le dossier temporaire est supprimé");
+        assert!(!discard_montage_source(&raw, &guild));
     }
 }

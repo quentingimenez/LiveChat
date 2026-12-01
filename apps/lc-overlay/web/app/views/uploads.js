@@ -160,6 +160,8 @@ export function startLinkRefresh({ guildId, item }) {
 // overlays without adding it to the board. `itemPatch` (board item fields, such
 // as the display scale chosen in the image editor) is applied to the replaced
 // item, or to the copy once it exists.
+// `purpose: 'montage'` keeps the file temporary for a montage: `onResult`
+// receives `{sourceId}` and no board item is created.
 export function startFileUpload({
   guildId,
   file,
@@ -171,6 +173,8 @@ export function startFileUpload({
   itemPatch = null,
   sha256 = null,
   forceRefresh = false,
+  purpose = null,
+  onResult = null,
 }) {
   if (!guildId || !file) {
     return null;
@@ -194,12 +198,15 @@ export function startFileUpload({
     sha256: sha256 || null,
     forceRefresh: Boolean(forceRefresh),
     playOnce: Boolean(playOnce),
+    purpose: purpose || null,
     status: 'waiting',
     error: null,
     uploadId: null,
     ingestionId: null,
     retryable: true,
     cancelled: false,
+    // Called once the item exists, to use the new media in a montage.
+    onResult: typeof onResult === 'function' ? onResult : null,
   };
   state.uploads.push(entry);
   uploadsChanged(entry);
@@ -248,6 +255,70 @@ export function startEditJob({
   uploadsChanged(entry);
   pump();
   return entry;
+}
+
+// Queue entry of a montage render. `submitCompose` builds the same one, already
+// tracked for its ingestion: a failed render must retry with the same body.
+function composeEntry({ guildId, title = '', sources, recipe, mediaKind = 'video' }) {
+  return {
+    id: newId(),
+    guildId,
+    kind: 'compose',
+    label: title || 'Montage',
+    sources,
+    recipe,
+    mediaKind,
+    title: String(title || '').trim(),
+    message: '',
+    itemPatch: null,
+    replaceItemId: null,
+    playOnce: false,
+    status: 'waiting',
+    error: null,
+    uploadId: null,
+    ingestionId: null,
+    retryable: true,
+    cancelled: false,
+  };
+}
+
+// Sends a montage compose request from the editor, before it closes, so a
+// refused recipe leaves the montage editable and the sources alive. On 202 the
+// upload joins the queue already in its `converting` state: the provisional
+// card shows the conversion, and a failed render is retried from the board
+// (the server now keeps the sources of a failed compose).
+export async function submitCompose({ guildId, title = '', sources, recipe, mediaKind = 'video' }) {
+  if (!guildId || !Array.isArray(sources) || sources.length === 0 || !recipe) {
+    return { ok: false, message: 'Le montage est vide.' };
+  }
+  let response;
+  try {
+    response = await invoke('guild_api', {
+      payload: {
+        guildId,
+        method: 'POST',
+        path: '/overlay/media-board/compose',
+        body: {
+          title: String(title || '').trim(),
+          sources,
+          recipe,
+        },
+      },
+    });
+  } catch (error) {
+    return { ok: false, message: rejectionMessage(error) };
+  }
+  if (!response || !response.ok || response.status !== 202) {
+    return { ok: false, message: composeErrorMessage(response) };
+  }
+  const ingestionId = response.body && response.body.ingestionId;
+  if (typeof ingestionId !== 'string' || !ingestionId) {
+    return { ok: false, message: 'Réponse inattendue du serveur.' };
+  }
+  const entry = composeEntry({ guildId, title, sources, recipe, mediaKind });
+  state.uploads.push(entry);
+  markConverting(entry, ingestionId);
+  return { ok: true };
 }
 
 function removeEntry(entry) {
@@ -334,6 +405,15 @@ async function finishIngestion(entry, result) {
   }
   entry.finishing = true;
   const title = uploadTitle(entry);
+  // A montage import listens for the item its file became. The media is
+  // already saved, so a misbehaving callback must not fail the ingestion.
+  if (typeof entry.onResult === 'function' && result.itemId) {
+    try {
+      entry.onResult(result);
+    } catch {
+      // The item exists on the board: nothing else to do here.
+    }
+  }
   // A play-once never joins the board: the job it created is on its way to the
   // overlays, the provisional card goes away with a toast.
   if (entry.playOnce) {
@@ -580,6 +660,8 @@ async function runUpload(entry) {
       await sendLink(entry);
     } else if (entry.kind === 'edit') {
       await sendEdit(entry);
+    } else if (entry.kind === 'compose') {
+      await sendCompose(entry);
     } else {
       await sendFile(entry);
     }
@@ -648,6 +730,46 @@ async function sendEdit(entry) {
   acceptIngestion(entry, response);
 }
 
+// The queue and the editor share the compose failure wording: a 400 carries
+// the server's explanation of the refused recipe.
+function composeErrorMessage(response) {
+  const body = response && response.body;
+  const detail =
+    response && response.status === 400 && body && body.message
+      ? `Montage refusé : ${body.message}`
+      : null;
+  return detail || uploadErrorMessage(response && response.status, body, ERROR_LABELS);
+}
+
+async function sendCompose(entry) {
+  let response;
+  try {
+    response = await invoke('guild_api', {
+      payload: {
+        guildId: entry.guildId,
+        method: 'POST',
+        path: '/overlay/media-board/compose',
+        body: {
+          title: entry.title,
+          sources: entry.sources,
+          recipe: entry.recipe,
+        },
+      },
+    });
+  } catch (error) {
+    fail(entry, rejectionMessage(error));
+    return;
+  }
+  if (!isLive(entry) || entry.cancelled) {
+    return;
+  }
+  if (!response || !response.ok || response.status !== 202) {
+    fail(entry, composeErrorMessage(response));
+    return;
+  }
+  acceptIngestion(entry, response);
+}
+
 async function sendFile(entry) {
   let started;
   try {
@@ -664,6 +786,7 @@ async function sendFile(entry) {
         displayDurationSec: entry.playOnce ? entry.displayDurationSec : null,
         sha256: entry.sha256 || null,
         forceRefresh: Boolean(entry.forceRefresh),
+        purpose: entry.purpose || null,
       },
     });
   } catch (error) {
@@ -749,6 +872,26 @@ async function sendFile(entry) {
     fail(entry, uploadErrorMessage(result && result.status, result && result.body, ERROR_LABELS));
     return;
   }
+  // Un média de montage ne crée pas d’item : la réponse porte `sourceId` et le
+  // callback du monteur le reçoit directement.
+  if (entry.purpose === 'montage') {
+    const sourceId = result.body && result.body.sourceId;
+    if (result.status !== 201 || !sourceId) {
+      fail(entry, uploadErrorMessage(result.status, result.body, ERROR_LABELS));
+      return;
+    }
+    entry.status = 'done';
+    uploadsChanged(entry);
+    if (typeof entry.onResult === 'function') {
+      try {
+        entry.onResult({ sourceId });
+      } catch {
+        // Le média temporaire existe : le monteur décidera de son sort.
+      }
+    }
+    removeEntry(entry);
+    return;
+  }
   if (result.status !== 202) {
     fail(entry, uploadErrorMessage(result.status, result.body, ERROR_LABELS));
     return;
@@ -801,6 +944,9 @@ function uploadKind(entry) {
     return 'link';
   }
   if (entry.kind === 'edit') {
+    return entry.mediaKind;
+  }
+  if (entry.kind === 'compose') {
     return entry.mediaKind;
   }
   const type = (entry.file && entry.file.type) || '';

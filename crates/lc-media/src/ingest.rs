@@ -15,6 +15,7 @@ use tokio::sync::{Mutex, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
 
 use lc_domain::MediaKind;
 
+use crate::compose::{self, ComposePlan, ComposeRecipe, ComposeSource};
 use crate::config::MediaConfig;
 use crate::download::{self, DownloadResult};
 use crate::edit::{self, EditPlan, EditRecipe, EditSource};
@@ -50,6 +51,19 @@ pub struct RenderedEdit {
     pub content_sha256: String,
     /// The plan that was applied.
     pub plan: EditPlan,
+}
+
+/// A montage rendered to a temporary file, removed when this value is dropped.
+#[derive(Debug)]
+pub struct RenderedCompose {
+    /// Temporary directory holding the file.
+    _directory: tempfile::TempDir,
+    /// Path of the rendered file.
+    pub path: PathBuf,
+    /// SHA-256 of the rendered file (lowercase hex).
+    pub content_sha256: String,
+    /// The plan that was applied.
+    pub plan: ComposePlan,
 }
 
 /// Limiteur de concurrence du pipeline d'ingestion.
@@ -481,6 +495,61 @@ impl MediaPipeline {
         }
         let content_sha256 = hash_local_file(&path).await?;
         Ok(RenderedEdit {
+            _directory: directory,
+            path,
+            content_sha256,
+            plan,
+        })
+    }
+
+    /// Renders a montage from stored files to a temporary file.
+    ///
+    /// Every input is probed first: the recipe is validated against real
+    /// durations and streams. An ingestion permit is held while ffmpeg runs and
+    /// released before returning, so the caller can ingest the result.
+    pub async fn render_compose(
+        &self,
+        inputs: &[(PathBuf, MediaKind)],
+        recipe: &ComposeRecipe,
+    ) -> MediaResult<RenderedCompose> {
+        let permit = self.limiter.acquire().await?;
+        let mut sources = Vec::with_capacity(inputs.len());
+        for (path, kind) in inputs {
+            let probed =
+                probe::probe(&self.config.tools.ffprobe, path, probe::PROBE_TIMEOUT).await?;
+            sources.push(ComposeSource {
+                path: path.clone(),
+                kind: *kind,
+                duration_sec: probed.duration_sec.unwrap_or(0.0),
+                width: probed.width,
+                height: probed.height,
+                has_audio: probed.has_audio,
+            });
+        }
+        let plan = recipe
+            .plan(&sources, self.config.video.max_height)
+            .map_err(compose::recipe_error)?;
+        let directory = tempfile::TempDir::new().map_err(|error| {
+            MediaError::from_io(
+                MediaErrorCode::TranscodeFailed,
+                "création du dossier temporaire du montage",
+                &error,
+            )
+        })?;
+        let path = directory
+            .path()
+            .join(format!("montage.{}", plan.output_extension()));
+        compose::apply_compose(&sources, &path, &plan, &self.config).await?;
+        drop(permit);
+        let size_bytes = local_file_size(&path).await?;
+        if size_bytes > self.config.download.max_size_bytes {
+            return Err(MediaError::new(
+                MediaErrorCode::FileTooLarge,
+                "le montage dépasse la taille maximale autorisée",
+            ));
+        }
+        let content_sha256 = hash_local_file(&path).await?;
+        Ok(RenderedCompose {
             _directory: directory,
             path,
             content_sha256,

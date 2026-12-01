@@ -22,7 +22,17 @@ const SITE_SETUP: Record<Site, { url: string; html: string; marker: string }> = 
   },
   youtube: {
     url: 'https://www.youtube.com/shorts/abc',
-    html: '<reel-action-bar-view-model></reel-action-bar-view-model>',
+    // Rail 2026 : chaque action native est un enfant direct de la rail, le son
+    // fermant la marche. Le bouton LiveChat doit s'insérer avant lui.
+    html: [
+      '<reel-action-bar-view-model>',
+      '<like-button-view-model><button aria-label="J’aime"></button></like-button-view-model>',
+      '<button-view-model><button aria-label="Commenter"></button></button-view-model>',
+      '<button-view-model><button aria-label="Partager"></button></button-view-model>',
+      '<button-view-model><button aria-label="Remixer"></button></button-view-model>',
+      '<pivot-button-view-model><button aria-label="Son"></button></pivot-button-view-model>',
+      '</reel-action-bar-view-model>',
+    ].join(''),
     marker: '[data-lce-youtube-button]',
   },
   tiktok: {
@@ -38,6 +48,7 @@ interface LooseWindow {
   setTimeout: (fn: () => void, ms?: number) => number;
   clearTimeout: (id: number) => void;
   requestAnimationFrame: (cb: () => void) => number;
+  cancelAnimationFrame: (id: number) => void;
   MutationObserver: unknown;
   Element: { prototype: { getBoundingClientRect: () => DOMRect } };
   [key: string]: unknown;
@@ -79,14 +90,34 @@ export const loadSite = async (site: Site): Promise<SiteFixture> => {
   // Le scanner de fond est désactivé : le scan initial, synchrone, suffit.
   // Les callbacks enregistrés sont conservés pour les libérer en fin de test.
   const intervals: Array<() => void> = [];
+  // Les rescans différés du scanner (budget de 150 ms) doivent être annulés au
+  // démontage : sinon un timer d'une fixture peut scanner le DOM de la suivante.
+  const timeouts = new Set<number>();
+  const frames = new Set<number>();
+  const rawRaf = (w.requestAnimationFrame as unknown as (cb: FrameRequestCallback) => number).bind(win);
+  const rawCancelRaf = w.cancelAnimationFrame.bind(win);
   w.setInterval = (fn: () => void) => {
     intervals.push(fn);
     return intervals.length;
   };
-  w.setTimeout = (fn: () => void, ms?: number) =>
-    (globalThis.setTimeout as (f: () => void, t: number) => number)(fn, ms ?? 0);
-  w.clearTimeout = (id: number) =>
+  w.setTimeout = (fn: () => void, ms?: number) => {
+    const id = (globalThis.setTimeout as (f: () => void, t: number) => number)(fn, ms ?? 0) as unknown as number;
+    timeouts.add(id);
+    return id;
+  };
+  w.clearTimeout = (id: number) => {
+    timeouts.delete(id);
     (globalThis.clearTimeout as (t: number) => void)(id);
+  };
+  w.requestAnimationFrame = (callback: () => void) => {
+    const id = rawRaf(callback as FrameRequestCallback) as unknown as number;
+    frames.add(id);
+    return id;
+  };
+  w.cancelAnimationFrame = (id: number) => {
+    frames.delete(id);
+    rawCancelRaf(id);
+  };
 
   const onMessage = vi.fn();
   const runtimeSend = vi.fn(async (message: { type: string }) => {
@@ -147,6 +178,14 @@ export const loadSite = async (site: Site): Promise<SiteFixture> => {
           // Le DOM a déjà été démonté : le callback n'a plus rien à nettoyer.
         }
       });
+      for (const id of timeouts) {
+        (globalThis.clearTimeout as (t: number) => void)(id);
+      }
+      timeouts.clear();
+      for (const id of frames) {
+        rawCancelRaf(id);
+      }
+      frames.clear();
       vi.useRealTimers();
       vi.unstubAllGlobals();
       win.happyDOM.cancelAsync();

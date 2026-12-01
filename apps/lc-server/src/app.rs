@@ -83,6 +83,7 @@ pub const MAX_REQUEST_BODY_BYTES: usize = 1024 * 1024;
 /// - `/ws` : WebSocket de longue durée (liveness bornée par le hub) ;
 /// - `/overlay/media/` : streaming média `Range`/`206` ;
 /// - `/overlay/media-board/media/` : réception d'un upload brut et aperçus ;
+/// - `/overlay/live/` : relais du direct, attente bornée par `INIT_WAIT` puis flux ;
 /// - `PUT /overlay/media-board/uploads/<id>/parts` : un fragment d'upload.
 ///
 /// Les routes `/ingest` ne sont **pas** exemptées : elles reçoivent leur propre
@@ -156,6 +157,10 @@ fn timeout_scope(method: &Method, path: &str) -> Option<TimeoutScope> {
     }
     // Streaming média signé (`Range`/`206`) et aperçus du board.
     if path.starts_with("/overlay/media/") || path.starts_with("/overlay/media-board/media/") {
+        return None;
+    }
+    // The relay bounds its own wait (crate::media::live::INIT_WAIT) then streams as long as the live.
+    if path.starts_with("/overlay/live/") {
         return None;
     }
     // A board upload part streams up to 90 MiB before answering. Opening and
@@ -244,6 +249,8 @@ pub struct AppState {
     runtime: Arc<Runtime>,
     /// Broadcast channel of the live admin event stream.
     pub events: AdminEvents,
+    /// Relays of the lives being played (`GET /overlay/live/{jobId}`).
+    pub live: Arc<crate::media::live::LiveRelays>,
 }
 
 impl AppState {
@@ -267,6 +274,13 @@ impl AppState {
         let started_at = clock.now();
         let runtime = Arc::new(Runtime::new(Arc::clone(&config)));
         let events = AdminEvents::new();
+        let live = Arc::new(crate::media::live::LiveRelays::new(
+            Arc::clone(&config),
+            Arc::clone(&runtime),
+        ));
+        if let Some(db) = &db {
+            live.install_db(db.clone());
+        }
         Self {
             config,
             db,
@@ -285,6 +299,7 @@ impl AppState {
             binary_probe: Arc::new(SystemBinaryProbe::new()),
             runtime,
             events,
+            live,
         }
     }
 
@@ -443,6 +458,10 @@ pub fn router_with_hub(state: AppState, hub: Arc<crate::ws::Hub>) -> Router {
     // the admin SSE stream, and reads the hot default duration.
     hub.install_admin_events(state.events.clone());
     hub.install_runtime(Arc::clone(&state.runtime));
+    hub.install_live(Arc::clone(&state.live));
+    state
+        .live
+        .install_ender(Arc::new(crate::ws::HubLiveEnder(Arc::downgrade(&hub))));
     let trace = TraceLayer::new_for_http()
         .make_span_with(make_span)
         .on_request(DefaultOnRequest::new().level(Level::INFO))
@@ -1144,6 +1163,14 @@ mod tests {
         assert_eq!(
             timeout_scope(&Method::GET, "/overlay/media-board/media/abc"),
             None
+        );
+        // Relais du direct : la première image peut arriver après ~30 s (pub
+        // sautée), le relais borne lui-même son attente puis streame.
+        assert_eq!(timeout_scope(&Method::GET, "/overlay/live/abc"), None);
+        // Un chemin seulement préfixé par « live » n'est pas le relais.
+        assert_eq!(
+            timeout_scope(&Method::GET, "/overlay/liveness"),
+            Some(TimeoutScope::Request)
         );
         assert_eq!(
             timeout_scope(&Method::PUT, "/overlay/media-board/uploads/abc/parts"),

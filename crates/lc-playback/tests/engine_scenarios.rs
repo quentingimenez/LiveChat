@@ -6,7 +6,8 @@ mod support;
 
 use lc_domain::{datetime_to_ms, Clock, GuildId, JobStatus};
 use lc_playback::{
-    PlaybackEndedEvent, PlaybackStateEvent, PlaybackStateOutcome, SeekResult, SeekTarget,
+    PauseResult, PlaybackEndedEvent, PlaybackStateEvent, PlaybackStateOutcome, SeekResult,
+    SeekTarget,
 };
 use lc_protocol::{PlaybackEndedReason, PlaybackState, StopReason, StopRequestSource};
 use time::Duration as TimeDuration;
@@ -951,7 +952,13 @@ async fn pause_suspend_le_watchdog_et_le_dispatch() {
     h.engine.enqueue(&first).await.unwrap();
     h.advance(2_000);
 
-    let pause = h.engine.pause(&guild, None).await.unwrap().unwrap();
+    let pause = h
+        .engine
+        .pause(&guild, None)
+        .await
+        .unwrap()
+        .paused()
+        .unwrap();
     assert_eq!(pause.job_id, Some(first.id));
     assert_eq!(pause.remaining_ms, 3_000);
     assert_eq!(h.stored_job(first.id).await.status, JobStatus::Playing);
@@ -978,7 +985,13 @@ async fn la_reprise_exclut_le_temps_de_pause_du_temps_restant() {
     let job = sample_job(guild.clone(), h.clock.now());
     h.engine.enqueue(&job).await.unwrap();
     h.advance(2_000);
-    let pause = h.engine.pause(&guild, None).await.unwrap().unwrap();
+    let pause = h
+        .engine
+        .pause(&guild, None)
+        .await
+        .unwrap()
+        .paused()
+        .unwrap();
     assert_eq!(pause.remaining_ms, 3_000);
 
     h.advance(10_000);
@@ -1021,7 +1034,10 @@ async fn un_arret_efface_la_pause() {
 #[tokio::test]
 async fn pause_et_reprise_sans_job_sont_sans_effet() {
     let h = harness(1).await;
-    assert!(h.engine.pause(&h.guild_id, None).await.unwrap().is_none());
+    assert_eq!(
+        h.engine.pause(&h.guild_id, None).await.unwrap(),
+        PauseResult::NoJob
+    );
     assert!(h.engine.resume(&h.guild_id).await.unwrap().is_none());
 }
 
@@ -1123,7 +1139,13 @@ async fn seek_pendant_la_pause_deplace_le_restant_gele() {
     let job = sample_media_job(guild.clone(), h.clock.now(), asset.id, 20);
     h.engine.enqueue(&job).await.unwrap();
     h.advance(5_000);
-    let pause = h.engine.pause(&guild, None).await.unwrap().unwrap();
+    let pause = h
+        .engine
+        .pause(&guild, None)
+        .await
+        .unwrap()
+        .paused()
+        .unwrap();
     assert_eq!(pause.remaining_ms, 15_000);
 
     let SeekResult::Seeked(seek) = h
@@ -1179,6 +1201,139 @@ async fn seek_sans_job_ou_sur_un_media_non_deplacable_est_refuse() {
         .await
         .unwrap();
     h.engine.enqueue(&image_job).await.unwrap();
+    assert_eq!(
+        h.engine
+            .seek(&guild, SeekTarget::DeltaSec(5.0))
+            .await
+            .unwrap(),
+        SeekResult::NotSeekable
+    );
+}
+
+/// Live asset: no file, no length.
+fn live_asset(now: time::UtcDateTime) -> lc_domain::MediaAsset {
+    let mut live = sample_media_asset(now);
+    live.kind = lc_domain::MediaKind::Live;
+    live.duration_sec = None;
+    live.duration_cs = None;
+    live.storage_path = String::new();
+    live.size_bytes = 0;
+    live
+}
+
+/// Job playing a live (its own duration means nothing: the guard decides).
+fn live_job(
+    guild: GuildId,
+    now: time::UtcDateTime,
+    asset: lc_domain::MediaAssetId,
+) -> lc_domain::PlaybackJob {
+    sample_media_job(guild, now, asset, 5)
+}
+
+/// A live plays for its safety guard, whatever the guild's media cap, from
+/// its start (no offset).
+#[tokio::test]
+async fn a_live_plays_for_its_guard_whatever_the_guild_cap() {
+    let h = harness(1).await;
+    let guild = h.guild_id.clone();
+    let now = h.clock.now();
+    let mut guild_row = sample_guild(guild.clone());
+    guild_row.max_media_time = Some(2);
+    h.db.guilds().upsert(&guild_row).await.unwrap();
+    let live = live_asset(now);
+    h.db.media_assets().insert(&live).await.unwrap();
+
+    h.engine.config().live_guard.set(43_200);
+    let job = live_job(guild.clone(), now, live.id);
+    h.engine.enqueue(&job).await.unwrap();
+
+    let plays = h.sink.play_calls();
+    assert_eq!(plays.len(), 1);
+    assert_eq!(plays[0].duration_cs, Some(4_320_000));
+    let media = plays[0].media.as_ref().unwrap();
+    assert_eq!(media.kind, lc_protocol::MediaKind::Live);
+    assert_eq!(media.start_offset_cs, None);
+    assert_eq!(media.start_offset_sec, None);
+}
+
+/// Past its guard, a live is cut even while overlays still confirm it, and
+/// every overlay is told why.
+#[tokio::test]
+async fn the_guard_cuts_a_live_despite_keep_alives() {
+    let h = harness(1).await;
+    let guild = h.guild_id.clone();
+    let now = h.clock.now();
+    let live = live_asset(now);
+    h.db.media_assets().insert(&live).await.unwrap();
+    h.engine.config().live_guard.set(60);
+    let job = live_job(guild.clone(), now, live.id);
+    h.engine.enqueue(&job).await.unwrap();
+
+    // Still within the guard: the keep-alives hold it.
+    h.advance(50_000);
+    h.engine
+        .handle_playback_state(PlaybackStateEvent::new(
+            guild.clone(),
+            Some(job.id),
+            PlaybackState::Playing,
+            Some(10_000),
+        ))
+        .await
+        .unwrap();
+    h.engine.tick().await.unwrap();
+    assert_eq!(h.stored_job(job.id).await.status, JobStatus::Playing);
+    assert!(h.sink.stop_calls().is_empty());
+
+    // Past the guard (60 s + padding + grace), with a fresh keep-alive.
+    h.advance(20_500);
+    h.engine
+        .handle_playback_state(PlaybackStateEvent::new(
+            guild.clone(),
+            Some(job.id),
+            PlaybackState::Playing,
+            Some(10_000),
+        ))
+        .await
+        .unwrap();
+    h.engine.tick().await.unwrap();
+    assert_eq!(h.stored_job(job.id).await.status, JobStatus::Done);
+    let stops = h.sink.stop_calls();
+    assert_eq!(stops.len(), 1, "{stops:?}");
+    assert_eq!(stops[0].reason, StopReason::LiveLimit);
+    assert_eq!(stops[0].job_id, Some(job.id.to_canonical()));
+}
+
+/// A video past its length keeps the keep-alive suspension and is released
+/// without a `stop` (unchanged behaviour).
+#[tokio::test]
+async fn a_video_past_its_length_is_released_silently() {
+    let h = harness(1).await;
+    let guild = h.guild_id.clone();
+    let asset = sample_media_asset(h.clock.now());
+    h.db.media_assets().insert(&asset).await.unwrap();
+    let job = sample_media_job(guild.clone(), h.clock.now(), asset.id, 5);
+    h.engine.enqueue(&job).await.unwrap();
+    h.advance(30_000);
+    h.engine.tick().await.unwrap();
+    assert_eq!(h.stored_job(job.id).await.status, JobStatus::Done);
+    assert!(h.sink.stop_calls().is_empty());
+}
+
+/// A live can be neither paused nor moved.
+#[tokio::test]
+async fn a_live_refuses_pause_and_seek() {
+    let h = harness(1).await;
+    let guild = h.guild_id.clone();
+    let live = live_asset(h.clock.now());
+    h.db.media_assets().insert(&live).await.unwrap();
+    let job = live_job(guild.clone(), h.clock.now(), live.id);
+    h.engine.enqueue(&job).await.unwrap();
+
+    assert_eq!(
+        h.engine.pause(&guild, None).await.unwrap(),
+        PauseResult::NotPausable
+    );
+    assert!(h.engine.paused_state(&guild).await.is_none());
     assert_eq!(
         h.engine
             .seek(&guild, SeekTarget::DeltaSec(5.0))

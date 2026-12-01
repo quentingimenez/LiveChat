@@ -10,6 +10,7 @@
 //! |---------|--------|------------------|
 //! | `POST` | `/overlay/pair/consume` | publique (code d'appairage) |
 //! | `GET` | `/overlay/media/{assetId}` | URL signée HMAC (`exp`, `sig`, `clientId`) |
+//! | `GET` | `/overlay/live/{jobId}` | URL signée HMAC du direct (`live:{jobId}`) |
 //! | `GET` | `/overlay/media-board/items` | `Authorization: Bearer` |
 //! | `POST` | `/overlay/media-board/items` | `Authorization: Bearer` — **écriture refusée en `invite_read_only`** |
 //! | `POST` | `/overlay/media-board/cache` | `Authorization: Bearer` — **lecture seule, refusée en `invite_read_only`** |
@@ -95,6 +96,7 @@ pub(crate) mod devices;
 pub(crate) mod discord_link;
 pub(crate) mod guild;
 mod ingest_code;
+mod live;
 mod media;
 pub(crate) mod media_board;
 mod media_cache;
@@ -469,6 +471,7 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/overlay/pair/consume", post(pair::consume_pairing))
         .route("/overlay/media/{asset_id}", get(media::get_media))
+        .route("/overlay/live/{job_id}", get(live::get_live))
         .merge(authed)
         .merge(admin)
 }

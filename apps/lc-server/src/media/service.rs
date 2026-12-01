@@ -19,10 +19,11 @@ use lc_media::config::MediaConfig;
 use lc_media::edit::EditRecipe;
 use lc_media::error::{MediaError, MediaErrorCode};
 use lc_media::ingest::MediaPipeline;
+use lc_media::live::{live_page, probe_live, LiveProbe};
 use lc_media::source::MediaSource;
 
 use crate::app::AppState;
-use crate::media::assets::{self, ReadyAsset};
+use crate::media::assets::{self, LiveDetails, ReadyAsset};
 use crate::media::errors::{MediaServiceError, MediaServiceResult};
 use crate::media::quotas;
 use crate::media::settings::media_config_for_state;
@@ -121,6 +122,12 @@ impl MediaService {
                 ))
             })?;
 
+        // A live page is never downloaded: it is checked and relayed.
+        if let Some(page) = live_page(raw) {
+            let source = MediaSource::from_canonical(raw, page.canonical_url);
+            return self.ingest_live(&source, None).await;
+        }
+
         let source = self.resolve_ingest_source(raw).await?;
 
         let now = self.clock.now();
@@ -144,6 +151,11 @@ impl MediaService {
 
         let ingested = match self.pipeline.ingest_url(raw).await {
             Ok(ingested) => ingested,
+            // A video link that turns out to be a running live (YouTube).
+            Err(error) if error.code() == MediaErrorCode::LiveStream => {
+                self.discard_partial_files(&source.source_hash);
+                return self.ingest_live(&source, Some(asset.id)).await;
+            }
             Err(error) => {
                 self.record_failure(asset.id, &error, now).await;
                 self.discard_partial_files(&source.source_hash);
@@ -194,6 +206,60 @@ impl MediaService {
             );
         }
         Ok(ready_asset)
+    }
+
+    /// Checks that a live runs and records it as a `READY` live asset.
+    ///
+    /// Nothing is downloaded. A live that is not running is refused with
+    /// [`MediaErrorCode::LiveOffline`]: no new asset is written, and the row
+    /// `pending` started for it (a video link found to be live) is marked
+    /// failed. The probe is kept for the relay that follows.
+    async fn ingest_live(
+        &self,
+        source: &MediaSource,
+        pending: Option<lc_domain::MediaAssetId>,
+    ) -> MediaServiceResult<MediaAsset> {
+        let now = self.clock.now();
+        let stream = match probe_live(&self.config, &source.canonical_url).await {
+            Ok(LiveProbe::Online(stream)) => stream,
+            Ok(LiveProbe::Offline) => {
+                let error =
+                    MediaError::new(MediaErrorCode::LiveOffline, "ce direct n'est pas en cours");
+                if let Some(asset_id) = pending {
+                    self.record_failure(asset_id, &error, now).await;
+                }
+                return Err(MediaServiceError::Media(error));
+            }
+            Err(error) => {
+                if let Some(asset_id) = pending {
+                    self.record_failure(asset_id, &error, now).await;
+                }
+                return Err(MediaServiceError::Media(error));
+            }
+        };
+        let ttl = assets::cache_ttl(&self.config);
+        let asset_id = match pending {
+            Some(asset_id) => asset_id,
+            None => {
+                assets::begin_processing(&self.db, source, now, ttl)
+                    .await?
+                    .id
+            }
+        };
+        let details = LiveDetails {
+            source_url: source.canonical_url.clone(),
+            title: stream.title.clone(),
+            width: stream.width.map(i64::from),
+            height: stream.height.map(i64::from),
+        };
+        let asset = assets::mark_live(&self.db, asset_id, &details, now, ttl).await?;
+        tracing::info!(
+            asset = %asset.id,
+            source = %asset.source_url,
+            "direct en cours enregistré"
+        );
+        crate::media::live::remember_probe(asset.id, stream);
+        Ok(asset)
     }
 
     /// Source écrite en base pour une URL brute d'ingestion.
@@ -752,5 +818,148 @@ mod tests {
             .expect_err("aucune source");
         let media = error.media_error().expect("erreur média");
         assert_eq!(media.code(), MediaErrorCode::UnsupportedSource);
+    }
+
+    /// yt-dlp test double shipped with the sources.
+    fn fake_ytdlp(name: &str) -> std::path::PathBuf {
+        let extension = if cfg!(windows) { "cmd" } else { "sh" };
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src/media/fixtures")
+            .join(format!("{name}.{extension}"))
+    }
+
+    #[tokio::test]
+    async fn a_running_live_becomes_a_ready_live_asset() {
+        let mut fixture = fixture().await;
+        fixture.config.tools.ytdlp = fake_ytdlp("fake-ytdlp-probe-online");
+        let service = MediaService::new(
+            fixture.config.clone(),
+            fixture.db.clone(),
+            Arc::new(SystemClock),
+        )
+        .expect("service");
+
+        let asset = service
+            .ingest(
+                Some("https://www.twitch.tv/SomeChannel?referrer=raid"),
+                None,
+                false,
+            )
+            .await
+            .expect("direct en cours");
+        assert_eq!(asset.kind, MediaKind::Live);
+        assert_eq!(asset.status, MediaStatus::Ready);
+        assert_eq!(asset.source_url, "https://www.twitch.tv/somechannel");
+        assert_eq!(
+            asset.source_hash,
+            source_hash("https://www.twitch.tv/somechannel")
+        );
+        assert_eq!(asset.source_title.as_deref(), Some("lofi radio"));
+        assert_eq!(asset.mime, "video/mp4");
+        assert_eq!((asset.duration_sec, asset.duration_cs), (None, None));
+        assert_eq!((asset.storage_path.as_str(), asset.size_bytes), ("", 0));
+        let (status, _) = fixture
+            .db
+            .media_assets()
+            .live_status(asset.id)
+            .await
+            .unwrap()
+            .expect("statut du direct");
+        assert_eq!(status, lc_domain::LiveStatus::Online);
+
+        // Added again, about to expire: the same asset, probed again (never a
+        // cache hit), kept for a whole cache period again.
+        sqlx::query("UPDATE media_assets SET expires_at = ? WHERE id = ?")
+            .bind((SystemClock.now() + time::Duration::minutes(1)).unix_timestamp() * 1_000)
+            .bind(asset.id.to_canonical())
+            .execute(fixture.db.pool())
+            .await
+            .unwrap();
+        let again = service
+            .ingest(Some("https://twitch.tv/somechannel"), None, false)
+            .await
+            .expect("direct toujours en cours");
+        assert_eq!(again.id, asset.id);
+        assert!(
+            again.expires_at > SystemClock.now() + time::Duration::hours(1),
+            "{:?}",
+            again.expires_at
+        );
+    }
+
+    /// A video link that fails for another reason is not taken for a live.
+    #[tokio::test]
+    async fn a_failed_video_link_keeps_its_own_error() {
+        let mut fixture = fixture().await;
+        fixture.config.tools.ytdlp = fake_ytdlp("fake-ytdlp-probe-offline");
+        let service = MediaService::new(
+            fixture.config.clone(),
+            fixture.db.clone(),
+            Arc::new(SystemClock),
+        )
+        .expect("service");
+
+        let error = service
+            .ingest(
+                Some("https://www.youtube.com/watch?v=jfKfPfyJRdk"),
+                None,
+                false,
+            )
+            .await
+            .expect_err("téléchargement en échec");
+        let media = error.media_error().expect("erreur média");
+        assert_ne!(media.code(), MediaErrorCode::LiveOffline, "{media:?}");
+    }
+
+    /// A video link that turns out to be a running live becomes a live.
+    #[tokio::test]
+    async fn a_video_link_of_a_running_live_becomes_a_live() {
+        let mut fixture = fixture().await;
+        fixture.config.tools.ytdlp = fake_ytdlp("fake-ytdlp-probe-online");
+        let service = MediaService::new(
+            fixture.config.clone(),
+            fixture.db.clone(),
+            Arc::new(SystemClock),
+        )
+        .expect("service");
+
+        let asset = service
+            .ingest(
+                Some("https://www.youtube.com/watch?v=jfKfPfyJRdk"),
+                None,
+                false,
+            )
+            .await
+            .expect("direct en cours");
+        assert_eq!(asset.kind, MediaKind::Live);
+        assert_eq!(asset.status, MediaStatus::Ready);
+    }
+
+    #[tokio::test]
+    async fn an_offline_live_is_refused_and_creates_nothing() {
+        let mut fixture = fixture().await;
+        fixture.config.tools.ytdlp = fake_ytdlp("fake-ytdlp-probe-offline");
+        let service = MediaService::new(
+            fixture.config.clone(),
+            fixture.db.clone(),
+            Arc::new(SystemClock),
+        )
+        .expect("service");
+
+        let error = service
+            .ingest(Some("https://www.twitch.tv/somechannel"), None, false)
+            .await
+            .expect_err("direct hors ligne");
+        let MediaServiceError::Media(media) = error else {
+            panic!("erreur média attendue : {error:?}");
+        };
+        assert_eq!(media.code(), MediaErrorCode::LiveOffline);
+        assert!(fixture
+            .db
+            .media_assets()
+            .get_by_source_hash(&source_hash("https://www.twitch.tv/somechannel"))
+            .await
+            .unwrap()
+            .is_none());
     }
 }

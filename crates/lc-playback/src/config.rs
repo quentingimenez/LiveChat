@@ -1,7 +1,10 @@
 //! Configuration de l'ordonnanceur.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
+use lc_protocol::{DEFAULT_LIVE_MAX_DURATION_SEC, LIVE_MAX_DURATION_LIMIT_SEC};
 use time::Duration as TimeDuration;
 
 use crate::{
@@ -39,7 +42,54 @@ pub struct PlaybackConfig {
     pub min_busy_lock_ms: i64,
     /// Âge maximal d'un keep-alive `playback.state` avant de le juger périmé.
     pub state_snapshot_max_age_ms: i64,
+    /// Safety guard of a live: its longest play, changed while the engine
+    /// runs (administration).
+    pub live_guard: LiveGuard,
 }
+
+/// Longest play of a live, in seconds, shared between the engine and
+/// whoever changes it while the engine runs.
+///
+/// A live has no length of its own: it ends on Stop, when the platform ends
+/// it, or when this guard is reached. The value read at dispatch is the one
+/// the job keeps. It stays within 1 s and [`LIVE_MAX_DURATION_LIMIT_SEC`].
+#[derive(Clone, Debug)]
+pub struct LiveGuard(Arc<AtomicU64>);
+
+impl LiveGuard {
+    /// Guard of `seconds`, bounded.
+    pub fn new(seconds: u64) -> Self {
+        Self(Arc::new(AtomicU64::new(Self::bounded(seconds))))
+    }
+
+    /// Current guard, in seconds.
+    pub fn seconds(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    /// Changes the guard of every live dispatched from now on.
+    pub fn set(&self, seconds: u64) {
+        self.0.store(Self::bounded(seconds), Ordering::Relaxed);
+    }
+
+    fn bounded(seconds: u64) -> u64 {
+        seconds.clamp(1, LIVE_MAX_DURATION_LIMIT_SEC)
+    }
+}
+
+impl Default for LiveGuard {
+    fn default() -> Self {
+        Self::new(DEFAULT_LIVE_MAX_DURATION_SEC)
+    }
+}
+
+impl PartialEq for LiveGuard {
+    fn eq(&self, other: &Self) -> bool {
+        self.seconds() == other.seconds()
+    }
+}
+
+impl Eq for LiveGuard {}
 
 impl Default for PlaybackConfig {
     fn default() -> Self {
@@ -54,6 +104,7 @@ impl Default for PlaybackConfig {
             stale_release_grace_ms: PLAYBACK_STALE_RELEASE_GRACE_MS,
             min_busy_lock_ms: MIN_ACTIVE_PLAYBACK_BUSY_LOCK_MS,
             state_snapshot_max_age_ms: PLAYBACK_STATE_MAX_AGE_MS,
+            live_guard: LiveGuard::default(),
         }
     }
 }
@@ -77,9 +128,48 @@ impl PlaybackConfig {
         self
     }
 
+    /// Shares the safety guard of lives with its owner.
+    pub fn with_live_guard(mut self, live_guard: LiveGuard) -> Self {
+        self.live_guard = live_guard;
+        self
+    }
+
     /// Remplace la durée de lecture par défaut.
     pub fn with_default_duration_sec(mut self, default_duration_sec: i64) -> Self {
         self.default_duration_sec = default_duration_sec.max(1);
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_live_guard_is_bounded_and_shared() {
+        let guard = LiveGuard::new(0);
+        assert_eq!(guard.seconds(), 1);
+        let shared = guard.clone();
+        shared.set(LIVE_MAX_DURATION_LIMIT_SEC + 1);
+        assert_eq!(guard.seconds(), LIVE_MAX_DURATION_LIMIT_SEC);
+        guard.set(600);
+        assert_eq!(shared.seconds(), 600);
+        // The engine config holds the very guard it was given.
+        let config = PlaybackConfig::default().with_live_guard(guard.clone());
+        guard.set(700);
+        assert_eq!(config.live_guard.seconds(), 700);
+        // Configs compare their guards by value.
+        assert_eq!(
+            PlaybackConfig::default().with_live_guard(LiveGuard::new(700)),
+            config
+        );
+        assert_ne!(
+            PlaybackConfig::default().with_live_guard(LiveGuard::new(701)),
+            config
+        );
+        assert_eq!(
+            LiveGuard::default().seconds(),
+            DEFAULT_LIVE_MAX_DURATION_SEC
+        );
     }
 }

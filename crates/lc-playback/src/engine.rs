@@ -267,6 +267,27 @@ pub struct PauseState {
     pub paused_at: UtcDateTime,
 }
 
+/// Outcome of a pause request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PauseResult {
+    /// The guild is paused (or already was: the existing pause).
+    Paused(PauseState),
+    /// The guild plays nothing.
+    NoJob,
+    /// The job playing is a live: a live cannot be paused.
+    NotPausable,
+}
+
+impl PauseResult {
+    /// The pause, when the guild is paused.
+    pub fn paused(self) -> Option<PauseState> {
+        match self {
+            Self::Paused(pause) => Some(pause),
+            Self::NoJob | Self::NotPausable => None,
+        }
+    }
+}
+
 /// Cible d'un déplacement dans la lecture en cours.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SeekTarget {
@@ -680,22 +701,26 @@ impl<S: PlaybackSink, C: Clock> PlaybackEngine<S, C> {
     ///
     /// Le job `PLAYING` reste actif : [`Self::run_guild`] cesse de le surveiller
     /// et ne dispatche rien tant que la pause est posée. Sans job en cours, la
-    /// demande est sans effet (`None`) ; une pause déjà posée est renvoyée telle
-    /// quelle (idempotence).
+    /// demande est sans effet ([`PauseResult::NoJob`]) ; un direct ne se met
+    /// pas en pause ([`PauseResult::NotPausable`]) ; une pause déjà posée est
+    /// renvoyée telle quelle (idempotence).
     pub async fn pause(
         &self,
         guild_id: &GuildId,
         remaining_ms: Option<u64>,
-    ) -> PlaybackResult<Option<PauseState>> {
+    ) -> PlaybackResult<PauseResult> {
         let now = self.clock.now();
         let mut playing = self.store.playing_jobs(guild_id).await?;
         // Même sélection que `current_job` : le job le plus récent.
         let Some(job) = playing.pop() else {
-            return Ok(None);
+            return Ok(PauseResult::NoJob);
         };
+        if self.is_live(&job).await? {
+            return Ok(PauseResult::NotPausable);
+        }
         let mut inner = self.inner.lock().await;
         if let Some(existing) = inner.paused.get(guild_id) {
-            return Ok(Some(existing.clone()));
+            return Ok(PauseResult::Paused(existing.clone()));
         }
         let estimated = self.estimated_remaining_ms(&job, now).max(0);
         let estimated_ms = u64::try_from(estimated).unwrap_or_default();
@@ -705,7 +730,7 @@ impl<S: PlaybackSink, C: Clock> PlaybackEngine<S, C> {
             paused_at: now,
         };
         inner.paused.insert(guild_id.clone(), pause.clone());
-        Ok(Some(pause))
+        Ok(PauseResult::Paused(pause))
     }
 
     /// Reprend la lecture de la guilde après une pause partagée.
@@ -1174,6 +1199,33 @@ impl<S: PlaybackSink, C: Clock> PlaybackEngine<S, C> {
                     + job_duration_ms(&active)
                     + self.config.lock_padding_ms;
                 if datetime_to_ms(now) >= expected_end_ms + self.config.stale_release_grace_ms {
+                    // A live has no end of its own: its length is the safety
+                    // guard, and the overlays keep confirming it for as long
+                    // as the stream runs. The guard wins over the keep-alives,
+                    // and every overlay is told to stop.
+                    if self.is_live(&active).await? {
+                        warn!(
+                            guild = %guild_id,
+                            job = %active.id,
+                            "direct arrêté : garde-fou de durée atteint"
+                        );
+                        self.db
+                            .playback_jobs()
+                            .finish(active.id, JobStatus::Done, now)
+                            .await?;
+                        self.clear_busy(guild_id).await?;
+                        inner.state_persisted_at.remove(&active.id);
+                        self.sink
+                            .on_stop(
+                                guild_id,
+                                StopPayload {
+                                    reason: StopReason::LiveLimit,
+                                    job_id: Some(active.id.to_canonical()),
+                                },
+                            )
+                            .await;
+                        continue;
+                    }
                     // Un overlay multi-guilde peut garder ce `play` en file
                     // locale : ses keep-alives `playback.state` récents prouvent
                     // qu'il attend encore d'être affiché, donc le watchdog ne
@@ -1332,6 +1384,14 @@ impl<S: PlaybackSink, C: Clock> PlaybackEngine<S, C> {
             Some(media_asset_id) => Ok(self.db.media_assets().get(media_asset_id).await?),
             None => Ok(None),
         }
+    }
+
+    /// `true` when the job plays a live.
+    async fn is_live(&self, job: &PlaybackJob) -> PlaybackResult<bool> {
+        Ok(self
+            .load_media(job)
+            .await?
+            .is_some_and(|media| media.kind == MediaKind::Live))
     }
 
     /// Picture shown with an audio: the one of the guild's board item holding

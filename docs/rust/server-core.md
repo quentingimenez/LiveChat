@@ -155,6 +155,7 @@ global) : c'est elle qu'utilisent les tests.
 | `MEDIA_TRANSLATE_TIMEOUT_MS` | `3000` | |
 | `MEDIA_MAX_SIZE_MB` | `2048` | |
 | `MEDIA_VIDEO_MAX_HEIGHT` | `1080` | |
+| `MEDIA_LIVE_MAX_DURATION_SEC` | `43200` | garde-fou d'un direct, 1 à 86400 s, modifiable à chaud (`liveMaxDurationSec`) |
 | `MEDIA_VIDEO_ENCODER` | `auto` | `auto` `libx264` `h264_nvenc` |
 | `MEDIA_VIDEO_NVENC_PRESET` | `p4` | |
 | `MEDIA_VIDEO_PRESET` | `ultrafast` | |

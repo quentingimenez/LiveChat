@@ -23,6 +23,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
+use lc_playback::LiveGuard;
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
@@ -58,6 +59,9 @@ pub struct RuntimeOverrides {
     /// `MEDIA_VIDEO_MAX_HEIGHT` override.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub media_video_max_height: Option<u32>,
+    /// `MEDIA_LIVE_MAX_DURATION_SEC` override, in seconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub live_max_duration_sec: Option<u64>,
     /// `MIN_OVERLAY_VERSION` override.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub min_overlay_version: Option<String>,
@@ -71,6 +75,9 @@ pub struct RuntimeOverrides {
 pub struct Runtime {
     config: Arc<Config>,
     overrides: RwLock<RuntimeOverrides>,
+    /// Live guard shared with the playback engine, kept in step with the
+    /// effective `MEDIA_LIVE_MAX_DURATION_SEC`.
+    live_guard: LiveGuard,
 }
 
 impl Runtime {
@@ -80,9 +87,15 @@ impl Runtime {
     /// when the application state is built.
     pub fn new(config: Arc<Config>) -> Self {
         let overrides = load_overrides(&config);
+        let live_guard = LiveGuard::new(
+            overrides
+                .live_max_duration_sec
+                .unwrap_or(config.media_live_max_duration_sec),
+        );
         Self {
             config,
             overrides: RwLock::new(overrides),
+            live_guard,
         }
     }
 
@@ -109,6 +122,21 @@ impl Runtime {
     /// Replaces the in-memory overrides without touching the file.
     pub fn apply(&self, overrides: RuntimeOverrides) {
         *self.write() = overrides;
+        self.live_guard.set(self.live_max_duration_sec());
+    }
+
+    /// Effective `MEDIA_LIVE_MAX_DURATION_SEC`.
+    #[must_use]
+    pub fn live_max_duration_sec(&self) -> u64 {
+        self.read()
+            .live_max_duration_sec
+            .unwrap_or(self.config.media_live_max_duration_sec)
+    }
+
+    /// The live guard the playback engine reads (shared, not a copy).
+    #[must_use]
+    pub fn live_guard(&self) -> LiveGuard {
+        self.live_guard.clone()
     }
 
     /// Effective `DEFAULT_DURATION`, in seconds.

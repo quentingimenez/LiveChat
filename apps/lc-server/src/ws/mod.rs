@@ -51,6 +51,7 @@ mod session;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use hub::HubLiveEnder;
 #[cfg(test)]
 pub(crate) use hub::{authenticate, AuthError};
 pub use hub::{Hub, HubEngine, HubError, HubSink};

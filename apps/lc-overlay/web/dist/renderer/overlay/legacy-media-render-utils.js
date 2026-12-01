@@ -29,6 +29,9 @@ function resolveJobId(jobId) {
     }
     return jobId;
 }
+// Delay before a live reconnects to the server's relay after its stream broke
+// (the relay restarts the platform stream and serves it again).
+export const LIVE_RECONNECT_DELAY_MS = 1500;
 export function createOverlayLegacyMediaRenderUtils() {
     // Space left in the display zone for the media itself: the zone minus the
     // header (author chip + countdown) and the caption footer.
@@ -167,14 +170,19 @@ export function createOverlayLegacyMediaRenderUtils() {
         if (mediaPayload.kind === 'image') {
             return applyDisplayScale(params, element, targetContainer, mediaPayload);
         }
+        // A live is played from where its stream is now: it has no offset, no
+        // end and no pause of its own (see docs/directs-live.md).
+        const isLive = mediaPayload.kind === 'live';
         // A video takes the scale before it plays: its first frame already has
         // the size the overlay will show.
-        if (mediaPayload.kind === 'video') {
+        if (mediaPayload.kind === 'video' || isLive) {
             relayout = applyDisplayScale(params, element, targetContainer, mediaPayload);
         }
         const playableElement = element;
         params.setActivePlayableElement(playableElement);
-        params.applyMediaStartOffset(playableElement, params.resolveStartOffsetSec(mediaPayload));
+        if (!isLive) {
+            params.applyMediaStartOffset(playableElement, params.resolveStartOffsetSec(mediaPayload));
+        }
         const requestGuildPause = typeof params.requestGuildPause === 'function' ? params.requestGuildPause : null;
         const state = params.state && typeof params.state === 'object' ? params.state : {};
         playableElement.addEventListener('playing', () => {
@@ -203,6 +211,10 @@ export function createOverlayLegacyMediaRenderUtils() {
             if (state.releasingMedia === true || state.activePlayableElement !== playableElement) {
                 return;
             }
+            // A live cannot be paused: the server refuses it.
+            if (isLive) {
+                return;
+            }
             if (state.guildPaused === true) {
                 return;
             }
@@ -225,6 +237,35 @@ export function createOverlayLegacyMediaRenderUtils() {
                 params.pauseCountdown();
                 params.setPlaybackState('paused');
             }
+        }
+        if (isLive) {
+            // The end of the stream is not the end of the live: the relay
+            // restarts it, or the server stops the job (platform ended, Stop,
+            // guard). Only that stop clears the overlay.
+            const schedule = typeof params.setTimeout === 'function' ? params.setTimeout : setTimeout;
+            let reconnecting = false;
+            const reconnect = () => {
+                if (reconnecting || state.activePlayableElement !== playableElement) {
+                    return;
+                }
+                reconnecting = true;
+                schedule(() => {
+                    reconnecting = false;
+                    if (state.activePlayableElement !== playableElement) {
+                        return;
+                    }
+                    playableElement.src = mediaUrl;
+                    if (typeof playableElement.load === 'function') {
+                        playableElement.load();
+                    }
+                    Promise.resolve(playableElement.play()).catch((error) => {
+                        params.logAutoplayError('Live reconnection failed:', error);
+                    });
+                }, LIVE_RECONNECT_DELAY_MS);
+            };
+            playableElement.addEventListener('ended', reconnect);
+            playableElement.addEventListener('error', reconnect);
+            return relayout;
         }
         // The playback ends with the media: the overlay leaves the screen as
         // soon as the video (or the sound) reaches its own end, whatever the

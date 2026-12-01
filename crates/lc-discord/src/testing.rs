@@ -42,6 +42,7 @@ pub fn sample_asset(kind: MediaKind) -> MediaAsset {
         MediaKind::Image => ("image/png", None),
         MediaKind::Audio => ("audio/mpeg", Some(30)),
         MediaKind::Video => ("video/mp4", Some(30)),
+        MediaKind::Live => ("video/mp4", None),
     };
     MediaAsset {
         id: MediaAssetId::new_v4(),

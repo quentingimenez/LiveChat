@@ -733,7 +733,7 @@ fn local_content_type(
     match kind {
         MediaKind::Image => "image/png",
         MediaKind::Audio => "audio/mpeg",
-        MediaKind::Video => "video/mp4",
+        MediaKind::Video | MediaKind::Live => "video/mp4",
     }
     .to_string()
 }

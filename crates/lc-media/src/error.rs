@@ -37,12 +37,19 @@ pub enum MediaErrorCode {
     TranscodeFailed,
     DownloadTimeout,
     DownloadFailed,
+    /// The link points at a live stream that is not running right now.
+    LiveOffline,
+    /// The source turned out to be a live stream: it is relayed, never
+    /// downloaded. A routing signal for the server, not a failure shown as is.
+    LiveStream,
 }
 
 impl MediaErrorCode {
     /// Tous les codes, dans l'ordre décroissant de priorité.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 13] = [
+        Self::LiveStream,
         Self::UnsupportedSource,
+        Self::LiveOffline,
         Self::PrivateOrAuthRequired,
         Self::DrmProtected,
         Self::MediaNotFound,
@@ -69,6 +76,8 @@ impl MediaErrorCode {
             Self::TranscodeFailed => "TRANSCODE_FAILED",
             Self::DownloadTimeout => "DOWNLOAD_TIMEOUT",
             Self::DownloadFailed => "DOWNLOAD_FAILED",
+            Self::LiveOffline => "LIVE_OFFLINE",
+            Self::LiveStream => "LIVE_STREAM",
         }
     }
 
@@ -86,6 +95,8 @@ impl MediaErrorCode {
             Self::TranscodeFailed => 60,
             Self::DownloadTimeout => 55,
             Self::DownloadFailed => 50,
+            Self::LiveOffline => 88,
+            Self::LiveStream => 95,
         }
     }
 
@@ -103,7 +114,9 @@ impl MediaErrorCode {
             | Self::MediaNotFound
             | Self::InvalidMedia
             | Self::TranscodeFailed
-            | Self::DownloadFailed => 422,
+            | Self::DownloadFailed
+            | Self::LiveOffline
+            | Self::LiveStream => 422,
             Self::DownloadTimeout
             | Self::CacheStorageLimitReached
             | Self::BoardStorageLimitReached => 503,
@@ -145,6 +158,8 @@ impl MediaErrorCode {
             Self::TranscodeFailed => "Le serveur n'a pas pu convertir ce média.",
             Self::DownloadTimeout => "Le téléchargement a pris trop de temps.",
             Self::DownloadFailed => "Le téléchargement du média a échoué.",
+            Self::LiveOffline => "Ce direct n'est pas en cours : rien n'a été joué.",
+            Self::LiveStream => "Ce lien pointe sur un direct.",
         }
     }
 
@@ -621,7 +636,7 @@ mod tests {
 
     #[test]
     fn legacy_codes_are_complete() {
-        assert_eq!(MediaErrorCode::ALL.len(), 11);
+        assert_eq!(MediaErrorCode::ALL.len(), 13);
         let mut codes: Vec<&'static str> = MediaErrorCode::ALL
             .iter()
             .map(|code| code.as_str())
@@ -637,6 +652,8 @@ mod tests {
                 "DRM_PROTECTED",
                 "FILE_TOO_LARGE",
                 "INVALID_MEDIA",
+                "LIVE_OFFLINE",
+                "LIVE_STREAM",
                 "MEDIA_NOT_FOUND",
                 "PRIVATE_OR_AUTH_REQUIRED",
                 "TRANSCODE_FAILED",
@@ -651,7 +668,10 @@ mod tests {
             .iter()
             .map(|code| code.priority())
             .collect();
-        assert_eq!(priorities, vec![90, 85, 80, 75, 73, 72, 70, 65, 60, 55, 50]);
+        assert_eq!(
+            priorities,
+            vec![95, 90, 88, 85, 80, 75, 73, 72, 70, 65, 60, 55, 50]
+        );
         let mut sorted = priorities.clone();
         sorted.sort_unstable_by(|left, right| right.cmp(left));
         assert_eq!(priorities, sorted);
@@ -895,5 +915,20 @@ mod tests {
             );
         }
         assert_eq!(MediaErrorCode::from_code_str("NOPE"), None);
+    }
+
+    #[test]
+    fn every_code_has_its_own_message_and_a_live_says_so() {
+        let mut messages: Vec<&str> = MediaErrorCode::ALL
+            .iter()
+            .map(|code| code.user_message_fr())
+            .collect();
+        assert!(messages.iter().all(|message| message.ends_with('.')));
+        messages.sort_unstable();
+        messages.dedup();
+        assert_eq!(messages.len(), MediaErrorCode::ALL.len());
+        for code in [MediaErrorCode::LiveOffline, MediaErrorCode::LiveStream] {
+            assert!(code.user_message_fr().contains("direct"), "{code}");
+        }
     }
 }

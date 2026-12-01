@@ -55,8 +55,11 @@ export const state = {
 };
 
 export const ROLE_LABELS = { admin: 'Admin', member: 'Membre', guest: 'Invité' };
-export const KIND_LABELS = { all: 'Tous', video: 'Vidéo', image: 'Image', audio: 'Audio' };
+export const KIND_LABELS = { all: 'Tous', video: 'Vidéo', image: 'Image', audio: 'Audio', live: 'Direct' };
 export const ERROR_LABELS = {
+  live_offline: 'Ce direct n’est pas en cours : rien n’a été joué.',
+  live_check_failed: 'Impossible de vérifier ce direct pour le moment : rien n’a été joué.',
+  not_pausable: 'Un direct ne se met pas en pause.',
   forbidden: "Ton rôle ne permet pas cette action.",
   read_only_session: 'Les invités ne peuvent pas modifier le board.',
   last_admin: "Tu es le dernier admin : nomme un autre admin d'abord.",

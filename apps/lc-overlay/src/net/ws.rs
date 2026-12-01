@@ -1171,7 +1171,12 @@ fn adopt_current_job(play: PlayPayload, remaining_ms: u64) -> PlayPayload {
         .div_ceil(1000)
         .clamp(1, play.duration_sec.max(1));
     let elapsed_sec = play.duration_sec.saturating_sub(remaining_sec);
-    if let Some(media) = play.media.as_mut() {
+    // A live is joined where its stream is now: it has no offset to resume.
+    if let Some(media) = play
+        .media
+        .as_mut()
+        .filter(|media| media.kind != lc_protocol::MediaKind::Live)
+    {
         let elapsed_cs = elapsed_sec.saturating_mul(100);
         if let Some(base_cs) = media.start_offset_cs {
             media.start_offset_cs = Some(base_cs.saturating_add(elapsed_cs));
@@ -2873,6 +2878,18 @@ mod tests {
         assert_eq!(media.start_offset_sec, Some(8));
         assert_eq!(media.start_offset_cs, Some(850));
         assert_eq!(adopted.job_id, "job-1");
+    }
+
+    #[test]
+    fn adopt_current_job_gives_a_live_no_offset() {
+        let mut play = play_payload();
+        if let Some(media) = play.media.as_mut() {
+            media.kind = lc_protocol::MediaKind::Live;
+        }
+        let adopted = adopt_current_job(play, 4_000);
+        let media = adopted.media.expect("média conservé");
+        assert_eq!(media.start_offset_sec, None);
+        assert_eq!(media.start_offset_cs, None);
     }
 
     #[test]

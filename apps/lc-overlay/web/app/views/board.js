@@ -72,6 +72,7 @@ import {
 } from '../core/selection.js';
 import { capturedKeyLabel, forgetShortcutLabel, shortcutLabel, writeShortcutLabel } from '../core/shortcut-labels.js';
 import { invoke, listen } from '../core/ipc.js';
+import { isLive, liveBadge, liveStatusAfterTrigger } from '../core/live.js';
 import { activeGuild, can, describeError, KIND_LABELS, state } from '../core/state.js';
 import { mediaLevel } from '../core/sound.js';
 import { notify } from '../core/toast.js';
@@ -134,7 +135,7 @@ function openCardMenu(event, item) {
         }
       : null,
     link ? { label: 'Copier le lien d’origine', icon: 'copy', onSelect: () => copyText(link, 'Lien copié.') } : null,
-    link && can('addMedia') && item.media.edited !== true
+    link && can('addMedia') && item.media.edited !== true && !isLive(item)
       ? { label: 'Rafraîchir depuis la source', icon: 'refresh', onSelect: () => refreshSource(item) }
       : null,
     importTargets(state.guilds, state.activeGuildId).length > 0
@@ -517,6 +518,31 @@ function handleCardClick(entry, event, onControl = false) {
   }
 }
 
+// The LIVE mark of a live card, painted by its last known status.
+function liveBadgeNode(item) {
+  const badge = liveBadge(item);
+  if (!badge) {
+    return null;
+  }
+  return h('span', { class: `live-badge is-${badge.status}`, title: badge.title }, badge.label);
+}
+
+// A launch told the board whether the live runs: its card follows at once.
+function syncLiveStatus(item, response) {
+  const next = liveStatusAfterTrigger(response);
+  if (!isLive(item) || !next || item.liveStatus === next) {
+    return;
+  }
+  item.liveStatus = next;
+  const card = cards.get(item.id);
+  const old = card && card.node ? card.node.querySelector('.live-badge') : null;
+  const fresh = liveBadgeNode(item);
+  if (old && fresh) {
+    old.replaceWith(fresh);
+  }
+  syncDetail();
+}
+
 function buildCard(entry) {
   const item = entry.item;
   const kind = item.media.kind;
@@ -538,6 +564,7 @@ function buildCard(entry) {
     h('span', { class: 'glyph' }, icon(kind === 'audio' ? 'audio' : kind === 'image' ? 'image' : 'video')),
     h('span', { class: 'pick', 'aria-hidden': 'true' }, icon('check')),
     artwork ? h('span', { class: 'kind-badge', 'aria-hidden': 'true' }, icon('audio')) : null,
+    liveBadgeNode(item),
     formatDuration(shownDuration(item)) ? h('span', { class: 'duration' }, formatDuration(shownDuration(item))) : null,
   );
   if (picture.url) {
@@ -1621,6 +1648,7 @@ export async function playItem(item, control) {
     if (!response) {
       return false;
     }
+    syncLiveStatus(item, response);
     if (!response.ok) {
       throw new Error(describeError(response.reason, response.message));
     }
@@ -1721,7 +1749,8 @@ function previewBody(item) {
   const title = itemTitle(item);
   const meta = previewMeta({
     kindLabel: KIND_LABELS[item.media.kind] || item.media.kind,
-    duration: formatDuration(shownDuration(item)) || '',
+    // A live tells whether it runs instead of a duration.
+    duration: liveBadge(item)?.title || formatDuration(shownDuration(item)) || '',
     author: item.createdByName || '',
   });
   return [
@@ -1839,13 +1868,15 @@ function detailBody(item, player) {
   const actions = detailActionIds({
     canPlay,
     canOpenEditor: canOpenEditor(item),
-    canRefresh: Boolean(link && can('addMedia') && item.media.edited !== true),
+    canRefresh: Boolean(link && can('addMedia') && item.media.edited !== true && !isLive(item)),
     canImport: importTargets(state.guilds, state.activeGuildId).length > 0,
     canDelete: Boolean(item.canEdit),
   });
   const added = addedDateLabel(item);
   const author = authorName(item);
-  const kicker = [kindLabel, duration].filter(Boolean).join(' · ');
+  // A live has no duration: its kicker tells whether it runs.
+  const badge = liveBadge(item);
+  const kicker = [kindLabel, badge ? badge.title : duration].filter(Boolean).join(' · ');
   const addedBy = `Ajouté par ${author}${added ? ` le ${added}` : ''}`;
 
   // Display time of an image: a fact row edited in place. Enter or leaving the
@@ -2485,7 +2516,8 @@ function detailBody(item, player) {
   if (isImage && item.canEdit) {
     fact('Durée d’affichage', displayDurationField());
   }
-  if (!isImage && item.canEdit) {
+  // A live is joined where it is: it has no start to choose.
+  if (!isImage && !isLive(item) && item.canEdit) {
     fact('Départ', startOffsetField());
   }
 

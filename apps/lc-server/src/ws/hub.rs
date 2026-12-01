@@ -33,6 +33,7 @@ use uuid::Uuid;
 use crate::app::AppState;
 use crate::config::Config;
 use crate::http::admin::AdminEvents;
+use crate::media::live::{LiveRelays, LiveTarget};
 use crate::media_url;
 use crate::runtime::Runtime;
 
@@ -319,6 +320,7 @@ pub struct Hub {
     config: OnceCell<Arc<Config>>,
     events: OnceCell<AdminEvents>,
     runtime: OnceCell<Arc<Runtime>>,
+    live: OnceCell<Arc<LiveRelays>>,
     ids: AtomicU64,
     #[cfg(test)]
     init_hook: Mutex<Option<InitHook>>,
@@ -341,6 +343,7 @@ impl Hub {
             config: OnceCell::new(),
             events: OnceCell::new(),
             runtime: OnceCell::new(),
+            live: OnceCell::new(),
             ids: AtomicU64::new(0),
             #[cfg(test)]
             init_hook: Mutex::new(None),
@@ -402,6 +405,60 @@ impl Hub {
     /// Installs the hot runtime settings (default media duration, …).
     pub(crate) fn install_runtime(&self, runtime: Arc<Runtime>) {
         drop(self.runtime.set(runtime));
+    }
+
+    /// Installs the relays of the lives played by the guilds.
+    pub(crate) fn install_live(&self, live: Arc<LiveRelays>) {
+        drop(self.live.set(live));
+    }
+
+    /// Starts the relay of a live job that is being dispatched.
+    async fn start_live_relay(&self, guild_id: &GuildId, payload: &PlayPayload) {
+        let Some(media) = payload
+            .media
+            .as_ref()
+            .filter(|media| media.kind == ProtocolMediaKind::Live)
+        else {
+            return;
+        };
+        let (Some(live), Some(db)) = (self.live.get(), self.db.get()) else {
+            return;
+        };
+        let (Ok(job_id), Ok(asset_id)) = (
+            PlaybackJobId::parse(&payload.job_id),
+            lc_domain::MediaAssetId::parse(&media.asset_id),
+        ) else {
+            return;
+        };
+        match db.media_assets().get(asset_id).await {
+            Ok(Some(asset)) => {
+                live.ensure(LiveTarget {
+                    guild_id: guild_id.clone(),
+                    job_id,
+                    asset_id,
+                    source_url: asset.source_url,
+                });
+            }
+            Ok(None) => warn!(asset = %asset_id, "direct introuvable : relais non démarré"),
+            Err(error) => {
+                warn!(error = %error, "lecture du direct impossible : relais non démarré")
+            }
+        }
+    }
+
+    /// Stops the relays of the jobs a `stop` ends.
+    fn stop_live_relays(&self, guild_id: &GuildId, payload: &StopPayload) {
+        let Some(live) = self.live.get() else {
+            return;
+        };
+        match payload.job_id.as_deref() {
+            Some(job_id) => {
+                if let Ok(job_id) = PlaybackJobId::parse(job_id) {
+                    live.stop(guild_id, Some(job_id));
+                }
+            }
+            None => live.stop(guild_id, None),
+        }
     }
 
     /// Signals a change that the admin overview must reflect.
@@ -889,6 +946,12 @@ impl Hub {
             .map_or(engine_config.default_duration, |runtime| {
                 runtime.default_duration()
             });
+        // The live guard, unlike the default duration, is shared: the admin
+        // console changes it for the running engine.
+        let live_guard = self.runtime.get().map_or_else(
+            || lc_playback::LiveGuard::new(engine_config.media_live_max_duration_sec),
+            |runtime| runtime.live_guard(),
+        );
         let engine = self
             .engine
             .get_or_try_init(|| async move {
@@ -906,7 +969,8 @@ impl Hub {
                     .with_retention(time::Duration::hours(
                         i64::try_from(engine_config.playback_job_retention_hours)
                             .unwrap_or(i64::MAX),
-                    ));
+                    ))
+                    .with_live_guard(live_guard);
                 let engine = Arc::new(HubEngine::new(
                     engine_db,
                     playback_config,
@@ -1179,6 +1243,30 @@ impl Hub {
     }
 }
 
+/// Stops, through the playback engine, the job of a live that ended on its
+/// platform: every overlay gets `stop {reason: "live_ended"}`.
+pub(crate) struct HubLiveEnder(pub(crate) Weak<Hub>);
+
+impl crate::media::live::LiveEnder for HubLiveEnder {
+    fn live_ended<'a>(
+        &'a self,
+        guild_id: &'a GuildId,
+        job_id: PlaybackJobId,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            let Some(engine) = self.0.upgrade().and_then(|hub| hub.engine()) else {
+                return;
+            };
+            if let Err(error) = engine
+                .stop_with_reason(guild_id, Some(job_id), StopReason::LiveEnded)
+                .await
+            {
+                warn!(job = %job_id, error = %error, "arrêt d'un direct terminé impossible");
+            }
+        })
+    }
+}
+
 /// Adaptateur entre `lc-playback` et le hub WebSocket.
 pub struct HubSink {
     hub: Weak<Hub>,
@@ -1202,6 +1290,8 @@ impl PlaybackSink for HubSink {
             let Some(hub) = hub.upgrade() else {
                 return 0;
             };
+            // The relay starts with the job, before any overlay asks for it.
+            hub.start_live_relay(&guild_id, &payload).await;
             let delivered = hub.unicast_play(&guild_id, &payload);
             // A job started playing: the admin playback counters changed.
             hub.overview_changed();
@@ -1230,6 +1320,7 @@ impl PlaybackSink for HubSink {
         let guild_id = guild_id.clone();
         async move {
             if let Some(hub) = hub.upgrade() {
+                hub.stop_live_relays(&guild_id, &payload);
                 hub.broadcast_stop_frame(&guild_id, payload);
             }
         }
@@ -1389,6 +1480,33 @@ pub(crate) fn signed_play_payload(
     if secret.is_empty() {
         warn!("MEDIA_URL_SECRET absent : impossible de signer l'URL média d'un play");
         return None;
+    }
+    // A live is read from the relay of its job, for as long as it may play,
+    // and always from where the stream is now (no offset).
+    if media.kind == ProtocolMediaKind::Live {
+        let play_sec = payload
+            .duration_cs
+            .map_or(payload.duration_sec, |centiseconds| {
+                centiseconds.div_ceil(100)
+            });
+        let expires_at = media_url::expiry_for(media.kind, Some(play_sec), now_sec);
+        let url = media_url::sign_live_url(
+            secret.as_bytes(),
+            config.api_url.as_str(),
+            &payload.job_id,
+            client_id,
+            expires_at,
+        )
+        .ok()?;
+        let mut signed = payload.clone();
+        signed.media = Some(MediaPayload {
+            url,
+            start_offset_sec: None,
+            start_offset_cs: None,
+            artwork_url: None,
+            ..media.clone()
+        });
+        return Some(signed);
     }
     let expires_at = media_url::expiry_for(media.kind, media.duration_sec, now_sec);
     let signature = media_url::sign(

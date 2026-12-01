@@ -64,6 +64,12 @@ const SETTING_META: Record<string, SettingMeta> = {
     group: 'Médias et quotas',
     kind: 'number',
   },
+  liveMaxDurationSec: {
+    label: 'Durée maximale d’un direct (s)',
+    group: 'Lecture',
+    kind: 'number',
+    hint: 'Un direct est arrêté au bout de cette durée (de 1 à 86400 s).',
+  },
   minOverlayVersion: {
     label: 'Version minimale d’un overlay',
     group: 'Overlays',
@@ -112,6 +118,7 @@ const LEGACY_ORDER = [
   'mediaBoardMaxTotalMb',
   'mediaMaxSizeMb',
   'mediaVideoMaxHeight',
+  'liveMaxDurationSec',
   'minOverlayVersion',
   'ttsEnabled',
 ];

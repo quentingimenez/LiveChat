@@ -2964,3 +2964,272 @@ async fn media_board_patch_bounds_the_offset_by_the_exact_duration() {
     assert_eq!(body_json(&bytes)["item"]["startOffsetSec"], json!(6.39));
     assert_eq!(listed_start_offset(&app).await, json!(6.39));
 }
+
+// --------------------------------------------------------------------------
+// GET /overlay/live/{jobId}
+// --------------------------------------------------------------------------
+
+/// Live URL signed for one job and one client (`live:` namespace).
+fn signed_live_uri(job: &PlaybackJob, client: &OverlayClient, exp: u64) -> String {
+    let url = crate::media_url::sign_live_url(
+        MEDIA_SECRET.as_bytes(),
+        "http://127.0.0.1:8099",
+        &job.id.to_canonical(),
+        &client.id.to_canonical(),
+        exp,
+    )
+    .expect("signature HMAC direct");
+    url.trim_start_matches("http://127.0.0.1:8099").to_owned()
+}
+
+async fn get_error(app: &Router, uri: &str) -> (StatusCode, Value) {
+    let (status, _, bytes) = send(app, request(Method::GET, uri, None, None)).await;
+    (status, body_json(&bytes))
+}
+
+#[tokio::test]
+async fn live_route_refuses_what_is_not_a_playing_live_of_the_guild() {
+    let dir = TempDir::new().expect("tempdir");
+    let (app, db) = harness(dir.path()).await;
+    let client = make_client(
+        &guild(),
+        "Salon",
+        BEARER_TOKEN,
+        OverlaySessionMode::Normal,
+        None,
+    );
+    db.overlay_clients().create(&client).await.expect("client");
+    let stranger = make_client(
+        &other_guild(),
+        "Ailleurs",
+        OTHER_TOKEN,
+        OverlaySessionMode::Normal,
+        None,
+    );
+    db.overlay_clients()
+        .create(&stranger)
+        .await
+        .expect("client");
+    let far = fixed_now() + Duration::days(1);
+    let live = insert_asset(
+        &db,
+        dir.path(),
+        "live",
+        "video/mp4",
+        MediaKind::Live,
+        b"",
+        far,
+    )
+    .await;
+    let video = insert_asset(
+        &db,
+        dir.path(),
+        "v.mp4",
+        "video/mp4",
+        MediaKind::Video,
+        b"0",
+        far,
+    )
+    .await;
+    let exp = fixed_now_secs() + 600;
+
+    // A live job not playing yet.
+    let pending = insert_playback_job(&db, &guild(), live.id).await;
+    let (status, body) = get_error(&app, &signed_live_uri(&pending, &client, exp)).await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (StatusCode::NOT_FOUND, Some("live_not_playing"))
+    );
+
+    // Playing, but not a live.
+    let not_live = insert_playback_job(&db, &guild(), video.id).await;
+    db.playback_jobs()
+        .set_status(not_live.id, JobStatus::Playing)
+        .await
+        .expect("statut");
+    let (status, body) = get_error(&app, &signed_live_uri(&not_live, &client, exp)).await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (StatusCode::NOT_FOUND, Some("live_not_playing"))
+    );
+
+    // Only one job of a guild plays at a time.
+    db.playback_jobs()
+        .set_status(not_live.id, JobStatus::Done)
+        .await
+        .expect("statut");
+    let playing = insert_playback_job(&db, &guild(), live.id).await;
+    db.playback_jobs()
+        .set_status(playing.id, JobStatus::Playing)
+        .await
+        .expect("statut");
+    // A client of another guild, even with a valid signature.
+    let (status, body) = get_error(&app, &signed_live_uri(&playing, &stranger, exp)).await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (StatusCode::NOT_FOUND, Some("live_not_playing"))
+    );
+    // Tampered signature.
+    let uri = signed_live_uri(&playing, &client, exp);
+    let tampered = format!("{}0", &uri[..uri.len() - 1]);
+    let tampered = if tampered == uri {
+        format!("{}1", &uri[..uri.len() - 1])
+    } else {
+        tampered
+    };
+    let (status, body) = get_error(&app, &tampered).await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (StatusCode::FORBIDDEN, Some("media_url_invalid"))
+    );
+    // A signature for the asset is not one for the job.
+    let asset_signed = signed_uri(&live, &client, exp).replace(
+        &format!("/overlay/media/{}", live.id.to_canonical()),
+        &format!("/overlay/live/{}", playing.id.to_canonical()),
+    );
+    let (status, body) = get_error(&app, &asset_signed).await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (StatusCode::FORBIDDEN, Some("media_url_invalid"))
+    );
+    // Expired.
+    let (status, body) = get_error(
+        &app,
+        &signed_live_uri(&playing, &client, fixed_now_secs() - 1),
+    )
+    .await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (StatusCode::FORBIDDEN, Some("media_url_expired"))
+    );
+    // Beyond the TTL ceiling.
+    let too_far = fixed_now_secs() + crate::media_url::LIVE_URL_TTL_MAX_SEC + 3600;
+    let (status, body) = get_error(&app, &signed_live_uri(&playing, &client, too_far)).await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (StatusCode::FORBIDDEN, Some("media_url_invalid"))
+    );
+    // No signature at all.
+    let (status, _) = get_error(
+        &app,
+        &format!("/overlay/live/{}", playing.id.to_canonical()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+/// Router whose yt-dlp and ffmpeg are the relay test doubles.
+async fn live_harness(
+    media_dir: &Path,
+    tools: &crate::media::live::fake_tools::FakeLiveTools,
+) -> (Router, Db, AppState) {
+    let db = Db::open_in_memory(&DbConfig::default())
+        .await
+        .expect("base en mémoire");
+    let mut pairs: Vec<(String, String)> = vec![
+        ("API_URL".to_owned(), "http://127.0.0.1:8099".to_owned()),
+        ("MEDIA_URL_SECRET".to_owned(), MEDIA_SECRET.to_owned()),
+        (
+            "MEDIA_STORAGE_DIR".to_owned(),
+            media_dir.to_string_lossy().into_owned(),
+        ),
+    ];
+    pairs.extend(tools.config_pairs());
+    let config = Config::from_pairs(pairs).expect("configuration de test valide");
+    let clock: Arc<dyn lc_domain::Clock> = Arc::new(FixedClock::new(fixed_now()));
+    let state =
+        AppState::new(Arc::new(config), Some(db.clone()), Shutdown::detached()).with_clock(clock);
+    (crate::app::router(state.clone()), db, state)
+}
+
+/// A playing live job of the guild, and the client that reads it.
+async fn playing_live(db: &Db, media_dir: &Path) -> (PlaybackJob, OverlayClient) {
+    let client = make_client(
+        &guild(),
+        "Salon",
+        BEARER_TOKEN,
+        OverlaySessionMode::Normal,
+        None,
+    );
+    db.overlay_clients().create(&client).await.expect("client");
+    let live = insert_asset(
+        db,
+        media_dir,
+        "live",
+        "video/mp4",
+        MediaKind::Live,
+        b"",
+        fixed_now() + Duration::days(1),
+    )
+    .await;
+    let job = insert_playback_job(db, &guild(), live.id).await;
+    db.playback_jobs()
+        .set_status(job.id, JobStatus::Playing)
+        .await
+        .expect("statut");
+    (job, client)
+}
+
+#[tokio::test]
+async fn live_route_streams_the_relay_of_a_playing_live() {
+    use crate::media::live::fake_tools::{FakeLiveTools, INIT};
+
+    let dir = TempDir::new().expect("tempdir");
+    let tools = FakeLiveTools::new();
+    let (app, db, state) = live_harness(dir.path(), &tools).await;
+    let (job, client) = playing_live(&db, dir.path()).await;
+    let uri = signed_live_uri(&job, &client, fixed_now_secs() + 600);
+
+    let response = app
+        .clone()
+        .oneshot(request(Method::GET, &uri, None, None))
+        .await
+        .expect("réponse HTTP");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "video/mp4");
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    assert_eq!(response.headers()["x-content-type-options"], "nosniff");
+    // ffmpeg ends its stream: the relay starts over and this response ends.
+    let body = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        to_bytes(response.into_body(), usize::MAX),
+    )
+    .await
+    .expect("le flux se termine")
+    .expect("corps lisible");
+    assert!(body.starts_with(INIT), "le flux commence par son init");
+    assert!(state.live.is_running(job.id), "relais démarré par la route");
+
+    // A client removed since is refused.
+    db.overlay_clients()
+        .revoke(client.id, fixed_now())
+        .await
+        .expect("révocation");
+    let (status, body) = get_error(&app, &uri).await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (StatusCode::FORBIDDEN, Some("media_url_invalid"))
+    );
+    state.live.stop(&guild(), None);
+}
+
+#[tokio::test]
+async fn live_route_says_when_the_relay_has_nothing_to_give() {
+    use crate::media::live::fake_tools::FakeLiveTools;
+
+    let dir = TempDir::new().expect("tempdir");
+    let tools = FakeLiveTools::new();
+    tools.set("broken", true);
+    let (app, db, state) = live_harness(dir.path(), &tools).await;
+    let (job, client) = playing_live(&db, dir.path()).await;
+    let (status, body) = get_error(
+        &app,
+        &signed_live_uri(&job, &client, fixed_now_secs() + 600),
+    )
+    .await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (StatusCode::SERVICE_UNAVAILABLE, Some("live_unavailable"))
+    );
+    state.live.stop(&guild(), None);
+}

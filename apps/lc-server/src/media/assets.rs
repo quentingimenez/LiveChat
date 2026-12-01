@@ -311,6 +311,63 @@ pub async fn mark_ready(
     })
 }
 
+/// What a probe of a running live tells about it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveDetails {
+    /// Canonical link of the live.
+    pub source_url: String,
+    /// Title of the live, if any.
+    pub title: Option<String>,
+    /// Picture size of the relayed stream, if known.
+    pub width: Option<i64>,
+    /// Picture height of the relayed stream, if known.
+    pub height: Option<i64>,
+}
+
+/// Turns an asset into a running live, `READY`: kind `LIVE`, no file, no
+/// length, status `ONLINE` checked at `now`.
+///
+/// Like [`mark_ready`], the identity (`source_hash`) is kept and the expiry
+/// is only ever pushed back.
+pub async fn mark_live(
+    db: &Db,
+    asset_id: MediaAssetId,
+    live: &LiveDetails,
+    now: UtcDateTime,
+    ttl: TimeDuration,
+) -> MediaServiceResult<MediaAsset> {
+    let is_vertical =
+        matches!((live.width, live.height), (Some(width), Some(height)) if height > width);
+    sqlx::query(
+        "UPDATE media_assets \
+            SET source_url = ?, source_title = ?, kind = 'LIVE', mime = 'video/mp4', \
+                duration_sec = NULL, duration_cs = NULL, width = ?, height = ?, is_vertical = ?, \
+                storage_path = '', size_bytes = 0, status = 'READY', error = NULL, \
+                live_status = 'ONLINE', live_checked_at = ?, last_accessed_at = ?, \
+                expires_at = MAX(expires_at, ?) \
+          WHERE id = ?",
+    )
+    .bind(live.source_url.as_str())
+    .bind(live.title.as_deref())
+    .bind(live.width)
+    .bind(live.height)
+    .bind(i64::from(is_vertical))
+    .bind(datetime_to_ms(now))
+    .bind(datetime_to_ms(now))
+    .bind(datetime_to_ms(now + ttl))
+    .bind(asset_id.to_canonical())
+    .execute(db.pool())
+    .await
+    .map_err(lc_db::DbError::from)?;
+
+    db.media_assets().get(asset_id).await?.ok_or_else(|| {
+        MediaServiceError::Database(lc_db::DbError::Domain(lc_domain::DomainError::not_found(
+            "media_assets",
+            asset_id.to_string(),
+        )))
+    })
+}
+
 /// Épingle un asset `READY` (expiration à 100 ans) pour sa présence au board.
 ///
 /// Parité legacy `ensurePinnedExpiry` : seules les échéances plus courtes sont

@@ -785,6 +785,33 @@
   fill: currentColor;
 }
 
+/* A live card says LIVE, red while its platform says it runs. */
+.live-badge {
+  position: absolute;
+  left: 6px;
+  top: 6px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: #fff;
+  background: var(--scrim);
+}
+
+.live-badge.is-online {
+  background: #d93636;
+}
+
+.live-badge.is-offline {
+  opacity: 0.7;
+}
+
+/* The selection tick takes the corner: the mark steps aside. */
+.grid.is-selecting .live-badge {
+  left: 36px;
+}
+
 /* An audio shown by its picture keeps a small audio mark. */
 .kind-badge {
   position: absolute;

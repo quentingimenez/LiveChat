@@ -844,7 +844,7 @@ currentJob?: CurrentJob }`
 }
 MediaPayload = {
   assetId: string, url: string, mime: string,
-  kind: "image"|"audio"|"video",
+  kind: "image"|"audio"|"video"|"live",
   durationSec: number|null, isVertical: boolean,
   startOffsetSec: number|null,
   startOffsetCs?: number|null
@@ -866,13 +866,22 @@ TweetCardVideo = { url: string, mime: string|null, isVertical: boolean|null,
 fait foi. Le client ne dépasse jamais la fin réelle du média même si `durationCs` est plus grand.
 `currentJob` (§6.1.1) étant un `PlayPayload`, il porte le même champ.
 
+**Direct (`kind: "live"`)** : `url` pointe sur `GET /overlay/live/{jobId}?clientId&exp&sig`
+(signature sur la clé `live:{jobId}`, durée de vie bornée par `LIVE_URL_TTL_MAX_SEC`), un MP4
+fragmenté relayé par le serveur depuis l'endroit où en est le direct. `durationSec`/`durationCs`
+ne sont que le garde-fou du serveur (`MEDIA_LIVE_MAX_DURATION_SEC`, 12 h par défaut, réglable à
+chaud) : le client n'affiche ni compte à rebours ni progression, n'applique aucun
+`startOffset*` et ne quitte l'écran que sur un `stop`. Un flux coupé est rouvert sur la même URL.
+Un direct refuse la pause (`ack` `not_pausable`) et le déplacement.
+
 **Clés inconnues (rév. 4)** : `lc-protocol` conserve les clés non modélisées de `PlayPayload` et
 `TweetCardPayload` dans un champ `extra` (`#[serde(flatten)] serde_json::Map`), ré-émises à
 l'identique lors de la sérialisation (une map vide n'émet aucune clé). Ce round-trip fidèle est
 vérifié par un test dédié des fixtures golden.
 
 ### 7.10 `StopPayload` / `PausePayload` / `SeekPayload`
-`StopPayload = { reason: "manual"|"preempt"|"revoked"|"purge", jobId: string|null }`.
+`StopPayload = { reason: "manual"|"preempt"|"revoked"|"purge"|"live_ended"|"live_limit", jobId: string|null }`.
+`live_ended` : la plateforme a coupé le direct ; `live_limit` : le garde-fou de durée l'a arrêté.
 `PausePayload = { paused: boolean, jobId?: string, remainingMs?: number }` (rév. 5) : `remainingMs`
 présent à la pause, omis à la reprise ; `jobId` omis quand aucun job n'est visé.
 `SeekPayload = { jobId: string, positionMs: number, remainingMs: number, paused: boolean }`

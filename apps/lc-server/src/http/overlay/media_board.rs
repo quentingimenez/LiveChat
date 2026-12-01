@@ -248,13 +248,25 @@ pub(crate) async fn list_items_payload(
             None => continue,
         };
         let asset_id = asset.id.to_canonical();
-        let media_url = match sign(&asset_id) {
-            Ok(url) => url,
-            Err(error) => {
-                tracing::warn!(%error, "signature d'une URL du board impossible");
-                return Err(super::internal_error());
+        // A live has no file to preview: the board shows its status instead.
+        let is_live = asset.kind == lc_domain::MediaKind::Live;
+        let media_url = if is_live {
+            None
+        } else {
+            match sign(&asset_id) {
+                Ok(url) => Some(url),
+                Err(error) => {
+                    tracing::warn!(%error, "signature d'une URL du board impossible");
+                    return Err(super::internal_error());
+                }
             }
         };
+        let live_status = row
+            .live_status
+            .as_deref()
+            .filter(|_| is_live)
+            .and_then(|raw| lc_domain::LiveStatus::from_db_str(raw).ok())
+            .map(lc_domain::LiveStatus::as_wire_str);
         let artwork = match (&row.item.artwork_asset_id, &row.artwork) {
             (Some(_), Some(artwork)) if artwork.is_ready() => {
                 match sign(&artwork.id.to_canonical()) {
@@ -330,6 +342,9 @@ pub(crate) async fn list_items_payload(
                 "favorite".to_owned(),
                 serde_json::json!(favorites.contains(&row.item.id)),
             );
+            // `online` / `offline` for a live (what its platform said last),
+            // `null` for every other media.
+            object.insert("liveStatus".to_owned(), serde_json::json!(live_status));
         }
         items.push(payload);
     }
@@ -2003,7 +2018,7 @@ async fn load_board_page(
                 a.is_vertical AS asset_is_vertical, a.storage_path AS asset_storage_path, \
                 a.size_bytes AS asset_size_bytes, a.status AS asset_status, a.error AS asset_error, \
                 a.last_accessed_at AS asset_last_accessed_at, a.expires_at AS asset_expires_at, \
-                a.created_at AS asset_created_at, \
+                a.created_at AS asset_created_at, a.live_status AS asset_live_status, \
                 art.id AS art_id, art.source_hash AS art_source_hash, art.source_url AS art_source_url, \
                 art.source_title AS art_source_title, art.kind AS art_kind, art.mime AS art_mime, \
                 art.duration_sec AS art_duration_sec, art.duration_cs AS art_duration_cs, \
@@ -2088,6 +2103,7 @@ async fn load_board_page(
             asset: joined_asset(&raw, "asset")?,
             artwork: joined_asset(&raw, "art")?,
             thumbnail: joined_asset(&raw, "thumb")?,
+            live_status: raw.try_get("asset_live_status")?,
             created_by_member_id: raw.try_get("created_by_member_id")?,
             author: None,
         });
@@ -2135,6 +2151,8 @@ struct BoardRow {
     artwork: Option<MediaAsset>,
     /// Miniature de la vidéo (couverture prête), si elle existe.
     thumbnail: Option<MediaAsset>,
+    /// Last status of a live (`ONLINE` / `OFFLINE`), `None` otherwise.
+    live_status: Option<String>,
     /// Membre auteur (`media_board_items.created_by_member_id`), s'il est connu.
     created_by_member_id: Option<String>,
     /// Auteur résolu pour l'affichage (voir [`BoardAuthors`]).

@@ -66,11 +66,11 @@ mod payload;
 mod sink;
 mod store;
 
-pub use config::PlaybackConfig;
+pub use config::{LiveGuard, PlaybackConfig};
 pub use engine::{
-    EngineHealth, PlaybackEndedEvent, PlaybackEngine, PlaybackEngineState, PlaybackHealth,
-    PlaybackStateEvent, PlaybackStateOutcome, PurgeReport, ReleaseOutcome, SeekResult, SeekState,
-    SeekTarget, StopOutcome, TickReport,
+    EngineHealth, PauseResult, PauseState, PlaybackEndedEvent, PlaybackEngine, PlaybackEngineState,
+    PlaybackHealth, PlaybackStateEvent, PlaybackStateOutcome, PurgeReport, ReleaseOutcome,
+    SeekResult, SeekState, SeekTarget, StopOutcome, TickReport,
 };
 pub use error::{PlaybackError, PlaybackResult};
 pub use sink::PlaybackSink;

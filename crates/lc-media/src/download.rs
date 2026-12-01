@@ -762,10 +762,18 @@ pub fn build_ytdlp_args(
         // Le titre est imprimé AVANT le chemin : le parseur du chemin lit la
         // sortie en partant de la fin, la ligne de chemin reste donc la
         // dernière candidate, et le titre est ce qui précède.
+        // Says whether the source is live before the match filter below skips
+        // it (see `crate::live::LIVE_STATUS_PRINT`).
+        "--print".to_string(),
+        crate::live::LIVE_STATUS_PRINT.to_string(),
         "--print".to_string(),
         "after_move:%(title)s".to_string(),
         "--print".to_string(),
         "after_move:filepath".to_string(),
+        // A live would be recorded until the timeout: yt-dlp skips it and the
+        // caller relays it instead (see `crate::live`).
+        "--match-filter".to_string(),
+        crate::live::LIVE_MATCH_FILTER.to_string(),
         "--max-filesize".to_string(),
         format!("{max_megabytes}M"),
         "--format".to_string(),
@@ -990,6 +998,12 @@ pub async fn download_with_ytdlp(
         MediaErrorCode::DownloadFailed,
     )
     .await?;
+    if crate::live::ytdlp_skipped_live(&output.stdout) {
+        return Err(MediaError::new(
+            MediaErrorCode::LiveStream,
+            "ce lien pointe sur un direct en cours",
+        ));
+    }
     let parsed = parse_ytdlp_output(&output.stdout, temp_dir);
     let path = match parsed.path {
         Some(path) if path.exists() => path,
@@ -1597,7 +1611,7 @@ pub fn default_mime(kind: MediaKind) -> &'static str {
     match kind {
         MediaKind::Image => "image/jpeg",
         MediaKind::Audio => "audio/mpeg",
-        MediaKind::Video => "video/mp4",
+        MediaKind::Video | MediaKind::Live => "video/mp4",
     }
 }
 
@@ -1663,6 +1677,16 @@ mod tests {
         assert!(args.contains(&"--no-playlist".to_string()));
         assert!(args.contains(&"--no-progress".to_string()));
         assert!(args.contains(&"--no-warnings".to_string()));
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "--match-filter" && pair[1] == "!is_live"),
+            "un direct ne doit jamais être enregistré : {args:?}"
+        );
+        assert!(
+            args.windows(2).any(|pair| pair[0] == "--print"
+                && pair[1] == "pre_process:[lc-media] live_status=%(live_status)s"),
+            "le statut du direct est imprimé avant le filtre : {args:?}"
+        );
         // Le titre est imprimé avant le chemin : la recherche du chemin part
         // de la fin, la ligne de chemin reste donc la dernière candidate.
         let title_print = args

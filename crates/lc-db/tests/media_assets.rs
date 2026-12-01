@@ -5,7 +5,7 @@
 mod common;
 
 use lc_db::DbError;
-use lc_domain::{JobStatus, MediaAssetId, MediaKind, MediaStatus};
+use lc_domain::{JobStatus, LiveStatus, MediaAssetId, MediaKind, MediaStatus};
 use time::Duration;
 
 #[tokio::test]
@@ -503,4 +503,59 @@ async fn pagination_keyset_departage_les_medias_de_meme_date() {
     seen.sort();
     inserted.sort();
     assert_eq!(seen, inserted, "le curseur avance à date égale");
+}
+
+#[tokio::test]
+async fn statut_live_enregistre_et_relu_pour_un_live_seulement() {
+    let (db, _dir) = common::temp_db().await;
+    let repo = db.media_assets();
+    let now = common::now();
+    let mut live = common::sample_asset("hash-live", now);
+    live.kind = MediaKind::Live;
+    live.storage_path = String::new();
+    live.size_bytes = 0;
+    live.duration_sec = None;
+    live.duration_cs = None;
+    repo.insert(&live).await.unwrap();
+    assert_eq!(
+        repo.get(live.id).await.unwrap().unwrap(),
+        live,
+        "un live fait l'aller-retour SQL"
+    );
+    assert_eq!(
+        repo.live_status(live.id).await.unwrap(),
+        None,
+        "jamais vérifié"
+    );
+
+    assert!(repo
+        .set_live_status(live.id, LiveStatus::Online, now)
+        .await
+        .unwrap());
+    assert_eq!(
+        repo.live_status(live.id).await.unwrap(),
+        Some((LiveStatus::Online, now))
+    );
+    let later = now + Duration::minutes(5);
+    assert!(repo
+        .set_live_status(live.id, LiveStatus::Offline, later)
+        .await
+        .unwrap());
+    assert_eq!(
+        repo.live_status(live.id).await.unwrap(),
+        Some((LiveStatus::Offline, later))
+    );
+
+    // Une vidéo n'a pas de statut de live, et un id inconnu ne fait rien.
+    let video = common::sample_asset("hash-video", now);
+    repo.insert(&video).await.unwrap();
+    assert!(!repo
+        .set_live_status(video.id, LiveStatus::Online, now)
+        .await
+        .unwrap());
+    assert_eq!(repo.live_status(video.id).await.unwrap(), None);
+    assert!(!repo
+        .set_live_status(MediaAssetId::new_v4(), LiveStatus::Online, now)
+        .await
+        .unwrap());
 }

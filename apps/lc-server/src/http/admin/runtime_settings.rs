@@ -72,6 +72,7 @@ pub(super) async fn patch(
             "mediaBoardMaxTotalMb" => overrides.media_board_max_total_mb = nullable_u64(value)?,
             "mediaMaxSizeMb" => overrides.media_max_size_mb = nullable_u64(value)?,
             "mediaVideoMaxHeight" => overrides.media_video_max_height = nullable_u32(value)?,
+            "liveMaxDurationSec" => overrides.live_max_duration_sec = nullable_live_guard(value)?,
             "minOverlayVersion" => overrides.min_overlay_version = nullable_version(value)?,
             "ttsEnabled" => overrides.tts_enabled = nullable_bool(value)?,
             unknown => {
@@ -115,6 +116,17 @@ fn nullable_u32(value: &Value) -> Result<Option<u32>, AdminError> {
             .map(Some)
             .map_err(|_| invalid_payload()),
         None => Ok(None),
+    }
+}
+
+/// `null` resets to the environment value; otherwise a live guard from 1 s
+/// to 24 h.
+fn nullable_live_guard(value: &Value) -> Result<Option<u64>, AdminError> {
+    match nullable_u64(value)? {
+        Some(seconds) if !crate::config::is_valid_live_max_duration(seconds) => {
+            Err(invalid_payload())
+        }
+        other => Ok(other),
     }
 }
 
@@ -190,6 +202,11 @@ fn settings_payload(state: &AppState) -> Value {
                 json!(state.runtime().media_video_max_height()),
                 overrides.media_video_max_height.is_some(),
                 json!(config.media_video_max_height),
+            ),
+            "liveMaxDurationSec": setting(
+                json!(state.runtime().live_max_duration_sec()),
+                overrides.live_max_duration_sec.is_some(),
+                json!(config.media_live_max_duration_sec),
             ),
             "minOverlayVersion": setting(
                 json!(state.runtime().min_overlay_version()),

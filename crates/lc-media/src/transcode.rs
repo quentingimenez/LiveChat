@@ -216,6 +216,11 @@ async fn normalize_downloaded_media_with_min_image_size(
         ),
         MediaKind::Audio => normalize_audio(input, output_base, probed.as_ref(), config).await,
         MediaKind::Video => normalize_video(input, output_base, probed.as_ref(), config).await,
+        // A live is relayed while it lasts, never stored.
+        MediaKind::Live => Err(MediaError::new(
+            MediaErrorCode::LiveStream,
+            "un direct est relayé, jamais enregistré",
+        )),
     }
 }
 

@@ -307,6 +307,9 @@ pub struct Config {
     pub media_max_size_mb: u64,
     /// `MEDIA_VIDEO_MAX_HEIGHT` (défaut `1080`).
     pub media_video_max_height: u32,
+    /// `MEDIA_LIVE_MAX_DURATION_SEC` (default `43200`, 12 h): how long a live
+    /// may play before the server stops it, from 1 s to 24 h.
+    pub media_live_max_duration_sec: u64,
     /// `MEDIA_VIDEO_ENCODER` (défaut `auto`).
     pub media_video_encoder: VideoEncoder,
     /// `MEDIA_VIDEO_NVENC_PRESET` (défaut `p4`).
@@ -504,6 +507,12 @@ impl Config {
             env.parsed("MEDIA_MAX_SIZE_MB", 2048, "entier positif", parse_u64)?;
         let media_video_max_height =
             env.parsed("MEDIA_VIDEO_MAX_HEIGHT", 1080, "entier positif", parse_u32)?;
+        let media_live_max_duration_sec = env.parsed(
+            "MEDIA_LIVE_MAX_DURATION_SEC",
+            lc_protocol::DEFAULT_LIVE_MAX_DURATION_SEC,
+            "entier de 1 à 86400",
+            parse_live_max_duration,
+        )?;
         let media_video_encoder = env.parsed(
             "MEDIA_VIDEO_ENCODER",
             VideoEncoder::Auto,
@@ -618,6 +627,7 @@ impl Config {
             media_translate_timeout_ms,
             media_max_size_mb,
             media_video_max_height,
+            media_live_max_duration_sec,
             media_video_encoder,
             media_video_nvenc_preset,
             media_video_preset,
@@ -829,6 +839,16 @@ fn parse_u32(raw: &str) -> Option<u32> {
 
 fn parse_u64(raw: &str) -> Option<u64> {
     raw.trim().parse::<u64>().ok()
+}
+
+/// A live guard, in seconds: from 1 to [`lc_protocol::LIVE_MAX_DURATION_LIMIT_SEC`].
+fn parse_live_max_duration(raw: &str) -> Option<u64> {
+    parse_u64(raw).filter(|seconds| is_valid_live_max_duration(*seconds))
+}
+
+/// `true` when `seconds` is an acceptable live guard.
+pub fn is_valid_live_max_duration(seconds: u64) -> bool {
+    (1..=lc_protocol::LIVE_MAX_DURATION_LIMIT_SEC).contains(&seconds)
 }
 
 fn parse_f64(raw: &str) -> Option<f64> {
@@ -1260,6 +1280,34 @@ mod tests {
             assert!(
                 matches!(error, ConfigError::Invalid { name: reported, .. } if reported == name),
                 "variable {name} : erreur inattendue {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn live_guard_defaults_to_twelve_hours_and_stays_within_a_day() {
+        let config = config_with(&[("API_URL", "http://localhost:3000")]);
+        assert_eq!(config.media_live_max_duration_sec, 43_200);
+        let config = config_with(&[
+            ("API_URL", "http://localhost:3000"),
+            ("MEDIA_LIVE_MAX_DURATION_SEC", "86400"),
+        ]);
+        assert_eq!(config.media_live_max_duration_sec, 86_400);
+        for value in ["0", "86401", "-1", "douze"] {
+            let error = Config::from_pairs(pairs(&[
+                ("API_URL", "http://localhost:3000"),
+                ("MEDIA_LIVE_MAX_DURATION_SEC", value),
+            ]))
+            .expect_err("garde-fou hors bornes");
+            assert!(
+                matches!(
+                    error,
+                    ConfigError::Invalid {
+                        name: "MEDIA_LIVE_MAX_DURATION_SEC",
+                        ..
+                    }
+                ),
+                "valeur {value} : erreur inattendue {error:?}"
             );
         }
     }

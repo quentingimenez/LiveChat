@@ -72,20 +72,29 @@ pub(crate) fn dispatch_timing(
     guild: Option<&Guild>,
     config: &PlaybackConfig,
 ) -> PlaybackTiming {
-    let mut total_cs = job
-        .duration_cs
-        .filter(|duration| *duration > 0)
-        .or_else(|| (job.duration_sec > 0).then(|| job.duration_sec.saturating_mul(CS_PER_SEC)))
-        .or_else(|| media_duration_cs(media))
-        .unwrap_or_else(|| {
-            config
-                .default_duration_sec
-                .max(1)
-                .saturating_mul(CS_PER_SEC)
-        });
+    // A live has no length: it plays for the safety guard, whatever its job
+    // says, and the guild's media cap does not shorten it (only Stop, the
+    // platform or the guard end it).
+    let live = media.is_some_and(|asset| asset.kind == DomainMediaKind::Live);
+    let mut total_cs = if live {
+        i64::try_from(config.live_guard.seconds())
+            .unwrap_or(i64::MAX)
+            .saturating_mul(CS_PER_SEC)
+    } else {
+        job.duration_cs
+            .filter(|duration| *duration > 0)
+            .or_else(|| (job.duration_sec > 0).then(|| job.duration_sec.saturating_mul(CS_PER_SEC)))
+            .or_else(|| media_duration_cs(media))
+            .unwrap_or_else(|| {
+                config
+                    .default_duration_sec
+                    .max(1)
+                    .saturating_mul(CS_PER_SEC)
+            })
+    };
     if let Some(max_media_time) = guild
         .and_then(|guild| guild.max_media_time)
-        .filter(|max| *max > 0)
+        .filter(|max| *max > 0 && !live)
     {
         total_cs = total_cs.min(max_media_time.saturating_mul(CS_PER_SEC));
     }
@@ -226,6 +235,7 @@ fn protocol_media_kind(kind: DomainMediaKind) -> ProtocolMediaKind {
         DomainMediaKind::Image => ProtocolMediaKind::Image,
         DomainMediaKind::Audio => ProtocolMediaKind::Audio,
         DomainMediaKind::Video => ProtocolMediaKind::Video,
+        DomainMediaKind::Live => ProtocolMediaKind::Live,
     }
 }
 
@@ -376,6 +386,39 @@ mod tests {
             dispatch_timing(&playback_job(64, 0), None, Some(&guild), &config),
             playback_timing(500, 0, 500),
             "le plafond de guilde s'applique en cs"
+        );
+    }
+
+    #[test]
+    fn dispatch_timing_ignores_a_zero_duration_in_centiseconds() {
+        let config = PlaybackConfig::default();
+        let mut job = playback_job(7, 0);
+        job.duration_cs = Some(0);
+        assert_eq!(
+            dispatch_timing(&job, None, None, &config).total_cs,
+            700,
+            "0 cs is no duration: the seconds take over"
+        );
+    }
+
+    #[test]
+    fn dispatch_timing_gives_a_live_its_guard_whatever_the_job_or_guild_says() {
+        let config = PlaybackConfig::default();
+        config.live_guard.set(3_600);
+        let guild = guild_with_max(Some(5));
+        let live = media_asset(DomainMediaKind::Live, None);
+        let mut job = playback_job(30, 0);
+        job.duration_cs = Some(3_000);
+        assert_eq!(
+            dispatch_timing(&job, Some(&live), Some(&guild), &config),
+            playback_timing(360_000, 0, 360_000),
+            "le garde-fou du direct remplace la durée du job et le plafond de guilde"
+        );
+        let video = media_asset(DomainMediaKind::Video, Some(60));
+        assert_eq!(
+            dispatch_timing(&playback_job(0, 0), Some(&video), Some(&guild), &config).total_cs,
+            500,
+            "une vidéo reste plafonnée par la guilde"
         );
     }
 
@@ -581,7 +624,16 @@ mod tests {
             "l'URL doit rester bornée : {}",
             media.url
         );
-        assert!(!media.url.contains("65"));
+        assert!(
+            !media.url.contains("startOffsetSec=65"),
+            "l'URL ne doit pas porter l'offset brut : {}",
+            media.url
+        );
+        assert!(
+            !media.url.contains("#t=65"),
+            "l'URL ne doit pas porter l'offset brut : {}",
+            media.url
+        );
     }
 
     #[test]

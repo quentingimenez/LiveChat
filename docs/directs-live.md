@@ -92,3 +92,37 @@ prioritaire.
 | Fin de lecture | Stop manuel, fin du direct, ou garde-fou de durée |
 | Garde-fou | Plafond réglable, 12 h proposé par défaut |
 | Archivage | Aucun enregistrement du direct |
+
+## Mise en œuvre
+
+- **Détection** : le serveur interroge la plateforme avec yt-dlp. Un lien de chaîne
+  (`youtube.com/@x/live`, `twitch.tv/x`, `tiktok.com/@x/live`) est reconnu tout de
+  suite ; un lien de vidéo YouTube qui s'avère être un direct en cours bascule sur le
+  même chemin.
+- **Diffusion** : le serveur relaie le flux (`GET /overlay/live/{jobId}`, URL signée
+  pour chaque overlay) sans le réencoder ni l'enregistrer. Le relais s'arrête quand
+  plus aucun overlay ne le lit.
+  - Un overlay qui rejoint reçoit les trois derniers fragments, pas le seul dernier :
+    les plateformes livrent le direct par paquets de quelques secondes, et avec un
+    seul fragment d'avance l'image gelait entre deux paquets. Le direct est donc
+    affiché une dizaine de secondes derrière la plateforme.
+  - TikTok refuse son flux HLS hors de son lecteur (403) : le relais prend son flux
+    FLV direct.
+  - Twitch insère des publicités dans le flux d'un spectateur anonyme (une trentaine
+    de secondes au début, plus pendant les coupures du streamer), dans une autre
+    résolution que le direct, ce qui coupait la copie. Le serveur lit donc lui-même
+    la playlist Twitch et ne transmet que les segments du direct (titrés `live`) :
+    pas de publicité à l'écran. Le direct démarre au premier segment qui suit la
+    publicité d'ouverture : l'image arrive une trentaine de secondes après le
+    lancement (le relais et sa route attendent jusqu'à 45 s, sans le délai de 30 s
+    des autres routes). Une coupure publicitaire en cours de direct apparaît comme
+    une image figée.
+  - Si le flux casse alors que la plateforme dit le direct en cours, le relais repart.
+    Au-delà de 5 relances de suite (chacune après moins d'une minute de lecture), le
+    direct est arrêté ; une lecture d'une minute ou plus remet ce compte à zéro.
+- **Garde-fou** : `MEDIA_LIVE_MAX_DURATION_SEC` (43200 s par défaut, de 1 à 86400),
+  modifiable à chaud dans la console d'administration (« Durée maximale d'un
+  direct »). Une nouvelle valeur vaut pour les directs lancés ensuite.
+- **Board** : l'élément porte un badge **LIVE** (rouge quand le direct tourne) et
+  son état « En direct » / « Hors ligne », mis à jour à chaque lancement. Ni
+  édition, ni point de départ, ni rafraîchissement depuis la source.

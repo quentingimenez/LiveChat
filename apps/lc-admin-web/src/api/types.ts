@@ -576,7 +576,12 @@ export interface MediaBoardItem {
 
 export interface MediaBoardItemsResponse {
   items: MediaBoardItem[];
-  nextOffset?: number;
+  /** Opaque cursor of the next page; `null` on the last page. */
+  nextCursor: string | null;
+  /** Total item count, only on the first page (`null` after it). */
+  total: number | null;
+  /** Effective page size echoed by the server. */
+  limit: number;
 }
 
 export interface RightsCell {

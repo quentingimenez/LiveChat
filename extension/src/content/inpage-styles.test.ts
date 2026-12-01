@@ -68,11 +68,28 @@ describe('feuille de styles YouTube', () => {
     expect(floating['border-radius']).toBe('999px');
   });
 
-  it('garde une pastille ronde pour le rail Shorts et le bouton flottant', () => {
+  it('garde une pastille ronde de 48 px pour le rail Shorts', () => {
     const shorts = declarationsFor(youtubeInpageStyles, '.lce-button-youtube-shorts');
 
     expect(shorts.width).toBe('48px');
     expect(shorts['border-radius']).toBe('999px');
+  });
+
+  it('donne au slot Shorts le gabarit des actions natives de la rail', () => {
+    // Relevé sur la rail 2026 : chaque action native occupe 48 px de large et
+    // 78 px de haut, dont 8 px de padding bas pour son libellé. Le bouton est
+    // un frère de ces actions, plus un élément flottant.
+    const slot = declarationsFor(youtubeInpageStyles, '.lce-youtube-shorts-slot');
+
+    expect(slot.width).toBe('48px');
+    expect(slot.height).toBe('78px');
+    expect(slot.padding).toBe('0 0 8px');
+    expect(slot['box-sizing']).toBe('border-box');
+    expect(slot.flex).toBe('0 0 auto');
+  });
+
+  it('ne fixe plus la pastille Shorts hors du flux de la page', () => {
+    expect(youtubeInpageStyles).not.toContain('.lce-button-youtube-shorts-floating');
   });
 
   it('espace le bouton de 8 px, comme entre les groupes d’action', () => {

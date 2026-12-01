@@ -70,7 +70,6 @@ html[dark] {
      cercle, on garde la pastille ronde du rail Shorts. */
   border-radius: 999px;
 }
-.lce-button-youtube-shorts-floating,
 .lce-button-youtube-watch-floating {
   position: fixed;
   z-index: 2147483646;
@@ -81,15 +80,22 @@ html[dark] {
   background: #272727;
   color: #fff;
 }
-.lce-button-youtube-shorts-floating:hover,
 .lce-button-youtube-watch-floating:hover {
   background: #303030;
 }
 .lce-youtube-shorts-slot {
+  /* Même gabarit que les actions natives de la rail Shorts : 48 px de large,
+     78 px de haut dont 8 px de padding bas pour le libellé. Le bouton est un
+     frère des boutons J'aime, Commenter, Partager et Remixer, donc il suit le
+     scroll et les animations de la page sans coordonnées calculées. */
   display: flex;
+  flex: 0 0 auto;
+  align-items: flex-start;
   justify-content: center;
-  width: 100%;
-  margin-bottom: 12px;
+  width: 48px;
+  height: 78px;
+  padding: 0 0 8px;
+  box-sizing: border-box;
   pointer-events: auto;
   z-index: 3;
 }

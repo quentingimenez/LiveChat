@@ -983,7 +983,16 @@ export function renderBoard() {
     null,
     head,
     stale,
-    h('div', { class: 'board' }, content),
+    // The first page is already painted while the rest of the board is being
+    // walked: say so after the grid instead of leaving the board looking final.
+    h(
+      'div',
+      { class: 'board' },
+      content,
+      state.itemsLoaded && !state.itemsComplete
+        ? h('div', { class: 'board-loading-more', role: 'status' }, 'Chargement des médias suivants…')
+        : null,
+    ),
     state.selecting ? renderSelectionBar() : null,
     // Last, so `.board + .selection-bar` stays adjacent for the bar's bottom
     // padding; the fixed button takes no slot in the flow.

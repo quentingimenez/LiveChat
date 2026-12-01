@@ -142,6 +142,12 @@ async fn admin_media_board_items_match_the_overlay_list_shape() {
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["total"], 1);
+    assert_eq!(body["limit"], 50);
+    assert!(body["nextCursor"].is_null());
+    assert!(
+        body.get("offset").is_none(),
+        "la réponse admin ne doit plus exposer offset"
+    );
     assert_eq!(body["items"][0]["mediaAssetId"], asset.id.to_canonical());
     assert_eq!(body["items"][0]["canEdit"], true);
     assert!(body["items"][0]["mediaUrl"]
@@ -159,6 +165,50 @@ async fn admin_media_board_items_match_the_overlay_list_shape() {
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(body["error"], "forbidden");
+}
+
+#[tokio::test]
+async fn admin_media_board_items_follow_cursor_pages() {
+    let harness = Harness::with_pairs(&[("MEDIA_URL_SECRET", "secret-admin-board")]).await;
+    let db = harness.db();
+    let guild_id = guild_id();
+    db.guilds().upsert(&guild(GUILD)).await.unwrap();
+    let client = overlay_client(&guild_id, OverlaySessionMode::Normal);
+    db.overlay_clients().create(&client).await.unwrap();
+
+    let first_asset = media_asset(1024, &harness.path("board-first.png"));
+    db.media_assets().insert(&first_asset).await.unwrap();
+    let mut first_item = board_item(&guild_id, first_asset.id);
+    first_item.created_at = lc_domain::time::ms_to_datetime(1_700_000_002_000).unwrap();
+    db.media_board().create(&first_item).await.unwrap();
+
+    let second_asset = media_asset(512, &harness.path("board-second.png"));
+    db.media_assets().insert(&second_asset).await.unwrap();
+    let mut second_item = board_item(&guild_id, second_asset.id);
+    second_item.created_at = lc_domain::time::ms_to_datetime(1_700_000_001_000).unwrap();
+    db.media_board().create(&second_item).await.unwrap();
+
+    let base = format!("/admin/api/guilds/{GUILD}/media-board/items");
+    let (status, first_page) = harness.call(Method::GET, &format!("{base}?limit=1")).await;
+    assert_eq!(status, StatusCode::OK, "{first_page}");
+    assert_eq!(first_page["total"], 2);
+    assert_eq!(
+        first_page["items"][0]["id"],
+        first_item.id.to_canonical(),
+        "premier item : le plus récent"
+    );
+    let cursor = first_page["nextCursor"]
+        .as_str()
+        .expect("curseur de la page suivante")
+        .to_owned();
+
+    let (status, second_page) = harness
+        .call(Method::GET, &format!("{base}?limit=1&cursor={cursor}"))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{second_page}");
+    assert!(second_page["total"].is_null());
+    assert!(second_page["nextCursor"].is_null());
+    assert_eq!(second_page["items"][0]["id"], second_item.id.to_canonical());
 }
 
 // ---------------------------------------------------------------------------

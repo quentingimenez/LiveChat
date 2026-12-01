@@ -54,6 +54,20 @@ attendu :
    corriger sur la même branche, pousser, revérifier — jamais merger rouge.
    CI bloquée par l'infrastructure (runner indisponible, file d'attente) :
    rapporter et attendre, ne pas merger.
+
+   **Suivre la PR de bout en bout, soi-même, jusqu'au merge.** Ne jamais
+   activer « Auto-fix » (surveillance de PR de l'app Claude) : il ne merge pas
+   quand tout est vert et ne remet pas à jour une branche en retard. L'agent
+   surveille lui-même la PR (`gh pr checks --watch`, `gh pr view --json
+   mergeStateStatus`) et enchaîne sans attendre qu'on le relance :
+   - **Branche en retard sur `main`** (`mergeStateStatus` = `BEHIND`, la
+     protection stricte bloque alors le merge) : rebaser sur `origin/main` à
+     jour, relancer les tests concernés, pousser avec
+     `git push --force-with-lease` (sa propre branche seulement), puis
+     revérifier la CI.
+   - **Conflit** : le résoudre pendant ce rebase, retester, pousser.
+   - **Check rouge** : corriger, pousser, revérifier (voir plus haut).
+   - **Tout vert et à jour** : merger (étape 6), sans redemander.
 6. **Merger soi-même** quand tout est vert :
 
    ```bash

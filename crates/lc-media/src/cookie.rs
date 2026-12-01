@@ -82,9 +82,13 @@ fn detect_format(raw: &str) -> CookieFormat {
         return CookieFormat::Json;
     }
     let mut first = None;
+    let mut tabular = false;
     for line in raw.lines().map(str::trim).filter(|line| !line.is_empty()) {
         first.get_or_insert(line);
         let fields = split_tsv(line);
+        // Name, value and domain: a `Cookie` header never holds a tab, so such
+        // a row read as a header would turn its domain column into a value.
+        tabular |= fields.len() >= 3;
         // Un tableau DevTools a douze colonnes, un fichier Netscape sept.
         if fields.len() >= 10 {
             return CookieFormat::Devtools;
@@ -97,6 +101,7 @@ fn detect_format(raw: &str) -> CookieFormat {
     match first {
         Some(line) if line.to_ascii_lowercase().starts_with("name\t") => CookieFormat::Devtools,
         Some(line) if line.to_ascii_lowercase().starts_with("# netscape") => CookieFormat::Netscape,
+        _ if tabular => CookieFormat::Devtools,
         _ => CookieFormat::Header,
     }
 }
@@ -386,6 +391,19 @@ mod tests {
         assert_eq!(
             import_source_cookie(rows, YOUTUBE_COOKIE_DOMAINS).as_deref(),
             Some("SAPISID=value-a")
+        );
+    }
+
+    #[test]
+    fn headerless_row_with_an_equals_value_keeps_its_domain() {
+        // Read as a `Cookie` header, this row would become `A=.tiktok.com`: the
+        // domain column turned into a value, imported for YouTube.
+        let foreign = "A\t=\t.tiktok.com";
+        assert_eq!(import_source_cookie(foreign, YOUTUBE_COOKIE_DOMAINS), None);
+        let own = "SAPISID\t=value\t.youtube.com";
+        assert_eq!(
+            import_source_cookie(own, YOUTUBE_COOKIE_DOMAINS).as_deref(),
+            Some("SAPISID==value")
         );
     }
 

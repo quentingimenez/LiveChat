@@ -98,6 +98,24 @@
                       "category":  "local"
                   },
                   {
+                      "file":  "crates/lc-media/src/fragmented.rs",
+                      "function":  "an_aborted_source_ends_the_output_as_failed",
+                      "filter":  "fragmented::tests::an_aborted_source_ends_the_output_as_failed",
+                      "category":  "local"
+                  },
+                  {
+                      "file":  "crates/lc-media/src/fragmented.rs",
+                      "function":  "first_fragment_reports_an_ffmpeg_that_fails_early",
+                      "filter":  "fragmented::tests::first_fragment_reports_an_ffmpeg_that_fails_early",
+                      "category":  "local"
+                  },
+                  {
+                      "file":  "crates/lc-media/src/fragmented.rs",
+                      "function":  "writes_a_playable_fragment_before_the_end",
+                      "filter":  "fragmented::tests::writes_a_playable_fragment_before_the_end",
+                      "category":  "local"
+                  },
+                  {
                       "file":  "crates/lc-media/src/tiktok_comment.rs",
                       "function":  "renders_a_carousel_comment",
                       "filter":  "tiktok_comment::tests::renders_a_carousel_comment",

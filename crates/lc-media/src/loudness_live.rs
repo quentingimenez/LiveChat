@@ -282,7 +282,7 @@ impl LoudnessMeter {
 }
 
 /// Pipes the input into ffmpeg's stdin, then closes it.
-async fn feed(input: GrowingFile, mut stdin: tokio::process::ChildStdin) {
+pub(crate) async fn feed(input: GrowingFile, mut stdin: tokio::process::ChildStdin) {
     let mut reader = input.reader(0);
     // A write error means ffmpeg is gone: the exit status reports it.
     let _copied = tokio::io::copy(&mut reader, &mut stdin).await;

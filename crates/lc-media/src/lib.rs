@@ -34,6 +34,7 @@ pub mod cookie;
 pub mod download;
 pub mod edit;
 pub mod error;
+pub mod fragmented;
 pub mod growing;
 pub mod guard;
 pub mod html;

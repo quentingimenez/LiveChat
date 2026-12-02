@@ -839,7 +839,7 @@ pub fn can_copy_without_transcode(probed: &ProbeInfo, config: &VideoConfig) -> b
 
 /// `true` when the video stream needs no encoding: H.264, 4:2:0 8-bit, at
 /// most the maximum height.
-fn video_stream_is_normalized(probed: &ProbeInfo, config: &VideoConfig) -> bool {
+pub(crate) fn video_stream_is_normalized(probed: &ProbeInfo, config: &VideoConfig) -> bool {
     let video_ok = probed.has_video && probed.video_codec.as_deref() == Some("h264");
     let pixel_ok = matches!(
         probed.pixel_format.as_deref(),
@@ -1161,7 +1161,7 @@ pub async fn measure_audio_level(
 }
 
 /// Audio filter of a level (and the output rate `loudnorm` needs).
-fn push_audio_level(args: &mut Vec<String>, level: &AudioLevel) {
+pub(crate) fn push_audio_level(args: &mut Vec<String>, level: &AudioLevel) {
     match level {
         AudioLevel::Keep => {}
         AudioLevel::Gain { gain_db, limit } => {

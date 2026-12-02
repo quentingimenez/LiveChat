@@ -5,10 +5,17 @@
 //! gain can already be chosen, only estimated, or must wait. Everything here
 //! is pure: the process that feeds it lives next to it.
 
+use std::process::Stdio;
 use std::time::Duration;
 
-use crate::config::LoudnormTargets;
-use crate::transcode::{level_for, AudioLevel, Loudness, SILENCE_LUFS};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::Command;
+use tokio::sync::watch;
+
+use crate::config::{LoudnormTargets, MediaConfig};
+use crate::error::{MediaError, MediaErrorCode, MediaResult};
+use crate::growing::GrowingFile;
+use crate::transcode::{level_for, parse_loudness, AudioLevel, Loudness, SILENCE_LUFS};
 
 /// One parsed verbose `ebur128` frame line.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -169,10 +176,152 @@ pub fn decide_gain(
     GainDecision::Estimated(level)
 }
 
+/// ffmpeg arguments of the live meter: the input arrives on stdin and the
+/// `ebur128` filter logs one verbose frame line per 100 ms.
+pub fn meter_args() -> Vec<String> {
+    [
+        "-hide_banner",
+        "-nostats",
+        "-loglevel",
+        "verbose",
+        "-i",
+        "pipe:0",
+        "-map",
+        "0:a:0",
+        "-af",
+        "ebur128=peak=sample:framelog=verbose",
+        "-f",
+        "null",
+        "-",
+    ]
+    .map(String::from)
+    .to_vec()
+}
+
+/// A running measurement of a [`GrowingFile`].
+///
+/// The file is piped into ffmpeg while it is still being written. Dropping the
+/// meter stops the measurement, like [`LoudnessMeter::abort`].
+pub struct LoudnessMeter {
+    progress: watch::Receiver<LoudnessProgress>,
+    stop: watch::Sender<bool>,
+}
+
+impl LoudnessMeter {
+    /// Starts measuring `input` from its first byte. Needs a tokio runtime.
+    pub fn spawn(config: &MediaConfig, input: GrowingFile) -> MediaResult<Self> {
+        let program = config.tools.ffmpeg.display().to_string();
+        let mut child = Command::new(&config.tools.ffmpeg)
+            .args(meter_args())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|error| {
+                MediaError::new(
+                    MediaErrorCode::TranscodeFailed,
+                    format!("impossible de lancer {program} : {error}"),
+                )
+            })?;
+        let unavailable = |what: &str| {
+            MediaError::new(
+                MediaErrorCode::TranscodeFailed,
+                format!("{what} de {program} indisponible"),
+            )
+        };
+        let stdin = child.stdin.take().ok_or_else(|| unavailable("entrée"))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| unavailable("sortie d'erreur"))?;
+
+        let (progress_tx, progress) = watch::channel(LoudnessProgress {
+            measured_sec: 0.0,
+            integrated_lufs: None,
+            sample_peak_dbfs: None,
+            complete: false,
+            failed: false,
+        });
+        let (stop, mut stopped) = watch::channel(false);
+        tokio::spawn(async move {
+            let feeder = tokio::spawn(feed(input.clone(), stdin));
+            let run = run_meter(child, stderr, &progress_tx);
+            let outcome = tokio::select! {
+                outcome = run => outcome,
+                // A dropped meter closes the channel: stop in that case too.
+                _ = stopped.wait_for(|stop| *stop) => None,
+            };
+            feeder.abort();
+            // A reader sees a clean end of file on an aborted or failed input:
+            // only an input that really finished makes the measurement whole.
+            let input_whole = input.is_finished() && input.wait_finished().await.is_ok();
+            progress_tx.send_modify(|state| match outcome {
+                Some(summary) if input_whole => {
+                    state.complete = true;
+                    if let Some(summary) = summary {
+                        state.integrated_lufs = Some(summary.integrated_lufs);
+                        state.sample_peak_dbfs = Some(summary.true_peak_dbtp);
+                    }
+                }
+                _ => state.failed = true,
+            });
+        });
+        Ok(Self { progress, stop })
+    }
+
+    /// Live reading of the measurement.
+    pub fn progress(&self) -> watch::Receiver<LoudnessProgress> {
+        self.progress.clone()
+    }
+
+    /// Stops ffmpeg; the measurement ends as failed unless already complete.
+    pub fn abort(&self) {
+        self.stop.send_replace(true);
+    }
+}
+
+/// Pipes the input into ffmpeg's stdin, then closes it.
+async fn feed(input: GrowingFile, mut stdin: tokio::process::ChildStdin) {
+    let mut reader = input.reader(0);
+    // A write error means ffmpeg is gone: the exit status reports it.
+    let _copied = tokio::io::copy(&mut reader, &mut stdin).await;
+    let _closed = stdin.shutdown().await;
+}
+
+/// Reads ffmpeg's log until it exits.
+///
+/// Returns `None` when ffmpeg failed, else the final summary when it printed one.
+async fn run_meter(
+    mut child: tokio::process::Child,
+    stderr: tokio::process::ChildStderr,
+    progress: &watch::Sender<LoudnessProgress>,
+) -> Option<Option<Loudness>> {
+    let mut lines = BufReader::new(stderr).lines();
+    let mut summary = String::new();
+    let mut in_summary = false;
+    while let Ok(Some(line)) = lines.next_line().await {
+        if in_summary || line.contains("Summary:") {
+            in_summary = true;
+            summary.push_str(&line);
+            summary.push('\n');
+        } else if let Some(reading) = parse_frame_line(&line) {
+            progress.send_modify(|state| {
+                state.measured_sec = reading.t_sec;
+                state.integrated_lufs = Some(reading.integrated_lufs);
+                state.sample_peak_dbfs = reading.sample_peak_dbfs;
+            });
+        }
+    }
+    let status = child.wait().await.ok()?;
+    status.success().then(|| parse_loudness(&summary))
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use crate::config::MediaConfig;
 
     const LINE: &str = "[Parsed_ebur128_0 @ 0000023902fd4d40] t: 12.3  TARGET:-23 LUFS  M: -19.1 S: -18.7  I: -18.9 LUFS  LRA: 3.1 LU  SPK: -2.1 -2.4 dBFS";
 
@@ -353,5 +502,172 @@ mod tests {
             decide(&failed, 30.0, Some(60.0), false),
             GainDecision::Unmeasurable
         );
+    }
+
+    #[test]
+    fn meter_args_read_stdin_and_sample_peak() {
+        let expected: Vec<String> = [
+            "-hide_banner",
+            "-nostats",
+            "-loglevel",
+            "verbose",
+            "-i",
+            "pipe:0",
+            "-map",
+            "0:a:0",
+            "-af",
+            "ebur128=peak=sample:framelog=verbose",
+            "-f",
+            "null",
+            "-",
+        ]
+        .map(String::from)
+        .to_vec();
+        assert_eq!(meter_args(), expected);
+    }
+
+    async fn run_ffmpeg(config: &MediaConfig, args: &[&str]) -> String {
+        let output = tokio::process::Command::new(&config.tools.ffmpeg)
+            .args(args)
+            .output()
+            .await
+            .expect("ffmpeg runs");
+        assert!(output.status.success(), "ffmpeg failed");
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    }
+
+    #[tokio::test]
+    #[ignore = "nécessite ffmpeg/ffprobe installés"]
+    async fn measures_a_generated_tone_while_it_is_written() {
+        let config = MediaConfig::default();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tone = dir.path().join("tone.wav");
+        let tone_arg = tone.to_str().expect("utf-8 path");
+        run_ffmpeg(
+            &config,
+            &[
+                "-hide_banner",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=1000:duration=30:sample_rate=48000",
+                "-af",
+                "volume=-21dB,aformat=channel_layouts=stereo",
+                tone_arg,
+            ],
+        )
+        .await;
+        let reference = crate::transcode::parse_loudness(
+            &run_ffmpeg(
+                &config,
+                &[
+                    "-hide_banner",
+                    "-nostats",
+                    "-i",
+                    tone_arg,
+                    "-af",
+                    "ebur128=peak=sample",
+                    "-f",
+                    "null",
+                    "-",
+                ],
+            )
+            .await,
+        )
+        .expect("reference loudness");
+        let bytes = std::fs::read(&tone).expect("read tone");
+
+        let (mut writer, growing) =
+            crate::growing::growing_file(dir.path().join("spool.wav")).expect("growing file");
+        let meter = LoudnessMeter::spawn(&config, growing).expect("spawn meter");
+        let mut progress = meter.progress();
+        let feeder = tokio::spawn(async move {
+            for chunk in bytes.chunks(64 * 1024) {
+                writer.append(chunk).await.expect("append");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            writer.complete();
+        });
+
+        let mut measured_while_writing = false;
+        let last = tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                let current = *progress.borrow_and_update();
+                if current.measured_sec > 0.0 && !feeder.is_finished() {
+                    measured_while_writing = true;
+                }
+                if current.complete || current.failed {
+                    return current;
+                }
+                progress.changed().await.expect("meter alive");
+            }
+        })
+        .await
+        .expect("measurement ends");
+        feeder.await.expect("feeder");
+
+        assert!(measured_while_writing, "no reading before the writer ended");
+        assert!(last.complete && !last.failed, "{last:?}");
+        let measured = last.integrated_lufs.expect("integrated loudness");
+        assert!(
+            (measured - reference.integrated_lufs).abs() <= 0.5,
+            "{measured} vs {}",
+            reference.integrated_lufs
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "nécessite ffmpeg/ffprobe installés"]
+    async fn an_aborted_input_is_never_complete() {
+        let config = MediaConfig::default();
+        let dir = tempfile::tempdir().expect("tempdir");
+        // A valid file that never finishes (long enough to get past ffmpeg's
+        // probing, which waits for more data): ffmpeg sees a clean end of input
+        // after the abort and exits 0, which must not count as complete.
+        let tone = dir.path().join("tone.wav");
+        run_ffmpeg(
+            &config,
+            &[
+                "-hide_banner",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=1000:duration=40:sample_rate=48000",
+                "-af",
+                "aformat=channel_layouts=stereo",
+                tone.to_str().expect("utf-8 path"),
+            ],
+        )
+        .await;
+        let (mut writer, growing) =
+            crate::growing::growing_file(dir.path().join("spool.wav")).expect("growing file");
+        writer
+            .append(&std::fs::read(&tone).expect("read tone"))
+            .await
+            .expect("append");
+        let meter = LoudnessMeter::spawn(&config, growing.clone()).expect("spawn meter");
+        let mut progress = meter.progress();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while progress.borrow_and_update().measured_sec <= 0.0 {
+                progress.changed().await.expect("meter alive");
+            }
+        })
+        .await
+        .expect("first reading");
+        growing.abort();
+        let last = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let current = *progress.borrow_and_update();
+                if current.complete || current.failed {
+                    return current;
+                }
+                progress.changed().await.expect("meter alive");
+            }
+        })
+        .await
+        .expect("measurement ends");
+        assert!(last.failed && !last.complete, "{last:?}");
     }
 }

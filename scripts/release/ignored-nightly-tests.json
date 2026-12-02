@@ -86,6 +86,18 @@
                       "category":  "network"
                   },
                   {
+                      "file":  "crates/lc-media/src/loudness_live.rs",
+                      "function":  "an_aborted_input_is_never_complete",
+                      "filter":  "loudness_live::tests::an_aborted_input_is_never_complete",
+                      "category":  "local"
+                  },
+                  {
+                      "file":  "crates/lc-media/src/loudness_live.rs",
+                      "function":  "measures_a_generated_tone_while_it_is_written",
+                      "filter":  "loudness_live::tests::measures_a_generated_tone_while_it_is_written",
+                      "category":  "local"
+                  },
+                  {
                       "file":  "crates/lc-media/src/tiktok_comment.rs",
                       "function":  "renders_a_carousel_comment",
                       "filter":  "tiktok_comment::tests::renders_a_carousel_comment",

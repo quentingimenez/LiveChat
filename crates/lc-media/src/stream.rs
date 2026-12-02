@@ -15,9 +15,10 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::acquire::pump;
 use crate::config::MediaConfig;
 use crate::error::{MediaError, MediaErrorCode, MediaResult};
-use crate::growing::{growing_file, GrowingFile, GrowingWriter};
+use crate::growing::{growing_file, GrowingFile};
 use crate::http;
 use reqwest::header::{CONTENT_LENGTH, CONTENT_TYPE};
 
@@ -247,74 +248,6 @@ async fn read_mp4_head(response: &mut reqwest::Response) -> MediaResult<(ParsedH
                 .saturating_mul(2)
                 .max(buffered.saturating_add(1))
                 .min(MAX_HEAD_SIZE);
-        }
-    }
-}
-
-/// Source des blocs successifs d'un téléchargement.
-///
-/// La boucle de pompage est générique sur cette source pour être testable
-/// sans réseau : une réponse HTTP réelle et un flux de test s'implémentent
-/// de la même façon.
-trait ChunkSource {
-    /// Rend le prochain bloc, ou `None` quand le flux est terminé.
-    fn next_chunk(
-        &mut self,
-    ) -> impl std::future::Future<Output = MediaResult<Option<Vec<u8>>>> + Send;
-}
-
-impl ChunkSource for reqwest::Response {
-    async fn next_chunk(&mut self) -> MediaResult<Option<Vec<u8>>> {
-        match self.chunk().await {
-            Ok(Some(chunk)) => Ok(Some(chunk.to_vec())),
-            Ok(None) => Ok(None),
-            Err(error) => Err(http::request_error(error)),
-        }
-    }
-}
-
-/// Recopie des blocs dans un fichier en croissance.
-///
-/// Chaque bloc est vidé (`flush`) avant que le nouveau compte d'octets ne soit
-/// publié ([`GrowingWriter::append`]) : un lecteur qui voit les octets
-/// disponibles peut alors ouvrir le spool et les lire, sans tomber sur une fin
-/// de fichier prématurée.
-async fn pump<C>(mut chunks: C, mut writer: GrowingWriter, max_size_bytes: u64)
-where
-    C: ChunkSource + Send,
-{
-    loop {
-        if writer.is_aborted() {
-            return;
-        }
-        match chunks.next_chunk().await {
-            Ok(Some(chunk)) => {
-                if writer.is_aborted() {
-                    return;
-                }
-                let next = writer
-                    .received()
-                    .saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
-                if next > max_size_bytes {
-                    writer.fail(MediaError::new(
-                        MediaErrorCode::FileTooLarge,
-                        "le média dépasse la taille maximale autorisée pendant le flux",
-                    ));
-                    return;
-                }
-                if writer.append(&chunk).await.is_err() {
-                    // The writer recorded the failure (or the file was aborted).
-                    return;
-                }
-            }
-            Ok(None) => {
-                writer.complete();
-                return;
-            }
-            Err(error) => {
-                writer.fail(error);
-                return;
-            }
         }
     }
 }
@@ -629,18 +562,13 @@ fn moov_after_mdat() -> MediaError {
     clippy::trivially_copy_pass_by_ref
 )]
 mod tests {
-    use std::path::PathBuf;
-    use std::pin::Pin;
     use std::sync::Arc;
-    use std::task::{Context, Poll};
     use std::time::Duration;
 
     use tempfile::TempDir;
-    use tokio::io::AsyncWrite;
     use tokio::sync::oneshot;
 
     use super::*;
-    use crate::growing::testing::{growing_file_with_sink, DeferredSpoolWriter};
 
     fn test_head() -> ProgressiveHead {
         ProgressiveHead {
@@ -669,111 +597,8 @@ mod tests {
         )
     }
 
-    /// Stream fed by a writer whose sink defers bytes until `flush`.
-    fn pump_stream(spool: PathBuf) -> (ProgressiveStream, GrowingWriter) {
-        let (writer, file) = growing_file_with_sink(spool.clone(), DeferredSpoolWriter::new(spool));
-        (ProgressiveStream::from_growing(file, test_head()), writer)
-    }
-
     fn publish(stream: &ProgressiveStream, received: u64, finished: bool) {
         stream.file.publish_for_test(received, finished);
-    }
-
-    /// Écrivain dont chaque écriture échoue, comme un spool disque plein.
-    struct FailingWriter;
-
-    impl AsyncWrite for FailingWriter {
-        fn poll_write(
-            self: Pin<&mut Self>,
-            _context: &mut Context<'_>,
-            _bytes: &[u8],
-        ) -> Poll<std::io::Result<usize>> {
-            Poll::Ready(Err(std::io::Error::other("disque plein")))
-        }
-
-        fn poll_flush(
-            self: Pin<&mut Self>,
-            _context: &mut Context<'_>,
-        ) -> Poll<std::io::Result<()>> {
-            Poll::Ready(Ok(()))
-        }
-
-        fn poll_shutdown(
-            self: Pin<&mut Self>,
-            _context: &mut Context<'_>,
-        ) -> Poll<std::io::Result<()>> {
-            Poll::Ready(Ok(()))
-        }
-    }
-
-    /// Source de test qui rend des blocs puis la fin du flux.
-    struct Chunks {
-        chunks: std::vec::IntoIter<Vec<u8>>,
-    }
-
-    impl Chunks {
-        fn new(chunks: &[&[u8]]) -> Self {
-            Self {
-                chunks: chunks
-                    .iter()
-                    .map(|chunk| chunk.to_vec())
-                    .collect::<Vec<_>>()
-                    .into_iter(),
-            }
-        }
-    }
-
-    impl ChunkSource for Chunks {
-        async fn next_chunk(&mut self) -> MediaResult<Option<Vec<u8>>> {
-            Ok(self.chunks.next())
-        }
-    }
-
-    /// Source de test qui rend des blocs puis une erreur de flux.
-    struct ChunksThenError {
-        chunks: std::vec::IntoIter<Vec<u8>>,
-        error: Option<MediaError>,
-    }
-
-    impl ChunksThenError {
-        fn new(chunks: &[&[u8]], error: MediaError) -> Self {
-            Self {
-                chunks: chunks
-                    .iter()
-                    .map(|chunk| chunk.to_vec())
-                    .collect::<Vec<_>>()
-                    .into_iter(),
-                error: Some(error),
-            }
-        }
-    }
-
-    impl ChunkSource for ChunksThenError {
-        async fn next_chunk(&mut self) -> MediaResult<Option<Vec<u8>>> {
-            if let Some(chunk) = self.chunks.next() {
-                return Ok(Some(chunk));
-            }
-            match self.error.take() {
-                Some(error) => Err(error),
-                None => Ok(None),
-            }
-        }
-    }
-
-    /// Source de test qui attend une autorisation après son premier bloc.
-    struct GatedChunks {
-        first: Option<Vec<u8>>,
-        release: oneshot::Receiver<()>,
-    }
-
-    impl ChunkSource for GatedChunks {
-        async fn next_chunk(&mut self) -> MediaResult<Option<Vec<u8>>> {
-            if let Some(chunk) = self.first.take() {
-                return Ok(Some(chunk));
-            }
-            let _released = (&mut self.release).await;
-            Ok(Some(b"plus tard".to_vec()))
-        }
     }
 
     fn box_bytes(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
@@ -1149,207 +974,6 @@ mod tests {
             .expect("lecture après abandon")
             .is_empty());
         let error = stream.finish().await.expect_err("flux abandonné");
-        assert!(error.message().contains("flux progressif interrompu"));
-    }
-
-    #[tokio::test]
-    async fn pump_flushes_each_chunk_before_publishing_it() {
-        let dir = TempDir::new().expect("dossier temporaire");
-        let spool = dir.path().join("progressive-test.mp4");
-        let (stream, writer) = pump_stream(spool.clone());
-        let stream = Arc::new(stream);
-        let pump_task = tokio::spawn(pump(
-            Chunks::new(&[b"abcd", b"efgh", b"ijkl"]),
-            writer,
-            1024,
-        ));
-
-        let reader = {
-            let stream = Arc::clone(&stream);
-            tokio::spawn(async move {
-                let expected: [&[u8]; 3] = [b"abcd", b"efgh", b"ijkl"];
-                let mut offset = 0usize;
-                for chunk in expected {
-                    let bytes = stream
-                        .read_at(u64::try_from(offset).expect("offset"), chunk.len())
-                        .await
-                        .expect("lecture d'un bloc publié");
-                    assert_eq!(bytes, chunk, "octets du bloc à l'offset {offset}");
-                    offset = offset.saturating_add(chunk.len());
-                }
-            })
-        };
-
-        tokio::time::timeout(Duration::from_secs(5), pump_task)
-            .await
-            .expect("fin du pompage")
-            .expect("tâche de pompage");
-        tokio::time::timeout(Duration::from_secs(5), reader)
-            .await
-            .expect("fin du lecteur")
-            .expect("tâche de lecture");
-
-        assert_eq!(stream.finish().await.expect("fin du flux"), 12);
-        assert!(stream.is_finished());
-    }
-
-    #[tokio::test]
-    async fn pump_writes_every_chunk_and_finishes() {
-        let dir = TempDir::new().expect("dossier temporaire");
-        let spool = dir.path().join("progressive-test.mp4");
-        let (stream, writer) = pump_stream(spool.clone());
-        let stream = Arc::new(stream);
-        let pump_task = tokio::spawn(pump(Chunks::new(&[b"hello", b" ", b"world"]), writer, 1024));
-
-        tokio::time::timeout(Duration::from_secs(5), pump_task)
-            .await
-            .expect("fin du pompage")
-            .expect("tâche de pompage");
-
-        assert_eq!(stream.finish().await.expect("fin du flux"), 11);
-        assert!(stream.is_finished());
-        assert_eq!(stream.received_bytes(), 11);
-        assert_eq!(
-            stream.read_at(0, 11).await.expect("contenu du spool"),
-            b"hello world"
-        );
-    }
-
-    #[tokio::test]
-    async fn pump_stops_with_file_too_large_and_keeps_received_bytes() {
-        let dir = TempDir::new().expect("dossier temporaire");
-        let spool = dir.path().join("progressive-test.mp4");
-        let (stream, writer) = pump_stream(spool.clone());
-        let stream = Arc::new(stream);
-        let pump_task = tokio::spawn(pump(Chunks::new(&[b"abcd", b"efgh"]), writer, 6));
-
-        tokio::time::timeout(Duration::from_secs(5), pump_task)
-            .await
-            .expect("fin du pompage")
-            .expect("tâche de pompage");
-
-        assert_eq!(stream.received_bytes(), 4);
-        assert_eq!(
-            stream.read_at(0, 4).await.expect("octets déjà reçus"),
-            b"abcd"
-        );
-        let error = stream.finish().await.expect_err("taille dépassée");
-        assert!(error.is(MediaErrorCode::FileTooLarge));
-        let beyond = stream
-            .read_at(4, 2)
-            .await
-            .expect_err("offset non couvert après dépassement");
-        assert!(beyond.is(MediaErrorCode::FileTooLarge));
-    }
-
-    #[tokio::test]
-    async fn pump_reports_a_source_error_to_finish_and_waiting_readers() {
-        let dir = TempDir::new().expect("dossier temporaire");
-        let spool = dir.path().join("progressive-test.mp4");
-        let (stream, writer) = pump_stream(spool.clone());
-        let stream = Arc::new(stream);
-        let reader = {
-            let stream = Arc::clone(&stream);
-            tokio::spawn(async move { stream.read_at(3, 2).await })
-        };
-        let pump_task = tokio::spawn(pump(
-            ChunksThenError::new(
-                &[b"abc"],
-                MediaError::new(MediaErrorCode::DownloadFailed, "réseau interrompu"),
-            ),
-            writer,
-            1024,
-        ));
-
-        tokio::time::timeout(Duration::from_secs(5), pump_task)
-            .await
-            .expect("fin du pompage")
-            .expect("tâche de pompage");
-
-        let reader_error = tokio::time::timeout(Duration::from_secs(5), reader)
-            .await
-            .expect("réveil du lecteur")
-            .expect("tâche de lecture")
-            .expect_err("échec attendu par le lecteur");
-        assert!(reader_error.message().contains("réseau interrompu"));
-
-        assert_eq!(stream.read_at(0, 3).await.expect("octets reçus"), b"abc");
-        let error = stream.finish().await.expect_err("échec du flux");
-        assert!(error.is(MediaErrorCode::DownloadFailed));
-        assert!(error.message().contains("réseau interrompu"));
-        assert!(stream
-            .failure()
-            .unwrap_or_default()
-            .contains("réseau interrompu"));
-    }
-
-    /// Une écriture de spool en échec est un échec du flux : `finish` le rend
-    /// et `failure()` le conserve, même sans abandon ni erreur de source.
-    #[tokio::test]
-    async fn pump_records_a_write_error_as_the_stream_failure() {
-        let dir = TempDir::new().expect("dossier temporaire");
-        let spool = dir.path().join("progressive-test.mp4");
-        let (writer, file) = growing_file_with_sink(spool, FailingWriter);
-        let stream = Arc::new(ProgressiveStream::from_growing(file, test_head()));
-        let pump_task = tokio::spawn(pump(Chunks::new(&[b"abcd"]), writer, 1024));
-
-        tokio::time::timeout(Duration::from_secs(5), pump_task)
-            .await
-            .expect("fin du pompage")
-            .expect("tâche de pompage");
-
-        let error = stream.finish().await.expect_err("écriture en échec");
-        assert!(error.is(MediaErrorCode::DownloadFailed));
-        assert!(error
-            .message()
-            .contains("écriture du fichier spool progressif"));
-        assert!(stream
-            .failure()
-            .unwrap_or_default()
-            .contains("écriture du fichier spool progressif"));
-        assert_eq!(stream.received_bytes(), 0);
-    }
-
-    #[tokio::test]
-    async fn abort_stops_the_pump_and_wakes_readers_empty() {
-        let dir = TempDir::new().expect("dossier temporaire");
-        let spool = dir.path().join("progressive-test.mp4");
-        let (stream, writer) = pump_stream(spool.clone());
-        let stream = Arc::new(stream);
-        let (release, released) = oneshot::channel();
-        let pump_task = tokio::spawn(pump(
-            GatedChunks {
-                first: Some(b"abcd".to_vec()),
-                release: released,
-            },
-            writer,
-            1024,
-        ));
-
-        tokio::time::timeout(Duration::from_secs(5), stream.file.wait_for(4))
-            .await
-            .expect("premier bloc publié")
-            .expect("progression du pompage");
-
-        let reader = {
-            let stream = Arc::clone(&stream);
-            tokio::spawn(async move { stream.read_at(8, 2).await })
-        };
-        stream.abort();
-        let bytes = tokio::time::timeout(Duration::from_secs(5), reader)
-            .await
-            .expect("réveil du lecteur")
-            .expect("tâche de lecture")
-            .expect("lecture après abandon");
-        assert!(bytes.is_empty());
-
-        let _sent = release.send(());
-        tokio::time::timeout(Duration::from_secs(5), pump_task)
-            .await
-            .expect("arrêt du pompage")
-            .expect("tâche de pompage");
-        assert_eq!(stream.received_bytes(), 4);
-        let error = stream.finish().await.expect_err("flux interrompu");
         assert!(error.message().contains("flux progressif interrompu"));
     }
 }

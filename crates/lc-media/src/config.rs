@@ -26,6 +26,13 @@ pub const TIKTOK_VISUAL_YTDLP_FORMAT: &str = "bv*[vcodec^=avc1][ext=mp4][height<
 /// Format `yt-dlp` relâché utilisé pour les nouvelles tentatives YouTube.
 pub const YOUTUBE_RELAXED_YTDLP_FORMAT: &str = "b/bv*+ba/best";
 
+/// Sélecteur `yt-dlp` par défaut de la piste vidéo progressive.
+pub const DEFAULT_YTDLP_PROGRESSIVE_VIDEO_FORMAT: &str =
+    "bv*[vcodec^=avc1][height<=1080][ext=mp4]/bv*[height<=1080]";
+
+/// Sélecteur `yt-dlp` par défaut de la piste audio progressive.
+pub const DEFAULT_YTDLP_PROGRESSIVE_AUDIO_FORMAT: &str = "ba[ext=m4a]/ba";
+
 /// User-agent utilisé pour récupérer les pages TikTok (desktop Chrome récent).
 pub const TIKTOK_PAGE_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36";
 
@@ -216,6 +223,12 @@ pub struct ToolsConfig {
     pub ytdlp_concurrent_fragments: u32,
     /// Sélecteur de format yt-dlp (`YTDLP_FORMAT`).
     pub ytdlp_format: String,
+    /// Sélecteur `yt-dlp` de la piste vidéo progressive
+    /// (`YTDLP_PROGRESSIVE_VIDEO_FORMAT`).
+    pub ytdlp_progressive_video_format: String,
+    /// Sélecteur `yt-dlp` de la piste audio progressive
+    /// (`YTDLP_PROGRESSIVE_AUDIO_FORMAT`).
+    pub ytdlp_progressive_audio_format: String,
     /// Cookie TikTok (`TIKTOK_COOKIE`), sans le préfixe `cookie:`.
     pub tiktok_cookie: Option<String>,
     /// Cookie YouTube (`YOUTUBE_COOKIE`), sans le préfixe `cookie:`.
@@ -345,6 +358,16 @@ impl MediaConfig {
                 "YTDLP_FORMAT",
                 DEFAULT_YTDLP_FORMAT,
             )),
+            ytdlp_progressive_video_format: normalize_ytdlp_format(&string_var(
+                &vars,
+                "YTDLP_PROGRESSIVE_VIDEO_FORMAT",
+                DEFAULT_YTDLP_PROGRESSIVE_VIDEO_FORMAT,
+            )),
+            ytdlp_progressive_audio_format: normalize_ytdlp_format(&string_var(
+                &vars,
+                "YTDLP_PROGRESSIVE_AUDIO_FORMAT",
+                DEFAULT_YTDLP_PROGRESSIVE_AUDIO_FORMAT,
+            )),
             tiktok_cookie: value(&vars, "TIKTOK_COOKIE").and_then(sanitize_tiktok_cookie),
             youtube_cookie: value(&vars, "YOUTUBE_COOKIE").and_then(sanitize_youtube_cookie),
         };
@@ -434,6 +457,8 @@ pub const ENV_KEYS: &[&str] = &[
     "YTDLP_BINARY",
     "YTDLP_CONCURRENT_FRAGMENTS",
     "YTDLP_FORMAT",
+    "YTDLP_PROGRESSIVE_VIDEO_FORMAT",
+    "YTDLP_PROGRESSIVE_AUDIO_FORMAT",
     "TIKTOK_COOKIE",
     "YOUTUBE_COOKIE",
     "YOUTUBE_OEMBED_ENDPOINT",
@@ -638,6 +663,14 @@ mod tests {
         assert_eq!(config.tools.ytdlp, PathBuf::from("yt-dlp"));
         assert_eq!(config.tools.ytdlp_concurrent_fragments, 1);
         assert_eq!(config.tools.ytdlp_format, DEFAULT_YTDLP_FORMAT);
+        assert_eq!(
+            config.tools.ytdlp_progressive_video_format,
+            DEFAULT_YTDLP_PROGRESSIVE_VIDEO_FORMAT
+        );
+        assert_eq!(
+            config.tools.ytdlp_progressive_audio_format,
+            DEFAULT_YTDLP_PROGRESSIVE_AUDIO_FORMAT
+        );
         assert_eq!(config.tools.tiktok_cookie, None);
         assert_eq!(config.tools.youtube_cookie, None);
         assert_eq!(
@@ -809,6 +842,18 @@ mod tests {
         assert_eq!(config.tools.ytdlp_format, DEFAULT_YTDLP_FORMAT);
         let custom = MediaConfig::from_pairs([("YTDLP_FORMAT", "bestvideo+bestaudio")]);
         assert_eq!(custom.tools.ytdlp_format, "bestvideo+bestaudio");
+        let progressive = MediaConfig::from_pairs([
+            ("YTDLP_PROGRESSIVE_VIDEO_FORMAT", "bestvideo"),
+            ("YTDLP_PROGRESSIVE_AUDIO_FORMAT", "bestaudio"),
+        ]);
+        assert_eq!(
+            progressive.tools.ytdlp_progressive_video_format,
+            "bestvideo"
+        );
+        assert_eq!(
+            progressive.tools.ytdlp_progressive_audio_format,
+            "bestaudio"
+        );
     }
 
     #[test]

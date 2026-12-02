@@ -743,6 +743,41 @@ pub async fn download_youtube(
     Err(first_error)
 }
 
+/// Construit les arguments `yt-dlp` partagés par le téléchargement vers un
+/// fichier et la lecture progressive vers la sortie standard.
+///
+/// L'ordre est stable : options générales, filtre de direct, borne de taille,
+/// format, puis les options conditionnelles (fragments, client YouTube).
+pub(crate) fn ytdlp_common_args(
+    config: &MediaConfig,
+    format: &str,
+    options: &YtdlpOptions,
+) -> Vec<String> {
+    let max_megabytes = config.download.max_size_bytes / BYTES_PER_MB;
+    let mut args = vec![
+        "--no-playlist".to_string(),
+        "--no-progress".to_string(),
+        "--no-warnings".to_string(),
+        // A live would be recorded until the timeout: yt-dlp skips it and the
+        // caller relays it instead (see `crate::live`).
+        "--match-filter".to_string(),
+        crate::live::LIVE_MATCH_FILTER.to_string(),
+        "--max-filesize".to_string(),
+        format!("{max_megabytes}M"),
+        "--format".to_string(),
+        format.to_string(),
+    ];
+    if config.tools.ytdlp_concurrent_fragments > 1 {
+        args.push("--concurrent-fragments".to_string());
+        args.push(config.tools.ytdlp_concurrent_fragments.to_string());
+    }
+    if let Some(client_name) = &options.youtube_player_client {
+        args.push("--extractor-args".to_string());
+        args.push(format!("youtube:player_client={client_name}"));
+    }
+    args
+}
+
 /// Construit les arguments `yt-dlp` (hors cookies et sortie).
 pub fn build_ytdlp_args(
     config: &MediaConfig,
@@ -754,42 +789,25 @@ pub fn build_ytdlp_args(
         .format_override
         .clone()
         .unwrap_or_else(|| config.tools.ytdlp_format.clone());
-    let max_megabytes = config.download.max_size_bytes / BYTES_PER_MB;
-    let mut args = vec![
-        "--no-playlist".to_string(),
-        "--no-progress".to_string(),
-        "--no-warnings".to_string(),
-        // Le titre est imprimé AVANT le chemin : le parseur du chemin lit la
-        // sortie en partant de la fin, la ligne de chemin reste donc la
-        // dernière candidate, et le titre est ce qui précède.
-        // Says whether the source is live before the match filter below skips
-        // it (see `crate::live::LIVE_STATUS_PRINT`).
+    let mut args = ytdlp_common_args(config, &format, options);
+    // Le titre est imprimé AVANT le chemin : le parseur du chemin lit la
+    // sortie en partant de la fin, la ligne de chemin reste donc la
+    // dernière candidate, et le titre est ce qui précède.
+    // Says whether the source is live before the match filter below skips
+    // it (see `crate::live::LIVE_STATUS_PRINT`).
+    let prints = [
         "--print".to_string(),
         crate::live::LIVE_STATUS_PRINT.to_string(),
         "--print".to_string(),
         "after_move:%(title)s".to_string(),
         "--print".to_string(),
         "after_move:filepath".to_string(),
-        // A live would be recorded until the timeout: yt-dlp skips it and the
-        // caller relays it instead (see `crate::live`).
-        "--match-filter".to_string(),
-        crate::live::LIVE_MATCH_FILTER.to_string(),
-        "--max-filesize".to_string(),
-        format!("{max_megabytes}M"),
-        "--format".to_string(),
-        format,
     ];
+    // The three `--print` pairs keep their place after the general options.
+    args.splice(3..3, prints);
     if options.merge {
         args.push("--merge-output-format".to_string());
         args.push("mp4".to_string());
-    }
-    if config.tools.ytdlp_concurrent_fragments > 1 {
-        args.push("--concurrent-fragments".to_string());
-        args.push(config.tools.ytdlp_concurrent_fragments.to_string());
-    }
-    if let Some(client_name) = &options.youtube_player_client {
-        args.push("--extractor-args".to_string());
-        args.push(format!("youtube:player_client={client_name}"));
     }
     args.push("-o".to_string());
     args.push(temp_dir.join("download.%(ext)s").display().to_string());
@@ -961,7 +979,7 @@ fn cookie_for_url<'a>(
 
 /// Ajoute `--cookies <fichier>` aux arguments quand la source a un cookie
 /// configuré et autorisé pour cette tentative.
-fn add_source_cookie_args(
+pub(crate) fn add_source_cookie_args(
     args: &mut Vec<String>,
     config: &MediaConfig,
     url: &str,

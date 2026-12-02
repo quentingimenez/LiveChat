@@ -21,7 +21,8 @@ use lc_media::acquire::{start_acquisition as start_acquire, AcquirePlan, Acquire
 use lc_media::config::{MediaConfig, VideoEncoder};
 use lc_media::error::{MediaError, MediaErrorCode, MediaResult};
 use lc_media::fragmented::{
-    plan_video_treatment, FragmentedJob, FragmentedOutput, InputFeed, OutputInputs, VideoTreatment,
+    plan_video_treatment, window_video_treatment, FragmentedJob, FragmentedOutput, InputFeed,
+    OutputInputs, VideoTreatment,
 };
 use lc_media::growing::{growing_file, GrowingFile, GrowingWriter};
 use lc_media::loudness_live::{
@@ -116,6 +117,17 @@ pub trait LiveOutput: Send + Sync {
     fn abort(&self);
 }
 
+/// Whether this server configuration can really encode with NVENC.
+///
+/// The capability test itself is cached by `lc_media::transcode::has_nvenc`
+/// for the life of the process, so each caller reuses the same answer.
+pub async fn nvenc_is_available(config: &MediaConfig) -> bool {
+    if config.video.encoder == VideoEncoder::LibX264 {
+        return false;
+    }
+    has_nvenc(&config.tools.ffmpeg, config.download.timeout).await
+}
+
 /// Real process set: `lc-media` acquisition, meter and fragmented output.
 pub struct FfmpegProcesses {
     /// NVENC capability, probed once per process.
@@ -204,13 +216,7 @@ impl MediaProcesses for FfmpegProcesses {
     }
 
     async fn nvenc_available(&self, config: &MediaConfig) -> bool {
-        if config.video.encoder == VideoEncoder::LibX264 {
-            return false;
-        }
-        let available = self
-            .nvenc
-            .get_or_init(|| has_nvenc(&config.tools.ffmpeg, config.download.timeout))
-            .await;
+        let available = self.nvenc.get_or_init(|| nvenc_is_available(config)).await;
         *available
     }
 }
@@ -651,12 +657,22 @@ impl NormalizingSource {
                 from: feed(&shared.acquired.main),
             },
         };
-        let no_video = shared.treatment == VideoTreatment::NoVideo;
+        let video = if start_cs > 0 {
+            window_video_treatment(
+                &shared.treatment,
+                &shared.probed,
+                &shared.config,
+                shared.processes.nvenc_available(&shared.config).await,
+            )?
+        } else {
+            shared.treatment.clone()
+        };
+        let no_video = video == VideoTreatment::NoVideo;
         let (writer, output) = growing_file(normalized_path(&shared.spool_dir, no_video))?;
         let job = FragmentedJob {
             inputs,
             start_cs,
-            video: shared.treatment.clone(),
+            video: video.clone(),
             level: shared.level.clone(),
         };
         let live: Arc<dyn LiveOutput> =
@@ -678,7 +694,7 @@ impl NormalizingSource {
         tracing::info!(
             start_cs,
             elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-            video = treatment_name(&shared.treatment),
+            video = treatment_name(&video),
             "progressive: window"
         );
         let head = ProgressiveHead {

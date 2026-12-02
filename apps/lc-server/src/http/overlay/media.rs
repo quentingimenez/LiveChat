@@ -26,9 +26,9 @@
 //! 7. stream avec support `HEAD`/`Range` (206, 416) via
 //!    `tower_http::services::ServeFile`, en-têtes `Cache-Control: no-store`,
 //!    `Accept-Ranges: bytes` et `Content-Type: <mime>` ;
-//! 8. `startCs` (audio/vidéo) : fenêtre démarrant à cette position
-//!    (`ProgressiveSource::window` ou remux ffmpeg du fichier `READY`), avec
-//!    `400 media_bad_position`, `416 media_position_out_of_range` et
+//! 8. `startCs` (audio/vidéo) : fenêtre démarrant exactement à cette position
+//!    (`ProgressiveSource::window`, ou réencodage NVENC du fichier `READY`),
+//!    avec `400 media_bad_position`, `416 media_position_out_of_range` et
 //!    `503 media_window_unavailable` (+ `Retry-After: 1`).
 //!
 //! ## Écarts assumés avec le legacy
@@ -61,14 +61,21 @@ use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::Response;
 use lc_domain::{GuildId, MediaAsset, MediaAssetId, MediaKind, OverlayClientId};
-use lc_media::fragmented::ready_window_args;
+use lc_media::fragmented::{
+    build_fragmented_args, plan_video_treatment, window_video_treatment, FragmentedJob, InputFeed,
+    OutputInputs, VideoTreatment,
+};
+use lc_media::probe::probe;
+use lc_media::transcode::{AudioLevel, NVENC_ENCODER};
 use serde::Deserialize;
 use tokio::io::AsyncReadExt;
+use tokio::process::ChildStderr;
 use tower::ServiceExt as _;
 use tower_http::services::ServeFile;
 use tracing::warn;
 
 use crate::app::AppState;
+use crate::media::normalizing::nvenc_is_available;
 use crate::media::progressive::ProgressiveSource;
 use crate::media::settings::media_config_for_state;
 use crate::media_url;
@@ -292,6 +299,13 @@ pub async fn get_media(
                 return media_position_out_of_range();
             }
             if start_cs > 0 {
+                // HEAD only advertises the headers: opening a window would
+                // start an output (and an NVENC encode) for a response nobody
+                // reads. The headers are the source's, and no byte range is
+                // advertised on a growing stream.
+                if method == Method::HEAD {
+                    return serve_progressive_head(source.as_ref());
+                }
                 return match source.window(start_cs).await {
                     Ok(window) => serve_progressive(window, &asset, method, range),
                     Err(error) => {
@@ -318,10 +332,16 @@ pub async fn get_media(
 
     if let Some(start_cs) = start_cs {
         let duration_cs = asset
-            .duration_sec
-            .filter(|seconds| *seconds > 0)
-            .and_then(|seconds| u64::try_from(seconds).ok())
-            .map(|seconds| seconds.saturating_mul(100));
+            .duration_cs
+            .and_then(|duration| u64::try_from(duration).ok())
+            .filter(|duration| *duration > 0)
+            .or_else(|| {
+                asset
+                    .duration_sec
+                    .filter(|seconds| *seconds > 0)
+                    .and_then(|seconds| u64::try_from(seconds).ok())
+                    .map(|seconds| seconds.saturating_mul(100))
+            });
         if start_cs_is_past_end(start_cs, duration_cs) {
             warn!(
                 asset_id = %asset_key,
@@ -543,6 +563,27 @@ pub(super) enum ProgressiveRange {
     Unsatisfiable,
 }
 
+/// En-têtes d'un `HEAD` sur une fenêtre progressive, sans ouvrir la fenêtre.
+///
+/// La taille d'un flux grandissant n'est pas connue : `Accept-Ranges: none`
+/// évite qu'un seek soit cru honoré. Aucune réponse n'est mise en cache.
+fn serve_progressive_head(source: &dyn ProgressiveSource) -> Response {
+    let head = source.head();
+    let mut response = Response::new(Body::empty());
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_str(&head.content_type)
+            .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
+    );
+    headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("none"));
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if let Some(total) = head.total_bytes {
+        headers.insert(header::CONTENT_LENGTH, HeaderValue::from(total));
+    }
+    response
+}
+
 /// Sert les octets déjà reçus d'un flux progressif, en attendant les suivants.
 ///
 /// `Range` n'est honoré que lorsque la taille totale est connue : sinon la
@@ -653,16 +694,43 @@ fn serve_progressive(
     response
 }
 
-/// Sert une fenêtre d'un fichier complet, remuxée à la volée par ffmpeg.
+/// Bytes of ffmpeg's stderr kept for a failed ready-window process.
+const READY_WINDOW_STDERR_TAIL: usize = 4 * 1024;
+
+/// Drains ffmpeg's stderr and returns its last [`READY_WINDOW_STDERR_TAIL`]
+/// bytes, so a failure can be logged without blocking the process on a full
+/// pipe or keeping an unbounded log.
+async fn read_ready_window_stderr(mut stderr: ChildStderr) -> String {
+    let mut tail = Vec::new();
+    let mut buffer = [0u8; 4 * 1024];
+    loop {
+        match stderr.read(&mut buffer).await {
+            Ok(0) | Err(_) => break,
+            Ok(read) => {
+                tail.extend_from_slice(&buffer[..read]);
+                if tail.len() > READY_WINDOW_STDERR_TAIL {
+                    let excess = tail.len() - READY_WINDOW_STDERR_TAIL;
+                    tail.drain(..excess);
+                }
+            }
+        }
+    }
+    String::from_utf8_lossy(&tail).into_owned()
+}
+
+/// Serves a window of a complete file, re-encoded by ffmpeg when it starts
+/// inside a video.
 ///
-/// Un asset `READY` n'a pas de flux progressif : le seek est délégué à ffmpeg,
-/// qui repart de `start_cs` (`-ss` avant l'entrée) et écrit un MP4 fragmenté
-/// (ou un MP3 pour une source audio MP3) sur sa sortie standard. Le `Child`
-/// vit dans l'état du corps : abandonner la réponse tue le processus
-/// (`kill_on_drop`) et libère le fichier sans laisser de tâche orpheline.
+/// A `READY` asset has no progressive stream. Copying a window would start on
+/// the previous keyframe (file input) or on an undecodable frame (piped seek),
+/// so a video window is re-encoded with NVENC from the keyframe, which gives
+/// the exact requested start. Audio-only windows stay exact with an MP3
+/// re-encode. The `Child`, its stderr drain and the NVENC permit all live in
+/// the body state: dropping the response kills the process (`kill_on_drop`)
+/// and releases the permit.
 ///
-/// `HEAD` répond les en-têtes sans lancer de processus. `Range` est ignoré :
-/// la réponse est toujours un `200` d'une fenêtre complète.
+/// `HEAD` answers the headers without probing or running anything. `Range` is
+/// ignored: the response is always a `200` of a complete window.
 async fn serve_ready_window(
     state: &AppState,
     asset: &MediaAsset,
@@ -683,18 +751,62 @@ async fn serve_ready_window(
         return response;
     }
 
-    let mp3 = asset.kind == MediaKind::Audio
-        && matches!(
-            asset.mime.to_ascii_lowercase().as_str(),
-            "audio/mpeg" | "audio/mp3"
-        );
-    let ffmpeg = media_config_for_state(state).tools.ffmpeg;
-    let mut command = tokio::process::Command::new(&ffmpeg);
+    let config = media_config_for_state(state);
+    let probed = match probe(&config.tools.ffprobe, file, config.download.timeout).await {
+        Ok(probed) => probed,
+        Err(error) => {
+            warn!(
+                path = %file.display(),
+                error = %error,
+                "sonde impossible pour une fenêtre de média prêt"
+            );
+            return internal_error();
+        }
+    };
+    let nvenc = nvenc_is_available(&config).await;
+    let planned = plan_video_treatment(&probed, &config, nvenc);
+    let treatment = match window_video_treatment(&planned, &probed, &config, nvenc) {
+        Ok(treatment) => treatment,
+        Err(error) => {
+            warn!(
+                path = %file.display(),
+                error = %error,
+                "fenêtre de média prêt sans NVENC : refus"
+            );
+            return media_window_unavailable();
+        }
+    };
+    let permit: Option<tokio::sync::OwnedSemaphorePermit> = match &treatment {
+        VideoTreatment::Encode { encoder, .. } if encoder == NVENC_ENCODER => {
+            match state.progressive.limits().nvenc.try_acquire_owned() {
+                Ok(permit) => Some(permit),
+                Err(_) => {
+                    warn!(
+                        path = %file.display(),
+                        start_cs,
+                        "aucun slot NVENC libre pour une fenêtre de média prêt"
+                    );
+                    return media_window_unavailable();
+                }
+            }
+        }
+        _ => None,
+    };
+
+    let job = FragmentedJob {
+        inputs: OutputInputs::Single {
+            from: InputFeed::File(file.to_path_buf()),
+        },
+        start_cs,
+        video: treatment,
+        level: AudioLevel::Keep,
+    };
+    let mut command = tokio::process::Command::new(&config.tools.ffmpeg);
     command
-        .args(ready_window_args(file, start_cs, mp3))
+        .args(build_fragmented_args(&job))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
     let mut child = match command.spawn() {
         Ok(child) => child,
@@ -714,23 +826,47 @@ async fn serve_ready_window(
         );
         return internal_error();
     };
+    let Some(stderr) = child.stderr.take() else {
+        warn!(
+            path = %file.display(),
+            "sortie d'erreur ffmpeg indisponible pour une fenêtre de média prêt"
+        );
+        return internal_error();
+    };
+    let stderr_tail = tokio::spawn(read_ready_window_stderr(stderr));
+    let display_path = file.display().to_string();
 
     let body = Body::from_stream(futures_util::stream::unfold(
-        (child, stdout),
-        |(_child, mut stdout)| async move {
-            let mut buffer = vec![0u8; 64 * 1024];
-            match stdout.read(&mut buffer).await {
-                Ok(0) => None,
-                Ok(read) => {
-                    buffer.truncate(read);
-                    Some((
-                        Ok::<_, std::io::Error>(axum::body::Bytes::from(buffer)),
-                        (_child, stdout),
-                    ))
-                }
-                Err(error) => {
-                    warn!(error = %error, "lecture d'une fenêtre ffmpeg en échec");
-                    None
+        (child, stdout, stderr_tail, permit),
+        move |(mut child, mut stdout, stderr_tail, permit)| {
+            let display_path = display_path.clone();
+            async move {
+                let mut buffer = vec![0u8; 64 * 1024];
+                match stdout.read(&mut buffer).await {
+                    Ok(0) => {
+                        let status = child.wait().await;
+                        let tail = stderr_tail.await.unwrap_or_default();
+                        if !status.as_ref().is_ok_and(|status| status.success()) {
+                            warn!(
+                                path = %display_path,
+                                status = ?status,
+                                stderr = %tail,
+                                "ffmpeg a terminé une fenêtre de média prêt en échec"
+                            );
+                        }
+                        None
+                    }
+                    Ok(read) => {
+                        buffer.truncate(read);
+                        Some((
+                            Ok::<_, std::io::Error>(axum::body::Bytes::from(buffer)),
+                            (child, stdout, stderr_tail, permit),
+                        ))
+                    }
+                    Err(error) => {
+                        warn!(error = %error, "lecture d'une fenêtre ffmpeg en échec");
+                        None
+                    }
                 }
             }
         },

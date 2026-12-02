@@ -335,17 +335,23 @@ la seconde barrière côté vérification.
 - **Fenêtre `startCs` d'un flux progressif** : `cs == 0` sert la source
   elle-même ; `cs > 0` appelle `ProgressiveSource::window(cs)` et sert la
   nouvelle sortie (son `Arc` vit dans le corps : abandonner la réponse arrête
-  la sortie et supprime son fichier). Durée connue atteinte → `416` ; refus de
-  la fenêtre (par exemple aucun slot NVENC libre) → `503 media_window_unavailable`
-  avec `Retry-After: 1`.
+  la sortie et supprime son fichier). La fenêtre réencode sa vidéo avec NVENC
+  (décodage depuis la keyframe puis rejet jusqu'à la position exacte) ; sans
+  NVENC ou sans permit libre elle est refusée (`503`). Un `HEAD` avec `cs > 0`
+  répond les en-têtes de la source sans ouvrir de fenêtre. Durée connue
+  atteinte → `416` ; refus de la fenêtre → `503 media_window_unavailable` avec
+  `Retry-After: 1`.
 - **Fenêtre `startCs` d'un asset `READY`** : sans flux progressif, la route
-  remuxe une fenêtre du fichier avec ffmpeg
-  (`ready_window_args` : `-ss` avant `-i`, `-map 0 -c copy`, MP4 fragmenté ou
-  MP3 pour une source `audio/mpeg`) et streame sa sortie standard. Réponse
-  `200`, `Accept-Ranges: none`, `Cache-Control: no-store`, sans
-  `Content-Length` ; `HEAD` rend les en-têtes sans lancer de processus, et
-  abandonner le corps tue ffmpeg (`kill_on_drop`). Le binaire vient de
-  `media_config_for_state(&state).tools.ffmpeg`.
+  sonde le fichier puis réencode la fenêtre avec ffmpeg via le même pipeline
+  que les flux normalisés (`build_fragmented_args`) : vidéo NVENC exacte à
+  partir de `start_cs`, audio toujours réencodé (MP3 pour une source sans
+  vidéo). Un encode NVENC prend un permit de
+  `state.progressive.limits().nvenc` ; sans NVENC ou sans permit, `503`. Le
+  `Child`, la vidange de stderr (4 Kio finaux) et le permit vivent dans l'état
+  du corps ; abandonner la réponse tue ffmpeg (`kill_on_drop`) et libère le
+  permit. Réponse `200`, `Accept-Ranges: none`, `Cache-Control: no-store`,
+  sans `Content-Length` ; `HEAD` rend les en-têtes sans sonde ni processus. Le
+  binaire vient de `media_config_for_state(&state).tools.ffmpeg`.
 - `touch_asset` (`media.rs`) : `last_accessed_at = now` uniquement, best-effort,
   jamais bloquant (AUD-A2-005). Le stream **ne prolonge plus** `expires_at` :
   une lecture ne repousse plus le TTL de 12 h à chaque requête (comportement

@@ -6,7 +6,7 @@
 //! into a [`GrowingWriter`], so playback can start at the first fragment.
 
 use std::collections::VecDeque;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Stdio;
 
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
@@ -123,6 +123,39 @@ pub fn plan_video_treatment(
     }
 }
 
+/// Video treatment of a window that starts inside the source.
+///
+/// A copied video can only restart on a keyframe, and an output seek on a pipe
+/// restarts on a non-keyframe. A window therefore re-encodes its video with
+/// NVENC (decoding from the keyframe and discarding up to the requested
+/// position is exact), or is refused when NVENC is unavailable.
+pub fn window_video_treatment(
+    first: &VideoTreatment,
+    probed: &ProbeInfo,
+    config: &MediaConfig,
+    nvenc_available: bool,
+) -> MediaResult<VideoTreatment> {
+    match first {
+        VideoTreatment::NoVideo => Ok(VideoTreatment::NoVideo),
+        VideoTreatment::Encode { encoder, .. } if encoder == NVENC_ENCODER => Ok(first.clone()),
+        VideoTreatment::Copy | VideoTreatment::Encode { .. } => {
+            if !nvenc_available {
+                return Err(MediaError::new(
+                    MediaErrorCode::UnsupportedSource,
+                    "une fenêtre vidéo exige NVENC",
+                ));
+            }
+            let (_, preset) = resolve_video_encoder(&config.video, true);
+            Ok(VideoTreatment::Encode {
+                encoder: NVENC_ENCODER.to_string(),
+                preset,
+                scale: scale_filter(Some(probed), config.video.max_height),
+                source_codec: probed.video_codec.clone(),
+            })
+        }
+    }
+}
+
 /// ffmpeg arguments writing the normalized output to stdout.
 ///
 /// `-ss` goes before a file input (fast seek). A piped input cannot be seeked,
@@ -226,41 +259,6 @@ pub fn build_fragmented_args(job: &FragmentedJob) -> Vec<String> {
                 "pipe:1",
             ],
         );
-    }
-    args
-}
-
-/// ffmpeg arguments remuxing a window of a complete file to stdout.
-///
-/// `-ss` goes before the file input (fast seek) and carries two decimals. The
-/// video output is a fragmented MP4 whose first fragment is readable at once;
-/// an MP3 source keeps its MP3 framing instead of being put in a container
-/// (and MP3 has no fragments, so the MP4 flags are omitted).
-#[must_use]
-pub fn ready_window_args(file: &Path, start_cs: u64, mp3: bool) -> Vec<String> {
-    let mut args: Vec<String> = ["-hide_banner", "-nostats", "-loglevel", "error"]
-        .map(String::from)
-        .to_vec();
-    args.extend(["-ss".to_string(), format!("{:.2}", start_cs as f64 / 100.0)]);
-    args.extend(["-i".to_string(), file.display().to_string()]);
-    args.extend([
-        "-map".to_string(),
-        "0".to_string(),
-        "-c".to_string(),
-        "copy".to_string(),
-    ]);
-    if mp3 {
-        args.extend(["-f".to_string(), "mp3".to_string(), "pipe:1".to_string()]);
-    } else {
-        args.extend([
-            "-movflags".to_string(),
-            "empty_moov+default_base_moof".to_string(),
-            "-frag_duration".to_string(),
-            "500000".to_string(),
-            "-f".to_string(),
-            "mp4".to_string(),
-            "pipe:1".to_string(),
-        ]);
     }
     args
 }
@@ -709,30 +707,6 @@ mod tests {
     }
 
     #[test]
-    fn ready_files_are_remuxed_into_a_fragmented_window() {
-        let args = ready_window_args(Path::new("in.mp4"), 1_234, false);
-        assert!(window(&args, &["-ss", "12.34", "-i", "in.mp4"]), "{args:?}");
-        assert!(window(&args, &["-map", "0", "-c", "copy"]));
-        assert!(window(
-            &args,
-            &["-movflags", "empty_moov+default_base_moof"]
-        ));
-        assert!(window(&args, &["-frag_duration", "500000"]));
-        assert!(window(&args, &["-f", "mp4", "pipe:1"]));
-        assert_eq!(args.last().map(String::as_str), Some("pipe:1"));
-    }
-
-    #[test]
-    fn an_mp3_window_keeps_its_mp3_framing() {
-        let args = ready_window_args(Path::new("in.mp3"), 500, true);
-        assert!(window(&args, &["-ss", "5.00", "-i", "in.mp3"]));
-        assert!(window(&args, &["-f", "mp3", "pipe:1"]));
-        assert!(!args.iter().any(|arg| arg == "-movflags"));
-        assert!(!args.iter().any(|arg| arg == "-frag_duration"));
-        assert_eq!(args.last().map(String::as_str), Some("pipe:1"));
-    }
-
-    #[test]
     fn keep_level_adds_no_audio_filter() {
         let mut keep = file_job(0);
         keep.level = AudioLevel::Keep;
@@ -769,6 +743,64 @@ mod tests {
         assert_eq!(
             plan_video_treatment(&probed, &config, false),
             VideoTreatment::NoVideo
+        );
+    }
+
+    #[test]
+    fn a_copied_window_is_reencoded_with_nvenc() {
+        let config = MediaConfig::default();
+        let probed = probed(1_440, "hevc");
+        let treatment = window_video_treatment(&VideoTreatment::Copy, &probed, &config, true)
+            .expect("NVENC window");
+        assert_eq!(
+            treatment,
+            VideoTreatment::Encode {
+                encoder: NVENC_ENCODER.to_string(),
+                preset: config.video.nvenc_preset.clone(),
+                scale: Some(format!(
+                    "scale=-2:{}:force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2",
+                    config.video.max_height
+                )),
+                source_codec: Some("hevc".to_string()),
+            }
+        );
+    }
+
+    #[test]
+    fn a_copied_window_without_nvenc_is_refused() {
+        let config = MediaConfig::default();
+        let probed = probed(720, "h264");
+        let error = window_video_treatment(&VideoTreatment::Copy, &probed, &config, false)
+            .expect_err("a window without NVENC must be refused");
+        assert!(error.is(MediaErrorCode::UnsupportedSource), "{error:?}");
+        assert!(error.message().contains("NVENC"), "{error:?}");
+    }
+
+    #[test]
+    fn an_audio_window_keeps_no_video() {
+        let config = MediaConfig::default();
+        let mut probed = probed(720, "h264");
+        probed.has_video = false;
+        assert_eq!(
+            window_video_treatment(&VideoTreatment::NoVideo, &probed, &config, false)
+                .expect("audio window"),
+            VideoTreatment::NoVideo
+        );
+    }
+
+    #[test]
+    fn an_nvenc_window_keeps_its_treatment() {
+        let config = MediaConfig::default();
+        let probed = probed(720, "h264");
+        let first = VideoTreatment::Encode {
+            encoder: NVENC_ENCODER.to_string(),
+            preset: "p1".to_string(),
+            scale: None,
+            source_codec: Some("h264".to_string()),
+        };
+        assert_eq!(
+            window_video_treatment(&first, &probed, &config, false).expect("NVENC window"),
+            first
         );
     }
 

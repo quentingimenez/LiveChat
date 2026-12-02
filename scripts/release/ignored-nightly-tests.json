@@ -27,8 +27,14 @@
                   },
                   {
                       "file":  "apps/lc-server/src/http/overlay/media_progressive_tests.rs",
-                      "function":  "start_cs_on_a_ready_asset_serves_a_remuxed_window",
-                      "filter":  "http::overlay::media_progressive_tests::start_cs_on_a_ready_asset_serves_a_remuxed_window",
+                      "function":  "start_cs_on_a_ready_asset_starts_exactly_there",
+                      "filter":  "http::overlay::media_progressive_tests::start_cs_on_a_ready_asset_starts_exactly_there",
+                      "category":  "local"
+                  },
+                  {
+                      "file":  "apps/lc-server/src/http/overlay/media_progressive_tests.rs",
+                      "function":  "start_cs_on_a_ready_audio_starts_exactly_there",
+                      "filter":  "http::overlay::media_progressive_tests::start_cs_on_a_ready_audio_starts_exactly_there",
                       "category":  "local"
                   },
                   {

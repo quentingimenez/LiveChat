@@ -947,6 +947,29 @@ async fn start_cs_serves_a_window_from_the_progressive_source() {
 }
 
 #[tokio::test]
+async fn head_with_start_cs_opens_no_window() {
+    let dir = TempDir::new().expect("tempdir");
+    let (app, db, state) = harness(dir.path()).await;
+    let client = insert_client(&db, &guild()).await;
+    let asset = insert_processing_asset(&db).await;
+    insert_playback_job(&db, &guild(), asset.id).await;
+    let (source, calls, _drops) = WindowedSource::new(Some(10_000), false);
+    install_window_stream(&state, &asset, source).await;
+
+    let uri = with_start_cs(&signed_uri(&asset, &client, fixed_now_secs() + 300), 1_234);
+    let (status, headers, body) = send(&app, get_request(&uri, Method::HEAD, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CONTENT_TYPE], "video/mp4");
+    assert_eq!(headers[header::ACCEPT_RANGES], "none");
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    assert!(body.is_empty());
+    assert!(
+        calls.lock().expect("appels window").is_empty(),
+        "un HEAD avec startCs ne doit pas ouvrir de fenêtre"
+    );
+}
+
+#[tokio::test]
 async fn start_cs_zero_serves_the_source_itself() {
     let dir = TempDir::new().expect("tempdir");
     let (app, db, state) = harness(dir.path()).await;
@@ -1116,9 +1139,9 @@ async fn signature_still_covers_asset_and_client_only() {
     );
 }
 
-/// Génère un MP4 de 30 s (testsrc + sine, H.264/AAC) avec une keyframe toutes
-/// les 0,4 s : le seek rapide de `-ss` tombe alors à moins de 0,4 s de la
-/// position demandée.
+/// Génère un MP4 de 30 s (testsrc + sine, H.264/AAC) avec un GOP de 250 images
+/// à 25 fps, comme la production : une keyframe toutes les 10 s. Une fenêtre
+/// copiée démarrerait donc à 10 s au lieu de 12,34 s.
 async fn make_ready_window_source(path: &Path) {
     let config = lc_media::config::MediaConfig::default();
     let output = tokio::process::Command::new(&config.tools.ffmpeg)
@@ -1138,9 +1161,9 @@ async fn make_ready_window_source(path: &Path) {
             "-pix_fmt",
             "yuv420p",
             "-g",
-            "10",
+            "250",
             "-keyint_min",
-            "10",
+            "250",
             "-sc_threshold",
             "0",
             "-c:a",
@@ -1161,11 +1184,42 @@ async fn make_ready_window_source(path: &Path) {
     );
 }
 
+/// Génère un MP3 de 30 s (sinus) pour une fenêtre audio exacte sans GPU.
+async fn make_ready_audio_source(path: &Path) {
+    let config = lc_media::config::MediaConfig::default();
+    let output = tokio::process::Command::new(&config.tools.ffmpeg)
+        .args([
+            "-hide_banner",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=30:sample_rate=48000",
+            "-c:a",
+            "libmp3lame",
+            "-b:a",
+            "192k",
+            path.to_str().expect("chemin UTF-8"),
+        ])
+        .output()
+        .await
+        .expect("ffmpeg s'exécute");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[tokio::test]
 #[ignore = "nécessite ffmpeg/ffprobe installés"]
-async fn start_cs_on_a_ready_asset_serves_a_remuxed_window() {
+async fn start_cs_on_a_ready_asset_starts_exactly_there() {
     let dir = TempDir::new().expect("tempdir");
     let config = lc_media::config::MediaConfig::default();
+    if !lc_media::transcode::has_nvenc(&config.tools.ffmpeg, config.download.timeout).await {
+        println!("NVENC absent: skipped");
+        return;
+    }
     let source_file = dir.path().join("ready-window-source.mp4");
     make_ready_window_source(&source_file).await;
 
@@ -1195,12 +1249,55 @@ async fn start_cs_on_a_ready_asset_serves_a_remuxed_window() {
     .expect("ffprobe lit la fenêtre");
     let duration = probed.duration_sec.expect("durée de la fenêtre");
     // `-ss` avant `-i` recale les timestamps de sortie à zéro (pas de
-    // `-copyts`) : `start_time` ne prouverait rien ici. La durée restante est
-    // stable : 30 s - 12,34 s, à 0,4 s près (keyframe toutes les 0,4 s avant
-    // le point de seek).
+    // `-copyts`) : `start_time` ne prouverait rien ici. Le réencodage NVENC
+    // décode depuis la keyframe puis jette jusqu'à 12,34 s exactement ; la
+    // durée restante vaut donc 30 s - 12,34 s, à 0,3 s près (un GOP de 250
+    // images ferait démarrer une copie à 10 s, soit ~20,08 s).
     assert!(
-        (duration - (30.0 - 12.34)).abs() <= 0.6,
+        (duration - (30.0 - 12.34)).abs() <= 0.3,
         "durée de la fenêtre {duration}, attendue ~17,66 s"
+    );
+}
+
+#[tokio::test]
+#[ignore = "nécessite ffmpeg/ffprobe installés"]
+async fn start_cs_on_a_ready_audio_starts_exactly_there() {
+    let dir = TempDir::new().expect("tempdir");
+    let config = lc_media::config::MediaConfig::default();
+    let source_file = dir.path().join("ready-window-source.mp3");
+    make_ready_audio_source(&source_file).await;
+
+    let (app, db, _state) = harness(dir.path()).await;
+    let client = insert_client(&db, &guild()).await;
+    let asset =
+        insert_ready_media(&db, MediaKind::Audio, "audio/mpeg", Some(30), &source_file).await;
+    insert_playback_job(&db, &guild(), asset.id).await;
+
+    let uri = with_start_cs(&signed_uri(&asset, &client, fixed_now_secs() + 300), 1_234);
+    let (status, headers, body) = send(&app, get_request(&uri, Method::GET, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CONTENT_TYPE], "audio/mpeg");
+    assert_eq!(headers[header::ACCEPT_RANGES], "none");
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    assert!(!headers.contains_key(header::CONTENT_LENGTH));
+
+    let window_file = dir.path().join("ready-window-output.mp3");
+    tokio::fs::write(&window_file, &body)
+        .await
+        .expect("fenêtre écrite");
+    let probed = lc_media::probe::probe(
+        &config.tools.ffprobe,
+        &window_file,
+        StdDuration::from_secs(30),
+    )
+    .await
+    .expect("ffprobe lit la fenêtre");
+    let duration = probed.duration_sec.expect("durée de la fenêtre");
+    // L'audio est toujours réencodé (MP3) : le seek fichier est exact, sans
+    // dépendre des keyframes vidéo ni de NVENC.
+    assert!(
+        (duration - (30.0 - 12.34)).abs() <= 0.3,
+        "durée de la fenêtre audio {duration}, attendue ~17,66 s"
     );
 }
 

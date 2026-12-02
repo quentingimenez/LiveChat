@@ -25,7 +25,7 @@ use lc_media::fragmented::{FragmentedJob, InputFeed, OutputInputs, VideoTreatmen
 use lc_media::growing::{growing_file, GrowingFile, GrowingWriter};
 use lc_media::loudness_live::{GainPolicy, LoudnessProgress};
 use lc_media::probe::ProbeInfo;
-use lc_media::transcode::{AudioLevel, NVENC_ENCODER};
+use lc_media::transcode::{AudioLevel, AUDIO_MIME, NVENC_ENCODER};
 use tempfile::TempDir;
 use tokio::sync::{watch, Semaphore};
 
@@ -49,6 +49,7 @@ struct RecordedJob {
     start_cs: u64,
     level: AudioLevel,
     inputs: InputsKind,
+    video: VideoTreatment,
 }
 
 /// Growing files of one fake acquisition.
@@ -290,6 +291,7 @@ impl MediaProcesses for FakeProcesses {
             start_cs: job.start_cs,
             level: job.level,
             inputs,
+            video: job.video,
         });
         let writer = Arc::new(tokio::sync::Mutex::new(Some(out)));
         self.output_writers
@@ -841,6 +843,108 @@ async fn a_window_restarts_the_output_at_its_position() {
         processes.main_file().path().exists(),
         "a window abort removed the acquisition"
     );
+}
+
+/// A copied first generation cannot start a window between keyframes: the
+/// window must re-encode its video with NVENC.
+#[tokio::test(start_paused = true)]
+async fn a_copy_window_is_reencoded_for_an_exact_start() {
+    let dir = TempDir::new().expect("temp dir");
+    let processes = Arc::new(FakeProcesses::new(probe_video()));
+    let task = open_task(
+        Arc::clone(&processes),
+        MediaConfig::default(),
+        single_plan(),
+        dir.path().to_path_buf(),
+    );
+    let sender = wait_for_meter(&processes).await;
+    sender.send_modify(|progress| progress.complete = true);
+    let source = task.await.expect("task").expect("open");
+    assert_eq!(
+        processes.jobs()[0].video,
+        VideoTreatment::Copy,
+        "the fixture must start with a copied video"
+    );
+
+    processes.complete_main();
+    let _window = source.window(1_234).await.expect("window");
+
+    let jobs = processes.jobs();
+    assert_eq!(jobs.len(), 2);
+    assert_eq!(jobs[1].start_cs, 1_234);
+    match &jobs[1].video {
+        VideoTreatment::Encode {
+            encoder,
+            source_codec,
+            ..
+        } => {
+            assert_eq!(encoder, NVENC_ENCODER);
+            assert_eq!(source_codec.as_deref(), Some("h264"));
+        }
+        other => panic!("a copied window must be re-encoded with NVENC, got {other:?}"),
+    }
+}
+
+/// A video window cannot be exact without NVENC: it is refused before any new
+/// fragmented job is spawned.
+#[tokio::test(start_paused = true)]
+async fn a_copy_window_without_nvenc_is_refused() {
+    let dir = TempDir::new().expect("temp dir");
+    let processes = Arc::new(FakeProcesses::new(probe_video()).with_nvenc(false));
+    let task = open_task(
+        Arc::clone(&processes),
+        MediaConfig::default(),
+        single_plan(),
+        dir.path().to_path_buf(),
+    );
+    let sender = wait_for_meter(&processes).await;
+    sender.send_modify(|progress| progress.complete = true);
+    let source = task.await.expect("task").expect("open");
+    let jobs_before = processes.jobs().len();
+
+    processes.complete_main();
+    let error = match source.window(1_234).await {
+        Ok(_) => panic!("a video window without NVENC must be refused"),
+        Err(error) => error,
+    };
+
+    assert!(error.is(MediaErrorCode::UnsupportedSource), "{error:?}");
+    assert!(error.message().contains("NVENC"), "{error:?}");
+    assert_eq!(
+        processes.jobs().len(),
+        jobs_before,
+        "a refused window must not spawn a fragmented job"
+    );
+}
+
+/// An audio-only window stays `NoVideo`: it is exact without NVENC and keeps
+/// its MP3 output.
+#[tokio::test(start_paused = true)]
+async fn an_audio_window_keeps_no_video() {
+    let dir = TempDir::new().expect("temp dir");
+    let mut probe = probe_video();
+    probe.has_video = false;
+    probe.has_audio = false;
+    probe.video_codec = None;
+    probe.pixel_format = None;
+    let processes = Arc::new(FakeProcesses::new(probe).with_nvenc(false));
+    let source = open_direct(
+        &processes,
+        &MediaConfig::default(),
+        single_plan(),
+        dir.path(),
+    )
+    .await
+    .expect("open");
+
+    processes.complete_main();
+    let window = source.window(1_234).await.expect("audio window");
+
+    let jobs = processes.jobs();
+    assert_eq!(jobs.len(), 2);
+    assert_eq!(jobs[1].start_cs, 1_234);
+    assert_eq!(jobs[1].video, VideoTreatment::NoVideo);
+    assert_eq!(window.head().content_type, AUDIO_MIME);
 }
 
 /// A window opened after the source was aborted must fail before spawning an

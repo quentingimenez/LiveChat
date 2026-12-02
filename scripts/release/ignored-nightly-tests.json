@@ -38,6 +38,12 @@
                       "category":  "local"
                   },
                   {
+                      "file":  "apps/lc-server/src/http/overlay/media_upload_tests.rs",
+                      "function":  "an_uploaded_video_is_composed_with_real_ffmpeg",
+                      "filter":  "http::overlay::media_upload_tests::an_uploaded_video_is_composed_with_real_ffmpeg",
+                      "category":  "local"
+                  },
+                  {
                       "file":  "apps/lc-server/src/media/thumbnails.rs",
                       "function":  "le_rattrapage_donne_une_image_a_une_video_televersee",
                       "filter":  "media::thumbnails::tests::le_rattrapage_donne_une_image_a_une_video_televersee",
@@ -113,6 +119,84 @@
                       "file":  "crates/lc-media/src/tweet_card.rs",
                       "function":  "writes_tweet_card_preview",
                       "filter":  "tweet_card::tests::writes_tweet_card_preview",
+                      "category":  "local"
+                  },
+                  {
+                      "file":  "crates/lc-media/tests/compose_ffmpeg.rs",
+                      "function":  "a_gap_between_video_clips_is_black",
+                      "filter":  "a_gap_between_video_clips_is_black",
+                      "category":  "local"
+                  },
+                  {
+                      "file":  "crates/lc-media/tests/compose_ffmpeg.rs",
+                      "function":  "a_lone_vertical_clip_keeps_its_own_canvas",
+                      "filter":  "a_lone_vertical_clip_keeps_its_own_canvas",
+                      "category":  "local"
+                  },
+                  {
+                      "file":  "crates/lc-media/tests/compose_ffmpeg.rs",
+                      "function":  "a_render_larger_than_the_size_limit_is_refused",
+                      "filter":  "a_render_larger_than_the_size_limit_is_refused",
+                      "category":  "local"
+                  },
+                  {
+                      "file":  "crates/lc-media/tests/compose_ffmpeg.rs",
+                      "function":  "a_short_sound_is_padded_silent_to_the_project_end",
+                      "filter":  "a_short_sound_is_padded_silent_to_the_project_end",
+                      "category":  "local"
+                  },
+                  {
+                      "file":  "crates/lc-media/tests/compose_ffmpeg.rs",
+                      "function":  "a_sound_longer_than_the_video_is_cut_at_the_project_end",
+                      "filter":  "a_sound_longer_than_the_video_is_cut_at_the_project_end",
+                      "category":  "local"
+                  },
+                  {
+                      "file":  "crates/lc-media/tests/compose_ffmpeg.rs",
+                      "function":  "centres_a_smaller_clip_on_the_canvas",
+                      "filter":  "centres_a_smaller_clip_on_the_canvas",
+                      "category":  "local"
+                  },
+                  {
+                      "file":  "crates/lc-media/tests/compose_ffmpeg.rs",
+                      "function":  "renders_a_two_clip_montage_whose_second_clip_is_edited",
+                      "filter":  "renders_a_two_clip_montage_whose_second_clip_is_edited",
+                      "category":  "local"
+                  },
+                  {
+                      "file":  "crates/lc-media/tests/compose_ffmpeg.rs",
+                      "function":  "renders_a_two_clip_montage_with_its_sound_mix",
+                      "filter":  "renders_a_two_clip_montage_with_its_sound_mix",
+                      "category":  "local"
+                  },
+                  {
+                      "file":  "crates/lc-media/tests/compose_ffmpeg.rs",
+                      "function":  "renders_an_audio_only_montage",
+                      "filter":  "renders_an_audio_only_montage",
+                      "category":  "local"
+                  },
+                  {
+                      "file":  "crates/lc-media/tests/compose_ffmpeg.rs",
+                      "function":  "renders_stacked_video_layers",
+                      "filter":  "renders_stacked_video_layers",
+                      "category":  "local"
+                  },
+                  {
+                      "file":  "crates/lc-media/tests/compose_ffmpeg.rs",
+                      "function":  "seeks_a_late_clip_on_its_input",
+                      "filter":  "seeks_a_late_clip_on_its_input",
+                      "category":  "local"
+                  },
+                  {
+                      "file":  "crates/lc-media/tests/compose_ffmpeg.rs",
+                      "function":  "the_higher_video_layer_is_the_visible_one",
+                      "filter":  "the_higher_video_layer_is_the_visible_one",
+                      "category":  "local"
+                  },
+                  {
+                      "file":  "crates/lc-media/tests/compose_ffmpeg.rs",
+                      "function":  "the_lower_layer_shows_after_the_upper_stream_ends",
+                      "filter":  "the_lower_layer_shows_after_the_upper_stream_ends",
                       "category":  "local"
                   },
                   {

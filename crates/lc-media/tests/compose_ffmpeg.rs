@@ -3,9 +3,10 @@
 //! Ignoré par défaut (nécessite `ffmpeg` et `ffprobe` sur le PATH) :
 //! `cargo test -p lc-media --test compose_ffmpeg -- --ignored --nocapture`.
 //!
-//! Les tests unitaires de `compose.rs` vérifient le plan et le graphe ; ce test
-//! vérifie que le graphe est réellement accepté par ffmpeg et que le fichier
-//! produit a la bonne durée, la bonne taille et une piste audio.
+//! Les tests unitaires de `compose.rs` vérifient le plan et le graphe ; ces tests
+//! vérifient que le graphe est réellement accepté par ffmpeg et que les fichiers
+//! produits ont la bonne durée, la bonne taille, les bonnes couleurs, les bonnes
+//! couches et la bonne longueur de son.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -105,6 +106,48 @@ fn color_sample(
     path
 }
 
+/// A video whose sound outlasts its picture (no `-shortest`): the container
+/// and the probed duration follow the sound, while the video stream reaches EOF
+/// earlier.
+fn color_with_longer_sound(
+    config: &MediaConfig,
+    directory: &Path,
+    name: &str,
+    color: &str,
+    width: u32,
+    height: u32,
+    picture_duration: u32,
+    sound_duration: u32,
+) -> PathBuf {
+    let path = directory.join(format!("{name}.mp4"));
+    let status = std::process::Command::new(&config.tools.ffmpeg)
+        .args([
+            "-y",
+            "-hide_banner",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("color=c={color}:s={width}x{height}:r=30:d={picture_duration}"),
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("sine=frequency=440:duration={sound_duration}"),
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+        ])
+        .arg(&path)
+        .status()
+        .expect("ffmpeg démarré");
+    assert!(status.success(), "génération de {name} impossible");
+    path
+}
+
 fn gray_frame(config: &MediaConfig, path: &Path, at_sec: f64, width: u32, height: u32) -> Vec<u8> {
     let output = std::process::Command::new(&config.tools.ffmpeg)
         .args([
@@ -159,6 +202,72 @@ async fn source(config: &MediaConfig, path: &Path, kind: MediaKind) -> ComposeSo
         height: probed.height,
         has_audio: probed.has_audio,
     }
+}
+
+/// Mean volume of the audio window `[at_sec, at_sec + window_sec)`, in dB.
+/// `None` when the file has no audio samples in that window (no `apad`, a cut
+/// too short, …), which is different from digital silence (`-inf`/about -91 dB).
+fn mean_volume_db(config: &MediaConfig, path: &Path, at_sec: f64, window_sec: f64) -> Option<f64> {
+    let output = std::process::Command::new(&config.tools.ffmpeg)
+        .args([
+            "-hide_banner",
+            "-nostats",
+            "-v",
+            "info",
+            "-ss",
+            &format!("{at_sec}"),
+            "-t",
+            &format!("{window_sec}"),
+            "-i",
+        ])
+        .arg(path)
+        .args(["-vn", "-af", "volumedetect", "-f", "null", "-"])
+        .output()
+        .expect("ffmpeg démarré");
+    assert!(
+        output.status.success(),
+        "mesure du volume impossible : {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let line = stderr.lines().find(|line| line.contains("mean_volume:"))?;
+    let value = line
+        .split("mean_volume:")
+        .nth(1)?
+        .trim()
+        .strip_suffix(" dB")?;
+    if value == "-inf" {
+        Some(f64::NEG_INFINITY)
+    } else {
+        value.parse().ok()
+    }
+}
+
+/// Duration of the first audio stream, in seconds.
+fn audio_duration_sec(config: &MediaConfig, path: &Path) -> f64 {
+    let output = std::process::Command::new(&config.tools.ffprobe)
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "a:0",
+            "-show_entries",
+            "stream=duration",
+            "-of",
+            "default=nw=1:nk=1",
+        ])
+        .arg(path)
+        .output()
+        .expect("ffprobe démarré");
+    assert!(
+        output.status.success(),
+        "sonde de la piste audio impossible : {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse()
+        .expect("durée de la piste audio")
 }
 
 #[tokio::test]
@@ -517,4 +626,320 @@ async fn a_lone_vertical_clip_keeps_its_own_canvas() {
         .await
         .expect("sonde de sortie");
     assert_eq!((probed.width, probed.height), (Some(360), Some(640)));
+}
+
+#[tokio::test]
+#[ignore = "nécessite ffmpeg installé"]
+async fn a_gap_between_video_clips_is_black() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let config = config(temp.path());
+    let white = color_sample(&config, temp.path(), "blanc", "white", 320, 240, 2);
+    let red = color_sample(&config, temp.path(), "rouge", "red", 320, 240, 2);
+    let sources = [
+        source(&config, &white, MediaKind::Video).await,
+        source(&config, &red, MediaKind::Video).await,
+    ];
+
+    // A one second hole between the two clips: the black canvas must show
+    // through it instead of the first clip freezing until the second starts.
+    let recipe = ComposeRecipe {
+        clips: vec![
+            clip(0, ComposeTrack::Video, 0.0, 0.0, 2.0),
+            clip(1, ComposeTrack::Video, 3.0, 0.0, 2.0),
+        ],
+    };
+    let plan = recipe
+        .plan(&sources, config.video.max_height)
+        .expect("plan");
+    assert_eq!(plan.duration_sec, 5.0);
+
+    let output = temp.path().join("trou.mp4");
+    apply_compose(&sources, &output, &plan, &config)
+        .await
+        .expect("rendu du montage");
+    let probed = probe(&config.tools.ffprobe, &output, Duration::from_secs(30))
+        .await
+        .expect("sonde de sortie");
+    assert_eq!((probed.width, probed.height), (Some(320), Some(240)));
+    let duration = probed.duration_sec.expect("durée");
+    assert!(
+        (duration - 5.0).abs() < 0.1,
+        "durée inattendue : {duration}"
+    );
+
+    let inside_first = mean_luma(
+        &gray_frame(&config, &output, 1.0, 320, 240),
+        320,
+        0,
+        0,
+        320,
+        240,
+    );
+    let gap = mean_luma(
+        &gray_frame(&config, &output, 2.5, 320, 240),
+        320,
+        0,
+        0,
+        320,
+        240,
+    );
+    let inside_second = mean_luma(
+        &gray_frame(&config, &output, 4.0, 320, 240),
+        320,
+        0,
+        0,
+        320,
+        240,
+    );
+    assert!(
+        inside_first > 180.0,
+        "le premier clip devrait être blanc : luma {inside_first}"
+    );
+    assert!(
+        gap < 30.0,
+        "le trou entre les clips devrait être noir : luma {gap}"
+    );
+    assert!(
+        (50.0..=130.0).contains(&inside_second),
+        "le second clip devrait être rouge : luma {inside_second}"
+    );
+    assert!(
+        inside_first > inside_second + 80.0,
+        "les deux clips ne sont pas distincts : luma {inside_first} / {inside_second}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "nécessite ffmpeg installé"]
+async fn the_lower_layer_shows_after_the_upper_stream_ends() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let config = config(temp.path());
+    let lower = color_sample(&config, temp.path(), "fond", "white", 320, 240, 4);
+    // One second of picture, two seconds of sound: the stored duration is 2 s,
+    // so the overlay window stays open after the upper picture stream ends.
+    // `eof_action=pass` must then show the lower clip instead of freezing the
+    // upper clip's last frame.
+    let upper = color_with_longer_sound(&config, temp.path(), "calque", "red", 320, 240, 1, 2);
+    let sources = [
+        source(&config, &lower, MediaKind::Video).await,
+        source(&config, &upper, MediaKind::Video).await,
+    ];
+    assert!(sources[1].duration_sec >= 1.9);
+
+    let lower_clip = clip(0, ComposeTrack::Video, 0.0, 0.0, 4.0);
+    let mut top = clip(1, ComposeTrack::Video, 0.0, 0.0, 2.0);
+    top.layer = 1;
+    let recipe = ComposeRecipe {
+        clips: vec![lower_clip, top],
+    };
+    let plan = recipe
+        .plan(&sources, config.video.max_height)
+        .expect("plan");
+    assert_eq!(plan.duration_sec, 4.0);
+
+    let output = temp.path().join("calques-eof.mp4");
+    apply_compose(&sources, &output, &plan, &config)
+        .await
+        .expect("rendu des calques");
+    let probed = probe(&config.tools.ffprobe, &output, Duration::from_secs(30))
+        .await
+        .expect("sonde de sortie");
+    assert_eq!((probed.width, probed.height), (Some(320), Some(240)));
+
+    let overlapping = mean_luma(
+        &gray_frame(&config, &output, 0.5, 320, 240),
+        320,
+        0,
+        0,
+        320,
+        240,
+    );
+    let after_eof = mean_luma(
+        &gray_frame(&config, &output, 1.25, 320, 240),
+        320,
+        0,
+        0,
+        320,
+        240,
+    );
+    assert!(
+        (50.0..=130.0).contains(&overlapping),
+        "le calque supérieur devrait être rouge pendant le chevauchement : luma {overlapping}"
+    );
+    assert!(
+        after_eof > 180.0,
+        "le calque inférieur devrait réapparaître après la fin du flux supérieur : luma {after_eof}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "nécessite ffmpeg installé"]
+async fn a_short_sound_is_padded_silent_to_the_project_end() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let config = config(temp.path());
+    let video = color_sample(&config, temp.path(), "image", "white", 320, 240, 3);
+    let sound = sample(&config, temp.path(), "son-court", 1);
+    let sources = [
+        source(&config, &video, MediaKind::Video).await,
+        source(&config, &sound, MediaKind::Audio).await,
+    ];
+
+    let recipe = ComposeRecipe {
+        clips: vec![
+            clip(0, ComposeTrack::Video, 0.0, 0.0, 3.0),
+            clip(1, ComposeTrack::Audio, 0.0, 0.0, 1.0),
+        ],
+    };
+    let plan = recipe
+        .plan(&sources, config.video.max_height)
+        .expect("plan");
+    assert_eq!(plan.duration_sec, 3.0);
+
+    let output = temp.path().join("montage-son-court.mp4");
+    apply_compose(&sources, &output, &plan, &config)
+        .await
+        .expect("rendu du montage");
+    let probed = probe(&config.tools.ffprobe, &output, Duration::from_secs(30))
+        .await
+        .expect("sonde de sortie");
+    assert!(probed.has_audio, "le montage doit garder une piste audio");
+    let duration = probed.duration_sec.expect("durée");
+    assert!(
+        (duration - 3.0).abs() < 0.1,
+        "durée inattendue : {duration}"
+    );
+    let audio_duration = audio_duration_sec(&config, &output);
+    assert!(
+        (audio_duration - 3.0).abs() < 0.1,
+        "la piste audio devrait durer 3 s : {audio_duration}"
+    );
+
+    let voice = mean_volume_db(&config, &output, 0.2, 0.4)
+        .expect("le clip audio devrait être audible au début");
+    assert!(voice > -40.0, "le début devrait être audible : {voice} dB");
+    let tail = mean_volume_db(&config, &output, 2.0, 0.5)
+        .expect("apad doit prolonger la piste audio jusqu’à la fin du projet");
+    assert!(
+        tail < -60.0,
+        "la fin devrait être silencieuse après le clip : {tail} dB"
+    );
+}
+
+#[tokio::test]
+#[ignore = "nécessite ffmpeg installé"]
+async fn a_sound_longer_than_the_video_is_cut_at_the_project_end() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let config = config(temp.path());
+    let video = color_sample(&config, temp.path(), "image", "white", 320, 240, 3);
+    let sound = sample(&config, temp.path(), "son-long", 6);
+    let sound_source = source(&config, &sound, MediaKind::Audio).await;
+    assert!(
+        sound_source.duration_sec > 3.0,
+        "la source sonore doit dépasser le projet : {} s",
+        sound_source.duration_sec
+    );
+    let sources = [
+        source(&config, &video, MediaKind::Video).await,
+        sound_source,
+    ];
+
+    // The 6 s source is trimmed to the 3 s project: both the container and the
+    // audio stream must stop at the project end, not follow the source.
+    let recipe = ComposeRecipe {
+        clips: vec![
+            clip(0, ComposeTrack::Video, 0.0, 0.0, 3.0),
+            clip(1, ComposeTrack::Audio, 0.0, 0.0, 3.0),
+        ],
+    };
+    let plan = recipe
+        .plan(&sources, config.video.max_height)
+        .expect("plan");
+    assert_eq!(plan.duration_sec, 3.0);
+
+    let output = temp.path().join("montage-son-long.mp4");
+    apply_compose(&sources, &output, &plan, &config)
+        .await
+        .expect("rendu du montage");
+    let probed = probe(&config.tools.ffprobe, &output, Duration::from_secs(30))
+        .await
+        .expect("sonde de sortie");
+    assert!(probed.has_audio, "le montage doit garder une piste audio");
+    let duration = probed.duration_sec.expect("durée");
+    assert!(
+        (duration - 3.0).abs() < 0.1,
+        "durée inattendue : {duration}"
+    );
+    let audio_duration = audio_duration_sec(&config, &output);
+    assert!(
+        (audio_duration - 3.0).abs() < 0.1,
+        "la piste audio devrait être coupée à 3 s : {audio_duration}"
+    );
+
+    let end = mean_volume_db(&config, &output, 2.7, 0.2)
+        .expect("le son doit encore être présent juste avant la fin");
+    assert!(
+        end > -40.0,
+        "le son ne doit pas être coupé avant la fin du projet : {end} dB"
+    );
+}
+
+#[tokio::test]
+#[ignore = "nécessite ffmpeg installé"]
+async fn the_higher_video_layer_is_the_visible_one() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let config = config(temp.path());
+    let lower = color_sample(&config, temp.path(), "fond", "white", 320, 240, 2);
+    let upper = color_sample(&config, temp.path(), "calque", "red", 320, 240, 2);
+    let sources = [
+        source(&config, &lower, MediaKind::Video).await,
+        source(&config, &upper, MediaKind::Video).await,
+    ];
+
+    // The upper clip comes first in the recipe: only its layer must decide who
+    // is visible while the two full-canvas clips overlap.
+    // `renders_stacked_video_layers` only probes the size and duration of such
+    // a montage; it never reads the pixels, so this test is not redundant.
+    let mut top = clip(1, ComposeTrack::Video, 0.5, 0.0, 1.5);
+    top.layer = 1;
+    let recipe = ComposeRecipe {
+        clips: vec![top, clip(0, ComposeTrack::Video, 0.0, 0.0, 2.0)],
+    };
+    let plan = recipe
+        .plan(&sources, config.video.max_height)
+        .expect("plan");
+    assert_eq!(plan.duration_sec, 2.0);
+
+    let output = temp.path().join("ordre-calques.mp4");
+    apply_compose(&sources, &output, &plan, &config)
+        .await
+        .expect("rendu des calques");
+    let probed = probe(&config.tools.ffprobe, &output, Duration::from_secs(30))
+        .await
+        .expect("sonde de sortie");
+    assert_eq!((probed.width, probed.height), (Some(320), Some(240)));
+
+    let before = mean_luma(
+        &gray_frame(&config, &output, 0.2, 320, 240),
+        320,
+        0,
+        0,
+        320,
+        240,
+    );
+    let overlap = mean_luma(
+        &gray_frame(&config, &output, 1.0, 320, 240),
+        320,
+        0,
+        0,
+        320,
+        240,
+    );
+    assert!(
+        before > 180.0,
+        "le calque inférieur devrait être blanc avant le chevauchement : luma {before}"
+    );
+    assert!(
+        (50.0..=130.0).contains(&overlap),
+        "le calque supérieur devrait couvrir le calque inférieur : luma {overlap}"
+    );
 }

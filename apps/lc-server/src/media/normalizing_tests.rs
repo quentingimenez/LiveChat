@@ -21,16 +21,16 @@ use async_trait::async_trait;
 use lc_media::acquire::{AcquirePlan, Acquired};
 use lc_media::config::MediaConfig;
 use lc_media::error::{MediaError, MediaErrorCode, MediaResult};
-use lc_media::fragmented::{FragmentedJob, InputFeed, OutputInputs};
+use lc_media::fragmented::{FragmentedJob, InputFeed, OutputInputs, VideoTreatment};
 use lc_media::growing::{growing_file, GrowingFile, GrowingWriter};
 use lc_media::loudness_live::{GainPolicy, LoudnessProgress};
 use lc_media::probe::ProbeInfo;
-use lc_media::transcode::AudioLevel;
+use lc_media::transcode::{AudioLevel, NVENC_ENCODER};
 use tempfile::TempDir;
-use tokio::sync::watch;
+use tokio::sync::{watch, Semaphore};
 
 use super::normalizing::{
-    LiveMeter, LiveOutput, MediaProcesses, NormalizedOutcome, NormalizingSource,
+    LiveMeter, LiveOutput, MediaProcesses, NormalizedOutcome, NormalizingSource, PermitProcesses,
 };
 use super::progressive::ProgressiveSource;
 
@@ -1098,4 +1098,80 @@ async fn head_duration_falls_back_to_the_hint() {
     let source = task.await.expect("task").expect("open");
 
     assert_eq!(source.head().duration_cs, Some(1_250));
+}
+
+/// A fragmented job encoding on NVENC.
+fn nvenc_job() -> FragmentedJob {
+    FragmentedJob {
+        inputs: OutputInputs::Single {
+            from: InputFeed::File(PathBuf::from("source.mp4")),
+        },
+        start_cs: 0,
+        video: VideoTreatment::Encode {
+            encoder: NVENC_ENCODER.to_string(),
+            preset: "p4".to_string(),
+            scale: None,
+            source_codec: Some("hevc".to_string()),
+        },
+        level: AudioLevel::Keep,
+    }
+}
+
+/// A fragmented job that only copies the video stream.
+fn copy_job() -> FragmentedJob {
+    FragmentedJob {
+        inputs: OutputInputs::Single {
+            from: InputFeed::File(PathBuf::from("source.mp4")),
+        },
+        start_cs: 0,
+        video: VideoTreatment::Copy,
+        level: AudioLevel::Keep,
+    }
+}
+
+/// The NVENC semaphore bounds encoded streams; the permit belongs to the
+/// returned output and comes back when it is dropped, and a copy never takes
+/// one.
+#[tokio::test]
+async fn nvenc_permits_bound_encoded_streams() {
+    let dir = TempDir::new().expect("temp dir");
+    let inner = Arc::new(FakeProcesses::new(probe_video()));
+    let processes = PermitProcesses::new(
+        Arc::clone(&inner) as Arc<dyn MediaProcesses>,
+        Arc::new(Semaphore::new(1)),
+    );
+    let config = MediaConfig::default();
+
+    let (writer, _first_file) = growing_file(dir.path().join("first.mp4")).expect("first spool");
+    let first = processes
+        .spawn_fragmented(&config, nvenc_job(), writer)
+        .expect("the first NVENC encode takes the only permit");
+
+    let (writer, _second_file) = growing_file(dir.path().join("second.mp4")).expect("second spool");
+    let error = match processes.spawn_fragmented(&config, nvenc_job(), writer) {
+        Ok(_) => panic!("a second NVENC encode was allowed"),
+        Err(error) => error,
+    };
+    assert!(error.is(MediaErrorCode::UnsupportedSource), "{error:?}");
+    assert!(error.message().contains("NVENC"), "{error:?}");
+
+    // A copy never needs the NVENC permit, even while the only one is taken.
+    let (writer, _copy_file) = growing_file(dir.path().join("copy.mp4")).expect("copy spool");
+    let copy = processes
+        .spawn_fragmented(&config, copy_job(), writer)
+        .expect("a copy takes no NVENC permit");
+
+    drop(first);
+    let (writer, _third_file) = growing_file(dir.path().join("third.mp4")).expect("third spool");
+    let third = processes
+        .spawn_fragmented(&config, nvenc_job(), writer)
+        .expect("dropping the first output releases its permit");
+
+    assert_eq!(
+        inner.jobs().len(),
+        3,
+        "the refused encode must never reach the real processes"
+    );
+    drop(third);
+    drop(copy);
 }

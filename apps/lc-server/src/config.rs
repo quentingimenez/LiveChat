@@ -40,6 +40,7 @@ use thiserror::Error;
 use url::Url;
 
 use lc_media::config::{
+    DEFAULT_PROGRESSIVE_MAX_NVENC, DEFAULT_PROGRESSIVE_MAX_PIPELINES,
     DEFAULT_YTDLP_PROGRESSIVE_AUDIO_FORMAT, DEFAULT_YTDLP_PROGRESSIVE_VIDEO_FORMAT,
 };
 
@@ -336,6 +337,10 @@ pub struct Config {
     pub media_audio_loudnorm_tp: f64,
     /// `MEDIA_MAX_CONCURRENT_INGESTIONS` (défaut `2`, annexe C).
     pub media_max_concurrent_ingestions: u32,
+    /// `MEDIA_PROGRESSIVE_MAX_PIPELINES` (défaut `6`).
+    pub media_progressive_max_pipelines: u32,
+    /// `MEDIA_PROGRESSIVE_MAX_NVENC` (défaut `3`, `0` = aucun encodage NVENC).
+    pub media_progressive_max_nvenc: u32,
     /// `MEDIA_HTTP_PARALLEL_CONNECTIONS` (défaut `1`).
     ///
     /// Connexions simultanées pour un téléchargement direct par segments
@@ -568,6 +573,18 @@ impl Config {
             "entier positif",
             parse_u32,
         )?;
+        let media_progressive_max_pipelines = env.parsed(
+            "MEDIA_PROGRESSIVE_MAX_PIPELINES",
+            u32::try_from(DEFAULT_PROGRESSIVE_MAX_PIPELINES).unwrap_or(u32::MAX),
+            "entier positif",
+            parse_u32,
+        )?;
+        let media_progressive_max_nvenc = env.parsed(
+            "MEDIA_PROGRESSIVE_MAX_NVENC",
+            u32::try_from(DEFAULT_PROGRESSIVE_MAX_NVENC).unwrap_or(u32::MAX),
+            "entier positif ou nul",
+            parse_u32,
+        )?;
         let media_http_parallel_connections = env.parsed(
             "MEDIA_HTTP_PARALLEL_CONNECTIONS",
             1,
@@ -676,6 +693,8 @@ impl Config {
             media_audio_loudnorm_lra,
             media_audio_loudnorm_tp,
             media_max_concurrent_ingestions,
+            media_progressive_max_pipelines,
+            media_progressive_max_nvenc,
             media_http_parallel_connections,
             media_url_ttl_sec,
             media_url_secret,
@@ -1095,6 +1114,8 @@ mod tests {
         assert!((config.media_audio_loudnorm_lra - 11.0).abs() < f64::EPSILON);
         assert!((config.media_audio_loudnorm_tp - (-1.5)).abs() < f64::EPSILON);
         assert_eq!(config.media_max_concurrent_ingestions, 2);
+        assert_eq!(config.media_progressive_max_pipelines, 6);
+        assert_eq!(config.media_progressive_max_nvenc, 3);
         assert_eq!(config.media_http_parallel_connections, 1);
         assert_eq!(config.media_url_ttl_sec, 300);
         assert!(config.media_url_secret.is_empty());
@@ -1169,6 +1190,8 @@ mod tests {
             ("MEDIA_AUDIO_LOUDNORM_LRA", "9"),
             ("MEDIA_AUDIO_LOUDNORM_TP", "-2"),
             ("MEDIA_MAX_CONCURRENT_INGESTIONS", "4"),
+            ("MEDIA_PROGRESSIVE_MAX_PIPELINES", "8"),
+            ("MEDIA_PROGRESSIVE_MAX_NVENC", "2"),
             ("MEDIA_HTTP_PARALLEL_CONNECTIONS", "6"),
             ("MEDIA_URL_TTL_SEC", "600"),
             ("MEDIA_URL_SECRET", "url-secret"),
@@ -1269,6 +1292,8 @@ mod tests {
         assert!((config.media_audio_loudnorm_lra - 9.0).abs() < f64::EPSILON);
         assert!((config.media_audio_loudnorm_tp - (-2.0)).abs() < f64::EPSILON);
         assert_eq!(config.media_max_concurrent_ingestions, 4);
+        assert_eq!(config.media_progressive_max_pipelines, 8);
+        assert_eq!(config.media_progressive_max_nvenc, 2);
         assert_eq!(config.media_http_parallel_connections, 6);
         assert_eq!(config.media_url_ttl_sec, 600);
         assert_eq!(config.media_url_secret.expose_secret(), "url-secret");

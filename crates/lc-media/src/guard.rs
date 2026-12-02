@@ -531,6 +531,8 @@ mod tests {
             short_url_timeout: Duration::from_secs(3),
             max_size_bytes: 1024,
             max_concurrent_ingestions: 1,
+            progressive_max_pipelines: 6,
+            progressive_max_nvenc: 3,
             parallel_connections: 4,
             user_agent: "lc-media-test".to_owned(),
         };
@@ -570,6 +572,8 @@ mod tests {
             short_url_timeout: Duration::from_secs(3),
             max_size_bytes: 1024,
             max_concurrent_ingestions: 1,
+            progressive_max_pipelines: 6,
+            progressive_max_nvenc: 3,
             parallel_connections: 4,
             user_agent: "lc-media-test".to_owned(),
         };

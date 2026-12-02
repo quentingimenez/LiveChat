@@ -19,6 +19,7 @@ use lc_domain::{
 };
 use lc_media::config::MediaConfig;
 use lc_media::error::{MediaError, MediaErrorCode, MediaResult};
+use lc_media::resolve::ResolvedMedia;
 use lc_media::source::MediaSource;
 use lc_media::stream::ProgressiveHead;
 use lc_protocol::{BoardChange, ServerMessage};
@@ -33,7 +34,7 @@ use crate::app::AppState;
 use crate::config::Config;
 use crate::http::admin::hub::AdminHub;
 use crate::ingestions::{IngestionEntry, IngestionSource, IngestionStatus};
-use crate::media::progressive::{ProgressiveOpener, ProgressiveSource};
+use crate::media::progressive::{ProgressiveLimits, ProgressiveOpener, ProgressiveSource};
 use crate::shutdown::Shutdown;
 
 use super::auth;
@@ -155,15 +156,26 @@ struct Harness {
 
 impl Harness {
     async fn new() -> Self {
-        Self::build(None).await
+        Self::build(None, None).await
     }
 
     /// Harness with a network-free progressive stream opener installed.
     async fn with_progressive_opener(opener: Arc<dyn ProgressiveOpener>) -> Self {
-        Self::build(Some(opener)).await
+        Self::build(Some(opener), None).await
     }
 
-    async fn build(opener: Option<Arc<dyn ProgressiveOpener>>) -> Self {
+    /// Harness with an opener and explicit pipeline limits installed.
+    async fn with_progressive_opener_and_limits(
+        opener: Arc<dyn ProgressiveOpener>,
+        limits: ProgressiveLimits,
+    ) -> Self {
+        Self::build(Some(opener), Some(limits)).await
+    }
+
+    async fn build(
+        opener: Option<Arc<dyn ProgressiveOpener>>,
+        limits: Option<ProgressiveLimits>,
+    ) -> Self {
         let media = TempDir::new().unwrap();
         let media_dir = media.path().join("media");
         std::fs::create_dir_all(&media_dir).unwrap();
@@ -178,7 +190,10 @@ impl Harness {
         .with_clock(clock.clone())
         .with_admin_hub(hub.clone());
         if let Some(opener) = opener {
-            state = state.with_progressive_opener(opener);
+            state = match limits {
+                Some(limits) => state.with_progressive_opener_and_limits(opener, limits),
+                None => state.with_progressive_opener(opener),
+            };
         }
         let app = crate::app::router(state.clone());
         Self {
@@ -484,7 +499,8 @@ impl ProgressiveOpener for TestProgressiveOpener {
     async fn open(
         &self,
         _config: &MediaConfig,
-        _url: &str,
+        _source: &MediaSource,
+        _resolved: Option<&ResolvedMedia>,
         spool_dir: &Path,
     ) -> MediaResult<Arc<dyn ProgressiveSource>> {
         let index = self.plan.opens.fetch_add(1, Ordering::SeqCst);
@@ -1658,6 +1674,62 @@ async fn a_refused_progressive_stream_falls_back_to_classic_ingestion() {
         .unwrap()
         .expect("l'ingestion classique a créé la ligne");
     assert_eq!(asset.status, MediaStatus::Failed);
+}
+
+/// Aucun pipeline progressif libre : le second lien est ingéré classiquement,
+/// sans jamais atteindre l'opener.
+#[tokio::test]
+async fn no_free_pipeline_falls_back_to_full_ingestion_at_the_route() {
+    let plan = Arc::new(ProgressivePlan::success());
+    let limits = ProgressiveLimits {
+        pipelines: Arc::new(Semaphore::new(1)),
+        nvenc: Arc::new(Semaphore::new(3)),
+    };
+    let harness = Harness::with_progressive_opener_and_limits(
+        Arc::new(TestProgressiveOpener {
+            plan: Arc::clone(&plan),
+        }),
+        limits,
+    )
+    .await;
+    let client = harness
+        .insert_client(OverlaySessionMode::Normal, TOKEN, &guild())
+        .await;
+    let first_url = "https://example.test/progressive-pipeline-first.mp4";
+    let second_url = "https://example.invalid/progressive-pipeline-second.mp4";
+
+    let first_ingestion = add_board_link(&harness, TOKEN, first_url).await;
+    let first_entry = wait_ingestion(&harness.state, client.id.as_uuid(), &first_ingestion).await;
+    assert_eq!(
+        first_entry.status,
+        IngestionStatus::Ready,
+        "{first_entry:?}"
+    );
+    let first_asset = asset_of_url(&harness, first_url).await;
+    assert!(
+        harness.state.progressive.is_active(&first_asset.id).await,
+        "le premier flux doit tenir le seul pipeline"
+    );
+
+    let second_ingestion = add_board_link(&harness, TOKEN, second_url).await;
+    let second_entry = wait_ingestion(&harness.state, client.id.as_uuid(), &second_ingestion).await;
+    assert_eq!(
+        second_entry.status,
+        IngestionStatus::Failed,
+        "le second lien doit passer par l'ingestion classique et échouer : {second_entry:?}"
+    );
+    assert_eq!(
+        plan.opens(),
+        1,
+        "le second start ne doit pas ouvrir de flux"
+    );
+    // La ligne de l'asset vient du chemin classique, pas du registre.
+    let second_asset = asset_of_url(&harness, second_url).await;
+    assert_eq!(second_asset.status, MediaStatus::Failed);
+    assert!(
+        !harness.state.progressive.is_active(&second_asset.id).await,
+        "aucun flux ne doit être installé pour le second lien"
+    );
 }
 
 /// Un ajout joint après que la fin du flux est décidée : son item est conservé

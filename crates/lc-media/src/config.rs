@@ -36,6 +36,12 @@ pub const DEFAULT_YTDLP_PROGRESSIVE_AUDIO_FORMAT: &str = "ba[ext=m4a]/ba";
 /// User-agent utilisé pour récupérer les pages TikTok (desktop Chrome récent).
 pub const TIKTOK_PAGE_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36";
 
+/// Nombre maximal de pipelines progressifs simultanés par défaut.
+pub const DEFAULT_PROGRESSIVE_MAX_PIPELINES: usize = 6;
+
+/// Nombre maximal d'encodages NVENC simultanés d'un flux progressif par défaut.
+pub const DEFAULT_PROGRESSIVE_MAX_NVENC: usize = 3;
+
 /// Timeout de résolution des URL TikTok courtes (constante historique).
 pub const SHORT_URL_RESOLVE_TIMEOUT: Duration = Duration::from_secs(8);
 
@@ -84,6 +90,16 @@ pub struct DownloadConfig {
     pub max_size_bytes: u64,
     /// Nombre maximal d'ingestions simultanées (sémaphore du worker Phase 5b).
     pub max_concurrent_ingestions: usize,
+    /// Nombre maximal de pipelines progressifs simultanés
+    /// (`MEDIA_PROGRESSIVE_MAX_PIPELINES`, défaut 6, minimum 1).
+    ///
+    /// Un pipeline occupe une acquisition, une sortie ffmpeg et ses spools :
+    /// au-delà, `start` refuse le flux et la route retombe sur l'ingestion
+    /// complète.
+    pub progressive_max_pipelines: usize,
+    /// Nombre maximal d'encodages NVENC simultanés d'un flux progressif
+    /// (`MEDIA_PROGRESSIVE_MAX_NVENC`, défaut 3 ; `0` les refuse tous).
+    pub progressive_max_nvenc: usize,
     /// Nombre maximal de connexions HTTP pour un téléchargement direct
     /// (`MEDIA_HTTP_PARALLEL_CONNECTIONS`, défaut `1`).
     ///
@@ -321,6 +337,21 @@ impl MediaConfig {
                 u64_var(&vars, "MEDIA_MAX_CONCURRENT_INGESTIONS", 2).max(1),
             )
             .unwrap_or(2),
+            progressive_max_pipelines: usize::try_from(
+                u64_var(
+                    &vars,
+                    "MEDIA_PROGRESSIVE_MAX_PIPELINES",
+                    u64::try_from(DEFAULT_PROGRESSIVE_MAX_PIPELINES).unwrap_or(u64::MAX),
+                )
+                .max(1),
+            )
+            .unwrap_or(DEFAULT_PROGRESSIVE_MAX_PIPELINES),
+            progressive_max_nvenc: usize::try_from(u64_var(
+                &vars,
+                "MEDIA_PROGRESSIVE_MAX_NVENC",
+                u64::try_from(DEFAULT_PROGRESSIVE_MAX_NVENC).unwrap_or(u64::MAX),
+            ))
+            .unwrap_or(DEFAULT_PROGRESSIVE_MAX_NVENC),
             parallel_connections: usize::try_from(
                 u64_var(&vars, "MEDIA_HTTP_PARALLEL_CONNECTIONS", 1).max(1),
             )
@@ -441,6 +472,8 @@ pub const ENV_KEYS: &[&str] = &[
     "MEDIA_INGEST_TIMEOUT_MS",
     "MEDIA_MAX_SIZE_MB",
     "MEDIA_MAX_CONCURRENT_INGESTIONS",
+    "MEDIA_PROGRESSIVE_MAX_PIPELINES",
+    "MEDIA_PROGRESSIVE_MAX_NVENC",
     "MEDIA_HTTP_PARALLEL_CONNECTIONS",
     "MEDIA_USER_AGENT",
     "MEDIA_VIDEO_MAX_HEIGHT",
@@ -650,6 +683,8 @@ mod tests {
         assert_eq!(config.download.short_url_timeout, Duration::from_secs(8));
         assert_eq!(config.download.max_size_bytes, 2048 * BYTES_PER_MB);
         assert_eq!(config.download.max_concurrent_ingestions, 2);
+        assert_eq!(config.download.progressive_max_pipelines, 6);
+        assert_eq!(config.download.progressive_max_nvenc, 3);
         assert_eq!(config.download.parallel_connections, 1);
         assert_eq!(config.video.max_height, 1080);
         assert_eq!(config.video.encoder, VideoEncoder::Auto);
@@ -707,6 +742,8 @@ mod tests {
             ("MEDIA_INGEST_TIMEOUT_MS", "120000"),
             ("MEDIA_MAX_SIZE_MB", "512"),
             ("MEDIA_MAX_CONCURRENT_INGESTIONS", "4"),
+            ("MEDIA_PROGRESSIVE_MAX_PIPELINES", "9"),
+            ("MEDIA_PROGRESSIVE_MAX_NVENC", "2"),
             ("MEDIA_HTTP_PARALLEL_CONNECTIONS", "8"),
             ("MEDIA_VIDEO_MAX_HEIGHT", "720"),
             ("MEDIA_VIDEO_ENCODER", "h264_nvenc"),
@@ -737,6 +774,8 @@ mod tests {
         assert_eq!(config.download.ingest_timeout, Duration::from_secs(120));
         assert_eq!(config.download.max_size_bytes, 512 * BYTES_PER_MB);
         assert_eq!(config.download.max_concurrent_ingestions, 4);
+        assert_eq!(config.download.progressive_max_pipelines, 9);
+        assert_eq!(config.download.progressive_max_nvenc, 2);
         assert_eq!(config.download.parallel_connections, 8);
         assert_eq!(config.video.max_height, 720);
         assert_eq!(config.video.encoder, VideoEncoder::H264Nvenc);
@@ -799,6 +838,8 @@ mod tests {
             ("MEDIA_INGEST_TIMEOUT_MS", "0"),
             ("MEDIA_MAX_SIZE_MB", "0"),
             ("MEDIA_MAX_CONCURRENT_INGESTIONS", "0"),
+            ("MEDIA_PROGRESSIVE_MAX_PIPELINES", "0"),
+            ("MEDIA_PROGRESSIVE_MAX_NVENC", "0"),
             ("MEDIA_HTTP_PARALLEL_CONNECTIONS", "0"),
             ("YTDLP_CONCURRENT_FRAGMENTS", "0"),
             ("TWITTER_CARD_DURATION_SEC", "0"),
@@ -810,6 +851,8 @@ mod tests {
         assert_eq!(config.download.ingest_timeout, Duration::from_millis(1));
         assert_eq!(config.download.max_size_bytes, BYTES_PER_MB);
         assert_eq!(config.download.max_concurrent_ingestions, 1);
+        assert_eq!(config.download.progressive_max_pipelines, 1);
+        assert_eq!(config.download.progressive_max_nvenc, 0);
         assert_eq!(config.download.parallel_connections, 1);
         assert_eq!(config.tools.ytdlp_concurrent_fragments, 1);
         assert_eq!(config.resolve.twitter_card_duration, Duration::from_secs(1));

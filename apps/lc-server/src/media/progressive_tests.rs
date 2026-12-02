@@ -18,6 +18,7 @@ use lc_db::{Db, DbConfig};
 use lc_domain::{GuildId, MediaAssetId, MediaBoardItemId, SystemClock};
 use lc_media::config::MediaConfig;
 use lc_media::error::{MediaError, MediaErrorCode, MediaResult};
+use lc_media::resolve::ResolvedMedia;
 use lc_media::source::MediaSource;
 use lc_media::stream::ProgressiveHead;
 use tempfile::TempDir;
@@ -28,7 +29,7 @@ use tokio::sync::Semaphore;
 use super::assets;
 use super::errors::MediaServiceError;
 use super::progressive::{
-    ProgressiveOpener, ProgressiveRegistry, ProgressiveSource, ProgressiveStart,
+    ProgressiveLimits, ProgressiveOpener, ProgressiveRegistry, ProgressiveSource, ProgressiveStart,
     MAX_PROGRESSIVE_STREAMS, PROGRESSIVE_SPOOL_DIR,
 };
 use super::service::MediaService;
@@ -166,7 +167,8 @@ impl ProgressiveOpener for FakeOpener {
     async fn open(
         &self,
         _config: &MediaConfig,
-        _url: &str,
+        _source: &MediaSource,
+        _resolved: Option<&ResolvedMedia>,
         spool_dir: &Path,
     ) -> MediaResult<Arc<dyn ProgressiveSource>> {
         let index = self.plan.opens.fetch_add(1, Ordering::SeqCst);
@@ -206,15 +208,28 @@ impl ProgressiveOpener for FakeOpener {
     }
 }
 
+/// Limites par défaut du [`MediaConfig`], comme en production.
+fn default_limits() -> ProgressiveLimits {
+    ProgressiveLimits::from_config(&MediaConfig::default())
+}
+
 /// Service média sur une base mémoire et un stockage temporaire.
 async fn fixture(plan: Arc<OpenerPlan>) -> (TempDir, Arc<MediaService>, ProgressiveRegistry) {
+    fixture_with_limits(plan, default_limits()).await
+}
+
+/// Même fixture, avec des limites de pipelines explicites.
+async fn fixture_with_limits(
+    plan: Arc<OpenerPlan>,
+    limits: ProgressiveLimits,
+) -> (TempDir, Arc<MediaService>, ProgressiveRegistry) {
     let dir = TempDir::new().unwrap();
     let mut config = MediaConfig::default();
     config.storage.directory = dir.path().join("media");
     std::fs::create_dir_all(&config.storage.directory).unwrap();
     let db = Db::open_in_memory(&DbConfig::default()).await.unwrap();
     let service = MediaService::new(config, db, Arc::new(SystemClock)).unwrap();
-    let registry = ProgressiveRegistry::with_opener(Arc::new(FakeOpener { plan }));
+    let registry = ProgressiveRegistry::with_limits(Arc::new(FakeOpener { plan }), limits);
     (dir, Arc::new(service), registry)
 }
 
@@ -578,7 +593,13 @@ async fn failed_asset_write_aborts_the_stream_and_releases_the_reservation() {
 async fn the_stream_limit_counts_reservations_before_opening() {
     let gate = Arc::new(Semaphore::new(0));
     let plan = Arc::new(OpenerPlan::new(TINY_PNG).with_gate(gate.clone()));
-    let (_dir, service, registry) = fixture(plan.clone()).await;
+    // The hard-coded stream limit is what this test pins: give the pipeline
+    // semaphore enough permits to let every reservation reach the opener.
+    let limits = ProgressiveLimits {
+        pipelines: Arc::new(Semaphore::new(MAX_PROGRESSIVE_STREAMS)),
+        nvenc: Arc::new(Semaphore::new(3)),
+    };
+    let (_dir, service, registry) = fixture_with_limits(plan.clone(), limits).await;
     let registry = Arc::new(registry);
 
     let mut tasks = Vec::new();
@@ -726,4 +747,156 @@ async fn stale_progressive_spools_are_removed_on_the_first_start() {
     assert!(!stale.exists(), "le spool résiduel doit être supprimé");
     assert!(keep.exists(), "un fichier étranger doit survivre");
     assert!(directory.exists(), "un dossier ne doit pas être touché");
+}
+
+/// B7 bis : les spools du nouveau pipeline (`acquire-*`, `normalized-*`) et le
+/// fichier de cookies yt-dlp sont eux aussi des résidus ; un fichier étranger
+/// survit.
+#[tokio::test]
+async fn stale_acquire_and_normalized_spools_are_removed_on_the_first_start() {
+    let plan = Arc::new(OpenerPlan::new(TINY_PNG));
+    let (_dir, service, registry) = fixture(plan.clone()).await;
+    let spool_dir = service
+        .config()
+        .storage
+        .directory
+        .join(PROGRESSIVE_SPOOL_DIR);
+    tokio::fs::create_dir_all(&spool_dir).await.unwrap();
+    let stale = [
+        spool_dir.join("acquire-7-main"),
+        spool_dir.join("acquire-7-audio"),
+        spool_dir.join("normalized-3.mp4"),
+        spool_dir.join("normalized-4.mp3"),
+        spool_dir.join("cookies.txt"),
+    ];
+    let keep = spool_dir.join("keep.txt");
+    let lookalike = spool_dir.join("keep-normalized-copy.txt");
+    let directory = spool_dir.join("acquire-directory");
+    for path in &stale {
+        tokio::fs::write(path, b"residu").await.unwrap();
+    }
+    tokio::fs::write(&keep, b"garde").await.unwrap();
+    tokio::fs::write(&lookalike, b"garde aussi").await.unwrap();
+    tokio::fs::create_dir(&directory).await.unwrap();
+
+    registry
+        .start(
+            &service,
+            "https://example.test/progressive-cleanup-new-pipeline.mp4",
+            &guild(),
+            test_now(),
+        )
+        .await
+        .expect("flux ouvert");
+
+    for path in &stale {
+        assert!(
+            !path.exists(),
+            "le résidu {} doit être supprimé",
+            path.display()
+        );
+    }
+    assert!(keep.exists(), "un fichier étranger doit survivre");
+    assert!(
+        lookalike.exists(),
+        "seuls les préfixes de spools doivent être supprimés"
+    );
+    assert!(directory.exists(), "un dossier ne doit pas être touché");
+}
+
+/// Aucun pipeline libre : le second `start` est refusé avant d'appeler
+/// l'opener, pour que la route retombe sur l'ingestion complète.
+#[tokio::test]
+async fn no_free_pipeline_falls_back_to_full_ingestion() {
+    let plan = Arc::new(OpenerPlan::new(TINY_PNG));
+    let limits = ProgressiveLimits {
+        pipelines: Arc::new(Semaphore::new(1)),
+        nvenc: Arc::new(Semaphore::new(3)),
+    };
+    let (_dir, service, registry) = fixture_with_limits(plan.clone(), limits).await;
+
+    let first = registry
+        .start(
+            &service,
+            "https://example.test/progressive-pipeline-first.mp4",
+            &guild(),
+            test_now(),
+        )
+        .await
+        .expect("premier flux");
+    let first_asset = match first {
+        ProgressiveStart::Streaming { asset, .. } => asset.id,
+        _ => panic!("flux attendu"),
+    };
+    assert_eq!(plan.opens(), 1);
+
+    let error = registry
+        .start(
+            &service,
+            "https://example.test/progressive-pipeline-second.mp4",
+            &guild(),
+            test_now(),
+        )
+        .await
+        .err()
+        .expect("le second flux doit être refusé faute de pipeline");
+    assert!(
+        matches!(
+            error,
+            MediaServiceError::Media(ref error) if error.is(MediaErrorCode::UnsupportedSource)
+        ),
+        "{error:?}"
+    );
+    assert_eq!(
+        plan.opens(),
+        1,
+        "le refus doit précéder l'ouverture du pipeline"
+    );
+    assert_eq!(registry.len().await, 1);
+    assert_eq!(
+        registry.reserved_len().await,
+        0,
+        "le refus doit rendre la réservation"
+    );
+    assert!(registry.is_active(&first_asset).await);
+}
+
+/// Le permit d'un pipeline revient au registre quand l'entrée est retirée.
+#[tokio::test]
+async fn permits_return_when_the_entry_retires() {
+    let plan = Arc::new(OpenerPlan::new(TINY_PNG));
+    let limits = ProgressiveLimits {
+        pipelines: Arc::new(Semaphore::new(1)),
+        nvenc: Arc::new(Semaphore::new(3)),
+    };
+    let (_dir, service, registry) = fixture_with_limits(plan.clone(), limits).await;
+
+    let first = registry
+        .start(
+            &service,
+            "https://example.test/progressive-release-first.mp4",
+            &guild(),
+            test_now(),
+        )
+        .await
+        .expect("premier flux");
+    let first_asset = match first {
+        ProgressiveStart::Streaming { asset, .. } => asset.id,
+        _ => panic!("flux attendu"),
+    };
+
+    registry.close(&first_asset).await;
+    assert_eq!(registry.len().await, 0);
+
+    let second = registry
+        .start(
+            &service,
+            "https://example.test/progressive-release-second.mp4",
+            &guild(),
+            test_now(),
+        )
+        .await
+        .expect("le permit doit être rendu avec l'entrée");
+    assert!(matches!(second, ProgressiveStart::Streaming { .. }));
+    assert_eq!(plan.opens(), 2);
 }

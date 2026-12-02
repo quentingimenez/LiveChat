@@ -30,7 +30,7 @@ use lc_media::loudness_live::{
 use lc_media::probe::{probe, ProbeInfo};
 use lc_media::stream::ProgressiveHead;
 use lc_media::transcode::{has_nvenc, AudioLevel, AUDIO_MIME, NVENC_ENCODER, VIDEO_MIME};
-use tokio::sync::{watch, OnceCell};
+use tokio::sync::{watch, OnceCell, OwnedSemaphorePermit, Semaphore};
 
 use super::progressive::{FinalizeInputs, ProgressiveSource};
 
@@ -204,6 +204,103 @@ impl MediaProcesses for FfmpegProcesses {
             .get_or_init(|| has_nvenc(&config.tools.ffmpeg, config.download.timeout))
             .await;
         *available
+    }
+}
+
+/// [`MediaProcesses`] that bounds NVENC encodes with a shared semaphore.
+///
+/// Every other process is delegated unchanged. An encode whose treatment is
+/// [`VideoTreatment::Encode`] with [`NVENC_ENCODER`] takes a permit before the
+/// process starts; the permit is held by the returned [`LiveOutput`] and
+/// released when it is dropped. Copy and audio-only outputs take none.
+pub struct PermitProcesses {
+    /// Processes that really run.
+    inner: Arc<dyn MediaProcesses>,
+    /// NVENC permits shared by every progressive pipeline.
+    nvenc: Arc<Semaphore>,
+}
+
+impl PermitProcesses {
+    /// Wraps `inner`, bounding its NVENC encodes with `nvenc`.
+    #[must_use]
+    pub fn new(inner: Arc<dyn MediaProcesses>, nvenc: Arc<Semaphore>) -> Self {
+        Self { inner, nvenc }
+    }
+}
+
+#[async_trait]
+impl MediaProcesses for PermitProcesses {
+    async fn start_acquisition(
+        &self,
+        plan: AcquirePlan,
+        config: &MediaConfig,
+        dir: &Path,
+    ) -> MediaResult<Acquired> {
+        self.inner.start_acquisition(plan, config, dir).await
+    }
+
+    fn spawn_meter(
+        &self,
+        config: &MediaConfig,
+        input: GrowingFile,
+    ) -> MediaResult<Box<dyn LiveMeter>> {
+        self.inner.spawn_meter(config, input)
+    }
+
+    async fn probe_growing(
+        &self,
+        config: &MediaConfig,
+        file: &GrowingFile,
+    ) -> MediaResult<ProbeInfo> {
+        self.inner.probe_growing(config, file).await
+    }
+
+    fn spawn_fragmented(
+        &self,
+        config: &MediaConfig,
+        job: FragmentedJob,
+        out: GrowingWriter,
+    ) -> MediaResult<Box<dyn LiveOutput>> {
+        let needs_nvenc = matches!(
+            &job.video,
+            VideoTreatment::Encode { encoder, .. } if encoder == NVENC_ENCODER
+        );
+        if !needs_nvenc {
+            return self.inner.spawn_fragmented(config, job, out);
+        }
+        let permit = self
+            .nvenc
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| unsupported("trop d'encodages NVENC simultanés"))?;
+        let live = self.inner.spawn_fragmented(config, job, out)?;
+        Ok(Box::new(PermitOutput {
+            inner: live,
+            _permit: permit,
+        }))
+    }
+
+    async fn nvenc_available(&self, config: &MediaConfig) -> bool {
+        self.inner.nvenc_available(config).await
+    }
+}
+
+/// A normalized output holding the NVENC permit of its encode.
+struct PermitOutput {
+    /// The output that really runs.
+    inner: Box<dyn LiveOutput>,
+    /// Released when this output is dropped.
+    _permit: OwnedSemaphorePermit,
+}
+
+#[async_trait]
+impl LiveOutput for PermitOutput {
+    async fn first_fragment(&self) -> MediaResult<()> {
+        self.inner.first_fragment().await
+    }
+
+    fn abort(&self) {
+        self.inner.abort();
     }
 }
 

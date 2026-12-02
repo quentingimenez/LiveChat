@@ -284,6 +284,12 @@ impl AppState {
         if let Some(db) = &db {
             live.install_db(db.clone());
         }
+        // The progressive registry is built from the same media configuration
+        // the service uses (`media_config_for_state`), so its pipelines and
+        // NVENC limits follow the server settings.
+        let progressive = Arc::new(crate::media::progressive::ProgressiveRegistry::from_config(
+            &crate::media::settings::media_config_with_runtime(&config, &runtime),
+        ));
         Self {
             config,
             db,
@@ -296,7 +302,7 @@ impl AppState {
             discord_profiles: Arc::new(DisabledProfiles),
             admin_oauth,
             ingestions: Arc::new(IngestionRegistry::with_events(events.clone())),
-            progressive: Arc::new(crate::media::progressive::ProgressiveRegistry::new()),
+            progressive,
             uploads: Arc::default(),
             rights: RightsStore::new(),
             settings_write: Arc::new(tokio::sync::Mutex::new(())),
@@ -339,8 +345,22 @@ impl AppState {
         mut self,
         opener: Arc<dyn crate::media::progressive::ProgressiveOpener>,
     ) -> Self {
-        self.progressive = Arc::new(crate::media::progressive::ProgressiveRegistry::with_opener(
-            opener,
+        let limits = self.progressive.limits();
+        self.progressive = Arc::new(crate::media::progressive::ProgressiveRegistry::with_limits(
+            opener, limits,
+        ));
+        self
+    }
+
+    /// Remplace l'ouvreur et les limites des flux progressifs (tests).
+    #[must_use]
+    pub fn with_progressive_opener_and_limits(
+        mut self,
+        opener: Arc<dyn crate::media::progressive::ProgressiveOpener>,
+        limits: crate::media::progressive::ProgressiveLimits,
+    ) -> Self {
+        self.progressive = Arc::new(crate::media::progressive::ProgressiveRegistry::with_limits(
+            opener, limits,
         ));
         self
     }

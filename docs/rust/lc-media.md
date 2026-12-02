@@ -75,6 +75,8 @@ n'est jamais coupée par cette échéance.
 | `download.ingest_timeout` | `MEDIA_INGEST_TIMEOUT_MS` | 240 s (phase réseau : résolution + téléchargement) |
 | `download.max_size_bytes` | `MEDIA_MAX_SIZE_MB` | 2048 Mo |
 | `download.max_concurrent_ingestions` | `MEDIA_MAX_CONCURRENT_INGESTIONS` | 2 |
+| `download.progressive_max_pipelines` | `MEDIA_PROGRESSIVE_MAX_PIPELINES` | 6 (minimum 1) |
+| `download.progressive_max_nvenc` | `MEDIA_PROGRESSIVE_MAX_NVENC` | 3 (`0` = aucun encodage NVENC) |
 | `download.parallel_connections` | `MEDIA_HTTP_PARALLEL_CONNECTIONS` | 1 (connexions `Range` parallèles pour une URL directe qui annonce `Accept-Ranges: bytes` ; `1` = flux séquentiel) |
 | `download.user_agent` | `MEDIA_USER_AGENT` | Chrome/133 |
 | `download.short_url_timeout` | — | 8 s |
@@ -100,7 +102,8 @@ n'est jamais coupée par cette échéance.
 | `resolve.language` | `I18N` (préfixe `fr`) | `fr` |
 
 Les valeurs invalides retombent sur le défaut avec un `tracing::warn` ; les minimas sont
-forcés (1 h de TTL, 1 Mo, 1 ms, 1 ingestion, 1 connexion, 1 fragment). `TIKTOK_COOKIE` et
+forcés (1 h de TTL, 1 Mo, 1 ms, 1 ingestion, 1 pipeline progressif, 1 connexion,
+1 fragment). `TIKTOK_COOKIE` et
 `YOUTUBE_COOKIE` sont normalisés par `sanitize_tiktok_cookie` /
 `sanitize_youtube_cookie` (task-49, AUD-A4-013) puis réécrits par l'importeur
 `cookie::import_source_cookie` sous forme d'en-tête `name=value; name=value` : il accepte

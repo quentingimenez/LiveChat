@@ -1052,7 +1052,7 @@ pub enum AudioLevel {
 /// A track this close to the target loudness keeps its level.
 pub const LEVEL_TOLERANCE_DB: f64 = 0.5;
 /// At or below this integrated loudness the track is silence: no gain.
-const SILENCE_LUFS: f64 = -70.0;
+pub(crate) const SILENCE_LUFS: f64 = -70.0;
 /// Lowest ceiling `alimiter` accepts.
 const MIN_LIMIT: f64 = 0.0625;
 

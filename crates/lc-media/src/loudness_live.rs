@@ -8,7 +8,7 @@
 use std::time::Duration;
 
 use crate::config::LoudnormTargets;
-use crate::transcode::{level_for, AudioLevel, Loudness};
+use crate::transcode::{level_for, AudioLevel, Loudness, SILENCE_LUFS};
 
 /// One parsed verbose `ebur128` frame line.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -143,10 +143,20 @@ pub fn decide_gain(
     if split || elapsed < policy.budget {
         return GainDecision::Wait;
     }
+    // An estimate needs a real, non-silent reading: after a silent intro the
+    // loud rest of the track would otherwise play with no gain and no limiter.
+    if !progress
+        .integrated_lufs
+        .is_some_and(|lufs| lufs.is_finite() && lufs > SILENCE_LUFS)
+    {
+        return GainDecision::Wait;
+    }
+    let track_sec = track_sec.filter(|sec| sec.is_finite() && *sec > 0.0);
     let needed = policy
         .min_estimate_sec
         .min(track_sec.unwrap_or(f64::INFINITY));
-    if progress.measured_sec < needed {
+    // A NaN measurement keeps waiting.
+    if progress.measured_sec.is_nan() || progress.measured_sec < needed {
         return GainDecision::Wait;
     }
     let level = match level() {
@@ -308,6 +318,31 @@ mod tests {
             decide(&done, 0.0, Some(30.0), false),
             GainDecision::Exact(AudioLevel::Keep)
         );
+    }
+
+    #[test]
+    fn a_silent_intro_waits_instead_of_estimating() {
+        assert_eq!(
+            decide(&progress(30.0, -70.0), 10.0, Some(600.0), false),
+            GainDecision::Wait
+        );
+        let mut none = progress(30.0, 0.0);
+        none.integrated_lufs = None;
+        assert_eq!(decide(&none, 10.0, Some(600.0), false), GainDecision::Wait);
+    }
+
+    #[test]
+    fn nan_or_negative_durations_wait() {
+        assert_eq!(
+            decide(&progress(f64::NAN, -21.0), 10.0, Some(600.0), false),
+            GainDecision::Wait
+        );
+        for track in [f64::NAN, -5.0, 0.0] {
+            assert_eq!(
+                decide(&progress(5.0, -21.0), 10.0, Some(track), false),
+                GainDecision::Wait
+            );
+        }
     }
 
     #[test]

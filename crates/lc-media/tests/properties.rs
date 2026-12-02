@@ -779,3 +779,46 @@ mod cookie_import {
         }
     }
 }
+
+mod loudness_live {
+    use std::time::Duration;
+
+    use lc_media::config::LoudnormTargets;
+    use lc_media::loudness_live::{
+        decide_gain, parse_frame_line, GainDecision, GainPolicy, LoudnessProgress,
+    };
+    use lc_media::transcode::AudioLevel;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn parse_frame_line_never_panics(line in any::<String>()) {
+            let _ = parse_frame_line(&line);
+        }
+
+        #[test]
+        fn decided_estimated_gain_never_exceeds_cap(
+            lufs in -100.0f64..20.0,
+            measured in 20.0f64..10_000.0,
+        ) {
+            let progress = LoudnessProgress {
+                measured_sec: measured,
+                integrated_lufs: Some(lufs),
+                sample_peak_dbfs: None,
+                complete: false,
+                failed: false,
+            };
+            let decision = decide_gain(
+                &progress,
+                Duration::from_secs(10),
+                None,
+                false,
+                &GainPolicy::DEFAULT,
+                &LoudnormTargets::default(),
+            );
+            if let GainDecision::Estimated(AudioLevel::Gain { gain_db, .. }) = decision {
+                prop_assert!(gain_db <= 6.0, "estimated boost {gain_db} above the cap");
+            }
+        }
+    }
+}

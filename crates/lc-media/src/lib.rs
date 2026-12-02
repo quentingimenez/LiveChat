@@ -40,6 +40,7 @@ pub mod html;
 pub mod http;
 pub mod ingest;
 pub mod live;
+pub mod loudness_live;
 pub mod poster;
 pub mod probe;
 pub mod process;

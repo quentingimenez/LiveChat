@@ -1,4 +1,4 @@
-import { isPlayable, nextWindowRetry, progressiveBaseSec, windowUrl } from '../../../app/core/progressive-window.js';
+import { fallbackSeekTarget, isPlayable, nextWindowRetry, progressiveBaseSec, windowUrl } from '../../../app/core/progressive-window.js';
 /**
  * Box of a picture shown at `scalePercent` of its natural size, kept inside
  * `maxWidth` × `maxHeight` with its aspect ratio. `capped` tells whether the
@@ -48,6 +48,10 @@ function currentWindowStartCs(url) {
 // Delay before a live reconnects to the server's relay after its stream broke
 // (the relay restarts the platform stream and serves it again).
 export const LIVE_RECONNECT_DELAY_MS = 1500;
+// The fallback stream plays from 0 while the wanted position is not buffered
+// yet. After a minute the overlay stops trying to seek it there: the countdown
+// is driven by the guild, the play itself must not wait any longer.
+const FALLBACK_TARGET_TIMEOUT_MS = 60000;
 export function createOverlayLegacyMediaRenderUtils() {
     // Space left in the display zone for the media itself: the zone minus the
     // header (author chip + countdown) and the caption footer.
@@ -309,26 +313,77 @@ export function createOverlayLegacyMediaRenderUtils() {
             }
             // Every retry was refused (a server without an encoder refuses
             // every video window): play the stream from its start.
-            const wantedTargetSec = state.progressive.targetSec;
             state.progressive.attempt = 0;
             state.progressive.baseSec = 0;
             state.progressive.fallback = true;
             state.progressive.retryTimer = null;
-            playableElement.addEventListener('canplay', () => {
-                if (!state.progressive || state.activePlayableElement !== playableElement) {
+            const fallbackProgressive = state.progressive;
+            const cancelScheduled = typeof params.clearTimeout === 'function'
+                ? params.clearTimeout
+                : typeof clearTimeout === 'function' ? clearTimeout : () => { };
+            let fallbackWatchTimer = null;
+            const stopFallbackWatch = () => {
+                if (typeof playableElement.removeEventListener === 'function') {
+                    playableElement.removeEventListener('progress', onFallbackProgress);
+                    playableElement.removeEventListener('timeupdate', onFallbackProgress);
+                }
+                if (fallbackWatchTimer !== null) {
+                    cancelScheduled(fallbackWatchTimer);
+                    fallbackWatchTimer = null;
+                }
+            };
+            const seekFallbackTarget = () => {
+                const targetSec = fallbackSeekTarget(state.progressive, playableElement);
+                if (targetSec === null) {
+                    return false;
+                }
+                try {
+                    playableElement.currentTime = targetSec;
+                }
+                catch (error) {
+                    params.logAutoplayError('Progressive fallback seek failed:', error);
+                }
+                stopFallbackWatch();
+                return true;
+            };
+            const onFallbackProgress = () => {
+                if (state.progressive !== fallbackProgressive || state.progressive.fallback !== true || state.activePlayableElement !== playableElement) {
+                    stopFallbackWatch();
                     return;
                 }
-                if (Number.isFinite(wantedTargetSec) && isPlayable(playableElement, wantedTargetSec, 0)) {
+                seekFallbackTarget();
+            };
+            playableElement.addEventListener('canplay', () => {
+                if (state.progressive !== fallbackProgressive || state.progressive.fallback !== true || state.activePlayableElement !== playableElement) {
+                    return;
+                }
+                // The fallback listener may only apply the absolute target on
+                // the fallback stream itself: a seek can have loaded a window
+                // on this element while the fallback `canplay` was pending.
+                const currentSrc = typeof playableElement.currentSrc === 'string' && playableElement.currentSrc !== ''
+                    ? playableElement.currentSrc
+                    : playableElement.src;
+                if (currentWindowStartCs(currentSrc) > 0) {
+                    return;
+                }
+                // First chance to reach the target; the `progress` listener
+                // keeps waiting when the target is not buffered yet.
+                const targetSec = Number(state.progressive.targetSec);
+                if (Number.isFinite(targetSec) && isPlayable(playableElement, targetSec, 0)) {
                     try {
-                        playableElement.currentTime = wantedTargetSec;
+                        playableElement.currentTime = targetSec;
                     }
                     catch (error) {
                         params.logAutoplayError('Progressive fallback seek failed:', error);
                     }
+                    stopFallbackWatch();
                     return;
                 }
                 console.warn('progressive window unavailable: playing from the start');
             }, { once: true });
+            playableElement.addEventListener('progress', onFallbackProgress);
+            playableElement.addEventListener('timeupdate', onFallbackProgress);
+            fallbackWatchTimer = schedule(stopFallbackWatch, FALLBACK_TARGET_TIMEOUT_MS);
             try {
                 playableElement.src = windowUrl(state.progressive.url, 0);
                 if (typeof playableElement.load === 'function') {

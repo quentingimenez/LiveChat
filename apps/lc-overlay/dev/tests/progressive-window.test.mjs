@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
+  fallbackSeekTarget,
   isPlayable,
   mediaPosition,
   nextWindowRetry,
@@ -58,8 +59,16 @@ class FakeElement {
     (this.listeners[name] ||= []).push(handler);
   }
 
+  removeEventListener(name, handler) {
+    const handlers = this.listeners[name] || [];
+    const index = handlers.indexOf(handler);
+    if (index >= 0) {
+      handlers.splice(index, 1);
+    }
+  }
+
   dispatch(name) {
-    for (const handler of this.listeners[name] || []) {
+    for (const handler of [...(this.listeners[name] || [])]) {
       handler();
     }
   }
@@ -177,6 +186,7 @@ async function renderPayload(mediaPayload) {
   const state = {};
   const appliedOffsets = [];
   const timers = [];
+  const clearedTimers = [];
   await renderMedia({
     payload: { jobId: 'job-1', media: mediaPayload },
     state,
@@ -200,11 +210,32 @@ async function renderPayload(mediaPayload) {
     clearOverlay: () => {},
     logAutoplayError: () => {},
     setTimeout: (callback, delayMs) => {
-      timers.push({ callback, delayMs });
+      timers.push({ id: timers.length + 1, callback, delayMs });
       return timers.length;
     },
+    clearTimeout: (timeoutId) => {
+      clearedTimers.push(timeoutId);
+    },
   });
-  return { element, state, appliedOffsets, timers };
+  return { element, state, appliedOffsets, timers, clearedTimers };
+}
+
+// Drive the real fallback path: five refused windows retried, then the sixth
+// refusal makes the stream play from its start.
+async function renderFallback() {
+  const rendered = await renderPayload({
+    kind: 'video',
+    url: `${MEDIA_URL}&startCs=1234`,
+    progressiveStartCs: 1234,
+  });
+  for (let attempt = 1; attempt <= 5; attempt += 1) {
+    rendered.element.dispatch('error');
+    assert.equal(rendered.state.progressive.attempt, attempt);
+    rendered.timers[rendered.timers.length - 1].callback();
+  }
+  rendered.element.dispatch('error');
+  assert.equal(rendered.state.progressive.fallback, true);
+  return rendered;
 }
 
 test('a_progressive_payload_does_not_apply_the_start_offset', async () => {
@@ -283,4 +314,102 @@ test('a_window_refused_every_time_falls_back_to_the_stream_start', async () => {
   } finally {
     console.warn = originalWarn;
   }
+});
+
+test('fallback_target_waits_for_the_target_to_be_buffered', () => {
+  const element = { buffered: timeRanges([0, 5]), src: MEDIA_URL, currentSrc: MEDIA_URL };
+  assert.equal(fallbackSeekTarget({ fallback: true, targetSec: 12.34 }, element), null);
+
+  element.buffered = timeRanges([0, 20]);
+  assert.equal(fallbackSeekTarget({ fallback: true, targetSec: 12.34 }, element), 12.34);
+});
+
+test('fallback_target_needs_the_fallback_state', () => {
+  const element = { buffered: timeRanges([0, 20]), src: MEDIA_URL, currentSrc: MEDIA_URL };
+  assert.equal(fallbackSeekTarget({ fallback: false, targetSec: 12.34 }, element), null);
+  assert.equal(fallbackSeekTarget({ targetSec: 12.34 }, element), null);
+  assert.equal(fallbackSeekTarget(null, element), null);
+});
+
+test('fallback_target_is_not_applied_on_a_window_source', () => {
+  const element = {
+    buffered: timeRanges([0, 20]),
+    src: `${MEDIA_URL}&startCs=5000`,
+    currentSrc: `${MEDIA_URL}&startCs=5000`,
+  };
+  assert.equal(fallbackSeekTarget({ fallback: true, targetSec: 12.34 }, element), null);
+});
+
+test('a_stale_fallback_canplay_does_not_seek_a_new_window', async () => {
+  // A seek loaded a window (with `startCs`) on the element while the fallback
+  // `canplay` was pending: the absolute target would land on the window's own
+  // timeline, so the listener must not apply it.
+  const { element, state } = await renderFallback();
+  element.buffered = timeRanges([0, 20]);
+  element.currentTime = 0;
+  element.src = `${MEDIA_URL}&startCs=5000`;
+
+  element.dispatch('canplay');
+
+  assert.equal(state.progressive.fallback, true);
+  assert.equal(element.currentTime, 0);
+});
+
+test('fallback_reaches_the_wanted_position_once_it_is_buffered', async () => {
+  const { element, state, timers, clearedTimers } = await renderFallback();
+  const targetSec = state.progressive.targetSec;
+  assert.equal(targetSec, 12.34);
+
+  // Playing from 0 keeps going while the target is not buffered: nothing is
+  // paused, the guild countdown keeps driving the play.
+  element.dispatch('progress');
+  assert.equal(element.currentTime, 0);
+
+  element.buffered = timeRanges([0, targetSec + 2]);
+  element.dispatch('timeupdate');
+
+  assert.equal(element.currentTime, targetSec);
+  assert.equal((element.listeners.progress || []).length, 0, 'the progress listener is removed');
+  assert.equal((element.listeners.timeupdate || []).length, 0, 'the timeupdate listener is removed');
+  const watchTimer = timers.find((timer) => timer.delayMs === 60000);
+  assert.ok(watchTimer, 'the fallback waits at most a minute');
+  assert.ok(clearedTimers.includes(watchTimer.id), 'the give-up timer is cleared');
+});
+
+test('fallback_seeks_to_the_latest_seek_target', async () => {
+  const { element, state } = await renderFallback();
+  // A seek during the fallback (onSeek) updates the wanted position.
+  state.progressive.targetSec = 20;
+  element.buffered = timeRanges([0, 21]);
+
+  element.dispatch('progress');
+
+  assert.equal(element.currentTime, 20);
+});
+
+test('fallback_stops_waiting_after_a_minute', async () => {
+  const { element, state, timers } = await renderFallback();
+  const watchTimer = timers.find((timer) => timer.delayMs === 60000);
+  assert.ok(watchTimer);
+
+  watchTimer.callback();
+  assert.equal((element.listeners.progress || []).length, 0);
+
+  element.buffered = timeRanges([0, state.progressive.targetSec + 1]);
+  element.dispatch('progress');
+  assert.equal(element.currentTime, 0, 'the target is abandoned after the one-minute wait');
+});
+
+test('fallback_stops_when_a_new_play_replaces_the_progressive_state', async () => {
+  const { element, state } = await renderFallback();
+  const fallbackProgressive = state.progressive;
+  state.progressive = { url: MEDIA_URL, baseSec: 50, attempt: 0, targetSec: 50, fallback: true };
+  element.buffered = timeRanges([0, 60]);
+
+  element.dispatch('progress');
+
+  assert.equal(fallbackProgressive.fallback, true);
+  assert.equal(element.currentTime, 0, 'the listener only follows the state object it was started for');
+  assert.equal((element.listeners.progress || []).length, 0);
+  assert.equal((element.listeners.timeupdate || []).length, 0);
 });

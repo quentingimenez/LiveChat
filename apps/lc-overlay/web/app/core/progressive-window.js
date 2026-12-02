@@ -116,6 +116,60 @@ export function nextWindowRetry(attempt) {
 }
 
 /**
+ * Positive `startCs` carried by a source URL, or 0 when it has none.
+ *
+ * @param {string | undefined | null} url
+ * @returns {number}
+ */
+function positiveWindowStartCs(url) {
+  if (typeof url !== 'string' || url === '') {
+    return 0;
+  }
+  try {
+    const value = Number(new URL(url).searchParams.get('startCs'));
+    return Number.isInteger(value) && value > 0 ? value : 0;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * Absolute position the fallback stream still has to reach, or `null` while it
+ * cannot be reached yet (and when the fallback does not apply).
+ *
+ * The fallback plays the stream from its start when every window was refused.
+ * It must seek to the wanted position once that position is buffered, without
+ * pausing while it waits. `progressive.targetSec` is read on every call: a seek
+ * during the fallback updates it. A source carrying a positive `startCs` is a
+ * new window, not the fallback stream; seeking there would apply an absolute
+ * position on a window-relative timeline.
+ *
+ * @param {{ fallback?: boolean, targetSec?: number } | null | undefined} progressive
+ * @param {{ buffered?: TimeRanges, currentSrc?: string, src?: string } | null | undefined} element
+ * @returns {number | null}
+ */
+export function fallbackSeekTarget(progressive, element) {
+  if (!progressive || typeof progressive !== 'object' || progressive.fallback !== true) {
+    return null;
+  }
+  const targetSec = Number(progressive.targetSec);
+  if (!Number.isFinite(targetSec) || targetSec <= 0) {
+    return null;
+  }
+  const currentSrc =
+    element && typeof element.currentSrc === 'string' && element.currentSrc !== ''
+      ? element.currentSrc
+      : element && element.src;
+  if (positiveWindowStartCs(currentSrc) > 0) {
+    return null;
+  }
+  if (!isPlayable(element, targetSec, 0)) {
+    return null;
+  }
+  return targetSec;
+}
+
+/**
  * How the overlay applies a shared seek position on a progressive media.
  *
  * @param {{ progressive: { url: string, baseSec: number } | null, element: { buffered?: TimeRanges } | null }} playback

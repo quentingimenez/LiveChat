@@ -299,8 +299,8 @@ H.264 stops at 1024 tall, 1920 tall is HEVC only (it would be scaled to 1080 and
 - [ ] **Step 1: Write the failing tests:** `prefers_h264_within_the_max_height`
   (max 1080; `bitrateInfo` `[{CodecType:"h265_hvc1", PlayAddr:{UrlList:["…/hevc1080.mp4"],Height:1920}}, {CodecType:"h265_hvc1", PlayAddr:{UrlList:["…/hevc540.mp4"],Height:1024}}, {CodecType:"h264", PlayAddr:{UrlList:["…/avc540.mp4"],Height:1024}}]`
   plus a `playAddr` → order `avc540, hevc540, <playAddr>, hevc1080`);
-  `without_a_limit_the_highest_h264_still_comes_first` (`None`: `avc540` before `hevc1080`?
-  no — with no limit every height is "within": order `avc540, hevc1080, hevc540, <playAddr>`);
+  `without_a_limit_h264_still_comes_first` (same payload, max `None` → order
+  `avc540, hevc1080, hevc540, <playAddr>`);
   keep `parses_video_page_payload` and the watermark exclusion passing.
 - [ ] **Step 2: Run** `cargo nextest run -p lc-media tiktok` — expected: FAIL.
 - [ ] **Step 3: Implement** the ordering.

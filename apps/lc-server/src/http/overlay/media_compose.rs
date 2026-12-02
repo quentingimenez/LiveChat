@@ -101,12 +101,14 @@ fn early_size(
     }
 }
 
-/// Largest body accepted on this route (32 MiB).
+/// Largest body accepted on this route (99 MB, decimal).
 ///
 /// A montage carries one recipe per clip, and each recipe may include a base64
 /// PNG annotation overlay (the `/edit` route allows 8 MiB per recipe), so the
-/// body of [`MAX_CLIPS`] clips can exceed the global 1 MiB limit by far.
-pub const MAX_COMPOSE_BODY_BYTES: usize = 32 * 1024 * 1024;
+/// body of [`MAX_CLIPS`] clips can exceed the global 1 MiB limit by far. The
+/// cap stays under the 100 MB request body Cloudflare lets through in front of
+/// the server, so a body accepted here is never cut by the proxy.
+pub const MAX_COMPOSE_BODY_BYTES: usize = 99 * 1000 * 1000;
 
 /// Parsed request body.
 struct ComposeRequest {

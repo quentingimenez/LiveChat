@@ -182,6 +182,7 @@ async function audioEditorWith({
   allowDisplayScale = false,
   artworkUrl = null,
   videoClip = null,
+  otherAudio = null,
 } = {}) {
   resetWorld();
   const montage = createMontage();
@@ -225,6 +226,34 @@ async function audioEditorWith({
     assert.ok(clip, 'the video clip is added');
     video = { source: videoSource, clip };
   }
+  let other = null;
+  if (otherAudio) {
+    // A second sound from another file, so moving to its clip loads a new
+    // media; `hold` keeps that load in flight until the test settles it.
+    const otherSource = addSource(montage, {
+      itemId: 'audio-2',
+      title: 'Autre son',
+      kind: 'audio',
+      durationSec: otherAudio.durationSec,
+      mediaUrl: otherAudio.mediaUrl,
+    });
+    assert.ok(otherSource, 'the other audio source is added');
+    const clip = addClip(montage, {
+      sourceId: otherSource.id,
+      track: 'audio',
+      start: otherAudio.start,
+      inSec: 0,
+      outSec: otherAudio.durationSec,
+    });
+    assert.ok(clip, 'the other audio clip is added');
+    dom.setMediaMetadata(otherAudio.mediaUrl, {
+      durationSec: otherAudio.durationSec,
+      videoWidth: 0,
+      hold: otherAudio.hold,
+      error: otherAudio.error,
+    });
+    other = { source: otherSource, clip };
+  }
   dom.setMediaMetadata(SOURCE_URL, { durationSec, videoWidth: 0 });
   const frame = dom.createFrame();
   let timeline = null;
@@ -252,7 +281,7 @@ async function audioEditorWith({
   });
   await flush();
   assert.ok(timeline, 'the editor builds its montage timeline');
-  return { montage, source, clips: added, video, timeline, frame, editor };
+  return { montage, source, clips: added, video, other, timeline, frame, editor };
 }
 
 function clipNode(timeline, clip) {
@@ -603,4 +632,174 @@ test('l’échelle d’affichage n’existe que si l’éditeur l’autorise', a
   assert.ok(withScale.frame.stage.querySelector('.display-preview'));
   assert.ok(railTool(withScale.frame, 'Affichage'));
   withScale.editor.destroy();
+});
+
+// --- per-clip undo history ----------------------------------------------
+
+test('l’historique d’un clip survit à un passage par un autre clip', async () => {
+  const { timeline, frame, clips, editor } = await audioEditorWith({
+    clips: [
+      { start: 0, inSec: 0, outSec: 3 },
+      { start: 3, inSec: 3, outSec: 6 },
+    ],
+  });
+  const [first, second] = clips;
+  // A has an undoable change; B keeps its own fresh history.
+  railButton(frame, 'Vitesse').click();
+  speedChip(frame, '2×').click();
+  await flush();
+  assert.equal(editor.canUndo(), true);
+
+  clipNode(timeline, second).click();
+  await flush();
+  assert.equal(editor.canUndo(), false);
+
+  // Back on A, its stack is still there and undo still reaches the old speed.
+  clipNode(timeline, first).click();
+  await flush();
+  assert.equal(editor.canUndo(), true);
+  editor.undo();
+  await flush();
+  assert.equal(editor.canUndo(), false);
+  assert.deepEqual(editor.recipe(), {});
+  assert.equal(factValue(frame, 'Durée'), '0:03,0');
+  editor.destroy();
+});
+
+test('un redo d’un clip reste disponible après un passage par un autre clip', async () => {
+  const { timeline, frame, clips, editor } = await audioEditorWith({
+    clips: [
+      { start: 0, inSec: 0, outSec: 3 },
+      { start: 3, inSec: 3, outSec: 6 },
+    ],
+  });
+  const [first, second] = clips;
+  railButton(frame, 'Vitesse').click();
+  speedChip(frame, '2×').click();
+  await flush();
+  editor.undo();
+  await flush();
+  assert.equal(editor.canRedo(), true);
+
+  // The round trip must keep the redo branch, not only the current entry.
+  clipNode(timeline, second).click();
+  await flush();
+  clipNode(timeline, first).click();
+  await flush();
+  assert.equal(editor.canUndo(), false);
+  assert.equal(editor.canRedo(), true);
+
+  editor.redo();
+  await flush();
+  assert.equal(editor.recipe().speed, 2);
+  assert.equal(editor.canUndo(), true);
+  assert.equal(editor.canRedo(), false);
+  assert.equal(factValue(frame, 'Durée'), '0:03,0 → 0:01,5');
+  editor.destroy();
+});
+
+test('un clip modifié ailleurs repart avec un historique neuf', async () => {
+  const { timeline, frame, clips, editor } = await audioEditorWith({
+    clips: [
+      { start: 0, inSec: 0, outSec: 1 },
+      { start: 3, inSec: 3, outSec: 6 },
+    ],
+  });
+  const [first, second] = clips;
+  railButton(frame, 'Vitesse').click();
+  speedChip(frame, '2×').click();
+  await flush();
+  assert.equal(editor.canUndo(), true);
+
+  clipNode(timeline, second).click();
+  await flush();
+  // Another writer replaced the clip's recipe while it was off stage: the
+  // stored history and the cached editorState no longer describe the clip, so
+  // showClip must start fresh on the new recipe.
+  assert.equal(timeline.setClipEdit(first.id, { speed: 0.5 }), true);
+
+  clipNode(timeline, first).click();
+  await flush();
+  assert.equal(editor.canUndo(), false);
+  assert.equal(editor.recipe().speed, 0.5);
+  assert.equal(factValue(frame, 'Durée'), '0:01,0 → 0:02,0');
+  editor.destroy();
+});
+
+test('un changement fait pendant le chargement du clip suivant garde son historique', async () => {
+  let release;
+  const hold = new Promise((resolve) => {
+    release = resolve;
+  });
+  const { timeline, frame, clips, other, editor } = await audioEditorWith({
+    clips: [{ start: 0, inSec: 0, outSec: 3 }],
+    otherAudio: { mediaUrl: 'https://overlay.test/audio-2.mp3', durationSec: 2, start: 3, hold },
+  });
+  const [first] = clips;
+  railButton(frame, 'Vitesse').click();
+
+  // The other clip's file is still loading: the stage, and the tools, still
+  // belong to the first clip, so this change is one of its own.
+  clipNode(timeline, other.clip).click();
+  await flush();
+  speedChip(frame, '2×').click();
+  await flush();
+  release();
+  await flush();
+
+  clipNode(timeline, first).click();
+  await flush();
+  assert.equal(editor.recipe().speed, 2);
+  assert.equal(editor.canUndo(), true, 'the change made during the load is still undoable');
+  editor.undo();
+  await flush();
+  assert.deepEqual(editor.recipe(), {});
+  editor.destroy();
+});
+
+// A change on the first clip, then a stage that leaves it without showing
+// another clip, then the first clip again: its change must still be undoable.
+async function assertHistoryKeptAcross(leave, options) {
+  const { timeline, frame, clips, other, editor } = await audioEditorWith(options);
+  const [first] = clips;
+  clipNode(timeline, first).click();
+  await flush();
+  railButton(frame, 'Vitesse').click();
+  speedChip(frame, '2×').click();
+  await flush();
+  assert.equal(editor.canUndo(), true);
+
+  await leave({ timeline, other });
+  await flush();
+
+  clipNode(timeline, first).click();
+  await flush();
+  assert.equal(editor.recipe().speed, 2);
+  assert.equal(editor.canUndo(), true, 'the history survives the stage left empty');
+  editor.destroy();
+}
+
+test('l’historique d’un clip survit à un passage sur un vide de la frise', async () => {
+  await assertHistoryKeptAcross(
+    ({ timeline }) => {
+      // The clip starts at 2 s: scrubbing the ruler at 0 puts the playhead on
+      // the empty start of the montage, so no clip is on stage.
+      const ruler = timeline.element.querySelector('.montage-ruler');
+      ruler.dispatch('pointerdown', { button: 0, pointerType: 'mouse', buttons: 1, pointerId: 3, clientX: 0 });
+      dom.window.dispatch('pointerup', { clientX: 0, clientY: 0, pointerId: 3 });
+    },
+    { clips: [{ start: 2, inSec: 0, outSec: 3 }] },
+  );
+});
+
+test('l’historique d’un clip survit à un passage sur un média illisible', async () => {
+  await assertHistoryKeptAcross(
+    async ({ timeline, other }) => {
+      clipNode(timeline, other.clip).click();
+    },
+    {
+      clips: [{ start: 0, inSec: 0, outSec: 3 }],
+      otherAudio: { mediaUrl: 'https://overlay.test/broken.mp3', durationSec: 2, start: 3, error: true },
+    },
+  );
 });

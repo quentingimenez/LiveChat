@@ -197,6 +197,46 @@ async fn a_large_compose_body_is_not_refused_by_the_global_body_limit() {
     );
 }
 
+/// A compose body whose serialized JSON is exactly `size` bytes: one clip
+/// whose annotation overlay is padded to reach the size.
+fn compose_body_of_size(size: usize) -> Value {
+    let body_with = |overlay: &str| {
+        json!({
+            "sources": ["0198a0d2-0000-7000-8000-000000000000"],
+            "recipe": {"clips": [{
+                "source": 0, "track": "video", "startSec": 0.0, "inSec": 0.0, "outSec": 2.0,
+                "edit": {"overlay": {"png": overlay, "width": 320, "height": 240}},
+            }]}
+        })
+    };
+    let empty = body_with("").to_string().len();
+    let body = body_with(&"A".repeat(size - empty));
+    assert_eq!(body.to_string().len(), size);
+    body
+}
+
+#[tokio::test]
+async fn a_compose_body_is_accepted_up_to_99_mb_and_refused_above() {
+    // Cloudflare refuses a request body above 100 MB in front of the server:
+    // the route accepts up to 99 MB (decimal) so every accepted export passes.
+    let harness = Harness::new().await;
+    let member = member_token(&harness, GuildRole::Member, "Bob").await;
+
+    let (status, body) = compose(&harness, &member, compose_body_of_size(99_000_000)).await;
+    assert_ne!(
+        status,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "un montage de 99 Mo doit passer la limite : {body}"
+    );
+
+    let (status, _) = compose(&harness, &member, compose_body_of_size(99_000_001)).await;
+    assert_eq!(
+        status,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "un montage au-delà de 99 Mo est refusé"
+    );
+}
+
 #[tokio::test]
 async fn a_montage_of_the_maximum_number_of_clips_is_accepted() {
     let harness = Harness::new().await;

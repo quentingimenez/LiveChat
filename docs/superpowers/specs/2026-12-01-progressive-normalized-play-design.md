@@ -189,8 +189,11 @@ at `complete`.
 
 ### 4.5 Video codec
 
-- **My call:** the TikTok resolver prefers an H.264 `bitrateInfo` variant when the page offers
-  one, so the video can be copied; the resolution it picks must stay within the configured maximum.
+- **User's decision (2026-12-02):** the TikTok resolver prefers an H.264 variant within the
+  configured maximum height, so the video is copied. On real pages H.264 stops at 576×1024 while
+  1080×1920 exists only in HEVC; but `MEDIA_VIDEO_MAX_HEIGHT` (1080) caps the height of vertical
+  videos too, so the HEVC variant would only become 608×1080 after re-encoding: the copy is
+  faster for about 5 % fewer pixels.
 - When the video is not H.264 (HEVC TikTok without an H.264 variant, VP9/AV1 from other sites,
   uploads), it is re-encoded into the fragmented output (NVENC when available, as today). The
   first fragment then waits for the first encoded fragment. **Not measured**: the builder measures

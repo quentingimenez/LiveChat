@@ -276,24 +276,36 @@ Decision rules (the algorithm the tests pin):
 
 ### Task 5: TikTok resolver prefers an H.264 variant
 
+User's decision (2026-12-02): an H.264 variant within `config.video.max_height` (height, also for
+vertical videos) comes first so the video is copied. Real pages (checked 2026-12-02) carry
+`bitrateInfo[]` entries `{ "GearName", "Bitrate", "CodecType": "h264" | "h265_hvc1", "PlayAddr": { "Width", "Height", "UrlList": [...] } }`;
+H.264 stops at 1024 tall, 1920 tall is HEVC only (it would be scaled to 1080 and re-encoded).
+
 **Files:**
 - Modify: `crates/lc-media/src/resolve/tiktok.rs` (`collect_video_urls`, `collect_play_addrs`,
-  the candidate struct)
+  `MediaCandidate`, the ordering before `truncate(8)`)
 - Test: `crates/lc-media/src/resolve/tiktok.rs` tests, `crates/lc-media/tests/fixtures/tiktok_video.html`
 
 **Interfaces:**
-- Produces: TikTok video candidates carry `codec: Option<String>` (from `bitrateInfo[].CodecType`,
-  `"h264"` vs `"h265_hvc1"`/`"bytevc1"`) and `height: Option<i64>`; `page.video_candidates` is
-  ordered H.264 within `max_height` first, then the current order. `downloadAddr` stays excluded.
+- Produces: `MediaCandidate` gains `codec: Option<String>` (from `CodecType`) and
+  `height: Option<i64>` (from `PlayAddr.Height`). `page.video_candidates` order:
+  1. H.264 with a known height ≤ max height, highest first;
+  2. other codecs with a known height ≤ max height, highest first;
+  3. candidates with an unknown height (e.g. bare `playAddr`), in their current order;
+  4. candidates above the max height, lowest first.
+  Ties keep the current order. `downloadAddr` stays excluded. The max height reaches the ordering
+  from the call site that has `MediaConfig` (`None` = no limit).
 
-- [ ] **Step 1: Write the failing test** `prefers_an_h264_variant_within_the_height_limit` — a
-  payload with `bitrateInfo` `[{CodecType:"h265_hvc1", PlayAddr:{urlList:["…/hevc.mp4"],Height:1920}}, {CodecType:"h264", PlayAddr:{urlList:["…/avc.mp4"],Height:1024}}]`
-  and `playAddr` → first candidate is `…/avc.mp4`; keep `parses_video_page_payload` passing
-  (watermark exclusion unchanged). First check the real field names against a fresh TikTok page
-  saved by `crates/lc-media/tests/offline.rs`'s fixture; update the fixture if TikTok's names differ.
-- [ ] **Step 2: Run** `cargo nextest run -p lc-media tiktok` — expected: FAIL (order).
+- [ ] **Step 1: Write the failing tests:** `prefers_h264_within_the_max_height`
+  (max 1080; `bitrateInfo` `[{CodecType:"h265_hvc1", PlayAddr:{UrlList:["…/hevc1080.mp4"],Height:1920}}, {CodecType:"h265_hvc1", PlayAddr:{UrlList:["…/hevc540.mp4"],Height:1024}}, {CodecType:"h264", PlayAddr:{UrlList:["…/avc540.mp4"],Height:1024}}]`
+  plus a `playAddr` → order `avc540, hevc540, <playAddr>, hevc1080`);
+  `without_a_limit_the_highest_h264_still_comes_first` (`None`: `avc540` before `hevc1080`?
+  no — with no limit every height is "within": order `avc540, hevc1080, hevc540, <playAddr>`);
+  keep `parses_video_page_payload` and the watermark exclusion passing.
+- [ ] **Step 2: Run** `cargo nextest run -p lc-media tiktok` — expected: FAIL.
 - [ ] **Step 3: Implement** the ordering.
-- [ ] **Step 4: Run** — expected: pass. **Sabotage:** reverse the sort; confirm failure; restore.
+- [ ] **Step 4: Run** — expected: pass. **Sabotage:** put other codecs before H.264; confirm the
+  first test fails; restore.
 - [ ] **Step 5: Commit** `feat(tiktok): prefer an h264 variant so the video can be copied`
 
 ### Task 6: Source acquisition

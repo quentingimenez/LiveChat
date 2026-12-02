@@ -946,7 +946,9 @@ mod tests {
                 "-f",
                 "lavfi",
                 "-i",
-                "color=black:s=320x240:d=1.5",
+                // Same rate as the pattern below: ffmpeg 5.1 (production, Debian
+                // bookworm) never ends a concat of segments with different rates.
+                "color=black:s=320x240:d=1.5:r=30",
                 "-f",
                 "lavfi",
                 "-i",

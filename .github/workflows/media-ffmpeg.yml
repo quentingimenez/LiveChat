@@ -51,6 +51,10 @@ jobs:
     # Same distribution as the production image; rust-toolchain.toml pins the
     # toolchain channel, which rustup installs on first use.
     container: rust:bookworm
+    # The container's default shell is sh (dash), which has no `pipefail`.
+    defaults:
+      run:
+        shell: bash
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4

@@ -26,6 +26,12 @@
                       "category":  "local"
                   },
                   {
+                      "file":  "apps/lc-server/src/http/overlay/media_progressive_tests.rs",
+                      "function":  "start_cs_on_a_ready_asset_serves_a_remuxed_window",
+                      "filter":  "http::overlay::media_progressive_tests::start_cs_on_a_ready_asset_serves_a_remuxed_window",
+                      "category":  "local"
+                  },
+                  {
                       "file":  "apps/lc-server/src/http/overlay/say_tests.rs",
                       "function":  "an_anonymous_text_hides_the_author_like_cdire",
                       "filter":  "http::overlay::say_tests::an_anonymous_text_hides_the_author_like_cdire",

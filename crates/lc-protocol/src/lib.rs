@@ -926,6 +926,11 @@ pub struct MediaPayload {
     /// l'offset en secondes entières.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_offset_cs: Option<u64>,
+    /// Present only when the media is served by a progressive source:
+    /// the URL's media begins at this position (centiseconds), so the
+    /// player must NOT seek again by start_offset_*.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progressive_start_cs: Option<u64>,
     /// Picture shown while an audio plays (board item with « show on
     /// overlays » ticked); absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]

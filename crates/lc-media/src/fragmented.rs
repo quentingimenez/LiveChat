@@ -6,7 +6,7 @@
 //! into a [`GrowingWriter`], so playback can start at the first fragment.
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
@@ -226,6 +226,41 @@ pub fn build_fragmented_args(job: &FragmentedJob) -> Vec<String> {
                 "pipe:1",
             ],
         );
+    }
+    args
+}
+
+/// ffmpeg arguments remuxing a window of a complete file to stdout.
+///
+/// `-ss` goes before the file input (fast seek) and carries two decimals. The
+/// video output is a fragmented MP4 whose first fragment is readable at once;
+/// an MP3 source keeps its MP3 framing instead of being put in a container
+/// (and MP3 has no fragments, so the MP4 flags are omitted).
+#[must_use]
+pub fn ready_window_args(file: &Path, start_cs: u64, mp3: bool) -> Vec<String> {
+    let mut args: Vec<String> = ["-hide_banner", "-nostats", "-loglevel", "error"]
+        .map(String::from)
+        .to_vec();
+    args.extend(["-ss".to_string(), format!("{:.2}", start_cs as f64 / 100.0)]);
+    args.extend(["-i".to_string(), file.display().to_string()]);
+    args.extend([
+        "-map".to_string(),
+        "0".to_string(),
+        "-c".to_string(),
+        "copy".to_string(),
+    ]);
+    if mp3 {
+        args.extend(["-f".to_string(), "mp3".to_string(), "pipe:1".to_string()]);
+    } else {
+        args.extend([
+            "-movflags".to_string(),
+            "empty_moov+default_base_moof".to_string(),
+            "-frag_duration".to_string(),
+            "500000".to_string(),
+            "-f".to_string(),
+            "mp4".to_string(),
+            "pipe:1".to_string(),
+        ]);
     }
     args
 }
@@ -670,6 +705,30 @@ mod tests {
         assert!(window(&args, &["-c:a", "libmp3lame", "-b:a", "192k"]));
         assert!(args.contains(&"-vn".to_string()));
         assert!(!args.iter().any(|arg| arg == "-movflags"));
+        assert_eq!(args.last().map(String::as_str), Some("pipe:1"));
+    }
+
+    #[test]
+    fn ready_files_are_remuxed_into_a_fragmented_window() {
+        let args = ready_window_args(Path::new("in.mp4"), 1_234, false);
+        assert!(window(&args, &["-ss", "12.34", "-i", "in.mp4"]), "{args:?}");
+        assert!(window(&args, &["-map", "0", "-c", "copy"]));
+        assert!(window(
+            &args,
+            &["-movflags", "empty_moov+default_base_moof"]
+        ));
+        assert!(window(&args, &["-frag_duration", "500000"]));
+        assert!(window(&args, &["-f", "mp4", "pipe:1"]));
+        assert_eq!(args.last().map(String::as_str), Some("pipe:1"));
+    }
+
+    #[test]
+    fn an_mp3_window_keeps_its_mp3_framing() {
+        let args = ready_window_args(Path::new("in.mp3"), 500, true);
+        assert!(window(&args, &["-ss", "5.00", "-i", "in.mp3"]));
+        assert!(window(&args, &["-f", "mp3", "pipe:1"]));
+        assert!(!args.iter().any(|arg| arg == "-movflags"));
+        assert!(!args.iter().any(|arg| arg == "-frag_duration"));
         assert_eq!(args.last().map(String::as_str), Some("pipe:1"));
     }
 

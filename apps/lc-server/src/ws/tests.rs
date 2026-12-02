@@ -951,6 +951,7 @@ async fn play_during_runtime_init_is_signed_and_never_fails_the_job() {
             is_vertical: false,
             start_offset_sec: None,
             start_offset_cs: None,
+            progressive_start_cs: None,
             artwork_asset_id: None,
             artwork_url: None,
             display_scale_percent: None,
@@ -2353,6 +2354,7 @@ fn signed_play_uses_the_adaptive_media_ttl() {
             is_vertical: false,
             start_offset_sec: Some(12),
             start_offset_cs: None,
+            progressive_start_cs: None,
             artwork_asset_id: None,
             artwork_url: None,
             display_scale_percent: None,
@@ -2384,6 +2386,42 @@ fn signed_play_uses_the_adaptive_media_ttl() {
 }
 
 #[test]
+fn signed_play_requests_a_progressive_window_with_start_cs() {
+    let config = Config::from_pairs(vec![
+        ("API_URL".to_owned(), "http://127.0.0.1:3000".to_owned()),
+        ("MEDIA_URL_SECRET".to_owned(), MEDIA_SECRET.to_owned()),
+    ])
+    .expect("configuration de test");
+    let payload = lc_protocol::PlayPayload {
+        job_id: "job-progressive".to_owned(),
+        media: Some(lc_protocol::MediaPayload {
+            asset_id: "asset-progressive".to_owned(),
+            url: String::new(),
+            mime: "video/mp4".to_owned(),
+            kind: ProtocolMediaKind::Video,
+            duration_sec: Some(20),
+            is_vertical: false,
+            start_offset_sec: Some(12),
+            start_offset_cs: Some(1_234),
+            progressive_start_cs: Some(1_234),
+            artwork_asset_id: None,
+            artwork_url: None,
+            display_scale_percent: None,
+        }),
+        duration_sec: 8,
+        duration_cs: Some(766),
+        ..Default::default()
+    };
+    let now_sec = 1_700_000_000;
+    let signed =
+        hub::signed_play_payload(&payload, "client-1", &config, now_sec).expect("payload signé");
+    let media = signed.media.expect("média signé");
+    assert!(media.url.contains("&startCs=1234"), "{}", media.url);
+    assert!(!media.url.contains("#t="), "{}", media.url);
+    assert!(!media.url.contains("startOffsetSec"), "{}", media.url);
+}
+
+#[test]
 fn signed_play_signs_the_audio_picture_with_the_media_expiry() {
     let config = Config::from_pairs(vec![
         ("API_URL".to_owned(), "http://127.0.0.1:3000".to_owned()),
@@ -2401,6 +2439,7 @@ fn signed_play_signs_the_audio_picture_with_the_media_expiry() {
             is_vertical: false,
             start_offset_sec: None,
             start_offset_cs: None,
+            progressive_start_cs: None,
             artwork_asset_id: Some("picture-1".to_owned()),
             artwork_url: None,
             display_scale_percent: None,
@@ -3814,6 +3853,7 @@ fn signed_play_points_a_live_at_its_relay() {
             is_vertical: false,
             start_offset_sec: Some(12),
             start_offset_cs: Some(1_200),
+            progressive_start_cs: None,
             artwork_asset_id: Some("art-1".to_owned()),
             artwork_url: Some("https://stale.example/art".to_owned()),
             display_scale_percent: None,

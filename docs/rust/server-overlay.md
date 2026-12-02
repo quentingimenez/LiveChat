@@ -273,6 +273,11 @@ sig = HMAC-SHA256(MEDIA_URL_SECRET, "assetId|clientId|exp")
   audio/vidéo `clamp(duration+120, 300, 86 400)`), jamais prolongé par ce handler ;
 - `startOffsetSec` et `#t=` ne sont pas signés et sont ignorés côté serveur
   (seul le lecteur les utilise) — `media.rs:69-70` ;
+- `startCs` (centièmes) est le pendant progressif de ces offsets : il n'est pas
+  signé et demande une **fenêtre** du média qui démarre à cette position. Un flux
+  progressif grandissant n'a pas de taille connue (`Accept-Ranges: none`), donc
+  un `Range` ne peut pas y chercher : la route ouvre une nouvelle sortie à
+  `startCs` (ou remuxe une fenêtre du fichier pour un asset `READY`) ;
 - **liaison à la lecture en cours (AUD-A2-004)** : une signature valide ne suffit
   plus ; le handler exige qu'un `playback_jobs` de la guilde du client référence
   l'asset (n'importe quel statut), sinon `403 {"error":"forbidden"}`. Parité
@@ -291,8 +296,9 @@ sig = HMAC-SHA256(MEDIA_URL_SECRET, "assetId|clientId|exp")
 | 5 | client existant et non révoqué | `403 media_url_invalid` |
 | 6 | asset existant, non expiré, et (`status == READY` ou flux progressif actif pour cet asset) | `404 {"error":"media_not_found"}` |
 | 7 | **liaison lecture** : `EXISTS(SELECT 1 FROM playback_jobs WHERE media_asset_id = ? AND guild_id = ?)` pour la guilde du client (AUD-A2-004) | `403 {"error":"forbidden"}` |
-| 8 | fichier présent et confiné dans `MEDIA_STORAGE_DIR` | `404 {"error":"media_not_found_on_disk"}` |
-| 9 | stream `HEAD`/`Range` | `200`/`206`/`416` |
+| 8 | `startCs` (audio/vidéo seulement) : absent → inchangé ; illisible → `400 media_bad_position` ; au-delà d'une durée connue → `416 media_position_out_of_range` ; fenêtre refusée → `503 media_window_unavailable` + `Retry-After: 1` |
+| 9 | fichier présent et confiné dans `MEDIA_STORAGE_DIR` | `404 {"error":"media_not_found_on_disk"}` |
+| 10 | stream `HEAD`/`Range` | `200`/`206`/`416` |
 
 Le plafond `exp` (AUD-A2-002, task-42) borne les signatures forgées ou les TTL
 abusifs : une URL dont `exp` dépasse `now + MEDIA_URL_TTL_MAX_SEC` (86 400 s par
@@ -326,6 +332,20 @@ la seconde barrière côté vérification.
   `416` au-delà de la fin, `HEAD` sans corps ; chaque corps de 64 Kio attend
   les octets suivants (`read_at`) au lieu de fermer la connexion. Le contrôle de
   liaison lecture (ligne 7 du tableau §6.2) reste exigé.
+- **Fenêtre `startCs` d'un flux progressif** : `cs == 0` sert la source
+  elle-même ; `cs > 0` appelle `ProgressiveSource::window(cs)` et sert la
+  nouvelle sortie (son `Arc` vit dans le corps : abandonner la réponse arrête
+  la sortie et supprime son fichier). Durée connue atteinte → `416` ; refus de
+  la fenêtre (par exemple aucun slot NVENC libre) → `503 media_window_unavailable`
+  avec `Retry-After: 1`.
+- **Fenêtre `startCs` d'un asset `READY`** : sans flux progressif, la route
+  remuxe une fenêtre du fichier avec ffmpeg
+  (`ready_window_args` : `-ss` avant `-i`, `-map 0 -c copy`, MP4 fragmenté ou
+  MP3 pour une source `audio/mpeg`) et streame sa sortie standard. Réponse
+  `200`, `Accept-Ranges: none`, `Cache-Control: no-store`, sans
+  `Content-Length` ; `HEAD` rend les en-têtes sans lancer de processus, et
+  abandonner le corps tue ffmpeg (`kill_on_drop`). Le binaire vient de
+  `media_config_for_state(&state).tools.ffmpeg`.
 - `touch_asset` (`media.rs`) : `last_accessed_at = now` uniquement, best-effort,
   jamais bloquant (AUD-A2-005). Le stream **ne prolonge plus** `expires_at` :
   une lecture ne repousse plus le TTL de 12 h à chaque requête (comportement

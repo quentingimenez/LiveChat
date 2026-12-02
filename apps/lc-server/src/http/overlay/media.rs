@@ -25,7 +25,11 @@
 //!    `404 media_not_found_on_disk` ;
 //! 7. stream avec support `HEAD`/`Range` (206, 416) via
 //!    `tower_http::services::ServeFile`, en-têtes `Cache-Control: no-store`,
-//!    `Accept-Ranges: bytes` et `Content-Type: <mime>`.
+//!    `Accept-Ranges: bytes` et `Content-Type: <mime>` ;
+//! 8. `startCs` (audio/vidéo) : fenêtre démarrant à cette position
+//!    (`ProgressiveSource::window` ou remux ffmpeg du fichier `READY`), avec
+//!    `400 media_bad_position`, `416 media_position_out_of_range` et
+//!    `503 media_window_unavailable` (+ `Retry-After: 1`).
 //!
 //! ## Écarts assumés avec le legacy
 //!
@@ -49,26 +53,31 @@
 //! l'empêcher seul sans modifier le routeur parent.
 
 use std::path::PathBuf;
+use std::process::Stdio;
 use std::sync::Arc;
 
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::Response;
-use lc_domain::{GuildId, MediaAsset, MediaAssetId, OverlayClientId};
+use lc_domain::{GuildId, MediaAsset, MediaAssetId, MediaKind, OverlayClientId};
+use lc_media::fragmented::ready_window_args;
 use serde::Deserialize;
+use tokio::io::AsyncReadExt;
 use tower::ServiceExt as _;
 use tower_http::services::ServeFile;
 use tracing::warn;
 
 use crate::app::AppState;
 use crate::media::progressive::ProgressiveSource;
+use crate::media::settings::media_config_for_state;
 use crate::media_url;
 
 use super::{db, db_failure, error, internal_error, now};
 
-/// Paramètres de l'URL signée (les autres — `startOffsetSec`, `#t=` — sont
-/// ignorés : ils ne sont pas signés et ne changent que le lecteur).
+/// Paramètres de l'URL signée. `startOffsetSec` et `#t=` restent ignorés (non
+/// signés, ils ne changent que le lecteur) ; `startCs` est lu par la route pour
+/// ouvrir une fenêtre du média.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct SignedMediaQuery {
@@ -81,6 +90,11 @@ pub(super) struct SignedMediaQuery {
     /// Signature HMAC-SHA256 hexadécimale minuscule.
     #[serde(default)]
     sig: Option<String>,
+    /// Position de départ demandée, en centièmes de seconde. Elle ne fait pas
+    /// partie de la signature : elle choisit une fenêtre du même média, pas un
+    /// accès différent.
+    #[serde(default, rename = "startCs")]
+    start_cs: Option<String>,
 }
 
 impl SignedMediaQuery {
@@ -105,16 +119,17 @@ pub async fn get_media(
     // Chaque refus ci-dessous est muet côté client : l'overlay n'affiche qu'un
     // glyphe, le lecteur reste gris. La trace serveur est donc le seul moyen de
     // savoir pourquoi une carte de board reste vide, d'où un `warn!` par motif.
-    let (client_id_raw, exp_raw, sig) = match (query.client_id, query.exp, query.sig) {
-        (Some(client_id), Some(exp), Some(sig)) => (client_id, exp, sig),
-        _ => {
-            warn!(
-                asset_id = asset_id_raw,
-                "média signé demandé sans signature : refus"
-            );
-            return media_url_invalid();
-        }
-    };
+    let (client_id_raw, exp_raw, sig, start_cs_raw) =
+        match (query.client_id, query.exp, query.sig, query.start_cs) {
+            (Some(client_id), Some(exp), Some(sig), start_cs) => (client_id, exp, sig, start_cs),
+            _ => {
+                warn!(
+                    asset_id = asset_id_raw,
+                    "média signé demandé sans signature : refus"
+                );
+                return media_url_invalid();
+            }
+        };
 
     let Ok(asset_id) = MediaAssetId::parse(asset_id_raw.trim()) else {
         warn!(
@@ -242,11 +257,56 @@ pub async fn get_media(
         Err(db_error) => return db_failure("overlay_media.playback_binding", &db_error),
     }
 
+    // A position in the signed URL selects a window of the same source. A
+    // growing progressive output has no known size, so byte ranges cannot seek
+    // into it: the server starts a new output at this position instead.
+    // `startCs` is ignored for an asset that has no timeline (image).
+    let start_cs = if matches!(asset.kind, MediaKind::Audio | MediaKind::Video) {
+        match parse_start_cs(start_cs_raw.as_deref()) {
+            Ok(start_cs) => start_cs,
+            Err(response) => return response,
+        }
+    } else {
+        None
+    };
+    let range = headers.get(header::RANGE).cloned();
+
     // Le flux se lit depuis son spool, octets par octets : chaque lecture attend
     // la suite du téléchargement au lieu de fermer la connexion.
     if let Some(source) = progressive {
         touch_asset(&state, &asset, timestamp).await;
-        return serve_progressive(source, &asset, method, headers.get(header::RANGE).cloned());
+        if let Some(start_cs) = start_cs {
+            if start_cs_is_past_end(
+                start_cs,
+                source
+                    .head()
+                    .duration_cs
+                    .and_then(|duration| u64::try_from(duration).ok()),
+            ) {
+                warn!(
+                    asset_id = %asset_key,
+                    start_cs,
+                    duration_cs = ?source.head().duration_cs,
+                    "position de départ au-delà du flux progressif : refus"
+                );
+                return media_position_out_of_range();
+            }
+            if start_cs > 0 {
+                return match source.window(start_cs).await {
+                    Ok(window) => serve_progressive(window, &asset, method, range),
+                    Err(error) => {
+                        warn!(
+                            asset_id = %asset_key,
+                            start_cs,
+                            error = %error,
+                            "fenêtre progressive indisponible : le client peut réessayer"
+                        );
+                        media_window_unavailable()
+                    }
+                };
+            }
+        }
+        return serve_progressive(source, &asset, method, range);
     }
 
     let file_path = match resolve_media_file(&state, &asset).await {
@@ -256,7 +316,24 @@ pub async fn get_media(
 
     touch_asset(&state, &asset, timestamp).await;
 
-    let range = headers.get(header::RANGE).cloned();
+    if let Some(start_cs) = start_cs {
+        let duration_cs = asset
+            .duration_sec
+            .filter(|seconds| *seconds > 0)
+            .and_then(|seconds| u64::try_from(seconds).ok())
+            .map(|seconds| seconds.saturating_mul(100));
+        if start_cs_is_past_end(start_cs, duration_cs) {
+            warn!(
+                asset_id = %asset_key,
+                start_cs,
+                duration_cs = ?duration_cs,
+                "position de départ au-delà du média : refus"
+            );
+            return media_position_out_of_range();
+        }
+        return serve_ready_window(&state, &asset, &file_path, start_cs, method).await;
+    }
+
     serve_file(
         &asset,
         &file_path,
@@ -321,6 +398,56 @@ pub(super) fn media_not_found() -> Response {
 /// Réponse `404 {"error":"media_not_found_on_disk"}`.
 pub(super) fn media_not_found_on_disk() -> Response {
     error(StatusCode::NOT_FOUND, "media_not_found_on_disk")
+}
+
+/// Réponse `400 {"error":"media_bad_position"}` (`startCs` illisible).
+pub(super) fn media_bad_position() -> Response {
+    error(StatusCode::BAD_REQUEST, "media_bad_position")
+}
+
+/// Réponse `416 {"error":"media_position_out_of_range"}` (`startCs` après la
+/// fin connue du média).
+pub(super) fn media_position_out_of_range() -> Response {
+    error(
+        StatusCode::RANGE_NOT_SATISFIABLE,
+        "media_position_out_of_range",
+    )
+}
+
+/// Réponse `503 {"error":"media_window_unavailable"}` avec `Retry-After: 1`.
+///
+/// Une fenêtre progressive peut être refusée momentanément (aucun slot NVENC
+/// libre, par exemple) ; l'overlay retente plutôt que d'abandonner le média.
+pub(super) fn media_window_unavailable() -> Response {
+    let mut response = error(StatusCode::SERVICE_UNAVAILABLE, "media_window_unavailable");
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+    response
+}
+
+/// Lit le paramètre `startCs` optionnel d'un média audio/vidéo.
+///
+/// Absent : aucun seek demandé. Présent et illisible : `400 media_bad_position`
+/// (un `u64` est attendu, sans unité ni suffixe).
+pub(super) fn parse_start_cs(raw: Option<&str>) -> Result<Option<u64>, Response> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    match raw.trim().parse::<u64>() {
+        Ok(start_cs) => Ok(Some(start_cs)),
+        Err(_) => {
+            warn!(start_cs = raw, "position de départ illisible : refus");
+            Err(media_bad_position())
+        }
+    }
+}
+
+/// Vrai quand `start_cs` atteint ou dépasse une durée connue (en centièmes).
+pub(super) fn start_cs_is_past_end(start_cs: u64, duration_cs: Option<u64>) -> bool {
+    duration_cs
+        .filter(|duration| *duration > 0)
+        .is_some_and(|duration| start_cs >= duration)
 }
 
 /// Construit une URL média signée au format protocole v2.
@@ -523,6 +650,92 @@ fn serve_progressive(
             headers.insert(header::CONTENT_RANGE, value);
         }
     }
+    response
+}
+
+/// Sert une fenêtre d'un fichier complet, remuxée à la volée par ffmpeg.
+///
+/// Un asset `READY` n'a pas de flux progressif : le seek est délégué à ffmpeg,
+/// qui repart de `start_cs` (`-ss` avant l'entrée) et écrit un MP4 fragmenté
+/// (ou un MP3 pour une source audio MP3) sur sa sortie standard. Le `Child`
+/// vit dans l'état du corps : abandonner la réponse tue le processus
+/// (`kill_on_drop`) et libère le fichier sans laisser de tâche orpheline.
+///
+/// `HEAD` répond les en-têtes sans lancer de processus. `Range` est ignoré :
+/// la réponse est toujours un `200` d'une fenêtre complète.
+async fn serve_ready_window(
+    state: &AppState,
+    asset: &MediaAsset,
+    file: &std::path::Path,
+    start_cs: u64,
+    method: Method,
+) -> Response {
+    let mut response = Response::new(Body::empty());
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_str(&asset.mime)
+            .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
+    );
+    headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("none"));
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if method == Method::HEAD {
+        return response;
+    }
+
+    let mp3 = asset.kind == MediaKind::Audio
+        && matches!(
+            asset.mime.to_ascii_lowercase().as_str(),
+            "audio/mpeg" | "audio/mp3"
+        );
+    let ffmpeg = media_config_for_state(state).tools.ffmpeg;
+    let mut command = tokio::process::Command::new(&ffmpeg);
+    command
+        .args(ready_window_args(file, start_cs, mp3))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            warn!(
+                path = %file.display(),
+                error = %error,
+                "ffmpeg introuvable pour une fenêtre de média prêt"
+            );
+            return internal_error();
+        }
+    };
+    let Some(stdout) = child.stdout.take() else {
+        warn!(
+            path = %file.display(),
+            "sortie ffmpeg indisponible pour une fenêtre de média prêt"
+        );
+        return internal_error();
+    };
+
+    let body = Body::from_stream(futures_util::stream::unfold(
+        (child, stdout),
+        |(_child, mut stdout)| async move {
+            let mut buffer = vec![0u8; 64 * 1024];
+            match stdout.read(&mut buffer).await {
+                Ok(0) => None,
+                Ok(read) => {
+                    buffer.truncate(read);
+                    Some((
+                        Ok::<_, std::io::Error>(axum::body::Bytes::from(buffer)),
+                        (_child, stdout),
+                    ))
+                }
+                Err(error) => {
+                    warn!(error = %error, "lecture d'une fenêtre ffmpeg en échec");
+                    None
+                }
+            }
+        },
+    ));
+    *response.body_mut() = body;
     response
 }
 

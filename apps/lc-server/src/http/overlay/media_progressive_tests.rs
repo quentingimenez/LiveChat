@@ -150,6 +150,52 @@ async fn insert_processing_asset(db: &Db) -> MediaAsset {
     asset
 }
 
+/// Asset `READY` dont le fichier est déjà sur disque.
+async fn insert_ready_asset(db: &Db, file: &Path) -> MediaAsset {
+    insert_ready_media(db, MediaKind::Video, "video/mp4", Some(30), file).await
+}
+
+/// Asset image `READY` (sans timeline) dont le fichier est déjà sur disque.
+async fn insert_ready_image(db: &Db, file: &Path) -> MediaAsset {
+    insert_ready_media(db, MediaKind::Image, "image/png", None, file).await
+}
+
+/// Asset `READY` générique, dont le fichier est déjà sur disque.
+async fn insert_ready_media(
+    db: &Db,
+    kind: MediaKind,
+    mime: &str,
+    duration_sec: Option<i64>,
+    file: &Path,
+) -> MediaAsset {
+    let now = fixed_now();
+    let asset = MediaAsset {
+        id: MediaAssetId::new_v4(),
+        source_hash: "hash-ready-window-route-test".to_owned(),
+        source_url: "https://example.test/ready-window".to_owned(),
+        source_title: None,
+        kind,
+        mime: mime.to_owned(),
+        duration_sec,
+        duration_cs: duration_sec.map(|seconds| seconds.saturating_mul(100)),
+        width: Some(320),
+        height: Some(180),
+        is_vertical: false,
+        storage_path: file.to_string_lossy().into_owned(),
+        size_bytes: 1,
+        status: MediaStatus::Ready,
+        error: None,
+        last_accessed_at: now,
+        expires_at: now + Duration::days(1),
+        created_at: now,
+    };
+    db.media_assets()
+        .insert(&asset)
+        .await
+        .expect("insertion média READY");
+    asset
+}
+
 /// Job de lecture `PENDING` qui lie l'asset à la guilde.
 async fn insert_playback_job(db: &Db, guild_id: &GuildId, asset_id: MediaAssetId) -> PlaybackJob {
     let now = fixed_now();
@@ -335,6 +381,151 @@ impl ProgressiveSource for FakeSource {
                 return Ok(Vec::new());
             }
         }
+    }
+
+    async fn finish(&self) -> MediaResult<u64> {
+        Ok(u64::try_from(self.data.len()).unwrap_or(u64::MAX))
+    }
+
+    fn abort(&self) {}
+}
+
+/// Source progressive qui enregistre les `window(cs)` demandées et rend une
+/// fenêtre aux octets distincts de ceux de la source.
+struct WindowedSource {
+    head: ProgressiveHead,
+    spool: PathBuf,
+    data: Vec<u8>,
+    window_data: Vec<u8>,
+    calls: Arc<std::sync::Mutex<Vec<u64>>>,
+    window_drops: Arc<AtomicUsize>,
+    fail_window: bool,
+}
+
+impl WindowedSource {
+    fn new(
+        duration_cs: Option<i64>,
+        fail_window: bool,
+    ) -> (Arc<Self>, Arc<std::sync::Mutex<Vec<u64>>>, Arc<AtomicUsize>) {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let window_drops = Arc::new(AtomicUsize::new(0));
+        let source = Arc::new(Self {
+            head: ProgressiveHead {
+                content_type: "video/mp4".to_owned(),
+                total_bytes: None,
+                duration_cs,
+                width: Some(1_280),
+                height: Some(720),
+            },
+            spool: PathBuf::from("progressive-window-test.mp4"),
+            data: b"source-bytes".to_vec(),
+            window_data: b"window-1234-bytes".to_vec(),
+            calls: Arc::clone(&calls),
+            window_drops: Arc::clone(&window_drops),
+            fail_window,
+        });
+        (source, calls, window_drops)
+    }
+}
+
+#[async_trait]
+impl ProgressiveSource for WindowedSource {
+    fn head(&self) -> &ProgressiveHead {
+        &self.head
+    }
+
+    fn spool_path(&self) -> &Path {
+        &self.spool
+    }
+
+    fn received_bytes(&self) -> u64 {
+        u64::try_from(self.data.len()).unwrap_or(u64::MAX)
+    }
+
+    fn is_finished(&self) -> bool {
+        true
+    }
+
+    async fn read_at(&self, offset: u64, max: usize) -> MediaResult<Vec<u8>> {
+        let start = usize::try_from(offset).unwrap_or(usize::MAX);
+        if start >= self.data.len() {
+            return Ok(Vec::new());
+        }
+        let end = start.saturating_add(max).min(self.data.len());
+        Ok(self.data[start..end].to_vec())
+    }
+
+    async fn finish(&self) -> MediaResult<u64> {
+        Ok(u64::try_from(self.data.len()).unwrap_or(u64::MAX))
+    }
+
+    fn abort(&self) {}
+
+    async fn window(&self, start_cs: u64) -> MediaResult<Arc<dyn ProgressiveSource>> {
+        self.calls
+            .lock()
+            .expect("verrou des appels window")
+            .push(start_cs);
+        if self.fail_window {
+            return Err(MediaError::new(
+                MediaErrorCode::TranscodeFailed,
+                "aucun slot NVENC libre",
+            ));
+        }
+        Ok(Arc::new(FakeWindow {
+            head: ProgressiveHead {
+                content_type: "video/mp4".to_owned(),
+                total_bytes: None,
+                duration_cs: self.head.duration_cs,
+                width: self.head.width,
+                height: self.head.height,
+            },
+            spool: PathBuf::from("progressive-window-output.mp4"),
+            data: self.window_data.clone(),
+            drops: Arc::clone(&self.window_drops),
+        }))
+    }
+}
+
+/// Fenêtre retournée par [`WindowedSource`] ; son `Drop` prouve sa libération.
+struct FakeWindow {
+    head: ProgressiveHead,
+    spool: PathBuf,
+    data: Vec<u8>,
+    drops: Arc<AtomicUsize>,
+}
+
+impl Drop for FakeWindow {
+    fn drop(&mut self) {
+        self.drops.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl ProgressiveSource for FakeWindow {
+    fn head(&self) -> &ProgressiveHead {
+        &self.head
+    }
+
+    fn spool_path(&self) -> &Path {
+        &self.spool
+    }
+
+    fn received_bytes(&self) -> u64 {
+        u64::try_from(self.data.len()).unwrap_or(u64::MAX)
+    }
+
+    fn is_finished(&self) -> bool {
+        true
+    }
+
+    async fn read_at(&self, offset: u64, max: usize) -> MediaResult<Vec<u8>> {
+        let start = usize::try_from(offset).unwrap_or(usize::MAX);
+        if start >= self.data.len() {
+            return Ok(Vec::new());
+        }
+        let end = start.saturating_add(max).min(self.data.len());
+        Ok(self.data[start..end].to_vec())
     }
 
     async fn finish(&self) -> MediaResult<u64> {
@@ -704,6 +895,313 @@ async fn processing_asset_without_playback_binding_is_forbidden() {
     let (status, _headers, body) = send(&app, get_request(&uri, Method::GET, None)).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(body_json(&body)["error"], "forbidden");
+}
+
+// --------------------------------------------------------------------------
+// Fenêtres `startCs` d'un flux progressif
+// --------------------------------------------------------------------------
+
+/// Ajoute `startCs` à une URL signée existante (le paramètre n'est pas signé).
+fn with_start_cs(uri: &str, start_cs: u64) -> String {
+    format!("{uri}&startCs={start_cs}")
+}
+
+/// Corrompt un caractère de la signature HMAC d'une URL signée.
+fn tampered_signature(uri: &str) -> String {
+    let sig_start = uri.rfind("sig=").expect("signature dans l'URL") + 4;
+    let mut bytes = uri.as_bytes().to_vec();
+    bytes[sig_start] = if bytes[sig_start] == b'0' { b'1' } else { b'0' };
+    String::from_utf8(bytes).expect("URL UTF-8")
+}
+
+/// Installe une source fenêtrée dans le registre du serveur de test.
+async fn install_window_stream(state: &AppState, asset: &MediaAsset, source: Arc<WindowedSource>) {
+    state
+        .progressive
+        .insert_for_test(asset.id, guild(), source, Some(10_000))
+        .await;
+}
+
+#[tokio::test]
+async fn start_cs_serves_a_window_from_the_progressive_source() {
+    let dir = TempDir::new().expect("tempdir");
+    let (app, db, state) = harness(dir.path()).await;
+    let client = insert_client(&db, &guild()).await;
+    let asset = insert_processing_asset(&db).await;
+    insert_playback_job(&db, &guild(), asset.id).await;
+    let (source, calls, _drops) = WindowedSource::new(Some(10_000), false);
+    install_window_stream(&state, &asset, source).await;
+
+    let uri = with_start_cs(&signed_uri(&asset, &client, fixed_now_secs() + 300), 1_234);
+    let (status, headers, body) = send(&app, get_request(&uri, Method::GET, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CONTENT_TYPE], "video/mp4");
+    assert_eq!(headers[header::ACCEPT_RANGES], "none");
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    assert_eq!(body, b"window-1234-bytes");
+    assert_eq!(
+        *calls.lock().expect("appels window"),
+        vec![1_234],
+        "la route doit demander exactement la fenêtre startCs"
+    );
+}
+
+#[tokio::test]
+async fn start_cs_zero_serves_the_source_itself() {
+    let dir = TempDir::new().expect("tempdir");
+    let (app, db, state) = harness(dir.path()).await;
+    let client = insert_client(&db, &guild()).await;
+    let asset = insert_processing_asset(&db).await;
+    insert_playback_job(&db, &guild(), asset.id).await;
+    let (source, calls, _drops) = WindowedSource::new(Some(10_000), false);
+    install_window_stream(&state, &asset, source).await;
+
+    let uri = with_start_cs(&signed_uri(&asset, &client, fixed_now_secs() + 300), 0);
+    let (status, _headers, body) = send(&app, get_request(&uri, Method::GET, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, b"source-bytes");
+    assert!(
+        calls.lock().expect("appels window").is_empty(),
+        "startCs=0 sert la source elle-même, sans fenêtre"
+    );
+}
+
+#[tokio::test]
+async fn start_cs_past_the_end_is_unsatisfiable() {
+    let dir = TempDir::new().expect("tempdir");
+    let (app, db, state) = harness(dir.path()).await;
+    let client = insert_client(&db, &guild()).await;
+    let asset = insert_processing_asset(&db).await;
+    insert_playback_job(&db, &guild(), asset.id).await;
+    let (source, calls, _drops) = WindowedSource::new(Some(1_000), false);
+    install_window_stream(&state, &asset, source).await;
+
+    let uri = with_start_cs(&signed_uri(&asset, &client, fixed_now_secs() + 300), 1_000);
+    let (status, _headers, body) = send(&app, get_request(&uri, Method::GET, None)).await;
+    assert_eq!(status, StatusCode::RANGE_NOT_SATISFIABLE);
+    assert_eq!(body_json(&body)["error"], "media_position_out_of_range");
+    assert!(
+        calls.lock().expect("appels window").is_empty(),
+        "une position au-delà de la fin ne doit pas lancer de fenêtre"
+    );
+}
+
+#[tokio::test]
+async fn unparsable_start_cs_is_a_bad_request() {
+    let dir = TempDir::new().expect("tempdir");
+    let (app, db, state) = harness(dir.path()).await;
+    let client = insert_client(&db, &guild()).await;
+    let asset = insert_processing_asset(&db).await;
+    insert_playback_job(&db, &guild(), asset.id).await;
+    let (source, calls, _drops) = WindowedSource::new(Some(10_000), false);
+    install_window_stream(&state, &asset, source).await;
+
+    let uri = with_start_cs(&signed_uri(&asset, &client, fixed_now_secs() + 300), 0)
+        .replace("startCs=0", "startCs=abc");
+    let (status, _headers, body) = send(&app, get_request(&uri, Method::GET, None)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(&body)["error"], "media_bad_position");
+    assert!(calls.lock().expect("appels window").is_empty());
+}
+
+#[tokio::test]
+async fn start_cs_is_ignored_for_an_image_asset() {
+    let dir = TempDir::new().expect("tempdir");
+    let file = dir.path().join("image.png");
+    tokio::fs::write(&file, b"png-bytes")
+        .await
+        .expect("image écrite");
+    let (app, db, _state) = harness(dir.path()).await;
+    let client = insert_client(&db, &guild()).await;
+    let asset = insert_ready_image(&db, &file).await;
+    insert_playback_job(&db, &guild(), asset.id).await;
+
+    // Un média sans timeline ignore `startCs`, même illisible : il reste servi
+    // tel quel au lieu de répondre 400.
+    let uri = with_start_cs(&signed_uri(&asset, &client, fixed_now_secs() + 300), 0)
+        .replace("startCs=0", "startCs=abc");
+    let (status, headers, body) = send(&app, get_request(&uri, Method::GET, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CONTENT_TYPE], "image/png");
+    assert_eq!(body, b"png-bytes");
+}
+
+#[tokio::test]
+async fn a_refused_window_is_service_unavailable() {
+    let dir = TempDir::new().expect("tempdir");
+    let (app, db, state) = harness(dir.path()).await;
+    let client = insert_client(&db, &guild()).await;
+    let asset = insert_processing_asset(&db).await;
+    insert_playback_job(&db, &guild(), asset.id).await;
+    let (source, calls, _drops) = WindowedSource::new(Some(10_000), true);
+    install_window_stream(&state, &asset, source).await;
+
+    let uri = with_start_cs(&signed_uri(&asset, &client, fixed_now_secs() + 300), 1_234);
+    let (status, headers, body) = send(&app, get_request(&uri, Method::GET, None)).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(headers[header::RETRY_AFTER], "1");
+    assert_eq!(body_json(&body)["error"], "media_window_unavailable");
+    assert_eq!(*calls.lock().expect("appels window"), vec![1_234]);
+}
+
+#[tokio::test]
+async fn a_dropped_window_response_releases_the_window() {
+    let dir = TempDir::new().expect("tempdir");
+    let (app, db, state) = harness(dir.path()).await;
+    let client = insert_client(&db, &guild()).await;
+    let asset = insert_processing_asset(&db).await;
+    insert_playback_job(&db, &guild(), asset.id).await;
+    let (source, _calls, drops) = WindowedSource::new(Some(10_000), false);
+    install_window_stream(&state, &asset, source).await;
+
+    let uri = with_start_cs(&signed_uri(&asset, &client, fixed_now_secs() + 300), 1_234);
+    let response = app
+        .clone()
+        .oneshot(get_request(&uri, Method::GET, None))
+        .await
+        .expect("réponse HTTP");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        drops.load(Ordering::SeqCst),
+        0,
+        "la fenêtre est vivante tant que le corps l'est"
+    );
+    drop(response);
+    tokio::task::yield_now().await;
+    assert_eq!(
+        drops.load(Ordering::SeqCst),
+        1,
+        "abandonner le corps doit libérer la fenêtre (et arrêter sa sortie)"
+    );
+}
+
+#[tokio::test]
+async fn signature_still_covers_asset_and_client_only() {
+    let dir = TempDir::new().expect("tempdir");
+    let (app, db, state) = harness(dir.path()).await;
+    let client = insert_client(&db, &guild()).await;
+    let asset = insert_processing_asset(&db).await;
+    insert_playback_job(&db, &guild(), asset.id).await;
+    let (source, _calls, _drops) = WindowedSource::new(Some(10_000), false);
+    install_window_stream(&state, &asset, source).await;
+
+    let valid = signed_uri(&asset, &client, fixed_now_secs() + 300);
+    let (status, _headers, body) = send(
+        &app,
+        get_request(&with_start_cs(&valid, 1_234), Method::GET, None),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "startCs ne casse pas une URL signée"
+    );
+    assert_eq!(body, b"window-1234-bytes");
+
+    let tampered = tampered_signature(&valid);
+    let (plain_status, _plain_headers, plain_body) =
+        send(&app, get_request(&tampered, Method::GET, None)).await;
+    let (cs_status, _cs_headers, cs_body) = send(
+        &app,
+        get_request(&with_start_cs(&tampered, 1_234), Method::GET, None),
+    )
+    .await;
+    assert_eq!(plain_status, StatusCode::FORBIDDEN);
+    assert_eq!(cs_status, plain_status);
+    assert_eq!(cs_body, plain_body);
+    assert_eq!(
+        body_json(&cs_body)["error"],
+        "media_url_invalid",
+        "la signature ne couvre que assetId|clientId|exp"
+    );
+}
+
+/// Génère un MP4 de 30 s (testsrc + sine, H.264/AAC) avec une keyframe toutes
+/// les 0,4 s : le seek rapide de `-ss` tombe alors à moins de 0,4 s de la
+/// position demandée.
+async fn make_ready_window_source(path: &Path) {
+    let config = lc_media::config::MediaConfig::default();
+    let output = tokio::process::Command::new(&config.tools.ffmpeg)
+        .args([
+            "-hide_banner",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x180:rate=25:duration=30",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=30:sample_rate=48000",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-g",
+            "10",
+            "-keyint_min",
+            "10",
+            "-sc_threshold",
+            "0",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            "-movflags",
+            "+faststart",
+            path.to_str().expect("chemin UTF-8"),
+        ])
+        .output()
+        .await
+        .expect("ffmpeg s'exécute");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[tokio::test]
+#[ignore = "nécessite ffmpeg/ffprobe installés"]
+async fn start_cs_on_a_ready_asset_serves_a_remuxed_window() {
+    let dir = TempDir::new().expect("tempdir");
+    let config = lc_media::config::MediaConfig::default();
+    let source_file = dir.path().join("ready-window-source.mp4");
+    make_ready_window_source(&source_file).await;
+
+    let (app, db, _state) = harness(dir.path()).await;
+    let client = insert_client(&db, &guild()).await;
+    let asset = insert_ready_asset(&db, &source_file).await;
+    insert_playback_job(&db, &guild(), asset.id).await;
+
+    let uri = with_start_cs(&signed_uri(&asset, &client, fixed_now_secs() + 300), 1_234);
+    let (status, headers, body) = send(&app, get_request(&uri, Method::GET, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CONTENT_TYPE], "video/mp4");
+    assert_eq!(headers[header::ACCEPT_RANGES], "none");
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    assert!(!headers.contains_key(header::CONTENT_LENGTH));
+
+    let window_file = dir.path().join("ready-window-output.mp4");
+    tokio::fs::write(&window_file, &body)
+        .await
+        .expect("fenêtre écrite");
+    let probed = lc_media::probe::probe(
+        &config.tools.ffprobe,
+        &window_file,
+        StdDuration::from_secs(30),
+    )
+    .await
+    .expect("ffprobe lit la fenêtre");
+    let duration = probed.duration_sec.expect("durée de la fenêtre");
+    // `-ss` avant `-i` recale les timestamps de sortie à zéro (pas de
+    // `-copyts`) : `start_time` ne prouverait rien ici. La durée restante est
+    // stable : 30 s - 12,34 s, à 0,4 s près (keyframe toutes les 0,4 s avant
+    // le point de seek).
+    assert!(
+        (duration - (30.0 - 12.34)).abs() <= 0.6,
+        "durée de la fenêtre {duration}, attendue ~17,66 s"
+    );
 }
 
 // --------------------------------------------------------------------------

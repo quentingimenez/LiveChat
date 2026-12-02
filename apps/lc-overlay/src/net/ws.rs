@@ -1864,6 +1864,7 @@ mod tests {
                 is_vertical: false,
                 start_offset_sec: None,
                 start_offset_cs: None,
+                progressive_start_cs: None,
                 artwork_asset_id: None,
                 artwork_url: None,
                 display_scale_percent: None,

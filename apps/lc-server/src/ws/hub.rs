@@ -1467,7 +1467,9 @@ pub(crate) fn close_reason_for_code(code: u16) -> &'static str {
 ///
 /// La signature est déléguée à `crate::media_url` (`HMAC-SHA256` sur
 /// `assetId|clientId|exp`) et l'offset de reprise est conservé à l'identique
-/// dans la query (`startOffsetSec`) et le fragment (`#t=`).
+/// dans la query (`startOffsetSec`) et le fragment (`#t=`). Un média progressif
+/// porte `startCs` à la place : l'URL demande une fenêtre qui démarre déjà à
+/// cette position, sans second seek, et `startCs` n'entre pas dans la signature.
 pub(crate) fn signed_play_payload(
     payload: &PlayPayload,
     client_id: &str,
@@ -1540,7 +1542,14 @@ pub(crate) fn signed_play_payload(
                 .filter(|seconds| *seconds > 0)
                 .map(|seconds| seconds as f64)
         });
-    if let (true, Some(offset)) = (seekable, start_offset) {
+    // A progressive window already starts at its position: the URL only names
+    // that window (`startCs`, not signed) and must not ask the player to seek
+    // again with `startOffsetSec`/`#t=`.
+    if let Some(start_cs) = media.progressive_start_cs {
+        if start_cs > 0 {
+            url.push_str(&format!("&startCs={start_cs}"));
+        }
+    } else if let (true, Some(offset)) = (seekable, start_offset) {
         let offset = format_offset_seconds(offset);
         url.push_str(&format!("&startOffsetSec={offset}#t={offset}"));
     }

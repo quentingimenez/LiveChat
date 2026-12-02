@@ -140,6 +140,12 @@ pub(crate) fn persisted_timing(job: &PlaybackJob) -> PlaybackTiming {
 /// signée par client avant émission (§8). `media.startOffsetSec` n'est émis
 /// que pour un média seekable (audio/vidéo) avec un offset d'au moins une
 /// seconde ; `startOffsetCs` et l'URL portent l'offset exact en centièmes.
+///
+/// A seekable asset that is not `READY` is still served by a progressive
+/// source: the server starts a new window of that stream at the requested
+/// position, so the URL carries `startCs` instead of `startOffsetSec`/`#t=`
+/// (a second seek inside the window would replay from its beginning) and
+/// `progressive_start_cs` tells the player not to seek again.
 /// `display_scale_percent` rides every kind's payload: the overlay sizes a
 /// picture, the picture of a video, and the artwork of a sound alike.
 pub(crate) fn build_play_payload(
@@ -165,9 +171,17 @@ pub(crate) fn build_play_payload(
         // Without a positive offset the URL carries none (`offset_sec` 0).
         let offset_sec = offset_cs.map_or(0.0, |cs| cs as f64 / 100.0);
         let legacy_offset_sec = timing.start_offset_cs / CS_PER_SEC;
+        // A processing seekable asset is served by a progressive source: the
+        // media itself starts at the requested position, so the URL advertises
+        // that window instead of asking the player to seek inside it.
+        let progressive_start_cs = if seekable && !asset.is_ready() {
+            Some(offset_cs.unwrap_or(0))
+        } else {
+            None
+        };
         MediaPayload {
             asset_id: asset.id.to_canonical(),
-            url: canonical_media_url(config, asset, offset_sec),
+            url: canonical_media_url(config, asset, offset_sec, progressive_start_cs),
             mime: asset.mime.clone(),
             kind: protocol_media_kind(asset.kind),
             duration_sec: asset
@@ -181,6 +195,7 @@ pub(crate) fn build_play_payload(
                 None
             },
             start_offset_cs: offset_cs,
+            progressive_start_cs,
             artwork_asset_id: artwork
                 .filter(|_| asset.kind == DomainMediaKind::Audio)
                 .map(|picture| picture.id.to_canonical()),
@@ -209,9 +224,26 @@ pub(crate) fn build_play_payload(
 }
 
 /// URL canonique du média, non signée.
-fn canonical_media_url(config: &PlaybackConfig, asset: &MediaAsset, offset_sec: f64) -> String {
+///
+/// A progressive window names its start position in the URL (`startCs`); the
+/// server then serves a stream that already begins there, so no
+/// `startOffsetSec` and no `#t=` fragment are added (they would seek a second
+/// time inside the window).
+fn canonical_media_url(
+    config: &PlaybackConfig,
+    asset: &MediaAsset,
+    offset_sec: f64,
+    progressive_start_cs: Option<u64>,
+) -> String {
     let base = config.api_base_url.trim_end_matches('/');
     let asset_id = asset.id.to_canonical();
+    if let Some(start_cs) = progressive_start_cs {
+        return if start_cs > 0 {
+            format!("{base}/overlay/media/{asset_id}?startCs={start_cs}")
+        } else {
+            format!("{base}/overlay/media/{asset_id}")
+        };
+    }
     if offset_sec > 0.0 {
         let offset = format_offset_seconds(offset_sec);
         format!("{base}/overlay/media/{asset_id}?startOffsetSec={offset}#t={offset}")
@@ -234,7 +266,7 @@ fn protocol_media_kind(kind: DomainMediaKind) -> ProtocolMediaKind {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use lc_domain::{GuildId, JobSource, JobStatus, MediaAssetId, MediaStatus, PlaybackJobId};
-    use lc_protocol::PlayPayload;
+    use lc_protocol::{MediaPayload, PlayPayload};
     use serde_json::json;
     use time::UtcDateTime;
 
@@ -733,5 +765,121 @@ mod tests {
             assert_eq!(media.start_offset_sec, expected);
             assert_eq!(payload.duration_sec, 15);
         }
+    }
+
+    #[test]
+    fn build_play_payload_marks_a_processing_media_as_progressive() {
+        let config = PlaybackConfig::default();
+        let mut asset = media_asset(DomainMediaKind::Video, Some(20));
+        asset.status = MediaStatus::Processing;
+        let payload = build_play_payload(
+            &playback_job(20, 0),
+            Some(&asset),
+            None,
+            None,
+            playback_timing(2_000, 1_234, 766),
+            &config,
+        );
+        let media = payload.media.expect("média présent");
+        assert_eq!(media.progressive_start_cs, Some(1_234));
+        assert!(media.url.contains("startCs=1234"), "{}", media.url);
+        assert!(!media.url.contains("#t="), "{}", media.url);
+        assert!(!media.url.contains("startOffsetSec"), "{}", media.url);
+        // The offsets stay informational for clients that still read them.
+        assert_eq!(media.start_offset_cs, Some(1_234));
+        assert_eq!(media.start_offset_sec, Some(12));
+    }
+
+    #[test]
+    fn build_play_payload_marks_a_processing_media_without_offset() {
+        let config = PlaybackConfig::default();
+        let mut asset = media_asset(DomainMediaKind::Video, Some(20));
+        asset.status = MediaStatus::Processing;
+        let payload = build_play_payload(
+            &playback_job(20, 0),
+            Some(&asset),
+            None,
+            None,
+            playback_timing(2_000, 0, 2_000),
+            &config,
+        );
+        let media = payload.media.expect("média présent");
+        assert_eq!(media.progressive_start_cs, Some(0));
+        assert!(!media.url.contains("startCs"), "{}", media.url);
+        assert!(!media.url.contains("#t="), "{}", media.url);
+        assert!(!media.url.contains("startOffsetSec"), "{}", media.url);
+        assert!(
+            media
+                .url
+                .ends_with(&format!("/overlay/media/{}", asset.id.to_canonical())),
+            "{}",
+            media.url
+        );
+    }
+
+    #[test]
+    fn build_play_payload_leaves_a_ready_media_unchanged() {
+        let config = PlaybackConfig::default();
+        let asset = media_asset(DomainMediaKind::Video, Some(20));
+        let payload = build_play_payload(
+            &playback_job(20, 0),
+            Some(&asset),
+            None,
+            None,
+            playback_timing(2_000, 1_234, 766),
+            &config,
+        );
+        let media = payload.media.expect("média présent");
+        assert_eq!(media.progressive_start_cs, None);
+        assert!(
+            media.url.contains("startOffsetSec=12.34#t=12.34"),
+            "{}",
+            media.url
+        );
+        assert!(!media.url.contains("startCs"), "{}", media.url);
+    }
+
+    /// The wire field is present (0 and a positive value) only for a
+    /// progressive media, and a payload without it decodes to `None`.
+    #[test]
+    fn play_payload_marks_a_progressive_media() {
+        let config = PlaybackConfig::default();
+        let mut processing = media_asset(DomainMediaKind::Video, Some(20));
+        processing.status = MediaStatus::Processing;
+
+        for (offset_cs, expected) in [(0_i64, 0_u64), (1_234, 1_234)] {
+            let payload = build_play_payload(
+                &playback_job(20, 0),
+                Some(&processing),
+                None,
+                None,
+                playback_timing(2_000, offset_cs, 2_000 - offset_cs),
+                &config,
+            );
+            let media = payload.media.expect("média présent");
+            let json = serde_json::to_value(&media).expect("média sérialisé");
+            assert_eq!(json["progressiveStartCs"], json!(expected));
+            let decoded: MediaPayload =
+                serde_json::from_value(json).expect("média progressif décodé");
+            assert_eq!(decoded.progressive_start_cs, Some(expected));
+        }
+
+        let ready = media_asset(DomainMediaKind::Video, Some(20));
+        let payload = build_play_payload(
+            &playback_job(20, 0),
+            Some(&ready),
+            None,
+            None,
+            playback_timing(2_000, 1_234, 766),
+            &config,
+        );
+        let media = payload.media.expect("média présent");
+        let json = serde_json::to_value(&media).expect("média sérialisé");
+        assert!(
+            json.get("progressiveStartCs").is_none(),
+            "un média READY ne porte pas le marqueur progressif : {json}"
+        );
+        let decoded: MediaPayload = serde_json::from_value(json).expect("média READY décodé");
+        assert_eq!(decoded.progressive_start_cs, None);
     }
 }

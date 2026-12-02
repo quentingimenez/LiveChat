@@ -116,6 +116,18 @@
                       "category":  "local"
                   },
                   {
+                      "file":  "crates/lc-media/src/finalize.rs",
+                      "function":  "finalized_exact_output_is_faststart",
+                      "filter":  "finalize::tests::finalized_exact_output_is_faststart",
+                      "category":  "local"
+                  },
+                  {
+                      "file":  "crates/lc-media/src/finalize.rs",
+                      "function":  "finalized_estimated_output_reaches_the_exact_level",
+                      "filter":  "finalize::tests::finalized_estimated_output_reaches_the_exact_level",
+                      "category":  "local"
+                  },
+                  {
                       "file":  "crates/lc-media/src/tiktok_comment.rs",
                       "function":  "renders_a_carousel_comment",
                       "filter":  "tiktok_comment::tests::renders_a_carousel_comment",

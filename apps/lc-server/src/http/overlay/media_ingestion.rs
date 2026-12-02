@@ -33,7 +33,10 @@ use crate::app::AppState;
 use crate::media::assets;
 use crate::media::hook;
 use crate::media::jobs::{self, JobSpec};
-use crate::media::progressive::{ProgressiveStart, ProgressiveWaiter};
+use crate::media::normalizing::NormalizedOutcome;
+use crate::media::progressive::{
+    FinalizeInputs, ProgressiveSource, ProgressiveStart, ProgressiveWaiter,
+};
 use crate::media::service::MediaService;
 
 use super::auth::AuthedOverlayClient;
@@ -577,6 +580,31 @@ fn finish_failure(
     );
 }
 
+/// Where the end of a progressive stream is finalized.
+pub(super) enum FinalizeRoute {
+    /// The stream produced its own normalized output: store it as is.
+    Normalized {
+        /// Paths the finalization needs (normalized output and acquisitions).
+        inputs: FinalizeInputs,
+        /// How the stream decided its level.
+        outcome: NormalizedOutcome,
+    },
+    /// No finalization inputs: normalize the whole spool as before.
+    FullIngestion,
+}
+
+/// Chooses the end of a stream from what its source exposes.
+///
+/// Only a source that knows both how its level was decided and which files to
+/// finalize takes the no-re-normalization path; a test fake or the legacy raw
+/// stream takes the full ingestion.
+pub(super) fn finalize_route(source: &dyn ProgressiveSource) -> FinalizeRoute {
+    match (source.finalize_inputs(), source.outcome()) {
+        (Some(inputs), Some(outcome)) => FinalizeRoute::Normalized { inputs, outcome },
+        _ => FinalizeRoute::FullIngestion,
+    }
+}
+
 /// Termine un flux progressif hors de la requête d'ajout.
 ///
 /// La normalisation complète du média (loudnorm comprise) prend le relais
@@ -585,7 +613,14 @@ fn finish_failure(
 /// en cas d'échec l'asset passe `FAILED` et les items sont retirés pour ne pas
 /// laisser une carte morte.
 ///
-/// Le flux reste dans le registre pendant la normalisation *et* après elle :
+/// Un flux déjà normalisé (source
+/// [`NormalizingSource`](crate::media::normalizing::NormalizingSource)) ne
+/// repasse pas dans le pipeline complet : ses fichiers sont finalisés tels
+/// quels par [`MediaService::finalize_progressive`]. Une source sans entrées de
+/// finalisation (faux de test, flux brut historique) garde l'ancienne
+/// normalisation du spool.
+///
+/// Le flux reste dans le registre pendant la finalisation *et* après elle :
 /// la route média continue de servir exactement les mêmes octets du spool tant
 /// qu'un lecteur le tient, puis attend le délai d'inactivité avant de retirer
 /// l'entrée (voir
@@ -598,6 +633,13 @@ fn spawn_progressive_finish(state: AppState, asset_id: MediaAssetId) {
         let spool = source.spool_path().to_path_buf();
         let content_type = source.head().content_type.clone();
         let finished = source.finish().await;
+        // Read the finalization inputs while the clone still exists: the
+        // registry keeps the source, so its spool survives, but the paths are
+        // only exposed by the source itself.
+        let route = match &finished {
+            Ok(_) => finalize_route(source.as_ref()),
+            Err(_) => FinalizeRoute::FullIngestion,
+        };
         // Le clone du registre doit être le dernier avant l'attente de retrait :
         // sans ce drop, `retire_when_idle` ne verrait jamais `strong_count == 1`.
         drop(source);
@@ -623,10 +665,20 @@ fn spawn_progressive_finish(state: AppState, asset_id: MediaAssetId) {
                 return;
             }
         };
-        match service
-            .finish_progressive(asset_id, &spool, Some(content_type.as_str()))
-            .await
-        {
+        let finalized = match route {
+            FinalizeRoute::Normalized { inputs, outcome } => {
+                let has_video = content_type.starts_with("video/");
+                service
+                    .finalize_progressive(asset_id, &inputs, &outcome, has_video)
+                    .await
+            }
+            FinalizeRoute::FullIngestion => {
+                service
+                    .finish_progressive(asset_id, &spool, Some(content_type.as_str()))
+                    .await
+            }
+        };
+        match finalized {
             Ok(asset) => {
                 tracing::info!(asset_id = %asset.id, "ingestion : flux progressif prêt");
                 let waiters = state.progressive.finish_waiters(&asset_id).await;

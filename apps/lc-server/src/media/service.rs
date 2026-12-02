@@ -18,13 +18,17 @@ use lc_domain::{Clock, MediaKind};
 use lc_media::config::MediaConfig;
 use lc_media::edit::EditRecipe;
 use lc_media::error::{MediaError, MediaErrorCode};
-use lc_media::ingest::MediaPipeline;
+use lc_media::finalize;
+use lc_media::ingest::{hash_local_file, IngestedMedia, MediaPipeline};
 use lc_media::live::{live_page, probe_live, LiveProbe};
 use lc_media::source::MediaSource;
+use lc_media::transcode::{AudioLevel, AUDIO_MIME, VIDEO_MIME};
 
 use crate::app::AppState;
 use crate::media::assets::{self, LiveDetails, ReadyAsset};
 use crate::media::errors::{MediaServiceError, MediaServiceResult};
+use crate::media::normalizing::NormalizedOutcome;
+use crate::media::progressive::FinalizeInputs;
 use crate::media::quotas;
 use crate::media::settings::media_config_for_state;
 use crate::media::thumbnails::{spawn_cover_fetch, spawn_cover_refresh, ThumbnailContext};
@@ -268,19 +272,115 @@ impl MediaService {
             .ingest_local_file(spool, "progressive.mp4", content_type)
             .await
             .map_err(MediaServiceError::Media)?;
+        self.publish_progressive(
+            asset_id,
+            &current.source_hash,
+            ingested,
+            now,
+            ttl,
+            "normalisé",
+        )
+        .await
+    }
+
+    /// Finalises a normalized progressive stream into the cache.
+    ///
+    /// The source already wrote a normalized output while the overlay played
+    /// it: the level was decided live and, for an exact decision, already
+    /// applied. Only the container is finalized here (a `faststart` remux) or,
+    /// for an estimated decision, the audio is re-rendered at the exact level
+    /// measured over the whole track. The resulting file is then stored exactly
+    /// like an edit: inserted in the cache without being normalized again.
+    pub async fn finalize_progressive(
+        &self,
+        asset_id: lc_domain::MediaAssetId,
+        inputs: &FinalizeInputs,
+        outcome: &NormalizedOutcome,
+        has_video: bool,
+    ) -> MediaServiceResult<lc_domain::entities::MediaAsset> {
+        let now = self.clock.now();
+        let ttl = assets::cache_ttl(&self.config);
+        let current = self.db.media_assets().get(asset_id).await?.ok_or_else(|| {
+            MediaServiceError::Database(lc_db::DbError::Domain(lc_domain::DomainError::not_found(
+                "media_assets",
+                asset_id.to_string(),
+            )))
+        })?;
+
+        let directory = finalize::FinalizeTempDir::new()?;
+        let destination = directory
+            .path()
+            .join(if has_video { "final.mp4" } else { "final.mp3" });
+        match outcome {
+            NormalizedOutcome::Exact { .. } => {
+                finalize::finalize_exact(&self.config, &inputs.output, &destination).await?;
+            }
+            NormalizedOutcome::Estimated { level: estimated } => {
+                let exact = finalize::finalize_estimated(
+                    &self.config,
+                    &inputs.output,
+                    &inputs.main,
+                    inputs.audio.as_deref(),
+                    has_video,
+                    &destination,
+                )
+                .await?;
+                let estimated_gain_db = audio_level_gain_db(estimated);
+                let exact_gain_db = audio_level_gain_db(&exact);
+                tracing::info!(
+                    estimated_gain_db,
+                    exact_gain_db,
+                    diff_db = exact_gain_db - estimated_gain_db,
+                    "progressive: finalized estimated level"
+                );
+            }
+        }
+
+        let content_sha256 = hash_local_file(&destination).await?;
+        let (filename, mime) = if has_video {
+            ("progressive.mp4", VIDEO_MIME)
+        } else {
+            ("progressive.mp3", AUDIO_MIME)
+        };
+        let ingested = self
+            .pipeline
+            .ingest_edited_file_with_hash(&destination, filename, Some(mime), &content_sha256)
+            .await?;
+        self.publish_progressive(
+            asset_id,
+            &current.source_hash,
+            ingested,
+            now,
+            ttl,
+            "finalisé",
+        )
+        .await
+    }
+
+    /// Shared tail of the two progressive finishes: cache budget, `READY` row,
+    /// embedded cover, cover fetch and the final log.
+    async fn publish_progressive(
+        &self,
+        asset_id: lc_domain::MediaAssetId,
+        current_source_hash: &str,
+        ingested: IngestedMedia,
+        now: time::UtcDateTime,
+        ttl: time::Duration,
+        label: &'static str,
+    ) -> MediaServiceResult<lc_domain::entities::MediaAsset> {
         let ready = ReadyAsset::from_ingested(&ingested);
 
-        // Même budget que l'ingestion classique : un flux ne contourne pas le
-        // quota du cache. La ligne écartée est celle du flux, pas le contenu
-        // normalisé (les deux empreintes diffèrent). En cas d'échec, la ligne
-        // reste `PROCESSING` et sera purgée ; l'item de board, lui, est retiré
-        // par l'appelant (voir `media_ingestion`).
+        // Same budget as the classic ingestion: a stream does not bypass the
+        // cache quota. The evicted row is the stream's, not the normalized
+        // content (the two hashes differ). On failure the row stays
+        // `PROCESSING` and is purged; the board item is removed by the caller
+        // (see `media_ingestion`).
         quotas::enforce_cache_budget(
             &self.db,
             &self.storage,
             &self.config,
             ready.size_bytes_u64(),
-            Some(current.source_hash.as_str()),
+            Some(current_source_hash),
         )
         .await?;
 
@@ -296,7 +396,8 @@ impl MediaService {
             source_hash = %ready_asset.source_hash,
             kind = ?ready_asset.kind,
             size_bytes = ready_asset.size_bytes,
-            "ingestion : flux progressif normalisé"
+            "ingestion : flux progressif {}",
+            label
         );
         Ok(ready_asset)
     }
@@ -665,6 +766,14 @@ fn shared_pipeline(config: &MediaConfig) -> MediaServiceResult<Arc<MediaPipeline
 /// Millisecondes écoulées depuis `start`, saturées (`u64` pour un champ de log).
 pub(crate) fn elapsed_ms(start: std::time::Instant) -> u64 {
     u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Gain in dB of an audio level, zero for the treatments without one.
+fn audio_level_gain_db(level: &AudioLevel) -> f64 {
+    match level {
+        AudioLevel::Keep | AudioLevel::Loudnorm(_) => 0.0,
+        AudioLevel::Gain { gain_db, .. } => *gain_db,
+    }
 }
 
 #[cfg(test)]

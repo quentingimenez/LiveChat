@@ -691,7 +691,7 @@ async fn local_file_size(path: &Path) -> MediaResult<u64> {
 }
 
 /// Streams a local file to compute its SHA-256 digest.
-async fn hash_local_file(path: &Path) -> MediaResult<String> {
+pub async fn hash_local_file(path: &Path) -> MediaResult<String> {
     let mut file = tokio::fs::File::open(path).await.map_err(|error| {
         MediaError::from_io(
             MediaErrorCode::DownloadFailed,

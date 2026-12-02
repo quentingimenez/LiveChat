@@ -26,6 +26,7 @@ use lc_domain::{
 };
 use lc_media::error::{MediaError, MediaErrorCode, MediaResult};
 use lc_media::stream::ProgressiveHead;
+use lc_media::transcode::AudioLevel;
 use serde_json::Value;
 use tempfile::TempDir;
 use time::{Duration, UtcDateTime};
@@ -34,11 +35,13 @@ use tower::ServiceExt as _;
 
 use crate::app::AppState;
 use crate::config::Config;
-use crate::media::progressive::ProgressiveSource;
+use crate::media::normalizing::NormalizedOutcome;
+use crate::media::progressive::{FinalizeInputs, ProgressiveSource};
 use crate::shutdown::Shutdown;
 
 use super::auth;
 use super::media::{parse_progressive_range, ProgressiveRange};
+use super::media_ingestion::{finalize_route, FinalizeRoute};
 
 /// Secret HMAC fixe des tests (jamais utilisé en production).
 const MEDIA_SECRET: &str = "secret-progressive-route-test";
@@ -701,4 +704,144 @@ async fn processing_asset_without_playback_binding_is_forbidden() {
     let (status, _headers, body) = send(&app, get_request(&uri, Method::GET, None)).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(body_json(&body)["error"], "forbidden");
+}
+
+// --------------------------------------------------------------------------
+// Fin d'un flux normalisé : finalisation au lieu d'une renormalisation
+// --------------------------------------------------------------------------
+
+/// Entrées de finalisation d'une source de test (reconstruites à chaque appel).
+struct FakeFinalize {
+    output: PathBuf,
+    main: PathBuf,
+    audio: Option<PathBuf>,
+}
+
+impl FakeFinalize {
+    fn new() -> Self {
+        Self {
+            output: PathBuf::from("normalized.mp4"),
+            main: PathBuf::from("main.mp4"),
+            audio: Some(PathBuf::from("audio.m4a")),
+        }
+    }
+
+    fn to_inputs(&self) -> FinalizeInputs {
+        FinalizeInputs {
+            output: self.output.clone(),
+            main: self.main.clone(),
+            audio: self.audio.clone(),
+        }
+    }
+}
+
+/// Source dont la fin expose (ou non) les entrées de finalisation.
+struct FinalizingSource {
+    head: ProgressiveHead,
+    inputs: Option<FakeFinalize>,
+    outcome: Option<NormalizedOutcome>,
+}
+
+impl FinalizingSource {
+    fn new(inputs: Option<FakeFinalize>, outcome: Option<NormalizedOutcome>) -> Self {
+        Self {
+            head: ProgressiveHead {
+                content_type: "video/mp4".to_owned(),
+                total_bytes: None,
+                duration_cs: Some(1_000),
+                width: Some(1_280),
+                height: Some(720),
+            },
+            inputs,
+            outcome,
+        }
+    }
+}
+
+#[async_trait]
+impl ProgressiveSource for FinalizingSource {
+    fn head(&self) -> &ProgressiveHead {
+        &self.head
+    }
+
+    fn spool_path(&self) -> &Path {
+        Path::new("progressive-finalize-route.mp4")
+    }
+
+    fn received_bytes(&self) -> u64 {
+        0
+    }
+
+    fn is_finished(&self) -> bool {
+        true
+    }
+
+    async fn read_at(&self, _offset: u64, _max: usize) -> MediaResult<Vec<u8>> {
+        Ok(Vec::new())
+    }
+
+    async fn finish(&self) -> MediaResult<u64> {
+        Ok(0)
+    }
+
+    fn abort(&self) {}
+
+    fn outcome(&self) -> Option<NormalizedOutcome> {
+        self.outcome.clone()
+    }
+
+    fn finalize_inputs(&self) -> Option<FinalizeInputs> {
+        self.inputs.as_ref().map(FakeFinalize::to_inputs)
+    }
+}
+
+fn finalize_inputs() -> FakeFinalize {
+    FakeFinalize::new()
+}
+
+fn exact_outcome() -> NormalizedOutcome {
+    NormalizedOutcome::Exact {
+        level: AudioLevel::Keep,
+    }
+}
+
+// Ce que protège ce test : une source qui expose ses entrées de finalisation
+// et son verdict Exact va vers `finalize_progressive` (stockage du fichier
+// déjà normalisé) au lieu de renormaliser tout le spool.
+#[test]
+fn a_normalized_stream_is_finalized_instead_of_normalized_again() {
+    let source = FinalizingSource::new(Some(finalize_inputs()), Some(exact_outcome()));
+    match finalize_route(&source) {
+        FinalizeRoute::Normalized { inputs, outcome } => {
+            assert_eq!(inputs.output, PathBuf::from("normalized.mp4"));
+            assert_eq!(inputs.main, PathBuf::from("main.mp4"));
+            assert_eq!(inputs.audio, Some(PathBuf::from("audio.m4a")));
+            assert!(matches!(
+                outcome,
+                NormalizedOutcome::Exact {
+                    level: AudioLevel::Keep
+                }
+            ));
+        }
+        FinalizeRoute::FullIngestion => {
+            panic!("un flux déjà normalisé ne doit pas être renormalisé")
+        }
+    }
+}
+
+// Ce que protège ce test : il faut les deux informations ; une source qui n'en
+// expose qu'une (ou aucune) garde la normalisation complète du spool.
+#[test]
+fn a_source_without_finalization_inputs_keeps_the_full_ingestion() {
+    for (inputs, outcome) in [
+        (None, Some(exact_outcome())),
+        (Some(finalize_inputs()), None),
+        (None, None),
+    ] {
+        let source = FinalizingSource::new(inputs, outcome);
+        assert!(
+            matches!(finalize_route(&source), FinalizeRoute::FullIngestion),
+            "sans les deux entrées, la fin doit renormaliser le spool"
+        );
+    }
 }

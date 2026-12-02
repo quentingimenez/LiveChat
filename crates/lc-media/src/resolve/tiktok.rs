@@ -35,6 +35,10 @@ pub const MAX_CAROUSEL_IMAGES: usize = 35;
 pub const MAX_CANDIDATES_PER_SLIDE: usize = 3;
 /// Nombre maximal de pistes audio candidates.
 pub const MAX_AUDIO_CANDIDATES: usize = 5;
+/// Maximum number of video candidates kept after ordering.
+const MAX_VIDEO_CANDIDATES: usize = 8;
+/// Maximum number of video candidates collected before ordering.
+const MAX_COLLECTED_VIDEO_CANDIDATES: usize = 64;
 /// Marqueurs textuels d'un contenu privé/authentifié.
 pub const AUTH_REQUIRED_MARKERS: &[&str] = &[
     "log in to tiktok",
@@ -126,15 +130,18 @@ impl TikTokPage {
             || (self.photo_slides.len() == 1 && !self.audio_candidates.is_empty())
     }
 
-    /// Orders video candidates by playback preference.
+    /// Orders video candidates by playback preference, then keeps the first
+    /// [`MAX_VIDEO_CANDIDATES`].
     ///
     /// H.264 streams within `max_height` come first because the server only
     /// copies those; the other codecs follow, then candidates whose height is
     /// unknown, then those above the limit. The sort is stable, so candidates
-    /// that share a rank keep their current order.
+    /// that share a rank keep their current order. Truncating only after the
+    /// sort keeps the short variants that a lower `max_height` selects.
     pub fn order_video_candidates(&mut self, max_height: Option<u32>) {
         self.video_candidates
             .sort_by_key(|candidate| video_priority(candidate, max_height));
+        self.video_candidates.truncate(MAX_VIDEO_CANDIDATES);
     }
 }
 
@@ -142,7 +149,8 @@ impl TikTokPage {
 ///
 /// Rank 0 is H.264 within the height limit, rank 1 another codec within the
 /// limit (both tallest first), rank 2 an unknown height (stable order), and
-/// rank 3 a height above the limit (shortest first).
+/// rank 3 a height above the limit (shortest first). The height is negated
+/// with saturation so a hostile `i64::MIN` cannot overflow.
 fn video_priority(candidate: &MediaCandidate, max_height: Option<u32>) -> (u8, i64) {
     let is_h264 = candidate
         .codec
@@ -150,7 +158,7 @@ fn video_priority(candidate: &MediaCandidate, max_height: Option<u32>) -> (u8, i
         .is_some_and(|codec| codec.eq_ignore_ascii_case("h264"));
     match candidate.height {
         Some(height) if max_height.is_none_or(|max| height <= i64::from(max)) => {
-            (if is_h264 { 0 } else { 1 }, -height)
+            (if is_h264 { 0 } else { 1 }, height.saturating_neg())
         }
         Some(height) => (3, height),
         None => (2, 0),
@@ -584,15 +592,24 @@ impl TikTokPage {
             }
         }
         self.photo_slides.retain(|slide| !slide.is_empty());
-        self.order_video_candidates(None);
-        self.video_candidates.truncate(8);
+        self.video_candidates
+            .truncate(MAX_COLLECTED_VIDEO_CANDIDATES);
         self.audio_candidates.truncate(MAX_AUDIO_CANDIDATES);
     }
 }
 
 fn push_candidates(target: &mut Vec<MediaCandidate>, candidates: Vec<MediaCandidate>) {
     for candidate in candidates {
-        if !target.iter().any(|known| known.url == candidate.url) {
+        if let Some(known) = target.iter_mut().find(|known| known.url == candidate.url) {
+            // The URL was already collected without metadata (e.g. through a
+            // bare `playAddr`): keep what the incoming candidate knows.
+            if known.codec.is_none() {
+                known.codec = candidate.codec;
+            }
+            if known.height.is_none() {
+                known.height = candidate.height;
+            }
+        } else {
             target.push(candidate);
         }
     }
@@ -671,8 +688,8 @@ pub fn parse_page_html(page_html: &str, page_url: &str) -> TikTokPage {
     {
         page.auth_required = true;
     }
-    page.order_video_candidates(None);
-    page.video_candidates.truncate(8);
+    page.video_candidates
+        .truncate(MAX_COLLECTED_VIDEO_CANDIDATES);
     page.audio_candidates.truncate(MAX_AUDIO_CANDIDATES);
     page.photo_slides.retain(|slide| !slide.is_empty());
     page.photo_slides.truncate(MAX_CAROUSEL_IMAGES);
@@ -724,9 +741,13 @@ fn is_digits(value: &str) -> bool {
 fn collect_video_candidates(value: &Value, out: &mut Vec<MediaCandidate>) {
     let mut urls = Vec::new();
     collect_video_urls(value, &mut urls, 0);
-    // No cap while collecting: the best H.264 variant may be far down the
-    // list, so the cap applies once the candidates are ordered.
+    // A hostile page can list thousands of URLs: bound the candidate list so
+    // the dedupe scans stay linear enough, while leaving room for the short
+    // H.264 variants that ordering later selects.
     for url in urls {
+        if out.len() >= MAX_COLLECTED_VIDEO_CANDIDATES {
+            break;
+        }
         if url.starts_with("http") && !out.iter().any(|candidate| candidate.url == url) {
             out.push(MediaCandidate {
                 url,
@@ -786,7 +807,8 @@ fn apply_bitrate_entry(entry: &Value, out: &mut Vec<MediaCandidate>) {
     };
     let height = ["Height", "height"]
         .into_iter()
-        .find_map(|key| play_addr.get(key).and_then(Value::as_i64));
+        .find_map(|key| play_addr.get(key).and_then(Value::as_i64))
+        .filter(|height| *height > 0);
     let mut urls = Vec::new();
     for key in ["UrlList", "urlList", "url_list"] {
         if let Some(found) = play_addr.get(key) {
@@ -800,23 +822,22 @@ fn apply_bitrate_entry(entry: &Value, out: &mut Vec<MediaCandidate>) {
         if !url.starts_with("http") {
             continue;
         }
-        match out.iter_mut().find(|candidate| candidate.url == url) {
-            Some(candidate) => {
-                if candidate.codec.is_none() {
-                    candidate.codec.clone_from(&codec);
-                }
-                if candidate.height.is_none() {
-                    candidate.height = height;
-                }
+        if let Some(candidate) = out.iter_mut().find(|candidate| candidate.url == url) {
+            if candidate.codec.is_none() {
+                candidate.codec.clone_from(&codec);
             }
-            None => out.push(MediaCandidate {
+            if candidate.height.is_none() {
+                candidate.height = height;
+            }
+        } else if out.len() < MAX_COLLECTED_VIDEO_CANDIDATES {
+            out.push(MediaCandidate {
                 url,
                 kind: MediaKind::Video,
                 mime: Some("video/mp4".to_string()),
                 codec: codec.clone(),
                 height,
                 session_cookies: Vec::new(),
-            }),
+            });
         }
     }
 }
@@ -1236,10 +1257,11 @@ mod tests {
 
     #[test]
     fn without_a_limit_h264_still_comes_first() {
-        let page = parse_page_html(
+        let mut page = parse_page_html(
             &universal_page(H264_PREFERENCE_PAYLOAD),
             "https://www.tiktok.com/@a/video/7311111111111111111",
         );
+        page.order_video_candidates(None);
         assert_eq!(
             video_urls(&page),
             [
@@ -1249,6 +1271,117 @@ mod tests {
                 "https://v16.test/play.mp4",
             ]
         );
+    }
+
+    #[test]
+    fn cap_keeps_the_short_h264_variants_under_a_low_limit() {
+        let mut entries = Vec::new();
+        for index in 0..9 {
+            entries.push(format!(
+                r#"{{"CodecType":"h264","PlayAddr":{{"UrlList":["https://v16.test/tall{index}.mp4"],"Height":1024}}}}"#
+            ));
+        }
+        for index in 0..2 {
+            entries.push(format!(
+                r#"{{"CodecType":"h264","PlayAddr":{{"UrlList":["https://v16.test/short{index}.mp4"],"Height":720}}}}"#
+            ));
+        }
+        let payload = format!(
+            r#"{{"itemStruct":{{"video":{{"bitrateInfo":[{}]}}}}}}"#,
+            entries.join(",")
+        );
+        let mut page = parse_page_html(
+            &universal_page(&payload),
+            "https://www.tiktok.com/@a/video/7311111111111111111",
+        );
+        page.order_video_candidates(Some(720));
+        let urls = video_urls(&page);
+        assert_eq!(urls.len(), 8);
+        assert_eq!(urls[0], "https://v16.test/short0.mp4");
+        assert_eq!(urls[1], "https://v16.test/short1.mp4");
+    }
+
+    #[test]
+    fn collection_is_bounded() {
+        let entries: Vec<String> = (0..200)
+            .map(|index| {
+                format!(
+                    r#"{{"CodecType":"h264","PlayAddr":{{"UrlList":["https://v16.test/v{index}.mp4"],"Height":1024}}}}"#
+                )
+            })
+            .collect();
+        let payload = format!(
+            r#"{{"itemStruct":{{"video":{{"bitrateInfo":[{}]}}}}}}"#,
+            entries.join(",")
+        );
+        let page = parse_page_html(
+            &universal_page(&payload),
+            "https://www.tiktok.com/@a/video/7311111111111111111",
+        );
+        assert!(page.video_candidates.len() <= MAX_COLLECTED_VIDEO_CANDIDATES);
+    }
+
+    #[test]
+    fn hostile_heights_are_unknown() {
+        let payload = r#"{
+            "itemStruct": {
+                "video": {
+                    "bitrateInfo": [
+                        {"CodecType": "h264", "PlayAddr": {"UrlList": ["https://v16.test/zero.mp4"], "Height": 0}},
+                        {"CodecType": "h264", "PlayAddr": {"UrlList": ["https://v16.test/negative.mp4"], "Height": -5}},
+                        {"CodecType": "h264", "PlayAddr": {"UrlList": ["https://v16.test/min.mp4"], "Height": -9223372036854775808}},
+                        {"CodecType": "h264", "PlayAddr": {"UrlList": ["https://v16.test/known.mp4"], "Height": 1024}}
+                    ]
+                }
+            }
+        }"#;
+        let mut page = parse_page_html(
+            &universal_page(payload),
+            "https://www.tiktok.com/@a/video/7311111111111111111",
+        );
+        for url in [
+            "https://v16.test/zero.mp4",
+            "https://v16.test/negative.mp4",
+            "https://v16.test/min.mp4",
+        ] {
+            let candidate = page
+                .video_candidates
+                .iter()
+                .find(|candidate| candidate.url == url)
+                .expect("the hostile-height candidate is collected");
+            assert_eq!(candidate.height, None);
+        }
+        page.order_video_candidates(None);
+        assert_eq!(
+            video_urls(&page),
+            [
+                "https://v16.test/known.mp4",
+                "https://v16.test/zero.mp4",
+                "https://v16.test/negative.mp4",
+                "https://v16.test/min.mp4",
+            ]
+        );
+    }
+
+    #[test]
+    fn merge_fills_missing_codec_and_height() {
+        let main_url = "https://www.tiktok.com/@a/video/7311111111111111111";
+        let mut main = parse_page_html(
+            &universal_page(
+                r#"{"itemStruct":{"id":"7311111111111111111","video":{"playAddr":"https://v16.test/shared.mp4"}}}"#,
+            ),
+            main_url,
+        );
+        let embedded = parse_page_html(
+            &universal_page(
+                r#"{"itemStruct":{"id":"7311111111111111111","video":{"bitrateInfo":[{"CodecType":"h264","PlayAddr":{"UrlList":["https://v16.test/shared.mp4"],"Height":1024}}]}}}"#,
+            ),
+            "https://www.tiktok.com/embed/v2/7311111111111111111",
+        );
+        main.merge(embedded);
+        assert_eq!(main.video_candidates.len(), 1);
+        assert_eq!(main.video_candidates[0].codec.as_deref(), Some("h264"));
+        assert_eq!(main.video_candidates[0].height, Some(1024));
     }
 
     #[test]

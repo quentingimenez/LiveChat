@@ -16,7 +16,7 @@
 //! l'ingestion classique reprend son cours.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -31,6 +31,7 @@ use tokio::time::Instant;
 
 use super::assets;
 use super::errors::MediaServiceError;
+use super::normalizing::NormalizedOutcome;
 use super::service::MediaService;
 use super::MediaServiceResult;
 
@@ -59,6 +60,16 @@ const RESERVATION_WAIT: Duration = Duration::from_secs(30);
 /// Période de scrutation pendant cette attente.
 const RESERVATION_POLL: Duration = Duration::from_millis(20);
 
+/// Paths needed to finalize a normalized stream into the cache.
+pub struct FinalizeInputs {
+    /// Normalized output file of this generation.
+    pub output: PathBuf,
+    /// Main acquisition file.
+    pub main: PathBuf,
+    /// Separate audio acquisition file, when the source was split.
+    pub audio: Option<PathBuf>,
+}
+
 /// Source d'un flux déjà ouvert, réduite à ce dont le serveur a besoin.
 ///
 /// Le trait existe pour que les tests puissent fournir une source en mémoire
@@ -79,6 +90,22 @@ pub trait ProgressiveSource: Send + Sync {
     async fn finish(&self) -> MediaResult<u64>;
     /// Coupe la pompe et supprime le spool au mieux.
     fn abort(&self);
+    /// A new output of the same source starting at `start_cs`.
+    async fn window(&self, start_cs: u64) -> MediaResult<Arc<dyn ProgressiveSource>> {
+        let _ = start_cs;
+        Err(MediaError::new(
+            MediaErrorCode::UnsupportedSource,
+            "ce flux ne peut pas être relancé à une position",
+        ))
+    }
+    /// How the level of this stream was decided, once decided.
+    fn outcome(&self) -> Option<NormalizedOutcome> {
+        None
+    }
+    /// Paths needed to finalize the stream into the cache.
+    fn finalize_inputs(&self) -> Option<FinalizeInputs> {
+        None
+    }
 }
 
 #[async_trait]

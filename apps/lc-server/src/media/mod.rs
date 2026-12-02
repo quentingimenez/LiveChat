@@ -38,6 +38,9 @@ pub mod hook;
 pub mod html;
 pub mod jobs;
 pub mod live;
+pub mod normalizing;
+#[cfg(test)]
+mod normalizing_tests;
 pub mod progressive;
 #[cfg(test)]
 mod progressive_tests;

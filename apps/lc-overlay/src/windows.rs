@@ -506,16 +506,22 @@ pub fn spawn_topmost_guard(app: AppHandle<Wry>) {
     });
 }
 
-fn hide_on_close(app: &AppHandle<Wry>, label: &str) {
+/// Hides the window on close instead of destroying it. `on_hide` runs once the
+/// window is hidden: the board closing is a good moment to look for updates.
+fn hide_on_close(app: &AppHandle<Wry>, label: &str, on_hide: Option<fn(&AppHandle<Wry>)>) {
     let Some(window) = window(app, label) else {
         return;
     };
     let target = window.clone();
+    let handle = app.clone();
     window.on_window_event(move |event| {
         if let WindowEvent::CloseRequested { api, .. } = event {
             api.prevent_close();
             if let Err(error) = target.hide() {
                 tracing::warn!(%error, "échec hide sur CloseRequested");
+            }
+            if let Some(on_hide) = on_hide {
+                on_hide(&handle);
             }
         }
     });
@@ -624,9 +630,9 @@ fn sync_board_layer(app: &AppHandle<Wry>) {
 
 /// Les fenêtres du shell ne se détruisent pas à la fermeture : elles se cachent.
 pub fn install_window_events(app: &AppHandle<Wry>) {
-    hide_on_close(app, BOARD_LABEL);
+    hide_on_close(app, BOARD_LABEL, Some(crate::updater::check_in_background));
     track_board_layer(app);
-    hide_on_close(app, OVERLAY_LABEL);
+    hide_on_close(app, OVERLAY_LABEL, None);
 }
 
 fn reveal(app: &AppHandle<Wry>, label: &str, focus: bool) {
@@ -674,9 +680,22 @@ pub fn show_board(app: &AppHandle<Wry>) {
     crate::updater::check_in_background(app);
 }
 
-/// `true` when the board window is visible (closing it only hides it).
-pub fn board_visible(app: &AppHandle<Wry>) -> bool {
-    window(app, BOARD_LABEL).is_some_and(|window| window.is_visible().unwrap_or(false))
+/// Whether a board in that window state would get in the way of an automatic
+/// install: shown and not minimized (pure, for tests).
+fn board_in_the_way(visible: bool, minimized: bool) -> bool {
+    visible && !minimized
+}
+
+/// `true` when the board would get in the way of an automatic install: it is
+/// shown and not minimized. Closing the board only hides it; a minimized board
+/// is not on screen either, so neither one blocks the install.
+pub fn board_blocks_install(app: &AppHandle<Wry>) -> bool {
+    window(app, BOARD_LABEL).is_some_and(|window| {
+        board_in_the_way(
+            window.is_visible().unwrap_or(false),
+            window.is_minimized().unwrap_or(false),
+        )
+    })
 }
 
 /// Deuxième lancement : ouverture explicite de la board.
@@ -887,5 +906,13 @@ mod tests {
         assert_eq!(board_layer(true, false, true), BoardLayer::Settle);
         // Hidden or minimised while still topmost: drop the flag as well.
         assert_eq!(board_layer(false, false, true), BoardLayer::Settle);
+    }
+
+    #[test]
+    fn a_hidden_or_minimized_board_does_not_block_an_install() {
+        assert!(board_in_the_way(true, false));
+        assert!(!board_in_the_way(false, false), "board fermée = cachée");
+        assert!(!board_in_the_way(true, true), "board minimisée");
+        assert!(!board_in_the_way(false, true));
     }
 }

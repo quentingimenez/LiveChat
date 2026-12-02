@@ -465,9 +465,12 @@ URLs média restant verbatim. Origine WebView : `http://tauri.localhost` (pas de
    fenêtre `pairing` a été retirée.
 3. `media_board_trigger/stop` sont branchés sur le client WebSocket v2 ;
    `socket_unavailable` signale désormais une guilde/superviseur indisponible.
-4. Updater : actif depuis 3.1.1 (vérification au démarrage puis toutes les 6 h ;
-   installation automatique débrayable par `autoUpdate`, bandeau de board
-   seulement quand elle est désactivée).
+4. Updater : actif depuis 3.1.1 (vérification au démarrage, à chaque
+   ouverture/fermeture de board, puis toutes les 15 min ; échec retenté après
+   60 s avec backoff plafonné à 15 min. Installation automatique zéro clic dès
+   que l'overlay est libre — board fermée ou minimisée, aucun média, aucun
+   envoi — et immédiatement au lancement même board ouverte ; débrayable par
+   `autoUpdate`, bandeau de board seulement quand elle est désactivée).
 5. Tray : en-tête N/M guildes connectées, sans version serveur détaillée.
 6. `serverUrl` non normalisé à l'écriture (parité legacy volontaire).
 7. Autostart : collision potentielle de la valeur `Run` `livechat` avec
@@ -497,9 +500,11 @@ URLs média restant verbatim. Origine WebView : `http://tauri.localhost` (pas de
       changement de config (toggles tray, écran, volume).
 - [ ] CSP élargie `{API_URL}`/`{WS_API_URL}` ; CORS serveur pour
       `http://tauri.localhost`.
-- [x] Updater : clé minisign réelle, `latest.json`, check au démarrage +
-      installation automatique au repos (repli à la fermeture), réglage
-      `autoUpdate` et bandeau de board quand elle est désactivée.
+- [x] Updater : clé minisign réelle, `latest.json`, check au démarrage, à
+      l'ouverture/fermeture de la board puis toutes les 15 min, retry 60 s avec
+      backoff ; installation automatique zéro clic dès que l'overlay est libre,
+      immédiate au lancement (repli à la fermeture), réglage `autoUpdate` et
+      bandeau de board quand elle est désactivée.
 - [ ] Single-instance : `--board`/`--from-autostart` (et `--pairing` en
       compatibilité) et remontée au board.
 - [ ] Coexistence bêta : build `tauri.beta.conf.json` + `LIVECHAT_PRODUCT_NAME`,

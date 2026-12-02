@@ -636,14 +636,18 @@ après les correctifs `AUD-A6-002/003/004/005/008/015` (task-43).
 
 ### 12.5 Updater (actif depuis 3.1.1)
 
-- `updater.rs` vérifie à chaque ouverture de la board (`windows::show_board`),
-  au démarrage puis toutes les 6 h (builds release), télécharge et vérifie la
-  mise à jour en arrière-plan. En release, quand le réglage `autoUpdate` est
-  activé (défaut), il l'installe ensuite tout seul dès que l'overlay est resté
-  libre 60 s (aucun média à l'écran ni en file, aucun envoi en cours, board
-  masquée, aucune pose de zone) ; si l'overlay n'a jamais été libre, il
-  l'installe à la fermeture sans relancer LiveChat, pour qu'elle s'applique au
-  démarrage suivant (voir `docs/rust/overlay-release.md` §6).
+- `updater.rs` vérifie au démarrage, à chaque ouverture **et fermeture** de la
+  board (`windows::show_board`, `windows::install_window_events`), puis toutes
+  les 15 min (builds release), et retente un échec après 60 s avec un backoff
+  exponentiel plafonné à 15 min : au login, le réseau n'est pas encore prêt.
+  Il télécharge et vérifie la mise à jour en arrière-plan. En release, quand le
+  réglage `autoUpdate` est activé (défaut), il l'installe ensuite tout seul dès
+  que l'overlay est libre (aucun média à l'écran ni en file, aucun envoi en
+  cours, board fermée ou minimisée, aucune pose de zone) ; pendant les 5 min qui
+  suivent le lancement, la board ouverte ne bloque pas l'installation, qui
+  s'applique donc tout de suite. Si l'overlay n'est jamais libre, il l'installe
+  à la fermeture sans relancer LiveChat, pour qu'elle s'applique au démarrage
+  suivant (voir `docs/rust/overlay-release.md` §6).
 - `autoUpdate: false` désarme ces deux installations : la vérification et le
   téléchargement restent automatiques, mais la board affiche un bandeau en haut
   de la fenêtre — progression du téléchargement, puis version prête avec

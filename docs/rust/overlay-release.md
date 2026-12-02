@@ -155,18 +155,25 @@ Preuves collectées sur les artefacts de la build du 2026-11-10 :
 - `plugins.updater.endpoints` pointe vers
   `https://github.com/quentingimenez/LiveChat/releases/latest/download/latest.json` :
   la release marquée *Latest* fait foi (bêta : `releases/download/next/latest.json`).
-- `updater.rs` vérifie dès l'ouverture de la board (à chaque ouverture), au
-  démarrage puis toutes les 6 h (ces deux-là en build release seulement ; le
-  bouton « Rechercher une mise à jour » de Paramètres → Mise à jour marche
-  partout). Une version
+- `updater.rs` vérifie au démarrage, à chaque ouverture **et fermeture** de la
+  board, puis toutes les 15 min (la vérification de démarrage et la boucle
+  périodique tournent en build release seulement ; le bouton « Rechercher une
+  mise à jour » de Paramètres → Mise à jour marche partout). Un échec de
+  vérification est retenté après 60 s, avec un backoff exponentiel (60 s,
+  120 s, 240 s, 480 s, puis 15 min) : au login, le réseau n'est pas encore prêt
+  et attendre six heures laissait d'anciennes versions installées. Une version
   plus récente est téléchargée et sa signature vérifiée en arrière-plan, puis
   gardée en mémoire.
 - En build release, l'installation est automatique, sans clic, quand le réglage
   `autoUpdate` est activé (défaut). Dès qu'une version est prête, un superviseur
-  l'installe quand l'overlay est resté libre 60 s : aucun média à l'écran ni en
-  file, aucun envoi en cours, board masquée, aucune pose de zone en cours. Il
-  reprend l'attente dès que l'overlay redevient occupé, et un échec ne boucle
-  pas (la vérification suivante peut retélécharger la mise à jour).
+  (relève toutes les 2 s) l'installe aussitôt que l'overlay est libre : aucun
+  média à l'écran ni en file, aucun envoi en cours, aucune pose de zone en
+  cours, board fermée ou **minimisée**. Pendant les 5 premières minutes qui
+  suivent le lancement de LiveChat, la board ouverte ne bloque pas non plus :
+  la mise à jour trouvée au démarrage s'installe tout de suite et l'app
+  redémarre. Il reprend l'attente dès que l'overlay redevient occupé, et un
+  échec ne boucle pas (la vérification suivante peut retélécharger la mise à
+  jour).
 - `autoUpdate: false` (Paramètres → Mise à jour) désarme le superviseur et
   l'installation à la fermeture ; la vérification et le téléchargement restent
   automatiques. Un bandeau en haut de la board annonce alors le téléchargement,
@@ -182,8 +189,8 @@ Preuves collectées sur les artefacts de la build du 2026-11-10 :
   LiveChat, sauf à la fermeture.
 - Limite Windows : un arrêt ou une déconnexion peut terminer le process sans
   passer par « Quitter » ; le paquet gardé en mémoire est alors perdu, et la
-  mise à jour est retéléchargée puis installée au démarrage suivant (l'overlay
-  doit de nouveau rester libre 60 s).
+  mise à jour est retéléchargée puis installée dès que l'overlay est libre au
+  démarrage suivant.
 - L'état (`idle`, `checking`, `downloading`, `up_to_date`, `ready`, `error`) est
   exposé dans `settings.update` (`overlay://device-settings`).
 

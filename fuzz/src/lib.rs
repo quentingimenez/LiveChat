@@ -153,7 +153,6 @@ mod tests {
         ] {
             media_url(url.as_bytes());
         }
-
     }
 
     /// Every protocol fixture must reserialize to exactly its committed

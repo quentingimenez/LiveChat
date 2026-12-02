@@ -1,3 +1,4 @@
+import { isPlayable, nextWindowRetry, progressiveBaseSec, windowUrl } from '../../../app/core/progressive-window.js';
 /**
  * Box of a picture shown at `scalePercent` of its natural size, kept inside
  * `maxWidth` × `maxHeight` with its aspect ratio. `capped` tells whether the
@@ -28,6 +29,21 @@ function resolveJobId(jobId) {
         return 'unknown-job';
     }
     return jobId;
+}
+// Positive `startCs` carried by the element source, or 0 when it has none.
+// Only a refused window is retried, never a failure of the stream from its
+// start (which the diagnostics keep handling as before).
+function currentWindowStartCs(url) {
+    if (typeof url !== 'string' || url === '') {
+        return 0;
+    }
+    try {
+        const value = Number(new URL(url).searchParams.get('startCs'));
+        return Number.isInteger(value) && value > 0 ? value : 0;
+    }
+    catch {
+        return 0;
+    }
 }
 // Delay before a live reconnects to the server's relay after its stream broke
 // (the relay restarts the platform stream and serves it again).
@@ -123,6 +139,10 @@ export function createOverlayLegacyMediaRenderUtils() {
         if (!mediaPayload) {
             return null;
         }
+        const state = params.state && typeof params.state === 'object' ? params.state : {};
+        // A new media render supersedes the progressive window of the previous
+        // one; a play that renders no media resets it at the next render.
+        state.progressive = null;
         const mediaUrl = params.buildAuthorizedMediaUrl(mediaPayload.url);
         params.setActiveObjectUrl(null);
         const element = params.createMediaElement(mediaPayload.kind);
@@ -181,10 +201,22 @@ export function createOverlayLegacyMediaRenderUtils() {
         const playableElement = element;
         params.setActivePlayableElement(playableElement);
         if (!isLive) {
-            params.applyMediaStartOffset(playableElement, params.resolveStartOffsetSec(mediaPayload));
+            const progressiveBase = progressiveBaseSec(mediaPayload);
+            if (progressiveBase === null) {
+                params.applyMediaStartOffset(playableElement, params.resolveStartOffsetSec(mediaPayload));
+            }
+            else {
+                // The stream already begins at that position: seeking again
+                // with the legacy offset would skip a second time inside it.
+                state.progressive = {
+                    url: mediaPayload.url,
+                    baseSec: progressiveBase,
+                    attempt: 0,
+                    targetSec: progressiveBase
+                };
+            }
         }
         const requestGuildPause = typeof params.requestGuildPause === 'function' ? params.requestGuildPause : null;
-        const state = params.state && typeof params.state === 'object' ? params.state : {};
         playableElement.addEventListener('playing', () => {
             params.resumeCountdown();
             params.setPlaybackState('playing');
@@ -221,6 +253,93 @@ export function createOverlayLegacyMediaRenderUtils() {
             if (requestGuildPause) {
                 requestGuildPause(true);
             }
+        });
+        // A window can be refused for a while (HTTP 503, no free encoder). The
+        // same window is retried a few times, then the stream falls back to its
+        // start and seeks back once enough is buffered. This is not a media
+        // failure: diagnostics keep logging, and the overlay keeps the play.
+        const schedule = typeof params.setTimeout === 'function' ? params.setTimeout : setTimeout;
+        const playAfterWindowReload = () => {
+            if (state.guildPaused === true) {
+                return;
+            }
+            Promise.resolve(playableElement.play()).catch((error) => {
+                params.logAutoplayError('Progressive window play failed:', error);
+            });
+        };
+        playableElement.addEventListener('error', () => {
+            if (!state.progressive || state.progressive.fallback === true || state.progressive.retryTimer != null) {
+                return;
+            }
+            if (state.activePlayableElement !== playableElement) {
+                return;
+            }
+            const currentSrc = typeof playableElement.currentSrc === 'string' && playableElement.currentSrc !== ''
+                ? playableElement.currentSrc
+                : playableElement.src;
+            const windowStartCs = currentWindowStartCs(currentSrc);
+            const windowBaseCs = Math.round(Number(state.progressive.baseSec) * 100);
+            // A failure of the stream from its start (no `startCs`) keeps the
+            // existing diagnostics path; an error left over from another window
+            // does not count against the current one.
+            if (windowStartCs <= 0 || windowStartCs !== windowBaseCs) {
+                return;
+            }
+            state.progressive.attempt += 1;
+            const delay = nextWindowRetry(state.progressive.attempt);
+            if (delay !== null) {
+                const retryTimer = schedule(() => {
+                    if (state.progressive?.retryTimer !== retryTimer || state.activePlayableElement !== playableElement) {
+                        return;
+                    }
+                    state.progressive.retryTimer = null;
+                    try {
+                        if (typeof playableElement.load === 'function') {
+                            playableElement.load();
+                        }
+                    }
+                    catch (error) {
+                        params.logAutoplayError('Progressive window reload failed:', error);
+                        return;
+                    }
+                    playAfterWindowReload();
+                }, delay);
+                state.progressive.retryTimer = retryTimer;
+                return;
+            }
+            // Every retry was refused (a server without an encoder refuses
+            // every video window): play the stream from its start.
+            const wantedTargetSec = state.progressive.targetSec;
+            state.progressive.attempt = 0;
+            state.progressive.baseSec = 0;
+            state.progressive.fallback = true;
+            state.progressive.retryTimer = null;
+            playableElement.addEventListener('canplay', () => {
+                if (!state.progressive || state.activePlayableElement !== playableElement) {
+                    return;
+                }
+                if (Number.isFinite(wantedTargetSec) && isPlayable(playableElement, wantedTargetSec, 0)) {
+                    try {
+                        playableElement.currentTime = wantedTargetSec;
+                    }
+                    catch (error) {
+                        params.logAutoplayError('Progressive fallback seek failed:', error);
+                    }
+                    return;
+                }
+                console.warn('progressive window unavailable: playing from the start');
+            }, { once: true });
+            try {
+                playableElement.src = windowUrl(state.progressive.url, 0);
+                if (typeof playableElement.load === 'function') {
+                    playableElement.load();
+                }
+            }
+            catch (error) {
+                params.logAutoplayError('Progressive fallback failed:', error);
+                return;
+            }
+            playAfterWindowReload();
         });
         const startPaused = params.payload?.paused === true || state.guildPaused === true;
         if (startPaused) {

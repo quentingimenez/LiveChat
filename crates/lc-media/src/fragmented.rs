@@ -19,8 +19,8 @@ use crate::growing::{GrowingFile, GrowingWriter};
 use crate::loudness_live::feed;
 use crate::probe::ProbeInfo;
 use crate::transcode::{
-    nvenc_quality_args, push_audio_level, resolve_video_encoder, video_stream_is_normalized,
-    AudioLevel, AUDIO_BITRATE, NVENC_ENCODER,
+    nvenc_decode_args, nvenc_quality_args, push_audio_level, resolve_video_encoder, scale_filter,
+    video_stream_is_normalized, AudioLevel, AUDIO_BITRATE, NVENC_ENCODER,
 };
 
 /// MP3 bytes after which the output is considered started.
@@ -80,6 +80,10 @@ pub enum VideoTreatment {
         encoder: String,
         /// Encoder preset.
         preset: String,
+        /// Video filter (height cap, even dimensions).
+        scale: Option<String>,
+        /// Codec of the source video, for the GPU decoder choice.
+        source_codec: Option<String>,
     },
     /// Audio-only source: the output is an MP3.
     NoVideo,
@@ -110,7 +114,12 @@ pub fn plan_video_treatment(
         VideoTreatment::Copy
     } else {
         let (encoder, preset) = resolve_video_encoder(&config.video, nvenc_available);
-        VideoTreatment::Encode { encoder, preset }
+        VideoTreatment::Encode {
+            encoder,
+            preset,
+            scale: scale_filter(Some(probed), config.video.max_height),
+            source_codec: probed.video_codec.clone(),
+        }
     }
 }
 
@@ -125,7 +134,20 @@ pub fn build_fragmented_args(job: &FragmentedJob) -> Vec<String> {
         .to_vec();
     let seek = (job.start_cs > 0).then(|| format!("{:.2}", job.start_cs as f64 / 100.0));
     let seek_before_inputs = job.inputs.stdin().is_none();
-    let input = |args: &mut Vec<String>, feed: Option<&InputFeed>, path: Option<&PathBuf>| {
+    // With NVENC the GPU decodes too: those options belong to the video input only.
+    let decode = match &job.video {
+        VideoTreatment::Encode {
+            encoder,
+            source_codec,
+            ..
+        } if encoder == NVENC_ENCODER => nvenc_decode_args(source_codec.as_deref()),
+        _ => Vec::new(),
+    };
+    let input = |args: &mut Vec<String>,
+                 feed: Option<&InputFeed>,
+                 path: Option<&PathBuf>,
+                 decode: &[String]| {
+        args.extend_from_slice(decode);
         if seek_before_inputs {
             if let Some(seek) = &seek {
                 args.extend(["-ss".to_string(), seek.clone()]);
@@ -139,12 +161,12 @@ pub fn build_fragmented_args(job: &FragmentedJob) -> Vec<String> {
     };
     let audio_map = match &job.inputs {
         OutputInputs::Single { from } => {
-            input(&mut args, Some(from), None);
+            input(&mut args, Some(from), None, &decode);
             "0:a:0?"
         }
         OutputInputs::Split { video, audio } => {
-            input(&mut args, Some(video), None);
-            input(&mut args, None, Some(audio));
+            input(&mut args, Some(video), None, &decode);
+            input(&mut args, None, Some(audio), &[]);
             "1:a:0"
         }
     };
@@ -165,20 +187,20 @@ pub fn build_fragmented_args(job: &FragmentedJob) -> Vec<String> {
     }
     match &job.video {
         VideoTreatment::Copy => to_args(&mut args, &["-c:v", "copy"]),
-        VideoTreatment::Encode { encoder, preset } => {
+        VideoTreatment::Encode {
+            encoder,
+            preset,
+            scale,
+            ..
+        } => {
             to_args(&mut args, &["-c:v", encoder, "-preset", preset]);
             if encoder == NVENC_ENCODER {
                 args.extend(nvenc_quality_args());
             }
-            to_args(
-                &mut args,
-                &[
-                    "-pix_fmt",
-                    "yuv420p",
-                    "-vf",
-                    "scale=trunc(iw/2)*2:trunc(ih/2)*2",
-                ],
-            );
+            to_args(&mut args, &["-pix_fmt", "yuv420p"]);
+            if let Some(scale) = scale {
+                to_args(&mut args, &["-vf", scale]);
+            }
         }
         VideoTreatment::NoVideo => {}
     }
@@ -348,6 +370,13 @@ impl FragmentedOutput {
                 None => Ok(()),
             };
             let error = match (outcome, input_state) {
+                // A video output that ended without any fragment is not a media
+                // file: `first_fragment` reports it, so the output must fail too.
+                (Outcome::Exited { success: true, .. }, Ok(()))
+                    if !mp3 && fragment_tx.borrow().is_none() =>
+                {
+                    Some(failure("ffmpeg n'a produit aucun fragment"))
+                }
                 (Outcome::Exited { success: true, .. }, Ok(())) => None,
                 (Outcome::Exited { success: true, .. }, Err(error)) => Some(error),
                 (Outcome::Exited { tail, .. }, _) => {
@@ -572,9 +601,9 @@ mod tests {
 
     #[test]
     fn stdin_seek_goes_after_the_input() {
+        let dir = tempfile::tempdir().unwrap();
         let (_writer, growing) =
-            crate::growing::growing_file(tempfile::tempdir().unwrap().keep().join("spool.mp4"))
-                .unwrap();
+            crate::growing::growing_file(dir.path().join("spool.mp4")).unwrap();
         let args = build_fragmented_args(&job(
             OutputInputs::Single {
                 from: InputFeed::Stdin(growing),
@@ -592,9 +621,9 @@ mod tests {
 
     #[test]
     fn a_stdin_video_with_a_file_audio_seeks_after_both_inputs() {
+        let dir = tempfile::tempdir().unwrap();
         let (_writer, growing) =
-            crate::growing::growing_file(tempfile::tempdir().unwrap().keep().join("spool.mp4"))
-                .unwrap();
+            crate::growing::growing_file(dir.path().join("spool.mp4")).unwrap();
         let args = build_fragmented_args(&job(
             OutputInputs::Split {
                 video: InputFeed::Stdin(growing),
@@ -898,5 +927,78 @@ mod tests {
         let error = result.expect_err("no fragment");
         assert!(error.to_string().contains("ffmpeg"), "{error}");
         assert!(out_file.wait_finished().await.is_err());
+    }
+
+    fn probed(height: u32, codec: &str) -> ProbeInfo {
+        ProbeInfo {
+            duration_sec: Some(10.0),
+            width: Some(height * 9 / 16),
+            height: Some(height),
+            format_name: Some("mov,mp4".into()),
+            video_codec: Some(codec.into()),
+            audio_codec: Some("aac".into()),
+            pixel_format: Some("yuv420p".into()),
+            has_video: true,
+            has_audio: true,
+            cover: None,
+        }
+    }
+
+    fn encode_args(probed: &ProbeInfo, nvenc: bool, inputs: OutputInputs) -> Vec<String> {
+        let config = MediaConfig::default();
+        let video = plan_video_treatment(probed, &config, nvenc);
+        assert!(matches!(video, VideoTreatment::Encode { .. }), "{video:?}");
+        build_fragmented_args(&job(inputs, 0, video))
+    }
+
+    fn file_input() -> OutputInputs {
+        OutputInputs::Single {
+            from: InputFeed::File(PathBuf::from("in.mp4")),
+        }
+    }
+
+    #[test]
+    fn a_source_above_the_limit_is_scaled_to_the_maximum_height() {
+        let max = MediaConfig::default().video.max_height;
+        let args = encode_args(&probed(max + 360, "h264"), false, file_input());
+        let filter = &args[position(&args, "-vf") + 1];
+        assert!(filter.starts_with(&format!("scale=-2:{max}")), "{filter}");
+    }
+
+    #[test]
+    fn a_source_within_the_limit_keeps_the_even_dimension_scale() {
+        let args = encode_args(&probed(720, "hevc"), false, file_input());
+        assert!(
+            window(&args, &["-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2"]),
+            "{args:?}"
+        );
+        assert!(window(&args, &["-pix_fmt", "yuv420p"]));
+    }
+
+    #[test]
+    fn nvenc_decodes_on_the_gpu_for_the_video_input_only() {
+        let args = encode_args(
+            &probed(720, "hevc"),
+            true,
+            OutputInputs::Split {
+                video: InputFeed::File(PathBuf::from("v.mp4")),
+                audio: PathBuf::from("a.m4a"),
+            },
+        );
+        assert!(window(&args, &["-c:v", "h264_nvenc"]), "{args:?}");
+        let hwaccel = position(&args, "-hwaccel");
+        assert!(hwaccel < position(&args, "v.mp4"), "{args:?}");
+        assert!(position(&args, "v.mp4") < position(&args, "a.m4a"));
+        assert_eq!(args.iter().filter(|arg| *arg == "-hwaccel").count(), 1);
+        assert!(
+            window(&args, &["-hwaccel", "cuda", "-i", "v.mp4"]),
+            "{args:?}"
+        );
+    }
+
+    #[test]
+    fn software_encoding_adds_no_gpu_decoder() {
+        let args = encode_args(&probed(720, "hevc"), false, file_input());
+        assert!(!args.iter().any(|arg| arg == "-hwaccel"));
     }
 }

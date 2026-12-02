@@ -19,9 +19,9 @@ use lc_domain::{
 };
 use lc_media::config::MediaConfig;
 use lc_media::error::{MediaError, MediaErrorCode, MediaResult};
+use lc_media::progressive_head::ProgressiveHead;
 use lc_media::resolve::ResolvedMedia;
 use lc_media::source::MediaSource;
-use lc_media::stream::ProgressiveHead;
 use lc_protocol::{BoardChange, ServerMessage};
 use serde_json::{json, Value};
 use tempfile::TempDir;

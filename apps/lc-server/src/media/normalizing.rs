@@ -29,7 +29,7 @@ use lc_media::loudness_live::{
     decide_gain, GainDecision, GainPolicy, LoudnessMeter, LoudnessProgress,
 };
 use lc_media::probe::{probe, ProbeInfo};
-use lc_media::stream::ProgressiveHead;
+use lc_media::progressive_head::ProgressiveHead;
 use lc_media::transcode::{has_nvenc, AudioLevel, AUDIO_MIME, NVENC_ENCODER, VIDEO_MIME};
 use tokio::sync::{watch, OnceCell, OwnedSemaphorePermit, Semaphore};
 

@@ -596,8 +596,8 @@ pub(super) enum FinalizeRoute {
 /// Chooses the end of a stream from what its source exposes.
 ///
 /// Only a source that knows both how its level was decided and which files to
-/// finalize takes the no-re-normalization path; a test fake or the legacy raw
-/// stream takes the full ingestion.
+/// finalize takes the no-re-normalization path; a test fake without those
+/// inputs takes the full ingestion.
 pub(super) fn finalize_route(source: &dyn ProgressiveSource) -> FinalizeRoute {
     match (source.finalize_inputs(), source.outcome()) {
         (Some(inputs), Some(outcome)) => FinalizeRoute::Normalized { inputs, outcome },
@@ -605,25 +605,26 @@ pub(super) fn finalize_route(source: &dyn ProgressiveSource) -> FinalizeRoute {
     }
 }
 
-/// Termine un flux progressif hors de la requête d'ajout.
+/// Finishes a progressive stream outside the add request.
 ///
-/// La normalisation complète du média (loudnorm comprise) prend le relais
-/// pendant que l'overlay lit déjà : à la fin l'asset passe `READY`, chaque item
-/// qui attendait ce flux reçoit `board.changed updated` (vignette et cache) ;
-/// en cas d'échec l'asset passe `FAILED` et les items sont retirés pour ne pas
-/// laisser une carte morte.
+/// The normalized output is finalized into the cache without a second
+/// normalization: a `faststart` remux for an exact level, or the audio
+/// re-rendered at the exact level measured over the whole track for an
+/// estimated one. Once finalized the asset becomes `READY`, every item waiting
+/// on this stream receives `board.changed updated` (cover and cache); on
+/// failure the asset becomes `FAILED` and the items are removed so no dead card
+/// remains.
 ///
-/// Un flux déjà normalisé (source
-/// [`NormalizingSource`](crate::media::normalizing::NormalizingSource)) ne
-/// repasse pas dans le pipeline complet : ses fichiers sont finalisés tels
-/// quels par [`MediaService::finalize_progressive`]. Une source sans entrées de
-/// finalisation (faux de test, flux brut historique) garde l'ancienne
-/// normalisation du spool.
+/// A normalized stream (source
+/// [`NormalizingSource`](crate::media::normalizing::NormalizingSource)) is not
+/// run through the full pipeline again: [`MediaService::finalize_progressive`]
+/// stores its files as they are. A source that exposes no finalization inputs
+/// (a test fake) keeps the full spool normalization through
+/// [`MediaService::finish_progressive`].
 ///
-/// Le flux reste dans le registre pendant la finalisation *et* après elle :
-/// la route média continue de servir exactement les mêmes octets du spool tant
-/// qu'un lecteur le tient, puis attend le délai d'inactivité avant de retirer
-/// l'entrée (voir
+/// The stream stays in the registry during and after finalization: the media
+/// route keeps serving exactly the same spool bytes while a reader holds it,
+/// then waits for the idle delay before removing the entry (see
 /// [`retire_when_idle`](crate::media::progressive::ProgressiveRegistry::retire_when_idle)).
 fn spawn_progressive_finish(state: AppState, asset_id: MediaAssetId) {
     tokio::spawn(async move {

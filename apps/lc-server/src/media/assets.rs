@@ -369,7 +369,7 @@ pub async fn mark_live(
 }
 
 /// Reporte sur la ligne `PROCESSING` les métadonnées de l'en-tête d'un flux
-/// progressif ([`lc_media::stream::ProgressiveHead`]).
+/// progressif ([`lc_media::progressive_head::ProgressiveHead`]).
 ///
 /// La durée vient de `mvhd` : sans elle le job de lecture prendrait la durée
 /// par défaut de la guilde, et l'overlay afficherait une barre fausse pendant
@@ -379,7 +379,7 @@ pub async fn mark_live(
 pub async fn update_progressive_metadata(
     db: &Db,
     asset_id: MediaAssetId,
-    head: &lc_media::stream::ProgressiveHead,
+    head: &lc_media::progressive_head::ProgressiveHead,
     now: UtcDateTime,
 ) -> MediaServiceResult<()> {
     let duration_cs = head.duration_cs.filter(|value| *value > 0);

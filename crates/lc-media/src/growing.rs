@@ -367,38 +367,6 @@ impl GrowingFile {
         }
         Ok(bytes)
     }
-
-    /// Builds an already fed file without a writer, for offline tests.
-    #[cfg(test)]
-    pub(crate) fn from_test_parts(
-        path: PathBuf,
-        received: u64,
-        finished: bool,
-        failure: Option<MediaError>,
-    ) -> Self {
-        let shared = Shared::new(path, received, finished);
-        shared
-            .completed
-            .store(finished && failure.is_none(), Ordering::Release);
-        if let Some(error) = failure {
-            let _set = shared.failure.set(error);
-        }
-        Self {
-            shared: Arc::new(shared),
-        }
-    }
-
-    /// Publishes a state by hand, for tests.
-    #[cfg(test)]
-    pub(crate) fn publish_for_test(&self, received: u64, finished: bool) {
-        self.shared.state.send_replace(State { received, finished });
-    }
-
-    /// Marks the file as completed by hand, for tests.
-    #[cfg(test)]
-    pub(crate) fn mark_completed_for_test(&self) {
-        self.shared.completed.store(true, Ordering::Release);
-    }
 }
 
 /// Boxed window read in flight.

@@ -87,20 +87,6 @@ pub fn media_url(data: &[u8]) {
     );
 }
 
-/// Feeds arbitrary bytes to the progressive MP4 header parser and asserts
-/// that it never panics and that a reported duration is never negative.
-pub fn mp4_head(data: &[u8]) {
-    let Ok(Some(info)) = lc_media::stream::parse_head(data) else {
-        return;
-    };
-    if let Some(duration_cs) = info.duration_cs {
-        assert!(
-            duration_cs >= 0,
-            "parse_head reported a negative duration ({duration_cs}); input: {data:?}"
-        );
-    }
-}
-
 /// Parses untrusted third-party HTML/JSON with byte indices; a panic on a
 /// char boundary is the bug class this target looks for, so every result is
 /// deliberately ignored.
@@ -128,7 +114,7 @@ mod tests {
 
     use lc_protocol::{ClientMessage, Envelope, ServerMessage};
 
-    use super::{html_parsers, media_url, mp4_head, protocol_frame};
+    use super::{html_parsers, media_url, protocol_frame};
 
     fn read_seed_dir(dir: &str) -> Vec<std::path::PathBuf> {
         let mut entries: Vec<_> = std::fs::read_dir(dir)
@@ -157,7 +143,6 @@ mod tests {
         for path in read_seed_dir(media_dir) {
             let bytes = std::fs::read(&path).unwrap();
             html_parsers(&bytes);
-            mp4_head(&bytes);
         }
 
         for url in [
@@ -169,23 +154,6 @@ mod tests {
             media_url(url.as_bytes());
         }
 
-        // A minimal valid direct MP4 header exercises the complete-header
-        // path, not only the parser's early returns.
-        let mut mvhd_payload = vec![0u8; 20];
-        mvhd_payload[12..16].copy_from_slice(&600u32.to_be_bytes());
-        mvhd_payload[16..20].copy_from_slice(&1200u32.to_be_bytes());
-        let mut mp4_header = Vec::new();
-        mp4_header.extend_from_slice(&20u32.to_be_bytes());
-        mp4_header.extend_from_slice(b"ftyp");
-        mp4_header.extend_from_slice(b"isom\0\0\0\0isom");
-        mp4_header.extend_from_slice(&36u32.to_be_bytes());
-        mp4_header.extend_from_slice(b"moov");
-        mp4_header.extend_from_slice(&28u32.to_be_bytes());
-        mp4_header.extend_from_slice(b"mvhd");
-        mp4_header.extend_from_slice(&mvhd_payload);
-        for input in [b"".as_slice(), b"not an mp4".as_slice(), mp4_header.as_slice()] {
-            mp4_head(input);
-        }
     }
 
     /// Every protocol fixture must reserialize to exactly its committed

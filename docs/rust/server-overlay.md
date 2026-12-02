@@ -518,13 +518,16 @@ Corps legacy : `{"url": "…", "title"?: "…", "message"?: "…", "forceRefresh
    (+ message lisible, ex. quota `BOARD_STORAGE_LIMIT_REACHED`),
    `unsupported_media` (upload), `internal_error` (base/pipeline indisponible).
 
-**Création anticipée (flux progressif)** : si `url` est une URL HTTP directe
-dont le MP4 commence par `ftyp`+`moov` (`lc_media::stream::open`), l'item est
-créé **avant** la fin du téléchargement : l'asset passe `PROCESSING`, sa durée
-`mvhd` est renseignée, la tâche de fond normalise le spool puis le met `READY`
+**Création anticipée (flux progressif normalisé)** : dès qu'une source est
+planifiable par `lc_media::acquire::plan_acquisition`, le serveur ouvre un
+`NormalizingSource` et crée l'item **avant** la fin du téléchargement : l'asset
+passe `PROCESSING`, sa durée `mvhd` est renseignée, l'overlay lit la sortie
+fragmentée normalisée pendant que la source arrive, puis
+`finalize_progressive` range le fichier `READY` sans seconde normalisation
 (`board.changed updated`). Les étapes 4-6 ci-dessus restent la voie des sources
-non progressives (moov en fin, HTML, YouTube). Une source refusée par le flux
-retombe silencieusement sur l'ingestion complète.
+que le plan d'acquisition refuse (musique TikTok, carrousel photo, manifeste
+HLS, source inconnue). Une source refusée par le flux retombe silencieusement
+sur l'ingestion complète.
 
 Le résultat reste consultable une heure via §7.2.1 même si aucun socket n'était
 connecté au moment de la fin.
@@ -940,7 +943,7 @@ Flux progressifs (ajoutés avec le streaming des play-once et des ajouts board) 
 | Test | Couverture |
 |------|------------|
 | `apps/lc-server/src/media/progressive_tests.rs` (4) | `is_active`/`source`/`duration_cs`, `take` une seule fois, `close` coupe la source, asset inconnu |
-| `crates/lc-media/src/stream.rs` (17) | en-tête MP4 synthétique (ftyp/moov/mdat, mvhd v0-v1), refus moov après mdat, spool, `read_at`/`finish`/`abort` |
+| `crates/lc-media/src/{acquire,fragmented,finalize}.rs` | acquisition planifiée, sortie fragmentée lisible avant la fin, finalisation `faststart` ou niveau exact mesuré |
 | `apps/lc-overlay/dev/tests/board-processing.test.mjs` (3) | bandeau « En cours… », lecture toujours possible, disparition après `updated` |
 | `apps/lc-server/src/ws/session.rs` (1) | garde `media_not_ready` : un média `PROCESSING` n'est déclenchable qu'avec un flux progressif actif |
 

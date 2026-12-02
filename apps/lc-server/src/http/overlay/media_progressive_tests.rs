@@ -25,7 +25,7 @@ use lc_domain::{
     OverlayClient, OverlayClientId, OverlaySessionMode, PlaybackJob, PlaybackJobId,
 };
 use lc_media::error::{MediaError, MediaErrorCode, MediaResult};
-use lc_media::stream::ProgressiveHead;
+use lc_media::progressive_head::ProgressiveHead;
 use lc_media::transcode::AudioLevel;
 use serde_json::Value;
 use tempfile::TempDir;

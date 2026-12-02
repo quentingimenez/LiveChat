@@ -1006,7 +1006,7 @@ mod tests {
     use async_trait::async_trait;
     use lc_domain::{MediaAssetId, MediaKind, MediaStatus};
     use lc_media::error::MediaResult;
-    use lc_media::stream::ProgressiveHead;
+    use lc_media::progressive_head::ProgressiveHead;
     use time::macros::utc_datetime;
 
     use super::*;

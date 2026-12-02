@@ -1,21 +1,23 @@
-//! Flux progressifs : tout lien pris en charge est lu en flux, normalisé au fil
-//! de l'eau.
+//! Progressive streams: every supported link is read while it is downloaded
+//! and normalized on the fly.
 //!
-//! Le registre garde, par asset, la source en cours de flux et les métadonnées
-//! lues dans son en-tête. C'est ce qui permet de créer le job de lecture — donc
-//! d'envoyer la trame `play` à l'overlay — dès que le serveur a de quoi démarrer
-//! le média, et de servir les octets déjà reçus au fil de l'eau. La source est
-//! acquise puis normalisée en direct ([`NormalizingSource`]) : l'overlay lit sa
-//! sortie normalisée dès le premier fragment, sans attendre la fin du
-//! téléchargement. La normalisation complète suit ensuite en tâche détachée
-//! ([`MediaService::finish_progressive`]), pour que le média finisse `READY`
-//! dans le cache et redevienne un média ordinaire.
+//! For each asset the registry keeps the source being streamed and the
+//! metadata read from its header. That lets the server create the playback job
+//! — and send the `play` frame to the overlay — as soon as it can start the
+//! media, then serve the bytes already received. The source is acquired and
+//! normalized live ([`NormalizingSource`]): the overlay reads its normalized
+//! output from the first fragment without waiting for the download to finish.
+//! Once the stream ends, the output is finalized into the cache without a
+//! second normalization ([`MediaService::finalize_progressive`]): a `faststart`
+//! remux for an exact level, or audio re-rendered at the measured level for an
+//! estimated one. [`MediaService::finish_progressive`] remains only for a
+//! source that exposes no finalize inputs.
 //!
-//! Tous les liens dont l'acquisition est planifiable sont pris en charge
-//! (YouTube en deux pistes, TikTok, X, fichier direct, page connue de
-//! `yt-dlp`). Une source que [`lc_media::acquire::plan_acquisition`] refuse
-//! (musique TikTok, carrousel photo, manifeste HLS, source inconnue) fait
-//! échouer `start` : l'ingestion classique reprend son cours.
+//! Every link whose acquisition is plannable is supported (YouTube with two
+//! tracks, TikTok, X, direct files, known `yt-dlp` pages). A source that
+//! [`lc_media::acquire::plan_acquisition`] refuses (TikTok music, photo
+//! carousel, HLS manifest, unknown source) makes `start` fail: the classic
+//! ingestion resumes.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -28,9 +30,9 @@ use lc_media::acquire::plan_acquisition;
 use lc_media::config::MediaConfig;
 use lc_media::error::{MediaError, MediaErrorCode, MediaResult};
 use lc_media::loudness_live::GainPolicy;
+use lc_media::progressive_head::ProgressiveHead;
 use lc_media::resolve::ResolvedMedia;
 use lc_media::source::MediaSource;
-use lc_media::stream::{ProgressiveHead, ProgressiveStream};
 use time::UtcDateTime;
 use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
@@ -117,37 +119,6 @@ pub trait ProgressiveSource: Send + Sync {
     /// Paths needed to finalize the stream into the cache.
     fn finalize_inputs(&self) -> Option<FinalizeInputs> {
         None
-    }
-}
-
-#[async_trait]
-impl ProgressiveSource for ProgressiveStream {
-    fn head(&self) -> &ProgressiveHead {
-        ProgressiveStream::head(self)
-    }
-
-    fn spool_path(&self) -> &Path {
-        ProgressiveStream::spool_path(self)
-    }
-
-    fn received_bytes(&self) -> u64 {
-        ProgressiveStream::received_bytes(self)
-    }
-
-    fn is_finished(&self) -> bool {
-        ProgressiveStream::is_finished(self)
-    }
-
-    async fn read_at(&self, offset: u64, max: usize) -> MediaResult<Vec<u8>> {
-        ProgressiveStream::read_at(self, offset, max).await
-    }
-
-    async fn finish(&self) -> MediaResult<u64> {
-        ProgressiveStream::finish(self).await
-    }
-
-    fn abort(&self) {
-        ProgressiveStream::abort(self);
     }
 }
 
@@ -843,8 +814,8 @@ mod tests {
     use async_trait::async_trait;
     use lc_db::{Db, DbConfig};
     use lc_domain::SystemClock;
+    use lc_media::progressive_head::ProgressiveHead;
     use lc_media::resolve::ResolvedMedia;
-    use lc_media::stream::ProgressiveHead;
     use tempfile::TempDir;
     use time::macros::utc_datetime;
 

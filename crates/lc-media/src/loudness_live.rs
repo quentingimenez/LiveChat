@@ -297,15 +297,36 @@ async fn run_meter(
     stderr: tokio::process::ChildStderr,
     progress: &watch::Sender<LoudnessProgress>,
 ) -> Option<Option<Loudness>> {
-    let mut lines = BufReader::new(stderr).lines();
+    let summary = read_log(BufReader::new(stderr), progress).await;
+    let status = child.wait().await.ok()?;
+    status.success().then(|| parse_loudness(&summary))
+}
+
+/// Drains ffmpeg's log to its end, publishing each frame line.
+///
+/// Returns the text from the final `Summary:` on. Bytes that are not UTF-8
+/// (the verbose log echoes the source's tags) are replaced, never fatal: the
+/// pipe must keep being read or ffmpeg blocks on its own stderr.
+async fn read_log<R: tokio::io::AsyncBufRead + Unpin>(
+    mut log: R,
+    progress: &watch::Sender<LoudnessProgress>,
+) -> String {
     let mut summary = String::new();
     let mut in_summary = false;
-    while let Ok(Some(line)) = lines.next_line().await {
+    let mut raw = Vec::new();
+    loop {
+        raw.clear();
+        match log.read_until(b'\n', &mut raw).await {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let line = String::from_utf8_lossy(&raw);
+        let line = line.trim_end_matches(['\r', '\n']);
         if in_summary || line.contains("Summary:") {
             in_summary = true;
-            summary.push_str(&line);
+            summary.push_str(line);
             summary.push('\n');
-        } else if let Some(reading) = parse_frame_line(&line) {
+        } else if let Some(reading) = parse_frame_line(line) {
             progress.send_modify(|state| {
                 state.measured_sec = reading.t_sec;
                 state.integrated_lufs = Some(reading.integrated_lufs);
@@ -313,8 +334,7 @@ async fn run_meter(
             });
         }
     }
-    let status = child.wait().await.ok()?;
-    status.success().then(|| parse_loudness(&summary))
+    summary
 }
 
 #[cfg(test)]
@@ -669,5 +689,23 @@ mod tests {
         .await
         .expect("measurement ends");
         assert!(last.failed && !last.complete, "{last:?}");
+    }
+
+    #[tokio::test]
+    async fn invalid_utf8_in_the_log_does_not_stop_the_reading() {
+        let mut log = b"  title: caf\xE9 \xFF\xFE\n".to_vec();
+        log.extend_from_slice(LINE.as_bytes());
+        log.extend_from_slice(b"\n");
+        let (tx, rx) = watch::channel(LoudnessProgress {
+            measured_sec: 0.0,
+            integrated_lufs: None,
+            sample_peak_dbfs: None,
+            complete: false,
+            failed: false,
+        });
+        read_log(BufReader::new(log.as_slice()), &tx).await;
+        let state = *rx.borrow();
+        assert_eq!(state.measured_sec, 12.3);
+        assert_eq!(state.integrated_lufs, Some(-18.9));
     }
 }

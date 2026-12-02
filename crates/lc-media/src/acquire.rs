@@ -15,9 +15,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use lc_domain::MediaKind;
-use reqwest::header::CONTENT_LENGTH;
-use tokio::io::AsyncReadExt;
+use reqwest::header::{CONTENT_LENGTH, CONTENT_TYPE};
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, ChildStderr, ChildStdout, Command};
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 
 use crate::config::MediaConfig;
 use crate::download::{add_source_cookie_args, ytdlp_common_args, YtdlpOptions};
@@ -41,6 +43,9 @@ const STDERR_TAIL_LINES: usize = 8;
 
 /// Longueur maximale d'une ligne de `stderr` conservée en mémoire.
 const STDERR_LINE_MAX_BYTES: usize = 8 * 1024;
+
+/// Délai accordé aux lecteurs de sortie après l'arrêt du processus.
+const READER_GRACE: Duration = Duration::from_secs(5);
 
 /// Compteur des acquisitions : chaque acquisition a ses propres spools.
 static ACQUISITION_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -155,6 +160,13 @@ pub async fn plan_acquisition(
             url: source.canonical_url.clone(),
         }),
         SourceKind::TikTok => {
+            // A music page has no video stream: reject it before the page
+            // fetch, which would otherwise run for nothing.
+            if is_tiktok_music_url(&source.canonical_url) {
+                return Err(unsupported(
+                    "les pages musique TikTok ne sont pas lues en flux progressif",
+                ));
+            }
             if matches!(
                 tiktok_post_kind(&source.canonical_url),
                 Some(TikTokPostKind::Photo)
@@ -182,27 +194,30 @@ pub async fn plan_acquisition(
             }
         }
         SourceKind::DirectMedia => {
-            if kind_from_url(&source.canonical_url) == Some(MediaKind::Image) {
-                return Err(unsupported(
-                    "les images ne sont pas lues en flux progressif",
-                ));
-            }
-            Ok(AcquirePlan::Http {
-                url: source.canonical_url.clone(),
-                headers: Vec::new(),
-            })
-        }
-        SourceKind::Unknown => {
+            // A page host known to yt-dlp is a page, not a media URL: spooling
+            // its HTML as if it were the video would poison the file.
             if web::allows_ytdlp_fallback(&source.canonical_url) {
-                Ok(AcquirePlan::YtdlpSingle {
+                return Ok(AcquirePlan::YtdlpSingle {
                     url: source.canonical_url.clone(),
+                });
+            }
+            let kind = kind_from_url(&source.canonical_url);
+            if matches!(kind, Some(MediaKind::Video | MediaKind::Audio))
+                && !url_path_ends_with_m3u8(&source.canonical_url)
+            {
+                Ok(AcquirePlan::Http {
+                    url: source.canonical_url.clone(),
+                    headers: Vec::new(),
                 })
             } else {
                 Err(unsupported(
-                    "cette source n'est pas prise en charge en flux progressif",
+                    "cette source n'est pas un fichier lisible en flux progressif",
                 ))
             }
         }
+        SourceKind::Unknown => Err(unsupported(
+            "cette source n'est pas prise en charge en flux progressif",
+        )),
         SourceKind::Tenor | SourceKind::LocalFile | SourceKind::Gtts => Err(unsupported(
             "cette source n'est pas prise en charge en flux progressif",
         )),
@@ -253,6 +268,20 @@ pub async fn start_acquisition(
             if !status.is_success() {
                 return Err(http::request_error_for_status(status.as_u16(), &url));
             }
+            let content_type = response
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .to_owned();
+            if !http_content_type_is_media(&content_type) {
+                return Err(MediaError::new(
+                    MediaErrorCode::UnsupportedSource,
+                    format!(
+                        "la source a répondu un contenu qui n'est pas un média (content-type « {content_type} »)"
+                    ),
+                ));
+            }
             if let Some(declared) = declared_content_length(response.headers()) {
                 if declared > config.download.max_size_bytes {
                     return Err(MediaError::new(
@@ -273,6 +302,9 @@ pub async fn start_acquisition(
             })
         }
         AcquirePlan::YtdlpSingle { url } => {
+            // `b` asks for one best file. A site that only exposes split
+            // video/audio formats fails here with DownloadFailed; the caller
+            // then falls back to the regular yt-dlp download.
             let sequence = next_sequence();
             let main = spawn_ytdlp_stream(config, &url, "b", dir, sequence, "main")?;
             Ok(Acquired { main, audio: None })
@@ -312,8 +344,25 @@ fn spool_path(dir: &Path, sequence: u64, track: &str) -> PathBuf {
     dir.join(format!("acquire-{sequence}-{track}"))
 }
 
+/// `true` si le chemin de l'URL se termine par `.m3u8` (insensible à la casse).
+fn url_path_ends_with_m3u8(url: &str) -> bool {
+    url::Url::parse(url.trim())
+        .ok()
+        .is_some_and(|parsed| parsed.path().to_ascii_lowercase().ends_with(".m3u8"))
+}
+
+/// `true` si un `Content-Type` peut être un fichier média lisible.
+///
+/// Un `text/*` est une page (HTML, JSON, …) et un type `mpegurl` est un
+/// manifeste HLS : ni l'un ni l'autre n'est un fichier à spooler. Un type
+/// absent est accepté : de nombreux CDN ne l'annoncent pas.
+fn http_content_type_is_media(content_type: &str) -> bool {
+    let lowered = content_type.to_ascii_lowercase();
+    !lowered.starts_with("text/") && !lowered.contains("mpegurl")
+}
+
 /// Longueur annoncée par le serveur, si elle est présente.
-fn declared_content_length(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+pub(crate) fn declared_content_length(headers: &reqwest::header::HeaderMap) -> Option<u64> {
     headers
         .get(CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())
@@ -392,16 +441,8 @@ struct YtdlpSupervisor {
     max_size_bytes: u64,
 }
 
-/// Issue de l'attente du processus dans [`supervise_ytdlp`].
-enum WaitOutcome {
-    /// Le processus a rendu son statut de sortie.
-    Exited(std::io::Result<std::process::ExitStatus>),
-    /// Le fichier s'est terminé avant le processus (abandon ou échec).
-    Finished,
-}
-
-/// Surveille un `yt-dlp` : pompe son stdout, draine son stderr et décide de la
-/// fin du spool après le statut de sortie.
+/// Surveille un `yt-dlp` : pompe sa sortie, draine son erreur et décide de la
+/// fin du spool.
 async fn supervise_ytdlp(supervisor: YtdlpSupervisor) {
     let YtdlpSupervisor {
         program,
@@ -413,69 +454,192 @@ async fn supervise_ytdlp(supervisor: YtdlpSupervisor) {
         timeout,
         max_size_bytes,
     } = supervisor;
+    // `wait` owns the child and polls it; the kill signal lets the supervisor
+    // stop a process whose pipes are inherited by a grandchild (ffmpeg).
+    let (kill_sender, kill_receiver) = oneshot::channel();
+    let wait = async move {
+        let mut kill_receiver = kill_receiver;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return Ok(status.success()),
+                Ok(None) => {}
+                Err(error) => return Err(error),
+            }
+            tokio::select! {
+                _ = &mut kill_receiver => {
+                    let _killed = child.kill().await;
+                    return Ok(false);
+                }
+                _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+            }
+        }
+    };
+    let kill = move || {
+        let _ = kill_sender.send(());
+    };
+    supervise_streams(
+        stdout,
+        stderr,
+        wait,
+        kill,
+        writer,
+        file,
+        timeout,
+        max_size_bytes,
+        program,
+        READER_GRACE,
+    )
+    .await;
+}
 
-    let mut stdout_task = tokio::spawn(async move {
-        let mut source = ChildStdoutSource { stdout };
-        pump_chunks(&mut source, writer, max_size_bytes).await
-    });
-    let mut stderr_task = tokio::spawn(drain_stderr_tail(stderr));
+/// Supervise un flux de processus générique.
+///
+/// `wait` rend `true` quand le processus a réussi. `kill` est appelé une fois,
+/// quand le processus doit être arrêté (timeout, abandon, ou fin normale). Les
+/// lecteurs restent bornés par `reader_grace` : un petit-fils qui garde les
+/// tuyaux ouverts ne peut pas bloquer la surveillance, et le fichier est
+/// toujours terminé au retour.
+#[allow(clippy::too_many_arguments)]
+async fn supervise_streams<O, E, W, K>(
+    stdout: O,
+    stderr: E,
+    wait: W,
+    kill: K,
+    mut writer: GrowingWriter,
+    file: GrowingFile,
+    timeout: Duration,
+    max_size_bytes: u64,
+    program: String,
+    reader_grace: Duration,
+) where
+    O: AsyncRead + Unpin + Send + 'static,
+    E: AsyncRead + Unpin + Send + 'static,
+    W: Future<Output = std::io::Result<bool>> + Send,
+    K: FnOnce() + Send,
+{
+    let stderr_task = tokio::spawn(drain_stderr_tail(stderr));
+    let mut source = StreamSource { reader: stdout };
+    let mut pump = Box::pin(pump_chunks(&mut source, &mut writer, max_size_bytes));
+    let mut wait = Box::pin(wait);
 
-    let waited = tokio::time::timeout(timeout, async {
-        tokio::select! {
-            status = child.wait() => WaitOutcome::Exited(status),
-            _ = file.wait_finished() => WaitOutcome::Finished,
+    let mut exit: Option<std::io::Result<bool>> = None;
+    let mut pump_end: Option<PumpEnd> = None;
+    let mut interrupted = false;
+
+    let timed_out = tokio::time::timeout(timeout, async {
+        loop {
+            if exit.is_some() || interrupted {
+                break;
+            }
+            tokio::select! {
+                result = &mut wait => exit = Some(result),
+                result = &mut pump, if pump_end.is_none() => {
+                    let failed = matches!(&result, PumpEnd::Failed(_));
+                    pump_end = Some(result);
+                    if failed {
+                        break;
+                    }
+                }
+                _ = file.wait_finished() => interrupted = true,
+            }
         }
     })
-    .await;
-    // Whatever happened, close the pipes so the two readers reach EOF.
-    let _killed = child.kill().await;
+    .await
+    .is_err();
 
-    let stdout_result = (&mut stdout_task).await;
-    let stderr_result = (&mut stderr_task).await;
-    let (end, writer) = match stdout_result {
-        Ok(result) => result,
-        Err(_) => (PumpEnd::Failed, None),
-    };
-    let stderr_tail = stderr_result.unwrap_or_default();
-
-    let Ok(outcome) = waited else {
-        if let Some(writer) = writer {
+    if timed_out || interrupted || exit.is_none() {
+        kill();
+        // Give the real adapter a chance to reap the process it just killed.
+        if exit.is_none() {
+            let _reaped = tokio::time::timeout(reader_grace, &mut wait).await;
+        }
+        drop(pump);
+        drop(wait);
+        if timed_out {
             writer.fail(MediaError::new(
                 MediaErrorCode::DownloadTimeout,
                 format!(
-                    "yt-dlp a dépassé le délai de {:.1} s",
+                    "{program} a dépassé le délai de {:.1} s",
                     timeout.as_secs_f64()
                 ),
             ));
+        } else if interrupted || matches!(pump_end, Some(PumpEnd::Aborted)) {
+            // The file was aborted, or a write already failed it: dropping the
+            // writer keeps the recorded terminal state.
+        } else if let Some(PumpEnd::Failed(error)) = pump_end {
+            writer.fail(error);
+        } else {
+            writer.fail(MediaError::new(
+                MediaErrorCode::DownloadFailed,
+                format!("le flux de {program} s'est interrompu"),
+            ));
         }
+        let _stderr = join_stderr_tail(stderr_task, reader_grace).await;
         return;
+    }
+
+    let exit = match exit {
+        Some(result) => result,
+        None => return,
     };
-    match outcome {
-        // Abandon volontaire, ou échec déjà enregistré par le pompage.
-        WaitOutcome::Finished => {}
-        WaitOutcome::Exited(Err(error)) => {
-            if let Some(writer) = writer {
-                writer.fail(MediaError::new(
+    kill();
+    let mut reader_error: Option<MediaError> = None;
+    if pump_end.is_none() {
+        match tokio::time::timeout(reader_grace, &mut pump).await {
+            Ok(end) => pump_end = Some(end),
+            Err(_) => {
+                reader_error = Some(MediaError::new(
                     MediaErrorCode::DownloadFailed,
-                    format!("échec de l'exécution de {program} : {error}"),
+                    format!("lecture de la sortie de {program} interrompue"),
                 ));
             }
         }
-        WaitOutcome::Exited(Ok(status)) => {
-            if end == PumpEnd::Failed {
-                return;
-            }
-            let Some(writer) = writer else {
-                return;
-            };
-            if writer.is_aborted() {
-                return;
-            }
+    }
+    drop(pump);
+    drop(wait);
+    let stderr_tail = join_stderr_tail(stderr_task, reader_grace).await;
+    if let Some(error) = reader_error {
+        writer.fail(error);
+        return;
+    }
+    match pump_end {
+        Some(PumpEnd::Eof) => {}
+        Some(PumpEnd::Aborted) => return,
+        Some(PumpEnd::Failed(error)) => {
+            writer.fail(error);
+            return;
+        }
+        None => {
+            writer.fail(MediaError::new(
+                MediaErrorCode::DownloadFailed,
+                format!("lecture de la sortie de {program} interrompue"),
+            ));
+            return;
+        }
+    }
+    match exit {
+        Ok(exit_ok) => {
             let tail = stderr_tail.join("\n");
-            match ytdlp_outcome(status.success(), writer.received(), &tail) {
+            match ytdlp_outcome(exit_ok, writer.received(), &tail) {
                 Ok(()) => writer.complete(),
                 Err(error) => writer.fail(error),
             }
+        }
+        Err(error) => writer.fail(MediaError::new(
+            MediaErrorCode::DownloadFailed,
+            format!("échec de l'exécution de {program} : {error}"),
+        )),
+    }
+}
+
+/// Joint la tâche `stderr` sous `grace`, puis l'abandonne.
+async fn join_stderr_tail(mut task: JoinHandle<Vec<String>>, grace: Duration) -> Vec<String> {
+    match tokio::time::timeout(grace, &mut task).await {
+        Ok(Ok(lines)) => lines,
+        Ok(Err(_)) => Vec::new(),
+        Err(_) => {
+            task.abort();
+            Vec::new()
         }
     }
 }
@@ -524,15 +688,18 @@ impl ChunkSource for reqwest::Response {
     }
 }
 
-/// Sortie standard d'un `yt-dlp`, lue par blocs de [`STREAM_CHUNK_BYTES`].
-struct ChildStdoutSource {
-    stdout: ChildStdout,
+/// Lit un flux asynchrone par blocs de [`STREAM_CHUNK_BYTES`].
+struct StreamSource<R> {
+    reader: R,
 }
 
-impl ChunkSource for ChildStdoutSource {
+impl<R> ChunkSource for StreamSource<R>
+where
+    R: AsyncRead + Unpin + Send,
+{
     async fn next_chunk(&mut self) -> MediaResult<Option<Vec<u8>>> {
         let mut buffer = vec![0u8; STREAM_CHUNK_BYTES];
-        match self.stdout.read(&mut buffer).await {
+        match self.reader.read(&mut buffer).await {
             Ok(0) => Ok(None),
             Ok(read) => {
                 buffer.truncate(read);
@@ -540,7 +707,7 @@ impl ChunkSource for ChildStdoutSource {
             }
             Err(error) => Err(MediaError::from_io(
                 MediaErrorCode::DownloadFailed,
-                "lecture de la sortie de yt-dlp",
+                "lecture du flux progressif",
                 &error,
             )),
         }
@@ -548,82 +715,75 @@ impl ChunkSource for ChildStdoutSource {
 }
 
 /// Fin du pompage d'un flux.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) enum PumpEnd {
     /// Le flux a rendu tous ses blocs.
     Eof,
     /// Le lecteur a abandonné le fichier.
     Aborted,
-    /// Une erreur a été enregistrée sur le fichier.
-    Failed,
+    /// Le flux s'est arrêté sur cette erreur, à enregistrer sur le fichier.
+    Failed(MediaError),
 }
 
-/// Recopie des blocs dans un fichier en croissance.
+/// Recopie des blocs dans un fichier en croissance sans en décider la fin.
 ///
-/// Rend le writer encore vivant à la fin du flux, pour que l'appelant décide
-/// de [`GrowingWriter::complete`] ou de [`GrowingWriter::fail`] : un `yt-dlp`
-/// ne termine son spool qu'après avoir vérifié son statut de sortie. En cas
-/// d'échec, l'erreur est déjà enregistrée sur le fichier et le writer n'est
-/// pas rendu.
+/// The caller keeps ownership of the writer, so a supervision task can cancel
+/// this future at any time (timeout, abort) and still fail or complete the
+/// file itself. A failure is returned, not recorded here; [`pump`] records it
+/// for the plain HTTP case.
 pub(crate) async fn pump_chunks<C>(
     chunks: &mut C,
-    mut writer: GrowingWriter,
+    writer: &mut GrowingWriter,
     max_size_bytes: u64,
-) -> (PumpEnd, Option<GrowingWriter>)
+) -> PumpEnd
 where
     C: ChunkSource + Send,
 {
     loop {
         if writer.is_aborted() {
-            return (PumpEnd::Aborted, None);
+            return PumpEnd::Aborted;
         }
         match chunks.next_chunk().await {
             Ok(Some(chunk)) => {
                 if writer.is_aborted() {
-                    return (PumpEnd::Aborted, None);
+                    return PumpEnd::Aborted;
                 }
                 let next = writer
                     .received()
                     .saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
                 if next > max_size_bytes {
-                    writer.fail(MediaError::new(
+                    return PumpEnd::Failed(MediaError::new(
                         MediaErrorCode::FileTooLarge,
                         "le média dépasse la taille maximale autorisée pendant le flux",
                     ));
-                    return (PumpEnd::Failed, None);
                 }
                 if let Err(error) = writer.append(&chunk).await {
                     if writer.is_aborted() {
-                        return (PumpEnd::Aborted, None);
+                        return PumpEnd::Aborted;
                     }
-                    tracing::debug!(%error, "écriture du spool progressif interrompue");
-                    return (PumpEnd::Failed, None);
+                    return PumpEnd::Failed(error);
                 }
             }
-            Ok(None) => return (PumpEnd::Eof, Some(writer)),
-            Err(error) => {
-                writer.fail(error);
-                return (PumpEnd::Failed, None);
-            }
+            Ok(None) => return PumpEnd::Eof,
+            Err(error) => return PumpEnd::Failed(error),
         }
     }
 }
 
-/// Recopie un flux HTTP dans un fichier en croissance et le termine en succès.
+/// Recopie un flux HTTP dans un fichier en croissance et le termine.
 ///
 /// Chaque bloc est vidé (`flush`) avant que le nouveau compte d'octets ne soit
 /// publié ([`GrowingWriter::append`]) : un lecteur qui voit les octets
 /// disponibles peut alors ouvrir le spool et les lire, sans tomber sur une fin
 /// de fichier prématurée.
-pub(crate) async fn pump<C>(mut chunks: C, writer: GrowingWriter, max_size_bytes: u64)
+pub(crate) async fn pump<C>(mut chunks: C, mut writer: GrowingWriter, max_size_bytes: u64)
 where
     C: ChunkSource + Send,
 {
-    let (end, writer) = pump_chunks(&mut chunks, writer, max_size_bytes).await;
-    if end == PumpEnd::Eof {
-        if let Some(writer) = writer {
-            writer.complete();
-        }
+    match pump_chunks(&mut chunks, &mut writer, max_size_bytes).await {
+        PumpEnd::Eof => writer.complete(),
+        PumpEnd::Aborted => {}
+        PumpEnd::Failed(error) => writer.fail(error),
     }
 }
 
@@ -631,7 +791,10 @@ where
 ///
 /// La lecture ne s'arrête jamais sur un octet UTF-8 invalide : la ligne est
 /// simplement rendue avec des caractères de remplacement.
-async fn drain_stderr_tail(mut stderr: ChildStderr) -> Vec<String> {
+async fn drain_stderr_tail<R>(mut stderr: R) -> Vec<String>
+where
+    R: AsyncRead + Unpin,
+{
     let mut lines: VecDeque<String> = VecDeque::with_capacity(STDERR_TAIL_LINES);
     let mut line = Vec::new();
     let mut buffer = [0u8; 4096];
@@ -675,12 +838,14 @@ fn push_stderr_line(lines: &mut VecDeque<String>, bytes: &[u8]) {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use std::pin::Pin;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
     use std::task::{Context, Poll};
     use std::time::Duration;
 
     use lc_domain::MediaKind;
     use tempfile::TempDir;
-    use tokio::io::AsyncWrite;
+    use tokio::io::{AsyncWrite, AsyncWriteExt};
     use tokio::sync::oneshot;
 
     use super::*;
@@ -762,7 +927,9 @@ mod tests {
     #[tokio::test]
     async fn image_media_is_not_progressive() {
         let config = MediaConfig::default();
-        let source = MediaSource::from_canonical("x", "https://cdn.example.com/cat.jpg");
+        let url = "https://cdn.example.com/cat.jpg";
+        let source = MediaSource::from_canonical("x", url);
+        assert_eq!(classify_source(url), SourceKind::DirectMedia);
         match plan_acquisition(&source, None, &config).await {
             Err(error) => assert!(error.is(MediaErrorCode::UnsupportedSource)),
             Ok(_) => panic!("une image ne doit pas être lue en flux progressif"),
@@ -770,26 +937,56 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unknown_sources_only_use_the_ytdlp_fallback() {
+    async fn generic_pages_use_the_ytdlp_fallback() {
         let config = MediaConfig::default();
-        let fallback = MediaSource {
-            source_kind: SourceKind::Unknown,
-            ..MediaSource::from_canonical("x", "https://vimeo.com/76979871")
-        };
-        match plan_acquisition(&fallback, None, &config)
+        let url = "https://vimeo.com/123456";
+        let source = MediaSource::from_canonical("x", url);
+        assert_eq!(classify_source(url), SourceKind::DirectMedia);
+
+        match plan_acquisition(&source, None, &config)
             .await
             .expect("repli yt-dlp")
         {
-            AcquirePlan::YtdlpSingle { url } => assert_eq!(url, "https://vimeo.com/76979871"),
-            _ => panic!("une source inconnue connue de yt-dlp passe par un processus"),
+            AcquirePlan::YtdlpSingle { url: planned } => assert_eq!(planned, url),
+            _ => panic!("une page générique connue de yt-dlp passe par un processus"),
         }
-        let refused = MediaSource {
-            source_kind: SourceKind::Unknown,
-            ..MediaSource::from_canonical("x", "https://example.com/article")
-        };
-        match plan_acquisition(&refused, None, &config).await {
+    }
+
+    #[tokio::test]
+    async fn a_page_without_media_extension_is_not_progressive() {
+        let config = MediaConfig::default();
+        let url = "https://example.com/article";
+        let source = MediaSource::from_canonical("x", url);
+        assert_eq!(classify_source(url), SourceKind::DirectMedia);
+
+        match plan_acquisition(&source, None, &config).await {
             Err(error) => assert!(error.is(MediaErrorCode::UnsupportedSource)),
-            Ok(_) => panic!("une source inconnue sans repli doit être refusée"),
+            Ok(_) => panic!("une page HTML ne doit pas être spoolée comme un média"),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_hls_playlist_is_not_progressive() {
+        let config = MediaConfig::default();
+        let url = "https://cdn.example.com/live/index.m3u8";
+        let source = MediaSource::from_canonical("x", url);
+        assert_eq!(classify_source(url), SourceKind::DirectMedia);
+
+        match plan_acquisition(&source, None, &config).await {
+            Err(error) => assert!(error.is(MediaErrorCode::UnsupportedSource)),
+            Ok(_) => panic!("un manifeste HLS ne doit pas être lu comme un fichier"),
+        }
+    }
+
+    #[tokio::test]
+    async fn tiktok_music_is_rejected_before_the_page_fetch() {
+        let config = MediaConfig::default();
+        let url = "https://www.tiktok.com/music/original-sound-7711501626669845279";
+        let source = MediaSource::from_canonical("x", url);
+        assert_eq!(source.source_kind, SourceKind::TikTok);
+        match plan_acquisition(&source, None, &config).await {
+            Err(error) => assert!(error.is(MediaErrorCode::UnsupportedSource)),
+            Ok(_) => panic!("une page musique TikTok ne doit pas être lue en flux"),
         }
     }
 
@@ -932,6 +1129,241 @@ mod tests {
         let failed = ytdlp_outcome(false, 10, "ERROR: boom").expect_err("échec");
         assert!(failed.is(MediaErrorCode::DownloadFailed));
         assert!(failed.message().contains("ERROR: boom"));
+    }
+
+    #[test]
+    fn http_content_type_is_media_rejects_pages_and_manifests() {
+        for content_type in [
+            "video/mp4",
+            "audio/mpeg",
+            "application/octet-stream",
+            "",
+            "VIDEO/MP4; codecs=avc1",
+        ] {
+            assert!(http_content_type_is_media(content_type), "{content_type}");
+        }
+        for content_type in [
+            "text/html",
+            "text/plain; charset=utf-8",
+            "application/vnd.apple.mpegurl",
+            "audio/x-mpegurl",
+        ] {
+            assert!(!http_content_type_is_media(content_type), "{content_type}");
+        }
+    }
+
+    #[test]
+    fn push_stderr_line_keeps_the_last_eight_trimmed_lines() {
+        let mut lines = VecDeque::new();
+        for index in 0..10 {
+            push_stderr_line(&mut lines, format!("line {index}\r").as_bytes());
+        }
+        push_stderr_line(&mut lines, b"   \n");
+        assert_eq!(lines.len(), STDERR_TAIL_LINES);
+        assert_eq!(lines.front().map(String::as_str), Some("line 2"));
+        assert_eq!(lines.back().map(String::as_str), Some("line 9"));
+    }
+
+    #[tokio::test]
+    async fn drain_stderr_tail_handles_invalid_utf8_and_a_last_line() {
+        let (mut writer, reader) = tokio::io::duplex(256);
+        writer
+            .write_all(&[0xff, b'\n', b'a', b'b', b'c'])
+            .await
+            .expect("écriture stderr");
+        drop(writer);
+
+        let lines = drain_stderr_tail(reader).await;
+
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains('\u{fffd}'));
+        assert_eq!(lines[1], "abc");
+    }
+
+    fn supervised_file(dir: &TempDir, name: &str) -> (GrowingWriter, GrowingFile) {
+        growing_file(dir.path().join(name)).expect("fichier en croissance")
+    }
+
+    #[tokio::test]
+    async fn completes_after_exit_once_stdout_is_drained() {
+        let dir = TempDir::new().expect("dossier temporaire");
+        let (mut stdout_writer, stdout_reader) = tokio::io::duplex(64);
+        let (stderr_writer, stderr_reader) = tokio::io::duplex(64);
+        stdout_writer
+            .write_all(b"hello world")
+            .await
+            .expect("écriture stdout");
+        drop(stdout_writer);
+        drop(stderr_writer);
+        let (writer, file) = supervised_file(&dir, "completed.bin");
+
+        supervise_streams(
+            stdout_reader,
+            stderr_reader,
+            async { Ok::<bool, std::io::Error>(true) },
+            || {},
+            writer,
+            file.clone(),
+            Duration::from_secs(5),
+            1024,
+            "yt-dlp".to_string(),
+            Duration::from_secs(1),
+        )
+        .await;
+
+        assert_eq!(file.wait_finished().await.expect("fin du flux"), 11);
+        assert_eq!(
+            file.read_at(0, 11).await.expect("contenu du spool"),
+            b"hello world"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failing_exit_keeps_the_stderr_tail() {
+        let dir = TempDir::new().expect("dossier temporaire");
+        let (mut stdout_writer, stdout_reader) = tokio::io::duplex(64);
+        let (mut stderr_writer, stderr_reader) = tokio::io::duplex(256);
+        stdout_writer
+            .write_all(b"bytes")
+            .await
+            .expect("écriture stdout");
+        stderr_writer
+            .write_all(b"first line\nfatal: last line\n")
+            .await
+            .expect("écriture stderr");
+        drop(stdout_writer);
+        drop(stderr_writer);
+        let (writer, file) = supervised_file(&dir, "failed.bin");
+
+        supervise_streams(
+            stdout_reader,
+            stderr_reader,
+            async { Ok::<bool, std::io::Error>(false) },
+            || {},
+            writer,
+            file.clone(),
+            Duration::from_secs(5),
+            1024,
+            "yt-dlp".to_string(),
+            Duration::from_secs(1),
+        )
+        .await;
+
+        let error = file.wait_finished().await.expect_err("échec du processus");
+        assert!(error.is(MediaErrorCode::DownloadFailed));
+        assert!(error.message().contains("fatal: last line"));
+    }
+
+    #[tokio::test]
+    async fn an_empty_successful_exit_fails() {
+        let dir = TempDir::new().expect("dossier temporaire");
+        let (stdout_writer, stdout_reader) = tokio::io::duplex(64);
+        let (stderr_writer, stderr_reader) = tokio::io::duplex(64);
+        drop(stdout_writer);
+        drop(stderr_writer);
+        let (writer, file) = supervised_file(&dir, "empty.bin");
+
+        supervise_streams(
+            stdout_reader,
+            stderr_reader,
+            async { Ok::<bool, std::io::Error>(true) },
+            || {},
+            writer,
+            file.clone(),
+            Duration::from_secs(5),
+            1024,
+            "yt-dlp".to_string(),
+            Duration::from_secs(1),
+        )
+        .await;
+
+        let error = file.wait_finished().await.expect_err("aucune donnée");
+        assert!(error.is(MediaErrorCode::DownloadFailed));
+        assert!(error.message().contains("n'a produit aucune donnée"));
+    }
+
+    #[tokio::test]
+    async fn abort_kills_the_process() {
+        let dir = TempDir::new().expect("dossier temporaire");
+        let (_stdout_writer, stdout_reader) = tokio::io::duplex(64);
+        let (_stderr_writer, stderr_reader) = tokio::io::duplex(64);
+        let (writer, file) = supervised_file(&dir, "aborted.bin");
+        let kill_called = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&kill_called);
+        file.abort();
+
+        supervise_streams(
+            stdout_reader,
+            stderr_reader,
+            std::future::pending::<std::io::Result<bool>>(),
+            move || flag.store(true, Ordering::SeqCst),
+            writer,
+            file.clone(),
+            Duration::from_secs(5),
+            1024,
+            "yt-dlp".to_string(),
+            Duration::from_millis(10),
+        )
+        .await;
+
+        assert!(kill_called.load(Ordering::SeqCst), "kill doit être appelé");
+        assert!(file.is_finished());
+        let error = file.wait_finished().await.expect_err("abandon");
+        assert!(error.message().contains("flux progressif interrompu"));
+    }
+
+    #[tokio::test]
+    async fn timeout_fails_with_download_timeout() {
+        let dir = TempDir::new().expect("dossier temporaire");
+        let (_stdout_writer, stdout_reader) = tokio::io::duplex(64);
+        let (_stderr_writer, stderr_reader) = tokio::io::duplex(64);
+        let (writer, file) = supervised_file(&dir, "timed-out.bin");
+
+        supervise_streams(
+            stdout_reader,
+            stderr_reader,
+            std::future::pending::<std::io::Result<bool>>(),
+            || {},
+            writer,
+            file.clone(),
+            Duration::from_millis(100),
+            1024,
+            "yt-dlp".to_string(),
+            Duration::from_millis(10),
+        )
+        .await;
+
+        let error = file.wait_finished().await.expect_err("timeout");
+        assert!(error.is(MediaErrorCode::DownloadTimeout));
+    }
+
+    #[tokio::test]
+    async fn a_stuck_reader_after_kill_is_abandoned() {
+        let dir = TempDir::new().expect("dossier temporaire");
+        let (_stdout_writer, stdout_reader) = tokio::io::duplex(64);
+        let (_stderr_writer, stderr_reader) = tokio::io::duplex(64);
+        let (writer, file) = supervised_file(&dir, "stuck.bin");
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            supervise_streams(
+                stdout_reader,
+                stderr_reader,
+                async { Ok::<bool, std::io::Error>(true) },
+                || {},
+                writer,
+                file.clone(),
+                Duration::from_secs(5),
+                1024,
+                "yt-dlp".to_string(),
+                Duration::from_millis(20),
+            ),
+        )
+        .await;
+
+        assert!(result.is_ok(), "supervise doit revenir après la grâce");
+        let error = file.wait_finished().await.expect_err("lecteur bloqué");
+        assert!(error.is(MediaErrorCode::DownloadFailed));
     }
 
     #[tokio::test]

@@ -15,12 +15,12 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::acquire::pump;
+use crate::acquire::{declared_content_length, pump};
 use crate::config::MediaConfig;
 use crate::error::{MediaError, MediaErrorCode, MediaResult};
 use crate::growing::{growing_file, GrowingFile};
 use crate::http;
-use reqwest::header::{CONTENT_LENGTH, CONTENT_TYPE};
+use reqwest::header::CONTENT_TYPE;
 
 /// Taille maximale lue pour valider l'en-tête MP4 avant de renoncer.
 pub const MAX_HEAD_SIZE: u64 = 8 * 1024 * 1024;
@@ -533,14 +533,6 @@ fn is_streamable_mp4(content_type: &str) -> bool {
     essence.eq_ignore_ascii_case("video/mp4") || essence.eq_ignore_ascii_case("application/mp4")
 }
 
-/// Lit la longueur déclarée par le serveur, si elle est présente.
-fn declared_content_length(headers: &reqwest::header::HeaderMap) -> Option<u64> {
-    headers
-        .get(CONTENT_LENGTH)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.trim().parse::<u64>().ok())
-}
-
 /// Erreur d'une source qui ne peut pas être lue en flux.
 fn unsupported(message: impl Into<String>) -> MediaError {
     MediaError::new(MediaErrorCode::UnsupportedSource, message)
@@ -973,6 +965,24 @@ mod tests {
             .await
             .expect("lecture après abandon")
             .is_empty());
+        let error = stream.finish().await.expect_err("flux abandonné");
+        assert!(error.message().contains("flux progressif interrompu"));
+    }
+
+    /// `finish`, `received_bytes` et `abort` restent les observables du flux
+    /// après le déplacement du pompage dans `acquire`.
+    #[tokio::test]
+    async fn finish_received_bytes_and_abort_expose_the_stream_state() {
+        let dir = TempDir::new().expect("dossier temporaire");
+        let stream = test_stream(dir.path(), b"abcdef", 6, true, None);
+        assert_eq!(stream.received_bytes(), 6);
+        assert_eq!(stream.finish().await.expect("fin du flux"), 6);
+        assert!(stream.is_finished());
+
+        let stream = test_stream(dir.path(), b"abcdef", 2, false, None);
+        assert_eq!(stream.received_bytes(), 2);
+        stream.abort();
+        assert!(stream.is_finished());
         let error = stream.finish().await.expect_err("flux abandonné");
         assert!(error.message().contains("flux progressif interrompu"));
     }

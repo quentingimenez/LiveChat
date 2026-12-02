@@ -90,6 +90,10 @@ pub trait ProgressiveSource: Send + Sync {
     async fn finish(&self) -> MediaResult<u64>;
     /// Coupe la pompe et supprime le spool au mieux.
     fn abort(&self);
+    /// Stops this stream's own output, leaving the source running.
+    fn stop_output(&self) {
+        self.abort();
+    }
     /// A new output of the same source starting at `start_cs`.
     async fn window(&self, start_cs: u64) -> MediaResult<Arc<dyn ProgressiveSource>> {
         let _ = start_cs;

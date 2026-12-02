@@ -3,9 +3,12 @@
 //! the budget for a single one), never measures twice when a window restarts
 //! the output, refuses a CPU encode that could not keep up, keeps the level
 //! untouched when normalization is off or there is no audio, and aborts every
-//! process and spool on the fallback paths. Without this contract the overlay
-//! would play an unnormalized stream, or a failed source would leak a meter, an
-//! ffmpeg process and its spool.
+//! process and spool on the fallback paths. They also pin the order that keeps
+//! the first fragment early: the meter and its budget start before the probe,
+//! the probe runs while the decision waits, and dropping or cancelling an
+//! opening or a window still tears its processes down. Without this contract
+//! the overlay would play an unnormalized stream, wait an extra probe before
+//! the first fragment, or leak a meter, an ffmpeg process and its spool.
 
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
@@ -60,14 +63,18 @@ struct FakeState {
 /// Scriptable [`MediaProcesses`] with no ffmpeg and no network.
 struct FakeProcesses {
     probe: ProbeInfo,
+    probe_delay: Duration,
+    probe_error: Option<MediaError>,
     nvenc: AtomicBool,
     state: Mutex<FakeState>,
     meter_sender: Mutex<Option<watch::Sender<LoudnessProgress>>>,
     meter_count: AtomicUsize,
+    meter_inputs: Mutex<Vec<PathBuf>>,
     meter_aborts: Arc<AtomicUsize>,
     jobs: Mutex<Vec<RecordedJob>>,
     output_writers: Mutex<Vec<Arc<tokio::sync::Mutex<Option<GrowingWriter>>>>>,
     output_aborts: Arc<AtomicUsize>,
+    first_fragment_fails: bool,
     sequence: AtomicUsize,
 }
 
@@ -75,14 +82,18 @@ impl FakeProcesses {
     fn new(probe: ProbeInfo) -> Self {
         Self {
             probe,
+            probe_delay: Duration::ZERO,
+            probe_error: None,
             nvenc: AtomicBool::new(true),
             state: Mutex::new(FakeState::default()),
             meter_sender: Mutex::new(None),
             meter_count: AtomicUsize::new(0),
+            meter_inputs: Mutex::new(Vec::new()),
             meter_aborts: Arc::new(AtomicUsize::new(0)),
             jobs: Mutex::new(Vec::new()),
             output_writers: Mutex::new(Vec::new()),
             output_aborts: Arc::new(AtomicUsize::new(0)),
+            first_fragment_fails: false,
             sequence: AtomicUsize::new(0),
         }
     }
@@ -92,8 +103,27 @@ impl FakeProcesses {
         self
     }
 
+    fn with_probe_delay(mut self, delay: Duration) -> Self {
+        self.probe_delay = delay;
+        self
+    }
+
+    fn with_probe_error(mut self, error: MediaError) -> Self {
+        self.probe_error = Some(error);
+        self
+    }
+
+    fn with_first_fragment_failure(mut self) -> Self {
+        self.first_fragment_fails = true;
+        self
+    }
+
     fn meter_count(&self) -> usize {
         self.meter_count.load(Ordering::SeqCst)
+    }
+
+    fn meter_inputs(&self) -> Vec<PathBuf> {
+        self.meter_inputs.lock().unwrap().clone()
     }
 
     fn meter_aborts(&self) -> usize {
@@ -192,9 +222,13 @@ impl MediaProcesses for FakeProcesses {
     fn spawn_meter(
         &self,
         _config: &MediaConfig,
-        _input: GrowingFile,
+        input: GrowingFile,
     ) -> MediaResult<Box<dyn LiveMeter>> {
         self.meter_count.fetch_add(1, Ordering::SeqCst);
+        self.meter_inputs
+            .lock()
+            .unwrap()
+            .push(input.path().to_path_buf());
         let (sender, receiver) = watch::channel(LoudnessProgress {
             measured_sec: 0.0,
             integrated_lufs: None,
@@ -214,6 +248,12 @@ impl MediaProcesses for FakeProcesses {
         _config: &MediaConfig,
         _file: &GrowingFile,
     ) -> MediaResult<ProbeInfo> {
+        if let Some(error) = &self.probe_error {
+            return Err(error.clone());
+        }
+        if !self.probe_delay.is_zero() {
+            tokio::time::sleep(self.probe_delay).await;
+        }
         Ok(self.probe.clone())
     }
 
@@ -252,6 +292,7 @@ impl MediaProcesses for FakeProcesses {
         Ok(Box::new(FakeOutput {
             writer,
             aborts: Arc::clone(&self.output_aborts),
+            fail_first_fragment: self.first_fragment_fails,
         }))
     }
 
@@ -280,11 +321,18 @@ impl LiveMeter for FakeMeter {
 struct FakeOutput {
     writer: Arc<tokio::sync::Mutex<Option<GrowingWriter>>>,
     aborts: Arc<AtomicUsize>,
+    fail_first_fragment: bool,
 }
 
 #[async_trait]
 impl LiveOutput for FakeOutput {
     async fn first_fragment(&self) -> MediaResult<()> {
+        if self.fail_first_fragment {
+            return Err(MediaError::new(
+                MediaErrorCode::TranscodeFailed,
+                "first fragment failed",
+            ));
+        }
         let mut slot = self.writer.lock().await;
         if let Some(writer) = slot.as_mut() {
             writer.append(b"fragment").await?;
@@ -325,23 +373,36 @@ fn single_plan() -> AcquirePlan {
     }
 }
 
+fn open_task_with_hint(
+    processes: Arc<FakeProcesses>,
+    config: MediaConfig,
+    plan: AcquirePlan,
+    dir: PathBuf,
+    hint: Option<f64>,
+) -> tokio::task::JoinHandle<MediaResult<Arc<NormalizingSource>>> {
+    tokio::spawn(async move {
+        NormalizingSource::open(processes, &config, plan, &dir, GainPolicy::DEFAULT, hint).await
+    })
+}
+
 fn open_task(
     processes: Arc<FakeProcesses>,
     config: MediaConfig,
     plan: AcquirePlan,
     dir: PathBuf,
 ) -> tokio::task::JoinHandle<MediaResult<Arc<NormalizingSource>>> {
-    tokio::spawn(async move {
-        NormalizingSource::open(
-            processes,
-            &config,
-            plan,
-            &dir,
-            GainPolicy::DEFAULT,
-            Some(600.0),
-        )
-        .await
-    })
+    open_task_with_hint(processes, config, plan, dir, Some(600.0))
+}
+
+async fn open_direct_with_hint(
+    processes: &Arc<FakeProcesses>,
+    config: &MediaConfig,
+    plan: AcquirePlan,
+    dir: &Path,
+    hint: Option<f64>,
+) -> MediaResult<Arc<NormalizingSource>> {
+    let processes = Arc::clone(processes) as Arc<dyn MediaProcesses>;
+    NormalizingSource::open(processes, config, plan, dir, GainPolicy::DEFAULT, hint).await
 }
 
 async fn open_direct(
@@ -350,16 +411,7 @@ async fn open_direct(
     plan: AcquirePlan,
     dir: &Path,
 ) -> MediaResult<Arc<NormalizingSource>> {
-    let processes = Arc::clone(processes) as Arc<dyn MediaProcesses>;
-    NormalizingSource::open(
-        processes,
-        config,
-        plan,
-        dir,
-        GainPolicy::DEFAULT,
-        Some(600.0),
-    )
-    .await
+    open_direct_with_hint(processes, config, plan, dir, Some(600.0)).await
 }
 
 async fn wait_for_meter(processes: &FakeProcesses) -> watch::Sender<LoudnessProgress> {
@@ -381,7 +433,7 @@ fn open_error(result: MediaResult<Arc<NormalizingSource>>) -> MediaError {
 
 /// A split source waits for the whole track: no output starts while the
 /// measurement is partial, even past the single-source budget.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_split_source_starts_once_the_audio_is_measured() {
     let dir = TempDir::new().expect("temp dir");
     let processes = Arc::new(FakeProcesses::new(probe_video()));
@@ -428,13 +480,63 @@ async fn a_split_source_starts_once_the_audio_is_measured() {
     );
 }
 
+/// The probed YouTube main file is the video-only track: it has no audio, but
+/// the split meter lives on the separate audio track and must still run.
+#[tokio::test(start_paused = true)]
+async fn split_video_track_without_audio_is_still_measured() {
+    let dir = TempDir::new().expect("temp dir");
+    let mut probe = probe_video();
+    probe.has_audio = false;
+    probe.audio_codec = None;
+    let processes = Arc::new(FakeProcesses::new(probe));
+    let task = open_task(
+        Arc::clone(&processes),
+        MediaConfig::default(),
+        split_plan(),
+        dir.path().to_path_buf(),
+    );
+
+    let sender = wait_for_meter(&processes).await;
+    sender.send_modify(|progress| {
+        progress.measured_sec = 30.0;
+        progress.integrated_lufs = Some(-20.0);
+        progress.complete = true;
+    });
+    processes.complete_audio();
+    let source = task.await.expect("task").expect("open");
+
+    let audio_path = processes
+        .audio_file()
+        .expect("audio file")
+        .path()
+        .to_path_buf();
+    assert_eq!(
+        processes.meter_inputs(),
+        vec![audio_path],
+        "the meter must measure the separate audio track"
+    );
+    match source.outcome().expect("outcome") {
+        NormalizedOutcome::Exact {
+            level: AudioLevel::Gain { gain_db, .. },
+        } => assert_eq!(gain_db, 2.0, "the measured gain must be applied"),
+        other => panic!("exact gain expected, got {other:?}"),
+    }
+    let jobs = processes.jobs();
+    assert_eq!(jobs.len(), 1);
+    assert_ne!(
+        jobs[0].level,
+        AudioLevel::Keep,
+        "the video track was un-normalized"
+    );
+}
+
 /// A single source is estimated once the 4 s budget is spent and enough audio
 /// was measured; the estimated boost stays capped.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_single_source_is_estimated_after_four_seconds() {
     let dir = TempDir::new().expect("temp dir");
     let processes = Arc::new(FakeProcesses::new(probe_video()));
-    let started = std::time::Instant::now();
+    let started = tokio::time::Instant::now();
     let task = open_task(
         Arc::clone(&processes),
         MediaConfig::default(),
@@ -476,8 +578,46 @@ async fn a_single_source_is_estimated_after_four_seconds() {
     );
 }
 
+/// A slow probe must not delay the first fragment: the decision budget counts
+/// from the meter start, so a 3 s probe plus a 4 s budget still opens at ~4 s.
+#[tokio::test(start_paused = true)]
+async fn estimated_budget_counts_from_the_meter_start() {
+    let dir = TempDir::new().expect("temp dir");
+    let processes =
+        Arc::new(FakeProcesses::new(probe_video()).with_probe_delay(Duration::from_secs(3)));
+    let started = tokio::time::Instant::now();
+    let task = open_task(
+        Arc::clone(&processes),
+        MediaConfig::default(),
+        single_plan(),
+        dir.path().to_path_buf(),
+    );
+
+    let sender = wait_for_meter(&processes).await;
+    sender.send_modify(|progress| {
+        progress.measured_sec = 25.0;
+        progress.integrated_lufs = Some(-25.0);
+    });
+    let source = task.await.expect("task").expect("open");
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed >= Duration::from_secs(4),
+        "the budget elapsed before 4 s: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "the budget clock started after the probe: {elapsed:?}"
+    );
+    assert!(
+        matches!(source.outcome(), Some(NormalizedOutcome::Estimated { .. })),
+        "an estimate was expected, got {:?}",
+        source.outcome()
+    );
+}
+
 /// A source without audio needs no meter and keeps its level.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_video_without_audio_starts_without_measuring() {
     let dir = TempDir::new().expect("temp dir");
     let mut probe = probe_video();
@@ -494,7 +634,14 @@ async fn a_video_without_audio_starts_without_measuring() {
     .await
     .expect("open");
 
-    assert_eq!(processes.meter_count(), 0);
+    // The meter may start before the probe and must then be stopped.
+    if processes.meter_count() > 0 {
+        assert_eq!(
+            processes.meter_aborts(),
+            processes.meter_count(),
+            "the meter of a video without audio was not stopped"
+        );
+    }
     assert_eq!(
         source.outcome(),
         Some(NormalizedOutcome::Exact {
@@ -508,7 +655,7 @@ async fn a_video_without_audio_starts_without_measuring() {
 }
 
 /// An unreadable measurement falls back and aborts everything already started.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn an_unreadable_single_source_falls_back() {
     let dir = TempDir::new().expect("temp dir");
     let processes = Arc::new(FakeProcesses::new(probe_video()));
@@ -534,8 +681,79 @@ async fn an_unreadable_single_source_falls_back() {
     );
 }
 
+/// A probe error falls back too: no process and no spool survive it.
+#[tokio::test(start_paused = true)]
+async fn a_probe_error_cleans_up() {
+    let dir = TempDir::new().expect("temp dir");
+    let processes = Arc::new(
+        FakeProcesses::new(probe_video()).with_probe_error(MediaError::new(
+            MediaErrorCode::DownloadFailed,
+            "probe broke",
+        )),
+    );
+    let task = open_task(
+        Arc::clone(&processes),
+        MediaConfig::default(),
+        single_plan(),
+        dir.path().to_path_buf(),
+    );
+
+    let sender = wait_for_meter(&processes).await;
+    sender.send_modify(|progress| progress.failed = true);
+    let error = open_error(task.await.expect("task"));
+
+    assert!(error.message().contains("probe broke"), "{error:?}");
+    assert_eq!(
+        processes.meter_aborts(),
+        1,
+        "the meter survived the probe error"
+    );
+    assert!(processes.jobs().is_empty(), "an output was started");
+    let main = processes.main_file();
+    assert!(main.is_finished());
+    assert!(
+        !main.path().exists(),
+        "the acquisition spool survived the probe error"
+    );
+}
+
+/// A failing first fragment aborts the output, the meter and the acquisition.
+#[tokio::test(start_paused = true)]
+async fn a_first_fragment_error_cleans_up() {
+    let dir = TempDir::new().expect("temp dir");
+    let processes = Arc::new(FakeProcesses::new(probe_video()).with_first_fragment_failure());
+    let task = open_task(
+        Arc::clone(&processes),
+        MediaConfig::default(),
+        single_plan(),
+        dir.path().to_path_buf(),
+    );
+
+    let sender = wait_for_meter(&processes).await;
+    sender.send_modify(|progress| progress.complete = true);
+    let error = open_error(task.await.expect("task"));
+
+    assert!(error.is(MediaErrorCode::TranscodeFailed), "{error:?}");
+    assert_eq!(
+        processes.output_aborts(),
+        1,
+        "the output that failed its first fragment was not aborted"
+    );
+    assert_eq!(
+        processes.meter_aborts(),
+        1,
+        "the meter survived the first fragment error"
+    );
+    let main = processes.main_file();
+    assert!(main.is_finished());
+    assert!(
+        !main.path().exists(),
+        "the acquisition spool survived the first fragment error"
+    );
+}
+
 /// A writer that fails after dispatch fails the stream readers too.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_source_failing_after_dispatch_fails_the_stream() {
     let dir = TempDir::new().expect("temp dir");
     let processes = Arc::new(FakeProcesses::new(probe_video()));
@@ -570,7 +788,7 @@ async fn a_source_failing_after_dispatch_fails_the_stream() {
 
 /// A window restarts the output at its position with the same level and does
 /// not measure the track again.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_window_restarts_the_output_at_its_position() {
     let dir = TempDir::new().expect("temp dir");
     let processes = Arc::new(FakeProcesses::new(probe_video()));
@@ -614,9 +832,39 @@ async fn a_window_restarts_the_output_at_its_position() {
     );
 }
 
+/// A window opened after the source was aborted must fail before spawning an
+/// output on acquisition files that are already gone.
+#[tokio::test(start_paused = true)]
+async fn a_window_after_abort_fails_fast() {
+    let dir = TempDir::new().expect("temp dir");
+    let processes = Arc::new(FakeProcesses::new(probe_video()));
+    let task = open_task(
+        Arc::clone(&processes),
+        MediaConfig::default(),
+        single_plan(),
+        dir.path().to_path_buf(),
+    );
+    let sender = wait_for_meter(&processes).await;
+    sender.send_modify(|progress| progress.complete = true);
+    let source = task.await.expect("task").expect("open");
+
+    source.abort();
+    let error = match source.window(0).await {
+        Ok(_) => panic!("a window opened on an aborted source"),
+        Err(error) => error,
+    };
+
+    assert!(error.is(MediaErrorCode::UnsupportedSource), "{error:?}");
+    assert_eq!(
+        processes.jobs().len(),
+        1,
+        "a window job was spawned on an aborted source"
+    );
+}
+
 /// Aborting the first generation stops the meter, the output and every
 /// acquisition file.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn abort_stops_every_process() {
     let dir = TempDir::new().expect("temp dir");
     let processes = Arc::new(FakeProcesses::new(probe_video()));
@@ -643,8 +891,107 @@ async fn abort_stops_every_process() {
     assert!(!audio.path().exists(), "the audio spool survived");
 }
 
+/// Cancelling an open that still waits for its decision tears down everything
+/// it started.
+#[tokio::test(start_paused = true)]
+async fn dropping_open_aborts_everything() {
+    let dir = TempDir::new().expect("temp dir");
+    let processes = Arc::new(FakeProcesses::new(probe_video()));
+    let task = open_task(
+        Arc::clone(&processes),
+        MediaConfig::default(),
+        single_plan(),
+        dir.path().to_path_buf(),
+    );
+
+    let _sender = wait_for_meter(&processes).await;
+    task.abort();
+    drop(task.await);
+
+    assert_eq!(
+        processes.meter_aborts(),
+        1,
+        "the meter survived the cancelled open"
+    );
+    let main = processes.main_file();
+    assert!(main.is_finished());
+    assert!(
+        !main.path().exists(),
+        "the acquisition spool survived the cancelled open"
+    );
+}
+
+/// Dropping a window without aborting it must stop its own output and remove
+/// its spool, without touching the source it came from.
+#[tokio::test(start_paused = true)]
+async fn a_dropped_window_stops_its_output() {
+    let dir = TempDir::new().expect("temp dir");
+    let processes = Arc::new(FakeProcesses::new(probe_video()));
+    let task = open_task(
+        Arc::clone(&processes),
+        MediaConfig::default(),
+        single_plan(),
+        dir.path().to_path_buf(),
+    );
+    let sender = wait_for_meter(&processes).await;
+    sender.send_modify(|progress| progress.complete = true);
+    let source = task.await.expect("task").expect("open");
+
+    let window = source.window(0).await.expect("window");
+    let window_path = window.spool_path().to_path_buf();
+    assert!(window_path.exists());
+    assert_eq!(processes.output_aborts(), 0);
+
+    drop(window);
+
+    assert_eq!(
+        processes.output_aborts(),
+        1,
+        "the dropped window left its output running"
+    );
+    assert!(
+        !window_path.exists(),
+        "the dropped window left its spool file"
+    );
+    assert_eq!(processes.meter_aborts(), 0, "the source meter was stopped");
+    assert!(
+        processes.main_file().path().exists(),
+        "the source acquisition was removed"
+    );
+}
+
+/// Stopping one generation's output leaves the source, its meter and its
+/// acquisition running, so a later window can still be opened.
+#[tokio::test(start_paused = true)]
+async fn stop_output_keeps_the_source_running() {
+    let dir = TempDir::new().expect("temp dir");
+    let processes = Arc::new(FakeProcesses::new(probe_video()));
+    let task = open_task(
+        Arc::clone(&processes),
+        MediaConfig::default(),
+        single_plan(),
+        dir.path().to_path_buf(),
+    );
+    let sender = wait_for_meter(&processes).await;
+    sender.send_modify(|progress| progress.complete = true);
+    let source = task.await.expect("task").expect("open");
+    let first_path = source.spool_path().to_path_buf();
+
+    source.stop_output();
+
+    assert_eq!(processes.output_aborts(), 1, "the output was not stopped");
+    assert!(!first_path.exists(), "the stopped output spool survived");
+    assert_eq!(processes.meter_aborts(), 0, "stop_output stopped the meter");
+    let main = processes.main_file();
+    assert!(!main.is_finished(), "stop_output aborted the acquisition");
+
+    let window = source.window(0).await.expect("a window after stop_output");
+    assert_eq!(processes.jobs().len(), 2);
+    assert_ne!(window.spool_path(), first_path);
+}
+
 /// A source that needs an encode without a usable NVENC falls back.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_cpu_encode_falls_back() {
     let dir = TempDir::new().expect("temp dir");
     let mut probe = probe_video();
@@ -657,11 +1004,21 @@ async fn a_cpu_encode_falls_back() {
 
     assert!(error.is(MediaErrorCode::UnsupportedSource), "{error:?}");
     assert!(processes.jobs().is_empty(), "a CPU encode was started");
-    assert!(processes.main_file().is_finished());
+    assert_eq!(
+        processes.meter_aborts(),
+        1,
+        "the meter survived the CPU-encode fallback"
+    );
+    let main = processes.main_file();
+    assert!(main.is_finished());
+    assert!(
+        !main.path().exists(),
+        "the acquisition spool survived the CPU-encode fallback"
+    );
 }
 
 /// Normalization disabled starts without a meter and keeps the level.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn normalization_off_keeps_the_level() {
     let dir = TempDir::new().expect("temp dir");
     let processes = Arc::new(FakeProcesses::new(probe_video()));
@@ -682,4 +1039,63 @@ async fn normalization_off_keeps_the_level() {
     let jobs = processes.jobs();
     assert_eq!(jobs.len(), 1);
     assert_eq!(jobs[0].level, AudioLevel::Keep);
+}
+
+/// A split source only starts its output once the separate audio track is a
+/// complete file, even after the level is already decided.
+#[tokio::test(start_paused = true)]
+async fn a_split_source_waits_for_the_audio_track_before_its_output() {
+    let dir = TempDir::new().expect("temp dir");
+    let processes = Arc::new(FakeProcesses::new(probe_video()));
+    let task = open_task(
+        Arc::clone(&processes),
+        MediaConfig::default(),
+        split_plan(),
+        dir.path().to_path_buf(),
+    );
+
+    let sender = wait_for_meter(&processes).await;
+    sender.send_modify(|progress| {
+        progress.integrated_lufs = Some(-20.0);
+        progress.complete = true;
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        processes.jobs().is_empty(),
+        "the output started before the audio file completed"
+    );
+    assert!(
+        !task.is_finished(),
+        "open returned before the audio file completed"
+    );
+
+    processes.complete_audio();
+    let source = task.await.expect("task").expect("open");
+    assert!(matches!(
+        source.outcome(),
+        Some(NormalizedOutcome::Exact { .. })
+    ));
+    assert_eq!(processes.jobs().len(), 1);
+}
+
+/// A probe without a duration still gives the overlay the resolver's hint.
+#[tokio::test(start_paused = true)]
+async fn head_duration_falls_back_to_the_hint() {
+    let dir = TempDir::new().expect("temp dir");
+    let mut probe = probe_video();
+    probe.duration_sec = None;
+    let processes = Arc::new(FakeProcesses::new(probe));
+    let task = open_task_with_hint(
+        Arc::clone(&processes),
+        MediaConfig::default(),
+        single_plan(),
+        dir.path().to_path_buf(),
+        Some(12.5),
+    );
+
+    let sender = wait_for_meter(&processes).await;
+    sender.send_modify(|progress| progress.complete = true);
+    let source = task.await.expect("task").expect("open");
+
+    assert_eq!(source.head().duration_cs, Some(1_250));
 }

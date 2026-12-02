@@ -224,7 +224,7 @@ struct Shared {
     processes: Arc<dyn MediaProcesses>,
     config: MediaConfig,
     acquired: Acquired,
-    meter: Option<Box<dyn LiveMeter>>,
+    meter: Option<Arc<dyn LiveMeter>>,
     level: AudioLevel,
     treatment: VideoTreatment,
     probed: ProbeInfo,
@@ -236,9 +236,63 @@ struct Shared {
 pub struct NormalizingSource {
     shared: Arc<Shared>,
     output: GrowingFile,
-    live: Box<dyn LiveOutput>,
+    live: Arc<dyn LiveOutput>,
     head: ProgressiveHead,
     first_generation: bool,
+}
+
+/// Aborts every process and file an unfinished [`NormalizingSource::open`]
+/// started; disarmed once the source is fully built.
+struct OpenGuard {
+    /// Whether a drop still has to clean up.
+    armed: bool,
+    /// Live meter, once spawned.
+    meter: Option<Arc<dyn LiveMeter>>,
+    /// Output spool, once created.
+    output: Option<GrowingFile>,
+    /// Running fragmented output, once spawned.
+    live: Option<Arc<dyn LiveOutput>>,
+    /// Files of the acquisition, once started.
+    acquired: Option<Acquired>,
+}
+
+impl Default for OpenGuard {
+    fn default() -> Self {
+        Self {
+            armed: true,
+            meter: None,
+            output: None,
+            live: None,
+            acquired: None,
+        }
+    }
+}
+
+impl OpenGuard {
+    /// Disarms the guard once the source is complete.
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for OpenGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Some(live) = &self.live {
+            live.abort();
+        }
+        if let Some(output) = &self.output {
+            output.abort();
+        }
+        if let Some(meter) = &self.meter {
+            meter.abort();
+        }
+        if let Some(acquired) = &self.acquired {
+            abort_acquisition(acquired);
+        }
+    }
 }
 
 impl NormalizingSource {
@@ -247,8 +301,9 @@ impl NormalizingSource {
     /// `track_sec_hint` is the duration found by the resolver; it is used when
     /// the probe has none. The returned source holds the first output; its
     /// [`ProgressiveSource::window`] opens later outputs without measuring
-    /// again. Any error aborts every process and file already started, so the
-    /// caller can fall back to the full ingestion.
+    /// again. Any error, cancellation, or drop of this future aborts every
+    /// process and file already started, so the caller can fall back to the
+    /// full ingestion.
     pub async fn open(
         processes: Arc<dyn MediaProcesses>,
         config: &MediaConfig,
@@ -257,102 +312,148 @@ impl NormalizingSource {
         policy: GainPolicy,
         track_sec_hint: Option<f64>,
     ) -> MediaResult<Arc<NormalizingSource>> {
-        let started = std::time::Instant::now();
+        let log_started = std::time::Instant::now();
         let source_kind = source_kind(&plan);
         let split = matches!(&plan, AcquirePlan::Split { .. });
+        let mut guard = OpenGuard::default();
 
         let acquired = processes.start_acquisition(plan, config, spool_dir).await?;
-        let probed = match processes.probe_growing(config, &acquired.main).await {
-            Ok(probed) => probed,
-            Err(error) => {
-                abort_acquisition(&acquired);
-                return Err(error);
-            }
-        };
+        guard.acquired = Some(Acquired {
+            main: acquired.main.clone(),
+            audio: acquired.audio.clone(),
+        });
 
-        let has_audio = split || probed.has_audio;
-        let meter = if !config.video.audio_normalize || !has_audio {
-            None
-        } else {
+        // The meter starts before the probe, and the decision budget counts
+        // from this moment: a slow probe cannot delay the first fragment.
+        let meter: Option<Arc<dyn LiveMeter>> = if config.video.audio_normalize {
             let input = acquired.audio.as_ref().unwrap_or(&acquired.main).clone();
-            match processes.spawn_meter(config, input) {
-                Ok(meter) => Some(meter),
-                Err(error) => {
-                    abort_acquisition(&acquired);
-                    return Err(error);
-                }
-            }
-        };
-
-        // A CPU encode cannot keep up with live playback. Only ask the
-        // capability when the source actually needs an encode.
-        let treatment = plan_video_treatment(&probed, config, false);
-        let treatment = if matches!(treatment, VideoTreatment::Encode { .. }) {
-            let nvenc = processes.nvenc_available(config).await;
-            plan_video_treatment(&probed, config, nvenc)
+            Some(Arc::from(processes.spawn_meter(config, input)?))
         } else {
-            treatment
+            None
         };
-        if let VideoTreatment::Encode { encoder, .. } = &treatment {
-            if encoder != NVENC_ENCODER {
-                abort_meter(meter.as_deref());
-                abort_acquisition(&acquired);
-                return Err(unsupported(
-                    "l'encodage vidéo processeur ne peut pas suivre la lecture en direct",
-                ));
-            }
-        }
+        guard.meter = meter.as_ref().map(Arc::clone);
+        let decision_started = tokio::time::Instant::now();
+        let (track_sec_tx, track_sec) = watch::channel(track_sec_hint);
 
-        let track_sec = probed.duration_sec.or(track_sec_hint);
-        let (level, outcome) =
-            match meter.as_ref() {
-                None => (
-                    AudioLevel::Keep,
-                    NormalizedOutcome::Exact {
-                        level: AudioLevel::Keep,
-                    },
-                ),
-                Some(meter) => {
-                    let decision =
-                        match decide(meter.as_ref(), config, split, track_sec, &policy, &acquired)
-                            .await
-                        {
-                            Ok(decision) => decision,
-                            Err(error) => {
-                                abort_meter(Some(meter.as_ref()));
-                                abort_acquisition(&acquired);
-                                return Err(error);
-                            }
-                        };
-                    match decision {
-                        GainDecision::Exact(level) => {
-                            let outcome = NormalizedOutcome::Exact {
-                                level: level.clone(),
-                            };
-                            (level, outcome)
-                        }
-                        GainDecision::Estimated(level) => {
-                            let outcome = NormalizedOutcome::Estimated {
-                                level: level.clone(),
-                            };
-                            (level, outcome)
-                        }
-                        GainDecision::Wait | GainDecision::Unmeasurable => {
-                            abort_meter(Some(meter.as_ref()));
-                            abort_acquisition(&acquired);
-                            return Err(unsupported("le niveau sonore n'a pas pu être décidé"));
-                        }
-                    }
+        // The probe and the gain decision run together. The probe publishes the
+        // duration it finds, starts the NVENC check as soon as the treatment
+        // needs one, and lets a CPU refusal or a probe error abort at once.
+        let (probed, treatment, decision) = async {
+            let probe = async {
+                let probed = processes.probe_growing(config, &acquired.main).await?;
+                let _sent = track_sec_tx.send(probed.duration_sec.or(track_sec_hint));
+                let planned = plan_video_treatment(&probed, config, false);
+                let treatment = if matches!(planned, VideoTreatment::Encode { .. }) {
+                    plan_video_treatment(&probed, config, processes.nvenc_available(config).await)
+                } else {
+                    planned
+                };
+                Ok::<_, MediaError>((probed, treatment))
+            };
+            tokio::pin!(probe);
+            let judge = async {
+                match meter.as_deref() {
+                    None => Ok::<_, MediaError>(None),
+                    Some(meter) => decide(
+                        meter,
+                        config,
+                        split,
+                        &track_sec,
+                        &policy,
+                        &acquired.main,
+                        acquired.audio.as_ref(),
+                        decision_started,
+                    )
+                    .await
+                    .map(Some),
                 }
             };
+            tokio::pin!(judge);
+
+            let mut probed = None;
+            let mut decision = None;
+            loop {
+                if probed.is_none() {
+                    tokio::select! {
+                        biased;
+                        result = &mut probe => {
+                            let (value, planned) = result?;
+                            if is_cpu_encode(&planned) {
+                                return Err(unsupported(
+                                    "l'encodage vidéo processeur ne peut pas suivre la lecture en direct",
+                                ));
+                            }
+                            // A video without audio needs no decision at all.
+                            let needs_decision = source_has_audio(split, &value);
+                            probed = Some((value, planned));
+                            if !needs_decision {
+                                break;
+                            }
+                        }
+                        result = &mut judge, if decision.is_none() => {
+                            decision = Some(result);
+                        }
+                    }
+                } else if decision.is_none() {
+                    decision = Some(judge.as_mut().await);
+                } else {
+                    break;
+                }
+                if probed.is_some() && decision.is_some() {
+                    break;
+                }
+            }
+            let (probed, treatment) = probed.ok_or_else(internal_state)?;
+            Ok::<_, MediaError>((probed, treatment, decision))
+        }
+        .await?;
+
+        let has_audio = source_has_audio(split, &probed);
+        let meter = if has_audio {
+            meter
+        } else {
+            abort_meter(meter.as_deref());
+            guard.meter = None;
+            None
+        };
+        // Without an audio track the decision is irrelevant, even when the
+        // meter already failed on the video-only main file.
+        let decision = if has_audio {
+            match decision {
+                Some(result) => result?,
+                None => return Err(internal_state()),
+            }
+        } else {
+            None
+        };
+        let (level, outcome) = match decision {
+            Some(GainDecision::Exact(level)) => {
+                let outcome = NormalizedOutcome::Exact {
+                    level: level.clone(),
+                };
+                (level, outcome)
+            }
+            Some(GainDecision::Estimated(level)) => {
+                let outcome = NormalizedOutcome::Estimated {
+                    level: level.clone(),
+                };
+                (level, outcome)
+            }
+            Some(GainDecision::Wait | GainDecision::Unmeasurable) => {
+                return Err(unsupported("le niveau sonore n'a pas pu être décidé"));
+            }
+            None if meter.is_none() => (
+                AudioLevel::Keep,
+                NormalizedOutcome::Exact {
+                    level: AudioLevel::Keep,
+                },
+            ),
+            None => return Err(internal_state()),
+        };
 
         let inputs = match &acquired.audio {
             Some(audio) => {
-                if let Err(error) = audio.wait_finished().await {
-                    abort_meter(meter.as_deref());
-                    abort_acquisition(&acquired);
-                    return Err(error);
-                }
+                audio.wait_finished().await?;
                 OutputInputs::Split {
                     video: feed(&acquired.main),
                     audio: audio.path().to_path_buf(),
@@ -364,40 +465,21 @@ impl NormalizingSource {
         };
 
         let no_video = treatment == VideoTreatment::NoVideo;
-        let (writer, output) = match growing_file(normalized_path(spool_dir, no_video)) {
-            Ok(pair) => pair,
-            Err(error) => {
-                abort_meter(meter.as_deref());
-                abort_acquisition(&acquired);
-                return Err(error);
-            }
-        };
+        let (writer, output) = growing_file(normalized_path(spool_dir, no_video))?;
+        guard.output = Some(output.clone());
         let job = FragmentedJob {
             inputs,
             start_cs: 0,
             video: treatment.clone(),
             level: level.clone(),
         };
-        let live = match processes.spawn_fragmented(config, job, writer) {
-            Ok(live) => live,
-            Err(error) => {
-                output.abort();
-                abort_meter(meter.as_deref());
-                abort_acquisition(&acquired);
-                return Err(error);
-            }
-        };
-        if let Err(error) = live.first_fragment().await {
-            live.abort();
-            output.abort();
-            abort_meter(meter.as_deref());
-            abort_acquisition(&acquired);
-            return Err(error);
-        }
+        let live: Arc<dyn LiveOutput> = Arc::from(processes.spawn_fragmented(config, job, writer)?);
+        guard.live = Some(Arc::clone(&live));
+        live.first_fragment().await?;
 
         tracing::info!(
             source_kind,
-            elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            elapsed_ms = u64::try_from(log_started.elapsed().as_millis()).unwrap_or(u64::MAX),
             decision = outcome_name(&outcome),
             gain_db = level_gain_db(&level),
             video = treatment_name(&treatment),
@@ -414,7 +496,7 @@ impl NormalizingSource {
             height: probed.height.map(i64::from),
         };
 
-        Ok(Arc::new(NormalizingSource {
+        let source = Arc::new(NormalizingSource {
             shared: Arc::new(Shared {
                 processes,
                 config: config.clone(),
@@ -430,12 +512,16 @@ impl NormalizingSource {
             live,
             head,
             first_generation: true,
-        }))
+        });
+        guard.disarm();
+        Ok(source)
     }
 
     /// Opens a new output of the same source at `start_cs`.
     async fn window_at(&self, start_cs: u64) -> MediaResult<Arc<dyn ProgressiveSource>> {
+        let started = std::time::Instant::now();
         let shared = &self.shared;
+        ensure_acquisition_usable(shared).await?;
         let inputs = match &shared.acquired.audio {
             Some(audio) => {
                 audio.wait_finished().await?;
@@ -456,21 +542,28 @@ impl NormalizingSource {
             video: shared.treatment.clone(),
             level: shared.level.clone(),
         };
-        let live = match shared
-            .processes
-            .spawn_fragmented(&shared.config, job, writer)
-        {
-            Ok(live) => live,
-            Err(error) => {
-                output.abort();
-                return Err(error);
-            }
-        };
+        let live: Arc<dyn LiveOutput> =
+            match shared
+                .processes
+                .spawn_fragmented(&shared.config, job, writer)
+            {
+                Ok(live) => Arc::from(live),
+                Err(error) => {
+                    output.abort();
+                    return Err(error);
+                }
+            };
         if let Err(error) = live.first_fragment().await {
             live.abort();
             output.abort();
             return Err(error);
         }
+        tracing::info!(
+            start_cs,
+            elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            video = treatment_name(&shared.treatment),
+            "progressive: window"
+        );
         let head = ProgressiveHead {
             content_type: if no_video { AUDIO_MIME } else { VIDEO_MIME }.to_string(),
             total_bytes: None,
@@ -485,6 +578,17 @@ impl NormalizingSource {
             head,
             first_generation: false,
         }))
+    }
+}
+
+impl Drop for NormalizingSource {
+    fn drop(&mut self) {
+        // A generation that is dropped without abort() must not leave its own
+        // ffmpeg process and spool behind. The first generation keeps its
+        // explicit abort() semantics: the shared meter and acquisition are not
+        // touched here.
+        self.live.abort();
+        self.output.abort();
     }
 }
 
@@ -525,6 +629,11 @@ impl ProgressiveSource for NormalizingSource {
         }
     }
 
+    fn stop_output(&self) {
+        self.live.abort();
+        self.output.abort();
+    }
+
     async fn window(&self, start_cs: u64) -> MediaResult<Arc<dyn ProgressiveSource>> {
         self.window_at(start_cs).await
     }
@@ -552,21 +661,22 @@ async fn decide(
     meter: &dyn LiveMeter,
     config: &MediaConfig,
     split: bool,
-    track_sec: Option<f64>,
+    track_sec: &watch::Receiver<Option<f64>>,
     policy: &GainPolicy,
-    acquired: &Acquired,
+    main: &GrowingFile,
+    audio: Option<&GrowingFile>,
+    started: tokio::time::Instant,
 ) -> MediaResult<GainDecision> {
     let mut progress = meter.progress();
-    let started = tokio::time::Instant::now();
     let wait = async {
         loop {
-            if let Some(error) = acquisition_failure(acquired) {
+            if let Some(error) = acquisition_failure(main, audio) {
                 return Err(error);
             }
             let decision = decide_gain(
                 &progress.borrow(),
                 started.elapsed(),
-                track_sec,
+                *track_sec.borrow(),
                 split,
                 policy,
                 &config.video.loudnorm,
@@ -601,11 +711,9 @@ async fn decide(
 }
 
 /// First acquisition failure, if a file already failed while waiting.
-fn acquisition_failure(acquired: &Acquired) -> Option<MediaError> {
-    acquired
-        .main
-        .failure()
-        .or_else(|| acquired.audio.as_ref().and_then(GrowingFile::failure))
+fn acquisition_failure(main: &GrowingFile, audio: Option<&GrowingFile>) -> Option<MediaError> {
+    main.failure()
+        .or_else(|| audio.and_then(GrowingFile::failure))
 }
 
 /// Input feed of a growing file: a file once complete, a pipe otherwise.
@@ -630,6 +738,48 @@ fn abort_meter(meter: Option<&dyn LiveMeter>) {
     if let Some(meter) = meter {
         meter.abort();
     }
+}
+
+/// Whether this source has an audio track to measure.
+///
+/// A split source always does: its probed main file is the video-only track,
+/// and the separate audio track is acquired next to it.
+fn source_has_audio(split: bool, probed: &ProbeInfo) -> bool {
+    split || probed.has_audio
+}
+
+/// Whether the treatment would encode on the CPU, which cannot keep up live.
+fn is_cpu_encode(treatment: &VideoTreatment) -> bool {
+    matches!(
+        treatment,
+        VideoTreatment::Encode { encoder, .. } if encoder != NVENC_ENCODER
+    )
+}
+
+/// Rejects a window whose acquisition was failed or aborted.
+async fn ensure_acquisition_usable(shared: &Shared) -> MediaResult<()> {
+    for file in [Some(&shared.acquired.main), shared.acquired.audio.as_ref()] {
+        let Some(file) = file else {
+            continue;
+        };
+        if !file.is_finished() {
+            continue;
+        }
+        // An aborted file records no failure, and its spool is removed: feeding
+        // it would hand ffmpeg a deleted path.
+        if file.wait_finished().await.is_err() || !file.path().exists() {
+            return Err(unsupported("la source progressive a été interrompue"));
+        }
+    }
+    Ok(())
+}
+
+/// Error of an impossible intermediate state (never expected).
+fn internal_state() -> MediaError {
+    MediaError::new(
+        MediaErrorCode::TranscodeFailed,
+        "état interne incohérent de la normalisation progressive",
+    )
 }
 
 /// Path of a new normalized output (`normalized-<n>.mp4`, `.mp3` without video).

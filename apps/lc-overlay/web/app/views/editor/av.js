@@ -58,6 +58,12 @@ import { state } from '../../core/state.js';
 import { notify } from '../../core/toast.js';
 import { defaultAdjust } from './annotations.js';
 import {
+  clipHistoryRecipeMismatch,
+  pruneClipHistories,
+  saveClipHistory,
+  takeClipHistory,
+} from './clip-history.js';
+import {
   clampSelectionToRange,
   clipKeptDuration,
   clipRangePlaceholders,
@@ -150,6 +156,10 @@ export async function createAvEditor({ src, blob, kind, durationHint, artworkUrl
   edit.adjust = defaultAdjust();
   let history = [JSON.stringify(edit)];
   let historyIndex = 0;
+  // Undo stacks of the clips currently off stage, keyed by clip id. showClip
+  // saves the live pair on the way out and takes it back when it still
+  // describes the clip.
+  const clipHistories = new Map();
   let selection = null; // [start, end] in source seconds
   let cropMode = false;
   let cropRatio = 'free';
@@ -596,12 +606,37 @@ export async function createAvEditor({ src, blob, kind, durationHint, artworkUrl
     }
   }
 
+  // Keeps the undo stack of the clip being left, then forgets the clips the
+  // montage no longer has. A deleted current clip has no id to save: its stale
+  // map entry is pruned instead of being written back.
+  function rememberClipHistory() {
+    const clip = displayedClip();
+    if (clip) {
+      saveClipHistory(
+        clipHistories,
+        clip.id,
+        history,
+        historyIndex,
+        JSON.stringify(clip.edit ?? null),
+      );
+    }
+    pruneClipHistories(
+      clipHistories,
+      new Set(montageTimeline.model.clips.map((current) => current.id)),
+    );
+  }
+
   // Puts `clip` on stage, or nothing. Called by the playback controller only,
   // whenever the clip under the playhead changes. The tools then edit it.
+  //
+  // The clip being left keeps the stage, and the tools keep editing it, until
+  // the next clip's media has loaded: its history is stored only when the
+  // stage actually changes, so a change made during that load stays in it.
   async function showClip(clip) {
     saveEditedClip();
     const token = ++showToken;
     if (!clip) {
+      rememberClipHistory();
       editedClipId = null;
       syncClipRange();
       syncResultLine();
@@ -620,6 +655,7 @@ export async function createAvEditor({ src, blob, kind, durationHint, artworkUrl
       }
     } catch {
       if (token === showToken) {
+        rememberClipHistory();
         editedClipId = null;
         syncClipRange();
         syncResultLine();
@@ -633,12 +669,25 @@ export async function createAvEditor({ src, blob, kind, durationHint, artworkUrl
     }
     const loaded = Number(media.duration);
     duration = Number.isFinite(loaded) && loaded > 0 ? loaded : source.durationSec;
+    rememberClipHistory();
     editedClipId = clip.id;
-    edit = clip.editorState?.edit ? structuredClone(clip.editorState.edit) : editFromRecipe(clip.edit, duration);
+    // A recipe changed while the clip was off stage means the cached editor
+    // state is stale too: rebuild from the recipe instead of restoring it.
+    const recipe = JSON.stringify(clip.edit ?? null);
+    const changedElsewhere = clipHistoryRecipeMismatch(clipHistories, clip.id, recipe);
+    edit =
+      changedElsewhere || !clip.editorState?.edit
+        ? editFromRecipe(clip.edit, duration)
+        : structuredClone(clip.editorState.edit);
     edit.objects = Array.isArray(edit.objects) ? edit.objects : [];
     edit.adjust = edit.adjust || defaultAdjust();
-    history = [JSON.stringify(edit)];
-    historyIndex = 0;
+    // The stack only comes back when the stored current entry still describes
+    // this clip; a clip changed elsewhere starts as a new, fresh history.
+    const entry = JSON.stringify(edit);
+    const taken = takeClipHistory(clipHistories, clip.id, entry);
+    const storedHistory = changedElsewhere ? null : taken;
+    history = storedHistory ? storedHistory.entries : [entry];
+    historyIndex = storedHistory ? storedHistory.index : 0;
     selection = null;
     // The clip's own range bounds the cut tool and labels the trim fields.
     syncClipRange();

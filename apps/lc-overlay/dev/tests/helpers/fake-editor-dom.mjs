@@ -440,9 +440,11 @@ class FakeMediaElement extends FakeNode {
       return;
     }
     this._metadataQueued = true;
+    // A file registered with `hold` (a promise) reports its metadata only once
+    // that promise settles, so a test can keep a load in flight.
+    const file = fakeEnvironment.mediaMetadata.get(this._src) || { durationSec: 0, videoWidth: 0 };
     const metadata = () => {
       this._metadataQueued = false;
-      const file = fakeEnvironment.mediaMetadata.get(this._src) || { durationSec: 0, videoWidth: 0 };
       if (file.error) {
         this.dispatchEvent({ type: 'error' });
         return;
@@ -452,7 +454,11 @@ class FakeMediaElement extends FakeNode {
       this.videoHeight = Number(file.videoHeight) || 0;
       this.dispatchEvent({ type: 'loadedmetadata' });
     };
-    queueMicrotask(metadata);
+    if (file.hold) {
+      file.hold.then(metadata);
+    } else {
+      queueMicrotask(metadata);
+    }
   }
 
   load() {}

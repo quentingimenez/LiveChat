@@ -174,6 +174,12 @@ Surfaces, actions et colonnes :
   `lc_discord::rights::requirement`. `/lier` reste réservé aux administrateurs
   Discord et n'est pas réglable.
 
+Le drapeau `discordAdminIsAdmin` (défaut `true`, ligne absente de
+`server_flags`) traite un administrateur du serveur Discord comme la colonne
+`admin`. Il ne remplace pas un compte lié pour `msg`, `tts` et `mediaAdd`, qui
+exigent toujours un membre actif lié (`lc_discord::rights::check`) ; un
+administrateur non lié y reste dans la colonne `none`.
+
 Cellules figées (renvoyées avec `"fixed": true`, refusées en écriture avec
 `400 fixed_right`) : toute la colonne `admin` de `overlay` et `extension`,
 `receiveMedia` pour tous, `discord.info` pour tous.

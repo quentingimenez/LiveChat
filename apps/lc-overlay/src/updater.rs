@@ -1,20 +1,29 @@
 //! Automatic updates (Tauri 2 updater plugin).
 //!
 //! The overlay reads `latest.json` from the GitHub release marked *Latest*
-//! right at start, every time the board opens, and every 6 hours. A newer
-//! version is downloaded and its minisign signature verified in the background,
-//! then kept in memory. Release builds then install it on their own once the
-//! overlay has stayed free for a minute (no media, no queued play, no upload,
-//! board hidden), and install it when LiveChat quits if that never happened.
-//! The `autoUpdate` device setting turns that zero-click path off: the board
-//! then announces the download and offers the installation in a banner, and
-//! the quit install is skipped. Manual installs stay available (banner and
+//! right at start, every time the board opens or closes, then every
+//! `CHECK_INTERVAL` (15 minutes) while LiveChat runs. A failed check is retried
+//! quickly, with an exponential backoff capped at `CHECK_INTERVAL`: a machine
+//! started at login often has no network yet, and waiting six hours for the
+//! next check kept old versions installed for days. A newer version is
+//! downloaded and its minisign signature verified in the background, then kept
+//! in memory.
+//!
+//! Release builds then install it on their own as soon as the overlay is free
+//! (no media on screen or queued, no upload running, no placement, board hidden
+//! or minimized). During `LAUNCH_INSTALL_WINDOW` after the process starts, an
+//! open board does not block the install: an update found at launch is applied
+//! right away, as users expect. When the overlay never stays free, the update
+//! is installed when LiveChat quits (tray › Quitter), so the download is not
+//! lost. The `autoUpdate` device setting turns that zero-click path off: the
+//! board then announces the download and offers the installation in a banner,
+//! and the quit install is skipped. Manual installs stay available (banner and
 //! Settings), and the NSIS installer runs in passive mode and relaunches
 //! LiveChat; the quit install skips the relaunch, so the update applies at the
 //! next start.
 //!
-//! Debug builds skip the start checks, the 6-hour checks and the automatic
-//! install; opening the board and the Settings button still check.
+//! Debug builds skip the periodic checks and the automatic install; opening or
+//! closing the board and the Settings button still check.
 
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -23,11 +32,15 @@ use serde::Serialize;
 use tauri::{AppHandle, Manager, Wry};
 use tauri_plugin_updater::{Update, UpdaterExt};
 
-const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
-/// How long the overlay must stay free before installing on its own.
-const AUTO_INSTALL_GRACE: Duration = Duration::from_secs(60);
+/// Delay between two regular checks once the updater works.
+const CHECK_INTERVAL: Duration = Duration::from_secs(15 * 60);
+/// First delay before retrying a failed check (network not ready yet, etc.).
+const RETRY_INTERVAL: Duration = Duration::from_secs(60);
+/// After a launch, an open board does not delay the install this long: the
+/// update found at start is applied immediately, as expected from a startup.
+const LAUNCH_INSTALL_WINDOW: Duration = Duration::from_secs(5 * 60);
 /// How often the automatic installer looks at the overlay state.
-const AUTO_INSTALL_POLL: Duration = Duration::from_secs(5);
+const AUTO_INSTALL_POLL: Duration = Duration::from_secs(2);
 
 /// Updater state shown to the board.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -70,9 +83,19 @@ enum Phase {
 }
 
 /// Managed state: the current phase, with the verified package once ready.
-#[derive(Default)]
 pub struct UpdaterState {
     phase: Mutex<Phase>,
+    /// Process start, the base of [`LAUNCH_INSTALL_WINDOW`].
+    started: Instant,
+}
+
+impl Default for UpdaterState {
+    fn default() -> Self {
+        Self {
+            phase: Mutex::new(Phase::default()),
+            started: Instant::now(),
+        }
+    }
 }
 
 impl UpdaterState {
@@ -145,8 +168,9 @@ fn publish(app: &AppHandle<Wry>) {
     }
 }
 
-/// Checks right away, then every 6 hours, and installs the update on its own
-/// once the overlay is free (release builds only).
+/// Checks right away, then every `CHECK_INTERVAL` (retrying a failed check
+/// sooner), and installs the update on its own once the overlay is free
+/// (release builds only).
 pub fn start(app: &AppHandle<Wry>) {
     if cfg!(debug_assertions) {
         tracing::info!(
@@ -156,9 +180,16 @@ pub fn start(app: &AppHandle<Wry>) {
     }
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
+        let mut failures = 0_u32;
         loop {
-            log_check(&check_and_download(&handle).await);
-            tokio::time::sleep(CHECK_INTERVAL).await;
+            let status = check_and_download(&handle).await;
+            log_check(&status);
+            failures = if status.state == UpdateState::Error {
+                failures.saturating_add(1)
+            } else {
+                0
+            };
+            tokio::time::sleep(next_check_delay(failures)).await;
         }
     });
     let handle = app.clone();
@@ -167,7 +198,7 @@ pub fn start(app: &AppHandle<Wry>) {
     });
 }
 
-/// Checks without waiting for the result (board opening).
+/// Checks without waiting for the result (board opening and closing).
 pub fn check_in_background(app: &AppHandle<Wry>) {
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
@@ -179,64 +210,74 @@ fn log_check(status: &UpdateStatus) {
     tracing::info!(state = ?status.state, message = %status.message, "vérification des mises à jour");
 }
 
-/// Delays the automatic install until the overlay has stayed free long enough.
-#[derive(Debug, Default)]
-struct AutoInstallWindow {
-    since: Option<Instant>,
+/// Delay before the next regular check: `CHECK_INTERVAL` once a check
+/// succeeded, otherwise an exponential backoff starting at `RETRY_INTERVAL`
+/// and capped at `CHECK_INTERVAL` (pure, for tests).
+fn next_check_delay(failures: u32) -> Duration {
+    if failures == 0 {
+        return CHECK_INTERVAL;
+    }
+    let exponent = failures.saturating_sub(1).min(4);
+    RETRY_INTERVAL
+        .saturating_mul(1_u32 << exponent)
+        .min(CHECK_INTERVAL)
 }
 
-impl AutoInstallWindow {
-    /// Arms on the first eligible observation, starts over when automatic
-    /// installs are off or the overlay becomes busy again, and reports `true`
-    /// once the grace delay elapsed.
-    fn ready(&mut self, enabled: bool, eligible: bool, now: Instant) -> bool {
-        if !enabled || !eligible {
-            self.since = None;
-            return false;
-        }
-        let since = *self.since.get_or_insert(now);
-        now.duration_since(since) >= AUTO_INSTALL_GRACE
-    }
+/// Whether installing now would disturb nothing (pure, for tests).
+///
+/// `board_in_the_way` must already ignore a minimized board (visible and not
+/// minimized, see `windows::board_blocks_install`). `since_launch` comes from
+/// [`UpdaterState::started`]: an update found at launch is installed right away
+/// even with the board open, and the board then has to be closed.
+fn should_install(
+    auto_update: bool,
+    ready: bool,
+    board_in_the_way: bool,
+    placement_active: bool,
+    uploading: bool,
+    playback_idle: bool,
+    since_launch: Duration,
+) -> bool {
+    auto_update
+        && ready
+        && !placement_active
+        && !uploading
+        && playback_idle
+        && (!board_in_the_way || since_launch <= LAUNCH_INSTALL_WINDOW)
 }
 
-/// Whether installing now would disturb nothing: an update is ready, the board
-/// is hidden, no media plays or waits, no upload runs, and the user is not
-/// placing the overlay zone.
-fn auto_install_eligible(app: &AppHandle<Wry>) -> bool {
-    if app.state::<UpdaterState>().ready_version().is_none() {
-        return false;
-    }
-    if crate::windows::board_visible(app) || crate::placement::is_active() {
-        return false;
-    }
-    if app
-        .state::<crate::net::upload::UploadRegistry>()
-        .has_active()
-    {
-        return false;
-    }
-    app.state::<crate::state::AppState>().playback_idle()
+/// Whether installing the ready update right now would interrupt nothing.
+fn auto_install_eligible(app: &AppHandle<Wry>, now: Instant) -> bool {
+    let updater = app.state::<UpdaterState>();
+    let state = app.state::<crate::state::AppState>();
+    should_install(
+        state.config_snapshot().auto_update,
+        updater.ready_version().is_some(),
+        crate::windows::board_blocks_install(app),
+        crate::placement::is_active(),
+        app.state::<crate::net::upload::UploadRegistry>()
+            .has_active(),
+        state.playback_idle(),
+        now.saturating_duration_since(updater.started),
+    )
 }
 
-/// Installs the ready update once the overlay has been free for the grace
-/// delay. Nothing is downloaded here: only the package already verified by
-/// `check_and_download` is installed.
+/// Installs the ready update as soon as nothing would be interrupted: right
+/// away at launch (the board may still be open), then once the board is
+/// hidden and no media, upload or placement is active. Nothing is downloaded
+/// here: only the package already verified by `check_and_download` is
+/// installed.
 async fn auto_install(app: &AppHandle<Wry>) {
-    let mut window = AutoInstallWindow::default();
     loop {
-        tokio::time::sleep(AUTO_INSTALL_POLL).await;
-        let enabled = app
-            .state::<crate::state::AppState>()
-            .config_snapshot()
-            .auto_update;
-        if window.ready(enabled, auto_install_eligible(app), Instant::now()) {
+        if auto_install_eligible(app, Instant::now()) {
             match install(app) {
                 Ok(()) => tracing::info!("mise à jour lancée automatiquement"),
-                // The failed phase makes the window empty again; a later check
+                // The failed phase makes the updater empty again; a later check
                 // can download the update anew and retry.
                 Err(error) => tracing::warn!(%error, "installation automatique impossible"),
             }
         }
+        tokio::time::sleep(AUTO_INSTALL_POLL).await;
     }
 }
 
@@ -347,6 +388,19 @@ fn install_with(app: &AppHandle<Wry>, restart: bool) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    /// Directly after the process started.
+    const AT_LAUNCH: Duration = Duration::ZERO;
+
+    /// One second after the launch install window closed.
+    fn after_launch() -> Duration {
+        LAUNCH_INSTALL_WINDOW + Duration::from_secs(1)
+    }
+
+    /// Update ready, automatic installs on, overlay free and board hidden.
+    fn free_at(since_launch: Duration) -> bool {
+        should_install(true, true, false, false, false, true, since_launch)
+    }
+
     #[test]
     fn status_serializes_in_camel_case_with_snake_case_states() {
         let status = describe(UpdateState::Ready, Some("3.2.0"), None);
@@ -364,61 +418,95 @@ mod tests {
         assert!(value["availableVersion"].is_null());
     }
 
+    /// Regression: the installer used to wait for the overlay to stay free for
+    /// a full minute, so a free overlay at launch never installed right away.
     #[test]
-    fn auto_install_waits_for_the_grace_delay() {
-        let mut window = AutoInstallWindow::default();
-        let start = Instant::now();
-        assert!(!window.ready(true, true, start));
-        assert!(!window.ready(
-            true,
-            true,
-            start + AUTO_INSTALL_GRACE - Duration::from_millis(1)
-        ));
-        assert!(window.ready(true, true, start + AUTO_INSTALL_GRACE));
+    fn installs_as_soon_as_the_overlay_is_free() {
+        assert!(free_at(AT_LAUNCH));
+        assert!(free_at(Duration::from_secs(1)));
+        assert!(free_at(Duration::from_secs(5)));
     }
 
     #[test]
-    fn auto_install_starts_over_when_the_overlay_becomes_busy() {
-        let mut window = AutoInstallWindow::default();
-        let start = Instant::now();
-        assert!(!window.ready(true, true, start));
-        assert!(!window.ready(true, false, start + Duration::from_secs(20)));
-        let free_again = start + Duration::from_secs(25);
-        assert!(!window.ready(true, true, free_again));
-        assert!(!window.ready(
-            true,
-            true,
-            free_again + AUTO_INSTALL_GRACE - Duration::from_millis(1)
+    fn installs_at_launch_even_with_the_board_open() {
+        assert!(should_install(
+            true, true, true, false, false, true, AT_LAUNCH
         ));
-        assert!(window.ready(true, true, free_again + AUTO_INSTALL_GRACE));
+        assert!(should_install(
+            true,
+            true,
+            true,
+            false,
+            false,
+            true,
+            LAUNCH_INSTALL_WINDOW
+        ));
     }
 
     #[test]
-    fn auto_install_does_not_arm_without_a_ready_update() {
-        let mut window = AutoInstallWindow::default();
-        let start = Instant::now();
-        assert!(!window.ready(true, false, start));
-        assert!(!window.ready(true, false, start + AUTO_INSTALL_GRACE));
-        assert!(!window.ready(true, true, start + AUTO_INSTALL_GRACE));
-        assert!(window.ready(true, true, start + 2 * AUTO_INSTALL_GRACE));
+    fn waits_for_the_board_to_close_after_the_launch_window() {
+        assert!(!should_install(
+            true,
+            true,
+            true,
+            false,
+            false,
+            true,
+            after_launch()
+        ));
+        // A hidden or minimized board is not in the way anymore.
+        assert!(free_at(after_launch()));
     }
 
     #[test]
-    fn turning_automatic_installs_off_disarms_the_window() {
-        let mut window = AutoInstallWindow::default();
-        let start = Instant::now();
-        assert!(!window.ready(false, true, start));
-        assert!(!window.ready(false, true, start + 2 * AUTO_INSTALL_GRACE));
-        // Back on: the grace delay starts from the first enabled observation,
-        // not from the observation made while the setting was off.
-        let enabled_again = start + 3 * AUTO_INSTALL_GRACE;
-        assert!(!window.ready(true, true, enabled_again));
-        assert!(!window.ready(
-            true,
-            true,
-            enabled_again + AUTO_INSTALL_GRACE - Duration::from_millis(1)
+    fn never_installs_while_the_overlay_is_busy() {
+        // Placement in progress.
+        assert!(!should_install(
+            true, true, false, true, false, true, AT_LAUNCH
         ));
-        assert!(window.ready(true, true, enabled_again + AUTO_INSTALL_GRACE));
+        // Upload in progress.
+        assert!(!should_install(
+            true, true, false, false, true, true, AT_LAUNCH
+        ));
+        // Media playing or queued.
+        assert!(!should_install(
+            true, true, false, false, false, false, AT_LAUNCH
+        ));
+        // The launch window does not lift those guards either.
+        assert!(!should_install(
+            true, true, true, false, false, false, AT_LAUNCH
+        ));
+    }
+
+    #[test]
+    fn never_installs_with_the_setting_off_or_without_a_ready_update() {
+        assert!(!should_install(
+            false, true, false, false, false, true, AT_LAUNCH
+        ));
+        assert!(!should_install(
+            true, false, false, false, false, true, AT_LAUNCH
+        ));
+        assert!(!should_install(
+            false,
+            true,
+            false,
+            false,
+            false,
+            true,
+            after_launch()
+        ));
+    }
+
+    #[test]
+    fn retries_a_failed_check_quickly_then_backs_off_to_the_regular_interval() {
+        assert_eq!(next_check_delay(0), CHECK_INTERVAL);
+        assert_eq!(next_check_delay(1), Duration::from_secs(60));
+        assert_eq!(next_check_delay(2), Duration::from_secs(120));
+        assert_eq!(next_check_delay(3), Duration::from_secs(240));
+        assert_eq!(next_check_delay(4), Duration::from_secs(480));
+        // 16 × 60 s is capped at the regular interval.
+        assert_eq!(next_check_delay(5), CHECK_INTERVAL);
+        assert_eq!(next_check_delay(u32::MAX), CHECK_INTERVAL);
     }
 
     #[test]

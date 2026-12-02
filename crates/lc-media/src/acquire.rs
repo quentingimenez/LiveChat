@@ -22,7 +22,7 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 use crate::config::MediaConfig;
-use crate::download::{add_source_cookie_args, ytdlp_common_args, YtdlpOptions};
+use crate::download::{add_source_cookie_args_named, ytdlp_common_args, YtdlpOptions};
 use crate::error::{MediaError, MediaErrorCode, MediaResult};
 use crate::growing::{growing_file, GrowingFile, GrowingWriter};
 use crate::http;
@@ -344,6 +344,14 @@ fn spool_path(dir: &Path, sequence: u64, track: &str) -> PathBuf {
     dir.join(format!("acquire-{sequence}-{track}"))
 }
 
+/// Chemin du jar de cookies d'une acquisition (`acquire-<n>-cookies.txt`).
+///
+/// Le préfixe `acquire-` est aussi celui que le nettoyage des spools résiduels
+/// supprime : un jar laissé par un crash ne survit pas au démarrage suivant.
+fn cookie_path(dir: &Path, sequence: u64) -> PathBuf {
+    dir.join(format!("acquire-{sequence}-cookies.txt"))
+}
+
 /// `true` si le chemin de l'URL se termine par `.m3u8` (insensible à la casse).
 fn url_path_ends_with_m3u8(url: &str) -> bool {
     url::Url::parse(url.trim())
@@ -387,7 +395,19 @@ fn spawn_ytdlp_stream(
     track: &str,
 ) -> MediaResult<GrowingFile> {
     let mut args = build_ytdlp_stream_args(config, url, format);
-    add_source_cookie_args(&mut args, config, url, dir, &YtdlpOptions::default())?;
+    // Chaque acquisition a son propre jar, supprimé avec la supervision : les
+    // `yt-dlp` concurrents ne se disputent plus le `cookies.txt` partagé et le
+    // secret ne reste pas sur le disque.
+    let cookie_file = CookieFile {
+        path: cookie_path(dir, sequence),
+    };
+    add_source_cookie_args_named(
+        &mut args,
+        config,
+        url,
+        &cookie_file.path,
+        &YtdlpOptions::default(),
+    )?;
     let (writer, file) = growing_file(spool_path(dir, sequence, track))?;
     let program = config.tools.ytdlp.display().to_string();
     let mut child = match Command::new(&config.tools.ytdlp)
@@ -424,9 +444,34 @@ fn spawn_ytdlp_stream(
         file: file.clone(),
         timeout: config.download.timeout,
         max_size_bytes: config.download.max_size_bytes,
+        cookie_file,
     };
     tokio::spawn(supervise_ytdlp(supervisor));
     Ok(file)
+}
+
+/// Jar de cookies d'un processus `yt-dlp`, supprimé quand la supervision finit.
+///
+/// Possédé par la tâche de supervision, il disparaît sur tous les chemins de
+/// sortie : succès, échec, abandon et timeout. Un échec de suppression est
+/// seulement journalisé (le nettoyage des spools résiduels le rattrapera).
+struct CookieFile {
+    /// Chemin du jar Netscape écrit pour ce processus.
+    path: PathBuf,
+}
+
+impl Drop for CookieFile {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_file(&self.path) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                tracing::debug!(
+                    path = %self.path.display(),
+                    error = %error,
+                    "fichier de cookies d'acquisition non supprimé"
+                );
+            }
+        }
+    }
 }
 
 /// État possédé par la tâche qui surveille un `yt-dlp` de bout en bout.
@@ -439,6 +484,8 @@ struct YtdlpSupervisor {
     file: GrowingFile,
     timeout: Duration,
     max_size_bytes: u64,
+    /// Jar propre à ce processus, supprimé à la fin de la supervision.
+    cookie_file: CookieFile,
 }
 
 /// Surveille un `yt-dlp` : pompe sa sortie, draine son erreur et décide de la
@@ -453,6 +500,7 @@ async fn supervise_ytdlp(supervisor: YtdlpSupervisor) {
         file,
         timeout,
         max_size_bytes,
+        cookie_file,
     } = supervisor;
     // `wait` owns the child and polls it; the kill signal lets the supervisor
     // stop a process whose pipes are inherited by a grandchild (ffmpeg).
@@ -488,6 +536,7 @@ async fn supervise_ytdlp(supervisor: YtdlpSupervisor) {
         max_size_bytes,
         program,
         READER_GRACE,
+        Some(cookie_file),
     )
     .await;
 }
@@ -498,7 +547,8 @@ async fn supervise_ytdlp(supervisor: YtdlpSupervisor) {
 /// quand le processus doit être arrêté (timeout, abandon, ou fin normale). Les
 /// lecteurs restent bornés par `reader_grace` : un petit-fils qui garde les
 /// tuyaux ouverts ne peut pas bloquer la surveillance, et le fichier est
-/// toujours terminé au retour.
+/// toujours terminé au retour. `cookie_file` est le jar de cookies propre au
+/// processus : il est supprimé à la sortie, quel qu'en soit le chemin.
 #[allow(clippy::too_many_arguments)]
 async fn supervise_streams<O, E, W, K>(
     stdout: O,
@@ -511,6 +561,7 @@ async fn supervise_streams<O, E, W, K>(
     max_size_bytes: u64,
     program: String,
     reader_grace: Duration,
+    _cookie_file: Option<CookieFile>,
 ) where
     O: AsyncRead + Unpin + Send + 'static,
     E: AsyncRead + Unpin + Send + 'static,
@@ -1208,6 +1259,7 @@ mod tests {
             1024,
             "yt-dlp".to_string(),
             Duration::from_secs(1),
+            None,
         )
         .await;
 
@@ -1246,6 +1298,7 @@ mod tests {
             1024,
             "yt-dlp".to_string(),
             Duration::from_secs(1),
+            None,
         )
         .await;
 
@@ -1274,6 +1327,7 @@ mod tests {
             1024,
             "yt-dlp".to_string(),
             Duration::from_secs(1),
+            None,
         )
         .await;
 
@@ -1303,6 +1357,7 @@ mod tests {
             1024,
             "yt-dlp".to_string(),
             Duration::from_millis(10),
+            None,
         )
         .await;
 
@@ -1330,6 +1385,7 @@ mod tests {
             1024,
             "yt-dlp".to_string(),
             Duration::from_millis(10),
+            None,
         )
         .await;
 
@@ -1357,6 +1413,7 @@ mod tests {
                 1024,
                 "yt-dlp".to_string(),
                 Duration::from_millis(20),
+                None,
             ),
         )
         .await;
@@ -1404,6 +1461,110 @@ mod tests {
             .expect("dossier lisible")
             .collect();
         assert!(remaining.is_empty(), "le spool doit être supprimé");
+    }
+
+    #[test]
+    fn two_acquisitions_get_different_cookie_files() {
+        let dir = Path::new("spool");
+        let first = cookie_path(dir, 11);
+        let second = cookie_path(dir, 12);
+
+        assert_ne!(
+            first, second,
+            "deux acquisitions ne doivent pas partager leur jar"
+        );
+        assert_eq!(
+            first.file_name().and_then(|name| name.to_str()),
+            Some("acquire-11-cookies.txt")
+        );
+        assert_eq!(
+            second.file_name().and_then(|name| name.to_str()),
+            Some("acquire-12-cookies.txt")
+        );
+        // Le préfixe `acquire-` est celui que le nettoyage des spools
+        // résiduels supprime au démarrage suivant.
+        assert!(first
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with("acquire-")));
+    }
+
+    /// Le jar de cookies d'un `yt-dlp` ne survit pas à sa supervision : succès,
+    /// échec, abandon et timeout le suppriment tous.
+    #[tokio::test]
+    async fn the_cookie_file_is_removed_when_supervision_ends() {
+        let dir = TempDir::new().expect("dossier temporaire");
+
+        async fn run(
+            dir: &TempDir,
+            name: &str,
+            bytes: &[u8],
+            exit: Option<bool>,
+            abort: bool,
+            timeout: Duration,
+        ) {
+            let cookie = dir.path().join(format!("{name}-cookies.txt"));
+            std::fs::write(&cookie, "# Netscape HTTP Cookie File\n").expect("jar écrit");
+            let (mut stdout_writer, stdout_reader) = tokio::io::duplex(64);
+            let (stderr_writer, stderr_reader) = tokio::io::duplex(64);
+            stdout_writer
+                .write_all(bytes)
+                .await
+                .expect("écriture stdout");
+            drop(stdout_writer);
+            drop(stderr_writer);
+            let (writer, file) = supervised_file(dir, &format!("{name}.bin"));
+            if abort {
+                file.abort();
+            }
+            let wait: Pin<Box<dyn std::future::Future<Output = std::io::Result<bool>> + Send>> =
+                match exit {
+                    Some(exit_ok) => Box::pin(async move { Ok::<bool, std::io::Error>(exit_ok) }),
+                    None => Box::pin(std::future::pending()),
+                };
+
+            supervise_streams(
+                stdout_reader,
+                stderr_reader,
+                wait,
+                || {},
+                writer,
+                file.clone(),
+                timeout,
+                1024,
+                "yt-dlp".to_string(),
+                Duration::from_millis(10),
+                Some(CookieFile {
+                    path: cookie.clone(),
+                }),
+            )
+            .await;
+
+            assert!(
+                !cookie.exists(),
+                "le jar a survécu à la fin de la supervision ({name})"
+            );
+        }
+
+        run(
+            &dir,
+            "success",
+            b"hello",
+            Some(true),
+            false,
+            Duration::from_secs(5),
+        )
+        .await;
+        run(
+            &dir,
+            "failure",
+            b"hello",
+            Some(false),
+            false,
+            Duration::from_secs(5),
+        )
+        .await;
+        run(&dir, "abort", b"", None, true, Duration::from_secs(5)).await;
+        run(&dir, "timeout", b"", None, false, Duration::from_millis(50)).await;
     }
 
     /// `pump` vide chaque bloc avant de publier son compte d'octets.

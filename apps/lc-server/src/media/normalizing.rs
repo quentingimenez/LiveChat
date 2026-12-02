@@ -89,6 +89,14 @@ pub trait MediaProcesses: Send + Sync {
     ) -> MediaResult<Box<dyn LiveOutput>>;
     /// Whether this machine can really encode with NVENC.
     async fn nvenc_available(&self, config: &MediaConfig) -> bool;
+    /// Advisory check: whether an NVENC encode could take its permit right now.
+    ///
+    /// The permit is still taken in [`MediaProcesses::spawn_fragmented`]; this
+    /// only lets an opening refuse before the whole pipeline (acquisition,
+    /// meter, decision) has run when no slot is free.
+    fn encode_slot_available(&self) -> bool {
+        true
+    }
 }
 
 /// A running loudness measurement.
@@ -282,6 +290,10 @@ impl MediaProcesses for PermitProcesses {
 
     async fn nvenc_available(&self, config: &MediaConfig) -> bool {
         self.inner.nvenc_available(config).await
+    }
+
+    fn encode_slot_available(&self) -> bool {
+        self.nvenc.available_permits() > 0
     }
 }
 
@@ -478,6 +490,14 @@ impl NormalizingSource {
                             if is_cpu_encode(&planned) {
                                 return Err(unsupported(
                                     "l'encodage vidéo processeur ne peut pas suivre la lecture en direct",
+                                ));
+                            }
+                            // The permit is only taken at spawn_fragmented;
+                            // refusing here keeps a saturated NVENC queue from
+                            // paying for the whole acquisition and decision.
+                            if is_nvenc_encode(&planned) && !processes.encode_slot_available() {
+                                return Err(unsupported(
+                                    "trop d'encodages NVENC simultanés",
                                 ));
                             }
                             // A video without audio needs no decision at all.
@@ -850,6 +870,14 @@ fn is_cpu_encode(treatment: &VideoTreatment) -> bool {
     matches!(
         treatment,
         VideoTreatment::Encode { encoder, .. } if encoder != NVENC_ENCODER
+    )
+}
+
+/// Whether the treatment is an NVENC encode (the one bounded by a permit).
+fn is_nvenc_encode(treatment: &VideoTreatment) -> bool {
+    matches!(
+        treatment,
+        VideoTreatment::Encode { encoder, .. } if encoder == NVENC_ENCODER
     )
 }
 

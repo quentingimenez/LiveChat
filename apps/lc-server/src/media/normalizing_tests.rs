@@ -66,6 +66,7 @@ struct FakeProcesses {
     probe_delay: Duration,
     probe_error: Option<MediaError>,
     nvenc: AtomicBool,
+    encode_slot: AtomicBool,
     state: Mutex<FakeState>,
     meter_sender: Mutex<Option<watch::Sender<LoudnessProgress>>>,
     meter_count: AtomicUsize,
@@ -85,6 +86,7 @@ impl FakeProcesses {
             probe_delay: Duration::ZERO,
             probe_error: None,
             nvenc: AtomicBool::new(true),
+            encode_slot: AtomicBool::new(true),
             state: Mutex::new(FakeState::default()),
             meter_sender: Mutex::new(None),
             meter_count: AtomicUsize::new(0),
@@ -100,6 +102,11 @@ impl FakeProcesses {
 
     fn with_nvenc(self, available: bool) -> Self {
         self.nvenc.store(available, Ordering::SeqCst);
+        self
+    }
+
+    fn with_encode_slot(self, available: bool) -> Self {
+        self.encode_slot.store(available, Ordering::SeqCst);
         self
     }
 
@@ -298,6 +305,10 @@ impl MediaProcesses for FakeProcesses {
 
     async fn nvenc_available(&self, _config: &MediaConfig) -> bool {
         self.nvenc.load(Ordering::SeqCst)
+    }
+
+    fn encode_slot_available(&self) -> bool {
+        self.encode_slot.load(Ordering::SeqCst)
     }
 }
 
@@ -1014,6 +1025,55 @@ async fn a_cpu_encode_falls_back() {
     assert!(
         !main.path().exists(),
         "the acquisition spool survived the CPU-encode fallback"
+    );
+}
+
+/// A source that needs an NVENC encode with no free slot falls back as soon as
+/// the treatment is planned: no output job runs and the level decision is not
+/// awaited.
+#[tokio::test(start_paused = true)]
+async fn a_missing_nvenc_slot_refuses_before_the_decision() {
+    let dir = TempDir::new().expect("temp dir");
+    let mut probe = probe_video();
+    probe.video_codec = Some("hevc".to_string());
+    let processes = Arc::new(
+        FakeProcesses::new(probe)
+            .with_nvenc(true)
+            .with_encode_slot(false),
+    );
+
+    let started = tokio::time::Instant::now();
+    let error = open_error(
+        open_direct(
+            &processes,
+            &MediaConfig::default(),
+            single_plan(),
+            dir.path(),
+        )
+        .await,
+    );
+
+    assert!(error.is(MediaErrorCode::UnsupportedSource), "{error:?}");
+    assert!(error.message().contains("NVENC"), "{error:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "the refusal waited for the 4 s decision budget: {:?}",
+        started.elapsed()
+    );
+    assert!(
+        processes.jobs().is_empty(),
+        "an output job was spawned without a NVENC slot"
+    );
+    assert_eq!(
+        processes.meter_aborts(),
+        1,
+        "the meter survived the NVENC refusal"
+    );
+    let main = processes.main_file();
+    assert!(main.is_finished());
+    assert!(
+        !main.path().exists(),
+        "the acquisition spool survived the NVENC refusal"
     );
 }
 

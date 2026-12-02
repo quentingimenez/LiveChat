@@ -986,13 +986,28 @@ pub(crate) fn add_source_cookie_args(
     temp_dir: &Path,
     options: &YtdlpOptions,
 ) -> MediaResult<()> {
+    add_source_cookie_args_named(args, config, url, &temp_dir.join("cookies.txt"), options)
+}
+
+/// Écrit le cookie de la source à `cookie_path` puis ajoute `--cookies`.
+///
+/// L'acquisition progressive passe son propre chemin : plusieurs `yt-dlp`
+/// concurrents ne doivent jamais partager (ni réécrire) le `cookies.txt`
+/// classique.
+pub(crate) fn add_source_cookie_args_named(
+    args: &mut Vec<String>,
+    config: &MediaConfig,
+    url: &str,
+    cookie_path: &Path,
+    options: &YtdlpOptions,
+) -> MediaResult<()> {
     let Some((cookie, domain)) = cookie_for_url(config, url, options) else {
         return Ok(());
     };
     if cookie.trim().is_empty() {
         return Ok(());
     }
-    let cookie_path = write_cookie_file(temp_dir, cookie, domain)?;
+    write_cookie_file_at(cookie_path, cookie, domain)?;
     if let Some(index) = args.iter().position(|argument| argument == "-o") {
         args.insert(index, cookie_path.display().to_string());
         args.insert(index, "--cookies".to_string());
@@ -1879,6 +1894,12 @@ pub fn write_cookie_file(
     domain: &str,
 ) -> MediaResult<PathBuf> {
     let path = temp_dir.join("cookies.txt");
+    write_cookie_file_at(&path, cookie_header, domain)?;
+    Ok(path)
+}
+
+/// Écrit le jar Netscape au chemin choisi par l'appelant.
+fn write_cookie_file_at(path: &Path, cookie_header: &str, domain: &str) -> MediaResult<()> {
     let mut lines = vec!["# Netscape HTTP Cookie File".to_string()];
     for (name, value) in parse_cookie_pairs(cookie_header) {
         // Un cookie vide n'a pas de valeur utile et `yt-dlp` peut le rejeter
@@ -1890,14 +1911,13 @@ pub fn write_cookie_file(
         }
     }
     lines.push(String::new());
-    fs::write(&path, lines.join("\n")).map_err(|error| {
+    fs::write(path, lines.join("\n")).map_err(|error| {
         MediaError::from_io(
             MediaErrorCode::DownloadFailed,
             "écriture du fichier de cookies",
             &error,
         )
-    })?;
-    Ok(path)
+    })
 }
 
 /// Parse un en-tête `Cookie` en paires nom/valeur (dernier gagne).
@@ -2477,6 +2497,35 @@ mod tests {
         let content = std::fs::read_to_string(directory.path().join("cookies.txt")).unwrap();
         assert!(content.contains(".tiktok.com"));
         assert!(!content.contains(".youtube.com"));
+    }
+
+    #[test]
+    fn a_named_acquire_cookie_file_is_written_at_the_given_path() {
+        let config = MediaConfig::from_pairs([("TIKTOK_COOKIE", "sessionid=tiktok")]);
+        let directory = tempfile::TempDir::new().unwrap();
+        let url = "https://www.tiktok.com/@a/video/1";
+        let options = YtdlpOptions::default();
+        let mut args = build_ytdlp_args(&config, url, directory.path(), &options);
+        let cookie_path = directory.path().join("acquire-7-cookies.txt");
+
+        add_source_cookie_args_named(&mut args, &config, url, &cookie_path, &options)
+            .expect("cookie nommé");
+
+        let cookie_index = args
+            .iter()
+            .position(|argument| argument == "--cookies")
+            .expect("--cookies ajouté");
+        assert_eq!(
+            args[cookie_index + 1],
+            cookie_path.display().to_string(),
+            "le chemin écrit doit être celui du jar nommé"
+        );
+        let content = std::fs::read_to_string(&cookie_path).unwrap();
+        assert!(content.contains(".tiktok.com"));
+        assert!(
+            !directory.path().join("cookies.txt").exists(),
+            "le jar nommé ne doit pas écrire le cookies.txt classique"
+        );
     }
 
     #[test]

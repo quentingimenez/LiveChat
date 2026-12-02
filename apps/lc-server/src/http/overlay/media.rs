@@ -420,9 +420,11 @@ pub(super) enum ProgressiveRange {
 ///
 /// `Range` n'est honoré que lorsque la taille totale est connue : sinon la
 /// longueur annoncée serait un mensonge et WebView2 pourrait tronquer la
-/// lecture. Le corps est un flux qui bloque sur chaque lecture tant que le
-/// téléchargement n'a pas produit la suite ; une erreur coupe le corps (les
-/// en-têtes sont déjà partis, l'échec ne peut plus se dire qu'en log).
+/// lecture. Dans ce cas la réponse annonce `Accept-Ranges: none` pour qu'un
+/// seek du navigateur ne soit pas interprété comme honoré. Le corps est un
+/// flux qui bloque sur chaque lecture tant que le téléchargement n'a pas
+/// produit la suite ; une erreur coupe le corps (les en-têtes sont déjà partis,
+/// l'échec ne peut plus se dire qu'en log).
 fn serve_progressive(
     source: Arc<dyn ProgressiveSource>,
     asset: &MediaAsset,
@@ -504,7 +506,13 @@ fn serve_progressive(
         HeaderValue::from_str(mime)
             .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
     );
-    headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    // Une taille inconnue interdit `Range` : annoncer `bytes` ferait croire au
+    // navigateur qu'un seek est honoré, alors que la réponse repart de zéro.
+    let accept_ranges = if total.is_some() { "bytes" } else { "none" };
+    headers.insert(
+        header::ACCEPT_RANGES,
+        HeaderValue::from_static(accept_ranges),
+    );
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     if let Some(length) = content_length {
         headers.insert(header::CONTENT_LENGTH, HeaderValue::from(length));
@@ -640,5 +648,133 @@ pub(super) async fn touch_asset(
         .map_err(lc_db::DbError::from)
     {
         warn!(asset_id = %asset.id, error = %db_error, "touch média impossible");
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
+mod tests {
+    use async_trait::async_trait;
+    use lc_domain::{MediaAssetId, MediaKind, MediaStatus};
+    use lc_media::error::MediaResult;
+    use lc_media::stream::ProgressiveHead;
+    use time::macros::utc_datetime;
+
+    use super::*;
+
+    /// Source minimale : seul l'en-tête compte pour les en-têtes HTTP.
+    struct HeadOnlySource {
+        head: ProgressiveHead,
+    }
+
+    #[async_trait]
+    impl ProgressiveSource for HeadOnlySource {
+        fn head(&self) -> &ProgressiveHead {
+            &self.head
+        }
+
+        fn spool_path(&self) -> &std::path::Path {
+            std::path::Path::new("progressive-header-test.mp4")
+        }
+
+        fn received_bytes(&self) -> u64 {
+            0
+        }
+
+        fn is_finished(&self) -> bool {
+            true
+        }
+
+        async fn read_at(&self, _offset: u64, _max: usize) -> MediaResult<Vec<u8>> {
+            Ok(Vec::new())
+        }
+
+        async fn finish(&self) -> MediaResult<u64> {
+            Ok(0)
+        }
+
+        fn abort(&self) {}
+    }
+
+    fn source(total: Option<u64>) -> Arc<dyn ProgressiveSource> {
+        Arc::new(HeadOnlySource {
+            head: ProgressiveHead {
+                content_type: "video/mp4".to_owned(),
+                total_bytes: total,
+                duration_cs: Some(1_000),
+                width: Some(1_280),
+                height: Some(720),
+            },
+        })
+    }
+
+    fn asset() -> MediaAsset {
+        let now = utc_datetime!(2026-11-10 12:00:00);
+        MediaAsset {
+            id: MediaAssetId::new_v4(),
+            source_hash: "hash-progressive-header-test".to_owned(),
+            source_url: "https://example.test/header.mp4".to_owned(),
+            source_title: None,
+            kind: MediaKind::Video,
+            mime: "video/mp4".to_owned(),
+            duration_sec: Some(10),
+            duration_cs: Some(1_000),
+            width: Some(1_280),
+            height: Some(720),
+            is_vertical: false,
+            storage_path: String::new(),
+            size_bytes: 10,
+            status: MediaStatus::Processing,
+            error: None,
+            last_accessed_at: now,
+            expires_at: now,
+            created_at: now,
+        }
+    }
+
+    fn accept_ranges(response: &Response) -> Option<&str> {
+        response
+            .headers()
+            .get(header::ACCEPT_RANGES)
+            .and_then(|value| value.to_str().ok())
+    }
+
+    /// Une taille inconnue ne doit pas annoncer `bytes` : un navigateur qui
+    /// cherche `bytes=2-5` recevrait sinon les octets depuis zéro.
+    #[test]
+    fn an_unknown_total_does_not_advertise_byte_ranges() {
+        let response = serve_progressive(source(None), &asset(), Method::HEAD, None);
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(accept_ranges(&response), Some("none"));
+
+        let ranged = serve_progressive(
+            source(None),
+            &asset(),
+            Method::HEAD,
+            Some(HeaderValue::from_static("bytes=2-5")),
+        );
+        assert_eq!(
+            ranged.status(),
+            StatusCode::OK,
+            "une taille inconnue doit ignorer Range"
+        );
+        assert_eq!(accept_ranges(&ranged), Some("none"));
+    }
+
+    /// Une taille connue garde `bytes` : la route honore alors `Range`.
+    #[test]
+    fn a_known_total_advertises_byte_ranges() {
+        let response = serve_progressive(source(Some(10)), &asset(), Method::HEAD, None);
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(accept_ranges(&response), Some("bytes"));
+
+        let ranged = serve_progressive(
+            source(Some(10)),
+            &asset(),
+            Method::HEAD,
+            Some(HeaderValue::from_static("bytes=2-5")),
+        );
+        assert_eq!(ranged.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(accept_ranges(&ranged), Some("bytes"));
     }
 }

@@ -176,11 +176,23 @@ pub struct ProgressiveLimits {
 
 impl ProgressiveLimits {
     /// Builds both semaphores from the media configuration.
+    ///
+    /// Values are clamped to [`Semaphore::MAX_PERMITS`]: `Semaphore::new`
+    /// panics above it, and a hostile or mistaken configuration must not take
+    /// the server down at startup.
     #[must_use]
     pub fn from_config(config: &MediaConfig) -> Self {
+        let pipelines = config
+            .download
+            .progressive_max_pipelines
+            .min(Semaphore::MAX_PERMITS);
+        let nvenc = config
+            .download
+            .progressive_max_nvenc
+            .min(Semaphore::MAX_PERMITS);
         Self {
-            pipelines: Arc::new(Semaphore::new(config.download.progressive_max_pipelines)),
-            nvenc: Arc::new(Semaphore::new(config.download.progressive_max_nvenc)),
+            pipelines: Arc::new(Semaphore::new(pipelines)),
+            nvenc: Arc::new(Semaphore::new(nvenc)),
         }
     }
 }
@@ -445,18 +457,7 @@ impl ProgressiveRegistry {
             registry: self,
             source_hash: source.source_hash.clone(),
         };
-        // Le permit est pris après la réservation (sinon un refus garderait la
-        // place) et vit dans l'entrée jusqu'à son retrait : aucune ouverture
-        // concurrente ne peut dépasser la limite configurée.
-        let pipeline = match self.limits.pipelines.clone().try_acquire_owned() {
-            Ok(permit) => permit,
-            Err(_) => {
-                return Err(stream_unavailable(
-                    "trop de pipelines progressifs simultanés",
-                ));
-            }
-        };
-        self.open_stream(service, &source, &spool_dir, guild_id, now, ttl, pipeline)
+        self.open_stream(service, &source, &spool_dir, guild_id, now, ttl)
             .await
     }
 
@@ -512,10 +513,11 @@ impl ProgressiveRegistry {
 
     /// Ouvre la source (ouverture réseau incluse) puis installe son entrée.
     ///
-    /// L'appelant tient la réservation de `source.source_hash` et le permit du
-    /// pipeline ; son garde libère la réservation après ce retour, et le permit
-    /// est détruit avec l'entrée ou avec ce retour en erreur.
-    #[allow(clippy::too_many_arguments)]
+    /// L'appelant tient la réservation de `source.source_hash` ; son garde la
+    /// libère après ce retour. Le permit du pipeline est pris ici, après le
+    /// contrôle B5 et juste avant l'ouverture : il vit dans l'entrée jusqu'à
+    /// son retrait, et un refus précoce (B5, opener en échec) ne le consomme
+    /// pas pour autant.
     async fn open_stream(
         &self,
         service: &MediaService,
@@ -524,7 +526,6 @@ impl ProgressiveRegistry {
         guild_id: &GuildId,
         now: UtcDateTime,
         ttl: time::Duration,
-        pipeline: OwnedSemaphorePermit,
     ) -> MediaServiceResult<ProgressiveStart> {
         // B5 : une ligne `PROCESSING` alors que ce `start` tient la réservation
         // de l'empreinte (aucune entrée active) vient forcément de l'ingestion
@@ -542,6 +543,19 @@ impl ProgressiveRegistry {
                 ));
             }
         }
+
+        // B5 passé : le permit est pris juste avant l'ouverture, sinon un flux
+        // refusé par le contrôle ci-dessus garderait une place du pipeline.
+        // Il vit dans l'entrée jusqu'à son retrait ; toute erreur d'ouverture
+        // le rend en détruisant la variable locale.
+        let pipeline = match self.limits.pipelines.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                return Err(stream_unavailable(
+                    "trop de pipelines progressifs simultanés",
+                ));
+            }
+        };
 
         // Registry start passes no resolved media for now: plan_acquisition
         // fetches what it needs, and the resolver duration is a later
@@ -818,5 +832,185 @@ async fn cleanup_stale_spools(spool_dir: &Path) {
                 "spool progressif résiduel non supprimé"
             );
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use async_trait::async_trait;
+    use lc_db::{Db, DbConfig};
+    use lc_domain::SystemClock;
+    use lc_media::resolve::ResolvedMedia;
+    use lc_media::stream::ProgressiveHead;
+    use tempfile::TempDir;
+    use time::macros::utc_datetime;
+
+    use super::*;
+
+    /// Source minimale : le registre ne fait que la garder et lire son en-tête.
+    struct FakeSource {
+        head: ProgressiveHead,
+    }
+
+    #[async_trait]
+    impl ProgressiveSource for FakeSource {
+        fn head(&self) -> &ProgressiveHead {
+            &self.head
+        }
+
+        fn spool_path(&self) -> &Path {
+            Path::new("progressive-permit-test.mp4")
+        }
+
+        fn received_bytes(&self) -> u64 {
+            0
+        }
+
+        fn is_finished(&self) -> bool {
+            true
+        }
+
+        async fn read_at(&self, _offset: u64, _max: usize) -> MediaResult<Vec<u8>> {
+            Ok(Vec::new())
+        }
+
+        async fn finish(&self) -> MediaResult<u64> {
+            Ok(0)
+        }
+
+        fn abort(&self) {}
+    }
+
+    /// Opener qui échoue au premier appel, puis rend un flux en mémoire.
+    struct FailingOnceOpener {
+        opens: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl ProgressiveOpener for FailingOnceOpener {
+        async fn open(
+            &self,
+            _config: &MediaConfig,
+            _source: &MediaSource,
+            _resolved: Option<&ResolvedMedia>,
+            _spool_dir: &Path,
+        ) -> MediaResult<Arc<dyn ProgressiveSource>> {
+            if self.opens.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(MediaError::new(
+                    MediaErrorCode::DownloadFailed,
+                    "opener en échec",
+                ));
+            }
+            Ok(Arc::new(FakeSource {
+                head: ProgressiveHead {
+                    content_type: "video/mp4".to_owned(),
+                    total_bytes: Some(6),
+                    duration_cs: Some(4_200),
+                    width: Some(1_280),
+                    height: Some(720),
+                },
+            }))
+        }
+    }
+
+    async fn fixture() -> (
+        TempDir,
+        Arc<MediaService>,
+        ProgressiveRegistry,
+        Arc<FailingOnceOpener>,
+    ) {
+        let dir = TempDir::new().expect("dossier temporaire");
+        let mut config = MediaConfig::default();
+        config.storage.directory = dir.path().join("media");
+        std::fs::create_dir_all(&config.storage.directory).expect("stockage temporaire");
+        let db = Db::open_in_memory(&DbConfig::default())
+            .await
+            .expect("base en mémoire");
+        let service = MediaService::new(config, db, Arc::new(SystemClock)).expect("service média");
+        let opener = Arc::new(FailingOnceOpener {
+            opens: AtomicUsize::new(0),
+        });
+        let registry = ProgressiveRegistry::with_limits(
+            opener.clone(),
+            ProgressiveLimits {
+                pipelines: Arc::new(Semaphore::new(1)),
+                nvenc: Arc::new(Semaphore::new(3)),
+            },
+        );
+        (dir, Arc::new(service), registry, opener)
+    }
+
+    #[test]
+    fn registry_limits_come_from_the_configuration() {
+        let mut config = MediaConfig::default();
+        config.download.progressive_max_pipelines = 2;
+        config.download.progressive_max_nvenc = 5;
+
+        let limits = ProgressiveRegistry::from_config(&config).limits();
+
+        assert_eq!(limits.pipelines.available_permits(), 2);
+        assert_eq!(limits.nvenc.available_permits(), 5);
+    }
+
+    #[test]
+    fn absurd_limits_are_clamped_instead_of_panicking() {
+        let mut config = MediaConfig::default();
+        config.download.progressive_max_pipelines = usize::MAX;
+        config.download.progressive_max_nvenc = usize::MAX;
+
+        let limits = ProgressiveLimits::from_config(&config);
+
+        assert_eq!(limits.pipelines.available_permits(), Semaphore::MAX_PERMITS);
+        assert_eq!(limits.nvenc.available_permits(), Semaphore::MAX_PERMITS);
+    }
+
+    /// Un opener en échec doit rendre son permit de pipeline : sans cela, un
+    /// échec transitoire rétrécirait définitivement la réserve de pipelines.
+    #[tokio::test]
+    async fn a_pipeline_permit_comes_back_after_an_opener_error() {
+        let (_dir, service, registry, opener) = fixture().await;
+        let now = utc_datetime!(2026-11-10 12:00:00);
+        let guild = GuildId::generate();
+
+        let error = registry
+            .start(
+                &service,
+                "https://example.test/permit-error.mp4",
+                &guild,
+                now,
+            )
+            .await
+            .err()
+            .expect("le premier opener doit échouer");
+        assert!(
+            matches!(error, MediaServiceError::Media(ref error) if error.is(MediaErrorCode::DownloadFailed)),
+            "{error:?}"
+        );
+        assert_eq!(
+            registry.limits().pipelines.available_permits(),
+            1,
+            "l'échec de l'opener a fui son permit"
+        );
+        assert_eq!(registry.reserved_len().await, 0);
+
+        let second = registry
+            .start(
+                &service,
+                "https://example.test/permit-error.mp4",
+                &guild,
+                now,
+            )
+            .await
+            .expect("le second start doit streamer");
+        assert!(matches!(second, ProgressiveStart::Streaming { .. }));
+        assert_eq!(opener.opens.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            registry.limits().pipelines.available_permits(),
+            0,
+            "l'entrée en streaming doit garder son permit"
+        );
     }
 }

@@ -1,0 +1,185 @@
+[
+  {
+    "name": "a plain clip",
+    "sources": [
+      {"kind": "video", "durationSec": 10, "width": 1920, "height": 1080}
+    ],
+    "clips": [
+      {"source": 0, "track": "video", "layer": 0, "startSec": 0, "inSec": 0, "outSec": 4, "speed": 1, "edit": null}
+    ],
+    "accepted": true,
+    "durationSec": 4
+  },
+  {
+    "name": "two clips one after another",
+    "sources": [
+      {"kind": "video", "durationSec": 10, "width": 1920, "height": 1080}
+    ],
+    "clips": [
+      {"source": 0, "track": "video", "layer": 0, "startSec": 0, "inSec": 0, "outSec": 2, "speed": 1, "edit": null},
+      {"source": 0, "track": "video", "layer": 0, "startSec": 2, "inSec": 2, "outSec": 5, "speed": 1, "edit": null}
+    ],
+    "accepted": true,
+    "durationSec": 5
+  },
+  {
+    "name": "two video layers stacked",
+    "sources": [
+      {"kind": "video", "durationSec": 10, "width": 1920, "height": 1080}
+    ],
+    "clips": [
+      {"source": 0, "track": "video", "layer": 0, "startSec": 0, "inSec": 0, "outSec": 3, "speed": 1, "edit": null},
+      {"source": 0, "track": "video", "layer": 1, "startSec": 1, "inSec": 2, "outSec": 5, "speed": 1, "edit": null}
+    ],
+    "accepted": true,
+    "durationSec": 4
+  },
+  {
+    "name": "a clip at double speed",
+    "sources": [
+      {"kind": "video", "durationSec": 10, "width": 1920, "height": 1080}
+    ],
+    "clips": [
+      {"source": 0, "track": "video", "layer": 0, "startSec": 0, "inSec": 0, "outSec": 4, "speed": 2, "edit": null}
+    ],
+    "accepted": true,
+    "durationSec": 2
+  },
+  {
+    "name": "a clip at half speed",
+    "sources": [
+      {"kind": "video", "durationSec": 10, "width": 1920, "height": 1080}
+    ],
+    "clips": [
+      {"source": 0, "track": "video", "layer": 0, "startSec": 0, "inSec": 0, "outSec": 4, "speed": 0.5, "edit": null}
+    ],
+    "accepted": true,
+    "durationSec": 8
+  },
+  {
+    "name": "a clip of exactly the minimum length",
+    "sources": [
+      {"kind": "video", "durationSec": 10, "width": 1920, "height": 1080}
+    ],
+    "clips": [
+      {"source": 0, "track": "video", "layer": 0, "startSec": 0, "inSec": 0, "outSec": 0.05, "speed": 1, "edit": null}
+    ],
+    "accepted": true,
+    "durationSec": 0.05
+  },
+  {
+    "name": "a clip just under the minimum length",
+    "sources": [
+      {"kind": "video", "durationSec": 2, "width": 1920, "height": 1080}
+    ],
+    "clips": [
+      {"source": 0, "track": "video", "layer": 0, "startSec": 0, "inSec": 1.96, "outSec": 2, "speed": 1, "edit": null}
+    ],
+    "accepted": false
+  },
+  {
+    "name": "a too short clip is refused even next to a long one",
+    "sources": [
+      {"kind": "video", "durationSec": 10, "width": 1920, "height": 1080}
+    ],
+    "clips": [
+      {"source": 0, "track": "video", "layer": 0, "startSec": 0, "inSec": 0, "outSec": 4, "speed": 1, "edit": null},
+      {"source": 0, "track": "audio", "layer": 0, "startSec": 1, "inSec": 5, "outSec": 5.04, "speed": 1, "edit": null}
+    ],
+    "accepted": false
+  },
+  {
+    "name": "a clip at 4x speed leaves the montage under the minimum",
+    "sources": [
+      {"kind": "video", "durationSec": 10, "width": 1920, "height": 1080}
+    ],
+    "clips": [
+      {"source": 0, "track": "video", "layer": 0, "startSec": 0, "inSec": 0, "outSec": 0.1, "speed": 4, "edit": null}
+    ],
+    "accepted": false
+  },
+  {
+    "name": "an edit keeping two segments",
+    "sources": [
+      {"kind": "video", "durationSec": 10, "width": 1920, "height": 1080}
+    ],
+    "clips": [
+      {"source": 0, "track": "video", "layer": 0, "startSec": 0, "inSec": 0, "outSec": 10, "speed": 1, "edit": {"segments": [[1, 3], [5, 7]], "speed": 1}}
+    ],
+    "accepted": true,
+    "durationSec": 4
+  },
+  {
+    "name": "an edit at double speed",
+    "sources": [
+      {"kind": "video", "durationSec": 10, "width": 1920, "height": 1080}
+    ],
+    "clips": [
+      {"source": 0, "track": "video", "layer": 0, "startSec": 0, "inSec": 0, "outSec": 4, "speed": 1, "edit": {"segments": [[0, 4]], "speed": 2}}
+    ],
+    "accepted": true,
+    "durationSec": 2
+  },
+  {
+    "name": "an edit and the clip speed together",
+    "sources": [
+      {"kind": "video", "durationSec": 10, "width": 1920, "height": 1080}
+    ],
+    "clips": [
+      {"source": 0, "track": "video", "layer": 0, "startSec": 0, "inSec": 0, "outSec": 4, "speed": 2, "edit": {"segments": [[0, 4]], "speed": 2}}
+    ],
+    "accepted": true,
+    "durationSec": 1
+  },
+  {
+    "name": "an out point past the source end is clamped",
+    "sources": [
+      {"kind": "video", "durationSec": 5, "width": 1920, "height": 1080}
+    ],
+    "clips": [
+      {"source": 0, "track": "video", "layer": 0, "startSec": 0, "inSec": 4, "outSec": 9, "speed": 1, "edit": null}
+    ],
+    "accepted": true,
+    "durationSec": 1
+  },
+  {
+    "name": "an empty montage is refused",
+    "sources": [
+      {"kind": "video", "durationSec": 10, "width": 1920, "height": 1080}
+    ],
+    "clips": [],
+    "accepted": false
+  },
+  {
+    "name": "an audio-only montage",
+    "sources": [
+      {"kind": "audio", "durationSec": 6, "width": null, "height": null}
+    ],
+    "clips": [
+      {"source": 0, "track": "audio", "layer": 0, "startSec": 0, "inSec": 0.5, "outSec": 2.5, "speed": 1, "edit": null}
+    ],
+    "accepted": true,
+    "durationSec": 2
+  },
+  {
+    "name": "a clip of exactly the minimum length after its edit",
+    "sources": [
+      {"kind": "video", "durationSec": 10, "width": 1920, "height": 1080}
+    ],
+    "clips": [
+      {"source": 0, "track": "video", "layer": 0, "startSec": 0, "inSec": 0, "outSec": 0.1, "speed": 1, "edit": {"segments": [[0, 0.1]], "speed": 2}}
+    ],
+    "accepted": true,
+    "durationSec": 0.05
+  },
+  {
+    "name": "an edit that keeps none of the clip range is refused",
+    "sources": [
+      {"kind": "video", "durationSec": 10, "width": 1920, "height": 1080}
+    ],
+    "clips": [
+      {"source": 0, "track": "video", "layer": 0, "startSec": 0, "inSec": 4, "outSec": 6, "speed": 1, "edit": {"segments": [[1, 3]], "speed": 1}}
+    ],
+    "accepted": false
+  }
+]

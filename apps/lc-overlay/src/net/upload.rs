@@ -176,7 +176,13 @@ pub(crate) struct UploadFile<'a> {
     /// Display time of that play, in whole seconds. Only used for an image:
     /// the server keeps the file's own length for a video or an audio.
     pub(crate) display_duration_sec: Option<i64>,
+    /// `montage`: the file stays a temporary source of the montage editor
+    /// instead of joining the board (the server answers 201 with `sourceId`).
+    pub(crate) purpose: Option<&'a str>,
 }
+
+/// The only upload purpose besides the default board upload.
+const MONTAGE_PURPOSE: &str = "montage";
 
 /// Builds the JSON body opening the upload; blank texts are left out.
 pub(crate) fn upload_description(file: &UploadFile<'_>) -> Result<Value, String> {
@@ -201,6 +207,17 @@ pub(crate) fn upload_description(file: &UploadFile<'_>) -> Result<Value, String>
     {
         let item_id = uuid::Uuid::parse_str(item_id).map_err(|_| "média inconnu".to_string())?;
         description.insert("replaceItemId".to_string(), item_id.to_string().into());
+    }
+    match file
+        .purpose
+        .map(str::trim)
+        .filter(|purpose| !purpose.is_empty())
+    {
+        None => {}
+        Some(MONTAGE_PURPOSE) => {
+            description.insert("purpose".to_string(), MONTAGE_PURPOSE.into());
+        }
+        Some(_) => return Err("usage d'envoi inconnu".to_string()),
     }
     if file.play_once {
         description.insert("playOnce".to_string(), true.into());
@@ -509,6 +526,7 @@ mod tests {
             replace_item_id: Some("  "),
             play_once: false,
             display_duration_sec: None,
+            purpose: None,
         })
         .expect("description");
         assert_eq!(
@@ -608,6 +626,38 @@ mod tests {
                 "identifiant refusé attendu : {invalid}"
             );
         }
+    }
+
+    #[test]
+    fn description_carries_the_montage_purpose() {
+        let description = upload_description(&UploadFile {
+            filename: "clip.mp4",
+            size: 10,
+            purpose: Some(" montage "),
+            ..UploadFile::default()
+        })
+        .expect("description");
+        assert_eq!(
+            description,
+            json!({"filename": "clip.mp4", "size": 10, "purpose": "montage"})
+        );
+        // A blank purpose is a plain board upload; an unknown one is refused
+        // rather than silently dropped.
+        let plain = upload_description(&UploadFile {
+            filename: "clip.mp4",
+            size: 10,
+            purpose: Some("  "),
+            ..UploadFile::default()
+        })
+        .expect("description");
+        assert_eq!(plain, json!({"filename": "clip.mp4", "size": 10}));
+        assert!(upload_description(&UploadFile {
+            filename: "clip.mp4",
+            size: 10,
+            purpose: Some("board&x=1"),
+            ..UploadFile::default()
+        })
+        .is_err());
     }
 
     /// An upload still in flight: its task never ends.

@@ -24,8 +24,9 @@ use std::path::Path;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use lc_domain::MediaKind;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
+use crate::compose::ComposeClip;
 use crate::config::{MediaConfig, VideoEncoder};
 use crate::error::{MediaError, MediaErrorCode, MediaResult};
 use crate::process;
@@ -79,7 +80,7 @@ pub const MAX_ADJUST_BLUR: f64 = 50.0;
 const ADJUST_BLUR_UNIT_SIDE: f64 = 400.0;
 
 /// What an edit produces.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum EditOutput {
     /// Same kind as the source (video → MP4, audio → MP3).
@@ -92,7 +93,7 @@ pub enum EditOutput {
 }
 
 /// Crop rectangle, as fractions of the source frame.
-#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CropRect {
     /// Left edge (0..1).
@@ -106,7 +107,7 @@ pub struct CropRect {
 }
 
 /// Rectangles hidden on the picture, as fractions of the source frame.
-#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MaskRect {
     /// Left edge (0..1).
@@ -125,7 +126,7 @@ pub struct MaskRect {
 }
 
 /// How a [`MaskRect`] hides its area.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MaskMode {
     /// Blocks of the given size.
@@ -136,7 +137,7 @@ pub enum MaskMode {
 }
 
 /// Colour adjustments, as percentages where 100 keeps the colour unchanged.
-#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct EditAdjust {
     /// Brightness, in percent.
@@ -175,7 +176,7 @@ impl EditAdjust {
 }
 
 /// Colour preset of the `Réglages` tool, like the board's CSS filters.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum FilterPreset {
     /// No preset.
@@ -194,7 +195,7 @@ pub enum FilterPreset {
 }
 
 /// Annotations drawn on the frame by the board, as a transparent PNG.
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AnnotationOverlay {
     /// Standard base64 of a PNG with an alpha channel.
@@ -207,7 +208,7 @@ pub struct AnnotationOverlay {
 
 /// Edit requested by the board. Every field is optional; unknown fields are
 /// ignored.
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct EditRecipe {
     /// Kept ranges `[start, end]` in source seconds, ascending and
@@ -421,6 +422,54 @@ impl EditPlan {
             MediaKind::Video | MediaKind::Live => "video/mp4",
         }
     }
+}
+
+/// Places a clip on the file rendered from its edit.
+///
+/// The rendered file already applied the edit's kept ranges, speed, volume and
+/// fades. The clip may still have its own trim and speed on the timeline: its
+/// source range is projected through the edit's kept ranges, but its own speed
+/// stays as sent, because the rendered file is already real time. Volume is
+/// neutral (the edit applied it); placement, track and visibility are
+/// untouched.
+pub fn project_clip_onto_render(clip: &mut ComposeClip, source: usize, plan: &EditPlan) {
+    let start = rendered_time(plan, clip.in_sec);
+    let end = rendered_time(plan, clip.out_sec);
+    let (in_sec, out_sec) = if plan.reverse {
+        (
+            plan.output_duration_sec - end,
+            plan.output_duration_sec - start,
+        )
+    } else {
+        (start, end)
+    };
+    clip.source = source;
+    clip.in_sec = in_sec.min(out_sec).max(0.0);
+    clip.out_sec = in_sec.max(out_sec).min(plan.output_duration_sec);
+    clip.volume = 1.0;
+}
+
+/// Projection of a source second onto the rendered file's timeline, through the
+/// edit's kept ranges and speed. Times outside the kept ranges clamp to the
+/// closest kept edge.
+fn rendered_time(plan: &EditPlan, source_sec: f64) -> f64 {
+    let mut kept = 0.0;
+    let ranges: Vec<(f64, f64)> = if plan.segments.is_empty() {
+        vec![(0.0, plan.kept_duration_sec)]
+    } else {
+        plan.segments.clone()
+    };
+    for (start, end) in ranges {
+        if source_sec <= start {
+            break;
+        }
+        if source_sec < end {
+            kept += source_sec - start;
+            break;
+        }
+        kept += end - start;
+    }
+    (kept / plan.speed).clamp(0.0, plan.output_duration_sec)
 }
 
 impl EditRecipe {
@@ -1415,6 +1464,7 @@ pub fn recipe_error(message: impl Into<String>) -> MediaError {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use crate::compose::ComposeTrack;
     use std::path::PathBuf;
 
     fn video(duration: f64) -> EditSource {
@@ -1461,6 +1511,36 @@ mod tests {
         &args[index + 1]
     }
 
+    /// Clip as the board sends it, with every field an edit must preserve.
+    fn edited_compose_clip(track: ComposeTrack) -> ComposeClip {
+        ComposeClip {
+            source: 3,
+            track,
+            layer: 1,
+            hidden: true,
+            start_sec: 2.0,
+            in_sec: 1.0,
+            out_sec: 4.0,
+            speed: 2.0,
+            volume: 0.5,
+            muted: true,
+            edit: Some(EditRecipe::default()),
+        }
+    }
+
+    /// One kept range and a speed: the plan the service receives from
+    /// `EditRecipe::plan`, without building the whole recipe.
+    fn edit_plan(segments: Vec<[f64; 2]>, speed: f64, reverse: bool) -> EditPlan {
+        EditRecipe {
+            segments,
+            speed,
+            reverse,
+            ..EditRecipe::default()
+        }
+        .plan(&audio(10.0))
+        .expect("plan valide")
+    }
+
     #[test]
     fn empty_recipe_is_the_neutral_edit() {
         let parsed = recipe("{}");
@@ -1471,6 +1551,70 @@ mod tests {
         assert_eq!(plan.output_kind(), MediaKind::Video);
         assert_eq!(plan.output_extension(), "mp4");
         assert!((plan.output_duration_sec - 12.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn projection_points_a_clip_at_its_rendered_file() {
+        let mut clip = edited_compose_clip(ComposeTrack::Audio);
+        let plan = edit_plan(vec![[1.0, 4.0]], 2.0, false);
+        project_clip_onto_render(&mut clip, 7, &plan);
+        assert_eq!(clip.source, 7);
+        assert_eq!(clip.in_sec, 0.0);
+        assert_eq!(clip.out_sec, 1.5);
+        // The rendered file already applied the edit speed: the clip's own
+        // speed is not divided again, so the projection does not cancel it.
+        assert_eq!(clip.speed, 2.0);
+        // The rendered range (1.5 s) at the clip's speed 2 lasts 0.75 s on the
+        // timeline, half of the raw 1.5 s the clip asked for.
+        assert!(((clip.out_sec - clip.in_sec) / clip.speed - 0.75).abs() < 1e-9);
+        assert_eq!(clip.volume, 1.0);
+        // The edit already applied speed, volume and the kept ranges; the
+        // placement of the clip on the timeline stays as the board sent it.
+        assert_eq!(clip.track, ComposeTrack::Audio);
+        assert_eq!(clip.layer, 1);
+        assert!(clip.hidden);
+        assert!(clip.muted);
+        assert_eq!(clip.start_sec, 2.0);
+        assert!(clip.edit.is_some(), "l’édition n’est pas consommée ici");
+    }
+
+    #[test]
+    fn projection_keeps_the_trimmed_clip_at_its_own_speed() {
+        let mut clip = edited_compose_clip(ComposeTrack::Audio);
+        clip.in_sec = 3.0;
+        clip.out_sec = 6.0;
+        clip.speed = 2.0;
+        let plan = edit_plan(vec![[2.0, 8.0]], 1.0, false);
+        project_clip_onto_render(&mut clip, 7, &plan);
+        // Source 3..6 is 1..4 in the file rendered from the kept range 2..8.
+        assert!((clip.in_sec - 1.0).abs() < 1e-9);
+        assert!((clip.out_sec - 4.0).abs() < 1e-9);
+        assert!((clip.speed - 2.0).abs() < 1e-9);
+        assert!(((clip.out_sec - clip.in_sec) / clip.speed - 1.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn projection_goes_through_several_kept_ranges_and_the_speed() {
+        // Kept 1..3 and 4..8 at 2x: the rendered file lasts (2 + 4) / 2 = 3 s.
+        let plan = edit_plan(vec![[1.0, 3.0], [4.0, 8.0]], 2.0, false);
+        assert!((plan.output_duration_sec - 3.0).abs() < 1e-9);
+        // Source 2 is 1 s into the kept time, source 6 is 2 + 2 = 4 s: halved.
+        assert!((rendered_time(&plan, 2.0) - 0.5).abs() < 1e-9);
+        assert!((rendered_time(&plan, 6.0) - 2.0).abs() < 1e-9);
+        // A second inside the cut 3..4 sticks to the end of the first range.
+        assert!((rendered_time(&plan, 3.5) - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn projection_reverses_the_rendered_range() {
+        let mut clip = edited_compose_clip(ComposeTrack::Audio);
+        clip.in_sec = 2.0;
+        clip.out_sec = 5.0;
+        clip.speed = 1.0;
+        let plan = edit_plan(Vec::new(), 1.0, true);
+        project_clip_onto_render(&mut clip, 7, &plan);
+        assert!((clip.in_sec - 5.0).abs() < 1e-9);
+        assert!((clip.out_sec - 8.0).abs() < 1e-9);
     }
 
     #[test]

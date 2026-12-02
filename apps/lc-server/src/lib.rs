@@ -213,6 +213,10 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     } else {
         info!("worker de purge média désactivé (aucune base configurée)");
     }
+    // Upload directories and unused montage sources left on disk by a crash are
+    // cleaned once at startup, then every hour. The handle is deliberately
+    // detached: the worker stops with the runtime.
+    let _upload_cleanup = http::overlay::spawn_upload_cleanup();
     // A concurrent re-ingestion of the same link could shorten a board asset's
     // expiry after its pin: re-pin the board before serving, so restarting the
     // server heals a board whose cards point at an asset the cache considers

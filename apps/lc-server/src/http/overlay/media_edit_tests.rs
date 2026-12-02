@@ -24,7 +24,12 @@ use super::guild_tests::{fixed_now, token, Harness};
 use super::media_upload_tests as upload;
 
 /// A ready asset whose (fake) file lives in the server's media directory.
-async fn asset(harness: &Harness, name: &str, kind: MediaKind, mime: &str) -> MediaAsset {
+pub(super) async fn asset(
+    harness: &Harness,
+    name: &str,
+    kind: MediaKind,
+    mime: &str,
+) -> MediaAsset {
     let path = harness.state.config.media_storage_dir.join(name);
     tokio::fs::write(&path, b"0123456789").await.unwrap();
     let asset = MediaAsset {
@@ -51,7 +56,7 @@ async fn asset(harness: &Harness, name: &str, kind: MediaKind, mime: &str) -> Me
     asset
 }
 
-async fn item(harness: &Harness, media: &MediaAsset) -> MediaBoardItem {
+pub(super) async fn item(harness: &Harness, media: &MediaAsset) -> MediaBoardItem {
     let item = MediaBoardItem {
         id: MediaBoardItemId::new_v4(),
         guild_id: harness.guild_id.clone(),
@@ -81,7 +86,7 @@ async fn edit(harness: &Harness, token: &str, item_id: &str, body: Value) -> (St
         .await
 }
 
-async fn member_token(harness: &Harness, role: GuildRole, name: &str) -> String {
+pub(super) async fn member_token(harness: &Harness, role: GuildRole, name: &str) -> String {
     token(&harness.join(&harness.server_invite(role).await, name).await)
 }
 

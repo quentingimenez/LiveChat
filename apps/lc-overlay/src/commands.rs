@@ -309,6 +309,9 @@ struct MediaUploadStartRequest {
     /// Display time of the play once, in whole seconds (1..=600).
     #[serde(default)]
     display_duration_sec: Option<Value>,
+    /// `montage`: a temporary source of the montage editor, not a board item.
+    #[serde(default)]
+    purpose: Option<String>,
 }
 
 /// Payload of `media_upload_finish` / `media_upload_cancel`.
@@ -1612,6 +1615,32 @@ fn import_unauthorized_guild<'a>(
     }
 }
 
+/// Builds the description that opens an upload from its parsed request.
+///
+/// Kept outside the command so a test can prove the montage purpose reaches
+/// [`upload::upload_description`].
+fn upload_start_description(
+    parsed: &MediaUploadStartRequest,
+    filename: &str,
+    display_duration_sec: Option<i64>,
+) -> Result<Value, String> {
+    upload::upload_description(&upload::UploadFile {
+        filename,
+        size: parsed.size.unwrap_or_default(),
+        title: parsed.title.as_deref(),
+        message: parsed.message.as_deref(),
+        content_type: parsed.content_type.as_deref(),
+        replace_item_id: parsed.replace_item_id.as_deref(),
+        play_once: parsed.play_once,
+        display_duration_sec: if parsed.play_once {
+            display_duration_sec
+        } else {
+            None
+        },
+        purpose: parsed.purpose.as_deref(),
+    })
+}
+
 /// `media_upload_start` — begins a file upload to the board, sent in parts.
 #[tauri::command]
 pub fn media_upload_start(
@@ -1644,20 +1673,7 @@ pub fn media_upload_start(
         .cloned()
         .ok_or_else(|| "guilde inconnue".to_string())?;
     let filename = upload::validate_filename(parsed.filename.as_deref())?;
-    let description = upload::upload_description(&upload::UploadFile {
-        filename: &filename,
-        size: parsed.size.unwrap_or_default(),
-        title: parsed.title.as_deref(),
-        message: parsed.message.as_deref(),
-        content_type: parsed.content_type.as_deref(),
-        replace_item_id: parsed.replace_item_id.as_deref(),
-        play_once: parsed.play_once,
-        display_duration_sec: if parsed.play_once {
-            display_duration_sec
-        } else {
-            None
-        },
-    })?;
+    let description = upload_start_description(&parsed, &filename, display_duration_sec)?;
     let insecure = crate::net::tls::insecure_tls_enabled();
     let target = upload::UploadTarget {
         client: upload::build_client(insecure)?,
@@ -1930,10 +1946,42 @@ pub async fn overlay_install_update(
 mod tests {
     use super::{
         command_allowed, import_unauthorized_guild, is_local_stop_report, local_stop_payload,
-        same_server,
+        same_server, upload_start_description,
     };
     use crate::config::Membership;
     use crate::net::api::ApiResponse;
+
+    #[test]
+    fn an_upload_start_keeps_the_montage_purpose() {
+        let parsed: super::MediaUploadStartRequest = serde_json::from_value(
+            serde_json::json!({"filename": "clip.mp4", "size": 10, "purpose": "montage"}),
+        )
+        .expect("request");
+        assert_eq!(parsed.purpose.as_deref(), Some("montage"));
+    }
+
+    #[test]
+    fn an_upload_start_description_carries_the_montage_purpose() {
+        let request = |purpose: Option<&str>| super::MediaUploadStartRequest {
+            filename: Some("clip.mp4".to_string()),
+            size: Some(10),
+            purpose: purpose.map(str::to_string),
+            ..super::MediaUploadStartRequest::default()
+        };
+
+        let montage = request(Some("montage"));
+        let description =
+            upload_start_description(&montage, "clip.mp4", None).expect("montage description");
+        assert_eq!(description["purpose"].as_str(), Some("montage"));
+
+        let board = request(None);
+        let description =
+            upload_start_description(&board, "clip.mp4", None).expect("board description");
+        assert!(
+            description.get("purpose").is_none(),
+            "a board upload has no purpose key"
+        );
+    }
 
     fn on(server_url: &str) -> Membership {
         Membership {

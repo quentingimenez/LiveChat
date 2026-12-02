@@ -9,16 +9,18 @@
 //! Le service ne dépend pas du hub WebSocket : la lecture est déclenchée par un
 //! hook injecté (voir [`crate::media::hook`], contrat Phase 4b).
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 use lc_db::Db;
 use lc_domain::entities::MediaAsset;
 use lc_domain::{Clock, MediaKind};
+use lc_media::compose::{ComposeClip, ComposeRecipe, ComposeTrack};
 use lc_media::config::MediaConfig;
-use lc_media::edit::EditRecipe;
+use lc_media::edit::{project_clip_onto_render, EditRecipe};
 use lc_media::error::{MediaError, MediaErrorCode};
-use lc_media::ingest::MediaPipeline;
+use lc_media::ingest::{MediaPipeline, RenderedEdit};
 use lc_media::live::{live_page, probe_live, LiveProbe};
 use lc_media::source::MediaSource;
 
@@ -484,6 +486,101 @@ impl MediaService {
         .await
     }
 
+    /// Renders a multi-clip montage from stored files and ingests the result as
+    /// a new asset (key `upload:sha256:<hex>`, source
+    /// `upload:<filename_stem>.<ext>`).
+    ///
+    /// A clip carrying an [`EditRecipe`] is rendered first by
+    /// [`MediaPipeline::render_edit`]: its edited file becomes an extra input of
+    /// the montage, and the clip points at it with the projected range and a
+    /// neutral volume (the edit applied its own); its own speed stays as sent,
+    /// since the rendered file is already real time. A source rendered once is
+    /// reused by every clip carrying the same edit recipe (compared by its JSON
+    /// serialization), so splitting an edited clip into pieces renders the edit
+    /// only once. The clip keeps its track, layer, visibility, mute and position
+    /// on the timeline. The rendered edits stay alive until the composition has
+    /// read them, so their temporary files exist for the whole render; an error
+    /// anywhere in between drops the list and its files with it.
+    ///
+    /// Like [`Self::ingest_edit`], the rendered file is temporary and is
+    /// ingested without loudness normalization.
+    pub async fn ingest_compose(
+        &self,
+        inputs: &[(std::path::PathBuf, MediaKind)],
+        recipe: &ComposeRecipe,
+        filename_stem: &str,
+    ) -> MediaServiceResult<MediaAsset> {
+        let mut inputs = inputs.to_vec();
+        let mut recipe = recipe.clone();
+        // Owns the temporary files of every pre-rendered clip: they must exist
+        // while the composition reads them, and are deleted on drop.
+        let mut edits: Vec<RenderedEdit> = Vec::new();
+        // Clips carrying the same source and the same edit recipe share one
+        // rendered input: the edit is rendered once and projected for each of
+        // them.
+        for (index, members) in edit_renders(&edit_render_groups(&recipe.clips)) {
+            let Some(clip) = recipe.clips.get(index) else {
+                continue;
+            };
+            let source = clip.source;
+            let Some(edit) = clip.edit.clone() else {
+                continue;
+            };
+            let (source_path, kind) = match inputs.get(source) {
+                Some((path, kind)) => (path.clone(), *kind),
+                None => {
+                    return Err(MediaServiceError::Media(MediaError::new(
+                        MediaErrorCode::InvalidMedia,
+                        "Un clip référence une source qui n’existe pas.",
+                    )));
+                }
+            };
+            let rendered = self
+                .pipeline
+                .render_edit(&source_path, kind, &edit)
+                .await
+                .map_err(MediaServiceError::Media)?;
+            let input = inputs.len();
+            for clip_index in members {
+                let Some(clip) = recipe.clips.get_mut(clip_index) else {
+                    continue;
+                };
+                if let Err(message) = check_rendered_track(
+                    clip.track,
+                    rendered.plan.output_kind(),
+                    rendered.plan.with_audio,
+                ) {
+                    return Err(MediaServiceError::Media(MediaError::new(
+                        MediaErrorCode::InvalidMedia,
+                        message,
+                    )));
+                }
+                clip.edit = None;
+                project_clip_onto_render(clip, input, &rendered.plan);
+            }
+            inputs.push((rendered.path.clone(), rendered.plan.output_kind()));
+            edits.push(rendered);
+        }
+
+        let rendered = self
+            .pipeline
+            .render_compose(&inputs, &recipe)
+            .await
+            .map_err(MediaServiceError::Media)?;
+        // The montage has been rendered: the edited files are no longer needed.
+        drop(edits);
+        let filename = format!("{filename_stem}.{}", rendered.plan.output_extension());
+        self.ingest_local(
+            &rendered.path,
+            &filename,
+            Some(rendered.plan.output_mime()),
+            &rendered.content_sha256,
+            true,
+            false,
+        )
+        .await
+    }
+
     /// Shared body of [`Self::ingest_file`] and [`Self::ingest_edit`].
     async fn ingest_local(
         &self,
@@ -665,6 +762,72 @@ fn shared_pipeline(config: &MediaConfig) -> MediaServiceResult<Arc<MediaPipeline
 /// Millisecondes écoulées depuis `start`, saturées (`u64` pour un champ de log).
 pub(crate) fn elapsed_ms(start: std::time::Instant) -> u64 {
     u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// For each clip, the index of the clip whose edit render it reuses.
+///
+/// Clips with the same source index and the same [`EditRecipe`] share one
+/// render; the recipe is compared by its JSON serialization, so equal field
+/// values make equal recipes whatever their construction. A clip without an
+/// edit uses no render (`None`). A recipe that cannot be serialized never
+/// shares a render, since its equality cannot be proven.
+fn edit_render_groups(clips: &[ComposeClip]) -> Vec<Option<usize>> {
+    let mut owners: HashMap<(usize, String), usize> = HashMap::new();
+    let mut groups = Vec::with_capacity(clips.len());
+    for (index, clip) in clips.iter().enumerate() {
+        let Some(edit) = clip.edit.as_ref() else {
+            groups.push(None);
+            continue;
+        };
+        let owner = match serde_json::to_string(edit) {
+            Ok(serialized) => *owners.entry((clip.source, serialized)).or_insert(index),
+            Err(_) => index,
+        };
+        groups.push(Some(owner));
+    }
+    groups
+}
+
+/// The edit renders of [`edit_render_groups`]: each clip that renders its edit,
+/// with every clip (itself included) that reads that render, in clip order.
+fn edit_renders(groups: &[Option<usize>]) -> Vec<(usize, Vec<usize>)> {
+    groups
+        .iter()
+        .enumerate()
+        .filter(|(index, owner)| **owner == Some(*index))
+        .map(|(index, _)| {
+            let members = groups
+                .iter()
+                .enumerate()
+                .filter(|(_, owner)| **owner == Some(index))
+                .map(|(member, _)| member)
+                .collect();
+            (index, members)
+        })
+        .collect()
+}
+
+/// Checks that the file rendered from a clip's edit can feed its track.
+///
+/// The montage reads the picture of a video-track clip and the sound of an
+/// audio-track clip; a rendered file without the expected stream would fail
+/// inside ffmpeg with an unrelated message, so it is refused here with a
+/// sentence for the user. A video produced with its sound is still valid on the
+/// audio track, exactly like an unedited video source.
+fn check_rendered_track(
+    track: ComposeTrack,
+    kind: MediaKind,
+    with_audio: bool,
+) -> Result<(), &'static str> {
+    match track {
+        ComposeTrack::Video if kind != MediaKind::Video => Err(
+            "L’édition de ce clip ne produit pas de vidéo (fichier audio ou GIF) : elle ne peut pas rester sur la piste vidéo.",
+        ),
+        ComposeTrack::Audio if !with_audio => Err(
+            "L’édition de ce clip ne produit pas de son : elle ne peut pas être posée sur la piste audio.",
+        ),
+        _ => Ok(()),
+    }
 }
 
 #[cfg(test)]
@@ -1163,5 +1326,95 @@ mod tests {
             .await
             .unwrap()
             .is_none());
+    }
+
+    fn edited_clip(source: usize, edit: EditRecipe) -> ComposeClip {
+        ComposeClip {
+            source,
+            edit: Some(edit),
+            ..ComposeClip::default()
+        }
+    }
+
+    #[test]
+    fn clips_with_the_same_source_and_edit_share_one_render() {
+        let mut later = edited_clip(0, EditRecipe::default());
+        later.start_sec = 4.0;
+        later.in_sec = 2.0;
+        later.out_sec = 4.0;
+        let groups = edit_render_groups(&[edited_clip(0, EditRecipe::default()), later]);
+        assert_eq!(groups, vec![Some(0), Some(0)]);
+    }
+
+    #[test]
+    fn the_same_edit_on_two_sources_uses_two_renders() {
+        let groups = edit_render_groups(&[
+            edited_clip(0, EditRecipe::default()),
+            edited_clip(1, EditRecipe::default()),
+        ]);
+        assert_eq!(groups, vec![Some(0), Some(1)]);
+    }
+
+    #[test]
+    fn two_edits_on_one_source_use_two_renders() {
+        let faster = EditRecipe {
+            speed: 2.0,
+            ..EditRecipe::default()
+        };
+        let groups = edit_render_groups(&[
+            edited_clip(0, EditRecipe::default()),
+            edited_clip(0, faster),
+        ]);
+        assert_eq!(groups, vec![Some(0), Some(1)]);
+    }
+
+    #[test]
+    fn clips_without_an_edit_use_no_render() {
+        let plain = ComposeClip {
+            source: 0,
+            ..ComposeClip::default()
+        };
+        let groups = edit_render_groups(&[
+            plain.clone(),
+            edited_clip(2, EditRecipe::default()),
+            plain,
+            edited_clip(2, EditRecipe::default()),
+        ]);
+        assert_eq!(groups, vec![None, Some(1), None, Some(1)]);
+    }
+
+    #[test]
+    fn each_edit_is_rendered_once_for_exactly_its_clips() {
+        // Clip 1 and 3 share a render, clip 4 has its own, 0 and 2 none.
+        let renders = edit_renders(&[None, Some(1), None, Some(1), Some(4)]);
+        assert_eq!(renders, vec![(1, vec![1, 3]), (4, vec![4])]);
+        assert!(edit_renders(&[None, None]).is_empty());
+    }
+
+    #[test]
+    fn media_compose_edit_refuses_an_audio_output_on_a_video_track() {
+        let error = check_rendered_track(ComposeTrack::Video, MediaKind::Audio, true)
+            .expect_err("une sortie audio ne peut pas rester sur la piste vidéo");
+        assert!(error.contains("piste vidéo"), "{error}");
+        assert!(
+            check_rendered_track(ComposeTrack::Video, MediaKind::Image, false).is_err(),
+            "un GIF n’a pas de flux vidéo exploitable par le montage"
+        );
+        assert!(check_rendered_track(ComposeTrack::Video, MediaKind::Video, true).is_ok());
+        assert!(check_rendered_track(ComposeTrack::Video, MediaKind::Video, false).is_ok());
+    }
+
+    #[test]
+    fn media_compose_edit_refuses_a_silent_output_on_an_audio_track() {
+        let error = check_rendered_track(ComposeTrack::Audio, MediaKind::Video, false)
+            .expect_err("une vidéo sans son ne peut pas être posée sur la piste audio");
+        assert!(error.contains("piste audio"), "{error}");
+        assert!(
+            check_rendered_track(ComposeTrack::Audio, MediaKind::Image, false).is_err(),
+            "un GIF n’a pas de piste audio"
+        );
+        assert!(check_rendered_track(ComposeTrack::Audio, MediaKind::Audio, true).is_ok());
+        // A video edited with its sound stays usable on A1, like any source.
+        assert!(check_rendered_track(ComposeTrack::Audio, MediaKind::Video, true).is_ok());
     }
 }

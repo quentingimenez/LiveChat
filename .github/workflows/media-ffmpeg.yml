@@ -1,0 +1,86 @@
+name: media-ffmpeg
+
+# Runs the `local` ignored tests (real ffmpeg, no internet) on pull requests,
+# with the ffmpeg of production: the server image is built on Debian bookworm
+# (deploy/server.Dockerfile, DEBIAN_RELEASE), whose ffmpeg is 5.1, while
+# ubuntu-latest ships 6.1. `ci-gate` waits for every check run created on the
+# PR, so this path-filtered workflow gates the merge on its own.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "crates/lc-media/**"
+      - "apps/lc-server/src/media/**"
+      - "apps/lc-server/src/http/overlay/media*.rs"
+      - "apps/lc-server/src/http/overlay/ingestion*.rs"
+      - "Cargo.lock"
+      - "deploy/server.Dockerfile"
+      - "scripts/release/ignored-nightly-tests.json"
+      - ".github/workflows/media-ffmpeg.yml"
+  pull_request:
+    paths:
+      - "crates/lc-media/**"
+      - "apps/lc-server/src/media/**"
+      - "apps/lc-server/src/http/overlay/media*.rs"
+      - "apps/lc-server/src/http/overlay/ingestion*.rs"
+      - "Cargo.lock"
+      - "deploy/server.Dockerfile"
+      - "scripts/release/ignored-nightly-tests.json"
+      - ".github/workflows/media-ffmpeg.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: media-ffmpeg-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+  CARGO_INCREMENTAL: "0"
+  # lc-server's build.rs builds the admin console with npm: not needed here.
+  LC_ADMIN_WEB_BUILD: "0"
+
+jobs:
+  local:
+    name: local ffmpeg tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    # Same distribution as the production image; rust-toolchain.toml pins the
+    # toolchain channel, which rustup installs on first use.
+    container: rust:bookworm
+    # The container's default shell is sh (dash), which has no `pipefail`.
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # jq builds the test filter; pkg-config and libfontconfig1-dev are needed
+      # by yeslogic-fontconfig-sys (parley, pulled in by lc-media).
+      - name: Install ffmpeg and build dependencies
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ffmpeg jq pkg-config libfontconfig1-dev
+      # Fails loudly when Debian or deploy/server.Dockerfile moves off the
+      # ffmpeg production runs: update this job together with production.
+      - name: Assert production's ffmpeg version
+        run: |
+          ffmpeg -version | head -n1
+          ffmpeg -version | head -n1 | grep -E '^ffmpeg version 5\.1'
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      # Same pinned nextest as verification-nightly.yml.
+      - name: Install nextest
+        uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2
+        with:
+          tool: nextest@0.9.151
+      # The filter comes from the manifest so a new `local` test is picked up.
+      - name: Run the local ignored tests
+        run: |
+          set -euo pipefail
+          FILTER="$(jq -r '[.tests[] | select(.category=="local") | "test(=\(.filter))"] | join(" or ")' scripts/release/ignored-nightly-tests.json)"
+          test -n "$FILTER"
+          cargo nextest run -p lc-media -p lc-server --locked --run-ignored only --no-fail-fast -E "$FILTER"

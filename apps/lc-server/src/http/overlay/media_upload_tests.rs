@@ -1,7 +1,7 @@
 //! In-process tests for the board uploads sent in parts (`/overlay/media-board/uploads`).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration as StdDuration, Instant};
@@ -194,6 +194,44 @@ pub(super) async fn harness(
     harness_with(test_config(media_dir, max_size_mb)).await
 }
 
+/// A minimal `ffprobe` test double printing `json` on stdout.
+fn fake_ffprobe(directory: &Path, json: &str) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let path = directory.join("fake-ffprobe.cmd");
+        std::fs::write(&path, format!("@echo off\r\necho {json}\r\n")).expect("fake ffprobe");
+        path
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = directory.join("fake-ffprobe.sh");
+        std::fs::write(&path, format!("#!/bin/sh\nprintf '%s\\n' '{json}'\n"))
+            .expect("fake ffprobe");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("fake ffprobe permissions");
+        path
+    }
+}
+
+/// An `ffprobe` output for a sound-only container (with an `.mp4` extension).
+const AUDIO_PROBE_JSON: &str = r#"{"streams":[{"codec_type":"audio","codec_name":"aac"}],"format":{"duration":"10.0","format_name":"mov,mp4,m4a,3gp,3g2,mj2"}}"#;
+
+/// Harness whose configured `ffprobe` is the test double printing `probe`.
+async fn harness_with_probe(
+    media_dir: &Path,
+    max_size_mb: u64,
+    probe: &Path,
+) -> (Router, Db, AppState, Arc<RecordingHub>) {
+    let mut pairs = config_pairs(media_dir, max_size_mb, false);
+    for pair in &mut pairs {
+        if pair.0 == "FFPROBE_BINARY" {
+            pair.1 = probe.to_string_lossy().into_owned();
+        }
+    }
+    harness_with(Config::from_pairs(pairs).unwrap()).await
+}
+
 /// Harness running the real `ffmpeg`/`ffprobe` found on the PATH.
 pub(super) async fn harness_with_real_tools(
     media_dir: &Path,
@@ -213,9 +251,19 @@ pub(super) async fn harness_with(config: Config) -> (Router, Db, AppState, Arc<R
 }
 
 pub(super) async fn insert_client(db: &Db, mode: OverlaySessionMode, token: &str) -> OverlayClient {
+    insert_client_for_guild(db, &guild(), mode, token).await
+}
+
+/// Client of another guild, for the per-guild tests.
+async fn insert_client_for_guild(
+    db: &Db,
+    guild_id: &GuildId,
+    mode: OverlaySessionMode,
+    token: &str,
+) -> OverlayClient {
     let client = OverlayClient {
         id: OverlayClientId::new_v4(),
-        guild_id: guild(),
+        guild_id: guild_id.clone(),
         label: "upload-test".to_owned(),
         token_hash: auth::hash_token(token),
         session_mode: mode,
@@ -272,6 +320,25 @@ pub(super) fn complete_request(token: &str, upload_id: &str) -> Request<Body> {
 
 fn cancel_request(token: &str, upload_id: &str) -> Request<Body> {
     upload_id_request(Method::DELETE, token, upload_id, "")
+}
+
+fn discard_montage_source_request(token: &str, source_id: &str) -> Request<Body> {
+    Request::builder()
+        .method(Method::DELETE)
+        .uri(format!("/overlay/media-board/montage-sources/{source_id}"))
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap()
+}
+
+fn compose_request(token: &str, body: Value) -> Request<Body> {
+    Request::builder()
+        .method(Method::POST)
+        .uri("/overlay/media-board/compose")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap()
 }
 
 /// Opens an upload of `size` bytes and returns its id.
@@ -1545,6 +1612,364 @@ async fn upload_start_keeps_the_bytes_when_force_refresh_is_set() {
 }
 
 #[tokio::test]
+async fn a_montage_upload_never_takes_the_cache_shortcut() {
+    // The cache shortcut adds the cached media to the board and answers an
+    // ingestion: a montage upload must stay a temporary source, so it always
+    // receives the bytes, even for a file the guild already has.
+    let dir = TempDir::new().unwrap();
+    let (app, db, state, _hub) = harness(&dir.path().join("media"), 4).await;
+    insert_client(&db, OverlaySessionMode::Normal, TOKEN).await;
+    let hex = "f".repeat(64);
+    let asset = insert_cached_upload(&db, dir.path(), &hex).await;
+    db.guild_upload_cache()
+        .record(&guild(), &asset.source_hash, fixed_now())
+        .await
+        .unwrap();
+
+    let (status, body) = send_json(
+        &app,
+        create_request(
+            TOKEN,
+            &json!({
+                "filename": "clip.mp4",
+                "size": 12,
+                "sha256": hex,
+                "purpose": "montage",
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert!(body["uploadId"].as_str().is_some(), "{body}");
+    assert!(body["ingestionId"].is_null(), "{body}");
+    assert_eq!(state.uploads.len(), 1);
+    assert!(db
+        .media_board()
+        .list_by_guild(&guild())
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn a_montage_upload_requires_the_add_media_right() {
+    let dir = TempDir::new().unwrap();
+    let (app, db, state, _hub) = harness(&dir.path().join("media"), 4).await;
+    insert_client(&db, OverlaySessionMode::Normal, TOKEN).await;
+
+    let mut table = RightsTable::new();
+    table.set_override(
+        Surface::Overlay,
+        Action::AddMedia,
+        RightsRole::Member,
+        false,
+    );
+    state.rights.replace(table);
+
+    let description = json!({"filename": "clip.mp4", "size": 12, "purpose": "montage"});
+    let (status, body) = send_json(&app, create_request(TOKEN, &description)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"], "forbidden");
+    assert_eq!(state.uploads.len(), 0);
+}
+
+#[tokio::test]
+async fn a_montage_upload_neither_plays_once_nor_replaces_an_item() {
+    let dir = TempDir::new().unwrap();
+    let (app, db, state, _hub) = harness(&dir.path().join("media"), 4).await;
+    insert_client(&db, OverlaySessionMode::Normal, TOKEN).await;
+
+    for extra in [
+        json!({"playOnce": true}),
+        json!({"replaceItemId": MediaBoardItemId::new_v4().to_canonical()}),
+    ] {
+        let mut description = json!({"filename": "clip.mp4", "size": 12, "purpose": "montage"});
+        description
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let (status, body) = send_json(&app, create_request(TOKEN, &description)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{extra}: {body}");
+        assert_eq!(body["error"], "invalid_payload", "{extra}: {body}");
+    }
+    assert_eq!(state.uploads.len(), 0);
+}
+
+#[tokio::test]
+async fn a_montage_upload_refuses_an_unsupported_extension_before_receiving_bytes() {
+    let dir = TempDir::new().unwrap();
+    let (app, db, state, _hub) = harness(&dir.path().join("media"), 4).await;
+    insert_client(&db, OverlaySessionMode::Normal, TOKEN).await;
+
+    let description = json!({"filename": "clip.ts", "size": 12, "purpose": "montage"});
+    let (status, body) = send_json(&app, create_request(TOKEN, &description)).await;
+    assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{body}");
+    assert_eq!(body["error"], "unsupported_media");
+    assert_eq!(
+        body["message"],
+        "Ce format ne peut pas servir dans un montage."
+    );
+    assert!(state.uploads.is_empty());
+}
+
+#[tokio::test]
+async fn a_montage_source_is_classified_from_its_streams_not_its_extension() {
+    // An audio-only file named `.mp4`: the extension would say video, the probe
+    // says audio and the composition must refuse a video-track clip on it.
+    let dir = TempDir::new().unwrap();
+    let probe = fake_ffprobe(dir.path(), AUDIO_PROBE_JSON);
+    let (app, db, _state, _hub) = harness_with_probe(&dir.path().join("media"), 4, &probe).await;
+    insert_client(&db, OverlaySessionMode::Normal, TOKEN).await;
+
+    let (status, body) = upload_file(
+        &app,
+        TOKEN,
+        json!({"filename": "voice.mp4", "purpose": "montage"}),
+        b"ID3fake audio",
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let source_id = body["sourceId"].as_str().expect("sourceId").to_owned();
+
+    let body = json!({
+        "sources": [format!("upload:{source_id}")],
+        "recipe": {"clips": [
+            {"source": 0, "track": "video", "startSec": 0.0, "inSec": 0.0, "outSec": 2.0}
+        ]}
+    });
+    let (status, body) = send_json(&app, compose_request(TOKEN, body)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"], "invalid_payload");
+
+    // The refused request gave the source back; discard it and its directory.
+    let (status, _) = send_json(&app, discard_montage_source_request(TOKEN, &source_id)).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn a_montage_source_with_a_picture_and_a_sound_is_a_video() {
+    // Named `.mp3`, but the probe finds a video stream next to the sound: the
+    // picture wins, so a video-track clip on it is accepted.
+    let dir = TempDir::new().unwrap();
+    let probe = fake_ffprobe(
+        dir.path(),
+        r#"{"streams":[{"codec_type":"video","codec_name":"h264","width":320,"height":240},{"codec_type":"audio","codec_name":"aac"}],"format":{"duration":"10.0","format_name":"mov,mp4,m4a,3gp,3g2,mj2"}}"#,
+    );
+    let (app, db, _state, _hub) = harness_with_probe(&dir.path().join("media"), 4, &probe).await;
+    insert_client(&db, OverlaySessionMode::Normal, TOKEN).await;
+
+    let (status, body) = upload_file(
+        &app,
+        TOKEN,
+        json!({"filename": "clip.mp3", "purpose": "montage"}),
+        b"fake video",
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let source_id = body["sourceId"].as_str().expect("sourceId").to_owned();
+
+    let body = json!({
+        "sources": [format!("upload:{source_id}")],
+        "recipe": {"clips": [
+            {"source": 0, "track": "video", "startSec": 0.0, "inSec": 0.0, "outSec": 2.0}
+        ]}
+    });
+    let (status, body) = send_json(&app, compose_request(TOKEN, body)).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+}
+
+#[tokio::test]
+async fn a_montage_upload_without_any_readable_stream_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let probe = fake_ffprobe(dir.path(), r#"{"streams":[],"format":{}}"#);
+    let (app, db, state, _hub) = harness_with_probe(&dir.path().join("media"), 4, &probe).await;
+    insert_client(&db, OverlaySessionMode::Normal, TOKEN).await;
+
+    let (status, body) = upload_file(
+        &app,
+        TOKEN,
+        json!({"filename": "broken.mp4", "purpose": "montage"}),
+        b"not a media",
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"], "invalid_payload");
+    assert_eq!(body["message"], "Ce fichier n’a ni image ni son lisible.");
+    assert!(state.uploads.is_empty());
+}
+
+#[tokio::test]
+async fn a_failed_compose_gives_its_uploaded_sources_back_for_a_retry() {
+    let dir = TempDir::new().unwrap();
+    let probe = fake_ffprobe(dir.path(), AUDIO_PROBE_JSON);
+    let (app, db, state, _hub) = harness_with_probe(&dir.path().join("media"), 4, &probe).await;
+    let client = insert_client(&db, OverlaySessionMode::Normal, TOKEN).await;
+
+    let (status, body) = upload_file(
+        &app,
+        TOKEN,
+        json!({"filename": "voice.mp3", "purpose": "montage"}),
+        b"ID3fake audio",
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let source_id = body["sourceId"].as_str().expect("sourceId").to_owned();
+    let compose_body = json!({
+        "sources": [format!("upload:{source_id}")],
+        "recipe": {"clips": [
+            {"source": 0, "track": "audio", "startSec": 0.0, "inSec": 0.0, "outSec": 2.0}
+        ]}
+    });
+
+    // The render fails (no ffmpeg in this harness); it must give the source back
+    // instead of deleting it, so the retry of the same body is accepted.
+    for attempt in 1..=2 {
+        let (status, body) = send_json(&app, compose_request(TOKEN, compose_body.clone())).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "tentative {attempt} : {body}");
+        let ingestion_id = body["ingestionId"]
+            .as_str()
+            .expect("ingestionId")
+            .to_owned();
+        let entry = wait_finished(&state, client.id.as_uuid(), &ingestion_id).await;
+        assert_eq!(entry.status, IngestionStatus::Failed, "{entry:?}");
+    }
+
+    let (status, body) = send_json(&app, discard_montage_source_request(TOKEN, &source_id)).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+    let (status, body) = send_json(&app, compose_request(TOKEN, compose_body)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"], "montage_source_not_found");
+}
+
+#[tokio::test]
+async fn montage_sources_are_capped_per_guild() {
+    let dir = TempDir::new().unwrap();
+    let probe = fake_ffprobe(dir.path(), AUDIO_PROBE_JSON);
+    let (app, db, _state, _hub) = harness_with_probe(&dir.path().join("media"), 4, &probe).await;
+    let token = "6".repeat(64);
+    let other_token = "7".repeat(64);
+    let guild_id = GuildId::generate();
+    let other_guild_id = GuildId::generate();
+    insert_client_for_guild(&db, &guild_id, OverlaySessionMode::Normal, &token).await;
+    insert_client_for_guild(
+        &db,
+        &other_guild_id,
+        OverlaySessionMode::Normal,
+        &other_token,
+    )
+    .await;
+
+    let mut source_ids = Vec::new();
+    for index in 0..super::media_upload::MAX_MONTAGE_SOURCES_PER_GUILD {
+        let description = json!({
+            "filename": format!("clip-{index}.mp3"),
+            "purpose": "montage",
+        });
+        let (status, body) = upload_file(&app, &token, description, b"ID3audio").await;
+        assert_eq!(status, StatusCode::CREATED, "source {index} : {body}");
+        source_ids.push(body["sourceId"].as_str().expect("sourceId").to_owned());
+    }
+
+    let description = json!({"filename": "one-more.mp3", "size": 4, "purpose": "montage"});
+    let (status, body) = send_json(&app, create_request(&token, &description)).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert_eq!(body["error"], "montage_sources_full");
+    assert_eq!(
+        body["message"],
+        "Trop de médias importés pour des montages en cours. Termine ou ferme un montage, puis réessaie."
+    );
+
+    // Another guild has its own quota.
+    let (status, body) = send_json(
+        &app,
+        create_request(
+            &other_token,
+            &json!({"filename": "other.mp3", "size": 4, "purpose": "montage"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let other_upload_id = body["uploadId"].as_str().expect("uploadId").to_owned();
+
+    // Discarding a source frees its slot.
+    let (status, _) = send_json(&app, discard_montage_source_request(&token, &source_ids[0])).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, body) = send_json(&app, create_request(&token, &description)).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let free_upload_id = body["uploadId"].as_str().expect("uploadId").to_owned();
+    // That session is still open, yet it already holds the freed slot.
+    let (status, body) = send_json(&app, create_request(&token, &description)).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+
+    for source_id in &source_ids[1..] {
+        let (status, _) = send_json(&app, discard_montage_source_request(&token, source_id)).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+    }
+    for (token, upload_id) in [(&token, &free_upload_id), (&other_token, &other_upload_id)] {
+        let (status, _) = send_json(&app, cancel_request(token, upload_id)).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+    }
+}
+
+#[tokio::test]
+async fn montage_sources_are_also_capped_by_declared_bytes() {
+    // One MiB per file: the guild cap is four maximal uploads.
+    let dir = TempDir::new().unwrap();
+    let (app, db, _state, _hub) = harness(&dir.path().join("media"), 1).await;
+    let token = "8".repeat(64);
+    let other_token = "9".repeat(64);
+    let guild_id = GuildId::generate();
+    let other_guild_id = GuildId::generate();
+    insert_client_for_guild(&db, &guild_id, OverlaySessionMode::Normal, &token).await;
+    insert_client_for_guild(
+        &db,
+        &other_guild_id,
+        OverlaySessionMode::Normal,
+        &other_token,
+    )
+    .await;
+
+    let mut upload_ids = Vec::new();
+    for index in 0..4 {
+        let description = json!({
+            "filename": format!("clip-{index}.mp3"),
+            "size": 1024 * 1024,
+            "purpose": "montage",
+        });
+        upload_ids.push(open_upload(&app, &token, description).await);
+    }
+
+    let description = json!({"filename": "one-byte.mp3", "size": 1, "purpose": "montage"});
+    let (status, body) = send_json(&app, create_request(&token, &description)).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert_eq!(body["error"], "montage_sources_full");
+
+    // The same declaration fits in another guild's quota.
+    let (status, body) = send_json(
+        &app,
+        create_request(
+            &other_token,
+            &json!({
+                "filename": "other.mp3",
+                "size": 1024 * 1024,
+                "purpose": "montage",
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let other_upload_id = body["uploadId"].as_str().expect("uploadId").to_owned();
+
+    for upload_id in &upload_ids {
+        let (status, _) = send_json(&app, cancel_request(&token, upload_id)).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+    }
+    let (status, _) = send_json(&app, cancel_request(&other_token, &other_upload_id)).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
 async fn play_once_upload_checks_the_right_and_refuses_a_replacement() {
     let dir = TempDir::new().unwrap();
     let (app, db, state, _hub) = harness(&dir.path().join("media"), 4).await;
@@ -1586,4 +2011,91 @@ async fn play_once_upload_checks_the_right_and_refuses_a_replacement() {
         "Une lecture unique ne peut pas remplacer un item du board."
     );
     assert!(state.uploads.is_empty());
+}
+
+#[tokio::test]
+#[ignore = "nécessite ffmpeg/ffprobe installés"]
+async fn an_uploaded_video_is_composed_with_real_ffmpeg() {
+    let dir = TempDir::new().unwrap();
+    let (app, db, state, _hub) = harness_with_real_tools(&dir.path().join("media"), 16).await;
+    let client = insert_client(&db, OverlaySessionMode::Normal, TOKEN).await;
+    let client_id = client.id.as_uuid();
+
+    let sample = dir.path().join("sample.mp4");
+    let status = std::process::Command::new("ffmpeg")
+        .args(["-y", "-hide_banner", "-v", "error", "-f", "lavfi", "-i"])
+        .arg("testsrc=duration=4:size=320x240:rate=30")
+        .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=4"])
+        .args([
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-shortest",
+        ])
+        .arg(&sample)
+        .status()
+        .expect("ffmpeg lancé");
+    assert!(status.success());
+
+    // Uploaded for the montage only: probed as a video, never on the board.
+    let (status, body) = upload_file(
+        &app,
+        TOKEN,
+        json!({"filename": "clip.mp4", "purpose": "montage"}),
+        &std::fs::read(&sample).unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let source_id = body["sourceId"].as_str().expect("sourceId").to_owned();
+
+    // Two pieces of one edit (rendered once, 1 s each at speed 2), then a
+    // plain second: 3 s on the canvas of the source.
+    let edit = json!({"speed": 2.0});
+    let body = json!({
+        "title": "Montage réel",
+        "sources": [format!("upload:{source_id}")],
+        "recipe": {"clips": [
+            {"source": 0, "track": "video", "startSec": 0.0, "inSec": 0.0, "outSec": 2.0, "edit": edit},
+            {"source": 0, "track": "video", "startSec": 1.0, "inSec": 2.0, "outSec": 4.0, "edit": edit},
+            {"source": 0, "track": "video", "startSec": 2.0, "inSec": 0.0, "outSec": 1.0}
+        ]}
+    });
+    let (status, body) = send_json(&app, compose_request(TOKEN, body)).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let done = wait_finished(&state, client_id, body["ingestionId"].as_str().unwrap()).await;
+    assert_eq!(done.status, IngestionStatus::Ready, "{done:?}");
+    let item_id = done.item_id.expect("item du montage");
+
+    let (_, items) = send_json(&app, items_request(TOKEN)).await;
+    let montage = items["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["id"] == item_id.as_str())
+        .expect("montage listé");
+    assert_eq!(montage["title"], "Montage réel");
+    assert_eq!(montage["media"]["kind"], "video");
+    assert_eq!(montage["media"]["width"], 320);
+    assert_eq!(montage["media"]["height"], 240);
+    let duration = montage["media"]["durationSec"]
+        .as_i64()
+        .expect("durationSec");
+    assert!(
+        (3..=4).contains(&duration),
+        "durationSec {duration}, attendu 3 s"
+    );
+
+    // A successful render deleted its uploaded source: it cannot be reused.
+    let body = json!({
+        "sources": [format!("upload:{source_id}")],
+        "recipe": {"clips": [
+            {"source": 0, "track": "video", "startSec": 0.0, "inSec": 0.0, "outSec": 1.0}
+        ]}
+    });
+    let (status, body) = send_json(&app, compose_request(TOKEN, body)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"], "montage_source_not_found");
 }

@@ -10,7 +10,7 @@ import { api } from '../../core/api.js';
 import { can, state } from '../../core/state.js';
 import { notify } from '../../core/toast.js';
 import { requestItemsReload } from '../../data.js';
-import { startEditJob, startFileUpload } from '../uploads.js';
+import { startEditJob, startFileUpload, submitCompose } from '../uploads.js';
 import { currentDeviceSettings, guildLayout, loadDeviceSettings, selectedDisplay } from '../settings.js';
 import { createAvEditor } from './av.js';
 import { openEditorFrame } from './frame.js';
@@ -244,7 +244,38 @@ async function editAudioVideo({ frame, item, title, blob, guildId }) {
     return fields;
   }
 
-  function save(replace) {
+  async function save(replace) {
+    if (editor.montageEdited && editor.montageEdited()) {
+      if (replace) {
+        notify('Un montage est exporté comme une nouvelle copie.', true);
+        return;
+      }
+      const payload = editor.montagePayload({ title: editedTitle(title) });
+      if (!payload) {
+        notify('Le montage contient un clip vide ou invalide.', true);
+        return;
+      }
+      // The editor only closes once the server accepted the montage: a refused
+      // recipe stays fixable and its temporary sources stay alive.
+      frame.setActions([]);
+      frame.setStatus('Envoi du montage…');
+      const result = await submitCompose({
+        guildId,
+        title: payload.title,
+        sources: payload.sources,
+        recipe: payload.recipe,
+        mediaKind: payload.mediaKind,
+      });
+      if (!result.ok) {
+        notify(result.message, true);
+        refresh();
+        return;
+      }
+      // The queued compose job owns exactly the sources the payload sent.
+      editor.keepSources(payload.sources);
+      frame.close();
+      return;
+    }
     const recipe = editor.recipe();
     const output = editor.output();
     const itemPatch = copiedFields(replace);
@@ -266,7 +297,8 @@ async function editAudioVideo({ frame, item, title, blob, guildId }) {
       return;
     }
     const problem = editor.problem();
-    const edited = !recipeIsNoop(editor.recipe());
+    const montageEdited = Boolean(editor.montageEdited && editor.montageEdited());
+    const edited = !recipeIsNoop(editor.recipe()) || montageEdited;
     const blocked = Boolean(problem) || !edited;
     frame.setStatus(problem || '');
     // Only the display size changed: nothing to encode, just the item field.
@@ -284,7 +316,7 @@ async function editAudioVideo({ frame, item, title, blob, guildId }) {
       return;
     }
     frame.setActions([
-      item.canEdit && editor.output() === 'same'
+      item.canEdit && editor.output() === 'same' && !montageEdited
         ? { label: 'Remplacer l’original…', title: 'Écrase le média du board ; son titre, ses favoris et son raccourci sont conservés', danger: true, disabled: blocked, onClick: () => frame.confirm(REPLACE_CONFIRM, () => save(true)) }
         : null,
       can('addMedia') ? { label: 'Enregistrer une copie', title: 'Ajoute le résultat au board sans toucher à l’original', primary: true, disabled: blocked, onClick: () => save(false) } : null,
@@ -300,6 +332,7 @@ async function editAudioVideo({ frame, item, title, blob, guildId }) {
       artworkUrl: item.artwork && item.artwork.url,
       title,
       frame,
+      boardItemId: item.id,
       onChange: refresh,
       allowDisplayScale: true,
       displayScalePercent: item.displayScalePercent ?? null,

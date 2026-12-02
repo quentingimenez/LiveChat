@@ -17,10 +17,11 @@
 //! ```
 //!
 //! - `sources`: board items of the caller's guild, in the order used by the
-//!   clips' `source` index. A source may also be `upload:<sourceId>`, returned
-//!   by an upload opened with `purpose: "montage"`: such a file is temporary,
-//!   belongs to this request only, and is never added to the board. The same
-//!   item may be referenced several times;
+//!   clips' `source` index. A board item may be referenced several times. A
+//!   source may also be `upload:<sourceId>`, returned by an upload opened with
+//!   `purpose: "montage"`: such a file is temporary, belongs to this request
+//!   only, is never added to the board, and can be referenced once per request
+//!   (the editor deduplicates its uploads by source id);
 //! - `recipe`: a [`lc_media::compose::ComposeRecipe`], validated once against
 //!   the stored durations here and again against the probed files by the
 //!   ingestion task;
@@ -100,8 +101,12 @@ fn early_size(
     }
 }
 
-/// Largest body accepted on this route (a recipe of [`MAX_CLIPS`] clips).
-pub const MAX_COMPOSE_BODY_BYTES: usize = 1024 * 1024;
+/// Largest body accepted on this route (32 MiB).
+///
+/// A montage carries one recipe per clip, and each recipe may include a base64
+/// PNG annotation overlay (the `/edit` route allows 8 MiB per recipe), so the
+/// body of [`MAX_CLIPS`] clips can exceed the global 1 MiB limit by far.
+pub const MAX_COMPOSE_BODY_BYTES: usize = 32 * 1024 * 1024;
 
 /// Parsed request body.
 struct ComposeRequest {
@@ -118,6 +123,14 @@ struct ComposeRequest {
 /// in-range clip does not depend on it. Its planning errors are left to the
 /// render, which probes the file; with a known duration they are the answer.
 /// A source missing from `sources` is left for `ComposeRecipe::plan` to report.
+///
+/// The projection appends one input per edited clip, while `ingest_compose`
+/// renders one file per distinct (source, recipe) pair and deduplicates
+/// identical edits (`media::service` edit renders). The projected indices in
+/// `projected` therefore need not match the render's inputs: they only have to
+/// reach a source with the metrics the render will produce. Validation is
+/// unaffected, because `ComposeRecipe::plan` measures each clip against the
+/// source its own index reaches, not against the other indices.
 fn project_edited_clips(
     recipe: &ComposeRecipe,
     sources: &[ComposeSource],
@@ -141,11 +154,9 @@ fn project_edited_clips(
             Err(message) if early.known_duration => return Err(message),
             Err(_) => {
                 // The duration is unknown: the render will probe the file and
-                // plan this edit. Reserve the source slot it will append at, so
-                // the projected indices of the following edits stay aligned
-                // with the render's inputs. The clip itself keeps its original
-                // source and is validated against it below.
-                planned_sources.push(source.clone());
+                // plan this edit itself. The clip keeps its original source and
+                // is validated against it below; a following edited clip still
+                // gets its own input slot from `planned_sources.len()`.
                 continue;
             }
         };
@@ -563,16 +574,19 @@ mod tests {
     }
 
     #[test]
-    fn an_unplannable_edit_keeps_the_following_source_index_aligned() {
+    fn an_unplannable_edit_is_left_for_the_render_and_the_recipe_still_validates() {
         // The first edit is a GIF of a source whose duration is unknown: the
         // early plan refuses it (the unknown duration passes the 60 s limit) and
-        // the render will decide. It still reserves its input slot, so the
-        // second projected edit must land after it, exactly where the render
-        // appends it.
+        // the render will decide. The recipe must still validate: the second
+        // clip is measured against its own projected source. The projection
+        // appends one input per edited clip while the render deduplicates
+        // identical edits, so the projected indices may differ from the
+        // render's; `plan` only measures each clip against its own source, so
+        // validation is unaffected.
         let recipe: ComposeRecipe = serde_json::from_value(json!({
             "clips": [
                 {"source": 0, "track": "video", "startSec": 0.0, "inSec": 0.0, "outSec": 2.0, "edit": {"output": "gif"}},
-                {"source": 1, "track": "video", "startSec": 0.0, "inSec": 0.0, "outSec": 2.0, "edit": {"speed": 2.0}}
+                {"source": 1, "track": "video", "startSec": 2.0, "inSec": 0.0, "outSec": 2.0, "edit": {"speed": 2.0}}
             ]
         }))
         .unwrap();
@@ -583,11 +597,30 @@ mod tests {
             project_edited_clips(&recipe, &sources, &edit_sources).unwrap();
 
         assert_eq!(
-            projected.clips[1].source,
-            sources.len() + 1,
-            "la seconde modification doit occuper l'indice que le rendu lui donnera"
+            projected.clips[0].source, 0,
+            "la modification impossible garde sa source d'origine"
         );
-        assert_eq!(planned_sources.len(), sources.len() + 2);
+        // The second edit is planned and projected: it must point at its own
+        // rendered source, whose duration is the whole unknown source at speed
+        // 2 (86400 s / 2), and its own 2 s range must project to 1 s there.
+        let following = &projected.clips[1];
+        let following_source = planned_sources
+            .get(following.source)
+            .expect("l'indice projeté du second clip atteint une source");
+        assert_eq!(
+            following_source.duration_sec,
+            UNKNOWN_DURATION_SEC / 2.0,
+            "le second clip édité pointe sur la source rendue par sa recette"
+        );
+        assert!(
+            (following.out_sec - following.in_sec - 1.0).abs() < 1e-9,
+            "le second clip édité garde sa propre durée projetée (2 s à vitesse 2)"
+        );
+        let plan = projected.plan(&planned_sources, u32::MAX);
+        assert!(
+            plan.is_ok(),
+            "la recette reste valide malgré la modification non planifiable : {plan:?}"
+        );
     }
 
     #[test]

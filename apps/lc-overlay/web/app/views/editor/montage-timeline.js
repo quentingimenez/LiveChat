@@ -107,6 +107,8 @@ export function createMontageTimeline({
   let drag = null;
   let disposed = false;
   let contextMenu = null;
+  // Object URLs read by the local probe before the file becomes a source.
+  const pendingObjectUrls = new Set();
 
   const zoomInput = h('input', { class: 'montage-zoom', type: 'range', min: '0', max: '100', step: '1', value: '24', 'aria-label': 'Zoom de la timeline' });
   const splitButton = h('button', { class: 'btn is-quiet', type: 'button', title: 'Couper au playhead (S)', onClick: () => splitAtPlayhead() }, 'Couper');
@@ -844,7 +846,17 @@ export function createMontageTimeline({
     });
   }
 
-  async function localSource(file, sourceId) {
+  function releasePreparedMedia(mediaUrl) {
+    if (pendingObjectUrls.delete(mediaUrl)) {
+      URL.revokeObjectURL(mediaUrl);
+    }
+  }
+
+  // Reads a picked file before any byte is sent: an unreadable container (AVI,
+  // or a MediaRecorder WebM whose duration is Infinity) would be refused only
+  // after its upload. The duration and picture width measured here are kept on
+  // the source, so the clip uses what the server will render.
+  async function prepareLocalSource(file) {
     const kind = montageFileKind(file.name);
     if (!kind) {
       return null;
@@ -853,13 +865,16 @@ export function createMontageTimeline({
     const measured = await probeMedia(mediaUrl, kind);
     if (!(measured.durationSec > 0)) {
       URL.revokeObjectURL(mediaUrl);
+      if (!disposed) {
+        notify('Ce média n’a pas de flux lisible.', true);
+      }
       return null;
     }
     // An mp4 without any picture track is an audio media for the server: it
     // must land on an audio lane, where its sound is the whole clip.
     const sourceKind = kind === 'video' && measured.videoWidth === 0 ? 'audio' : kind;
+    pendingObjectUrls.add(mediaUrl);
     return {
-      itemId: `upload:${sourceId}`,
       title: file.name.replace(/\.[^.]+$/, ''),
       kind: sourceKind,
       durationSec: measured.durationSec,
@@ -882,48 +897,54 @@ export function createMontageTimeline({
       return;
     }
     for (const file of list) {
+      const prepared = await prepareLocalSource(file);
+      // Closed while the metadata was being read: no upload was started, so
+      // only the object URL has to go away.
+      if (disposed) {
+        if (prepared) {
+          releasePreparedMedia(prepared.mediaUrl);
+        }
+        return;
+      }
+      if (!prepared) {
+        continue;
+      }
       let settled = false;
       const entry = startFileUpload({
         guildId,
         file,
         purpose: 'montage',
-        onResult: async (result) => {
+        onResult: (result) => {
           const sourceId = result && result.sourceId;
           if (settled) {
             return;
           }
           // The editor is gone: this file has no clip left to feed.
           if (disposed) {
+            releasePreparedMedia(prepared.mediaUrl);
             deleteMontageSource(sourceId);
             return;
           }
           settled = true;
           if (!sourceId) {
+            releasePreparedMedia(prepared.mediaUrl);
             notify('L’import n’a pas pu être préparé.', true);
             return;
           }
-          const source = await localSource(file, sourceId);
-          if (!source) {
-            deleteMontageSource(sourceId);
-            notify('Ce média n’a pas de flux lisible.', true);
-            return;
-          }
-          // Closed while the metadata was being read: drop the file at once.
-          if (disposed) {
-            URL.revokeObjectURL(source.mediaUrl);
-            deleteMontageSource(sourceId);
-            return;
-          }
+          const source = { ...prepared, itemId: `upload:${sourceId}` };
           const stored = addSource(montage, source);
           if (!stored) {
-            URL.revokeObjectURL(source.mediaUrl);
+            releasePreparedMedia(source.mediaUrl);
             deleteMontageSource(sourceId);
             return;
           }
+          // The source owns the URL now: destroy() revokes it from the model.
+          pendingObjectUrls.delete(source.mediaUrl);
           addSourceToTrack(stored, stored.kind === 'video' ? 'video' : 'audio');
         },
       });
       if (!entry) {
+        releasePreparedMedia(prepared.mediaUrl);
         notify('L’import n’a pas pu démarrer.', true);
       }
     }
@@ -1005,11 +1026,13 @@ export function createMontageTimeline({
   }
 
   // --- Cleanup ------------------------------------------------------------
-  // Set once a compose job owns the temporary uploads: deleting them here
-  // would race the render and leave it without its inputs.
-  let keepUploads = false;
-  function keepSources() {
-    keepUploads = true;
+  // The item ids sent in the accepted compose payload, or null before an
+  // export. The timeline stays editable while the request is in flight, so the
+  // current clips are not a valid snapshot: only the sent ids are kept.
+  // Board item ids stay in the set; destroy() only looks up `upload:` ids.
+  let keptUploadSources = null;
+  function keepSources(itemIds) {
+    keptUploadSources = new Set(Array.isArray(itemIds) ? itemIds : []);
   }
 
   // Frees a temporary upload no clip will ever reference: a file refused after
@@ -1031,11 +1054,19 @@ export function createMontageTimeline({
     disposed = true;
     closeContextMenu();
     window.removeEventListener('resize', onResize);
+    for (const mediaUrl of pendingObjectUrls) {
+      URL.revokeObjectURL(mediaUrl);
+    }
+    pendingObjectUrls.clear();
     for (const source of montage.sources) {
       if (source.mediaUrl && source.mediaUrl.startsWith('blob:')) {
         URL.revokeObjectURL(source.mediaUrl);
       }
-      if (!keepUploads && source.itemId && source.itemId.startsWith('upload:')) {
+      if (
+        source.itemId &&
+        source.itemId.startsWith('upload:') &&
+        !(keptUploadSources && keptUploadSources.has(source.itemId))
+      ) {
         deleteMontageSource(source.itemId.slice('upload:'.length));
       }
     }

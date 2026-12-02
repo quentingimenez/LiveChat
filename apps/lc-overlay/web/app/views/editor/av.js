@@ -64,6 +64,7 @@ import {
   clipResultDuration,
   selectionRange,
 } from './clip-range.js';
+import { notifyOtherKindClip, saveClipEdit } from './clip-session.js';
 import { createCropOverlay } from './crop-overlay.js';
 import { createDisplayPreview } from './display-preview.js';
 import { choices, facts, section, slider, toggle } from './frame.js';
@@ -133,7 +134,7 @@ async function readPeaks(blob) {
 // overlay, with a live preview of it. `onCover(atSec)` adds "use the frame on
 // screen as the video's thumbnail" (only a video edited on the board has one).
 // Rejects when the media cannot be played.
-export async function createAvEditor({ src, blob, kind, durationHint, artworkUrl, title, frame, onChange, allowDisplayScale = false, displayScalePercent = null, displayZone = null, onCover = null, boardItemId = null }) {
+export async function createAvEditor({ src, blob, kind, durationHint, artworkUrl, title, frame, onChange, allowDisplayScale = false, displayScalePercent = null, displayZone = null, onCover = null, boardItemId = null, createTimeline = createMontageTimeline }) {
   const isVideo = kind === 'video';
   const media = h(isVideo ? 'video' : 'audio', { src, preload: 'auto', playsinline: true });
   await loadMetadata(media);
@@ -540,14 +541,12 @@ export async function createAvEditor({ src, blob, kind, durationHint, artworkUrl
     if (!clip) {
       return true;
     }
-    const recipe = currentRecipe();
-    const edited = Object.keys(recipe).length > 0 || edit.objects.length > 0;
-    const next = edited ? recipe : null;
-    if (JSON.stringify(next) !== JSON.stringify(clip.edit ?? null) && !montageTimeline.setClipEdit(clip.id, next)) {
-      return false;
-    }
-    clip.editorState = edited ? { edit: structuredClone(edit) } : null;
-    return true;
+    return saveClipEdit({
+      timeline: montageTimeline,
+      clip,
+      recipe: currentRecipe(),
+      edit,
+    });
   }
 
   function refuseClipEdit() {
@@ -691,7 +690,7 @@ export async function createAvEditor({ src, blob, kind, durationHint, artworkUrl
     keptFrom: (seconds) => nextKeptTime(edit.segments, seconds),
   };
 
-  montageTimeline = createMontageTimeline({
+  montageTimeline = createTimeline({
     guildId: state.activeGuildId,
     initialSource: {
       itemId: boardItemId || `edit:${isVideo ? 'video' : 'audio'}`,
@@ -722,12 +721,7 @@ export async function createAvEditor({ src, blob, kind, durationHint, artworkUrl
       if (!clip) {
         return;
       }
-      if (clip.track !== kind) {
-        notify(
-          kind === 'video'
-            ? 'Les outils modifient le clip affiché ; ce clip son se déplace, se coupe ou se supprime sur la frise.'
-            : 'Les outils modifient le son affiché ; ce clip vidéo se déplace, se coupe ou se supprime sur la frise.',
-        );
+      if (notifyOtherKindClip({ clip, kind, notify })) {
         return;
       }
       if (playback) {
@@ -1997,7 +1991,7 @@ export async function createAvEditor({ src, blob, kind, durationHint, artworkUrl
     montagePayload: (options) => montageTimeline.composePayload(options),
     // Called once the compose request is accepted: the queued job then owns
     // the temporary uploads, so closing the editor must not delete them.
-    keepSources: () => montageTimeline.keepSources(),
+    keepSources: (itemIds) => montageTimeline.keepSources(itemIds),
     onKey(event, typing) {
       if (typing) {
         return false;

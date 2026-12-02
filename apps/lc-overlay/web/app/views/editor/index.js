@@ -271,8 +271,8 @@ async function editAudioVideo({ frame, item, title, blob, guildId }) {
         refresh();
         return;
       }
-      // The queued compose job owns the temporary uploads now.
-      editor.keepSources();
+      // The queued compose job owns exactly the sources the payload sent.
+      editor.keepSources(payload.sources);
       frame.close();
       return;
     }

@@ -6,17 +6,22 @@
 //    for it: the kept part of the source and the length the clip lasts on the
 //    timeline (edit rendered, then the clip's own speed);
 //  - the trim fields and the cut selection bounded by that range;
-//  - the wiring in av.js: media summary, result line, a save the timeline
-//    refuses, the history fallback, the other-kind notification and
-//    `keepSources` ownership.
+//  - how av.js applies them: the trim fields follow the clip on stage and its
+//    trims, the media summary and the result line show the clip's durations, a
+//    save the timeline refuses is rolled back and notified, the history
+//    fallback, an other-kind pick that keeps the stage, the display-scale
+//    preview only when the caller allows it, and `keepSources` ownership.
 //
-// av.js needs a <video>, a canvas and the whole editor: the arithmetic is
-// tested through its pure functions (clip-range.js) and the wiring from the
-// source text, like editor-wheel-zoom.test.mjs and editor-drag-pan.test.mjs.
+// The arithmetic is tested through its pure functions (clip-range.js). av.js is
+// driven for real: a fake DOM and media element live in
+// helpers/fake-editor-dom.mjs, the editor is built with a real montage timeline
+// over a prebuilt montage, and the test observes the fields, the panel and the
+// toasts it produces. The two clip-session rules that cannot be counted from
+// the rendered page (a save skipped or refused, the single other-kind notice)
+// are called directly on the module av.js uses.
 
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import test from 'node:test';
+import { after, test } from 'node:test';
 
 import {
   clampSelectionToRange,
@@ -26,6 +31,7 @@ import {
   clipResultDuration,
   selectionRange,
 } from '../../web/app/views/editor/clip-range.js';
+import { notifyOtherKindClip, saveClipEdit } from '../../web/app/views/editor/clip-session.js';
 import {
   addClip,
   addSource,
@@ -34,55 +40,14 @@ import {
   splitClip,
 } from '../../web/app/views/editor/montage-model.js';
 import { formatClock } from '../../web/app/core/editor-helpers.js';
+import { state } from '../../web/app/core/state.js';
+import { installFakeEditorDom } from './helpers/fake-editor-dom.mjs';
 
-const read = (path) => readFileSync(new URL(`../../web/app/${path}`, import.meta.url), 'utf8');
+const dom = installFakeEditorDom();
+const { createMontageTimeline } = await import('../../web/app/views/editor/montage-timeline.js');
+const { createAvEditor } = await import('../../web/app/views/editor/av.js');
 
-const av = read('views/editor/av.js');
-
-// Text of the `{ ... }` block starting at `open`, by brace depth. The blocks
-// read below hold no brace inside a string or a comment.
-function blockAt(source, open) {
-  assert.ok(open >= 0, 'the block must start in the source');
-  let depth = 0;
-  for (let index = open; index < source.length; index += 1) {
-    const char = source[index];
-    if (char === '{') {
-      depth += 1;
-    } else if (char === '}') {
-      depth -= 1;
-      if (depth === 0) {
-        return source.slice(open, index + 1);
-      }
-    }
-  }
-  return assert.fail('unbalanced block');
-}
-
-function blockAfter(source, marker) {
-  const start = source.indexOf(marker);
-  assert.ok(start >= 0, `av.js must contain ${marker}`);
-  const open = source.indexOf('{', start + marker.length);
-  assert.ok(open >= 0, `${marker} must open a block`);
-  return blockAt(source, open);
-}
-
-// One `name: ...` property of the editor's returned object, up to its comma.
-function propertyOf(source, name) {
-  const start = source.indexOf(`${name}:`);
-  assert.ok(start >= 0, `the editor must expose ${name}`);
-  let depth = 0;
-  for (let index = start; index < source.length; index += 1) {
-    const char = source[index];
-    if (char === '{' || char === '(' || char === '[') {
-      depth += 1;
-    } else if (char === '}' || char === ')' || char === ']') {
-      depth -= 1;
-    } else if (char === ',' && depth === 0) {
-      return source.slice(start, index + 1);
-    }
-  }
-  return source.slice(start);
-}
+after(() => dom.restore());
 
 // The bug's montage: a 6.0 s video, whole, split at 3.4 s. The right piece is
 // selected: in 3.4, out 6.0, 2.6 s on the timeline.
@@ -186,136 +151,456 @@ test('les durées affichées sont celles du clip, pas celles du fichier', () => 
   assert.equal(clipResultDuration(cut.right), 0.8);
 });
 
-// --- av.js wiring --------------------------------------------------------
+// --- av.js behaviour -----------------------------------------------------
 
-test('av.js branche les calculs de plage sur ses fonctions pures', () => {
-  assert.match(av, /from '\.\/clip-range\.js'/);
-  for (const name of [
-    'clampSelectionToRange',
-    'clipKeptDuration',
-    'clipRangePlaceholders',
-    'clipResultDuration',
-    'selectionRange',
-  ]) {
-    assert.ok(av.includes(name), `av.js must call ${name}`);
+const SOURCE_URL = 'https://overlay.test/audio-1.mp3';
+const ARTWORK_URL = 'https://overlay.test/audio-1.png';
+const SOUND_NOTICE =
+  'Les outils modifient le clip affiché ; ce clip son se déplace, se coupe ou se supprime sur la frise.';
+const PICTURE_NOTICE =
+  'Les outils modifient le son affiché ; ce clip vidéo se déplace, se coupe ou se supprime sur la frise.';
+
+function resetWorld() {
+  dom.reset();
+  state.activeGuildId = 'guild-1';
+  state.uploads.length = 0;
+}
+
+async function flush() {
+  for (let round = 0; round < 20; round += 1) {
+    await new Promise((resolve) => setImmediate(resolve));
   }
+}
+
+// Builds a real montage timeline over a prebuilt montage and drives the real
+// createAvEditor on an audio media of a known duration. `videoClip` adds a
+// clip of the other kind to the same montage; `artworkUrl` gives the sound a
+// picture, so the display tool has something to size.
+async function audioEditorWith({
+  clips = [{ inSec: 0, outSec: 6 }],
+  durationSec = 6,
+  allowDisplayScale = false,
+  artworkUrl = null,
+  videoClip = null,
+} = {}) {
+  resetWorld();
+  const montage = createMontage();
+  const source = addSource(montage, {
+    itemId: 'audio-1',
+    title: 'Son',
+    kind: 'audio',
+    durationSec,
+    mediaUrl: SOURCE_URL,
+  });
+  assert.ok(source, 'the audio source is added');
+  const added = clips.map((spec) => {
+    const clip = addClip(montage, {
+      sourceId: source.id,
+      track: 'audio',
+      start: spec.start ?? null,
+      inSec: spec.inSec,
+      outSec: spec.outSec,
+      edit: spec.edit ?? null,
+    });
+    assert.ok(clip, `clip ${JSON.stringify(spec)} is added`);
+    return clip;
+  });
+  let video = null;
+  if (videoClip) {
+    const videoSource = addSource(montage, {
+      itemId: 'video-1',
+      title: 'Vidéo',
+      kind: 'video',
+      durationSec: videoClip.durationSec ?? 4,
+      mediaUrl: 'https://overlay.test/video-1.mp4',
+    });
+    assert.ok(videoSource, 'the video source is added');
+    const clip = addClip(montage, {
+      sourceId: videoSource.id,
+      track: 'video',
+      start: videoClip.start ?? 0,
+      inSec: videoClip.inSec ?? 0,
+      outSec: videoClip.outSec ?? (videoClip.durationSec ?? 4),
+    });
+    assert.ok(clip, 'the video clip is added');
+    video = { source: videoSource, clip };
+  }
+  dom.setMediaMetadata(SOURCE_URL, { durationSec, videoWidth: 0 });
+  const frame = dom.createFrame();
+  let timeline = null;
+  const createTimeline = (options) => {
+    // av.js passes the callbacks that drive its own view and its initial
+    // source. This test supplies a prebuilt montage instead of that source, so
+    // the real timeline is wired to the editor's onChange/onSelect.
+    const { initialSource, ...rest } = options;
+    timeline = createMontageTimeline({ ...rest, montage, initialSource: null });
+    return timeline;
+  };
+  const editor = await createAvEditor({
+    src: SOURCE_URL,
+    blob: null,
+    kind: 'audio',
+    durationHint: durationSec,
+    title: 'Son',
+    frame,
+    onChange: () => {},
+    // Omitting the option is the case under test: the editor must not enable
+    // the display scale by itself.
+    ...(allowDisplayScale ? { allowDisplayScale: true } : {}),
+    artworkUrl,
+    createTimeline,
+  });
+  await flush();
+  assert.ok(timeline, 'the editor builds its montage timeline');
+  return { montage, source, clips: added, video, timeline, frame, editor };
+}
+
+function clipNode(timeline, clip) {
+  const node = timeline.element.querySelector(`[data-clip-id="${clip.id}"]`);
+  assert.ok(node, `clip ${clip.id} is rendered`);
+  return node;
+}
+
+function railTool(frame, label) {
+  return frame.rail.querySelectorAll('button').find((node) => node.textContent.includes(label)) || null;
+}
+
+function railButton(frame, label) {
+  const button = railTool(frame, label);
+  assert.ok(button, `the ${label} tool is on the rail`);
+  return button;
+}
+
+function speedChip(frame, label) {
+  const chip = frame.panel.querySelectorAll('.chip').find((node) => node.textContent.includes(label));
+  assert.ok(chip, `the ${label} speed is in the panel`);
+  return chip;
+}
+
+function field(frame, label) {
+  const input = frame.panel.querySelector(`input[aria-label="${label}"]`);
+  assert.ok(input, `the ${label} field is in the panel`);
+  return input;
+}
+
+function panelButton(frame, label) {
+  const button = frame.panel.querySelectorAll('button').find((node) => node.textContent.includes(label));
+  assert.ok(button, `the ${label} button is in the panel`);
+  return button;
+}
+
+function factValue(frame, label) {
+  const facts = frame.panel.querySelector('.editor-facts');
+  assert.ok(facts, 'the media summary is in the panel');
+  for (const row of facts.querySelectorAll('div')) {
+    const term = row.querySelector('dt');
+    const value = row.querySelector('dd');
+    if (term && value && term.textContent === label) {
+      return value.textContent;
+    }
+  }
+  return null;
+}
+
+function resultLine() {
+  const node = dom.nodesByClass('tl-result')[0];
+  assert.ok(node, 'the result line is built by av.js');
+  return node.textContent;
+}
+
+// --- a. trim fields and bounded selection --------------------------------
+
+test('les champs de découpe suivent le clip affiché puis ses rognages', async () => {
+  const { timeline, frame, clips, editor } = await audioEditorWith({
+    clips: [
+      { start: 0, inSec: 2, outSec: 5 },
+      { start: 3, inSec: 1, outSec: 4 },
+    ],
+  });
+  const [first, second] = clips;
+  assert.equal(field(frame, 'Début de la sélection').placeholder, '0:02,0');
+  assert.equal(field(frame, 'Fin de la sélection').placeholder, '0:05,0');
+
+  // Trimming the end by one second changes the clip without replacing it: the
+  // model change must refresh the fields on its own.
+  const snap = timeline.element.querySelector('input[aria-label="Aimantation"]');
+  assert.ok(snap, 'the snap toggle is rendered');
+  snap.checked = false;
+  const handle = clipNode(timeline, first).querySelector('.montage-clip-handle.is-end');
+  assert.ok(handle, 'the end handle is rendered');
+  handle.dispatch('pointerdown', { button: 0, pointerType: 'mouse', buttons: 1, pointerId: 11, clientX: 100 });
+  dom.window.dispatch('pointermove', { clientX: 58, clientY: 10, pointerId: 11, buttons: 1 });
+  dom.window.dispatch('pointerup', { clientX: 58, clientY: 10, pointerId: 11 });
+  await flush();
+  assert.equal(first.out, 4);
+  assert.equal(field(frame, 'Fin de la sélection').placeholder, '0:04,0');
+  assert.equal(field(frame, 'Début de la sélection').placeholder, '0:02,0');
+
+  // Showing another clip refreshes them to that clip's range.
+  clipNode(timeline, second).click();
+  await flush();
+  assert.equal(field(frame, 'Début de la sélection').placeholder, '0:01,0');
+  assert.equal(field(frame, 'Fin de la sélection').placeholder, '0:04,0');
+
+  // The typed selection is clamped to the clip range, not the whole source.
+  field(frame, 'Début de la sélection').value = '0:00,0';
+  field(frame, 'Fin de la sélection').value = '0:06,0';
+  field(frame, 'Début de la sélection').dispatch('change');
+  await flush();
+  assert.equal(field(frame, 'Début de la sélection').value, '0:01,0');
+  assert.equal(field(frame, 'Fin de la sélection').value, '0:04,0');
+  assert.equal(panelButton(frame, 'Garder la sélection').disabled, false);
+  assert.equal(panelButton(frame, 'Supprimer la sélection').disabled, false);
+  editor.destroy();
+  timeline.destroy();
 });
 
-test('les champs de découpe sont rafraîchis à chaque clip affiché', () => {
-  const showClip = blockAfter(av, 'async function showClip(clip)');
-  assert.match(showClip, /editedClipId = clip\.id;[\s\S]{0,900}syncClipRange\(\);/);
-  assert.match(showClip, /if \(!clip\) \{[\s\S]{0,120}syncClipRange\(\);/);
+// --- b. media summary and result line -----------------------------------
 
-  const sync = blockAfter(av, '  syncClipRange = () =>');
-  assert.match(sync, /clipRangePlaceholders\(displayedClip\(\), duration\)/);
-  assert.match(sync, /startField\.placeholder = placeholders\.start;/);
-  assert.match(sync, /endField\.placeholder = placeholders\.end;/);
+test('le média et la ligne de résultat suivent la durée gardée du clip', async () => {
+  const { frame, editor, timeline } = await audioEditorWith({
+    clips: [{ inSec: 2, outSec: 5 }],
+  });
+  // The clip keeps 3 s of the file: the panel and the line say 3 s.
+  assert.equal(factValue(frame, 'Durée'), '0:03,0');
+  assert.equal(resultLine(), 'Durée\u00A0: 0:03,0');
 
-  // A trim changes the clip without replacing it: the model change refreshes
-  // the fields too.
-  const montageChange = blockAfter(av, 'onChange: () =>');
-  assert.match(montageChange, /syncClipRange\(\);/);
+  // At edit ×2 the clip lasts 1.5 s on the timeline: the panel compares the
+  // kept range with the result, and the result line does the same.
+  railButton(frame, 'Vitesse').click();
+  speedChip(frame, '2×').click();
+  await flush();
+  assert.equal(factValue(frame, 'Durée'), '0:03,0 → 0:01,5');
+  assert.equal(resultLine(), 'Résultat\u00A0: 0:01,5 (au lieu de 0:03,0)');
+  editor.destroy();
+  timeline.destroy();
 });
 
-test('la sélection de l’éditeur est bornée à la plage du clip', () => {
-  const setSelection = blockAfter(av, 'function setSelection(next)');
-  assert.match(setSelection, /clampSelectionToRange\(next, selectionRange\(displayedClip\(\), duration\)\)/);
-  assert.doesNotMatch(setSelection, /clamp\(Math\.min\(next\[0\], next\[1\]\), 0, duration\)/);
+// --- c. saveEditedClip ---------------------------------------------------
 
-  // Typed fields and "Début ici" / "Fin ici" go through `setSelection`.
-  assert.match(blockAfter(av, 'function typedSelection()'), /setSelection\(\[from, to\]\)/);
-  assert.match(blockAfter(av, 'function markSelection(side)'), /setSelection\(/);
+test('la sauvegarde du clip ne réécrit pas une recette identique et rend un refus', () => {
+  let stores = 0;
+  const timeline = {
+    setClipEdit() {
+      stores += 1;
+      return true;
+    },
+  };
+  const edit = { objects: [] };
+  const clip = { id: 'clip-1', edit: { speed: 2 }, editorState: null };
+
+  // The stored recipe already says speed 2: no call, the clip keeps its state.
+  assert.equal(saveClipEdit({ timeline, clip, recipe: { speed: 2 }, edit }), true);
+  assert.equal(stores, 0);
+  assert.deepEqual(clip.edit, { speed: 2 });
+  assert.deepEqual(clip.editorState, { edit });
+
+  // A changed recipe the timeline refuses makes the save fail, clip untouched.
+  timeline.setClipEdit = () => {
+    stores += 1;
+    return false;
+  };
+  assert.equal(saveClipEdit({ timeline, clip, recipe: { speed: 0.5 }, edit }), false);
+  assert.equal(stores, 1);
+  assert.deepEqual(clip.edit, { speed: 2 });
+
+  // An untouched clip keeps `edit: null` and is not written; no clip needs no
+  // save either.
+  const untouched = { id: 'clip-2', edit: null };
+  assert.equal(saveClipEdit({ timeline, clip: untouched, recipe: {}, edit }), true);
+  assert.equal(untouched.editorState, null);
+  assert.equal(stores, 1);
+  assert.equal(saveClipEdit({ timeline, clip: null, recipe: { speed: 2 }, edit }), true);
+  assert.equal(stores, 1);
 });
 
-test('le résumé du média et la ligne de résultat suivent le clip', () => {
-  const durations = blockAfter(av, 'function displayedDurations()');
-  assert.match(durations, /clipKeptDuration\(clip\)/);
-  assert.match(durations, /clipResultDuration\(clip\)/);
+test('une recette vide est quand même enregistrée quand le clip porte un dessin', () => {
+  // A drawing has no recipe field of its own once flattened into `overlay`:
+  // the recipe can be {}. The objects alone mark the clip as edited, so the
+  // timeline is asked to store {} and the editor state is kept.
+  let calls = 0;
+  let stored = null;
+  const timeline = {
+    setClipEdit(clipId, recipe) {
+      calls += 1;
+      stored = { clipId, recipe };
+      return true;
+    },
+  };
+  const clip = { id: 'clip-drawn', edit: null };
+  const edit = { objects: [{ type: 'stroke' }] };
+  assert.equal(saveClipEdit({ timeline, clip, recipe: {}, edit }), true);
+  assert.equal(calls, 1);
+  assert.deepEqual(stored, { clipId: 'clip-drawn', recipe: {} });
+  assert.deepEqual(clip.editorState, { edit });
+});
 
-  const mediaFacts = blockAfter(av, 'function mediaFacts()');
-  assert.match(mediaFacts, /const summary = displayedDurations\(\);/);
-  assert.match(mediaFacts, /duration: summary\.source,/);
-  assert.match(mediaFacts, /resultDuration: summary\.result,/);
-  assert.doesNotMatch(mediaFacts, /resultDuration: outputDuration\(edit\.segments, edit\.speed\)/);
+// --- d. refused commit ---------------------------------------------------
 
-  const line = blockAfter(av, 'function syncResultLine()');
-  assert.match(line, /displayedDurations\(\)/);
-  assert.ok(line.includes('Durée\\u00A0: ${sourceClock}'), 'one value when the edit keeps the whole range');
-  assert.ok(
-    line.includes('Résultat\\u00A0: ${resultClock} (au lieu de ${sourceClock})'),
-    'the result is compared with the clip range, not the source duration',
+test('un commit refusé annule le changement et prévient', async () => {
+  const { timeline, frame, clips, editor } = await audioEditorWith({
+    clips: [{ inSec: 2, outSec: 5 }],
+  });
+  const [clip] = clips;
+  // Refuse the change being committed, accept the restored recipe: the commit
+  // must undo itself, not fail on the way back.
+  const store = timeline.setClipEdit.bind(timeline);
+  timeline.setClipEdit = (clipId, recipe) => (recipe && recipe.speed === 0.5 ? false : store(clipId, recipe));
+
+  railButton(frame, 'Vitesse').click();
+  speedChip(frame, '0,5×').click();
+  await flush();
+
+  const refusal = dom.toasts().find(
+    (toast) =>
+      toast.message ===
+        'Ce clip ne tient plus à sa place avec ce réglage : il chevaucherait le clip suivant ou dépasserait la durée du montage.' &&
+      toast.error,
   );
-  assert.equal((line.match(/formatClock\(duration\)/g) || []).length, 0);
-
-  assert.match(blockAfter(av, 'function afterChange()'), /syncResultLine\(\);/);
-  assert.match(blockAfter(av, 'async function showClip(clip)'), /syncResultLine\(\);/);
+  assert.ok(refusal, 'the refusal is notified as an error');
+  // The edit was rolled back: no history, the original recipe and the line.
+  assert.equal(editor.canUndo(), false);
+  assert.deepEqual(editor.recipe(), {});
+  assert.equal(factValue(frame, 'Durée'), '0:03,0');
+  assert.equal(resultLine(), 'Durée\u00A0: 0:03,0');
+  assert.equal(clip.edit, null);
+  editor.destroy();
+  timeline.destroy();
 });
 
-test('la sauvegarde du clip ne réécrit pas une recette identique', () => {
-  const save = blockAfter(av, 'function saveEditedClip()');
-  const compareAt = save.indexOf('JSON.stringify(next) !== JSON.stringify(clip.edit ?? null)');
-  const callAt = save.indexOf('montageTimeline.setClipEdit(clip.id, next)');
-  assert.ok(compareAt >= 0, 'the recipe must be compared before it is stored');
-  assert.ok(callAt > compareAt, 'setClipEdit is only called for a changed recipe');
-  assert.match(
-    save,
-    /if \(JSON\.stringify\(next\) !== JSON\.stringify\(clip\.edit \?\? null\) && !montageTimeline\.setClipEdit\(clip\.id, next\)\) \{[\s\S]{0,80}return false;/,
+// --- e. refused history restore -----------------------------------------
+
+test('un retour d’historique refusé revient à l’index précédent', async () => {
+  const { timeline, frame, clips, editor } = await audioEditorWith({
+    clips: [{ inSec: 0, outSec: 6 }],
+  });
+  const [clip] = clips;
+  railButton(frame, 'Vitesse').click();
+  speedChip(frame, '2×').click();
+  await flush();
+  assert.equal(editor.canUndo(), true);
+  assert.deepEqual(clip.edit, { speed: 2 });
+  assert.equal(resultLine(), 'Résultat\u00A0: 0:03,0 (au lieu de 0:06,0)');
+
+  // From now on the timeline refuses every restored recipe: undo cannot win.
+  timeline.setClipEdit = () => false;
+  editor.undo();
+  await flush();
+
+  const refusal = dom.toasts().find(
+    (toast) =>
+      toast.message ===
+        'Ce clip ne tient plus à sa place avec ce réglage : il chevaucherait le clip suivant ou dépasserait la durée du montage.' &&
+      toast.error,
   );
+  assert.ok(refusal, 'the refusal is notified as an error');
+  // The index and the edit are back on the accepted entry.
+  assert.equal(editor.canUndo(), true);
+  assert.equal(editor.canRedo(), false);
+  assert.equal(editor.recipe().speed, 2);
+  assert.deepEqual(clip.edit, { speed: 2 });
+  assert.equal(resultLine(), 'Résultat\u00A0: 0:03,0 (au lieu de 0:06,0)');
+  editor.destroy();
+  timeline.destroy();
 });
 
-test('un commit refusé annule le changement et prévient', () => {
-  const commit = blockAfter(av, 'function commit()');
-  assert.match(commit, /if \(!saveEditedClip\(\)\) \{/);
-  const noticeAt = commit.indexOf('refuseClipEdit();');
-  const restoreAt = commit.indexOf('restore(historyIndex);');
-  assert.ok(noticeAt >= 0, 'a refused commit must notify');
-  assert.ok(restoreAt > noticeAt, 'the refused change is undone after the notice');
-  assert.match(commit, /restore\(historyIndex\);[\s\S]{0,40}return;/);
+// --- f. clip of the other kind ------------------------------------------
 
-  const refuse = blockAfter(av, 'function refuseClipEdit()');
-  assert.ok(
-    refuse.includes(
-      'Ce clip ne tient plus à sa place avec ce réglage : il chevaucherait le clip suivant ou dépasserait la durée du montage.',
-    ),
-    'the refusal text must reach the user',
-  );
-  assert.match(refuse, /notify\([\s\S]{0,240}, true\);/);
+test('choisir un clip de l’autre type prévient une seule fois par choix', () => {
+  const messages = [];
+  const notify = (message) => messages.push(message);
+
+  // A video editor picking a sound clip twice: one notice per pick.
+  assert.equal(notifyOtherKindClip({ clip: { track: 'audio' }, kind: 'video', notify }), true);
+  assert.equal(notifyOtherKindClip({ clip: { track: 'audio' }, kind: 'video', notify }), true);
+  assert.deepEqual(messages, [SOUND_NOTICE, SOUND_NOTICE]);
+
+  // The sound editor says the other notice for a video clip.
+  messages.length = 0;
+  assert.equal(notifyOtherKindClip({ clip: { track: 'video' }, kind: 'audio', notify }), true);
+  assert.deepEqual(messages, [PICTURE_NOTICE]);
+
+  // The clip of the editor's own kind, and no clip, stay silent.
+  messages.length = 0;
+  assert.equal(notifyOtherKindClip({ clip: { track: 'audio' }, kind: 'audio', notify }), false);
+  assert.equal(notifyOtherKindClip({ clip: null, kind: 'audio', notify }), false);
+  assert.deepEqual(messages, []);
 });
 
-test('un retour d’historique refusé revient à l’index précédent', () => {
-  const restore = blockAfter(av, 'function restore(index)');
-  assert.match(restore, /const previous = historyIndex;/);
-  assert.match(restore, /if \(!saveEditedClip\(\)\) \{/);
-  assert.match(restore, /refuseClipEdit\(\);/);
-  assert.match(restore, /historyIndex = previous;/);
-  assert.match(restore, /edit = JSON\.parse\(history\[previous\]\);/);
+test('choisir un clip de l’autre type ne change pas le clip sur scène', async () => {
+  const { timeline, frame, clips, video, editor } = await audioEditorWith({
+    // The sound on stage has its own range and a ×2 edit; the video clip has a
+    // different range. If the pick put the video on stage, every value read
+    // below would move.
+    clips: [{ start: 0, inSec: 2, outSec: 5, edit: { speed: 2 } }],
+    videoClip: { durationSec: 4, start: 0, inSec: 0.5, outSec: 2.5 },
+  });
+  const [sound] = clips;
+  assert.equal(field(frame, 'Début de la sélection').placeholder, '0:02,0');
+  assert.equal(field(frame, 'Fin de la sélection').placeholder, '0:05,0');
+  assert.equal(factValue(frame, 'Durée'), '0:03,0 → 0:01,5');
+  assert.equal(resultLine(), 'Résultat\u00A0: 0:01,5 (au lieu de 0:03,0)');
+  assert.equal(editor.recipe().speed, 2);
+
+  // Picking the video clip selects it on the timeline and shows the notice,
+  // but the stage keeps the sound: the trim fields, the media summary and the
+  // recipe still describe `sound`, not the picked clip.
+  clipNode(timeline, video.clip).click();
+  await flush();
+  assert.equal(timeline.model.selectedClipId, video.clip.id);
+  assert.equal(dom.toasts().filter((toast) => toast.message === PICTURE_NOTICE).length, 1);
+  assert.equal(field(frame, 'Début de la sélection').placeholder, '0:02,0');
+  assert.equal(field(frame, 'Fin de la sélection').placeholder, '0:05,0');
+  assert.equal(factValue(frame, 'Durée'), '0:03,0 → 0:01,5');
+  assert.equal(resultLine(), 'Résultat\u00A0: 0:01,5 (au lieu de 0:03,0)');
+  assert.equal(editor.recipe().speed, 2);
+  assert.equal(editor.montageEdited(), true);
+  assert.notEqual(timeline.model.selectedClipId, sound.id);
+  editor.destroy();
+  timeline.destroy();
 });
 
-test('choisir un clip de l’autre type prévient une seule fois', () => {
-  const onSelect = blockAfter(av, 'onSelect: (clip) =>');
-  assert.match(onSelect, /clip\.track !== kind/);
-  assert.equal((onSelect.match(/\bnotify\(/g) || []).length, 1);
-  assert.ok(
-    onSelect.includes(
-      'Les outils modifient le clip affiché ; ce clip son se déplace, se coupe ou se supprime sur la frise.',
-    ),
-  );
-  assert.ok(
-    onSelect.includes(
-      'Les outils modifient le son affiché ; ce clip vidéo se déplace, se coupe ou se supprime sur la frise.',
-    ),
-  );
+// --- g. keepSources ownership -------------------------------------------
+
+test('l’éditeur expose keepSources et transmet les item ids sans composer', async () => {
+  const { timeline, editor } = await audioEditorWith();
+  const sentIds = ['upload:sent-a', 'board-item-2'];
+  let keptCalls = 0;
+  let keptIds = null;
+  let payloadOptions = null;
+  timeline.keepSources = (itemIds) => {
+    keptCalls += 1;
+    keptIds = itemIds;
+  };
+  timeline.composePayload = (options) => {
+    payloadOptions = options;
+    return { payload: true };
+  };
+
+  assert.equal(typeof editor.keepSources, 'function');
+  assert.equal(editor.keepSources(sentIds), undefined);
+  assert.equal(keptCalls, 1);
+  assert.equal(keptIds, sentIds, 'the sent item ids are forwarded as-is');
+  assert.deepEqual(editor.montagePayload({ title: 'Titre' }), { payload: true });
+  assert.equal(keptCalls, 1, 'composing the payload must not keep the uploads');
+  assert.deepEqual(payloadOptions, { title: 'Titre' });
+  editor.destroy();
+  timeline.destroy();
 });
 
-test('l’éditeur expose keepSources sans l’appeler en composant', () => {
-  const canUndoAt = av.indexOf('canUndo: () =>');
-  assert.ok(canUndoAt >= 0, 'the editor must return its state');
-  const editor = blockAt(av, av.lastIndexOf('return {', canUndoAt));
+// --- display scale opt-in ------------------------------------------------
 
-  const keep = propertyOf(editor, 'keepSources');
-  assert.match(keep, /montageTimeline\.keepSources\(\)/);
+test('l’échelle d’affichage n’existe que si l’éditeur l’autorise', async () => {
+  // Without allowDisplayScale av.js builds no preview and adds no Affichage
+  // tool, even for a sound with artwork.
+  const withoutScale = await audioEditorWith({ artworkUrl: ARTWORK_URL });
+  assert.equal(withoutScale.frame.stage.querySelector('.display-preview'), null);
+  assert.equal(railTool(withoutScale.frame, 'Affichage'), null);
+  withoutScale.editor.destroy();
 
-  const payload = propertyOf(editor, 'montagePayload');
-  assert.match(payload, /composePayload\(options\)/);
-  assert.doesNotMatch(payload, /keepSources/);
+  // With it, the overlay preview and the Affichage tool are there.
+  const withScale = await audioEditorWith({ allowDisplayScale: true, artworkUrl: ARTWORK_URL });
+  assert.ok(withScale.frame.stage.querySelector('.display-preview'));
+  assert.ok(railTool(withScale.frame, 'Affichage'));
+  withScale.editor.destroy();
 });

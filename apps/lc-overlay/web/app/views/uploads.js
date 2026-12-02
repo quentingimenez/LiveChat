@@ -161,7 +161,8 @@ export function startLinkRefresh({ guildId, item }) {
 // as the display scale chosen in the image editor) is applied to the replaced
 // item, or to the copy once it exists.
 // `purpose: 'montage'` keeps the file temporary for a montage: `onResult`
-// receives `{sourceId}` and no board item is created.
+// receives `{sourceId}` once that temporary source exists, and no board item is
+// created.
 export function startFileUpload({
   guildId,
   file,
@@ -205,7 +206,7 @@ export function startFileUpload({
     ingestionId: null,
     retryable: true,
     cancelled: false,
-    // Called once the item exists, to use the new media in a montage.
+    // Called once the temporary montage source exists, with `{sourceId}`.
     onResult: typeof onResult === 'function' ? onResult : null,
   };
   state.uploads.push(entry);
@@ -257,6 +258,15 @@ export function startEditJob({
   return entry;
 }
 
+// Temporary file ids of a compose payload, without the `upload:` prefix. The
+// server keeps them when a render fails so the entry can be retried; removing
+// that failed entry must free them.
+function composeUploadSourceIds(sources) {
+  return sources
+    .filter((itemId) => typeof itemId === 'string' && itemId.startsWith('upload:'))
+    .map((itemId) => itemId.slice('upload:'.length));
+}
+
 // Queue entry of a montage render. `submitCompose` builds the same one, already
 // tracked for its ingestion: a failed render must retry with the same body.
 function composeEntry({ guildId, title = '', sources, recipe, mediaKind = 'video' }) {
@@ -266,6 +276,7 @@ function composeEntry({ guildId, title = '', sources, recipe, mediaKind = 'video
     kind: 'compose',
     label: title || 'Montage',
     sources,
+    uploadSourceIds: composeUploadSourceIds(sources),
     recipe,
     mediaKind,
     title: String(title || '').trim(),
@@ -321,10 +332,35 @@ export async function submitCompose({ guildId, title = '', sources, recipe, medi
   return { ok: true };
 }
 
+function deleteMontageSource(guildId, sourceId) {
+  invoke('guild_api', {
+    payload: {
+      guildId,
+      method: 'DELETE',
+      path: `/overlay/media-board/montage-sources/${encodeURIComponent(sourceId)}`,
+      body: null,
+    },
+  }).catch(() => {});
+}
+
+// A failed compose gives its temporary uploads back for a retry. Once the user
+// removes that entry, no retry can use them: free each one. Only compose
+// entries carry `uploadSourceIds`, and removeEntry runs once per entry (its
+// index guard), so the status and the id list are enough.
+function releaseFailedComposeSources(entry) {
+  if (entry.status !== 'failed' || !entry.uploadSourceIds) {
+    return;
+  }
+  for (const sourceId of entry.uploadSourceIds) {
+    deleteMontageSource(entry.guildId, sourceId);
+  }
+}
+
 function removeEntry(entry) {
   const index = state.uploads.indexOf(entry);
   if (index !== -1) {
     state.uploads.splice(index, 1);
+    releaseFailedComposeSources(entry);
   }
   uploadsChanged(entry);
 }
@@ -405,15 +441,6 @@ async function finishIngestion(entry, result) {
   }
   entry.finishing = true;
   const title = uploadTitle(entry);
-  // A montage import listens for the item its file became. The media is
-  // already saved, so a misbehaving callback must not fail the ingestion.
-  if (typeof entry.onResult === 'function' && result.itemId) {
-    try {
-      entry.onResult(result);
-    } catch {
-      // The item exists on the board: nothing else to do here.
-    }
-  }
   // A play-once never joins the board: the job it created is on its way to the
   // overlays, the provisional card goes away with a toast.
   if (entry.playOnce) {

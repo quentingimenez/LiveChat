@@ -295,14 +295,25 @@ impl UploadSessions {
         montage_quota: Option<MontageQuota>,
     ) -> Result<Uuid, SessionInsertError> {
         self.purge_idle(Instant::now());
-        // Lock order: the montage registry, then the session map. The sweep and
-        // a source take use the same order, so checking and inserting cannot
-        // interleave with a completed upload.
+        // Expire before the usage snapshot: a source past its TTL must not keep
+        // the slot of the upload being opened. Its directory is deleted once
+        // the registry lock is released.
+        if montage_quota.is_some() {
+            expire_registered_montage_sources();
+        }
+        // Lock order: the montage registry, then the in-use set, then the
+        // session map. The sweep and a source take use the same order, so
+        // checking and inserting cannot interleave with a completed upload.
         let registry = montage_quota.map(|_| {
             montage_sources()
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
         });
+        // A source taken by a running render keeps counting in its guild's
+        // quota: the snapshot is taken under the registry lock, like the sweep.
+        let rendered_usage = registry
+            .as_ref()
+            .map(|sources| registered_and_rendered_usage(sources, &guild_id));
         let mut slots = self.lock();
         let open = slots
             .values()
@@ -311,8 +322,7 @@ impl UploadSessions {
         if open >= MAX_SESSIONS_PER_CLIENT {
             return Err(SessionInsertError::TooManySessions);
         }
-        if let (Some(quota), Some(registry)) = (montage_quota, registry.as_ref()) {
-            let (count, bytes) = registered_usage(registry, &guild_id);
+        if let (Some(quota), Some((count, bytes))) = (montage_quota, rendered_usage) {
             let (open_count, open_bytes) = open_montage_usage(&slots, &guild_id);
             let count = count.saturating_add(open_count);
             let bytes = bytes.saturating_add(open_bytes);
@@ -356,6 +366,40 @@ impl UploadSessions {
     }
 }
 
+/// Removes an upload session from the map on drop, unless the handler defused
+/// it after removing the slot itself.
+///
+/// `complete_upload` awaits the probe of a montage file: when the client
+/// disconnects, that future is dropped and its ordinary `remove` calls never
+/// run. The guard removes the slot on every exit, including that one, so the
+/// slot stops counting instead of waiting for [`IDLE_TIMEOUT`].
+struct UploadSessionCleanup<'a> {
+    uploads: &'a UploadSessions,
+    upload_id: Option<Uuid>,
+}
+
+impl<'a> UploadSessionCleanup<'a> {
+    fn new(uploads: &'a UploadSessions, upload_id: Uuid) -> Self {
+        Self {
+            uploads,
+            upload_id: Some(upload_id),
+        }
+    }
+
+    /// The handler removed the slot itself: a later drop must not touch it.
+    fn defuse(&mut self) {
+        self.upload_id = None;
+    }
+}
+
+impl Drop for UploadSessionCleanup<'_> {
+    fn drop(&mut self) {
+        if let Some(upload_id) = self.upload_id.take() {
+            self.uploads.remove(upload_id);
+        }
+    }
+}
+
 /// Why a new upload session could not be opened.
 enum SessionInsertError {
     /// The client already holds [`MAX_SESSIONS_PER_CLIENT`] open sessions.
@@ -377,23 +421,26 @@ fn open_montage_usage(slots: &HashMap<Uuid, Arc<SessionSlot>>, guild_id: &GuildI
 /// Whether a montage upload of `declared` bytes still fits this guild.
 ///
 /// The authoritative check happens in [`UploadSessions::insert`]; this early
-/// one refuses before a temporary directory is created.
+/// one refuses before a temporary directory is created. Both expire the stale
+/// sources first and count the sources a running render took out of the
+/// registry, so an expired or rendering source cannot free a slot early.
 fn montage_has_room(
     state: &AppState,
     guild_id: &GuildId,
     declared: u64,
     quota: MontageQuota,
 ) -> bool {
-    let (registered_count, registered_bytes) = {
+    expire_registered_montage_sources();
+    let (count, bytes) = {
         let sources = montage_sources()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        registered_usage(&sources, guild_id)
+        registered_and_rendered_usage(&sources, guild_id)
     };
     let (open_count, open_bytes) = state.uploads.montage_usage(guild_id);
     quota.admits(
-        registered_count.saturating_add(open_count),
-        registered_bytes.saturating_add(open_bytes),
+        count.saturating_add(open_count),
+        bytes.saturating_add(open_bytes),
         declared,
     )
 }
@@ -857,8 +904,12 @@ pub async fn complete_upload(
     let Some(session) = guard.take() else {
         return upload_not_found();
     };
+    // Every exit removes the slot, including a future dropped while the montage
+    // probe is awaited: the slot must not keep counting for `IDLE_TIMEOUT`.
+    let mut cleanup = UploadSessionCleanup::new(&state.uploads, upload_id);
     if session.received != session.size {
         state.uploads.remove(upload_id);
+        cleanup.defuse();
         return invalid_payload("Le fichier n’a pas été reçu en totalité.");
     }
     let UploadSession {
@@ -890,6 +941,7 @@ pub async fn complete_upload(
                 "média de montage sans flux lisible refusé"
             );
             state.uploads.remove(upload_id);
+            cleanup.defuse();
             // `temp` is dropped here, deleting the received directory.
             return invalid_payload(MONTAGE_UNREADABLE_MESSAGE);
         };
@@ -909,6 +961,7 @@ pub async fn complete_upload(
                 },
             );
         state.uploads.remove(upload_id);
+        cleanup.defuse();
         return json_response(
             StatusCode::CREATED,
             serde_json::json!({ "sourceId": source_id }),
@@ -916,6 +969,8 @@ pub async fn complete_upload(
     }
 
     state.uploads.remove(upload_id);
+    cleanup.defuse();
+    drop(cleanup);
 
     let ingestion_id = match state.ingestions.start(
         auth.guild_id().clone(),
@@ -1192,7 +1247,7 @@ struct TakenMontageSource {
 
 impl TakenMontageSource {
     /// Releases the in-use protection; the caller holds the in-use set lock.
-    fn release(&mut self, in_use: &mut HashSet<PathBuf>) {
+    fn release(&mut self, in_use: &mut HashMap<PathBuf, InUseMontageSource>) {
         if !self.protected {
             return;
         }
@@ -1248,11 +1303,9 @@ impl TempMontageSources {
     /// sources. A failure path must drop the guard instead, which gives the
     /// sources back to the registry for a retry.
     pub(super) fn finish(mut self) {
-        for taken in std::mem::take(&mut self.0) {
-            remove_montage_dir(&taken.source.path);
-            // Dropping releases the in-use protection after the deletion.
-            drop(taken);
-        }
+        // The deletion may block: it runs on the blocking pool when the caller
+        // is a tokio worker, and the in-use protection is held until it does.
+        delete_taken_montage_sources(std::mem::take(&mut self.0));
     }
 }
 
@@ -1261,18 +1314,35 @@ impl Drop for TempMontageSources {
         if self.0.is_empty() {
             return;
         }
+        let mut to_delete = Vec::new();
         // Both locks are held while the sources go back and lose their in-use
         // protection: the sweep cannot observe a taken source in neither set.
-        let mut sources = montage_sources()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut in_use = montage_in_use()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for taken in &mut self.0 {
-            sources.insert(taken.id, taken.source.clone());
-            taken.release(&mut in_use);
+        {
+            let mut sources = montage_sources()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut in_use = montage_in_use()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for mut taken in std::mem::take(&mut self.0) {
+                let discarded = taken
+                    .source
+                    .directory()
+                    .and_then(|directory| in_use.get(&directory))
+                    .is_some_and(|entry| entry.discarded);
+                if discarded {
+                    // The guard stays armed so its in-use entry protects the
+                    // directory until the blocking deletion has run.
+                    to_delete.push(taken);
+                } else {
+                    sources.insert(taken.id, taken.source.clone());
+                    taken.release(&mut in_use);
+                }
+            }
         }
+        // The locks are released: a discarded source is deleted off the worker
+        // instead of going back to the registry for the rest of its TTL.
+        delete_taken_montage_sources(to_delete);
     }
 }
 
@@ -1281,10 +1351,27 @@ fn montage_sources() -> &'static StdMutex<HashMap<Uuid, MontageSource>> {
     SOURCES.get_or_init(|| StdMutex::new(HashMap::new()))
 }
 
+/// A montage source taken out of the registry by a running render.
+///
+/// It keeps counting in its guild's quota and stays protected from the sweep
+/// until the render ends.
+struct InUseMontageSource {
+    /// Registry id, so a discard can mark the source while the render runs.
+    id: Uuid,
+    guild_id: GuildId,
+    size: u64,
+    /// `true` once [`discard_montage_source`] asked for its deletion: a failed
+    /// render deletes it instead of putting it back into the registry.
+    discarded: bool,
+}
+
 /// Directories a running render reads: the sweep must leave them alone.
-fn montage_in_use() -> &'static StdMutex<HashSet<PathBuf>> {
-    static IN_USE: OnceLock<StdMutex<HashSet<PathBuf>>> = OnceLock::new();
-    IN_USE.get_or_init(|| StdMutex::new(HashSet::new()))
+///
+/// Each entry also carries the guild and size of its source, so a taken source
+/// keeps counting against the guild quota while its render runs.
+fn montage_in_use() -> &'static StdMutex<HashMap<PathBuf, InUseMontageSource>> {
+    static IN_USE: OnceLock<StdMutex<HashMap<PathBuf, InUseMontageSource>>> = OnceLock::new();
+    IN_USE.get_or_init(|| StdMutex::new(HashMap::new()))
 }
 
 /// Count and declared bytes of the registered sources of `guild_id`.
@@ -1295,6 +1382,38 @@ fn registered_usage(sources: &HashMap<Uuid, MontageSource>, guild_id: &GuildId) 
         .fold((0, 0), |(count, bytes), source| {
             (count + 1, bytes.saturating_add(source.size))
         })
+}
+
+/// Count and declared bytes of the sources a running render took out of
+/// `guild_id`'s registry.
+fn in_use_usage(in_use: &HashMap<PathBuf, InUseMontageSource>, guild_id: &GuildId) -> (usize, u64) {
+    in_use
+        .values()
+        .filter(|entry| &entry.guild_id == guild_id)
+        .fold((0, 0), |(count, bytes), entry| {
+            (count + 1, bytes.saturating_add(entry.size))
+        })
+}
+
+/// Count and declared bytes the guild holds in the registry and in its running
+/// renders.
+///
+/// The caller must hold the registry lock: the two sets change under it, so a
+/// source is never counted twice or forgotten in between. The in-use lock is
+/// taken here, in the same order as the sweep and a source take.
+fn registered_and_rendered_usage(
+    sources: &HashMap<Uuid, MontageSource>,
+    guild_id: &GuildId,
+) -> (usize, u64) {
+    let (count, bytes) = registered_usage(sources, guild_id);
+    let in_use = montage_in_use()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (in_use_count, in_use_bytes) = in_use_usage(&in_use, guild_id);
+    (
+        count.saturating_add(in_use_count),
+        bytes.saturating_add(in_use_bytes),
+    )
 }
 
 /// `true` once a montage source received at `created` has outlived
@@ -1322,6 +1441,63 @@ fn expire_montage_sources(
         .collect()
 }
 
+/// Expires the registered montage sources and deletes their directories once
+/// the registry lock is released.
+fn expire_registered_montage_sources() {
+    let expired = {
+        let mut sources = montage_sources()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        expire_montage_sources(&mut sources, Instant::now())
+    };
+    // The lock is released: a blocking deletion cannot hold a compose request.
+    delete_montage_directories(expired);
+}
+
+/// Deletes the directories of montage sources no longer registered nor read by
+/// a render.
+///
+/// A filesystem deletion blocks: it runs on the blocking pool when a runtime is
+/// present, and inline without one (a plain `#[test]`). Fire and forget: a
+/// failed deletion is logged by [`remove_montage_dir`].
+fn delete_montage_directories(sources: Vec<MontageSource>) {
+    if sources.is_empty() {
+        return;
+    }
+    if tokio::runtime::Handle::try_current().is_ok() {
+        drop(tokio::task::spawn_blocking(move || {
+            for source in sources {
+                remove_montage_dir(&source.path);
+            }
+        }));
+    } else {
+        for source in sources {
+            remove_montage_dir(&source.path);
+        }
+    }
+}
+
+/// Deletes the directories of the sources a render released, off the worker.
+///
+/// The guards keep their in-use protection until the blocking deletion runs:
+/// the sweep cannot delete a directory an unfinished deletion still owns.
+fn delete_taken_montage_sources(taken: Vec<TakenMontageSource>) {
+    if taken.is_empty() {
+        return;
+    }
+    if tokio::runtime::Handle::try_current().is_ok() {
+        drop(tokio::task::spawn_blocking(move || {
+            for source in taken {
+                remove_montage_dir(&source.source.path);
+            }
+        }));
+    } else {
+        for source in taken {
+            remove_montage_dir(&source.source.path);
+        }
+    }
+}
+
 /// Takes a montage source uploaded by `guild_id`, if it still exists.
 ///
 /// The entry is consumed: a source belongs to a single composition. Expired
@@ -1345,16 +1521,22 @@ fn take_montage_source(raw_id: &str, guild_id: &GuildId) -> Option<TakenMontageS
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(directory) = source.directory() {
-                in_use.insert(directory);
+                in_use.insert(
+                    directory,
+                    InUseMontageSource {
+                        id: source_id,
+                        guild_id: source.guild_id.clone(),
+                        size: source.size,
+                        discarded: false,
+                    },
+                );
             }
         }
         (taken, expired)
     };
     // The registry lock is released: expired directories are deleted without
     // blocking another compose request.
-    for source in expired {
-        remove_montage_dir(&source.path);
-    }
+    delete_montage_directories(expired);
     taken.map(|source| TakenMontageSource {
         id: source_id,
         source,
@@ -1363,26 +1545,48 @@ fn take_montage_source(raw_id: &str, guild_id: &GuildId) -> Option<TakenMontageS
 }
 
 /// Gives up a montage source that will never be rendered (editor closed).
+///
+/// A source still registered is removed and its directory deleted. A source
+/// already taken by a running render is marked: when that render fails and the
+/// guard drops, the source is deleted instead of going back to the registry
+/// for the rest of its TTL. The route stays idempotent (`204`).
 pub(super) fn discard_montage_source(raw_id: &str, guild_id: &GuildId) -> bool {
     let Ok(source_id) = raw_id.trim().parse::<Uuid>() else {
         return false;
     };
-    let discarded = {
+    let (discarded, marked) = {
+        // Lock order: the registry, then the in-use set. The registry lock
+        // keeps a take from moving the source between the two lookups.
         let mut sources = montage_sources()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match sources.get(&source_id) {
-            Some(source) if source.guild_id == *guild_id => sources.remove(&source_id),
-            _ => None,
+            Some(source) if source.guild_id == *guild_id => (sources.remove(&source_id), false),
+            _ => {
+                let mut in_use = montage_in_use()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let marked = match in_use
+                    .values_mut()
+                    .find(|entry| entry.id == source_id && entry.guild_id == *guild_id)
+                {
+                    Some(entry) => {
+                        entry.discarded = true;
+                        true
+                    }
+                    None => false,
+                };
+                (None, marked)
+            }
         }
     };
-    // The registry lock is released before the blocking deletion.
+    // The registry and in-use locks are released before the blocking deletion.
     match discarded {
         Some(source) => {
             remove_montage_dir(&source.path);
             true
         }
-        None => false,
+        None => marked,
     }
 }
 
@@ -1429,7 +1633,7 @@ fn sweep_stale_upload_dirs(base: &std::path::Path, now: SystemTime) -> usize {
                 .values()
                 .filter_map(MontageSource::directory)
                 .collect(),
-            in_use.clone(),
+            in_use.keys().cloned().collect(),
         )
     };
     let entries = match std::fs::read_dir(base) {
@@ -1662,6 +1866,210 @@ mod tests {
             take_montage_source(&raw, &guild).is_none(),
             "un rendu réussi ne rend pas la source"
         );
+    }
+
+    #[tokio::test]
+    async fn a_montage_source_taken_by_a_render_still_counts_against_its_guild_quota() {
+        let harness = crate::http::overlay::guild_tests::Harness::new().await;
+        let guild = GuildId::generate();
+        // Two sources fill the guild's quota exactly.
+        let quota = MontageQuota {
+            max_sources: 2,
+            max_bytes: 1024,
+        };
+        let (first_id, first_path) = source_for(&guild);
+        let (second_id, second_path) = source_for(&guild);
+        assert!(!montage_has_room(&harness.state, &guild, 1, quota));
+
+        let mut render = TempMontageSources::new();
+        assert!(render.take(&first_id.to_string(), &guild).is_some());
+        // The source left the registry but its render still reads the file: it
+        // must keep its slot, otherwise the guild could exceed its cap.
+        assert!(!montage_has_room(&harness.state, &guild, 1, quota));
+
+        drop(render);
+        // The failed render gave the source back: the quota never went above
+        // its cap while the source was held.
+        let (count, _bytes) = {
+            let sources = montage_sources()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            registered_usage(&sources, &guild)
+        };
+        assert_eq!(count, 2, "la source rendue compte de nouveau");
+        assert!(!montage_has_room(&harness.state, &guild, 1, quota));
+
+        for id in [first_id, second_id] {
+            drop(take_montage_source(&id.to_string(), &guild));
+        }
+        remove_montage_dir(&first_path);
+        remove_montage_dir(&second_path);
+    }
+
+    #[tokio::test]
+    async fn an_expired_montage_source_no_longer_counts_against_the_quota() {
+        let harness = crate::http::overlay::guild_tests::Harness::new().await;
+        let guild = GuildId::generate();
+        let quota = MontageQuota {
+            max_sources: 1,
+            max_bytes: 1024,
+        };
+        let (id, path) = source_for(&guild);
+        {
+            let mut sources = montage_sources()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            sources.get_mut(&id).expect("source enregistrée").created =
+                Instant::now() - MONTAGE_SOURCE_TTL - Duration::from_secs(60);
+        }
+
+        // The only source is expired: it no longer holds the guild's slot.
+        assert!(montage_has_room(&harness.state, &guild, 1, quota));
+
+        let registered = montage_sources()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&id);
+        assert!(!registered, "la source expirée est retirée du registre");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while path.exists() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            !path.exists(),
+            "le dossier de la source expirée est supprimé"
+        );
+    }
+
+    #[test]
+    fn a_discard_while_a_montage_render_holds_a_source_deletes_it_on_failure() {
+        let guild = GuildId::generate();
+        let (id, path) = source_for(&guild);
+        let raw = id.to_string();
+        {
+            let mut render = TempMontageSources::new();
+            assert!(render.take(&raw, &guild).is_some());
+            // The source is already out of the registry: the discard must mark
+            // the running render instead of being a no-op.
+            assert!(
+                discard_montage_source(&raw, &guild),
+                "un rejet pendant le rendu est pris en compte"
+            );
+            assert!(path.exists(), "le rendu lit encore le fichier");
+        }
+        // The render failed after the discard: the source is deleted instead of
+        // going back to the registry for the rest of its TTL.
+        assert!(
+            !path.exists(),
+            "le rejet supprime le fichier au lieu de le rendre"
+        );
+        assert!(
+            take_montage_source(&raw, &guild).is_none(),
+            "une source rejetée ne revient pas au registre"
+        );
+    }
+
+    #[test]
+    fn a_discard_from_another_guild_does_not_mark_a_taken_montage_source() {
+        let guild = GuildId::generate();
+        let other_guild = GuildId::generate();
+        let (id, path) = source_for(&guild);
+        let raw = id.to_string();
+        {
+            let mut render = TempMontageSources::new();
+            assert!(render.take(&raw, &guild).is_some());
+            assert!(
+                !discard_montage_source(&raw, &other_guild),
+                "une autre guilde ne rejette pas la source prise"
+            );
+            assert!(path.exists(), "le rendu lit encore le fichier");
+        }
+        // The failed render gives the source back to its own guild: the foreign
+        // discard neither deleted nor marked it.
+        assert!(path.exists(), "une autre guilde ne supprime pas le fichier");
+        assert!(
+            take_montage_source(&raw, &guild).is_some(),
+            "la source non rejetée revient au registre de sa guilde"
+        );
+        remove_montage_dir(&path);
+    }
+
+    #[test]
+    fn a_discard_of_another_id_does_not_mark_a_taken_montage_source() {
+        let guild = GuildId::generate();
+        let (id, path) = source_for(&guild);
+        let raw = id.to_string();
+        let unknown = Uuid::new_v4().to_string();
+        {
+            let mut render = TempMontageSources::new();
+            assert!(render.take(&raw, &guild).is_some());
+            assert!(
+                !discard_montage_source(&unknown, &guild),
+                "un identifiant inconnu ne rejette pas la source prise"
+            );
+            assert!(path.exists(), "le rendu lit encore le fichier");
+        }
+        // The failed render gives the source back: the unknown id was not
+        // matched against the in-use entry of this guild.
+        assert!(
+            path.exists(),
+            "un autre identifiant ne supprime pas le fichier"
+        );
+        assert!(
+            take_montage_source(&raw, &guild).is_some(),
+            "la source non rejetée revient au registre"
+        );
+        remove_montage_dir(&path);
+    }
+
+    #[test]
+    fn a_failed_montage_render_returns_a_source_that_was_not_discarded() {
+        let guild = GuildId::generate();
+        let (id, path) = source_for(&guild);
+        let raw = id.to_string();
+        {
+            let mut render = TempMontageSources::new();
+            assert!(render.take(&raw, &guild).is_some());
+        }
+        assert!(path.exists(), "un échec ne supprime pas le fichier");
+        assert!(
+            take_montage_source(&raw, &guild).is_some(),
+            "la source est rendue au registre pour un réessai"
+        );
+        remove_montage_dir(&path);
+    }
+
+    #[test]
+    fn a_dropped_upload_cleanup_removes_the_session_unless_defused() {
+        let uploads = UploadSessions::default();
+        let upload_id = Uuid::new_v4();
+        let insert_slot = |uploads: &UploadSessions| {
+            uploads.slots.lock().unwrap().insert(
+                upload_id,
+                Arc::new(SessionSlot {
+                    guild_id: GuildId::generate(),
+                    client_id: Uuid::new_v4(),
+                    montage_source: true,
+                    size: 7,
+                    touched: StdMutex::new(Instant::now()),
+                    session: tokio::sync::Mutex::new(None),
+                }),
+            );
+        };
+
+        insert_slot(&uploads);
+        {
+            let _cleanup = UploadSessionCleanup::new(&uploads, upload_id);
+        }
+        assert_eq!(uploads.len(), 0, "un abandon retire la session");
+
+        insert_slot(&uploads);
+        {
+            let mut cleanup = UploadSessionCleanup::new(&uploads, upload_id);
+            cleanup.defuse();
+        }
+        assert_eq!(uploads.len(), 1, "une session désarmée reste ouverte");
+        uploads.remove(upload_id);
     }
 
     #[test]

@@ -14,9 +14,13 @@
 //  - un fichier est jugé sur son extension, pas sur son type MIME, et la liste
 //    du sélecteur vient du modèle ; une vidéo sans image devient un son ;
 //  - une source uploadée est supprimée sur le serveur quand l'éditeur est
-//    détruit pendant l'envoi, quand il est détruit pendant la lecture des
-//    métadonnées (URL révoquée + DELETE), quand le flux est illisible ou quand
-//    le modèle refuse la source ;
+//    détruit pendant l'envoi ou quand le modèle refuse la source ;
+//  - un fichier au flux illisible est refusé après la lecture des métadonnées,
+//    avant tout envoi : aucun DELETE n'est nécessaire ;
+//  - une exportation ne garde que les item ids envoyés au serveur, même si un
+//    clip a été supprimé ou une source ajoutée pendant l'envoi ;
+//  - retirer une composition échouée libère les sources temporaires qu'elle
+//    gardait pour un nouvel essai ;
 //  - setClipEdit refuse sans rien changer et repeint les pistes quand il
 //    accepte.
 //
@@ -33,6 +37,7 @@ import {
   addClip,
   addSource,
   createMontage,
+  removeClip,
 } from '../../web/app/views/editor/montage-model.js';
 
 const realSetTimeout = globalThis.setTimeout;
@@ -495,10 +500,15 @@ function removeWindowListener(type, listener) {
   );
 }
 
+let ingestionListener = null;
+
 const fakeWindow = {
   __TAURI_INTERNALS__: {
     invoke,
-    transformCallback: () => 1,
+    transformCallback: (callback) => {
+      ingestionListener = callback;
+      return 1;
+    },
   },
   devicePixelRatio: 1,
   innerWidth: 1200,
@@ -635,7 +645,10 @@ Object.defineProperty(URL, 'revokeObjectURL', {
 
 const requests = [];
 let uploadSourceId = 'source-1';
+let uploadSourceIds = [];
 let finishGate = null;
+let finishResponse = null;
+let composeResponse = null;
 
 async function invoke(command, args) {
   requests.push({ command, args });
@@ -646,12 +659,25 @@ async function invoke(command, args) {
     if (finishGate) {
       await finishGate.promise;
     }
-    return { ok: true, status: 201, body: { sourceId: uploadSourceId } };
+    if (finishResponse) {
+      return finishResponse;
+    }
+    const sourceId = uploadSourceIds.length > 0 ? uploadSourceIds.shift() : uploadSourceId;
+    return { ok: true, status: 201, body: { sourceId } };
   }
   if (command === 'media_upload_chunk') {
     return {};
   }
   if (command === 'guild_api') {
+    const payload = args && args.payload;
+    if (
+      composeResponse &&
+      payload &&
+      payload.method === 'POST' &&
+      payload.path === '/overlay/media-board/compose'
+    ) {
+      return composeResponse;
+    }
     return { ok: true, status: 204, body: {} };
   }
   return { ok: true };
@@ -660,7 +686,15 @@ async function invoke(command, args) {
 // --- Module under test ----------------------------------------------------
 
 const { createMontageTimeline } = await import('../../web/app/views/editor/montage-timeline.js');
+const {
+  cancelUpload,
+  initUploadIngestion,
+  removeUpload,
+  startFileUpload,
+  submitCompose,
+} = await import('../../web/app/views/uploads.js');
 const { state } = await import('../../web/app/core/state.js');
+initUploadIngestion();
 
 after(() => {
   globalThis.setTimeout = realSetTimeout;
@@ -688,7 +722,10 @@ after(() => {
 function resetWorld() {
   requests.length = 0;
   finishGate = null;
+  finishResponse = null;
+  composeResponse = null;
   uploadSourceId = 'source-1';
+  uploadSourceIds = [];
   revokedObjectUrls.length = 0;
   objectUrls.clear();
   fakeDocument.body.replaceChildren();
@@ -1074,6 +1111,7 @@ test('un fichier est accepté sur son extension, pas sur son type MIME', async (
   await waitFor(() => montage.clips.length === 1, 'the .mkv clip to be added');
   assert.equal(montage.sources.length, 1);
   assert.equal(montage.sources[0].kind, 'video');
+  assert.equal(montage.sources[0].durationSec, 4);
   assert.equal(montage.clips[0].track, 'video');
   assert.equal(deletes().length, 0);
   timeline.destroy();
@@ -1139,6 +1177,211 @@ test('une vidéo dont les métadonnées n’ont pas d’image devient une source
 
 // --- 4. Upload leaks ------------------------------------------------------
 
+test('destroy sans export ne supprime que la source uploadée, jamais le média du board', async () => {
+  // The timeline holds a board source and one temporary upload. Neither was
+  // exported, so destroy() frees only the upload: a board item belongs to the
+  // board and must never receive a montage-source DELETE.
+  resetWorld();
+  uploadSourceIds = ['orphan-source'];
+  const { montage } = videoMontage({ durationSec: 20 });
+  const timeline = timelineFor(montage);
+  const file = fakeFile('importe.mp4', 'video/mp4', { durationSec: 4, videoWidth: 1280 });
+
+  assert.equal(montage.sources[0].itemId, 'board-video');
+  await pickFiles(timeline.element, [file]);
+  await waitFor(() => montage.sources.length === 2, 'the uploaded source');
+
+  timeline.destroy();
+
+  await waitFor(() => deletes().length === 1, 'the single upload DELETE');
+  assert.deepEqual(
+    deletes().map((request) => request.args.payload.path),
+    ['/overlay/media-board/montage-sources/orphan-source'],
+  );
+  assert.equal(
+    deletes().some((request) => request.args.payload.path.includes('board-video')),
+    false,
+  );
+});
+
+test('keepSources ne garde que les item ids envoyés', async () => {
+  // The accepted compose payload references only the first upload. The second
+  // file was not sent: destroy() must keep the first source for the server
+  // render and DELETE the second.
+  resetWorld();
+  uploadSourceIds = ['source-used', 'source-unused'];
+  const montage = createMontage();
+  const timeline = timelineFor(montage);
+  const usedFile = fakeFile('garde.mp4', 'video/mp4', { durationSec: 4, videoWidth: 1280 });
+  const unusedFile = fakeFile('perdu.mp4', 'video/mp4', { durationSec: 4, videoWidth: 1280 });
+
+  await pickFiles(timeline.element, [usedFile, unusedFile]);
+  await waitFor(() => montage.clips.length === 2, 'the two imported clips');
+  const keptSource = montage.sources.find((source) => source.title === 'garde');
+  const droppedSource = montage.sources.find((source) => source.title === 'perdu');
+  assert.ok(keptSource, 'the source used by a clip is imported');
+  assert.ok(droppedSource, 'the source without a clip is imported');
+  for (const clip of montage.clips.filter((candidate) => candidate.source === droppedSource.id)) {
+    assert.equal(removeClip(montage, clip.id), true);
+  }
+
+  timeline.keepSources([keptSource.itemId]);
+  timeline.destroy();
+
+  await waitFor(() => deletes().length === 1, 'the unused upload DELETE');
+  assert.equal(
+    deletes()[0].args.payload.path,
+    `/overlay/media-board/montage-sources/${droppedSource.itemId.slice('upload:'.length)}`,
+  );
+  assert.ok(
+    deletes().every(
+      (request) => !request.args.payload.path.endsWith(keptSource.itemId.slice('upload:'.length)),
+    ),
+    'the source still used by a clip is kept',
+  );
+});
+
+test('keepSources garde les item ids du payload, pas les clips présents à la destruction', async () => {
+  // The payload is built with source-sent. While the compose request is in
+  // flight the user deletes its clip and imports source-late. keepSources must
+  // keep exactly the sent id: no DELETE for source-sent, DELETE for source-late.
+  resetWorld();
+  uploadSourceIds = ['source-sent', 'source-late'];
+  const montage = createMontage();
+  const timeline = timelineFor(montage);
+  const sentFile = fakeFile('envoye.mp4', 'video/mp4', { durationSec: 4, videoWidth: 1280 });
+  const lateFile = fakeFile('tardif.mp4', 'video/mp4', { durationSec: 4, videoWidth: 1280 });
+
+  await pickFiles(timeline.element, [sentFile]);
+  await waitFor(() => montage.clips.length === 1, 'the sent clip');
+  const sentSource = montage.sources[0];
+  assert.equal(sentSource.itemId, 'upload:source-sent');
+  const payload = timeline.composePayload({ title: 'Montage' });
+  assert.ok(payload, 'the sent montage has a compose payload');
+  assert.deepEqual(payload.sources, ['upload:source-sent']);
+
+  for (const clip of montage.clips.filter((candidate) => candidate.source === sentSource.id)) {
+    assert.equal(removeClip(montage, clip.id), true);
+  }
+  await pickFiles(timeline.element, [lateFile]);
+  await waitFor(
+    () => montage.sources.length === 2 && montage.clips.length === 1,
+    'the late upload',
+  );
+  const lateSource = montage.sources.find((source) => source !== sentSource);
+  assert.ok(lateSource, 'the late source is imported');
+
+  timeline.keepSources(payload.sources);
+  timeline.destroy();
+
+  await waitFor(() => deletes().length === 1, 'the late source DELETE');
+  assert.equal(
+    deletes()[0].args.payload.path,
+    `/overlay/media-board/montage-sources/${lateSource.itemId.slice('upload:'.length)}`,
+  );
+  assert.equal(
+    deletes().some((request) =>
+      request.args.payload.path.endsWith(sentSource.itemId.slice('upload:'.length)),
+    ),
+    false,
+  );
+});
+
+test('keepSources sans tableau ne garde aucune source uploadée', async () => {
+  // No argument, or an argument that is not an array, means no payload was
+  // handed over: every temporary upload must be freed at destroy.
+  resetWorld();
+  uploadSourceIds = ['none-a', 'none-b'];
+  const montage = createMontage();
+  const timeline = timelineFor(montage);
+  await pickFiles(timeline.element, [
+    fakeFile('none-a.mp4', 'video/mp4', { durationSec: 4, videoWidth: 1280 }),
+    fakeFile('none-b.mp4', 'video/mp4', { durationSec: 4, videoWidth: 1280 }),
+  ]);
+  await waitFor(() => montage.sources.length === 2, 'the two sources');
+
+  timeline.keepSources();
+  timeline.destroy();
+
+  await waitFor(() => deletes().length === 2, 'both DELETEs without an id array');
+  assert.deepEqual(
+    deletes().map((request) => request.args.payload.path).sort(),
+    [
+      '/overlay/media-board/montage-sources/none-a',
+      '/overlay/media-board/montage-sources/none-b',
+    ],
+  );
+
+  // A non-array must be ignored instead of being iterated as a string.
+  resetWorld();
+  uploadSourceIds = ['none-c'];
+  const stringMontage = createMontage();
+  const stringTimeline = timelineFor(stringMontage);
+  await pickFiles(stringTimeline.element, [
+    fakeFile('none-c.mp4', 'video/mp4', { durationSec: 4, videoWidth: 1280 }),
+  ]);
+  await waitFor(() => stringMontage.sources.length === 1, 'the string-case source');
+
+  stringTimeline.keepSources('upload:none-c');
+  stringTimeline.destroy();
+
+  await waitFor(() => deletes().length === 1, 'the non-array DELETE');
+  assert.equal(
+    deletes()[0].args.payload.path,
+    '/overlay/media-board/montage-sources/none-c',
+  );
+});
+
+test('chaque object URL est révoqué exactement une fois, même après destroy pendant l’envoi', async () => {
+  // Two uploaded sources own one object URL each. Destroying the editor must
+  // revoke each URL once, not twice: releasePreparedMedia removes a URL from
+  // the pending set before revoking it.
+  resetWorld();
+  uploadSourceIds = ['url-source-a', 'url-source-b'];
+  const montage = createMontage();
+  const timeline = timelineFor(montage);
+  await pickFiles(timeline.element, [
+    fakeFile('url-a.mp4', 'video/mp4', { durationSec: 4, videoWidth: 1280 }),
+    fakeFile('url-b.mp4', 'video/mp4', { durationSec: 4, videoWidth: 1280 }),
+  ]);
+  await waitFor(() => montage.sources.length === 2, 'the two uploaded sources');
+  const sourceUrls = montage.sources.map((source) => source.mediaUrl);
+  assert.equal(new Set(sourceUrls).size, 2);
+
+  timeline.destroy();
+
+  for (const url of sourceUrls) {
+    assert.equal(revokedObjectUrls.filter((revoked) => revoked === url).length, 1);
+  }
+
+  // An in-flight upload is still pending when destroy() runs. Its URL is
+  // revoked immediately, then the upload result arrives and must not revoke it
+  // a second time.
+  resetWorld();
+  uploadSourceIds = ['url-source-inflight'];
+  const inflightMontage = createMontage();
+  const inflightTimeline = timelineFor(inflightMontage);
+  finishGate = deferred();
+  await pickFiles(inflightTimeline.element, [
+    fakeFile('url-inflight.mp4', 'video/mp4', { durationSec: 4, videoWidth: 1280 }),
+  ]);
+  await waitFor(
+    () => requests.some((request) => request.command === 'media_upload_finish'),
+    'the in-flight upload',
+  );
+  const inflightUrl = [...objectUrls.keys()][0];
+  assert.ok(inflightUrl, 'the prepared object URL exists');
+
+  inflightTimeline.destroy();
+  assert.equal(revokedObjectUrls.filter((revoked) => revoked === inflightUrl).length, 1);
+  finishGate.resolve();
+
+  await waitFor(() => deletes().length === 1, 'the orphan source DELETE');
+  await new Promise((resolve) => realSetTimeout(resolve, 0));
+  assert.equal(revokedObjectUrls.filter((revoked) => revoked === inflightUrl).length, 1);
+  assert.equal(objectUrls.has(inflightUrl), false);
+});
+
 test('une timeline détruite pendant l’envoi supprime la source uploadée', async () => {
   // The editor closed while the bytes were on their way: the source must not
   // stay on the server, since no clip will ever reference it.
@@ -1154,6 +1397,9 @@ test('une timeline détruite pendant l’envoi supprime la source uploadée', as
     'the upload to reach the finish call',
   );
   timeline.destroy();
+  // The probe's object URL is revoked as soon as the editor closes, without
+  // waiting for the in-flight upload to answer.
+  assert.equal(revokedObjectUrls.length, 1);
   finishGate.resolve();
 
   await waitFor(() => deletes().length === 1, 'the orphan source DELETE');
@@ -1167,12 +1413,10 @@ test('une timeline détruite pendant l’envoi supprime la source uploadée', as
   assert.equal(montage.clips.length, 0);
 });
 
-test('une timeline détruite pendant la lecture des métadonnées révoque et supprime la source', async () => {
-  // The upload already answered with a sourceId and onResult is inside
-  // localSource, waiting for loadedmetadata. destroy() now must take the
-  // second "closed while the metadata was read" branch: revoke the object URL
-  // and DELETE the temporary source. Unlike the previous test, the upload is
-  // finished and only the metadata read is still open.
+test('une timeline détruite pendant la lecture des métadonnées n’envoie rien et révoque l’URL', async () => {
+  // The local probe runs before any upload. When the editor is destroyed while
+  // loadedmetadata is still pending, the prepared object URL is revoked and no
+  // upload request may start: there is no temporary source to DELETE later.
   resetWorld();
   const montage = createMontage();
   const timeline = timelineFor(montage);
@@ -1186,36 +1430,30 @@ test('une timeline détruite pendant la lecture des métadonnées révoque et su
   await pickFiles(timeline.element, [file]);
   await waitFor(() => objectUrls.size === 1, 'the metadata read to start');
   timeline.destroy();
-  assert.equal(montage.sources.length, 0);
-  assert.equal(montage.clips.length, 0);
   metadataGate.resolve();
 
-  await waitFor(() => deletes().length === 1, 'the DELETE after the metadata read');
-  assert.deepEqual(deletes()[0].args.payload, {
-    guildId: 'guild-1',
-    method: 'DELETE',
-    path: '/overlay/media-board/montage-sources/source-1',
-    body: null,
-  });
-  assert.equal(revokedObjectUrls.length, 1);
+  await waitFor(() => revokedObjectUrls.length === 1, 'the object URL revocation');
+  assert.equal(uploadStarts().length, 0);
+  assert.equal(deletes().length, 0);
   assert.equal(objectUrls.size, 0);
   assert.equal(montage.sources.length, 0);
   assert.equal(montage.clips.length, 0);
 });
 
-test('un flux illisible supprime la source uploadée', async () => {
-  // Metadata could not be read: localSource returns null and the uploaded
-  // source must be freed, with an error toast and no clip.
+test('un fichier au flux illisible n’est jamais envoyé', async () => {
+  // An AVI the browser cannot decode, or a MediaRecorder WebM whose duration
+  // is Infinity, is unreadable before the upload and would be refused after it.
+  // The probe must run first: show the existing toast, revoke the object URL
+  // and start no upload at all.
   resetWorld();
   const montage = createMontage();
   const timeline = timelineFor(montage);
-  const file = fakeFile('illisible.mp4', 'video/mp4', {
-    durationSec: 0,
+  const file = fakeFile('illisible.avi', 'video/x-msvideo', {
+    durationSec: Infinity,
     videoWidth: 1280,
   });
 
   await pickFiles(timeline.element, [file]);
-  await waitFor(() => deletes().length === 1, 'the unreadable source DELETE');
   await waitFor(
     () =>
       toasts().some(
@@ -1223,11 +1461,56 @@ test('un flux illisible supprime la source uploadée', async () => {
       ),
     'the unreadable-media toast',
   );
-  assert.equal(deletes()[0].args.payload.path, '/overlay/media-board/montage-sources/source-1');
+  const unreadableToast = toasts().find(
+    (toast) => toast.message === 'Ce média n’a pas de flux lisible.',
+  );
+  assert.equal(unreadableToast.error, true);
+  assert.equal(uploadStarts().length, 0);
+  assert.equal(deletes().length, 0);
   assert.equal(revokedObjectUrls.length, 1);
+  assert.equal(objectUrls.size, 0);
   assert.equal(montage.sources.length, 0);
   assert.equal(montage.clips.length, 0);
   timeline.destroy();
+});
+
+test('un fichier illisible dont le probe finit après destroy ne lève rien et n’envoie rien', async () => {
+  // The probe can answer after the editor closed. The no-source result must be
+  // ignored without dereferencing it, and no upload or DELETE may start.
+  resetWorld();
+  const unhandled = [];
+  const onUnhandled = (reason) => unhandled.push(reason);
+  process.on('unhandledRejection', onUnhandled);
+  try {
+    const montage = createMontage();
+    const timeline = timelineFor(montage);
+    const metadataGate = deferred();
+    const file = fakeFile('illisible-avi.avi', 'video/x-msvideo', {
+      error: true,
+      gate: metadataGate,
+    });
+
+    await pickFiles(timeline.element, [file]);
+    await waitFor(() => objectUrls.size === 1, 'the metadata read to start');
+    timeline.destroy();
+    metadataGate.resolve();
+
+    await waitFor(() => revokedObjectUrls.length === 1, 'the unreadable URL revocation');
+    await new Promise((resolve) => realSetTimeout(resolve, 0));
+    assert.deepEqual(unhandled, []);
+    assert.equal(
+      toasts().some((toast) => toast.message === 'Ce média n’a pas de flux lisible.'),
+      false,
+      'no unreadable toast after the editor was destroyed',
+    );
+    assert.equal(uploadStarts().length, 0);
+    assert.equal(deletes().length, 0);
+    assert.equal(objectUrls.size, 0);
+    assert.equal(montage.sources.length, 0);
+    assert.equal(montage.clips.length, 0);
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+  }
 });
 
 test('un montage plein supprime la source uploadée que le modèle refuse', async () => {
@@ -1257,7 +1540,150 @@ test('un montage plein supprime la source uploadée que le modèle refuse', asyn
   timeline.destroy();
 });
 
-// --- 5. setClipEdit -------------------------------------------------------
+// --- 5. Compose queue -----------------------------------------------------
+
+test('retirer une composition échouée ne supprime que sa source uploadée, pas le média du board', async () => {
+  // A failed compose keeps its temporary sources on the server so the queue
+  // entry can be retried. Its payload also references a board item: removing
+  // the failed entry must free only the `upload:` source, never the board item.
+  resetWorld();
+  composeResponse = {
+    ok: true,
+    status: 202,
+    body: { ingestionId: 'ingest-compose' },
+  };
+  const result = await submitCompose({
+    guildId: 'guild-1',
+    title: 'Montage',
+    sources: ['board-item-1', 'upload:compose-a'],
+    recipe: { clips: [] },
+  });
+  assert.equal(result.ok, true);
+  const entry = state.uploads.find((candidate) => candidate.kind === 'compose');
+  assert.ok(entry, 'the compose queue entry exists');
+  assert.equal(entry.status, 'converting');
+  assert.ok(ingestionListener, 'the ingestion event listener is registered');
+
+  ingestionListener({
+    payload: { ingestionId: 'ingest-compose', ok: false, error: 'compose_failed' },
+  });
+  assert.equal(entry.status, 'failed');
+
+  removeUpload(entry.id);
+
+  await waitFor(() => deletes().length === 1, 'the temporary source DELETE');
+  assert.equal(
+    deletes()[0].args.payload.path,
+    '/overlay/media-board/montage-sources/compose-a',
+  );
+  assert.equal(
+    deletes().some((request) => request.args.payload.path.includes('board-item-1')),
+    false,
+  );
+  assert.deepEqual(deletes()[0].args.payload, {
+    guildId: 'guild-1',
+    method: 'DELETE',
+    path: '/overlay/media-board/montage-sources/compose-a',
+    body: null,
+  });
+  assert.equal(state.uploads.includes(entry), false);
+});
+
+test('retirer une composition en cours ou en attente n’envoie aucun DELETE', async () => {
+  // A compose that did not fail still owns its sources: the server deletes
+  // them after a successful render. Removing or cancelling it must send no
+  // DELETE, whether it is converting or waiting for a retry.
+  resetWorld();
+  composeResponse = {
+    ok: true,
+    status: 202,
+    body: { ingestionId: 'ingest-processing' },
+  };
+  let result = await submitCompose({
+    guildId: 'guild-1',
+    title: 'Montage en cours',
+    sources: ['upload:compose-processing'],
+    recipe: { clips: [] },
+  });
+  assert.equal(result.ok, true);
+  const processing = state.uploads.find((candidate) => candidate.kind === 'compose');
+  assert.ok(processing, 'the processing compose entry exists');
+  assert.equal(processing.status, 'converting');
+  removeUpload(processing.id);
+
+  composeResponse = {
+    ok: true,
+    status: 202,
+    body: { ingestionId: 'ingest-waiting' },
+  };
+  result = await submitCompose({
+    guildId: 'guild-1',
+    title: 'Montage en attente',
+    sources: ['upload:compose-waiting'],
+    recipe: { clips: [] },
+  });
+  assert.equal(result.ok, true);
+  const waiting = state.uploads.find((candidate) => candidate.kind === 'compose');
+  assert.ok(waiting, 'the waiting compose entry exists');
+  waiting.status = 'waiting';
+  await cancelUpload(waiting.id);
+
+  await new Promise((resolve) => realSetTimeout(resolve, 0));
+  assert.equal(deletes().length, 0);
+  assert.equal(state.uploads.length, 0);
+});
+
+test('retirer un fichier échoué ne lève pas et n’envoie aucun DELETE', async () => {
+  // A failed ordinary file upload has no temporary compose sources. Removing
+  // it must neither throw on the missing id list nor send a DELETE.
+  resetWorld();
+  finishResponse = {
+    ok: false,
+    status: 422,
+    body: { error: 'unsupported_media' },
+  };
+  const entry = startFileUpload({
+    guildId: 'guild-1',
+    file: fakeFile('refuse.avi', 'video/x-msvideo'),
+  });
+  assert.ok(entry, 'the file upload entry exists');
+  await waitFor(() => entry.status === 'failed', 'the upload failure');
+
+  assert.doesNotThrow(() => removeUpload(entry.id));
+
+  await new Promise((resolve) => realSetTimeout(resolve, 0));
+  assert.equal(deletes().length, 0);
+  assert.equal(state.uploads.includes(entry), false);
+});
+
+test('une ingestion ordinaire ne rappelle pas le callback des imports de montage', async () => {
+  // `onResult` belongs to the temporary montage upload, which finishes with a
+  // direct 201 `{sourceId}`. The async ingestion queue must not call it with a
+  // board item result when a non-montage upload finishes converting.
+  resetWorld();
+  state.activeGuildId = 'other-guild';
+  finishResponse = {
+    ok: true,
+    status: 202,
+    body: { ingestionId: 'ingest-normal' },
+  };
+  const calls = [];
+  const entry = startFileUpload({
+    guildId: 'guild-1',
+    file: fakeFile('image.png', 'image/png'),
+    onResult: (value) => calls.push(value),
+  });
+  assert.ok(entry, 'the upload entry exists');
+  await waitFor(() => entry.status === 'converting', 'the upload ingestion');
+
+  ingestionListener({
+    payload: { ingestionId: 'ingest-normal', ok: true, created: true, itemId: 'item-normal' },
+  });
+  await waitFor(() => !state.uploads.includes(entry), 'the upload card removal');
+  assert.deepEqual(calls, []);
+});
+
+// --- 6. setClipEdit -------------------------------------------------------
 
 test('setClipEdit refusé renvoie false et ne change ni le modèle ni les pistes', () => {
   // speed 0.5 doubles the clip and would cover the next one: the model refuses

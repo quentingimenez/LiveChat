@@ -309,6 +309,12 @@ struct MediaUploadStartRequest {
     /// Display time of the play once, in whole seconds (1..=600).
     #[serde(default)]
     display_duration_sec: Option<Value>,
+    /// SHA-256 of the file, when the board could compute it.
+    #[serde(default)]
+    sha256: Option<String>,
+    /// The bytes are sent and converted again, even when already cached.
+    #[serde(default)]
+    force_refresh: bool,
     /// `montage`: a temporary source of the montage editor, not a board item.
     #[serde(default)]
     purpose: Option<String>,
@@ -1617,8 +1623,8 @@ fn import_unauthorized_guild<'a>(
 
 /// Builds the description that opens an upload from its parsed request.
 ///
-/// Kept outside the command so a test can prove the montage purpose reaches
-/// [`upload::upload_description`].
+/// Kept outside the command so a test can prove every field of the request
+/// reaches [`upload::upload_description`].
 fn upload_start_description(
     parsed: &MediaUploadStartRequest,
     filename: &str,
@@ -1637,6 +1643,8 @@ fn upload_start_description(
         } else {
             None
         },
+        sha256: parsed.sha256.as_deref(),
+        force_refresh: parsed.force_refresh,
         purpose: parsed.purpose.as_deref(),
     })
 }
@@ -1980,6 +1988,60 @@ mod tests {
         assert!(
             description.get("purpose").is_none(),
             "a board upload has no purpose key"
+        );
+    }
+
+    /// The `media_upload_start` payload `uploads.js` builds for a board file.
+    fn upload_start_payload(
+        sha256: serde_json::Value,
+        force_refresh: bool,
+    ) -> super::MediaUploadStartRequest {
+        serde_json::from_value(serde_json::json!({
+            "guildId": "111",
+            "filename": "clip.mp4",
+            "title": "Clip",
+            "message": null,
+            "contentType": "video/mp4",
+            "size": 10,
+            "replaceItemId": null,
+            "playOnce": false,
+            "displayDurationSec": null,
+            "sha256": sha256,
+            "forceRefresh": force_refresh,
+            "purpose": null,
+        }))
+        .expect("request")
+    }
+
+    #[test]
+    fn an_upload_start_description_carries_the_digest_and_the_forced_refresh() {
+        let digest = "0f".repeat(32);
+        let parsed = upload_start_payload(serde_json::json!(digest), true);
+        assert_eq!(
+            upload_start_description(&parsed, "clip.mp4", None).expect("description"),
+            serde_json::json!({
+                "filename": "clip.mp4",
+                "size": 10,
+                "title": "Clip",
+                "contentType": "video/mp4",
+                "sha256": digest,
+                "forceRefresh": true,
+            })
+        );
+    }
+
+    #[test]
+    fn an_upload_start_without_a_digest_keeps_its_body() {
+        // The digest could not be computed and the box is not ticked.
+        let parsed = upload_start_payload(serde_json::Value::Null, false);
+        assert_eq!(
+            upload_start_description(&parsed, "clip.mp4", None).expect("description"),
+            serde_json::json!({
+                "filename": "clip.mp4",
+                "size": 10,
+                "title": "Clip",
+                "contentType": "video/mp4",
+            })
         );
     }
 

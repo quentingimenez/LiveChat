@@ -176,6 +176,11 @@ pub(crate) struct UploadFile<'a> {
     /// Display time of that play, in whole seconds. Only used for an image:
     /// the server keeps the file's own length for a video or an audio.
     pub(crate) display_duration_sec: Option<i64>,
+    /// SHA-256 of the file: a guild that already owns these bytes gets them
+    /// from the server's cache, without an upload (`202 {ingestionId}`).
+    pub(crate) sha256: Option<&'a str>,
+    /// The server must receive and convert the bytes again, cached or not.
+    pub(crate) force_refresh: bool,
     /// `montage`: the file stays a temporary source of the montage editor
     /// instead of joining the board (the server answers 201 with `sourceId`).
     pub(crate) purpose: Option<&'a str>,
@@ -192,7 +197,11 @@ pub(crate) fn upload_description(file: &UploadFile<'_>) -> Result<Value, String>
     let mut description = serde_json::Map::new();
     description.insert("filename".to_string(), file.filename.into());
     description.insert("size".to_string(), file.size.into());
-    for (key, value) in [("title", file.title), ("message", file.message)] {
+    for (key, value) in [
+        ("title", file.title),
+        ("message", file.message),
+        ("sha256", file.sha256),
+    ] {
         if let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) {
             description.insert(key.to_string(), value.into());
         }
@@ -218,6 +227,9 @@ pub(crate) fn upload_description(file: &UploadFile<'_>) -> Result<Value, String>
             description.insert("purpose".to_string(), MONTAGE_PURPOSE.into());
         }
         Some(_) => return Err("usage d'envoi inconnu".to_string()),
+    }
+    if file.force_refresh {
+        description.insert("forceRefresh".to_string(), true.into());
     }
     if file.play_once {
         description.insert("playOnce".to_string(), true.into());
@@ -287,7 +299,9 @@ impl Drop for OpenUpload {
 /// Runs the upload until the server answers its completion.
 ///
 /// Returns the first refused answer (opening or part), or the completion
-/// answer (`202 {ingestionId}`). The receiver ends when the board finishes.
+/// answer (`202 {ingestionId}`). A file the server takes from its cache gets
+/// that same `202` as its opening answer: there is no session and nothing is
+/// sent. The receiver ends when the board finishes.
 pub(crate) async fn run_upload(
     target: UploadTarget,
     description: Value,
@@ -526,6 +540,8 @@ mod tests {
             replace_item_id: Some("  "),
             play_once: false,
             display_duration_sec: None,
+            sha256: Some("  "),
+            force_refresh: false,
             purpose: None,
         })
         .expect("description");
@@ -976,6 +992,99 @@ mod tests {
         assert_eq!(requests.recv().await.expect("requête").method, "POST");
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(requests.try_recv().is_err());
+    }
+
+    const DIGEST: &str = "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f";
+
+    /// A server that already owns [`DIGEST`]: it answers from its cache unless
+    /// the request forces the refresh, as `create_upload` does.
+    fn caching(received: &Received) -> (u16, &'static str) {
+        if received.method == "POST" && received.target == UPLOADS_PATH {
+            let body: Value = serde_json::from_slice(&received.body).expect("json");
+            if body["sha256"] == DIGEST && body["forceRefresh"] != true {
+                return (202, r#"{"ingestionId":"ing-cached"}"#);
+            }
+        }
+        accepting(received)
+    }
+
+    fn known_file(force_refresh: bool) -> Value {
+        upload_description(&UploadFile {
+            filename: "clip.mp4",
+            size: 3,
+            sha256: Some(DIGEST),
+            force_refresh,
+            ..UploadFile::default()
+        })
+        .expect("description")
+    }
+
+    #[tokio::test]
+    async fn a_known_file_is_answered_from_the_cache_without_a_session() {
+        let (server_url, mut requests) = mock_server(caching).await;
+        let (sender, receiver) = mpsc::channel(4);
+        let upload = tokio::spawn(run_upload(
+            target(server_url, 10),
+            known_file(false),
+            receiver,
+        ));
+        // The board does not wait for the opening: this chunk is dropped.
+        sender.send(b"abc".to_vec()).await.expect("morceau");
+        let opened = requests.recv().await.expect("ouverture");
+        assert_eq!(opened.method, "POST");
+        assert_eq!(opened.target, UPLOADS_PATH);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&opened.body).expect("json"),
+            json!({"filename": "clip.mp4", "size": 3, "sha256": DIGEST})
+        );
+        // The answer alone ends the upload: the board has not finished it.
+        let response = tokio::time::timeout(Duration::from_secs(10), upload)
+            .await
+            .expect("l'envoi doit se terminer sans le reste du fichier")
+            .expect("tâche d'envoi")
+            .expect("réponse");
+        assert!(response.ok);
+        assert_eq!(response.status, 202);
+        assert_eq!(response.body, json!({"ingestionId": "ing-cached"}));
+        // The board's next chunk finds the upload closed, and the server gets
+        // neither a part, nor a completion, nor a cancellation.
+        assert!(sender.send(b"abc".to_vec()).await.is_err());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_forced_refresh_sends_the_bytes_of_a_known_file() {
+        let (server_url, mut requests) = mock_server(caching).await;
+        let (sender, receiver) = mpsc::channel(4);
+        let upload = tokio::spawn(run_upload(
+            target(server_url, 10),
+            known_file(true),
+            receiver,
+        ));
+        sender.send(b"abc".to_vec()).await.expect("morceau");
+        drop(sender);
+        let response = upload.await.expect("tâche d'envoi").expect("réponse");
+        assert_eq!(response.body, json!({"ingestionId": "ing-1"}));
+
+        let opened = requests.recv().await.expect("ouverture");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&opened.body).expect("json"),
+            json!({
+                "filename": "clip.mp4",
+                "size": 3,
+                "sha256": DIGEST,
+                "forceRefresh": true,
+            })
+        );
+        let part = requests.recv().await.expect("partie");
+        assert_eq!(part.method, "PUT");
+        assert_eq!(part.body, b"abc");
+        let completed = requests.recv().await.expect("fin");
+        assert_eq!(
+            completed.target,
+            format!("{UPLOADS_PATH}/{UPLOAD_ID}/complete")
+        );
     }
 
     #[tokio::test]

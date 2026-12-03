@@ -856,8 +856,18 @@ Le shell envoie le fichier en plusieurs requêtes (`docs/rust/server-ingest.md`,
 board en parties brutes qui se terminent avec le morceau atteignant 64 Mio
 (72 Mio au plus, sous les 100 Mo de Cloudflare), puis le termine.
 
-1. `invoke('media_upload_start', { payload: { guildId?, filename, size, title?, message?, contentType?, replaceItemId? } })`
+1. `invoke('media_upload_start', { payload: { guildId?, filename, size, title?, message?, contentType?, replaceItemId?, sha256?, forceRefresh? } })`
    → `{ "uploadId": "uuid-v4" }` (identifiant local du shell).
+   - `sha256` (facultatif) : empreinte du fichier, transmise au serveur sans
+     espaces autour (une valeur vide est omise). Si la guilde possède déjà ce
+     contenu, le serveur répond `202 {ingestionId}` sans ouvrir de session : le
+     shell n'envoie aucun octet et `media_upload_finish` rend ce `202`. Les
+     morceaux reçus avant cette réponse (quatre au plus) sont jetés, les
+     suivants reçoivent `"upload_closed"`. Si la copie du cache disparaît
+     ensuite, la board renvoie le fichier une fois, sans `sha256` (§13.4,
+     `cache_miss`).
+   - `forceRefresh` (facultatif) : `true` ignore ce raccourci et fait recevoir
+     puis reconvertir les octets. Omis du corps quand il est faux.
    - `size` : taille du fichier en octets ; nulle ou absente → `"fichier vide"`.
      Le serveur refuse dès l'ouverture un fichier plus gros que sa limite
      (`413 {error:"payload_too_large", maxBytes}`, lu par `media_upload_finish`).
@@ -873,7 +883,8 @@ board en parties brutes qui se terminent avec le morceau atteignant 64 Mio
 2. `invoke('media_upload_chunk', <Uint8Array>, { headers: { 'x-upload-id': uploadId } })`
    → `null`. Morceau vide ou > 8 Mio refusé ; corps JSON refusé
    (`"corps binaire attendu"`) ; id inconnu (`"envoi inconnu"`). Si l'envoi
-   s'est déjà terminé (ouverture ou partie refusée, serveur injoignable…),
+   s'est déjà terminé (ouverture ou partie refusée, fichier pris dans le cache
+   du serveur, serveur injoignable…),
    renvoie `"upload_closed"` : la board appelle alors `media_upload_finish`
    pour lire la réponse.
 3. `invoke('media_upload_finish', { payload: { uploadId } })`
@@ -882,7 +893,8 @@ board en parties brutes qui se terminent avec le morceau atteignant 64 Mio
    refusée `{error}`).
 4. `invoke('media_upload_cancel', { payload: { uploadId } })` → `bool`
    (`true` si l'upload existait). Retire l'entrée et interrompt la tâche ;
-   l'envoi ouvert sur le serveur est abandonné (`DELETE`).
+   l'envoi ouvert sur le serveur est abandonné (`DELETE`). Une ingestion déjà
+   acceptée (`202`) n'est pas annulée.
 
 Séquence : `start` → `chunk` (répété) → `finish`, ou `cancel` à tout moment.
 Chaque requête a un délai de 30 min et un délai de connexion de 15 s.
@@ -958,7 +970,10 @@ les plus anciens jetés) et les applique dès l'enregistrement de l'`ingestionId
 - `ok:true, created:true` (ou `created` absent) : un rechargement des items est
   demandé ; l'entrée est retirée à la fin de ce rechargement et « « titre »
   ajouté au board. » est affiché.
-- `ok:false` : l'entrée passe en `failed` avec le message de
+- `ok:false` avec `error.code = "cache_miss"`, pour un fichier envoyé avec son
+  `sha256` : la copie du cache a disparu après le `202`. L'entrée repasse en
+  `waiting` sans `sha256` et le fichier est envoyé, une seule fois.
+- `ok:false` sinon : l'entrée passe en `failed` avec le message de
   `ingestionErrorMessage` (`unsupported_media`,
   `media_ingestion_failed` + message serveur, libellé connu, sinon message
   serveur, sinon « La conversion a échoué. »).
@@ -978,10 +993,11 @@ Resynchronisation des conversions :
   WebSocket connecté (guilde coupée ici ou hors ligne), le même GET est
   répété toutes les 15 s, uniquement pour cette guilde, et s'arrête dès
   qu'elle n'a plus d'entrée `converting` ou redevient connectée ;
-- pour chaque entrée : `ready` → succès, `failed` → échec,
-  `processing` → rien, entrée absente de la liste → échec « Le serveur a
+- pour chaque entrée : `ready` → succès, `failed` → même traitement qu'un
+  `ok:false`, `processing` → rien, entrée absente de la liste → échec « Le serveur a
   redémarré pendant la conversion. » (une ingestion absente de la liste
-  signifie un redémarrage du serveur).
+  signifie un redémarrage du serveur). Une entrée renvoyée pendant la lecture a
+  changé d'`ingestionId` : cette liste ne la concerne plus.
 
 Tolérance du WebSocket : une trame texte qui ne se désérialise pas en
 `ServerEnvelope` est relue en JSON. Si c'est un objet dont `type` est une

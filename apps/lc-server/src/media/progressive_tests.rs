@@ -28,14 +28,16 @@ use tokio::sync::Semaphore;
 
 use super::assets;
 use super::errors::MediaServiceError;
+use super::normalizing::FfmpegProcesses;
 use super::progressive::{
-    ProgressiveLimits, ProgressiveOpener, ProgressiveRegistry, ProgressiveSource, ProgressiveStart,
-    MAX_PROGRESSIVE_STREAMS, PROGRESSIVE_SPOOL_DIR,
+    NormalizingOpener, ProgressiveLimits, ProgressiveOpener, ProgressiveRegistry,
+    ProgressiveSource, ProgressiveStart, WaitingItem, MAX_PROGRESSIVE_STREAMS,
+    PROGRESSIVE_SPOOL_DIR,
 };
 use super::service::MediaService;
 
 /// PNG 1×1 valide : la fin de flux le normalise sans ffmpeg.
-const TINY_PNG: &[u8] = &[
+pub(super) const TINY_PNG: &[u8] = &[
     0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
     0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x04, 0x00, 0x00, 0x00, 0xB5, 0x1C, 0x0C,
     0x02, 0x00, 0x00, 0x00, 0x0B, 0x49, 0x44, 0x41, 0x54, 0x78, 0xDA, 0x63, 0x64, 0xF8, 0x0F, 0x00,
@@ -45,6 +47,10 @@ const TINY_PNG: &[u8] = &[
 
 fn guild() -> GuildId {
     GuildId::generate()
+}
+
+fn waiting(id: MediaBoardItemId) -> WaitingItem {
+    WaitingItem { id, created: true }
 }
 
 fn test_now() -> UtcDateTime {
@@ -118,6 +124,7 @@ struct OpenerPlan {
     delay: Duration,
     gate: Option<Arc<Semaphore>>,
     duration_cs: Option<i64>,
+    content_type: &'static str,
     opens: AtomicUsize,
     aborted: Mutex<Vec<Arc<AtomicBool>>>,
 }
@@ -129,6 +136,7 @@ impl OpenerPlan {
             delay: Duration::ZERO,
             gate: None,
             duration_cs: Some(4_200),
+            content_type: "video/mp4",
             opens: AtomicUsize::new(0),
             aborted: Mutex::new(Vec::new()),
         }
@@ -204,6 +212,7 @@ impl ProgressiveOpener for FakeOpener {
         self.plan.aborted.lock().unwrap().push(aborted.clone());
         let mut source = FakeSource::new(aborted, spool);
         source.head.duration_cs = self.plan.duration_cs;
+        source.head.content_type = self.plan.content_type.to_owned();
         Ok(Arc::new(source))
     }
 }
@@ -485,21 +494,132 @@ async fn two_starts_for_the_same_source_open_one_stream_and_keep_both_waiters() 
 
     assert!(
         registry
-            .register_waiter(&asset_id, &guild_a, Some(item_a))
+            .register_waiter(&asset_id, &guild_a, Some(waiting(item_a)))
             .await
     );
     assert!(
         registry
-            .register_waiter(&asset_id, &guild_b, Some(item_b))
+            .register_waiter(&asset_id, &guild_b, Some(waiting(item_b)))
             .await
     );
     let waiters = registry.finish_waiters(&asset_id).await;
     assert_eq!(waiters.len(), 2, "{waiters:?}");
-    assert!(waiters.contains(&(guild_a, Some(item_a))), "{waiters:?}");
-    assert!(waiters.contains(&(guild_b, Some(item_b))), "{waiters:?}");
+    assert!(
+        waiters.contains(&(guild_a, Some(waiting(item_a)))),
+        "{waiters:?}"
+    );
+    assert!(
+        waiters.contains(&(guild_b, Some(waiting(item_b)))),
+        "{waiters:?}"
+    );
 
     registry.close(&asset_id).await;
     assert!(plan.aborted_flags()[0].load(Ordering::SeqCst));
+}
+
+/// Giving a stream up and joining it exclude each other: the card of who joined
+/// would go with the stream.
+#[tokio::test]
+async fn only_the_add_alone_on_its_stream_gives_it_up() {
+    let plan = Arc::new(OpenerPlan::new(TINY_PNG));
+    let (_dir, service, registry) = fixture(plan.clone()).await;
+    let url = "https://example.test/progressive-given-up.mp4";
+    let started = registry.start(&service, url, &guild(), test_now()).await;
+    let Ok(ProgressiveStart::Streaming { asset, .. }) = started else {
+        panic!("a stream was expected");
+    };
+    let joined = registry.start(&service, url, &guild(), test_now()).await;
+    assert!(matches!(joined, Ok(ProgressiveStart::Joined { .. })));
+    let item = Some(waiting(MediaBoardItemId::new_v4()));
+
+    assert!(!registry.give_up_if_alone(&asset.id).await);
+    assert!(registry.register_waiter(&asset.id, &guild(), item).await);
+    registry.close(&asset.id).await;
+    assert!(registry.give_up_if_alone(&asset.id).await, "no stream");
+
+    let alone = MediaAssetId::new_v4();
+    let source = Arc::new(FakeSource::new(Arc::default(), PathBuf::new()));
+    registry.insert_for_test(alone, guild(), source, None).await;
+    assert!(registry.give_up_if_alone(&alone).await);
+    assert!(!registry.register_waiter(&alone, &guild(), item).await);
+}
+
+/// A stream whose end is decided cannot be joined: its media is used if it is
+/// ready, else the same link waits for the end and opens its own stream.
+#[tokio::test]
+async fn a_start_at_the_end_of_a_stream_waits_for_it() {
+    for ready in [true, false] {
+        let plan = Arc::new(OpenerPlan::new(TINY_PNG));
+        let (_dir, service, registry) = fixture(plan.clone()).await;
+        let registry = Arc::new(registry);
+        let url = "https://example.test/progressive-ending.mp4";
+        let started = registry.start(&service, url, &guild(), test_now()).await;
+        let Ok(ProgressiveStart::Streaming { asset, .. }) = started else {
+            panic!("a stream was expected");
+        };
+        assert!(registry.give_up_if_alone(&asset.id).await);
+        let late = tokio::spawn({
+            let (registry, service) = (Arc::clone(&registry), Arc::clone(&service));
+            async move { registry.start(&service, url, &guild(), test_now()).await }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!late.is_finished(), "it joined a stream that ends");
+        let status = if ready { "READY" } else { "FAILED" };
+        sqlx::query("UPDATE media_assets SET status = ?")
+            .bind(status)
+            .execute(service.db().pool())
+            .await
+            .unwrap();
+        if !ready {
+            // The failed row alone is not the end: the stream is still there.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(!late.is_finished(), "it did not wait for the end");
+            registry.close(&asset.id).await;
+        }
+        let late = tokio::time::timeout(Duration::from_secs(5), late)
+            .await
+            .expect("it waits forever")
+            .expect("task")
+            .expect("start");
+        assert_eq!(matches!(late, ProgressiveStart::Cached(_)), ready);
+        assert_eq!(matches!(late, ProgressiveStart::Streaming { .. }), !ready);
+        assert_eq!(plan.opens(), if ready { 1 } else { 2 });
+    }
+}
+
+/// A stream that ended well stays as long as someone reads it: an add does not
+/// wait for that when its media is gone or failed meanwhile.
+#[tokio::test]
+async fn a_start_does_not_wait_for_the_readers_of_an_ended_stream() {
+    for gone in [true, false] {
+        let plan = Arc::new(OpenerPlan::new(TINY_PNG));
+        let (_dir, service, registry) = fixture(plan.clone()).await;
+        let url = "https://example.test/progressive-read-on.mp4";
+        let started = registry.start(&service, url, &guild(), test_now()).await;
+        let Ok(ProgressiveStart::Streaming { asset, .. }) = started else {
+            panic!("a stream was expected");
+        };
+        registry.finish_waiters(&asset.id).await;
+        let query = if gone {
+            "DELETE FROM media_assets"
+        } else {
+            "UPDATE media_assets SET status = 'FAILED'"
+        };
+        sqlx::query(query)
+            .execute(service.db().pool())
+            .await
+            .unwrap();
+
+        let wait = if gone { 2 } else { 10 };
+        let refused = tokio::time::timeout(
+            Duration::from_secs(wait),
+            registry.start(&service, url, &guild(), test_now()),
+        )
+        .await
+        .expect("it waits for the readers");
+        assert!(refused.is_err());
+        assert_eq!(plan.opens(), 1);
+    }
 }
 
 /// L'item enregistré remplit le waiter de SA guilde, jamais celui d'une autre
@@ -529,7 +649,7 @@ async fn register_waiter_fills_the_waiter_of_the_registered_guild() {
     let item_b = MediaBoardItemId::new_v4();
     assert!(
         registry
-            .register_waiter(&asset_id, &guild_b, Some(item_b))
+            .register_waiter(&asset_id, &guild_b, Some(waiting(item_b)))
             .await
     );
 
@@ -537,7 +657,7 @@ async fn register_waiter_fills_the_waiter_of_the_registered_guild() {
     assert_eq!(waiters.len(), 2, "{waiters:?}");
     assert!(waiters.contains(&(guild_a.clone(), None)), "{waiters:?}");
     assert!(
-        waiters.contains(&(guild_b.clone(), Some(item_b))),
+        waiters.contains(&(guild_b.clone(), Some(waiting(item_b)))),
         "l'item a rempli le waiter d'une autre guilde : {waiters:?}"
     );
 }
@@ -715,6 +835,173 @@ async fn a_classic_ingestion_in_progress_is_not_duplicated_by_a_stream() {
     );
 }
 
+/// A live page has no end to download: it is left to the live relay, and no
+/// row is written for it.
+#[tokio::test]
+async fn a_live_page_is_never_streamed() {
+    let plan = Arc::new(OpenerPlan::new(TINY_PNG));
+    let (_dir, service, registry) = fixture(Arc::clone(&plan)).await;
+    for url in [
+        "https://www.twitch.tv/some_streamer",
+        "https://www.tiktok.com/@some.user/live",
+    ] {
+        let started = registry.start(&service, url, &guild(), test_now()).await;
+        assert!(started.is_err(), "{url}");
+    }
+    assert_eq!(plan.opens.load(Ordering::SeqCst), 0);
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM media_assets")
+        .fetch_one(service.db().pool())
+        .await
+        .unwrap();
+    assert_eq!(rows, 0);
+}
+
+/// A source without windows has one output: stopping it stops the source.
+#[tokio::test]
+async fn a_source_without_windows_has_one_output_and_no_title() {
+    let dir = TempDir::new().unwrap();
+    let aborted = Arc::new(AtomicBool::new(false));
+    let source = FakeSource::new(aborted.clone(), dir.path().join("spool"));
+    assert!(source.window(1).await.is_err());
+    assert!(!aborted.load(Ordering::SeqCst));
+    source.stop_output();
+    assert!(aborted.load(Ordering::SeqCst));
+
+    let opener = FakeOpener {
+        plan: Arc::new(OpenerPlan::new(TINY_PNG)),
+    };
+    let link = MediaSource::from_raw("https://example.test/a.mp4").expect("source");
+    assert_eq!(opener.title(&MediaConfig::default(), &link).await, None);
+}
+
+/// The address of a page only `yt-dlp` reads ends with a number, which is not a
+/// title; the one of a file ends with its name.
+#[tokio::test]
+async fn the_address_of_a_page_is_not_its_title() {
+    let config = MediaConfig::default();
+    let opener = NormalizingOpener::new(Arc::new(FfmpegProcesses::default()));
+    for (url, expected) in [
+        ("https://vimeo.com/76979871", None),
+        ("http://127.0.0.1/my-clip.mp4", Some("my clip")),
+    ] {
+        let source = MediaSource::from_raw(url).expect("source");
+        let title = opener.title(&config, &source).await;
+        assert_eq!(title.as_deref(), expected, "{url}");
+    }
+}
+
+/// The row tells the overlay which player to build while the stream plays: an
+/// audio link must not be announced as a video, whatever the row held before.
+#[tokio::test]
+async fn the_stream_decides_the_kind_and_type_of_its_row() {
+    for (content_type, kind) in [
+        ("audio/mpeg", lc_domain::MediaKind::Audio),
+        ("video/mp4", lc_domain::MediaKind::Video),
+    ] {
+        let mut plan = OpenerPlan::new(TINY_PNG);
+        plan.content_type = content_type;
+        let (_dir, service, registry) = fixture(Arc::new(plan)).await;
+        let url = "https://example.test/progressive-kind";
+        let source = MediaSource::from_raw(url).expect("source");
+        let ttl = assets::cache_ttl(service.config());
+        assets::begin_processing(service.db(), &source, test_now(), ttl)
+            .await
+            .expect("old row");
+        sqlx::query(
+            "UPDATE media_assets SET kind = 'IMAGE', mime = 'image/png', status = 'FAILED'",
+        )
+        .execute(service.db().pool())
+        .await
+        .unwrap();
+
+        let started = registry
+            .start(&service, url, &guild(), test_now())
+            .await
+            .expect("stream");
+        let ProgressiveStart::Streaming { asset, .. } = started else {
+            panic!("a stream was expected");
+        };
+        assert_eq!(asset.kind, kind);
+        assert_eq!(asset.mime, content_type);
+        let taken = registry.take(&asset.id).await.expect("entry");
+        assert_eq!(taken.kind, kind);
+    }
+}
+
+/// Opening can take minutes: another ingestion may own the row meanwhile.
+async fn row_changed_during_open(
+    status: &str,
+    has_file: bool,
+) -> (
+    Result<ProgressiveStart, MediaServiceError>,
+    String,
+    bool,
+    usize,
+) {
+    let gate = Arc::new(Semaphore::new(0));
+    let plan = Arc::new(OpenerPlan::new(TINY_PNG).with_gate(gate.clone()));
+    let (dir, service, registry) = fixture(plan.clone()).await;
+    let file = dir.path().join("kept.mp4");
+    if has_file {
+        std::fs::write(&file, b"kept").unwrap();
+    }
+    let url = "https://example.test/progressive-slow-open.mp4";
+    let source = MediaSource::from_raw(url).expect("source");
+    let guild = guild();
+    let change = async {
+        while plan.opens() < 1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let ttl = assets::cache_ttl(service.config());
+        assets::begin_processing(service.db(), &source, test_now(), ttl)
+            .await
+            .expect("row of the other ingestion");
+        sqlx::query("UPDATE media_assets SET status = ?, storage_path = ?")
+            .bind(status)
+            .bind(file.to_string_lossy().into_owned())
+            .execute(service.db().pool())
+            .await
+            .unwrap();
+        gate.add_permits(1);
+    };
+    let (started, ()) = tokio::join!(registry.start(&service, url, &guild, test_now()), change);
+    let row: String = sqlx::query_scalar("SELECT status FROM media_assets")
+        .fetch_one(service.db().pool())
+        .await
+        .unwrap();
+    let aborted = plan.aborted_flags()[0].load(Ordering::SeqCst);
+    let entries = registry.len().await;
+    (started, row, aborted, entries)
+}
+
+#[tokio::test]
+async fn a_row_made_ready_during_a_slow_open_is_kept() {
+    let (started, row, aborted, entries) = row_changed_during_open("READY", true).await;
+    assert!(matches!(started, Ok(ProgressiveStart::Cached(_))));
+    assert_eq!(row, "READY", "a ready asset went back to processing");
+    assert!(aborted, "the useless stream kept running");
+    assert_eq!(entries, 0);
+}
+
+/// A row whose file is gone cannot be played: the stream replaces it.
+#[tokio::test]
+async fn a_ready_row_without_its_file_does_not_stop_the_stream() {
+    let (started, row, aborted, entries) = row_changed_during_open("READY", false).await;
+    assert!(matches!(started, Ok(ProgressiveStart::Streaming { .. })));
+    assert_eq!(row, "PROCESSING");
+    assert!(!aborted, "the only playable copy was stopped");
+    assert_eq!(entries, 1);
+}
+
+#[tokio::test]
+async fn a_row_taken_by_another_ingestion_during_a_slow_open_is_refused() {
+    let (started, row, aborted, entries) = row_changed_during_open("PROCESSING", true).await;
+    assert!(started.is_err());
+    assert_eq!(row, "PROCESSING");
+    assert!(aborted, "the duplicate stream kept running");
+    assert_eq!(entries, 0);
+}
+
 /// B7 : au premier `start`, les spools `progressive-*` d'un processus précédent
 /// sont supprimés ; les autres fichiers du dossier restent.
 #[tokio::test]
@@ -730,8 +1017,15 @@ async fn stale_progressive_spools_are_removed_on_the_first_start() {
     let stale = spool_dir.join("progressive-0.mp4");
     let keep = spool_dir.join("keep.txt");
     let directory = spool_dir.join("progressive-directory");
+    let work = spool_dir.join("acquire-3-main-work");
+    let other_work = spool_dir.join("other-work");
+    tokio::fs::create_dir(&other_work).await.unwrap();
     tokio::fs::write(&stale, b"residu").await.unwrap();
     tokio::fs::write(&keep, b"garde").await.unwrap();
+    tokio::fs::create_dir(&work).await.unwrap();
+    tokio::fs::write(work.join("cookies.txt"), b"secret")
+        .await
+        .unwrap();
     tokio::fs::create_dir(&directory).await.unwrap();
 
     registry
@@ -747,6 +1041,8 @@ async fn stale_progressive_spools_are_removed_on_the_first_start() {
     assert!(!stale.exists(), "le spool résiduel doit être supprimé");
     assert!(keep.exists(), "un fichier étranger doit survivre");
     assert!(directory.exists(), "un dossier ne doit pas être touché");
+    assert!(!work.exists(), "a yt-dlp directory holds cookies");
+    assert!(other_work.exists(), "a foreign directory must stay");
 }
 
 /// B7 bis : les spools du nouveau pipeline (`acquire-*`, `normalized-*`) et le

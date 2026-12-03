@@ -699,3 +699,53 @@ mod loudness_live {
         }
     }
 }
+
+/// The header of a media still being downloaded is untrusted.
+mod declared_duration {
+    use std::io::Cursor;
+
+    use lc_media::declared_duration::declares_duration;
+    use proptest::prelude::*;
+
+    const MP4: Option<&str> = Some("mov,mp4,m4a,3gp,3g2,mj2");
+
+    fn boxed(kind: [u8; 4], content: &[u8]) -> Vec<u8> {
+        let size = u32::try_from(content.len() + 8).expect("small box");
+        [&size.to_be_bytes()[..], &kind, content].concat()
+    }
+
+    proptest! {
+        #[test]
+        fn any_header_is_read_without_a_panic(
+            bytes in proptest::collection::vec(any::<u8>(), 0..4096),
+            id3 in any::<bool>(),
+        ) {
+            let prefix: &[u8] = if id3 { b"ID3" } else { b"" };
+            let file = [prefix, &bytes].concat();
+            let received = file.len() as u64;
+            for format in [MP4, Some("mp3"), Some("ogg"), None] {
+                let _ = declares_duration(format, &mut Cursor::new(&file), received);
+            }
+        }
+
+        /// Nothing after the first fragment, and no cut, makes a fragmented MP4
+        /// without an index look like a whole one.
+        #[test]
+        fn a_fragmented_mp4_never_states_its_duration(
+            before in proptest::collection::vec(any::<u8>(), 0..64),
+            after in proptest::collection::vec(any::<u8>(), 0..256),
+            cut in 0_usize..512,
+        ) {
+            let moov = [boxed(*b"mvhd", &before), boxed(*b"mvex", b"")].concat();
+            let mut file = [
+                boxed(*b"ftyp", &before),
+                boxed(*b"moov", &moov),
+                boxed(*b"moof", b""),
+                after,
+            ]
+            .concat();
+            file.truncate(cut);
+            prop_assert!(!declares_duration(MP4, &mut Cursor::new(&file), u64::MAX));
+        }
+    }
+}

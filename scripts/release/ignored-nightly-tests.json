@@ -56,6 +56,36 @@
                       "category":  "local"
                   },
                   {
+                      "file":  "apps/lc-server/src/media/normalizing_tests.rs",
+                      "function":  "a_long_enough_start_is_probed_at_once",
+                      "filter":  "media::normalizing_tests::a_long_enough_start_is_probed_at_once",
+                      "category":  "local"
+                  },
+                  {
+                      "file":  "apps/lc-server/src/media/normalizing_tests.rs",
+                      "function":  "a_real_encode_stops_when_asked",
+                      "filter":  "media::normalizing_tests::a_real_encode_stops_when_asked",
+                      "category":  "local"
+                  },
+                  {
+                      "file":  "apps/lc-server/src/media/normalizing_tests.rs",
+                      "function":  "a_real_meter_stops_when_asked",
+                      "filter":  "media::normalizing_tests::a_real_meter_stops_when_asked",
+                      "category":  "local"
+                  },
+                  {
+                      "file":  "apps/lc-server/src/media/normalizing_tests.rs",
+                      "function":  "the_length_of_a_download_cut_short_is_unknown",
+                      "filter":  "media::normalizing_tests::the_length_of_a_download_cut_short_is_unknown",
+                      "category":  "local"
+                  },
+                  {
+                      "file":  "apps/lc-server/src/media/service.rs",
+                      "function":  "a_finalized_sound_keeps_its_link_and_its_cover",
+                      "filter":  "media::service::tests::a_finalized_sound_keeps_its_link_and_its_cover",
+                      "category":  "local"
+                  },
+                  {
                       "file":  "apps/lc-server/src/media/thumbnails.rs",
                       "function":  "le_rattrapage_donne_une_image_a_une_video_televersee",
                       "filter":  "media::thumbnails::tests::le_rattrapage_donne_une_image_a_une_video_televersee",
@@ -105,6 +135,12 @@
                   },
                   {
                       "file":  "crates/lc-media/src/loudness_live.rs",
+                      "function":  "a_stopped_meter_ends_as_failed",
+                      "filter":  "loudness_live::tests::a_stopped_meter_ends_as_failed",
+                      "category":  "local"
+                  },
+                  {
+                      "file":  "crates/lc-media/src/loudness_live.rs",
                       "function":  "an_aborted_input_is_never_complete",
                       "filter":  "loudness_live::tests::an_aborted_input_is_never_complete",
                       "category":  "local"
@@ -113,6 +149,24 @@
                       "file":  "crates/lc-media/src/loudness_live.rs",
                       "function":  "measures_a_generated_tone_while_it_is_written",
                       "filter":  "loudness_live::tests::measures_a_generated_tone_while_it_is_written",
+                      "category":  "local"
+                  },
+                  {
+                      "file":  "crates/lc-media/src/fragmented.rs",
+                      "function":  "a_source_aborted_after_its_end_does_not_complete_the_output",
+                      "filter":  "fragmented::tests::a_source_aborted_after_its_end_does_not_complete_the_output",
+                      "category":  "local"
+                  },
+                  {
+                      "file":  "crates/lc-media/src/fragmented.rs",
+                      "function":  "a_short_sound_is_whole_and_playable",
+                      "filter":  "fragmented::tests::a_short_sound_is_whole_and_playable",
+                      "category":  "local"
+                  },
+                  {
+                      "file":  "crates/lc-media/src/fragmented.rs",
+                      "function":  "a_stopped_output_ends_as_failed",
+                      "filter":  "fragmented::tests::a_stopped_output_ends_as_failed",
                       "category":  "local"
                   },
                   {

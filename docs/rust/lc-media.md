@@ -317,6 +317,15 @@ fait écrire par ffmpeg une sortie fragmentée lisible avant la fin
 niveau estimé. `ProgressiveHead` (`progressive_head.rs`) porte les métadonnées
 lues à l'ouverture (content-type, taille annoncée, durée, dimensions).
 
+Chaque processus `yt-dlp` travaille dans son propre dossier
+`acquire-*-work` (fragments, cookies), supprimé à la fin de sa supervision et au
+démarrage suivant. `declared_duration.rs` dit si l'en-tête d'un fichier encore
+incomplet donne la durée du média entier : seule cette durée, ou celle de la
+plateforme, est publiée. Une sortie n'est complète que si sa source l'est et si
+ffmpeg a réussi : une source coupée après ses derniers octets donne une sortie
+en échec. La pochette intégrée d'un son est extraite à la finalisation
+(`embedded_cover`).
+
 Mesures de référence (2026-11-30, serveur local + Brave, URLs
 `test-videos.co.uk` sans cache, première image = `loadeddata`) : un ajout board
 déclenché pendant l'ingestion affiche sa première image en **354 ms** (5 Mo) et

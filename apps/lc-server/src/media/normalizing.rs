@@ -12,19 +12,22 @@
 //! acquisition files: the caller then falls back to the full ingestion.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use lc_domain::MediaKind;
 use lc_media::acquire::{start_acquisition as start_acquire, AcquirePlan, Acquired};
 use lc_media::config::{MediaConfig, VideoEncoder};
+use lc_media::declared_duration::declares_duration;
 use lc_media::error::{MediaError, MediaErrorCode, MediaResult};
 use lc_media::fragmented::{
     plan_video_treatment, window_video_treatment, FragmentedJob, FragmentedOutput, InputFeed,
     OutputInputs, VideoTreatment,
 };
 use lc_media::growing::{growing_file, GrowingFile, GrowingWriter};
+use lc_media::ingest::enforce_video_duration_limit;
 use lc_media::loudness_live::{
     decide_gain, GainDecision, GainPolicy, LoudnessMeter, LoudnessProgress,
 };
@@ -194,14 +197,14 @@ impl MediaProcesses for FfmpegProcesses {
         file: &GrowingFile,
     ) -> MediaResult<ProbeInfo> {
         wait_for_bytes_or_end(file, PROBE_HEAD_BYTES).await;
-        let first = probe(&config.tools.ffprobe, file.path(), config.download.timeout).await;
+        let first = probe_received(config, file).await;
         if first.is_ok() || file.is_finished() {
             return first;
         }
         // An MP4 whose index sits at the end cannot be probed from its head:
         // waiting for more bytes lets the retry decide, or fail as wanted.
         wait_for_bytes_or_end(file, PROBE_RETRY_BYTES).await;
-        probe(&config.tools.ffprobe, file.path(), config.download.timeout).await
+        probe_received(config, file).await
     }
 
     fn spawn_fragmented(
@@ -225,8 +228,9 @@ impl MediaProcesses for FfmpegProcesses {
 ///
 /// Every other process is delegated unchanged. An encode whose treatment is
 /// [`VideoTreatment::Encode`] with [`NVENC_ENCODER`] takes a permit before the
-/// process starts; the permit is held by the returned [`LiveOutput`] and
-/// released when it is dropped. Copy and audio-only outputs take none.
+/// process starts; it comes back when the encode ends or when the returned
+/// [`LiveOutput`] is dropped, whichever comes first: a finished output is read
+/// for the whole playback. Copy and audio-only outputs take none.
 pub struct PermitProcesses {
     /// Processes that really run.
     inner: Arc<dyn MediaProcesses>,
@@ -275,11 +279,7 @@ impl MediaProcesses for PermitProcesses {
         job: FragmentedJob,
         out: GrowingWriter,
     ) -> MediaResult<Box<dyn LiveOutput>> {
-        let needs_nvenc = matches!(
-            &job.video,
-            VideoTreatment::Encode { encoder, .. } if encoder == NVENC_ENCODER
-        );
-        if !needs_nvenc {
+        if !is_nvenc_encode(&job.video) {
             return self.inner.spawn_fragmented(config, job, out);
         }
         let permit = self
@@ -287,10 +287,17 @@ impl MediaProcesses for PermitProcesses {
             .clone()
             .try_acquire_owned()
             .map_err(|_| unsupported("trop d'encodages NVENC simultanés"))?;
+        let output = out.file();
         let live = self.inner.spawn_fragmented(config, job, out)?;
+        let permit = Arc::new(Mutex::new(Some(permit)));
+        let ended = Arc::clone(&permit);
+        tokio::spawn(async move {
+            let _ended = output.wait_finished().await;
+            release_permit(&ended);
+        });
         Ok(Box::new(PermitOutput {
             inner: live,
-            _permit: permit,
+            permit,
         }))
     }
 
@@ -303,12 +310,29 @@ impl MediaProcesses for PermitProcesses {
     }
 }
 
+/// NVENC permit of an encode, taken out once when it is released.
+type SharedPermit = Arc<Mutex<Option<OwnedSemaphorePermit>>>;
+
+/// Gives an NVENC permit back; does nothing the second time.
+fn release_permit(permit: &SharedPermit) {
+    let _released = permit
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+}
+
 /// A normalized output holding the NVENC permit of its encode.
 struct PermitOutput {
     /// The output that really runs.
     inner: Box<dyn LiveOutput>,
-    /// Released when this output is dropped.
-    _permit: OwnedSemaphorePermit,
+    /// Released at the end of the encode, at the latest with this output.
+    permit: SharedPermit,
+}
+
+impl Drop for PermitOutput {
+    fn drop(&mut self) {
+        release_permit(&self.permit);
+    }
 }
 
 #[async_trait]
@@ -322,8 +346,43 @@ impl LiveOutput for PermitOutput {
     }
 }
 
+/// Probes what was received of `file`.
+///
+/// A duration is only kept from a file that was whole, or that states it in its
+/// header: `ffprobe` gives the length of the received part of the others.
+async fn probe_received(config: &MediaConfig, file: &GrowingFile) -> MediaResult<ProbeInfo> {
+    let whole = is_whole(file);
+    let received = file.received();
+    let mut probed = probe(&config.tools.ffprobe, file.path(), config.download.timeout).await?;
+    if !whole && !header_declares_duration(file.path(), &probed, received).await {
+        probed.duration_sec = None;
+    }
+    Ok(probed)
+}
+
+/// Whether the download of `file` reached its end.
+pub(super) fn is_whole(file: &GrowingFile) -> bool {
+    file.is_finished() && file.failure().is_none()
+}
+
+/// See [`declares_duration`]; an unreadable file states nothing.
+pub(super) async fn header_declares_duration(
+    path: &Path,
+    probed: &ProbeInfo,
+    received: u64,
+) -> bool {
+    let path = path.to_path_buf();
+    let format_name = probed.format_name.clone();
+    tokio::task::spawn_blocking(move || {
+        std::fs::File::open(path)
+            .is_ok_and(|mut file| declares_duration(format_name.as_deref(), &mut file, received))
+    })
+    .await
+    .unwrap_or(false)
+}
+
 /// Waits for `bytes` bytes, or for the file to end, whichever comes first.
-async fn wait_for_bytes_or_end(file: &GrowingFile, bytes: u64) {
+pub(super) async fn wait_for_bytes_or_end(file: &GrowingFile, bytes: u64) {
     if file.received() >= bytes {
         return;
     }
@@ -345,6 +404,44 @@ struct Shared {
     probed: ProbeInfo,
     outcome: NormalizedOutcome,
     spool_dir: PathBuf,
+    /// The first generation was aborted: the acquisition goes with the last
+    /// output that may still read it.
+    retired: AtomicBool,
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        if self.retired.load(Ordering::Acquire) {
+            abort_acquisition(&self.acquired);
+        }
+    }
+}
+
+/// Aborts an output of a [`NormalizingSource::window`] that never opened.
+struct OutputGuard {
+    /// Output spool, until the window owns it.
+    output: Option<GrowingFile>,
+    /// Running fragmented output, once spawned.
+    live: Option<Arc<dyn LiveOutput>>,
+}
+
+impl OutputGuard {
+    /// Leaves the output to the window that now owns it.
+    fn disarm(&mut self) {
+        self.output = None;
+        self.live = None;
+    }
+}
+
+impl Drop for OutputGuard {
+    fn drop(&mut self) {
+        if let Some(live) = &self.live {
+            live.abort();
+        }
+        if let Some(output) = &self.output {
+            output.abort();
+        }
+    }
 }
 
 /// A progressive source that plays a normalized output while it is written.
@@ -455,8 +552,9 @@ impl NormalizingSource {
         // needs one, and lets a CPU refusal or a probe error abort at once.
         let (probed, treatment, decision) = async {
             let probe = async {
-                let probed = processes.probe_growing(config, &acquired.main).await?;
-                let _sent = track_sec_tx.send(probed.duration_sec.or(track_sec_hint));
+                let mut probed = processes.probe_growing(config, &acquired.main).await?;
+                probed.duration_sec = probed.duration_sec.or(track_sec_hint);
+                let _sent = track_sec_tx.send(probed.duration_sec);
                 let planned = plan_video_treatment(&probed, config, false);
                 let treatment = if matches!(planned, VideoTreatment::Encode { .. }) {
                     plan_video_treatment(&probed, config, processes.nvenc_available(config).await)
@@ -493,6 +591,26 @@ impl NormalizingSource {
                         biased;
                         result = &mut probe => {
                             let (value, planned) = result?;
+                            // Nothing else watches the download of a silent
+                            // video.
+                            if let Some(error) =
+                                acquisition_failure(&acquired.main, acquired.audio.as_ref())
+                            {
+                                return Err(error);
+                            }
+                            // The play is as long as the media: an unknown
+                            // length would end it at a guess.
+                            if value.duration_cs().is_none() {
+                                return Err(unsupported(
+                                    "durée inconnue avant la fin du téléchargement",
+                                ));
+                            }
+                            let kind = if planned == VideoTreatment::NoVideo {
+                                MediaKind::Audio
+                            } else {
+                                MediaKind::Video
+                            };
+                            enforce_video_duration_limit(config, Some(kind), Some(&value))?;
                             if is_cpu_encode(&planned) {
                                 return Err(unsupported(
                                     "l'encodage vidéo processeur ne peut pas suivre la lecture en direct",
@@ -612,9 +730,7 @@ impl NormalizingSource {
         let head = ProgressiveHead {
             content_type: if no_video { AUDIO_MIME } else { VIDEO_MIME }.to_string(),
             total_bytes: None,
-            duration_cs: probed
-                .duration_cs()
-                .or_else(|| hint_duration_cs(track_sec_hint)),
+            duration_cs: probed.duration_cs(),
             width: probed.width.map(i64::from),
             height: probed.height.map(i64::from),
         };
@@ -630,6 +746,7 @@ impl NormalizingSource {
                 probed,
                 outcome,
                 spool_dir: spool_dir.to_path_buf(),
+                retired: AtomicBool::new(false),
             }),
             output,
             live,
@@ -675,22 +792,19 @@ impl NormalizingSource {
             video: video.clone(),
             level: shared.level.clone(),
         };
-        let live: Arc<dyn LiveOutput> =
-            match shared
-                .processes
-                .spawn_fragmented(&shared.config, job, writer)
-            {
-                Ok(live) => Arc::from(live),
-                Err(error) => {
-                    output.abort();
-                    return Err(error);
-                }
-            };
-        if let Err(error) = live.first_fragment().await {
-            live.abort();
-            output.abort();
-            return Err(error);
-        }
+        // Any error or cancellation from here removes the output.
+        let mut guard = OutputGuard {
+            output: Some(output.clone()),
+            live: None,
+        };
+        let live: Arc<dyn LiveOutput> = Arc::from(shared.processes.spawn_fragmented(
+            &shared.config,
+            job,
+            writer,
+        )?);
+        guard.live = Some(Arc::clone(&live));
+        live.first_fragment().await?;
+        guard.disarm();
         tracing::info!(
             start_cs,
             elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
@@ -758,7 +872,12 @@ impl ProgressiveSource for NormalizingSource {
             if let Some(meter) = &self.shared.meter {
                 meter.abort();
             }
-            abort_acquisition(&self.shared.acquired);
+            // A running window still reads the acquisition: it is then removed
+            // with the last of them (see `Drop for Shared`).
+            self.shared.retired.store(true, Ordering::Release);
+            if Arc::strong_count(&self.shared) == 1 {
+                abort_acquisition(&self.shared.acquired);
+            }
         }
     }
 
@@ -851,7 +970,7 @@ fn acquisition_failure(main: &GrowingFile, audio: Option<&GrowingFile>) -> Optio
 
 /// Input feed of a growing file: a file once complete, a pipe otherwise.
 fn feed(file: &GrowingFile) -> InputFeed {
-    if file.is_finished() && file.failure().is_none() {
+    if is_whole(file) {
         InputFeed::File(file.path().to_path_buf())
     } else {
         InputFeed::Stdin(file.clone())
@@ -890,7 +1009,7 @@ fn is_cpu_encode(treatment: &VideoTreatment) -> bool {
 }
 
 /// Whether the treatment is an NVENC encode (the one bounded by a permit).
-fn is_nvenc_encode(treatment: &VideoTreatment) -> bool {
+pub(crate) fn is_nvenc_encode(treatment: &VideoTreatment) -> bool {
     matches!(
         treatment,
         VideoTreatment::Encode { encoder, .. } if encoder == NVENC_ENCODER
@@ -957,19 +1076,12 @@ fn treatment_name(treatment: &VideoTreatment) -> &'static str {
     }
 }
 
-/// Gain of a level, for the opening log.
-fn level_gain_db(level: &AudioLevel) -> f64 {
+/// Gain of a level, for the logs.
+pub(super) fn level_gain_db(level: &AudioLevel) -> f64 {
     match level {
         AudioLevel::Keep | AudioLevel::Loudnorm(_) => 0.0,
         AudioLevel::Gain { gain_db, .. } => *gain_db,
     }
-}
-
-/// Centiseconds of a resolver duration hint.
-fn hint_duration_cs(track_sec: Option<f64>) -> Option<i64> {
-    track_sec
-        .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
-        .map(|seconds| (seconds * 100.0).round().max(1.0) as i64)
 }
 
 /// Error of a source that cannot be played normalized live.

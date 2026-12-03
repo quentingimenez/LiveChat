@@ -2715,6 +2715,16 @@ fn signed_play_requests_a_progressive_window_with_start_cs() {
     assert!(media.url.contains("&startCs=1234"), "{}", media.url);
     assert!(!media.url.contains("#t="), "{}", media.url);
     assert!(!media.url.contains("startOffsetSec"), "{}", media.url);
+
+    // The start of the stream is the stream itself, not a window of it.
+    let mut whole = payload;
+    if let Some(media) = whole.media.as_mut() {
+        media.progressive_start_cs = Some(0);
+    }
+    let signed = hub::signed_play_payload(&whole, "client-1", &config, now_sec).expect("signed");
+    let url = signed.media.expect("media").url;
+    assert!(!url.contains("startCs"), "{url}");
+    assert!(!url.contains("startOffsetSec"), "{url}");
 }
 
 #[test]

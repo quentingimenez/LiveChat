@@ -36,11 +36,14 @@ use tower::ServiceExt as _;
 use crate::app::AppState;
 use crate::config::Config;
 use crate::media::normalizing::NormalizedOutcome;
-use crate::media::progressive::{FinalizeInputs, ProgressiveSource};
+use crate::media::progressive::{FinalizeInputs, ProgressiveSource, WaitingItem};
 use crate::shutdown::Shutdown;
 
 use super::auth;
-use super::media::{parse_progressive_range, ProgressiveRange};
+use super::media::{
+    known_duration_cs, parse_progressive_range, read_ready_window_stderr, start_cs_is_past_end,
+    ProgressiveRange,
+};
 use super::media_ingestion::{finalize_route, FinalizeRoute};
 
 /// Secret HMAC fixe des tests (jamais utilisé en production).
@@ -1025,6 +1028,153 @@ async fn unparsable_start_cs_is_a_bad_request() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body_json(&body)["error"], "media_bad_position");
     assert!(calls.lock().expect("appels window").is_empty());
+}
+
+/// The title of a link is found while it plays: untitled cards take it, a typed
+/// title is never replaced.
+#[tokio::test]
+async fn the_title_found_during_playback_reaches_untitled_items_only() {
+    let dir = TempDir::new().expect("répertoire temporaire");
+    let (_app, db, state) = harness(dir.path()).await;
+    let asset = insert_processing_asset(&db).await;
+    let (source, _calls, _drops) = WindowedSource::new(Some(1_000), false);
+    install_window_stream(&state, &asset, source).await;
+    let mut ids = Vec::new();
+    for (guild_id, title) in [(guild(), None), (other_guild(), Some("Typed"))] {
+        let item = lc_domain::MediaBoardItem {
+            id: lc_domain::MediaBoardItemId::new_v4(),
+            guild_id: guild_id.clone(),
+            media_asset_id: asset.id,
+            title: title.map(str::to_owned),
+            message: None,
+            created_by_discord_user_id: None,
+            created_by_name: None,
+            created_at: fixed_now(),
+            artwork_asset_id: None,
+            artwork_on_overlay: false,
+            display_duration_sec: None,
+            display_scale_percent: None,
+            start_offset_cs: None,
+        };
+        db.media_board().create(&item).await.expect("item");
+        assert!(
+            state
+                .progressive
+                .register_waiter(
+                    &asset.id,
+                    &guild_id,
+                    Some(WaitingItem {
+                        id: item.id,
+                        created: true,
+                    }),
+                )
+                .await
+        );
+        ids.push(item.id);
+    }
+
+    super::media_ingestion::apply_progressive_title(&state, &db, asset.id, "Found").await;
+
+    let mut titles = Vec::new();
+    for id in ids {
+        let item = db.media_board().get(id).await.expect("read").expect("item");
+        titles.push(item.title);
+    }
+    assert_eq!(titles, [Some("Found".to_owned()), Some("Typed".to_owned())]);
+    let row = db.media_assets().get(asset.id).await.expect("read");
+    assert_eq!(row.expect("asset").source_title.as_deref(), Some("Found"));
+}
+
+#[tokio::test]
+async fn the_length_of_a_media_is_the_first_known_one() {
+    let dir = TempDir::new().expect("temp dir");
+    let (_app, db, _state) = harness(dir.path()).await;
+    let mut asset = insert_processing_asset(&db).await;
+    for (duration_cs, duration_sec, expected) in [
+        (Some(250), Some(9), Some(250)),
+        (Some(0), Some(9), Some(900)),
+        (Some(-1), Some(9), Some(900)),
+        (None, Some(1), Some(100)),
+        (Some(1), None, Some(1)),
+        (None, Some(0), None),
+        (None, Some(-1), None),
+        (None, Some(i64::MAX), None),
+        (None, None, None),
+    ] {
+        asset.duration_cs = duration_cs;
+        asset.duration_sec = duration_sec;
+        assert_eq!(known_duration_cs(&asset), expected, "{duration_cs:?}");
+    }
+    assert!(start_cs_is_past_end(10, Some(10)));
+    assert!(!start_cs_is_past_end(9, Some(10)));
+    assert!(!start_cs_is_past_end(9, None));
+    // A length of zero says nothing.
+    assert!(!start_cs_is_past_end(9, Some(0)));
+}
+
+/// The log of a failed window keeps its end, where ffmpeg says what went wrong.
+#[tokio::test]
+async fn the_end_of_the_log_of_a_window_is_kept() {
+    for (length, kept) in [(10, 10), (4_096, 4_096), (4_097, 4_096), (9_000, 4_096)] {
+        let log: Vec<u8> = (0..length).map(|index| b'a' + (index % 23) as u8).collect();
+        let tail = read_ready_window_stderr(&log[..]).await;
+        assert_eq!(tail.as_bytes(), &log[length - kept..], "{length} bytes");
+    }
+}
+
+/// A stream outlives the end of its ingestion (readers may still be on it), but
+/// a new request of a `READY` asset must get the final file, which can seek.
+#[tokio::test]
+async fn a_ready_asset_is_served_from_its_file_while_its_stream_lives() {
+    let dir = TempDir::new().expect("répertoire temporaire");
+    let (app, db, state) = harness(dir.path()).await;
+    let client = insert_client(&db, &guild()).await;
+    let file = dir.path().join("final.mp4");
+    std::fs::write(&file, b"final-bytes").expect("fichier final");
+    let asset = insert_ready_asset(&db, &file).await;
+    insert_playback_job(&db, &guild(), asset.id).await;
+    let (source, calls, _drops) = WindowedSource::new(Some(3_000), false);
+    install_window_stream(&state, &asset, source).await;
+    let uri = signed_uri(&asset, &client, fixed_now_secs() + 60);
+
+    let (status, headers, body) =
+        send(&app, get_request(&uri, Method::GET, Some("bytes=6-10"))).await;
+    assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(body, b"bytes");
+    assert_eq!(headers[header::ACCEPT_RANGES], "bytes");
+
+    // The start of a progressive play needs no new encode either.
+    let (status, _headers, body) = send(
+        &app,
+        get_request(&with_start_cs(&uri, 0), Method::GET, None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, b"final-bytes");
+    assert!(calls.lock().expect("calls").is_empty());
+}
+
+/// The row of a new link starts as `application/octet-stream`: the stream knows
+/// the real type.
+#[tokio::test]
+async fn a_stream_is_served_with_its_own_content_type() {
+    let dir = TempDir::new().expect("répertoire temporaire");
+    let (app, db, state) = harness(dir.path()).await;
+    let client = insert_client(&db, &guild()).await;
+    let asset = insert_processing_asset(&db).await;
+    sqlx::query("UPDATE media_assets SET mime = 'application/octet-stream' WHERE id = ?")
+        .bind(asset.id.to_canonical())
+        .execute(db.pool())
+        .await
+        .expect("type provisoire");
+    insert_playback_job(&db, &guild(), asset.id).await;
+    let (source, _calls, _drops) = WindowedSource::new(Some(1_000), false);
+    install_window_stream(&state, &asset, source).await;
+    let uri = signed_uri(&asset, &client, fixed_now_secs() + 60);
+
+    let (status, headers, _body) = send(&app, get_request(&uri, Method::GET, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CONTENT_TYPE], "video/mp4");
 }
 
 #[tokio::test]

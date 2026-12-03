@@ -8,14 +8,16 @@
 use std::process::Stdio;
 use std::time::Duration;
 
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::watch;
 
 use crate::config::{LoudnormTargets, MediaConfig};
 use crate::error::{MediaError, MediaErrorCode, MediaResult};
 use crate::growing::GrowingFile;
-use crate::transcode::{level_for, parse_loudness, AudioLevel, Loudness, SILENCE_LUFS};
+use crate::transcode::{
+    level_for, limiter_ceiling, parse_loudness, AudioLevel, Loudness, SILENCE_LUFS,
+};
 
 /// One parsed verbose `ebur128` frame line.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -61,6 +63,7 @@ pub fn parse_frame_line(line: &str) -> Option<FrameReading> {
     let sample_peak_dbfs = after_label(line, "SPK:").and_then(|rest| {
         rest.split_whitespace()
             .map_while(|word| word.parse::<f64>().ok())
+            .filter(|peak| peak.is_finite())
             .reduce(f64::max)
     });
     Some(FrameReading {
@@ -171,6 +174,11 @@ pub fn decide_gain(
             gain_db: gain_db.min(policy.max_estimated_boost_db),
             limit,
         },
+        // Only the measured part is at the target: the rest may be louder.
+        AudioLevel::Keep => AudioLevel::Gain {
+            gain_db: 0.0,
+            limit: limiter_ceiling(targets),
+        },
         other => other,
     };
     GainDecision::Estimated(level)
@@ -252,10 +260,7 @@ impl LoudnessMeter {
                 // A dropped meter closes the channel: stop in that case too.
                 _ = stopped.wait_for(|stop| *stop) => None,
             };
-            feeder.abort();
-            // A reader sees a clean end of file on an aborted or failed input:
-            // only an input that really finished makes the measurement whole.
-            let input_whole = input.is_finished() && input.wait_finished().await.is_ok();
+            let input_whole = end_of_input(feeder, &input).await.is_ok();
             progress_tx.send_modify(|state| match outcome {
                 Some(summary) if input_whole => {
                     state.complete = true;
@@ -282,11 +287,56 @@ impl LoudnessMeter {
 }
 
 /// Pipes the input into ffmpeg's stdin, then closes it.
-pub(crate) async fn feed(input: GrowingFile, mut stdin: tokio::process::ChildStdin) {
+///
+/// Fails when the input could not be read to its end: ffmpeg then sees a clean
+/// end of file and exits 0 on a truncated source.
+pub(crate) async fn feed(
+    input: GrowingFile,
+    mut stdin: tokio::process::ChildStdin,
+) -> MediaResult<()> {
     let mut reader = input.reader(0);
-    // A write error means ffmpeg is gone: the exit status reports it.
-    let _copied = tokio::io::copy(&mut reader, &mut stdin).await;
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        match reader.read(&mut buffer).await {
+            Ok(0) => break,
+            // A write error means ffmpeg is gone: the exit status reports it.
+            Ok(read) => {
+                if stdin.write_all(&buffer[..read]).await.is_err() {
+                    return Ok(());
+                }
+            }
+            // No await between this read and the end of the task: the result is
+            // recorded before ffmpeg can see its input closed and exit.
+            Err(error) => {
+                return Err(MediaError::new(
+                    MediaErrorCode::DownloadFailed,
+                    format!("source interrompue avant la fin : {error}"),
+                ));
+            }
+        }
+    }
     let _closed = stdin.shutdown().await;
+    Ok(())
+}
+
+/// Whether ffmpeg, which ended, was fed `input` to its end.
+///
+/// It sees a clean end of file on an aborted or failed input: only an input
+/// that was read whole makes its result whole. A [`feed`] task still running is
+/// stopped.
+pub(crate) async fn end_of_input(
+    feeder: tokio::task::JoinHandle<MediaResult<()>>,
+    input: &GrowingFile,
+) -> MediaResult<()> {
+    feeder.abort();
+    feeder.await.unwrap_or(Ok(()))?;
+    if !input.is_finished() {
+        return Err(MediaError::new(
+            MediaErrorCode::DownloadFailed,
+            "source interrompue avant la fin",
+        ));
+    }
+    input.wait_finished().await.map(|_| ())
 }
 
 /// Reads ffmpeg's log until it exits.
@@ -404,6 +454,44 @@ mod tests {
     }
 
     #[test]
+    fn a_label_starts_a_word() {
+        assert_eq!(after_label("[ebur128]t: 5", "t:"), Some(" 5"));
+        assert_eq!(after_label("start: 9 t: 5", "t:"), Some(" 5"));
+        assert_eq!(after_label("t: 5", "t:"), Some(" 5"));
+        assert_eq!(after_label("start: 9", "t:"), None);
+    }
+
+    #[test]
+    fn a_reading_without_a_number_is_ignored() {
+        for line in ["t: nan I: -20.0", "t: 5.0 I: nan", "t: inf I: -20.0"] {
+            assert_eq!(parse_frame_line(line), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn the_peak_is_the_loudest_readable_channel() {
+        for (peaks, expected) in [
+            ("SPK: -3.0 -1.5 dBFS", Some(-1.5)),
+            ("SPK: nan -4.0 dBFS", Some(-4.0)),
+            ("SPK: -inf nan dBFS", None),
+            ("", None),
+        ] {
+            let line = format!("t: 1 I: -20 LUFS {peaks}");
+            let reading = parse_frame_line(&line).expect("frame line");
+            assert_eq!(reading.sample_peak_dbfs, expected, "{peaks}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_summary_is_read_to_its_end() {
+        let log = format!("{LINE}\n[x] Summary:\n  I:  -18.7 LUFS\n{LINE}\n");
+        let (tx, rx) = watch::channel(progress(0.0, 0.0));
+        let summary = read_log(BufReader::new(log.as_bytes()), &tx).await;
+        assert_eq!(summary, log[LINE.len() + 1..]);
+        assert_eq!(rx.borrow().measured_sec, 12.3);
+    }
+
+    #[test]
     fn complete_measurement_is_exact() {
         let mut done = progress(60.0, -24.0);
         done.complete = true;
@@ -465,6 +553,49 @@ mod tests {
         assert_eq!(
             gain(decide(&progress(30.0, -2.0), 5.0, Some(600.0), false)),
             -16.0
+        );
+    }
+
+    #[tokio::test]
+    async fn only_an_input_read_to_its_end_is_whole() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fed = |result: MediaResult<()>| tokio::spawn(std::future::ready(result));
+        let cut = || MediaError::new(MediaErrorCode::DownloadFailed, "network cut");
+
+        // Still downloaded: neither the feeder nor the end is waited for.
+        let (writer, file) = crate::growing::growing_file(dir.path().join("a")).expect("spool");
+        let endless = tokio::spawn(std::future::pending());
+        let early = tokio::time::timeout(Duration::from_secs(10), end_of_input(endless, &file))
+            .await
+            .expect("a running input is not awaited")
+            .expect_err("stopped early");
+        assert!(early.to_string().contains("avant la fin"), "{early}");
+
+        writer.complete();
+        assert!(end_of_input(fed(Ok(())), &file).await.is_ok());
+        let unread = fed(Err(cut()));
+        while !unread.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        let failed = end_of_input(unread, &file).await.expect_err("not read");
+        assert!(failed.to_string().contains("network cut"), "{failed}");
+
+        let (writer, file) = crate::growing::growing_file(dir.path().join("b")).expect("spool");
+        writer.fail(cut());
+        let failed = end_of_input(fed(Ok(())), &file).await.expect_err("failed");
+        assert!(failed.to_string().contains("network cut"), "{failed}");
+    }
+
+    #[test]
+    fn an_estimate_at_the_target_still_limits_the_rest() {
+        // The measured part needs no gain, but the rest of the track is
+        // unknown: it must not play without a limiter.
+        assert_eq!(
+            decide(&progress(30.0, -18.0), 5.0, Some(600.0), false),
+            GainDecision::Estimated(AudioLevel::Gain {
+                gain_db: 0.0,
+                limit: 0.841,
+            })
         );
     }
 
@@ -689,6 +820,39 @@ mod tests {
         .await
         .expect("measurement ends");
         assert!(last.failed && !last.complete, "{last:?}");
+    }
+
+    /// Aborting or dropping a meter stops its ffmpeg, which would otherwise
+    /// wait for a source that never ends.
+    #[tokio::test]
+    #[ignore = "nécessite ffmpeg/ffprobe installés"]
+    async fn a_stopped_meter_ends_as_failed() {
+        let config = MediaConfig::default();
+        let dir = tempfile::tempdir().expect("tempdir");
+        for dropped in [false, true] {
+            let (_writer, file) =
+                crate::growing::growing_file(dir.path().join(format!("in-{dropped}")))
+                    .expect("spool");
+            let meter = LoudnessMeter::spawn(&config, file).expect("spawn");
+            let mut progress = meter.progress();
+            let running = if dropped {
+                drop(meter);
+                None
+            } else {
+                meter.abort();
+                Some(meter)
+            };
+            let ended = tokio::time::timeout(
+                Duration::from_secs(30),
+                progress.wait_for(|state| state.complete || state.failed),
+            )
+            .await
+            .expect("measurement ends")
+            .expect("published end")
+            .to_owned();
+            assert!(ended.failed && !ended.complete, "{ended:?}");
+            drop(running);
+        }
     }
 
     #[tokio::test]

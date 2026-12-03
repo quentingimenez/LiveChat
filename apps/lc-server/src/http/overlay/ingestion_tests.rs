@@ -34,7 +34,10 @@ use crate::app::AppState;
 use crate::config::Config;
 use crate::http::admin::hub::AdminHub;
 use crate::ingestions::{IngestionEntry, IngestionSource, IngestionStatus};
-use crate::media::progressive::{ProgressiveLimits, ProgressiveOpener, ProgressiveSource};
+use crate::media::assets;
+use crate::media::progressive::{
+    ProgressiveLimits, ProgressiveOpener, ProgressiveSource, ProgressiveWaiter, WaitingItem,
+};
 use crate::shutdown::Shutdown;
 
 use super::auth;
@@ -55,6 +58,22 @@ fn guild() -> GuildId {
 
 fn other_guild() -> GuildId {
     GuildId::parse(OTHER_GUILD).unwrap()
+}
+
+/// A card its add created, waiting for the end of a stream.
+fn waiting(item: &MediaBoardItem) -> Option<WaitingItem> {
+    Some(WaitingItem {
+        id: item.id,
+        created: true,
+    })
+}
+
+/// A card that was on the board before the add.
+fn older(item: &MediaBoardItem) -> Option<WaitingItem> {
+    Some(WaitingItem {
+        id: item.id,
+        created: false,
+    })
 }
 
 fn test_config(media_dir: &Path) -> Config {
@@ -378,6 +397,8 @@ struct ProgressivePlan {
     opens: AtomicUsize,
     finish_error: Option<String>,
     fail_open: bool,
+    /// Title of the link, found once the gate is open.
+    title: Option<(String, Arc<Semaphore>)>,
     /// Porte tenue par `finish()` : permet au test d'ordonner la fin du flux.
     finish_gate: Option<Arc<Semaphore>>,
     /// Vrai dès que la tâche de fin a appelé `finish()`.
@@ -391,6 +412,7 @@ impl ProgressivePlan {
             opens: AtomicUsize::new(0),
             finish_error: None,
             fail_open: false,
+            title: None,
             finish_gate: None,
             finish_started: AtomicBool::new(false),
             aborted: Mutex::new(Vec::new()),
@@ -413,6 +435,11 @@ impl ProgressivePlan {
 
     fn with_finish_gate(mut self, gate: Arc<Semaphore>) -> Self {
         self.finish_gate = Some(gate);
+        self
+    }
+
+    fn with_title(mut self, title: &str, gate: Arc<Semaphore>) -> Self {
+        self.title = Some((title.to_owned(), gate));
         self
     }
 
@@ -539,6 +566,12 @@ impl ProgressiveOpener for TestProgressiveOpener {
             plan: Arc::clone(&self.plan),
             aborted,
         }))
+    }
+
+    async fn title(&self, _config: &MediaConfig, _source: &MediaSource) -> Option<String> {
+        let (title, gate) = self.plan.title.as_ref()?;
+        let _permit = gate.acquire().await.ok()?;
+        Some(title.clone())
     }
 }
 
@@ -1554,6 +1587,12 @@ async fn progressive_finish_keeps_the_item_and_broadcasts_updated() {
         .unwrap()
         .expect("asset du flux");
     assert_eq!(asset.status, MediaStatus::Ready);
+    // The card outlives the cache delay: a board media is pinned, and the pin
+    // of the add could not apply to a row still `PROCESSING`.
+    assert_eq!(
+        asset.expires_at,
+        crate::media::assets::pinned_expiry(fixed_now())
+    );
     // B1 : le spool reste servi pendant le délai de drainage.
     assert!(
         harness
@@ -1564,6 +1603,683 @@ async fn progressive_finish_keeps_the_item_and_broadcasts_updated() {
         "le flux doit rester en drainage après la normalisation"
     );
     assert_eq!(plan.opens(), 1);
+}
+
+/// The title of the link is found while the stream plays, or after its end: the
+/// card takes it and is refreshed in both cases.
+#[tokio::test]
+async fn a_stream_without_a_typed_title_takes_the_title_of_its_link() {
+    for title_first in [true, false] {
+        let finish = Arc::new(Semaphore::new(0));
+        let title = Arc::new(Semaphore::new(0));
+        let plan = Arc::new(
+            ProgressivePlan::success()
+                .with_finish_gate(Arc::clone(&finish))
+                .with_title("Link title", Arc::clone(&title)),
+        );
+        let harness =
+            Harness::with_progressive_opener(Arc::new(TestProgressiveOpener { plan })).await;
+        let client = harness
+            .insert_client(OverlaySessionMode::Normal, TOKEN, &guild())
+            .await;
+        let url = "https://example.test/progressive-title.mp4";
+        let ingestion_id = add_board_link(&harness, TOKEN, url).await;
+        let entry = wait_ingestion(&harness.state, client.id.as_uuid(), &ingestion_id).await;
+        let item_id = MediaBoardItemId::parse(&entry.item_id.expect("board item")).unwrap();
+
+        // Added, then one refresh for the title and one for the ready media.
+        let (first, second) = if title_first {
+            (&title, &finish)
+        } else {
+            (&finish, &title)
+        };
+        wait_broadcasts(&harness.hub, 1).await;
+        first.add_permits(1);
+        wait_broadcasts(&harness.hub, 2).await;
+        let item = harness.db.media_board().get(item_id).await.unwrap();
+        assert_eq!(
+            item.expect("item").title.is_some(),
+            title_first,
+            "title first: {title_first}"
+        );
+        second.add_permits(1);
+        wait_broadcasts(&harness.hub, 3).await;
+
+        let item = harness.db.media_board().get(item_id).await.unwrap();
+        assert_eq!(item.expect("item").title.as_deref(), Some("Link title"));
+        let asset = asset_of_url(&harness, url).await;
+        assert_eq!(asset.source_title.as_deref(), Some("Link title"));
+        assert_eq!(asset.source_url, url);
+    }
+}
+
+/// A card that joined once the title was known takes it when the media is ready.
+#[tokio::test]
+async fn a_settled_card_takes_the_known_title_of_its_media() {
+    let harness = Harness::new().await;
+    let asset = harness.insert_asset(harness._media.path()).await;
+    let item = harness.insert_item(&asset).await;
+    sqlx::query("UPDATE media_board_items SET title = NULL")
+        .execute(harness.db.pool())
+        .await
+        .unwrap();
+    let service = crate::media::MediaService::for_state(&harness.state).unwrap();
+    let titled = MediaAsset {
+        source_title: Some("Known".to_owned()),
+        ..asset
+    };
+
+    let kept = super::media_ingestion::settle_ready_items(
+        &harness.state,
+        &service,
+        &titled,
+        vec![(guild(), waiting(&item))],
+    )
+    .await;
+
+    assert_eq!(kept, [(guild(), waiting(&item))]);
+    let item = harness.db.media_board().get(item.id).await.unwrap();
+    assert_eq!(item.expect("item").title.as_deref(), Some("Known"));
+}
+
+/// The size of a stream is only known at its end: a card that does not fit in
+/// the board is then removed, and its media is a plain cache entry.
+#[tokio::test]
+async fn a_finished_stream_over_the_board_quota_loses_its_card() {
+    let gate = Arc::new(Semaphore::new(0));
+    let plan = Arc::new(ProgressivePlan::success().with_finish_gate(Arc::clone(&gate)));
+    let harness = Harness::with_progressive_opener(Arc::new(TestProgressiveOpener {
+        plan: Arc::clone(&plan),
+    }))
+    .await;
+    let client = harness
+        .insert_client(OverlaySessionMode::Normal, TOKEN, &guild())
+        .await;
+    let full = harness.insert_asset(harness._media.path()).await;
+    let kept = harness.insert_item(&full).await;
+
+    let url = "https://example.test/progressive-quota.mp4";
+    let ingestion_id = add_board_link(&harness, TOKEN, url).await;
+    let entry = wait_ingestion(&harness.state, client.id.as_uuid(), &ingestion_id).await;
+    assert_eq!(entry.status, IngestionStatus::Ready, "{entry:?}");
+    let canonical = entry.item_id.expect("board item");
+    // The other card takes the whole board (64 MiB) while the stream plays.
+    wait_finish_started(&plan).await;
+    sqlx::query("UPDATE media_assets SET size_bytes = ? WHERE id = ?")
+        .bind(64_i64 * 1024 * 1024)
+        .bind(full.id.to_canonical())
+        .execute(harness.db.pool())
+        .await
+        .unwrap();
+    gate.add_permits(1);
+
+    let messages = wait_broadcasts(&harness.hub, 2).await;
+    assert!(
+        matches!(
+            &messages[1],
+            ServerMessage::BoardChanged(payload)
+                if payload.change == BoardChange::Deleted && payload.item_id == canonical
+        ),
+        "{messages:?}"
+    );
+    let item_id = MediaBoardItemId::parse(&canonical).unwrap();
+    let board = harness.db.media_board();
+    assert!(board.get(item_id).await.unwrap().is_none());
+    assert!(board.get(kept.id).await.unwrap().is_some());
+    let asset = asset_of_url(&harness, url).await;
+    assert_eq!(asset.status, MediaStatus::Ready);
+    assert!(asset.expires_at < fixed_now() + Duration::days(365));
+}
+
+/// Two adds of one link wait for the same card: a refused card is not
+/// announced as updated by the second one, and other guilds keep theirs.
+#[tokio::test]
+async fn a_card_over_quota_is_removed_once_and_other_guilds_keep_theirs() {
+    let harness = Harness::new().await;
+    let asset = harness.insert_asset(harness._media.path()).await;
+    let refused = harness.insert_item(&asset).await;
+    let other = MediaBoardItem {
+        id: MediaBoardItemId::new_v4(),
+        guild_id: other_guild(),
+        ..refused.clone()
+    };
+    harness.db.media_board().create(&other).await.unwrap();
+    sqlx::query("UPDATE media_assets SET size_bytes = ? WHERE id = ?")
+        .bind(2_i64 * 1024 * 1024)
+        .bind(asset.id.to_canonical())
+        .execute(harness.db.pool())
+        .await
+        .unwrap();
+    harness
+        .db
+        .guilds()
+        .set_board_quota_mb(&guild(), Some(1))
+        .await
+        .unwrap();
+    let service = crate::media::MediaService::for_state(&harness.state).unwrap();
+    let asset = harness
+        .db
+        .media_assets()
+        .get(asset.id)
+        .await
+        .unwrap()
+        .expect("asset");
+
+    super::media_ingestion::settle_ready_items(
+        &harness.state,
+        &service,
+        &asset,
+        vec![
+            (guild(), waiting(&refused)),
+            (guild(), older(&refused)),
+            (other_guild(), waiting(&other)),
+            (other_guild(), None),
+        ],
+    )
+    .await;
+
+    assert_eq!(
+        board_changes(&harness, &guild()),
+        [(BoardChange::Deleted, refused.id.to_canonical())]
+    );
+    assert_eq!(
+        board_changes(&harness, &other_guild()),
+        [(BoardChange::Updated, other.id.to_canonical())]
+    );
+}
+
+fn board_changes(harness: &Harness, guild_id: &GuildId) -> Vec<(BoardChange, String)> {
+    harness
+        .hub
+        .messages(guild_id)
+        .into_iter()
+        .map(|message| match message {
+            ServerMessage::BoardChanged(payload) => (payload.change, payload.item_id),
+            other => panic!("unexpected message: {other:?}"),
+        })
+        .collect()
+}
+
+async fn set_asset_size(harness: &Harness, asset: &MediaAsset, size_bytes: i64) {
+    sqlx::query("UPDATE media_assets SET size_bytes = ? WHERE id = ?")
+        .bind(size_bytes)
+        .bind(asset.id.to_canonical())
+        .execute(harness.db.pool())
+        .await
+        .unwrap();
+}
+
+/// The limit itself is allowed.
+#[tokio::test]
+async fn a_stream_that_fills_its_board_exactly_keeps_its_card() {
+    let harness = Harness::new().await;
+    let asset = harness.insert_asset(harness._media.path()).await;
+    let item = harness.insert_item(&asset).await;
+    set_asset_size(&harness, &asset, 64 * 1024 * 1024).await;
+    let service = crate::media::MediaService::for_state(&harness.state).unwrap();
+
+    let kept = super::media_ingestion::settle_ready_items(
+        &harness.state,
+        &service,
+        &asset,
+        vec![(guild(), waiting(&item))],
+    )
+    .await;
+
+    assert_eq!(kept, [(guild(), waiting(&item))]);
+}
+
+/// A card that was on the board before the link was added again is not given up
+/// for the quota: the add did not bring it.
+#[tokio::test]
+async fn an_older_card_survives_a_stream_over_the_board_quota() {
+    let harness = Harness::new().await;
+    let asset = harness.insert_asset(harness._media.path()).await;
+    let item = harness.insert_item(&asset).await;
+    set_asset_size(&harness, &asset, 64 * 1024 * 1024 + 1).await;
+    let service = crate::media::MediaService::for_state(&harness.state).unwrap();
+
+    let kept = super::media_ingestion::settle_ready_items(
+        &harness.state,
+        &service,
+        &asset,
+        vec![(guild(), older(&item))],
+    )
+    .await;
+
+    assert_eq!(kept, [(guild(), older(&item))]);
+    let found = harness.db.media_board().get(item.id).await.unwrap();
+    assert!(found.is_some(), "the older card is gone");
+    assert_eq!(
+        board_changes(&harness, &guild()),
+        [(BoardChange::Updated, item.id.to_canonical())]
+    );
+}
+
+/// A card deleted while its media plays must not keep the media forever.
+#[tokio::test]
+async fn a_card_deleted_during_the_stream_does_not_pin_its_media() {
+    let harness = Harness::new().await;
+    let asset = harness.insert_asset(harness._media.path()).await;
+    let item = harness.insert_item(&asset).await;
+    harness.db.media_board().delete(item.id).await.unwrap();
+    let service = crate::media::MediaService::for_state(&harness.state).unwrap();
+
+    let kept = super::media_ingestion::settle_ready_items(
+        &harness.state,
+        &service,
+        &asset,
+        vec![(guild(), waiting(&item))],
+    )
+    .await;
+
+    assert_eq!(kept, []);
+    assert_eq!(board_changes(&harness, &guild()), []);
+    let row = harness.db.media_assets().get(asset.id).await.unwrap();
+    assert_eq!(row.expect("asset").expires_at, asset.expires_at);
+}
+
+/// Settles the end of the stream of `asset`, whose row is `READY`.
+async fn settle(
+    harness: &Harness,
+    asset: &MediaAsset,
+    waiters: Vec<ProgressiveWaiter>,
+) -> Vec<ProgressiveWaiter> {
+    let service = crate::media::MediaService::for_state(&harness.state).unwrap();
+    super::media_ingestion::settle_ready_items(&harness.state, &service, asset, waiters).await
+}
+
+/// Same card on the board of the other guild.
+async fn insert_item_elsewhere(harness: &Harness, item: &MediaBoardItem) -> MediaBoardItem {
+    let item = MediaBoardItem {
+        id: MediaBoardItemId::new_v4(),
+        guild_id: other_guild(),
+        ..item.clone()
+    };
+    harness.db.media_board().create(&item).await.unwrap();
+    item
+}
+
+async fn is_pinned(harness: &Harness, asset: &MediaAsset) -> bool {
+    let row = harness.db.media_assets().get(asset.id).await.unwrap();
+    row.expect("asset").expires_at > fixed_now() + Duration::days(365)
+}
+
+/// What keeps a media is the board, not the adds that wait for its stream: an
+/// older card needs it too.
+#[tokio::test]
+async fn a_media_shown_by_an_older_card_is_kept_at_the_end_of_its_stream() {
+    for (waiting_card, play_once) in [(true, false), (false, true)] {
+        let harness = Harness::new().await;
+        let asset = harness.insert_asset(harness._media.path()).await;
+        let item = harness.insert_item(&asset).await;
+        insert_item_elsewhere(&harness, &item).await;
+        harness.db.media_board().delete(item.id).await.unwrap();
+        let mut waiters = Vec::new();
+        if waiting_card {
+            waiters.push((guild(), waiting(&item)));
+        }
+        if play_once {
+            waiters.push((guild(), None));
+        }
+
+        assert_eq!(settle(&harness, &asset, waiters).await, []);
+
+        assert!(is_pinned(&harness, &asset).await, "{waiting_card}");
+    }
+}
+
+/// A card refused over the quota had already pinned its media: nothing else
+/// shows it.
+#[tokio::test]
+async fn a_refused_card_does_not_keep_its_media() {
+    for shown_elsewhere in [false, true] {
+        let harness = Harness::new().await;
+        let asset = harness.insert_asset(harness._media.path()).await;
+        let cover = MediaAsset {
+            id: MediaAssetId::new_v4(),
+            source_hash: "hash-cover".to_owned(),
+            ..asset.clone()
+        };
+        harness.db.media_assets().insert(&cover).await.unwrap();
+        sqlx::query("UPDATE media_assets SET cover_asset_id = ? WHERE id = ?")
+            .bind(cover.id.to_canonical())
+            .bind(asset.id.to_canonical())
+            .execute(harness.db.pool())
+            .await
+            .unwrap();
+        // The picture a member gave the card.
+        let artwork = MediaAsset {
+            id: MediaAssetId::new_v4(),
+            source_hash: "hash-artwork".to_owned(),
+            ..asset.clone()
+        };
+        harness.db.media_assets().insert(&artwork).await.unwrap();
+        let item = harness.insert_item(&asset).await;
+        sqlx::query("UPDATE media_board_items SET artwork_asset_id = ?")
+            .bind(artwork.id.to_canonical())
+            .execute(harness.db.pool())
+            .await
+            .unwrap();
+        if shown_elsewhere {
+            insert_item_elsewhere(&harness, &item).await;
+        }
+        for pinned in [&asset, &artwork] {
+            assets::pin(&harness.db, pinned.id, fixed_now())
+                .await
+                .unwrap();
+        }
+        assert!(is_pinned(&harness, &cover).await);
+        set_asset_size(&harness, &asset, 64 * 1024 * 1024 + 1).await;
+
+        let kept = settle(&harness, &asset, vec![(guild(), waiting(&item))]).await;
+
+        assert_eq!(kept, []);
+        assert_eq!(is_pinned(&harness, &asset).await, shown_elsewhere);
+        assert_eq!(is_pinned(&harness, &cover).await, shown_elsewhere);
+        assert!(!is_pinned(&harness, &artwork).await);
+        let row = harness.db.media_assets().get(asset.id).await.unwrap();
+        // It stays in the cache as long as any other media.
+        assert!(row.expect("asset").expires_at > fixed_now());
+    }
+}
+
+/// A card that cannot be read is refused all the same.
+#[tokio::test]
+async fn an_unreadable_card_is_refused_over_the_quota() {
+    let harness = Harness::new().await;
+    let asset = harness.insert_asset(harness._media.path()).await;
+    let item = harness.insert_item(&asset).await;
+    set_asset_size(&harness, &asset, 64 * 1024 * 1024 + 1).await;
+    sqlx::query("UPDATE media_board_items SET created_at = 9223372036854775807")
+        .execute(harness.db.pool())
+        .await
+        .unwrap();
+    assert!(harness.db.media_board().get(item.id).await.is_err());
+
+    let kept = settle(&harness, &asset, vec![(guild(), waiting(&item))]).await;
+
+    assert_eq!(kept, []);
+    let left = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM media_board_items")
+        .fetch_one(harness.db.pool())
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+    assert_eq!(
+        board_changes(&harness, &guild()),
+        [(BoardChange::Deleted, item.id.to_canonical())]
+    );
+}
+
+/// A member gave its card another media while the stream played: the end of the
+/// stream is no longer its business.
+#[tokio::test]
+async fn a_card_that_shows_another_media_is_left_alone() {
+    for over_quota in [false, true] {
+        let harness = Harness::new().await;
+        let streamed = harness.insert_asset(harness._media.path()).await;
+        let other = MediaAsset {
+            id: MediaAssetId::new_v4(),
+            source_hash: "hash-other".to_owned(),
+            ..streamed.clone()
+        };
+        harness.db.media_assets().insert(&other).await.unwrap();
+        let item = harness.insert_item(&other).await;
+        sqlx::query("UPDATE media_board_items SET title = NULL")
+            .execute(harness.db.pool())
+            .await
+            .unwrap();
+        if over_quota {
+            set_asset_size(&harness, &other, 64 * 1024 * 1024 + 1).await;
+        }
+        let titled = MediaAsset {
+            source_title: Some("Streamed".to_owned()),
+            ..streamed.clone()
+        };
+
+        let waiters = vec![(guild(), waiting(&item)), (guild(), older(&item))];
+        assert_eq!(settle(&harness, &titled, waiters).await, []);
+
+        assert_eq!(board_changes(&harness, &guild()), []);
+        let left = harness.db.media_board().get(item.id).await.unwrap();
+        assert_eq!(left.expect("the card is gone").title, None);
+        assert!(!is_pinned(&harness, &streamed).await);
+
+        // Replaced once the end of the stream had read the card.
+        for (shown, deleted) in [(streamed.id, false), (other.id, true)] {
+            let done = super::media_board::delete_item_and_release(
+                &harness.db,
+                item.id,
+                &item.guild_id,
+                Some(shown),
+                &[],
+                fixed_now(),
+            );
+            assert_eq!(done.await.unwrap(), deleted);
+        }
+    }
+}
+
+/// Same rules when the stream fails.
+#[tokio::test]
+async fn a_failed_stream_only_touches_the_cards_that_show_its_media() {
+    let gate = Arc::new(Semaphore::new(0));
+    let plan =
+        Arc::new(ProgressivePlan::failing_finish("stream cut").with_finish_gate(Arc::clone(&gate)));
+    let harness = Harness::with_progressive_opener(Arc::new(TestProgressiveOpener {
+        plan: Arc::clone(&plan),
+    }))
+    .await;
+    let client = harness
+        .insert_client(OverlaySessionMode::Normal, TOKEN, &guild())
+        .await;
+    let url = "https://example.test/progressive-replaced.mp4";
+    let ingestion_id = add_board_link(&harness, TOKEN, url).await;
+    let entry = wait_ingestion(&harness.state, client.id.as_uuid(), &ingestion_id).await;
+    assert_eq!(entry.status, IngestionStatus::Ready, "{entry:?}");
+    let item_id = MediaBoardItemId::parse(&entry.item_id.expect("board item")).unwrap();
+    wait_finish_started(&plan).await;
+    let streamed = asset_of_url(&harness, url).await;
+    let other = harness.insert_asset(harness._media.path()).await;
+    sqlx::query("UPDATE media_board_items SET media_asset_id = ?")
+        .bind(other.id.to_canonical())
+        .execute(harness.db.pool())
+        .await
+        .unwrap();
+    // A second add of the link waits for the same card.
+    let again = Some(WaitingItem {
+        id: item_id,
+        created: false,
+    });
+    let streams = &harness.state.progressive;
+    assert!(streams.register_waiter(&streamed.id, &guild(), again).await);
+    let before = board_changes(&harness, &guild());
+
+    gate.add_permits(1);
+    wait_stream_inactive(&harness, &streamed.id).await;
+
+    let left = harness.db.media_board().get(item_id).await.unwrap();
+    assert_eq!(left.expect("the card is gone").media_asset_id, other.id);
+    assert_eq!(board_changes(&harness, &guild()), before);
+}
+
+/// Two adds of one link in a guild wait for the same card: once it is gone, it
+/// is not announced as updated.
+#[tokio::test]
+async fn a_failed_stream_announces_its_card_once() {
+    let gate = Arc::new(Semaphore::new(0));
+    let plan =
+        Arc::new(ProgressivePlan::failing_finish("stream cut").with_finish_gate(Arc::clone(&gate)));
+    let harness = Harness::with_progressive_opener(Arc::new(TestProgressiveOpener {
+        plan: Arc::clone(&plan),
+    }))
+    .await;
+    let client = harness
+        .insert_client(OverlaySessionMode::Normal, TOKEN, &guild())
+        .await;
+    let url = "https://example.test/progressive-twice.mp4";
+    let mut items = Vec::new();
+    for _ in 0..2 {
+        let ingestion_id = add_board_link(&harness, TOKEN, url).await;
+        let entry = wait_ingestion(&harness.state, client.id.as_uuid(), &ingestion_id).await;
+        assert_eq!(entry.status, IngestionStatus::Ready, "{entry:?}");
+        items.push(entry.item_id.expect("board item"));
+        wait_finish_started(&plan).await;
+    }
+    assert_eq!(items[0], items[1]);
+    let asset = asset_of_url(&harness, url).await;
+    let deadline = Instant::now() + StdDuration::from_secs(10);
+    loop {
+        let waiters = harness.state.progressive.waiters(&asset.id).await;
+        if waiters.iter().filter(|(_, item)| item.is_some()).count() == 2 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the second add does not wait");
+        tokio::time::sleep(StdDuration::from_millis(5)).await;
+    }
+    let before = board_changes(&harness, &guild()).len();
+
+    gate.add_permits(1);
+    wait_stream_inactive(&harness, &asset.id).await;
+
+    let changes = board_changes(&harness, &guild());
+    assert_eq!(
+        changes[before..],
+        [(BoardChange::Deleted, items[0].clone())]
+    );
+}
+
+/// Two streams that end together and fit alone, but not together: one card goes,
+/// not both.
+#[tokio::test]
+async fn two_streams_ending_together_give_up_one_card() {
+    let harness = Harness::new().await;
+    let first = harness.insert_asset(harness._media.path()).await;
+    let second = MediaAsset {
+        id: MediaAssetId::new_v4(),
+        source_hash: "hash-second-stream".to_owned(),
+        ..first.clone()
+    };
+    harness.db.media_assets().insert(&second).await.unwrap();
+    let mut items = Vec::new();
+    for asset in [&first, &second] {
+        items.push(harness.insert_item(asset).await);
+        set_asset_size(&harness, asset, 40 * 1024 * 1024).await;
+    }
+    let service = crate::media::MediaService::for_state(&harness.state).unwrap();
+
+    let settle = |asset, item| {
+        let waiters = vec![(guild(), waiting(item))];
+        super::media_ingestion::settle_ready_items(&harness.state, &service, asset, waiters)
+    };
+    let (one, other) = tokio::join!(settle(&first, &items[0]), settle(&second, &items[1]));
+
+    assert_eq!(one.len() + other.len(), 1, "{one:?} {other:?}");
+    let left = harness.db.media_board().get(items[0].id).await.unwrap();
+    let right = harness.db.media_board().get(items[1].id).await.unwrap();
+    assert!(left.is_some() != right.is_some());
+}
+
+/// Row left by an earlier failed ingestion of `url`.
+async fn insert_failed_asset(harness: &Harness, url: &str) -> MediaAsset {
+    let source = lc_media::source::MediaSource::from_raw(url).unwrap();
+    let asset = MediaAsset {
+        id: MediaAssetId::new_v4(),
+        source_hash: source.source_hash,
+        source_url: url.to_owned(),
+        status: MediaStatus::Failed,
+        ..harness.insert_asset(harness._media.path()).await
+    };
+    harness.db.media_assets().insert(&asset).await.unwrap();
+    asset
+}
+
+/// Adding again a link whose card is already there: a failed stream leaves the
+/// card, as a failed download would.
+#[tokio::test]
+async fn an_older_card_survives_a_failed_stream() {
+    let plan = Arc::new(ProgressivePlan::failing_finish("stream cut"));
+    let harness = Harness::with_progressive_opener(Arc::new(TestProgressiveOpener {
+        plan: Arc::clone(&plan),
+    }))
+    .await;
+    let client = harness
+        .insert_client(OverlaySessionMode::Normal, TOKEN, &guild())
+        .await;
+    let url = "https://example.test/progressive-older-card.mp4";
+    let asset = insert_failed_asset(&harness, url).await;
+    let item = harness.insert_item(&asset).await;
+
+    let ingestion_id = add_board_link(&harness, TOKEN, url).await;
+    let entry = wait_ingestion(&harness.state, client.id.as_uuid(), &ingestion_id).await;
+    assert_eq!(entry.item_id, Some(item.id.to_canonical()), "{entry:?}");
+    wait_stream_inactive(&harness, &asset.id).await;
+
+    assert_eq!(plan.opens(), 1);
+    let found = harness.db.media_board().get(item.id).await.unwrap();
+    assert!(found.is_some(), "the older card is gone");
+    // The overlay is told, so that the card shows what became of its media.
+    let changes = board_changes(&harness, &guild());
+    let updated = (BoardChange::Updated, item.id.to_canonical());
+    assert_eq!(changes.last(), Some(&updated), "{changes:?}");
+}
+
+/// The add that opened a stream fails, but another guild joined it meanwhile:
+/// the stream goes on for its card.
+#[tokio::test]
+async fn a_joined_card_survives_the_failed_add_of_the_stream_owner() {
+    let plan = Arc::new(ProgressivePlan::success());
+    let harness = Harness::with_progressive_opener(Arc::new(TestProgressiveOpener {
+        plan: Arc::clone(&plan),
+    }))
+    .await;
+    let client = harness
+        .insert_client(OverlaySessionMode::Normal, TOKEN, &guild())
+        .await;
+    let url = "https://example.test/progressive-joined-owner.mp4";
+    let asset = insert_failed_asset(&harness, url).await;
+    let joined = MediaBoardItem {
+        guild_id: other_guild(),
+        ..harness.insert_item(&asset).await
+    };
+    sqlx::query("UPDATE media_board_items SET guild_id = ?")
+        .bind(OTHER_GUILD)
+        .execute(harness.db.pool())
+        .await
+        .unwrap();
+    sqlx::query(
+        "CREATE TRIGGER fail_board_insert \
+           BEFORE INSERT ON media_board_items \
+         BEGIN SELECT RAISE(ABORT, 'board boom'); END",
+    )
+    .execute(harness.db.pool())
+    .await
+    .unwrap();
+
+    let ingestion_id = add_board_link(&harness, TOKEN, url).await;
+    // The owner still has its card to write: the other guild joins here.
+    let deadline = Instant::now() + StdDuration::from_secs(10);
+    while !harness.state.progressive.is_active(&asset.id).await {
+        assert!(Instant::now() < deadline, "the stream does not start");
+        tokio::task::yield_now().await;
+    }
+    let registered = harness
+        .state
+        .progressive
+        .register_waiter(&asset.id, &other_guild(), waiting(&joined))
+        .await;
+    assert!(registered);
+    let entry = wait_ingestion(&harness.state, client.id.as_uuid(), &ingestion_id).await;
+    assert_eq!(entry.status, IngestionStatus::Failed, "{entry:?}");
+
+    wait_guild_broadcasts(&harness.hub, &other_guild(), 1).await;
+    assert_eq!(
+        board_changes(&harness, &other_guild()),
+        [(BoardChange::Updated, joined.id.to_canonical())]
+    );
+    let row = harness.db.media_assets().get(asset.id).await.unwrap();
+    assert_eq!(row.expect("asset").status, MediaStatus::Ready);
+    assert!(!plan.aborted_flags()[0].load(Ordering::SeqCst));
 }
 
 /// Échec d'un flux progressif : l'item est retiré (`board.changed deleted`) et
@@ -1739,6 +2455,26 @@ async fn no_free_pipeline_falls_back_to_full_ingestion_at_the_route() {
     );
 }
 
+/// Adds `url` from the other guild to a stream whose end is decided once the add
+/// joined it, and before its card is written.
+async fn add_link_to_an_ending_stream(
+    harness: &Harness,
+    asset_id: &MediaAssetId,
+    url: &str,
+) -> String {
+    let end = async {
+        let deadline = Instant::now() + StdDuration::from_secs(10);
+        while harness.state.progressive.waiters(asset_id).await.len() < 2 {
+            assert!(Instant::now() < deadline, "the add does not join");
+            tokio::task::yield_now().await;
+        }
+        let waiters = harness.state.progressive.finish_waiters(asset_id).await;
+        assert!(waiters.contains(&(other_guild(), None)), "{waiters:?}");
+    };
+    let (ingestion_id, ()) = tokio::join!(add_board_link(harness, OTHER_TOKEN, url), end);
+    ingestion_id
+}
+
 /// Un ajout joint après que la fin du flux est décidée : son item est conservé
 /// et rafraîchi (`board.changed updated`) quand l'asset est READY.
 #[tokio::test]
@@ -1778,10 +2514,6 @@ async fn a_joined_add_after_the_stream_finish_keeps_a_ready_item() {
         .expect("item du premier ajout")
         .media_asset_id;
 
-    // La fin est décidée avant le second ajout ; l'asset reste PROCESSING, donc
-    // ce second `start` rejoint le flux fini au lieu de le rouvrir.
-    let _waiters = harness.state.progressive.finish_waiters(&asset_id).await;
-
     // L'insertion de l'item du second ajout rend l'asset READY, comme le ferait
     // la normalisation concurrente du flux avant `register_waiter`.
     sqlx::query(
@@ -1793,7 +2525,7 @@ async fn a_joined_add_after_the_stream_finish_keeps_a_ready_item() {
     .await
     .unwrap();
 
-    let second_ingestion = add_board_link(&harness, OTHER_TOKEN, url).await;
+    let second_ingestion = add_link_to_an_ending_stream(&harness, &asset_id, url).await;
     let second_entry = wait_ingestion(
         &harness.state,
         second_client.id.as_uuid(),
@@ -1889,8 +2621,6 @@ async fn a_joined_add_after_the_stream_finish_deletes_a_failed_item() {
         .expect("item du premier ajout")
         .media_asset_id;
 
-    let _waiters = harness.state.progressive.finish_waiters(&asset_id).await;
-
     sqlx::query(
         "CREATE TRIGGER progressive_failed_on_board_insert \
            AFTER INSERT ON media_board_items \
@@ -1900,7 +2630,7 @@ async fn a_joined_add_after_the_stream_finish_deletes_a_failed_item() {
     .await
     .unwrap();
 
-    let second_ingestion = add_board_link(&harness, OTHER_TOKEN, url).await;
+    let second_ingestion = add_link_to_an_ending_stream(&harness, &asset_id, url).await;
     let second_entry = wait_ingestion(
         &harness.state,
         second_client.id.as_uuid(),

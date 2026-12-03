@@ -539,6 +539,33 @@ que le plan d'acquisition refuse (musique TikTok, carrousel photo, manifeste
 HLS, source inconnue). Une source refusée par le flux retombe silencieusement
 sur l'ingestion complète.
 
+Le flux refuse aussi :
+
+- une page de direct (`live_page`) ;
+- une vidéo plus longue que la limite de durée du serveur ;
+- une source dont la durée est inconnue : sans elle, la lecture pourrait durer
+  moins longtemps que le média. La durée vient du plan d'acquisition, ou de
+  l'en-tête quand celui-ci la déclare (`lc_media::declared_duration` : MP4 non
+  fragmenté ou avec un `sidx` complet qui couvre tout le fichier, Matroska/WebM,
+  FLAC, MP3 dont le tag VBRI, Xing ou Info donne un nombre de trames non nul et
+  n'annonce pas moins d'octets que ceux déjà reçus). La durée qu'ffprobe déduit
+  d'un fichier incomplet n'est jamais utilisée.
+
+À la fin du flux, le média garde l'identité de son lien (`source_url`, titre,
+miniature de plateforme). Le titre trouvé pendant la lecture ne remplace pas un
+titre saisi. Le média est épinglé dans le cache dès qu'une carte le montre, celle
+de l'ajout ou une plus ancienne ; un item qui ferait dépasser le quota de sa
+guilde est retiré (`board.changed deleted`, journalisé) et libère son média si
+plus rien ne le montre, sans toucher aux items des autres guildes. Les flux qui
+finissent ensemble sont contrôlés l'un après l'autre. Seul un item créé par
+l'ajout peut être retiré : une carte déjà présente reste, que le flux échoue ou
+que le quota soit dépassé. Une carte supprimée ou dont le média a été remplacé
+pendant le flux n'est plus concernée. Si l'ajout qui a ouvert le flux échoue
+alors qu'un autre ajout l'a rejoint, le flux continue pour lui ; s'il est seul,
+le flux est abandonné et plus personne ne peut le rejoindre : le même lien,
+ajouté à ce moment-là, attend la fin de l'abandon puis ouvre son propre flux ;
+après 3 s d'attente, il passe par l'ingestion classique.
+
 Le résultat reste consultable une heure via §7.2.1 même si aucun socket n'était
 connecté au moment de la fin.
 
@@ -957,7 +984,7 @@ Flux progressifs (ajoutés avec le streaming des play-once et des ajouts board) 
 
 | Test | Couverture |
 |------|------------|
-| `apps/lc-server/src/media/progressive_tests.rs` (4) | `is_active`/`source`/`duration_cs`, `take` une seule fois, `close` coupe la source, asset inconnu |
+| `apps/lc-server/src/media/progressive_tests.rs` | `is_active`/`source`/`duration_cs`, `take` une seule fois, `close` coupe la source, asset inconnu |
 | `crates/lc-media/src/{acquire,fragmented,finalize}.rs` | acquisition planifiée, sortie fragmentée lisible avant la fin, finalisation `faststart` ou niveau exact mesuré |
 | `apps/lc-overlay/dev/tests/board-processing.test.mjs` (3) | bandeau « En cours… », lecture toujours possible, disparition après `updated` |
 | `apps/lc-server/src/ws/session.rs` (1) | garde `media_not_ready` : un média `PROCESSING` n'est déclenchable qu'avec un flux progressif actif |

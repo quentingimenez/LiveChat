@@ -1322,6 +1322,97 @@ mod tests {
     }
 
     #[test]
+    fn a_full_list_takes_no_new_bitrate_candidate() {
+        let entry = serde_json::json!({
+            "PlayAddr": { "UrlList": ["https://v16.test/new.mp4"] }
+        });
+        for (known, expected) in [(0, 1), (63, 64), (64, 64)] {
+            let mut out: Vec<MediaCandidate> = (0..known).map(known_candidate).collect();
+            apply_bitrate_entry(&entry, &mut out);
+            assert_eq!(out.len(), expected, "{known} known");
+        }
+    }
+
+    fn known_candidate(index: usize) -> MediaCandidate {
+        MediaCandidate {
+            url: format!("https://v16.test/{index}.mp4"),
+            kind: MediaKind::Video,
+            mime: None,
+            codec: None,
+            height: None,
+            session_cookies: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn bitrate_metadata_is_read_down_to_ten_levels() {
+        for in_arrays in [false, true] {
+            for (depth, found) in [(0, true), (10, true), (11, false)] {
+                let mut value = serde_json::json!({
+                    "bitrateInfo": [{
+                        "CodecType": "h264",
+                        "PlayAddr": { "UrlList": ["https://v16.test/0.mp4"] }
+                    }]
+                });
+                for _ in 0..depth {
+                    value = if in_arrays {
+                        serde_json::json!([value])
+                    } else {
+                        serde_json::json!({ "child": value })
+                    };
+                }
+                let mut out = vec![known_candidate(0)];
+                fill_bitrate_metadata(&value, &mut out, 0);
+                assert_eq!(
+                    out[0].codec.is_some(),
+                    found,
+                    "depth {depth}, arrays {in_arrays}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_slides_of_a_photo_post_are_found_at_any_place() {
+        let payload = serde_json::json!({
+            "items": [{"imagePost": {"images": [
+                {"imageURL": {"urlList": [
+                    "https://p16.test/a.jpeg",
+                    "https://p19.test/a.jpeg",
+                    "https://p16.test/a.jpeg",
+                    "blob:nothing"
+                ]}},
+                {"imageURL": {"urlList": ["https://p16.test/b.jpeg"]}},
+                {"imageURL": {"urlList": []}}
+            ]}}]
+        });
+        let mut slides = Vec::new();
+        collect_photo_slides(&payload, &mut slides, 0);
+        let urls: Vec<Vec<&str>> = slides
+            .iter()
+            .map(|slide| slide.iter().map(|image| image.url.as_str()).collect())
+            .collect();
+        assert_eq!(
+            urls,
+            [
+                vec!["https://p16.test/a.jpeg", "https://p19.test/a.jpeg"],
+                vec!["https://p16.test/b.jpeg"],
+            ]
+        );
+    }
+
+    #[test]
+    fn merging_pages_keeps_their_slides() {
+        let page = |url: usize| TikTokPage {
+            photo_slides: vec![vec![known_candidate(url)]],
+            ..TikTokPage::default()
+        };
+        let mut merged = page(1);
+        merged.merge(page(2));
+        assert_eq!(merged.photo_slides.len(), 2);
+    }
+
+    #[test]
     fn hostile_heights_are_unknown() {
         let payload = r#"{
             "itemStruct": {

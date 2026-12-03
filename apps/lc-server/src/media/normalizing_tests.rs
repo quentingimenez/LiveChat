@@ -30,7 +30,8 @@ use tempfile::TempDir;
 use tokio::sync::{watch, Semaphore};
 
 use super::normalizing::{
-    LiveMeter, LiveOutput, MediaProcesses, NormalizedOutcome, NormalizingSource, PermitProcesses,
+    FfmpegProcesses, LiveMeter, LiveOutput, MediaProcesses, NormalizedOutcome, NormalizingSource,
+    PermitProcesses,
 };
 use super::progressive::ProgressiveSource;
 
@@ -77,6 +78,8 @@ struct FakeProcesses {
     output_writers: Mutex<Vec<Arc<tokio::sync::Mutex<Option<GrowingWriter>>>>>,
     output_aborts: Arc<AtomicUsize>,
     first_fragment_fails: bool,
+    /// Later outputs never produce their first fragment.
+    first_fragment_hangs: AtomicBool,
     sequence: AtomicUsize,
 }
 
@@ -97,6 +100,7 @@ impl FakeProcesses {
             output_writers: Mutex::new(Vec::new()),
             output_aborts: Arc::new(AtomicUsize::new(0)),
             first_fragment_fails: false,
+            first_fragment_hangs: AtomicBool::new(false),
             sequence: AtomicUsize::new(0),
         }
     }
@@ -167,6 +171,13 @@ impl FakeProcesses {
         let writer = self.state.lock().unwrap().main_writer.take();
         if let Some(writer) = writer {
             writer.complete();
+        }
+    }
+
+    fn fail_main(&self) {
+        let writer = self.state.lock().unwrap().main_writer.take();
+        if let Some(writer) = writer {
+            writer.fail(MediaError::new(MediaErrorCode::DownloadFailed, "cut"));
         }
     }
 
@@ -302,6 +313,7 @@ impl MediaProcesses for FakeProcesses {
             writer,
             aborts: Arc::clone(&self.output_aborts),
             fail_first_fragment: self.first_fragment_fails,
+            hang_first_fragment: self.first_fragment_hangs.load(Ordering::SeqCst),
         }))
     }
 
@@ -335,6 +347,7 @@ struct FakeOutput {
     writer: Arc<tokio::sync::Mutex<Option<GrowingWriter>>>,
     aborts: Arc<AtomicUsize>,
     fail_first_fragment: bool,
+    hang_first_fragment: bool,
 }
 
 #[async_trait]
@@ -345,6 +358,9 @@ impl LiveOutput for FakeOutput {
                 MediaErrorCode::TranscodeFailed,
                 "first fragment failed",
             ));
+        }
+        if self.hang_first_fragment {
+            std::future::pending::<()>().await;
         }
         let mut slot = self.writer.lock().await;
         if let Some(writer) = slot.as_mut() {
@@ -665,6 +681,332 @@ async fn a_video_without_audio_starts_without_measuring() {
     assert_eq!(jobs.len(), 1);
     assert_eq!(jobs[0].level, AudioLevel::Keep);
     assert_eq!(source.head().content_type, "video/mp4");
+}
+
+/// Nothing measures a silent video: the failure of its download is still seen
+/// before it plays.
+#[tokio::test(start_paused = true)]
+async fn a_failed_download_of_a_silent_video_falls_back() {
+    let dir = TempDir::new().expect("temp dir");
+    let mut probe = probe_video();
+    probe.has_audio = false;
+    probe.audio_codec = None;
+    let mut processes = FakeProcesses::new(probe);
+    processes.probe_delay = Duration::from_secs(1);
+    let processes = Arc::new(processes);
+    let task = open_task(
+        Arc::clone(&processes),
+        MediaConfig::default(),
+        single_plan(),
+        dir.path().to_path_buf(),
+    );
+    wait_for_meter(&processes).await;
+    processes.fail_main();
+    let error = open_error(task.await.expect("task"));
+    assert!(error.is(MediaErrorCode::DownloadFailed), "{error:?}");
+    assert!(processes.jobs().is_empty());
+}
+
+/// A download cut short is not a whole file: its length is the received one.
+#[test]
+fn only_a_download_that_reached_its_end_is_whole() {
+    let dir = TempDir::new().expect("temp dir");
+    let (writer, file) = growing_file(dir.path().join("ended")).expect("spool");
+    assert!(!super::normalizing::is_whole(&file));
+    writer.complete();
+    assert!(super::normalizing::is_whole(&file));
+    let (writer, file) = growing_file(dir.path().join("failed")).expect("spool");
+    writer.fail(MediaError::new(MediaErrorCode::DownloadFailed, "cut"));
+    assert!(!super::normalizing::is_whole(&file));
+}
+
+/// A window starts at a position; the one at the start is the same output again.
+#[tokio::test(start_paused = true)]
+async fn a_window_at_the_start_keeps_the_copied_video() {
+    let dir = TempDir::new().expect("temp dir");
+    let processes = Arc::new(FakeProcesses::new(probe_video()).with_nvenc(true));
+    let task = open_task(
+        Arc::clone(&processes),
+        MediaConfig::default(),
+        single_plan(),
+        dir.path().to_path_buf(),
+    );
+    let sender = wait_for_meter(&processes).await;
+    sender.send_modify(|progress| progress.complete = true);
+    let source = task.await.expect("task").expect("open");
+    assert!(!source.is_finished());
+    for (start_cs, copied) in [(0, true), (1, false)] {
+        let _window = source.window(start_cs).await.expect("window");
+        let jobs = processes.jobs();
+        let video = &jobs.last().expect("job").video;
+        assert_eq!(*video == VideoTreatment::Copy, copied, "{start_cs}");
+    }
+
+    let mut writers = Vec::new();
+    while let Some(writer) = processes.take_output_writer().await {
+        writers.push(writer);
+    }
+    writers.into_iter().for_each(GrowingWriter::complete);
+    assert!(source.is_finished());
+}
+
+/// A copied video needs no encode: no free slot is no reason to refuse it.
+#[tokio::test(start_paused = true)]
+async fn a_copied_video_needs_no_encode_slot() {
+    let dir = TempDir::new().expect("temp dir");
+    let mut probe = probe_video();
+    probe.has_audio = false;
+    probe.audio_codec = None;
+    let processes = Arc::new(FakeProcesses::new(probe).with_encode_slot(false));
+    let config = MediaConfig::default();
+    let opened = open_direct(&processes, &config, single_plan(), dir.path()).await;
+    assert!(opened.is_ok(), "{:?}", opened.err());
+}
+
+/// The file of a failed download stays, but it is cut: no window can play it.
+#[tokio::test(start_paused = true)]
+async fn a_window_after_a_failed_download_is_refused() {
+    let dir = TempDir::new().expect("temp dir");
+    let processes = Arc::new(FakeProcesses::new(probe_video()));
+    let task = open_task(
+        Arc::clone(&processes),
+        MediaConfig::default(),
+        single_plan(),
+        dir.path().to_path_buf(),
+    );
+    let sender = wait_for_meter(&processes).await;
+    sender.send_modify(|progress| progress.complete = true);
+    let source = task.await.expect("task").expect("open");
+    processes.fail_main();
+    assert!(processes.main_file().path().exists());
+    let error = source.window(0).await.err().expect("a window opened");
+    assert!(error.is(MediaErrorCode::UnsupportedSource), "{error:?}");
+    assert_eq!(processes.jobs().len(), 1);
+}
+
+/// A probe waits for enough of the file, or for all of it.
+#[tokio::test]
+async fn a_probe_waits_for_enough_bytes_or_for_the_end() {
+    use super::normalizing::wait_for_bytes_or_end;
+    let dir = TempDir::new().expect("temp dir");
+    let soon = Duration::from_millis(100);
+    let late = Duration::from_secs(10);
+    let wait = |file: &GrowingFile, limit| {
+        let file = file.clone();
+        async move {
+            tokio::time::timeout(limit, wait_for_bytes_or_end(&file, 4))
+                .await
+                .is_ok()
+        }
+    };
+    let (mut writer, file) = growing_file(dir.path().join("a")).expect("spool");
+    writer.append(b"abc").await.expect("append");
+    assert!(!wait(&file, soon).await, "three bytes out of four");
+    writer.append(b"d").await.expect("append");
+    assert!(wait(&file, late).await);
+    for failed in [false, true] {
+        let (writer, file) = growing_file(dir.path().join(failed.to_string())).expect("spool");
+        assert!(!wait(&file, soon).await);
+        if failed {
+            writer.fail(MediaError::new(MediaErrorCode::DownloadFailed, "cut"));
+        } else {
+            writer.complete();
+        }
+        assert!(wait(&file, late).await, "failed: {failed}");
+    }
+}
+
+/// An `ffmpeg` that lists NVENC and succeeds at everything.
+fn ffmpeg_with_nvenc(dir: &std::path::Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let path = dir.join("ffmpeg.cmd");
+        std::fs::write(
+            &path,
+            "@echo h264_nvenc
+",
+        )
+        .expect("script");
+        path
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = dir.join("ffmpeg");
+        std::fs::write(
+            &path,
+            "#!/bin/sh
+echo h264_nvenc
+",
+        )
+        .expect("script");
+        let mode = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(&path, mode).expect("script");
+        path
+    }
+}
+
+/// The processor never stands in for NVENC.
+#[tokio::test]
+async fn a_server_set_to_encode_on_its_processor_has_no_nvenc() {
+    use lc_media::config::VideoEncoder;
+    for (encoder, expected) in [(VideoEncoder::LibX264, false), (VideoEncoder::Auto, true)] {
+        let dir = TempDir::new().expect("temp dir");
+        let mut config = MediaConfig::default();
+        config.tools.ffmpeg = ffmpeg_with_nvenc(dir.path());
+        config.video.encoder = encoder;
+        let available = super::normalizing::nvenc_is_available(&config).await;
+        assert_eq!(available, expected);
+        let processes: Arc<dyn MediaProcesses> = Arc::new(FfmpegProcesses::default());
+        assert_eq!(processes.nvenc_available(&config).await, expected);
+        let limited = PermitProcesses::new(processes, Arc::new(Semaphore::new(1)));
+        assert_eq!(limited.nvenc_available(&config).await, expected);
+    }
+}
+
+#[test]
+fn only_a_gain_changes_the_level_in_the_logs() {
+    use super::normalizing::level_gain_db;
+    assert_eq!(level_gain_db(&AudioLevel::Keep), 0.0);
+    let gain = AudioLevel::Gain {
+        gain_db: -4.5,
+        limit: 0.8,
+    };
+    assert_eq!(level_gain_db(&gain), -4.5);
+}
+
+/// A start long enough is probed at once, without waiting for more of the file,
+/// and a length that only the header of the received part gives is dropped.
+#[tokio::test]
+#[ignore = "needs ffmpeg"]
+async fn a_long_enough_start_is_probed_at_once() {
+    let dir = TempDir::new().expect("temp dir");
+    let config = MediaConfig::default();
+    let sound = dir.path().join("sound.wav");
+    let status = std::process::Command::new(&config.tools.ffmpeg)
+        .args(["-v", "error", "-f", "lavfi", "-i", "sine=r=48000:d=60"])
+        .arg(&sound)
+        .status()
+        .expect("ffmpeg");
+    assert!(status.success());
+    let bytes = std::fs::read(&sound).expect("sound");
+    let (mut writer, file) = growing_file(dir.path().join("spool")).expect("spool");
+    writer
+        .append(&bytes[..3 * 1024 * 1024])
+        .await
+        .expect("append");
+    let processes = FfmpegProcesses::default();
+    let probe = processes.probe_growing(&config, &file);
+    let probed = tokio::time::timeout(Duration::from_secs(20), probe)
+        .await
+        .expect("the probe waited for more")
+        .expect("probe");
+    assert!(probed.has_audio);
+    assert_eq!(probed.duration_sec, None);
+}
+
+/// Stopping the measurement of a source that never ends.
+#[tokio::test]
+#[ignore = "needs ffmpeg"]
+async fn a_real_meter_stops_when_asked() {
+    let dir = TempDir::new().expect("temp dir");
+    let (_writer, file) = growing_file(dir.path().join("spool")).expect("spool");
+    let meter = FfmpegProcesses::default()
+        .spawn_meter(&MediaConfig::default(), file)
+        .expect("meter");
+    let mut progress = meter.progress();
+    assert!(!progress.borrow().failed);
+    meter.abort();
+    let failed = progress.wait_for(|progress| progress.failed);
+    let ended = tokio::time::timeout(Duration::from_secs(20), failed).await;
+    assert!(ended.expect("the meter goes on").is_ok());
+}
+
+/// Stopping the output of a source that never ends.
+#[tokio::test]
+#[ignore = "needs ffmpeg"]
+async fn a_real_encode_stops_when_asked() {
+    let dir = TempDir::new().expect("temp dir");
+    let (_source, file) = growing_file(dir.path().join("spool")).expect("spool");
+    let (writer, out) = growing_file(dir.path().join("out.mp4")).expect("output");
+    let job = FragmentedJob {
+        inputs: OutputInputs::Single {
+            from: InputFeed::Stdin(file),
+        },
+        ..copy_job()
+    };
+    let output = FfmpegProcesses::default()
+        .spawn_fragmented(&MediaConfig::default(), job, writer)
+        .expect("encode");
+    assert!(!out.is_finished());
+    output.abort();
+    let ended = tokio::time::timeout(Duration::from_secs(20), out.wait_finished()).await;
+    assert!(ended.expect("the encode goes on").is_err());
+}
+
+/// `ffprobe` finds the length of an MP3 from its size when its tag says nothing
+/// useful: it is only the real one when the download reached its end.
+#[tokio::test]
+#[ignore = "needs ffmpeg"]
+async fn the_length_of_a_download_cut_short_is_unknown() {
+    let dir = TempDir::new().expect("temp dir");
+    let config = MediaConfig::default();
+    let sound = |seconds: u32, tag: &str| {
+        let path = dir.path().join(format!("{seconds}-{tag}.mp3"));
+        let status = std::process::Command::new(&config.tools.ffmpeg)
+            .args(["-v", "error", "-f", "lavfi", "-i"])
+            .arg(format!("sine=d={seconds}"))
+            .args(["-write_xing", tag, "-id3v2_version", "0"])
+            .arg(&path)
+            .status()
+            .expect("ffmpeg");
+        assert!(status.success());
+        std::fs::read(&path).expect("sound")
+    };
+    let tagged = sound(20, "1");
+    // In mono, the number of frames comes 29 bytes after the start.
+    assert_eq!(&tagged[21..25], b"Info");
+    let mut no_frames = tagged.clone();
+    no_frames[29..33].fill(0);
+    // Its header, with its duration, comes first.
+    let movie = dir.path().join("sound.m4a");
+    let status = std::process::Command::new(&config.tools.ffmpeg)
+        .args(["-v", "error", "-f", "lavfi", "-i", "sine=d=20"])
+        .args(["-movflags", "+faststart"])
+        .arg(&movie)
+        .status()
+        .expect("ffmpeg");
+    assert!(status.success());
+    let cases = [
+        ("mp4", std::fs::read(&movie).expect("sound"), true),
+        ("tagged", tagged.clone(), true),
+        ("untagged", sound(20, "0"), false),
+        ("no frames", no_frames, false),
+        // The tag of the first sound only tells its own length.
+        ("joined", [sound(2, "1"), tagged].concat(), false),
+    ];
+    for (name, bytes, stated) in cases {
+        for whole in [true, false] {
+            let path = dir.path().join(format!("{name}-{whole}"));
+            let (mut writer, file) = growing_file(path).expect("spool");
+            if whole {
+                writer.append(&bytes).await.expect("append");
+                writer.complete();
+            } else {
+                let half = &bytes[..bytes.len() / 2];
+                writer.append(half).await.expect("append");
+                writer.fail(MediaError::new(MediaErrorCode::DownloadFailed, "cut"));
+            }
+            let probed = FfmpegProcesses::default()
+                .probe_growing(&config, &file)
+                .await
+                .expect("probe");
+            assert!(probed.has_audio);
+            let known = probed.duration_sec;
+            assert_eq!(known.is_some(), whole || stated, "{name}: {known:?}");
+            assert!(known.is_none_or(|found| found > 19.0), "{name}: {known:?}");
+        }
+    }
 }
 
 /// An unreadable measurement falls back and aborts everything already started.
@@ -1075,6 +1417,74 @@ async fn a_dropped_window_stops_its_output() {
     );
 }
 
+/// A window that still encodes needs the downloaded source: retiring the
+/// first generation must not remove it before the last window is gone.
+#[tokio::test(start_paused = true)]
+async fn a_running_window_keeps_the_acquisition_of_a_retired_source() {
+    let dir = TempDir::new().expect("temp dir");
+    let processes = Arc::new(FakeProcesses::new(probe_video()));
+    let task = open_task(
+        Arc::clone(&processes),
+        MediaConfig::default(),
+        single_plan(),
+        dir.path().to_path_buf(),
+    );
+    let sender = wait_for_meter(&processes).await;
+    sender.send_modify(|progress| progress.complete = true);
+    let source = task.await.expect("task").expect("open");
+    processes.complete_main();
+    let window = source.window(1_234).await.expect("window");
+
+    source.abort();
+    drop(source);
+
+    let main = processes.main_file();
+    assert!(
+        main.path().exists(),
+        "the source of a running window was removed"
+    );
+    assert_eq!(processes.output_aborts(), 2, "only the first output stops");
+
+    drop(window);
+    assert!(!main.path().exists(), "the source survived its last window");
+}
+
+/// A seek replaced while its window still starts leaves nothing behind.
+#[tokio::test(start_paused = true)]
+async fn a_cancelled_window_removes_its_spool() {
+    let dir = TempDir::new().expect("temp dir");
+    let processes = Arc::new(FakeProcesses::new(probe_video()));
+    let task = open_task(
+        Arc::clone(&processes),
+        MediaConfig::default(),
+        single_plan(),
+        dir.path().to_path_buf(),
+    );
+    let sender = wait_for_meter(&processes).await;
+    sender.send_modify(|progress| progress.complete = true);
+    let source = task.await.expect("task").expect("open");
+    let spools = || {
+        std::fs::read_dir(dir.path())
+            .expect("spool dir")
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("normalized-")
+            })
+            .count()
+    };
+    assert_eq!(spools(), 1);
+    processes.first_fragment_hangs.store(true, Ordering::SeqCst);
+
+    let cancelled = tokio::time::timeout(Duration::from_millis(50), source.window(1_234)).await;
+
+    assert!(cancelled.is_err(), "the window must still be starting");
+    assert_eq!(processes.output_aborts(), 1, "its output kept running");
+    assert_eq!(spools(), 1, "the cancelled window left its spool");
+}
+
 /// Stopping one generation's output leaves the source, its meter and its
 /// acquisition running, so a later window can still be opened.
 #[tokio::test(start_paused = true)]
@@ -1264,6 +1674,105 @@ async fn head_duration_falls_back_to_the_hint() {
     assert_eq!(source.head().duration_cs, Some(1_250));
 }
 
+/// Without any known duration the play would end at a guess: the link takes the
+/// full ingestion, at once and with everything stopped.
+#[tokio::test(start_paused = true)]
+async fn a_source_without_a_known_duration_is_refused_at_once() {
+    let dir = TempDir::new().expect("temp dir");
+    let mut probe = probe_video();
+    probe.duration_sec = None;
+    let processes = Arc::new(FakeProcesses::new(probe));
+    let started = tokio::time::Instant::now();
+
+    let error = open_direct_with_hint(
+        &processes,
+        &MediaConfig::default(),
+        single_plan(),
+        dir.path(),
+        None,
+    )
+    .await
+    .err()
+    .expect("refused");
+
+    assert_eq!(error.code(), MediaErrorCode::UnsupportedSource);
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "waited for the level"
+    );
+    assert!(processes.jobs().is_empty());
+}
+
+/// The limit of the classic ingestion holds for a stream, on the probe as on
+/// the resolver's hint; a sound is not limited.
+#[tokio::test(start_paused = true)]
+async fn a_video_over_the_duration_limit_is_refused() {
+    let mut sound = probe_video();
+    sound.has_video = false;
+    sound.video_codec = None;
+    let mut unknown = probe_video();
+    unknown.duration_sec = None;
+    let config = |max| {
+        let mut config = MediaConfig::default();
+        config.video.max_duration_sec = Some(max);
+        config
+    };
+    for (probe, hint, max, refused) in [
+        (probe_video(), None, 599, true),
+        (probe_video(), None, 600, false),
+        (unknown.clone(), Some(600.0), 599, true),
+        (unknown, Some(600.0), 600, false),
+        (sound, None, 1, false),
+    ] {
+        let dir = TempDir::new().expect("temp dir");
+        let processes = Arc::new(FakeProcesses::new(probe));
+        let task = open_task_with_hint(
+            Arc::clone(&processes),
+            config(max),
+            single_plan(),
+            dir.path().to_path_buf(),
+            hint,
+        );
+        let sender = wait_for_meter(&processes).await;
+        sender.send_modify(|progress| progress.complete = true);
+        let opened = task.await.expect("task");
+        let code = opened.err().map(|error| error.code());
+        assert_eq!(
+            code,
+            refused.then_some(MediaErrorCode::VideoDurationLimit),
+            "limit {max}, hint {hint:?}"
+        );
+        assert_eq!(processes.jobs().is_empty(), refused);
+    }
+}
+
+/// The header is read from the real file, in the container the probe found.
+#[tokio::test]
+async fn the_declared_duration_is_read_from_the_file() {
+    let dir = TempDir::new().expect("temp dir");
+    let path = dir.path().join("sound.mp3");
+    let mut probe = probe_video();
+    probe.format_name = Some("mp3".to_string());
+    assert!(!super::normalizing::header_declares_duration(&path, &probe, 48).await);
+    let frame = [
+        &[0xff, 0xfb, 0x90, 0x40][..],
+        &[0; 32],
+        b"Xing\x00\x00\x00\x01\x00\x00\x00\x19",
+    ]
+    .concat();
+    std::fs::write(&path, frame).expect("file");
+    assert!(super::normalizing::header_declares_duration(&path, &probe, 48).await);
+    // The size given is the one before the probe.
+    probe.format_name = Some("mov,mp4,m4a,3gp,3g2,mj2".to_string());
+    std::fs::write(&path, b"\x00\x00\x00\x08moov").expect("file");
+    for (received, declared) in [(7, false), (8, true)] {
+        let found = super::normalizing::header_declares_duration(&path, &probe, received).await;
+        assert_eq!(found, declared, "{received}");
+    }
+    probe.format_name = Some("mpegts".to_string());
+    assert!(!super::normalizing::header_declares_duration(&path, &probe, 48).await);
+}
+
 /// A fragmented job encoding on NVENC.
 fn nvenc_job() -> FragmentedJob {
     FragmentedJob {
@@ -1338,4 +1847,63 @@ async fn nvenc_permits_bound_encoded_streams() {
     );
     drop(third);
     drop(copy);
+}
+
+/// A bounded encode is the real one: it stops when asked, and the permits say
+/// nothing of the hardware.
+#[tokio::test]
+async fn a_bounded_encode_stops_the_real_one() {
+    let dir = TempDir::new().expect("temp dir");
+    let config = MediaConfig::default();
+    for nvenc in [true, false] {
+        let inner = Arc::new(FakeProcesses::new(probe_video()).with_nvenc(nvenc));
+        let processes = PermitProcesses::new(
+            Arc::clone(&inner) as Arc<dyn MediaProcesses>,
+            Arc::new(Semaphore::new(1)),
+        );
+        assert_eq!(processes.nvenc_available(&config).await, nvenc);
+        let path = dir.path().join(format!("{nvenc}.mp4"));
+        let (writer, _file) = growing_file(path).expect("spool");
+        let output = processes
+            .spawn_fragmented(&config, nvenc_job(), writer)
+            .expect("encode");
+        assert_eq!(inner.output_aborts(), 0);
+        output.abort();
+        assert_eq!(inner.output_aborts(), 1);
+    }
+}
+
+/// Only the permits limit the encodes: ffmpeg alone always has room.
+#[test]
+fn ffmpeg_without_permits_always_has_a_free_slot() {
+    assert!(FfmpegProcesses::default().encode_slot_available());
+}
+
+/// An encode that ended gives its NVENC permit back even while its output is
+/// still being read: playback lasts far longer than the encode.
+#[tokio::test]
+async fn an_ended_encode_releases_its_permit_while_it_is_played() {
+    let dir = TempDir::new().expect("temp dir");
+    let inner = Arc::new(FakeProcesses::new(probe_video()));
+    let processes = PermitProcesses::new(
+        Arc::clone(&inner) as Arc<dyn MediaProcesses>,
+        Arc::new(Semaphore::new(1)),
+    );
+    let (writer, file) = growing_file(dir.path().join("first.mp4")).expect("first spool");
+    let _played = processes
+        .spawn_fragmented(&MediaConfig::default(), nvenc_job(), writer)
+        .expect("the first NVENC encode takes the only permit");
+    assert!(!processes.encode_slot_available());
+
+    let writer = inner.take_output_writer().await.expect("output writer");
+    writer.complete();
+    file.wait_finished().await.expect("the encode ended");
+
+    for _ in 0..200 {
+        if processes.encode_slot_available() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("the permit of an ended encode was never released");
 }

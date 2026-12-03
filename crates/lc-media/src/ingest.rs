@@ -143,7 +143,7 @@ pub struct MediaPipeline {
 /// Un seul point d'application : le plafond vaut pour les URL et les envois
 /// locaux, après la sonde et avant toute normalisation. Audio et images ne
 /// sont pas concernés ; une durée inconnue n'est pas comparée.
-fn enforce_video_duration_limit(
+pub fn enforce_video_duration_limit(
     config: &MediaConfig,
     kind: Option<MediaKind>,
     probed: Option<&ProbeInfo>,

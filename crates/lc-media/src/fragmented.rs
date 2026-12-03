@@ -8,15 +8,16 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::time::Duration;
 
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 use tokio::process::{Child, ChildStderr, ChildStdout, Command};
 use tokio::sync::watch;
 
 use crate::config::MediaConfig;
 use crate::error::{MediaError, MediaErrorCode, MediaResult};
 use crate::growing::{GrowingFile, GrowingWriter};
-use crate::loudness_live::feed;
+use crate::loudness_live::{end_of_input, feed};
 use crate::probe::ProbeInfo;
 use crate::transcode::{
     nvenc_decode_args, nvenc_quality_args, push_audio_level, resolve_video_encoder, scale_filter,
@@ -344,6 +345,23 @@ enum Outcome {
     Stopped,
 }
 
+/// How an output ended; an output without any media in it is a failure.
+fn output_end(outcome: Outcome, input: MediaResult<()>, playable: bool) -> MediaResult<()> {
+    match outcome {
+        Outcome::Exited { success: true, .. } => {
+            input?;
+            if playable {
+                Ok(())
+            } else {
+                Err(failure("ffmpeg n'a produit aucun fragment"))
+            }
+        }
+        Outcome::Exited { tail, .. } => Err(failure(format!("ffmpeg a échoué : {tail}"))),
+        Outcome::WriteFailed(error) => Err(error),
+        Outcome::Stopped => Err(failure("sortie normalisée interrompue")),
+    }
+}
+
 impl FragmentedOutput {
     /// Starts writing `job` into `out`. Needs a tokio runtime.
     pub fn spawn(
@@ -379,73 +397,43 @@ impl FragmentedOutput {
             .ok_or_else(|| unavailable("sortie d'erreur"))?;
 
         let mp3 = job.video == VideoTreatment::NoVideo;
+        let limits = OutputLimits {
+            stall: config.download.timeout,
+            max_bytes: config.download.max_size_bytes,
+        };
         let (fragment_tx, fragment) = watch::channel(None);
         let (stop, mut stopped) = watch::channel(false);
         tokio::spawn(async move {
             let mut out = out;
-            let feeder = match (&input, stdin) {
-                (Some(input), Some(stdin)) => Some(tokio::spawn(feed(input.clone(), stdin))),
+            let feeder = match (input, stdin) {
+                (Some(input), Some(stdin)) => {
+                    Some((tokio::spawn(feed(input.clone(), stdin)), input))
+                }
                 _ => None,
             };
             let outcome = tokio::select! {
-                outcome = run_ffmpeg(child, stdout, stderr, &mut out, mp3, &fragment_tx) => outcome,
+                outcome = run_ffmpeg(child, stdout, stderr, &mut out, mp3, &limits, &fragment_tx) => outcome,
                 // A dropped output closes the channel: stop in that case too.
                 _ = stopped.wait_for(|stop| *stop) => Outcome::Stopped,
             };
-            if let Some(feeder) = feeder {
-                feeder.abort();
-            }
-            // A reader sees a clean end of file on an aborted or failed input:
-            // only an input that really finished makes the output whole.
-            let input_state = match &input {
-                Some(input) if input.is_finished() => input.wait_finished().await.map(|_| ()),
-                Some(_) => Err(failure("source interrompue avant la fin")),
+            let input = match feeder {
+                Some((feeder, input)) => end_of_input(feeder, &input).await,
                 None => Ok(()),
             };
-            let error = match (outcome, input_state) {
-                // A video output that ended without any fragment is not a media
-                // file: `first_fragment` reports it, so the output must fail too.
-                (Outcome::Exited { success: true, .. }, Ok(()))
-                    if !mp3 && fragment_tx.borrow().is_none() =>
-                {
-                    Some(failure("ffmpeg n'a produit aucun fragment"))
-                }
-                (Outcome::Exited { success: true, .. }, Ok(())) => None,
-                (Outcome::Exited { success: true, .. }, Err(error)) => Some(error),
-                (Outcome::Exited { tail, .. }, _) => {
-                    Some(failure(format!("ffmpeg a échoué : {tail}")))
-                }
-                (Outcome::WriteFailed(error), _) => Some(error),
-                (Outcome::Stopped, _) => Some(failure("sortie normalisée interrompue")),
-            };
-            match error {
-                None => {
-                    // A short MP3 can end before the first-bytes threshold.
-                    let started = mp3 && out.received() > 0;
-                    out.complete();
-                    fragment_tx.send_if_modified(|state| {
-                        if state.is_some() {
-                            return false;
-                        }
-                        *state = Some(if started {
-                            Ok(())
-                        } else {
-                            Err(failure("ffmpeg n'a produit aucun fragment"))
-                        });
-                        true
-                    });
-                }
-                Some(error) => {
-                    out.fail(error.clone());
-                    fragment_tx.send_if_modified(|state| {
-                        let unset = state.is_none();
-                        if unset {
-                            *state = Some(Err(error));
-                        }
-                        unset
-                    });
-                }
+            // A short MP3 ends before the first-bytes threshold.
+            let playable = mp3 || fragment_tx.borrow().is_some();
+            let end = output_end(outcome, input, playable);
+            match &end {
+                Ok(()) => out.complete(),
+                Err(error) => out.fail(error.clone()),
             }
+            fragment_tx.send_if_modified(|state| {
+                let unset = state.is_none();
+                if unset {
+                    *state = Some(end);
+                }
+                unset
+            });
         });
         Ok(Self { fragment, stop })
     }
@@ -469,6 +457,16 @@ impl FragmentedOutput {
     }
 }
 
+/// Bounds of one output process.
+struct OutputLimits {
+    /// Longest silence of ffmpeg's stdout, and longest exit after its end.
+    ///
+    /// The source may legitimately stall as long as a download may last.
+    stall: Duration,
+    /// Largest output, same limit as the classic ingestion.
+    max_bytes: u64,
+}
+
 /// Pumps ffmpeg's stdout into `out` until it exits.
 async fn run_ffmpeg(
     mut child: Child,
@@ -476,17 +474,22 @@ async fn run_ffmpeg(
     stderr: ChildStderr,
     out: &mut GrowingWriter,
     mp3: bool,
+    limits: &OutputLimits,
     fragment: &watch::Sender<FragmentState>,
 ) -> Outcome {
     // ffmpeg blocks on a full stderr pipe: it is drained for its whole life.
     let log = tokio::spawn(read_log_tail(BufReader::new(stderr)));
-    let pumped = pump(stdout, out, mp3, fragment).await;
+    let pumped = pump(stdout, out, mp3, limits, fragment).await;
     if let Err(error) = pumped {
         let _killed = child.kill().await;
         let _tail = log.await;
         return Outcome::WriteFailed(error);
     }
-    let status = child.wait().await;
+    let Ok(status) = tokio::time::timeout(limits.stall, child.wait()).await else {
+        let _killed = child.kill().await;
+        let _tail = log.await;
+        return Outcome::WriteFailed(stalled());
+    };
     let tail = log.await.unwrap_or_default();
     Outcome::Exited {
         success: status.is_ok_and(|status| status.success()),
@@ -494,22 +497,31 @@ async fn run_ffmpeg(
     }
 }
 
-async fn pump(
-    mut stdout: ChildStdout,
+fn stalled() -> MediaError {
+    failure("ffmpeg ne répond plus")
+}
+
+async fn pump<R: AsyncRead + Unpin>(
+    mut stdout: R,
     out: &mut GrowingWriter,
     mp3: bool,
+    limits: &OutputLimits,
     fragment: &watch::Sender<FragmentState>,
 ) -> MediaResult<()> {
     let mut buffer = vec![0u8; 64 * 1024];
     let mut scanner = MoofScanner::default();
     let mut started = false;
     loop {
-        let read = stdout
-            .read(&mut buffer)
+        let read = tokio::time::timeout(limits.stall, stdout.read(&mut buffer))
             .await
+            .map_err(|_| stalled())?
             .map_err(|error| failure(format!("lecture de la sortie ffmpeg : {error}")))?;
         if read == 0 {
             return Ok(());
+        }
+        let chunk = u64::try_from(read).unwrap_or(u64::MAX);
+        if out.received().saturating_add(chunk) > limits.max_bytes {
+            return Err(failure("sortie normalisée trop volumineuse"));
         }
         out.append(&buffer[..read]).await?;
         if !started {
@@ -555,7 +567,6 @@ async fn read_log_tail<R: tokio::io::AsyncBufRead + Unpin>(mut log: R) -> String
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     fn gain() -> AudioLevel {
         AudioLevel::Gain {
@@ -804,6 +815,22 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_window_of_a_cpu_encode_moves_to_nvenc() {
+        let config = MediaConfig::default();
+        let probed = probed(720, "hevc");
+        let first = plan_video_treatment(&probed, &config, false);
+        assert!(matches!(
+            &first,
+            VideoTreatment::Encode { encoder, .. } if encoder == "libx264"
+        ));
+        assert!(matches!(
+            window_video_treatment(&first, &probed, &config, true).expect("NVENC window"),
+            VideoTreatment::Encode { encoder, .. } if encoder == NVENC_ENCODER
+        ));
+        assert!(window_video_treatment(&first, &probed, &config, false).is_err());
+    }
+
     fn mp4_box(kind: [u8; 4], payload: usize) -> Vec<u8> {
         let mut bytes = ((payload + 8) as u32).to_be_bytes().to_vec();
         bytes.extend_from_slice(&kind);
@@ -836,6 +863,20 @@ mod tests {
     }
 
     #[test]
+    fn the_scanner_passes_an_empty_box_and_stops_at_a_broken_size() {
+        let moof = mp4_box(*b"moof", 4);
+        let empty = [mp4_box(*b"free", 0), moof.clone()].concat();
+        assert!(MoofScanner::default().feed(&empty));
+        // A size under its own header, and a box open until the end.
+        for size in [2u32, 0] {
+            let mut broken = size.to_be_bytes().to_vec();
+            broken.extend_from_slice(b"mdat");
+            broken.extend_from_slice(&moof);
+            assert!(!MoofScanner::default().feed(&broken), "size {size}");
+        }
+    }
+
+    #[test]
     fn the_scanner_reads_a_64_bit_box_size() {
         let mut stream = 1u32.to_be_bytes().to_vec();
         stream.extend_from_slice(b"mdat");
@@ -844,6 +885,146 @@ mod tests {
         stream.extend(mp4_box(*b"moof", 4));
         let mut scanner = MoofScanner::default();
         assert!(stream.chunks(5).any(|part| scanner.feed(part)));
+    }
+
+    fn limits(stall_ms: u64, max_bytes: u64) -> OutputLimits {
+        OutputLimits {
+            stall: Duration::from_millis(stall_ms),
+            max_bytes,
+        }
+    }
+
+    /// Pumps `bytes`; tells whether the output started.
+    async fn started(bytes: &[u8], mp3: bool) -> bool {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut writer, _file) =
+            crate::growing::growing_file(dir.path().join("out")).expect("output spool");
+        let (fragment, state) = watch::channel(None);
+        pump(bytes, &mut writer, mp3, &limits(5_000, u64::MAX), &fragment)
+            .await
+            .expect("pumped");
+        let started = matches!(*state.borrow(), Some(Ok(())));
+        started
+    }
+
+    #[tokio::test]
+    async fn an_output_starts_with_its_first_64_kib_of_sound_or_its_first_fragment() {
+        assert!(!started(&vec![7u8; 65_535], true).await);
+        assert!(started(&vec![7u8; 65_536], true).await);
+        let header = mp4_box(*b"ftyp", 100_000);
+        assert!(!started(&header, false).await);
+        let with_fragment = [header, mp4_box(*b"moof", 40)].concat();
+        assert!(started(&with_fragment, false).await);
+    }
+
+    #[test]
+    fn an_output_is_whole_only_if_everything_went_well() {
+        let exited = |success| Outcome::Exited {
+            success,
+            tail: "le journal".to_string(),
+        };
+        let cut = || Err(failure("source coupée"));
+        assert!(output_end(exited(true), Ok(()), true).is_ok());
+        for (outcome, input, playable, message) in [
+            (exited(true), Ok(()), false, "aucun fragment"),
+            (exited(true), cut(), true, "source coupée"),
+            (exited(false), Ok(()), true, "le journal"),
+            (
+                Outcome::WriteFailed(failure("disque plein")),
+                Ok(()),
+                true,
+                "disque plein",
+            ),
+            (Outcome::Stopped, Ok(()), true, "interrompue"),
+        ] {
+            let error = output_end(outcome, input, playable).expect_err(message);
+            assert!(error.to_string().contains(message), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_log_tail_keeps_the_last_lines_shortened() {
+        let mut log: String = (0..12).map(|line| format!("line {line}\n\n")).collect();
+        log.push_str(&"x".repeat(400));
+        let tail = read_log_tail(log.as_bytes()).await;
+        let lines: Vec<&str> = tail.split(" | ").collect();
+        assert_eq!(lines.len(), 8);
+        assert_eq!(lines[0], "line 5");
+        assert_eq!(lines[7], "x".repeat(300));
+    }
+
+    async fn pumped(
+        stdout: impl AsyncRead + Unpin,
+        limits: &OutputLimits,
+    ) -> (MediaResult<()>, u64) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut writer, file) =
+            crate::growing::growing_file(dir.path().join("out.mp3")).expect("output spool");
+        let (fragment, _state) = watch::channel(None);
+        let result = pump(stdout, &mut writer, true, limits, &fragment).await;
+        (result, file.received())
+    }
+
+    #[tokio::test]
+    async fn an_output_at_the_size_limit_is_kept() {
+        let (result, received) = pumped(&[7u8; 100][..], &limits(5_000, 100)).await;
+        result.expect("the limit itself is allowed");
+        assert_eq!(received, 100);
+    }
+
+    #[tokio::test]
+    async fn an_output_over_the_size_limit_fails() {
+        let (result, received) = pumped(&[7u8; 101][..], &limits(5_000, 100)).await;
+        let error = result.expect_err("over the limit");
+        assert!(error.to_string().contains("volumineuse"), "{error}");
+        assert_eq!(received, 0);
+    }
+
+    #[tokio::test]
+    async fn a_silent_ffmpeg_fails_instead_of_blocking() {
+        let (_never_written, silent) = tokio::io::duplex(16);
+        let bounds = limits(50, 100);
+        let (result, _) = tokio::time::timeout(Duration::from_secs(10), pumped(silent, &bounds))
+            .await
+            .expect("the pump gives up");
+        let error = result.expect_err("stalled");
+        assert!(error.to_string().contains("répond plus"), "{error}");
+    }
+
+    #[tokio::test]
+    #[ignore = "nécessite ffmpeg/ffprobe installés"]
+    async fn a_source_aborted_after_its_end_does_not_complete_the_output() {
+        let config = MediaConfig::default();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = dir.path().join("source.mp4");
+        make_source(&config, &source, false).await;
+        let bytes = std::fs::read(&source).expect("read source");
+        let (mut source_writer, source_file) =
+            crate::growing::growing_file(dir.path().join("spool.mp4")).expect("source spool");
+        let (out_writer, out_file) =
+            crate::growing::growing_file(dir.path().join("out.mp4")).expect("output spool");
+        let output = FragmentedOutput::spawn(
+            &config,
+            copy_job(source_file.clone(), AudioLevel::Keep),
+            out_writer,
+        )
+        .expect("spawn");
+        let split = bytes.len() * 6 / 10;
+        source_writer.append(&bytes[..split]).await.expect("append");
+        tokio::time::timeout(Duration::from_secs(30), output.first_fragment())
+            .await
+            .expect("a fragment before the abort")
+            .expect("first fragment");
+        // The download ends whole, but the rest is removed before ffmpeg reads
+        // it: nothing is awaited between the last publish and the abort.
+        source_writer.append(&bytes[split..]).await.expect("append");
+        source_writer.complete();
+        source_file.abort();
+        assert!(source_file.wait_finished().await.is_ok());
+        let ended = tokio::time::timeout(Duration::from_secs(30), out_file.wait_finished())
+            .await
+            .expect("output ends");
+        assert!(ended.is_err(), "a truncated output must not complete");
     }
 
     async fn make_source(config: &MediaConfig, path: &std::path::Path, with_audio: bool) {
@@ -993,6 +1174,68 @@ mod tests {
         assert!(ended.is_err(), "an aborted source must not complete");
     }
 
+    /// A sound shorter than the first-bytes threshold only starts at its end.
+    #[tokio::test]
+    #[ignore = "nécessite ffmpeg/ffprobe installés"]
+    async fn a_short_sound_is_whole_and_playable() {
+        let config = MediaConfig::default();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = dir.path().join("source.wav");
+        let made = tokio::process::Command::new(&config.tools.ffmpeg)
+            .args(["-v", "error", "-f", "lavfi", "-i", "sine=duration=1"])
+            .arg(&source)
+            .status()
+            .await
+            .expect("ffmpeg runs");
+        assert!(made.success());
+        let (out_writer, out_file) =
+            crate::growing::growing_file(dir.path().join("out.mp3")).expect("output spool");
+        let from = InputFeed::File(source);
+        let sound = job(OutputInputs::Single { from }, 0, VideoTreatment::NoVideo);
+        let output = FragmentedOutput::spawn(&config, sound, out_writer).expect("spawn");
+        tokio::time::timeout(Duration::from_secs(30), output.first_fragment())
+            .await
+            .expect("first_fragment resolves")
+            .expect("playable");
+        let size = out_file.wait_finished().await.expect("whole output");
+        assert!((1..65_536).contains(&size), "{size} bytes");
+    }
+
+    /// Aborting or dropping an output stops its ffmpeg, which would otherwise
+    /// wait for a source that never ends.
+    #[tokio::test]
+    #[ignore = "nécessite ffmpeg/ffprobe installés"]
+    async fn a_stopped_output_ends_as_failed() {
+        let config = MediaConfig::default();
+        let dir = tempfile::tempdir().expect("tempdir");
+        for dropped in [false, true] {
+            let (_source_writer, source_file) =
+                crate::growing::growing_file(dir.path().join(format!("in-{dropped}")))
+                    .expect("source spool");
+            let (out_writer, out_file) =
+                crate::growing::growing_file(dir.path().join(format!("out-{dropped}")))
+                    .expect("output spool");
+            let output = FragmentedOutput::spawn(
+                &config,
+                copy_job(source_file, AudioLevel::Keep),
+                out_writer,
+            )
+            .expect("spawn");
+            let running = if dropped {
+                drop(output);
+                None
+            } else {
+                output.abort();
+                Some(output)
+            };
+            let ended = tokio::time::timeout(Duration::from_secs(30), out_file.wait_finished())
+                .await
+                .expect("output ends");
+            assert!(ended.is_err(), "dropped: {dropped}");
+            drop(running);
+        }
+    }
+
     #[tokio::test]
     #[ignore = "nécessite ffmpeg/ffprobe installés"]
     async fn first_fragment_reports_an_ffmpeg_that_fails_early() {
@@ -1091,5 +1334,16 @@ mod tests {
     fn software_encoding_adds_no_gpu_decoder() {
         let args = encode_args(&probed(720, "hevc"), false, file_input());
         assert!(!args.iter().any(|arg| arg == "-hwaccel"));
+    }
+
+    #[test]
+    fn only_nvenc_takes_the_nvenc_quality_options() {
+        let quality = nvenc_quality_args();
+        let quality: Vec<&str> = quality.iter().map(AsRef::as_ref).collect();
+        assert!(!quality.is_empty());
+        let nvenc = encode_args(&probed(720, "hevc"), true, file_input());
+        assert!(window(&nvenc, &quality), "{nvenc:?}");
+        let cpu = encode_args(&probed(720, "hevc"), false, file_input());
+        assert!(!window(&cpu, &quality), "{cpu:?}");
     }
 }

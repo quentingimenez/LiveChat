@@ -2020,6 +2020,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fragments_are_downloaded_together_only_when_asked() {
+        for (fragments, expected) in [(0, None), (1, None), (2, Some("2"))] {
+            let mut config = MediaConfig::default();
+            config.tools.ytdlp_concurrent_fragments = fragments;
+            let args = ytdlp_common_args(&config, "best", &YtdlpOptions::default());
+            let value = args
+                .iter()
+                .position(|arg| arg == "--concurrent-fragments")
+                .map(|index| args[index + 1].as_str());
+            assert_eq!(value, expected, "{fragments}");
+        }
+    }
+
+    #[test]
     fn card_image_conversion_keeps_small_images_at_their_size() {
         let args = card_image_png_args(Path::new("photo.jpg"), Path::new("photo.png"));
         let filter = args

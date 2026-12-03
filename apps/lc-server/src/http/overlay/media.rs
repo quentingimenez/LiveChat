@@ -63,19 +63,18 @@ use axum::response::Response;
 use lc_domain::{GuildId, MediaAsset, MediaAssetId, MediaKind, OverlayClientId};
 use lc_media::fragmented::{
     build_fragmented_args, plan_video_treatment, window_video_treatment, FragmentedJob, InputFeed,
-    OutputInputs, VideoTreatment,
+    OutputInputs,
 };
 use lc_media::probe::probe;
-use lc_media::transcode::{AudioLevel, NVENC_ENCODER};
+use lc_media::transcode::AudioLevel;
 use serde::Deserialize;
-use tokio::io::AsyncReadExt;
-use tokio::process::ChildStderr;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tower::ServiceExt as _;
 use tower_http::services::ServeFile;
 use tracing::warn;
 
 use crate::app::AppState;
-use crate::media::normalizing::nvenc_is_available;
+use crate::media::normalizing::{is_nvenc_encode, nvenc_is_available};
 use crate::media::progressive::ProgressiveSource;
 use crate::media::settings::media_config_for_state;
 use crate::media_url;
@@ -239,7 +238,13 @@ pub async fn get_media(
     // Un flux progressif sert l'asset encore `PROCESSING` : ses octets arrivent
     // déjà. Sans cette exception, ni le `playOnce` progressif ni l'item de board
     // ajouté avant la fin de l'ingestion ne pourraient être lus.
-    let progressive = state.progressive.source(&asset.id).await;
+    // Une fois l'asset `READY`, une nouvelle requête lit le fichier final, qui
+    // accepte les seeks ; les corps déjà ouverts gardent leur flux.
+    let progressive = if asset.is_ready() {
+        None
+    } else {
+        state.progressive.source(&asset.id).await
+    };
     if progressive.is_none() && (!asset.is_ready() || asset.is_expired_at(timestamp)) {
         warn!(
             asset_id = %asset_key,
@@ -330,18 +335,8 @@ pub async fn get_media(
 
     touch_asset(&state, &asset, timestamp).await;
 
-    if let Some(start_cs) = start_cs {
-        let duration_cs = asset
-            .duration_cs
-            .and_then(|duration| u64::try_from(duration).ok())
-            .filter(|duration| *duration > 0)
-            .or_else(|| {
-                asset
-                    .duration_sec
-                    .filter(|seconds| *seconds > 0)
-                    .and_then(|seconds| u64::try_from(seconds).ok())
-                    .map(|seconds| seconds.saturating_mul(100))
-            });
+    if let Some(start_cs) = start_cs.filter(|start_cs| *start_cs > 0) {
+        let duration_cs = known_duration_cs(&asset);
         if start_cs_is_past_end(start_cs, duration_cs) {
             warn!(
                 asset_id = %asset_key,
@@ -461,6 +456,17 @@ pub(super) fn parse_start_cs(raw: Option<&str>) -> Result<Option<u64>, Response>
             Err(media_bad_position())
         }
     }
+}
+
+/// Duration of a media, in hundredths; `None` when its row has none.
+pub(super) fn known_duration_cs(asset: &MediaAsset) -> Option<u64> {
+    let seconds = asset
+        .duration_sec
+        .and_then(|seconds| seconds.checked_mul(100));
+    [asset.duration_cs, seconds]
+        .into_iter()
+        .flatten()
+        .find_map(|duration| u64::try_from(duration).ok().filter(|cs| *cs > 0))
 }
 
 /// Vrai quand `start_cs` atteint ou dépasse une durée connue (en centièmes).
@@ -601,10 +607,10 @@ fn serve_progressive(
 ) -> Response {
     let head = source.head().clone();
     let total = head.total_bytes;
-    let mime = if asset.mime.is_empty() {
-        head.content_type.as_str()
-    } else {
+    let mime = if head.content_type.is_empty() {
         asset.mime.as_str()
+    } else {
+        head.content_type.as_str()
     };
 
     let parsed = range
@@ -700,7 +706,7 @@ const READY_WINDOW_STDERR_TAIL: usize = 4 * 1024;
 /// Drains ffmpeg's stderr and returns its last [`READY_WINDOW_STDERR_TAIL`]
 /// bytes, so a failure can be logged without blocking the process on a full
 /// pipe or keeping an unbounded log.
-async fn read_ready_window_stderr(mut stderr: ChildStderr) -> String {
+pub(super) async fn read_ready_window_stderr(mut stderr: impl AsyncRead + Unpin) -> String {
     let mut tail = Vec::new();
     let mut buffer = [0u8; 4 * 1024];
     loop {
@@ -776,21 +782,20 @@ async fn serve_ready_window(
             return media_window_unavailable();
         }
     };
-    let permit: Option<tokio::sync::OwnedSemaphorePermit> = match &treatment {
-        VideoTreatment::Encode { encoder, .. } if encoder == NVENC_ENCODER => {
-            match state.progressive.limits().nvenc.try_acquire_owned() {
-                Ok(permit) => Some(permit),
-                Err(_) => {
-                    warn!(
-                        path = %file.display(),
-                        start_cs,
-                        "aucun slot NVENC libre pour une fenêtre de média prêt"
-                    );
-                    return media_window_unavailable();
-                }
+    let permit: Option<tokio::sync::OwnedSemaphorePermit> = if is_nvenc_encode(&treatment) {
+        match state.progressive.limits().nvenc.try_acquire_owned() {
+            Ok(permit) => Some(permit),
+            Err(_) => {
+                warn!(
+                    path = %file.display(),
+                    start_cs,
+                    "aucun slot NVENC libre pour une fenêtre de média prêt"
+                );
+                return media_window_unavailable();
             }
         }
-        _ => None,
+    } else {
+        None
     };
 
     let job = FragmentedJob {

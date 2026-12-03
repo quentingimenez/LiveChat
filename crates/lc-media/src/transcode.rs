@@ -464,6 +464,19 @@ pub async fn normalize_audio(
     Ok(normalized)
 }
 
+/// Extracts the embedded cover of the audio file `input` next to the stored
+/// `output`. Best effort: `None` without a cover.
+pub async fn embedded_cover(
+    input: &Path,
+    output: &Path,
+    config: &MediaConfig,
+) -> Option<NormalizedCover> {
+    let probed = probe::probe(&config.tools.ffprobe, input, config.download.timeout)
+        .await
+        .ok()?;
+    extract_cover(input, output, &probed.cover?, config).await
+}
+
 /// Smallest cover kept: below this, the "picture" is a placeholder.
 const MIN_COVER_BYTES: u64 = 256;
 
@@ -1112,13 +1125,18 @@ pub fn level_for(measured: Loudness, targets: &LoudnormTargets) -> AudioLevel {
     if gain_db.abs() <= LEVEL_TOLERANCE_DB && peak_ok {
         return AudioLevel::Keep;
     }
+    AudioLevel::Gain {
+        gain_db: (gain_db * 100.0).round() / 100.0,
+        limit: limiter_ceiling(targets),
+    }
+}
+
+/// Linear limiter ceiling of the true-peak target.
+pub(crate) fn limiter_ceiling(targets: &LoudnormTargets) -> f64 {
     let limit = 10f64
         .powf(targets.true_peak_dbtp / 20.0)
         .clamp(MIN_LIMIT, 1.0);
-    AudioLevel::Gain {
-        gain_db: (gain_db * 100.0).round() / 100.0,
-        limit: (limit * 1000.0).round() / 1000.0,
-    }
+    (limit * 1000.0).round() / 1000.0
 }
 
 /// Measures the track and chooses its treatment (see [`AudioLevel`]).

@@ -78,7 +78,6 @@ pub fn exact_level_render_args(
     video: Option<&Path>,
     audio_source: &Path,
     level: &AudioLevel,
-    mp3: bool,
     dest: &Path,
 ) -> Vec<String> {
     let mut args = base_args();
@@ -105,7 +104,6 @@ pub fn exact_level_render_args(
             "+faststart".to_string(),
         ]);
     } else {
-        debug_assert!(mp3, "an audio-only render is an MP3");
         args.extend([
             "-i".to_string(),
             audio_source.display().to_string(),
@@ -172,13 +170,7 @@ pub async fn finalize_estimated(
         .await
         .ok();
     let level = transcode::measure_audio_level(audio_source, probed.as_ref(), config).await;
-    let args = exact_level_render_args(
-        has_video.then_some(output),
-        audio_source,
-        &level,
-        !has_video,
-        dest,
-    );
+    let args = exact_level_render_args(has_video.then_some(output), audio_source, &level, dest);
     let duration = probed.as_ref().and_then(|probed| probed.duration_sec);
     process::run_command(
         &config.tools.ffmpeg,
@@ -240,7 +232,6 @@ mod tests {
             Some(Path::new("picture.mp4")),
             Path::new("audio-source.mp4"),
             &AudioLevel::Keep,
-            false,
             Path::new("final.mp4"),
         );
         assert_eq!(
@@ -279,7 +270,6 @@ mod tests {
             Some(Path::new("picture.mp4")),
             Path::new("audio-source.mp3"),
             &gain(),
-            false,
             Path::new("final.mp4"),
         );
         let filter = args
@@ -303,7 +293,6 @@ mod tests {
             None,
             Path::new("audio-source.mp4"),
             &gain(),
-            true,
             Path::new("final.mp3"),
         );
         assert_eq!(
@@ -337,7 +326,6 @@ mod tests {
             None,
             Path::new("audio-source.mp4"),
             &AudioLevel::Keep,
-            true,
             Path::new("final.mp3"),
         );
         assert!(!args.iter().any(|arg| arg == "-af"));

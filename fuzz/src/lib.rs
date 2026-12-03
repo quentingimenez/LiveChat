@@ -108,13 +108,28 @@ pub fn html_parsers(data: &[u8]) {
     }
 }
 
+/// Reads the header of an untrusted media file: no input may panic, and an
+/// unknown container never states its duration.
+pub fn media_header(data: &[u8]) {
+    use lc_media::declared_duration::declares_duration;
+    let received = data.len() as u64;
+    for format in ["mov,mp4,m4a,3gp,3g2,mj2", "mp3"] {
+        let _ = declares_duration(Some(format), &mut std::io::Cursor::new(data), received);
+    }
+    assert!(!declares_duration(
+        None,
+        &mut std::io::Cursor::new(data),
+        received
+    ));
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
     use lc_protocol::{ClientMessage, Envelope, ServerMessage};
 
-    use super::{html_parsers, media_url, protocol_frame};
+    use super::{html_parsers, media_header, media_url, protocol_frame};
 
     fn read_seed_dir(dir: &str) -> Vec<std::path::PathBuf> {
         let mut entries: Vec<_> = std::fs::read_dir(dir)
@@ -152,6 +167,17 @@ mod tests {
             "https://youtu.be/abc",
         ] {
             media_url(url.as_bytes());
+        }
+
+        for header in [
+            &b"\x00\x00\x00\x10moov\x00\x00\x00\x08mvex\x00\x00\x00\x08moof"[..],
+            b"\x00\x00\x00\x2csidx\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x1e\x00\x00\x00\x00",
+            b"\x00\x00\x00\x01free\xff\xff\xff\xff\xff\xff\xff\xff",
+            b"ID3\x04\x00\x10\x7f\x7f\x7f\x7f",
+            b"\xff\xfb\x90\xc0\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00Info\x00\x00\x00\x03\x00\x00\x00\x19\xff\xff\xff\xff",
+            b"\xff\xfb\x90\x40\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00VBRI\x00\x01\x00\x00\x00\x00\x00\x00\x10\x00\x00\x00\x00\x19",
+        ] {
+            media_header(header);
         }
     }
 

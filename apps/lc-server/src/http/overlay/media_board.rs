@@ -1677,17 +1677,13 @@ pub(crate) async fn delete_item_payload(
     // L'auteur est lu avant la suppression : c'est lui qui distingue une
     // modération d'un simple retrait de son propre média.
     let creator = overlay_audit::creator_member(db, item_id).await;
-    let now = now(state);
-    let release_seconds = i64::try_from(state.runtime().media_cache_ttl_hours())
-        .unwrap_or(i64::MAX / 3_600)
-        .saturating_mul(3_600);
-    let released_expiry = now + time::Duration::seconds(release_seconds);
     let deleted = delete_item_and_release(
         db,
         item_id,
         actor.guild_id(),
+        None,
         &[Some(existing.media_asset_id), existing.artwork_asset_id],
-        released_expiry,
+        released_expiry(state),
     )
     .await
     .map_err(|db_error| db_failure("overlay_media_board.delete", &db_error))?;
@@ -2380,24 +2376,40 @@ fn corrupt_row(detail: String) -> lc_db::DbError {
     }
 }
 
+/// When a media that no card shows any more leaves the cache.
+pub(super) fn released_expiry(state: &AppState) -> UtcDateTime {
+    let release_seconds = i64::try_from(state.runtime().media_cache_ttl_hours())
+        .unwrap_or(i64::MAX / 3_600)
+        .saturating_mul(3_600);
+    now(state) + time::Duration::seconds(release_seconds)
+}
+
 /// Supprime un item de board et libère l'expiration épinglée si l'asset n'est
 /// plus référencé, le tout dans une transaction (AUD-A2-013).
-async fn delete_item_and_release(
+///
+/// With `shown`, only an item that still shows this media is deleted.
+pub(super) async fn delete_item_and_release(
     db: &Db,
     item_id: MediaBoardItemId,
     guild_id: &GuildId,
+    shown: Option<MediaAssetId>,
     asset_ids: &[Option<MediaAssetId>],
     released_expiry: UtcDateTime,
 ) -> lc_db::DbResult<bool> {
     let mut transaction = db.pool().begin().await.map_err(lc_db::DbError::from)?;
 
-    let deleted = sqlx::query("DELETE FROM media_board_items WHERE id = ? AND guild_id = ?")
-        .bind(item_id.to_canonical())
-        .bind(guild_id.as_str())
-        .execute(&mut *transaction)
-        .await
-        .map_err(lc_db::DbError::from)?
-        .rows_affected()
+    let shown = shown.map(|asset_id| asset_id.to_canonical());
+    let deleted = sqlx::query(
+        "DELETE FROM media_board_items \
+          WHERE id = ? AND guild_id = ? AND media_asset_id = COALESCE(?, media_asset_id)",
+    )
+    .bind(item_id.to_canonical())
+    .bind(guild_id.as_str())
+    .bind(shown)
+    .execute(&mut *transaction)
+    .await
+    .map_err(lc_db::DbError::from)?
+    .rows_affected()
         > 0;
 
     for media_asset_id in asset_ids.iter().flatten().filter(|_| deleted) {

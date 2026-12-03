@@ -264,42 +264,8 @@ pub async fn start_acquisition(
                 &header_pairs,
             )
             .await?;
-            let status = response.status();
-            if !status.is_success() {
-                return Err(http::request_error_for_status(status.as_u16(), &url));
-            }
-            let content_type = response
-                .headers()
-                .get(CONTENT_TYPE)
-                .and_then(|value| value.to_str().ok())
-                .unwrap_or_default()
-                .to_owned();
-            if !http_content_type_is_media(&content_type) {
-                return Err(MediaError::new(
-                    MediaErrorCode::UnsupportedSource,
-                    format!(
-                        "la source a répondu un contenu qui n'est pas un média (content-type « {content_type} »)"
-                    ),
-                ));
-            }
-            if let Some(declared) = declared_content_length(response.headers()) {
-                if declared > config.download.max_size_bytes {
-                    return Err(MediaError::new(
-                        MediaErrorCode::FileTooLarge,
-                        format!(
-                            "le média déclaré dépasse la taille maximale autorisée ({declared} > {} octets)",
-                            config.download.max_size_bytes
-                        ),
-                    ));
-                }
-            }
-            let sequence = next_sequence();
-            let (writer, file) = growing_file(spool_path(dir, sequence, "main"))?;
-            tokio::spawn(pump(response, writer, config.download.max_size_bytes));
-            Ok(Acquired {
-                main: file,
-                audio: None,
-            })
+            let main = spool_response(response, &url, config.download.max_size_bytes, dir)?;
+            Ok(Acquired { main, audio: None })
         }
         AcquirePlan::YtdlpSingle { url } => {
             // `b` asks for one best file. A site that only exposes split
@@ -329,6 +295,46 @@ pub async fn start_acquisition(
     }
 }
 
+/// Spools the body of a response, once its headers describe a media that fits.
+fn spool_response(
+    response: reqwest::Response,
+    url: &str,
+    max_size_bytes: u64,
+    dir: &Path,
+) -> MediaResult<GrowingFile> {
+    let status = response.status();
+    if !status.is_success() {
+        return Err(http::request_error_for_status(status.as_u16(), url));
+    }
+    let content_type = response
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    if !http_content_type_is_media(&content_type) {
+        return Err(MediaError::new(
+            MediaErrorCode::UnsupportedSource,
+            format!(
+                "la source a répondu un contenu qui n'est pas un média (content-type « {content_type} »)"
+            ),
+        ));
+    }
+    if let Some(declared) = declared_content_length(response.headers()) {
+        if declared > max_size_bytes {
+            return Err(MediaError::new(
+                MediaErrorCode::FileTooLarge,
+                format!(
+                    "le média déclaré dépasse la taille maximale autorisée ({declared} > {max_size_bytes} octets)"
+                ),
+            ));
+        }
+    }
+    let (writer, file) = growing_file(spool_path(dir, next_sequence(), "main"))?;
+    tokio::spawn(pump(response, writer, max_size_bytes));
+    Ok(file)
+}
+
 /// Erreur d'une source qui ne peut pas être lue en flux progressif.
 fn unsupported(message: &str) -> MediaError {
     MediaError::new(MediaErrorCode::UnsupportedSource, message)
@@ -344,12 +350,12 @@ fn spool_path(dir: &Path, sequence: u64, track: &str) -> PathBuf {
     dir.join(format!("acquire-{sequence}-{track}"))
 }
 
-/// Chemin du jar de cookies d'une acquisition (`acquire-<n>-cookies.txt`).
+/// Private directory of one `yt-dlp` process (`acquire-<n>-<track>-work`).
 ///
-/// Le préfixe `acquire-` est aussi celui que le nettoyage des spools résiduels
-/// supprime : un jar laissé par un crash ne survit pas au démarrage suivant.
-fn cookie_path(dir: &Path, sequence: u64) -> PathBuf {
-    dir.join(format!("acquire-{sequence}-cookies.txt"))
+/// The stale spool cleanup removes the `acquire-` prefix: a directory left by a
+/// crash, with the cookies it holds, does not outlive the next start.
+fn work_path(dir: &Path, sequence: u64, track: &str) -> PathBuf {
+    dir.join(format!("acquire-{sequence}-{track}-work"))
 }
 
 /// `true` si le chemin de l'URL se termine par `.m3u8` (insensible à la casse).
@@ -395,29 +401,20 @@ fn spawn_ytdlp_stream(
     track: &str,
 ) -> MediaResult<GrowingFile> {
     let mut args = build_ytdlp_stream_args(config, url, format);
-    // Chaque acquisition a son propre jar, supprimé avec la supervision : les
-    // `yt-dlp` concurrents ne se disputent plus le `cookies.txt` partagé et le
-    // secret ne reste pas sur le disque.
-    let cookie_file = CookieFile {
-        path: cookie_path(dir, sequence),
-    };
+    // Writing to its standard output, `yt-dlp` still keeps its fragments in its
+    // current directory, under names that do not depend on the media: two
+    // processes in one directory would mix them up. The cookies live there too.
+    let work = WorkDir::create(&work_path(dir, sequence, track))?;
     add_source_cookie_args_named(
         &mut args,
         config,
         url,
-        &cookie_file.path,
+        &work.path.join("cookies.txt"),
         &YtdlpOptions::default(),
     )?;
     let (writer, file) = growing_file(spool_path(dir, sequence, track))?;
     let program = config.tools.ytdlp.display().to_string();
-    let mut child = match Command::new(&config.tools.ytdlp)
-        .args(&args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-    {
+    let mut child = match ytdlp_command(&config.tools.ytdlp, &args, &work.path).spawn() {
         Ok(child) => child,
         Err(error) => {
             file.abort();
@@ -444,34 +441,96 @@ fn spawn_ytdlp_stream(
         file: file.clone(),
         timeout: config.download.timeout,
         max_size_bytes: config.download.max_size_bytes,
-        cookie_file,
+        work,
     };
     tokio::spawn(supervise_ytdlp(supervisor));
     Ok(file)
 }
 
-/// Jar de cookies d'un processus `yt-dlp`, supprimé quand la supervision finit.
+/// Command of a `yt-dlp` that runs in its own directory `work`.
+fn ytdlp_command(program: &Path, args: &[String], work: &Path) -> Command {
+    // A bare name is searched in `PATH`; a path is relative to the server.
+    let program = match program.components().count() {
+        1 => program.to_path_buf(),
+        _ => std::path::absolute(program).unwrap_or_else(|_| program.to_path_buf()),
+    };
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .current_dir(work)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    command
+}
+
+/// Tries left to a work directory whose removal failed, and the pause before
+/// each.
+const WORK_DIR_REMOVALS: u32 = 10;
+const WORK_DIR_REMOVAL_PAUSE: Duration = Duration::from_millis(500);
+
+/// Private directory of a `yt-dlp` process, removed when its supervision ends.
 ///
-/// Possédé par la tâche de supervision, il disparaît sur tous les chemins de
-/// sortie : succès, échec, abandon et timeout. Un échec de suppression est
-/// seulement journalisé (le nettoyage des spools résiduels le rattrapera).
-struct CookieFile {
-    /// Chemin du jar Netscape écrit pour ce processus.
+/// Owned by the supervision task, it disappears on every exit: success,
+/// failure, abort and timeout. The processes a killed `yt-dlp` had started can
+/// write there a little longer: a failed removal is tried again, then left to
+/// the cleanup of the next start.
+#[derive(Debug)]
+struct WorkDir {
+    /// Absolute path: the process runs in this directory.
     path: PathBuf,
 }
 
-impl Drop for CookieFile {
+impl WorkDir {
+    fn create(path: &Path) -> MediaResult<Self> {
+        std::path::absolute(path)
+            .and_then(|path| {
+                std::fs::create_dir(&path)?;
+                Ok(Self { path })
+            })
+            .map_err(|error| {
+                MediaError::from_io(
+                    MediaErrorCode::DownloadFailed,
+                    "création du dossier de travail yt-dlp",
+                    &error,
+                )
+            })
+    }
+}
+
+impl Drop for WorkDir {
     fn drop(&mut self) {
-        if let Err(error) = std::fs::remove_file(&self.path) {
-            if error.kind() != std::io::ErrorKind::NotFound {
-                tracing::debug!(
-                    path = %self.path.display(),
-                    error = %error,
-                    "fichier de cookies d'acquisition non supprimé"
-                );
-            }
+        if !remove_work_dir(&self.path) {
+            let path = self.path.clone();
+            // Apart: the supervision runs on a thread that must not sleep. No
+            // thread left is no reason to panic here.
+            let _detached = std::thread::Builder::new()
+                .spawn(move || remove_work_dir_later(&path))
+                .inspect_err(|error| {
+                    tracing::warn!(%error, "dossier de travail yt-dlp non supprimé");
+                });
         }
     }
+}
+
+/// Removes the work directory of an ended `yt-dlp`; returns whether it is gone.
+fn remove_work_dir(path: &Path) -> bool {
+    match std::fs::remove_dir_all(path) {
+        Ok(()) => true,
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
+/// Tries again to remove the work directory of an ended `yt-dlp`.
+fn remove_work_dir_later(path: &Path) {
+    for _ in 0..WORK_DIR_REMOVALS {
+        std::thread::sleep(WORK_DIR_REMOVAL_PAUSE);
+        if remove_work_dir(path) {
+            return;
+        }
+    }
+    tracing::warn!(path = %path.display(), "dossier de travail yt-dlp non supprimé");
 }
 
 /// État possédé par la tâche qui surveille un `yt-dlp` de bout en bout.
@@ -484,8 +543,8 @@ struct YtdlpSupervisor {
     file: GrowingFile,
     timeout: Duration,
     max_size_bytes: u64,
-    /// Jar propre à ce processus, supprimé à la fin de la supervision.
-    cookie_file: CookieFile,
+    /// Directory of this process, removed when the supervision ends.
+    work: WorkDir,
 }
 
 /// Surveille un `yt-dlp` : pompe sa sortie, draine son erreur et décide de la
@@ -500,7 +559,7 @@ async fn supervise_ytdlp(supervisor: YtdlpSupervisor) {
         file,
         timeout,
         max_size_bytes,
-        cookie_file,
+        work,
     } = supervisor;
     // `wait` owns the child and polls it; the kill signal lets the supervisor
     // stop a process whose pipes are inherited by a grandchild (ffmpeg).
@@ -536,7 +595,7 @@ async fn supervise_ytdlp(supervisor: YtdlpSupervisor) {
         max_size_bytes,
         program,
         READER_GRACE,
-        Some(cookie_file),
+        Some(work),
     )
     .await;
 }
@@ -547,8 +606,8 @@ async fn supervise_ytdlp(supervisor: YtdlpSupervisor) {
 /// quand le processus doit être arrêté (timeout, abandon, ou fin normale). Les
 /// lecteurs restent bornés par `reader_grace` : un petit-fils qui garde les
 /// tuyaux ouverts ne peut pas bloquer la surveillance, et le fichier est
-/// toujours terminé au retour. `cookie_file` est le jar de cookies propre au
-/// processus : il est supprimé à la sortie, quel qu'en soit le chemin.
+/// toujours terminé au retour. `_work` est le dossier propre au processus : il
+/// est supprimé à la sortie, quel qu'en soit le chemin.
 #[allow(clippy::too_many_arguments)]
 async fn supervise_streams<O, E, W, K>(
     stdout: O,
@@ -561,7 +620,7 @@ async fn supervise_streams<O, E, W, K>(
     max_size_bytes: u64,
     program: String,
     reader_grace: Duration,
-    _cookie_file: Option<CookieFile>,
+    _work: Option<WorkDir>,
 ) where
     O: AsyncRead + Unpin + Send + 'static,
     E: AsyncRead + Unpin + Send + 'static,
@@ -573,65 +632,52 @@ async fn supervise_streams<O, E, W, K>(
     let mut pump = Box::pin(pump_chunks(&mut source, &mut writer, max_size_bytes));
     let mut wait = Box::pin(wait);
 
-    let mut exit: Option<std::io::Result<bool>> = None;
     let mut pump_end: Option<PumpEnd> = None;
-    let mut interrupted = false;
 
-    let timed_out = tokio::time::timeout(timeout, async {
+    // The exit of the process, or `None` when it must be stopped.
+    let ended = tokio::time::timeout(timeout, async {
         loop {
-            if exit.is_some() || interrupted {
-                break;
-            }
             tokio::select! {
-                result = &mut wait => exit = Some(result),
+                result = &mut wait => return Some(result),
                 result = &mut pump, if pump_end.is_none() => {
                     let failed = matches!(&result, PumpEnd::Failed(_));
                     pump_end = Some(result);
                     if failed {
-                        break;
+                        return None;
                     }
                 }
-                _ = file.wait_finished() => interrupted = true,
+                _ = file.wait_finished() => return None,
             }
         }
     })
-    .await
-    .is_err();
+    .await;
 
-    if timed_out || interrupted || exit.is_none() {
+    let timed_out = ended.is_err();
+    let Ok(Some(exit)) = ended else {
         kill();
         // Give the real adapter a chance to reap the process it just killed.
-        if exit.is_none() {
-            let _reaped = tokio::time::timeout(reader_grace, &mut wait).await;
-        }
+        let _reaped = tokio::time::timeout(reader_grace, &mut wait).await;
         drop(pump);
         drop(wait);
-        if timed_out {
-            writer.fail(MediaError::new(
+        // A file that was aborted, or failed by a write, keeps that end.
+        writer.fail(if timed_out {
+            MediaError::new(
                 MediaErrorCode::DownloadTimeout,
                 format!(
                     "{program} a dépassé le délai de {:.1} s",
                     timeout.as_secs_f64()
                 ),
-            ));
-        } else if interrupted || matches!(pump_end, Some(PumpEnd::Aborted)) {
-            // The file was aborted, or a write already failed it: dropping the
-            // writer keeps the recorded terminal state.
+            )
         } else if let Some(PumpEnd::Failed(error)) = pump_end {
-            writer.fail(error);
+            error
         } else {
-            writer.fail(MediaError::new(
+            MediaError::new(
                 MediaErrorCode::DownloadFailed,
                 format!("le flux de {program} s'est interrompu"),
-            ));
-        }
+            )
+        });
         let _stderr = join_stderr_tail(stderr_task, reader_grace).await;
         return;
-    }
-
-    let exit = match exit {
-        Some(result) => result,
-        None => return,
     };
     kill();
     let mut reader_error: Option<MediaError> = None;
@@ -1463,35 +1509,213 @@ mod tests {
         assert!(remaining.is_empty(), "le spool doit être supprimé");
     }
 
-    #[test]
-    fn two_acquisitions_get_different_cookie_files() {
-        let dir = Path::new("spool");
-        let first = cookie_path(dir, 11);
-        let second = cookie_path(dir, 12);
-
-        assert_ne!(
-            first, second,
-            "deux acquisitions ne doivent pas partager leur jar"
-        );
-        assert_eq!(
-            first.file_name().and_then(|name| name.to_str()),
-            Some("acquire-11-cookies.txt")
-        );
-        assert_eq!(
-            second.file_name().and_then(|name| name.to_str()),
-            Some("acquire-12-cookies.txt")
-        );
-        // Le préfixe `acquire-` est celui que le nettoyage des spools
-        // résiduels supprime au démarrage suivant.
-        assert!(first
-            .file_name()
-            .is_some_and(|name| name.to_string_lossy().starts_with("acquire-")));
+    /// Response of a local server that answers `head` then `body`.
+    async fn response(head: &str, body: &str) -> reqwest::Response {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let port = listener.local_addr().expect("address").port();
+        let answer = format!("HTTP/1.1 {head}\r\nconnection: close\r\n\r\n{body}");
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut request = [0u8; 1024];
+            let _read = socket.read(&mut request).await.expect("request");
+            socket.write_all(answer.as_bytes()).await.expect("answer");
+        });
+        reqwest::get(format!("http://127.0.0.1:{port}/clip.mp4"))
+            .await
+            .expect("response")
     }
 
-    /// Le jar de cookies d'un `yt-dlp` ne survit pas à sa supervision : succès,
-    /// échec, abandon et timeout le suppriment tous.
     #[tokio::test]
-    async fn the_cookie_file_is_removed_when_supervision_ends() {
+    async fn a_media_response_is_spooled_in_its_own_file() {
+        let dir = TempDir::new().expect("temp dir");
+        let mut paths = Vec::new();
+        // The size limit itself is allowed, and a type is not required.
+        for head in [
+            "200 OK\r\ncontent-type: video/mp4\r\ncontent-length: 5",
+            "200 OK",
+        ] {
+            let response = response(head, "bytes").await;
+            let file = spool_response(response, "https://cdn.test/clip.mp4", 5, dir.path())
+                .expect("a media");
+            assert_eq!(file.wait_finished().await.expect("whole"), 5);
+            assert_eq!(file.read_at(0, 5).await.expect("content"), b"bytes");
+            assert_eq!(file.path().parent(), Some(dir.path()));
+            paths.push(file.path().to_path_buf());
+        }
+        assert_ne!(paths[0], paths[1]);
+    }
+
+    #[tokio::test]
+    async fn a_response_that_is_not_an_acceptable_media_is_refused() {
+        let dir = TempDir::new().expect("temp dir");
+        for (head, code) in [
+            (
+                "404 Not Found\r\ncontent-type: video/mp4",
+                MediaErrorCode::MediaNotFound,
+            ),
+            (
+                "200 OK\r\ncontent-type: text/html",
+                MediaErrorCode::UnsupportedSource,
+            ),
+            (
+                "200 OK\r\ncontent-type: video/mp4\r\ncontent-length: 6",
+                MediaErrorCode::FileTooLarge,
+            ),
+        ] {
+            let response = response(head, "").await;
+            let refused = spool_response(response, "https://cdn.test/clip.mp4", 5, dir.path());
+            let error = refused.err().expect(head);
+            assert!(error.is(code), "{head}: {error}");
+        }
+        let spools = std::fs::read_dir(dir.path()).expect("directory").count();
+        assert_eq!(spools, 0);
+    }
+
+    #[test]
+    fn request_headers_are_lent_as_they_are() {
+        let headers = [("Referer".to_string(), "https://t.test/".to_string())];
+        assert_eq!(header_pairs(&headers), [("Referer", "https://t.test/")]);
+    }
+
+    #[tokio::test]
+    async fn a_download_at_the_size_limit_is_kept() {
+        let dir = TempDir::new().expect("temp dir");
+        let (writer, file) = growing_file(dir.path().join("http.bin")).expect("spool");
+        pump(Chunks::new(&[b"abc", b"def"]), writer, 6).await;
+        assert_eq!(file.wait_finished().await.expect("whole"), 6);
+    }
+
+    #[tokio::test]
+    async fn a_long_stderr_line_is_cut() {
+        let line = [b'x'; 9_000];
+        let tail = drain_stderr_tail(&line[..]).await;
+        assert_eq!(tail, ["x".repeat(8 * 1024)]);
+    }
+
+    /// A real process, which refuses the arguments of `yt-dlp`: this test.
+    #[tokio::test]
+    async fn every_track_of_a_failing_ytdlp_ends_and_leaves_nothing() {
+        let dir = TempDir::new().expect("temp dir");
+        let mut config = MediaConfig::default();
+        config.tools.ytdlp = std::env::current_exe().expect("test binary");
+        let url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_string();
+        let single = AcquirePlan::YtdlpSingle { url: url.clone() };
+        for (plan, tracks) in [(single, 1), (AcquirePlan::Split { url }, 2)] {
+            let acquired = start_acquisition(plan, &config, dir.path())
+                .await
+                .expect("started");
+            let files: Vec<GrowingFile> = [Some(acquired.main), acquired.audio]
+                .into_iter()
+                .flatten()
+                .collect();
+            assert_eq!(files.len(), tracks);
+            for file in files {
+                let ended = tokio::time::timeout(Duration::from_secs(30), file.wait_finished());
+                let error = ended.await.expect("ends").expect_err("refused");
+                assert!(error.message().contains("yt-dlp a échoué"), "{error}");
+                file.abort();
+            }
+        }
+        // The directories go with the processes.
+        let mut left = Vec::new();
+        for _ in 0..200 {
+            left = std::fs::read_dir(dir.path())
+                .expect("directory")
+                .filter_map(|entry| Some(entry.ok()?.file_name()))
+                .collect();
+            if left.is_empty() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("left: {left:?}");
+    }
+
+    /// Every process has its own directory, even the two tracks of one media:
+    /// their fragments and their cookies share no file.
+    #[test]
+    fn every_process_runs_in_its_own_directory() {
+        let dir = TempDir::new().expect("temp dir");
+        let main = work_path(dir.path(), 11, "main");
+        let audio = work_path(dir.path(), 11, "audio");
+        let next = work_path(dir.path(), 12, "main");
+        assert_ne!(main, audio);
+        assert_ne!(main, next);
+        // The prefix the stale spool cleanup removes.
+        assert!(main
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with("acquire-")));
+
+        let work = WorkDir::create(&main).expect("directory");
+        assert!(main.is_dir());
+        let command = ytdlp_command(Path::new("yt-dlp"), &["-o".to_string()], &work.path);
+        assert_eq!(command.as_std().get_current_dir(), Some(main.as_path()));
+        // A name is searched in `PATH`; a path is read from the server's directory.
+        assert_eq!(command.as_std().get_program(), "yt-dlp");
+        let relative = ytdlp_command(Path::new("tools/yt-dlp"), &[], &work.path);
+        assert_eq!(
+            Path::new(relative.as_std().get_program()),
+            std::path::absolute("tools/yt-dlp").expect("path")
+        );
+        // A directory already there belongs to another process.
+        assert!(WorkDir::create(&main).is_err());
+        assert!(main.is_dir());
+        drop(work);
+        assert!(!main.exists());
+    }
+
+    /// A process `yt-dlp` started can still write in the directory when its
+    /// removal is first tried.
+    #[test]
+    fn a_directory_that_cannot_be_removed_at_once_is_removed_later() {
+        let dir = TempDir::new().expect("temp dir");
+        let path = dir.path().join("acquire-1-main-work");
+        let aside = dir.path().join("aside");
+        std::fs::create_dir(&aside).expect("directory");
+        std::fs::write(aside.join("cookies.txt"), b"secret").expect("cookies");
+        // A file in its place: not a directory that can be removed.
+        std::fs::write(&path, b"busy").expect("file");
+        drop(WorkDir { path: path.clone() });
+        assert!(path.is_file());
+
+        std::fs::remove_file(&path).expect("file");
+        std::fs::rename(&aside, &path).expect("directory");
+        let started = std::time::Instant::now();
+        while path.exists() && started.elapsed() < Duration::from_secs(4) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!path.exists(), "the cookies stay on the disk");
+    }
+
+    #[test]
+    fn a_directory_already_gone_is_removed() {
+        let dir = TempDir::new().expect("temp dir");
+        let path = dir.path().join("acquire-1-main-work");
+        assert!(remove_work_dir(&path));
+        std::fs::create_dir(&path).expect("directory");
+        std::fs::write(path.join("cookies.txt"), b"secret").expect("cookies");
+        assert!(remove_work_dir(&path));
+        assert!(!path.exists());
+        std::fs::write(&path, b"busy").expect("file");
+        assert!(!remove_work_dir(&path));
+    }
+
+    /// The process does not run where the server does: a relative path would
+    /// point somewhere else.
+    #[test]
+    fn the_directory_of_a_process_is_absolute() {
+        let name = format!("acquire-relative-{}", std::process::id());
+        let work = WorkDir::create(Path::new(&name)).expect("directory");
+        assert!(work.path.is_absolute());
+        assert!(work.path.ends_with(&name));
+    }
+
+    /// The directory of a `yt-dlp`, with its cookies and fragments, does not
+    /// outlive its supervision: success, failure, abort and timeout.
+    #[tokio::test]
+    async fn the_work_directory_is_removed_when_supervision_ends() {
         let dir = TempDir::new().expect("dossier temporaire");
 
         async fn run(
@@ -1502,7 +1726,9 @@ mod tests {
             abort: bool,
             timeout: Duration,
         ) {
-            let cookie = dir.path().join(format!("{name}-cookies.txt"));
+            let work = WorkDir::create(&dir.path().join(format!("{name}-work"))).expect("dossier");
+            let path = work.path.clone();
+            let cookie = path.join("cookies.txt");
             std::fs::write(&cookie, "# Netscape HTTP Cookie File\n").expect("jar écrit");
             let (mut stdout_writer, stdout_reader) = tokio::io::duplex(64);
             let (stderr_writer, stderr_reader) = tokio::io::duplex(64);
@@ -1533,15 +1759,13 @@ mod tests {
                 1024,
                 "yt-dlp".to_string(),
                 Duration::from_millis(10),
-                Some(CookieFile {
-                    path: cookie.clone(),
-                }),
+                Some(work),
             )
             .await;
 
             assert!(
-                !cookie.exists(),
-                "le jar a survécu à la fin de la supervision ({name})"
+                !path.exists(),
+                "le dossier a survécu à la fin de la supervision ({name})"
             );
         }
 

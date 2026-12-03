@@ -55,8 +55,8 @@ still running", not a number.
 - A first playback that is louder or quieter than the cache's normalized file by a noticeable
   amount, without the limiter catching it.
 - Any regression of the existing guarantees of `media::progressive`: one download per source
-  (`Joined`), the board item removed when the stream fails, the spool drained before the route
-  switches to the final file, the stale spool cleanup.
+  (`Joined`), the board item the add created removed when the stream fails, the spool kept while
+  a body still reads it, the stale spool cleanup.
 - Losing the seeking that works today during a direct-MP4 first playback (section 4.6).
 - A playback that freezes on the overlays because an upload is too slow (section 4.4).
 - A slower path than today for any source (when the progressive path cannot start, fall back to
@@ -140,8 +140,8 @@ For each progressive ingestion:
 7. **Finish** in the background: when the gain was exact, the output is remuxed into the final
    cached file (`+faststart`, copy only); when it was estimated, the audio is re-rendered with the
    exact gain measured on the whole track (video still copied). Then the asset becomes `READY`
-   exactly as `finish_progressive` does today, and the route switches to the final file after the
-   existing drain.
+   exactly as `finish_progressive` does today: new requests read the final file at once, and the
+   spool stays until the bodies already open are done and the existing drain is over.
 
 ### 4.2 Integration with the existing progressive registry
 

@@ -125,6 +125,13 @@ impl GrowingWriter {
         self.received
     }
 
+    /// Readable view of the file being written.
+    pub fn file(&self) -> GrowingFile {
+        GrowingFile {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+
     /// Tells whether a reader aborted the file; appending is then pointless.
     pub fn is_aborted(&self) -> bool {
         self.shared.is_aborted()
@@ -325,7 +332,7 @@ impl GrowingFile {
     ///
     /// It waits for bytes not yet published and ends at the finished length;
     /// a failure of the file surfaces as an I/O error once the received
-    /// bytes are consumed.
+    /// bytes are consumed, and so does an abort before the end was reached.
     pub fn reader(&self, start: u64) -> impl AsyncRead + Send + Unpin {
         GrowingReader {
             file: self.clone(),
@@ -405,8 +412,14 @@ impl AsyncRead for GrowingReader {
                 }
             };
             if window.is_empty() {
-                // End of the file: nothing is filled.
-                return Poll::Ready(Ok(()));
+                // End of the file: nothing is filled. An abort also reads as
+                // empty, but it is only a clean end when nothing is missing.
+                let end = this.file.shared.finish_result(this.file.received());
+                return Poll::Ready(match end {
+                    Ok(length) if this.offset >= length => Ok(()),
+                    Ok(_) => Err(std::io::Error::other(interrupted().message().to_owned())),
+                    Err(error) => Err(std::io::Error::other(error.message().to_owned())),
+                });
             }
             this.offset = this
                 .offset
@@ -544,6 +557,20 @@ mod tests {
         writer.complete();
     }
 
+    /// The removal of a file that was whole does not change how it ended.
+    #[tokio::test]
+    async fn a_file_is_finished_once_and_stays_whole() {
+        let dir = TempDir::new().expect("temp dir");
+        let (mut writer, file) = new_file(&dir);
+        assert!(!file.is_finished());
+        writer.append(b"abc").await.expect("append");
+        assert!(!file.is_finished());
+        writer.complete();
+        file.abort();
+        assert!(file.is_finished());
+        assert_eq!(file.wait_finished().await.expect("whole"), 3);
+    }
+
     #[tokio::test]
     async fn read_at_after_complete_returns_empty_at_end() {
         let dir = TempDir::new().expect("temp dir");
@@ -650,6 +677,42 @@ mod tests {
             .await
             .expect("tail read");
         assert_eq!(tail, [3, 4]);
+    }
+
+    #[tokio::test]
+    async fn a_reader_of_an_aborted_complete_file_fails_before_its_end() {
+        let dir = TempDir::new().expect("temp dir");
+        let (mut writer, file) = new_file(&dir);
+        writer.append(b"abcd").await.expect("append");
+        writer.complete();
+        let mut reader = file.reader(2);
+
+        file.abort();
+
+        let mut collected = Vec::new();
+        let error = reader
+            .read_to_end(&mut collected)
+            .await
+            .expect_err("a truncated read is not a clean end");
+        assert!(error.to_string().contains("interrompu"), "{error}");
+        // Everything was already read: the end is clean.
+        let mut tail = Vec::new();
+        file.reader(4)
+            .read_to_end(&mut tail)
+            .await
+            .expect("nothing is missing");
+        assert!(tail.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_reader_of_an_aborted_unfinished_file_fails() {
+        let dir = TempDir::new().expect("temp dir");
+        let (mut writer, file) = new_file(&dir);
+        writer.append(b"abcd").await.expect("append");
+        file.abort();
+
+        let mut collected = Vec::new();
+        assert!(file.reader(4).read_to_end(&mut collected).await.is_err());
     }
 
     #[tokio::test]

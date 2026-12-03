@@ -33,6 +33,7 @@ pub mod card_canvas;
 pub mod compose;
 pub mod config;
 pub mod cookie;
+pub mod declared_duration;
 pub mod download;
 pub mod edit;
 pub mod error;

@@ -24,12 +24,12 @@ use lc_media::finalize;
 use lc_media::ingest::{hash_local_file, IngestedMedia, MediaPipeline, RenderedEdit};
 use lc_media::live::{live_page, probe_live, LiveProbe};
 use lc_media::source::MediaSource;
-use lc_media::transcode::{AudioLevel, AUDIO_MIME, VIDEO_MIME};
+use lc_media::transcode::{self, AUDIO_MIME, VIDEO_MIME};
 
 use crate::app::AppState;
 use crate::media::assets::{self, LiveDetails, ReadyAsset};
 use crate::media::errors::{MediaServiceError, MediaServiceResult};
-use crate::media::normalizing::NormalizedOutcome;
+use crate::media::normalizing::{level_gain_db, NormalizedOutcome};
 use crate::media::progressive::FinalizeInputs;
 use crate::media::quotas;
 use crate::media::settings::media_config_for_state;
@@ -274,15 +274,8 @@ impl MediaService {
             .ingest_local_file(spool, "progressive.mp4", content_type)
             .await
             .map_err(MediaServiceError::Media)?;
-        self.publish_progressive(
-            asset_id,
-            &current.source_hash,
-            ingested,
-            now,
-            ttl,
-            "normalisé",
-        )
-        .await
+        self.publish_progressive(asset_id, &current, ingested, now, ttl, "normalisé")
+            .await
     }
 
     /// Finalises a normalized progressive stream into the cache.
@@ -327,8 +320,8 @@ impl MediaService {
                     &destination,
                 )
                 .await?;
-                let estimated_gain_db = audio_level_gain_db(estimated);
-                let exact_gain_db = audio_level_gain_db(&exact);
+                let estimated_gain_db = level_gain_db(estimated);
+                let exact_gain_db = level_gain_db(&exact);
                 tracing::info!(
                     estimated_gain_db,
                     exact_gain_db,
@@ -344,19 +337,18 @@ impl MediaService {
         } else {
             ("progressive.mp3", AUDIO_MIME)
         };
-        let ingested = self
+        let mut ingested = self
             .pipeline
             .ingest_edited_file_with_hash(&destination, filename, Some(mime), &content_sha256)
             .await?;
-        self.publish_progressive(
-            asset_id,
-            &current.source_hash,
-            ingested,
-            now,
-            ttl,
-            "finalisé",
-        )
-        .await
+        if !has_video {
+            // The played output has no picture: the downloaded file has it.
+            let stored = &ingested.normalized.storage_path;
+            ingested.normalized.cover =
+                transcode::embedded_cover(&inputs.main, stored, &self.config).await;
+        }
+        self.publish_progressive(asset_id, &current, ingested, now, ttl, "finalisé")
+            .await
     }
 
     /// Shared tail of the two progressive finishes: cache budget, `READY` row,
@@ -364,13 +356,17 @@ impl MediaService {
     async fn publish_progressive(
         &self,
         asset_id: lc_domain::MediaAssetId,
-        current_source_hash: &str,
+        current: &MediaAsset,
         ingested: IngestedMedia,
         now: time::UtcDateTime,
         ttl: time::Duration,
         label: &'static str,
     ) -> MediaServiceResult<lc_domain::entities::MediaAsset> {
-        let ready = ReadyAsset::from_ingested(&ingested);
+        let mut ready = ReadyAsset::from_ingested(&ingested);
+        // The pipeline stored the stream like an upload: the row keeps the link
+        // it was created for (`mark_ready` keeps its title).
+        ready.source_url = current.source_url.clone();
+        let source = MediaSource::from_canonical(&current.source_url, current.source_url.clone());
 
         // Same budget as the classic ingestion: a stream does not bypass the
         // cache quota. The evicted row is the stream's, not the normalized
@@ -382,7 +378,7 @@ impl MediaService {
             &self.storage,
             &self.config,
             ready.size_bytes_u64(),
-            Some(current_source_hash),
+            Some(current.source_hash.as_str()),
         )
         .await?;
 
@@ -391,7 +387,7 @@ impl MediaService {
         spawn_cover_fetch(
             &self.thumbnail_context(),
             &ready_asset,
-            Some(ingested.source),
+            Some(source),
             ingested.resolved,
         );
         tracing::info!(
@@ -865,14 +861,6 @@ pub(crate) fn elapsed_ms(start: std::time::Instant) -> u64 {
     u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
-/// Gain in dB of an audio level, zero for the treatments without one.
-fn audio_level_gain_db(level: &AudioLevel) -> f64 {
-    match level {
-        AudioLevel::Keep | AudioLevel::Loudnorm(_) => 0.0,
-        AudioLevel::Gain { gain_db, .. } => *gain_db,
-    }
-}
-
 /// For each clip, the index of the clip whose edit render it reuses.
 ///
 /// Clips with the same source index and the same [`EditRecipe`] share one
@@ -1007,6 +995,128 @@ mod tests {
             .await
             .expect("asset inséré");
         asset
+    }
+
+    /// The card of a played link keeps its link and its title: the stream is
+    /// stored like an upload, whose identity must not replace the link's.
+    #[tokio::test]
+    async fn a_finished_stream_keeps_the_identity_of_its_link() {
+        let fixture = fixture().await;
+        let service = MediaService::new(
+            fixture.config.clone(),
+            fixture.db.clone(),
+            Arc::new(SystemClock),
+        )
+        .expect("service");
+        let url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+        let source = lc_media::source::MediaSource::from_raw(url).expect("source");
+        let asset =
+            assets::begin_processing(&fixture.db, &source, UtcDateTime::now(), Duration::hours(1))
+                .await
+                .expect("row");
+        sqlx::query("UPDATE media_assets SET source_title = 'Le vrai titre' WHERE id = ?")
+            .bind(asset.id.to_canonical())
+            .execute(fixture.db.pool())
+            .await
+            .expect("title");
+        let spool = fixture._dir.path().join("spool.png");
+        std::fs::write(&spool, crate::media::progressive_tests::TINY_PNG).expect("spool");
+
+        let ready = service
+            .finish_progressive(asset.id, &spool, Some("image/png"))
+            .await
+            .expect("finished");
+
+        assert!(ready.is_ready());
+        assert_eq!(ready.source_url, source.canonical_url);
+        assert_eq!(ready.source_hash, source.source_hash);
+        assert_eq!(ready.source_title.as_deref(), Some("Le vrai titre"));
+    }
+
+    /// Runs the configured ffmpeg for a test file.
+    fn make_with_ffmpeg(config: &MediaConfig, args: &[&str], output: &Path) {
+        let status = std::process::Command::new(&config.tools.ffmpeg)
+            .args(["-v", "error", "-y"])
+            .args(args)
+            .arg(output)
+            .status()
+            .expect("ffmpeg");
+        assert!(status.success(), "{args:?}");
+    }
+
+    /// A streamed sound is stored as it was played (exact level) or rendered
+    /// again (estimated level). Its output has no picture: the cover comes from
+    /// the downloaded file, like in the classic ingestion.
+    #[tokio::test]
+    #[ignore = "needs ffmpeg"]
+    async fn a_finalized_sound_keeps_its_link_and_its_cover() {
+        use lc_media::transcode::AudioLevel;
+        for (outcome, covered) in [
+            (
+                NormalizedOutcome::Exact {
+                    level: AudioLevel::Keep,
+                },
+                true,
+            ),
+            (
+                NormalizedOutcome::Estimated {
+                    level: AudioLevel::Keep,
+                },
+                false,
+            ),
+        ] {
+            let fixture = fixture().await;
+            let dir = fixture._dir.path();
+            let (main, output) = (dir.join("main.mp3"), dir.join("output.mp3"));
+            let sine = ["-f", "lavfi", "-i", "sine=d=3"];
+            make_with_ffmpeg(&fixture.config, &sine, &output);
+            let picture = ["-f", "lavfi", "-i", "testsrc=s=160x120:d=1:r=1"];
+            let cover = ["-c:v", "png", "-disposition:v:0", "attached_pic"];
+            let args = if covered {
+                [&sine[..], &picture, &["-map", "0:a", "-map", "1:v"], &cover].concat()
+            } else {
+                sine.to_vec()
+            };
+            make_with_ffmpeg(&fixture.config, &args, &main);
+            let service = MediaService::new(
+                fixture.config.clone(),
+                fixture.db.clone(),
+                Arc::new(SystemClock),
+            )
+            .expect("service");
+            let source = lc_media::source::MediaSource::from_raw("https://example.com/song.mp3")
+                .expect("source");
+            let asset = assets::begin_processing(
+                &fixture.db,
+                &source,
+                UtcDateTime::now(),
+                Duration::hours(1),
+            )
+            .await
+            .expect("row");
+            let inputs = FinalizeInputs {
+                output,
+                main,
+                audio: None,
+            };
+
+            let ready = service
+                .finalize_progressive(asset.id, &inputs, &outcome, false)
+                .await
+                .expect("finalized");
+
+            assert!(ready.is_ready());
+            assert_eq!(ready.kind, MediaKind::Audio);
+            assert_eq!(ready.source_url, source.canonical_url);
+            assert!((295..=315).contains(&ready.duration_cs.unwrap_or(0)));
+            let picture: Option<String> =
+                sqlx::query_scalar("SELECT cover_asset_id FROM media_assets WHERE id = ?")
+                    .bind(ready.id.to_canonical())
+                    .fetch_one(fixture.db.pool())
+                    .await
+                    .expect("cover");
+            assert_eq!(picture.is_some(), covered, "{outcome:?}");
+        }
     }
 
     #[tokio::test]

@@ -25,6 +25,7 @@ use lc_domain::{MediaAssetId, MediaBoardItemId, MediaKind};
 use lc_media::compose::ComposeRecipe;
 use lc_media::edit::EditRecipe;
 use lc_media::error::{MediaError, MediaErrorCode};
+use lc_media::source::MediaSource;
 use lc_protocol::{
     BoardChange, BoardChangedPayload, MediaIngestionError, MediaIngestionPayload, ServerMessage,
     MAX_MEDIA_TEXT_CHARS,
@@ -36,14 +37,15 @@ use crate::media::hook;
 use crate::media::jobs::{self, JobSpec};
 use crate::media::normalizing::NormalizedOutcome;
 use crate::media::progressive::{
-    FinalizeInputs, ProgressiveSource, ProgressiveStart, ProgressiveWaiter,
+    FinalizeInputs, ProgressiveSource, ProgressiveStart, ProgressiveWaiter, WaitingItem,
 };
+use crate::media::quotas;
 use crate::media::service::MediaService;
 
 use super::auth::AuthedOverlayClient;
 use super::media_board::{
-    complete_board_item_with_offset, media_service_failure, replace_board_item_media,
-    IngestionFailure, ItemTitle,
+    complete_board_item_with_offset, delete_item_and_release, media_service_failure,
+    released_expiry, replace_board_item_media, IngestionFailure, ItemTitle,
 };
 use super::media_upload::{upload_service_failure, UploadTempDir};
 
@@ -382,7 +384,10 @@ async fn run_ingestion(
     // Un item créé par un flux progressif doit disparaître si la normalisation
     // échoue : son identifiant est retenu avant que `completed` soit consommé.
     let progressive_item = match (&completed, progressive_asset) {
-        (Ok(CompletedIngestion::BoardItem(completed)), Some(_)) => Some(completed.item.id),
+        (Ok(CompletedIngestion::BoardItem(completed)), Some(_)) => Some(WaitingItem {
+            id: completed.item.id,
+            created: completed.created,
+        }),
         _ => None,
     };
     let dispatch_ok = completed.is_ok();
@@ -430,9 +435,13 @@ async fn run_ingestion(
                 settle_without_stream(&state, auth.guild_id(), asset_id, progressive_item).await;
             }
         } else if progressive_owned {
-            // Rien n'a pu être créé par le propriétaire du flux : les items
-            // joints n'ont plus de média non plus.
-            abandon_progressive(&state, asset_id).await;
+            // Nothing was created by the owner of the stream. Others may have
+            // joined it: the download is fine, their cards live.
+            if state.progressive.give_up_if_alone(&asset_id).await {
+                abandon_progressive(&state, asset_id).await;
+            } else {
+                spawn_progressive_finish(state.clone(), asset_id);
+            }
         }
     }
     // Ce que protège ce log : la latence perçue est celle de la requête
@@ -654,9 +663,9 @@ pub(super) fn finalize_route(source: &dyn ProgressiveSource) -> FinalizeRoute {
 /// normalization: a `faststart` remux for an exact level, or the audio
 /// re-rendered at the exact level measured over the whole track for an
 /// estimated one. Once finalized the asset becomes `READY`, every item waiting
-/// on this stream receives `board.changed updated` (cover and cache); on
-/// failure the asset becomes `FAILED` and the items are removed so no dead card
-/// remains.
+/// on this stream receives `board.changed updated` (cover and cache), unless it
+/// puts its board over quota; on failure the asset becomes `FAILED` and the
+/// items are removed so no dead card remains.
 ///
 /// A normalized stream (source
 /// [`NormalizingSource`](crate::media::normalizing::NormalizingSource)) is not
@@ -665,9 +674,9 @@ pub(super) fn finalize_route(source: &dyn ProgressiveSource) -> FinalizeRoute {
 /// (a test fake) keeps the full spool normalization through
 /// [`MediaService::finish_progressive`].
 ///
-/// The stream stays in the registry during and after finalization: the media
-/// route keeps serving exactly the same spool bytes while a reader holds it,
-/// then waits for the idle delay before removing the entry (see
+/// The stream stays in the registry during and after finalization: the bodies
+/// already open keep the same spool bytes (a new request reads the final file),
+/// and the entry goes after the idle delay (see
 /// [`retire_when_idle`](crate::media::progressive::ProgressiveRegistry::retire_when_idle)).
 fn spawn_progressive_finish(state: AppState, asset_id: MediaAssetId) {
     tokio::spawn(async move {
@@ -676,6 +685,8 @@ fn spawn_progressive_finish(state: AppState, asset_id: MediaAssetId) {
         };
         let spool = source.spool_path().to_path_buf();
         let content_type = source.head().content_type.clone();
+        // The title is found while the media plays: it never delays the stream.
+        let title_task = tokio::spawn(title_progressive_stream(state.clone(), asset_id));
         let finished = source.finish().await;
         // Read the finalization inputs while the clone still exists: the
         // registry keeps the source, so its spool survives, but the paths are
@@ -726,17 +737,24 @@ fn spawn_progressive_finish(state: AppState, asset_id: MediaAssetId) {
             Ok(asset) => {
                 tracing::info!(asset_id = %asset.id, "ingestion : flux progressif prêt");
                 let waiters = state.progressive.finish_waiters(&asset_id).await;
-                notify_progressive_ready(&state, &waiters);
+                let kept = settle_ready_items(&state, &service, &asset, waiters).await;
+                // A title found after the end of the stream, whose waiting list
+                // is closed.
+                let late_title = async {
+                    if let Ok(Some(title)) = title_task.await {
+                        let titled =
+                            title_waiting_items(service.db(), asset_id, &kept, &title).await;
+                        notify_progressive_ready(&state, &titled);
+                    }
+                };
                 // B1 : le spool n'est libéré qu'une fois plus aucun lecteur ne
                 // le tient et que le délai d'inactivité est passé.
-                state
-                    .progressive
-                    .retire_when_idle(
-                        &asset_id,
-                        crate::media::progressive::PROGRESSIVE_DRAIN_IDLE,
-                        crate::media::progressive::PROGRESSIVE_DRAIN_POLL,
-                    )
-                    .await;
+                let retired = state.progressive.retire_when_idle(
+                    &asset_id,
+                    crate::media::progressive::PROGRESSIVE_DRAIN_IDLE,
+                    crate::media::progressive::PROGRESSIVE_DRAIN_POLL,
+                );
+                tokio::join!(late_title, retired);
             }
             Err(error) => {
                 tracing::warn!(
@@ -753,15 +771,122 @@ fn spawn_progressive_finish(state: AppState, asset_id: MediaAssetId) {
     });
 }
 
+/// Settles the items of a stream whose asset is now `READY`.
+///
+/// Its size is now known: an item that no longer fits in its board is removed.
+/// The others take the title of the link and are announced as updated. Returns
+/// them. The media is pinned if a card shows it, one of these or an older one (a
+/// pin cannot apply to a `PROCESSING` row).
+pub(super) async fn settle_ready_items(
+    state: &AppState,
+    service: &MediaService,
+    asset: &MediaAsset,
+    waiters: Vec<ProgressiveWaiter>,
+) -> Vec<ProgressiveWaiter> {
+    let db = service.db();
+    let settling = state.progressive.settling().await;
+    for (guild_id, item) in &waiters {
+        let Some(item) = item.filter(|item| item.created) else {
+            continue;
+        };
+        match quotas::board_is_over_limit(db, service.config(), guild_id).await {
+            Ok(true) => {
+                tracing::warn!(
+                    asset_id = %asset.id,
+                    size_bytes = asset.size_bytes,
+                    "board plein à la fin du flux"
+                );
+                fail_progressive_item(state, guild_id, asset.id, Some(item)).await;
+            }
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(error = %error, "quota du board illisible à la fin du flux");
+            }
+        }
+    }
+    drop(settling);
+    if let Err(error) = assets::pin_if_on_board(db, asset.id, state.clock.now()).await {
+        tracing::warn!(error = %error, asset_id = %asset.id, "épinglage du flux impossible");
+    }
+    // A play-once has no card, and a card may be gone: refused just now, or
+    // deleted by a member, or given another media, while the stream played.
+    let mut kept: Vec<ProgressiveWaiter> = Vec::new();
+    for (guild_id, item) in waiters {
+        let Some(item) = item else {
+            continue;
+        };
+        match db.media_board().get(item.id).await {
+            Ok(Some(shown)) if shown.media_asset_id != asset.id => continue,
+            Ok(None) => continue,
+            _ => kept.push((guild_id, Some(item))),
+        }
+    }
+    if let Some(title) = asset.source_title.as_deref() {
+        title_waiting_items(db, asset.id, &kept, title).await;
+    }
+    notify_progressive_ready(state, &kept);
+    kept
+}
+
+/// Finds the title of a streamed link and gives it to its untitled items.
+async fn title_progressive_stream(state: AppState, asset_id: MediaAssetId) -> Option<String> {
+    let service = MediaService::for_state(&state).ok()?;
+    let asset = service.db().media_assets().get(asset_id).await.ok()??;
+    let source = MediaSource::from_canonical(&asset.source_url, asset.source_url.clone());
+    let title = state.progressive.title(service.config(), &source).await?;
+    apply_progressive_title(&state, service.db(), asset_id, &title).await;
+    Some(title)
+}
+
+/// Records the title of a streamed link and refreshes its untitled items.
+pub(super) async fn apply_progressive_title(
+    state: &AppState,
+    db: &lc_db::Db,
+    asset_id: MediaAssetId,
+    title: &str,
+) {
+    if let Err(error) = assets::set_source_title(db, asset_id, title).await {
+        tracing::warn!(error = %error, asset_id = %asset_id, "titre du flux non enregistré");
+        return;
+    }
+    let waiters = state.progressive.waiters(&asset_id).await;
+    let titled = title_waiting_items(db, asset_id, &waiters, title).await;
+    notify_progressive_ready(state, &titled);
+}
+
+/// Titles the untitled items of `waiters` that show `asset_id`; returns the ones
+/// that changed.
+async fn title_waiting_items(
+    db: &lc_db::Db,
+    asset_id: MediaAssetId,
+    waiters: &[ProgressiveWaiter],
+    title: &str,
+) -> Vec<ProgressiveWaiter> {
+    let mut titled = Vec::new();
+    for waiter in waiters {
+        let Some(item) = waiter.1 else {
+            continue;
+        };
+        match assets::title_untitled_item(db, item.id, asset_id, title).await {
+            Ok(true) => titled.push(waiter.clone()),
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(error = %error, item_id = %item.id, "titre de l'item non enregistré");
+            }
+        }
+    }
+    titled
+}
+
 /// Signale à chaque guilde l'item devenu lisible après la normalisation.
 fn notify_progressive_ready(state: &AppState, waiters: &[ProgressiveWaiter]) {
     let mut seen: Vec<(String, String)> = Vec::new();
     for (guild_id, item) in waiters {
-        let Some(item_id) = item else {
+        let Some(item) = item else {
             // Une lecture unique n'a pas d'item de board à rafraîchir.
             continue;
         };
-        let canonical = item_id.to_canonical();
+        let canonical = item.id.to_canonical();
         let key = (guild_id.as_str().to_owned(), canonical.clone());
         // Deux ajouts du même média peuvent retomber sur le même item dédupliqué.
         if seen.contains(&key) {
@@ -787,7 +912,7 @@ async fn fail_progressive_stream(state: &AppState, asset_id: MediaAssetId, error
     mark_progressive_failed(state, asset_id, error).await;
     let waiters = state.progressive.finish_waiters(&asset_id).await;
     for (guild_id, item) in waiters {
-        fail_progressive_item(state, &guild_id, item).await;
+        fail_progressive_item(state, &guild_id, asset_id, item).await;
     }
     state.progressive.close(&asset_id).await;
 }
@@ -821,29 +946,24 @@ async fn settle_without_stream(
     state: &AppState,
     guild_id: &lc_domain::GuildId,
     asset_id: MediaAssetId,
-    item: Option<MediaBoardItemId>,
+    item: Option<WaitingItem>,
 ) {
-    let Some(item_id) = item else {
+    let Some(item) = item else {
         return;
     };
     let service = match MediaService::for_state(state) {
         Ok(service) => service,
         Err(_) => {
-            fail_progressive_item(state, guild_id, Some(item_id)).await;
+            fail_progressive_item(state, guild_id, asset_id, Some(item)).await;
             return;
         }
     };
     match service.db().media_assets().get(asset_id).await {
         Ok(Some(asset)) if asset.is_ready() => {
-            state.admin_hub.broadcast_to_guild(
-                guild_id,
-                ServerMessage::BoardChanged(BoardChangedPayload {
-                    change: BoardChange::Updated,
-                    item_id: item_id.to_canonical(),
-                }),
-            );
+            let waiters = vec![(guild_id.clone(), Some(item))];
+            settle_ready_items(state, &service, &asset, waiters).await;
         }
-        _ => fail_progressive_item(state, guild_id, Some(item_id)).await,
+        _ => fail_progressive_item(state, guild_id, asset_id, Some(item)).await,
     }
 }
 
@@ -856,25 +976,52 @@ async fn abandon_progressive(state: &AppState, asset_id: MediaAssetId) {
     fail_progressive_stream(state, asset_id, &failure).await;
 }
 
-/// Retire de la board l'item d'un flux dont la fin a échoué.
+/// Retire de la board l'item créé pour un flux dont la fin a échoué.
+///
+/// A card deleted by a member, or that shows another media by now, is left alone.
 async fn fail_progressive_item(
     state: &AppState,
     guild_id: &lc_domain::GuildId,
-    item: Option<MediaBoardItemId>,
+    asset_id: MediaAssetId,
+    item: Option<WaitingItem>,
 ) {
-    let Some(item_id) = item else {
+    let Some(item) = item else {
         return;
     };
     let Ok(service) = MediaService::for_state(state) else {
         return;
     };
-    match service.db().media_board().delete(item_id).await {
+    let db = service.db();
+    let artwork_asset_id = match db.media_board().get(item.id).await {
+        Ok(Some(shown)) if shown.media_asset_id == asset_id => shown.artwork_asset_id,
+        Ok(_) => return,
+        // The deletion checks the media again.
+        Err(error) => {
+            tracing::warn!(error = %error, item_id = %item.id, "item d'un flux en échec illisible");
+            None
+        }
+    };
+    if !item.created {
+        // An older card only shows what became of its media.
+        notify_progressive_ready(state, &[(guild_id.clone(), Some(item))]);
+        return;
+    }
+    let deleted = delete_item_and_release(
+        db,
+        item.id,
+        guild_id,
+        Some(asset_id),
+        &[Some(asset_id), artwork_asset_id],
+        released_expiry(state),
+    )
+    .await;
+    match deleted {
         Ok(true) => {
             state.admin_hub.broadcast_to_guild(
                 guild_id,
                 ServerMessage::BoardChanged(BoardChangedPayload {
                     change: BoardChange::Deleted,
-                    item_id: item_id.to_canonical(),
+                    item_id: item.id.to_canonical(),
                 }),
             );
         }

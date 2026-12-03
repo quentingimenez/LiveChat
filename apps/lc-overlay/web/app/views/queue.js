@@ -112,13 +112,22 @@ function pauseButton() {
   );
 }
 
+// A pause belongs to one job. The queue and the guilds reach the board through
+// two separate paths, so the pause on hand may be the one of another job.
 function sharedPause() {
   const guild = activeGuild();
-  const paused = Boolean(guild && guild.connection && guild.connection.paused);
+  const connection = guild && guild.connection;
+  const pausedJobId = connection && connection.pausedJobId;
+  const ownJob = !pausedJobId || pausedJobId === playingJobId();
+  const paused = Boolean(connection && connection.paused && ownJob);
   return {
     paused,
     remainingMs: paused ? guild.connection.pausedRemainingMs : null,
   };
+}
+
+function playingJobId() {
+  return state.queue.playing ? state.queue.playing.id : null;
 }
 
 function sharedPaused() {
@@ -352,6 +361,7 @@ let overQueueJobId = null;
 let pausedElapsed = null;
 let resumeReloadPending = false;
 let pauseGuildId = null;
+let pauseJobId = null;
 let lastPaused = null;
 let lastPausedRemaining = null;
 let onAirDragging = false;
@@ -385,10 +395,12 @@ function resumeQueueAnimation(frozenElapsed) {
 function syncQueuePause() {
   const pause = sharedPause();
   const guildId = state.activeGuildId;
-  if (guildId !== pauseGuildId) {
-    // A guild switch is not a resume: the queue view is rebuilt with its own
-    // data, so no reload is needed here.
+  const jobId = playingJobId();
+  if (guildId !== pauseGuildId || jobId !== pauseJobId) {
+    // Another guild or another job is not a resume: the frozen position belongs
+    // to the previous media. A queue read brings the data of the new one.
     pauseGuildId = guildId;
+    pauseJobId = jobId;
     lastPaused = pause.paused;
     lastPausedRemaining = pause.paused ? pause.remainingMs ?? null : null;
     resumeReloadPending = false;
@@ -1019,6 +1031,12 @@ document.addEventListener('livechat:guilds-updated', () => {
   // first would make the fill leap forward by the whole paused duration.
   syncQueuePause();
   renderOnAir();
+});
+
+document.addEventListener('livechat:queue', () => {
+  // The queue was read again: a job that just changed may have its own pause.
+  // The read paints the bar when the job changed.
+  syncQueuePause();
 });
 
 document.addEventListener('livechat:guild-mute-changed', () => {

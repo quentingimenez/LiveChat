@@ -39,7 +39,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [protocol_frame, media_url, html_parsers]
+        target: [protocol_frame, media_url, html_parsers, media_header]
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -77,6 +77,10 @@ jobs:
             cp crates/lc-protocol/tests/fixtures/* fuzz/corpus/protocol_frame/
           elif [ "${{ matrix.target }}" = "html_parsers" ]; then
             cp crates/lc-media/tests/fixtures/* fuzz/corpus/html_parsers/
+          elif [ "${{ matrix.target }}" = "media_header" ]; then
+            printf '\000\000\000\020moov\000\000\000\010mvex\000\000\000\010moof' > fuzz/corpus/media_header/fragmented
+            printf '\000\000\000\020moov\000\000\000\010trak' > fuzz/corpus/media_header/whole
+            printf 'ID3\004\000\000\000\000\000\004....Xing' > fuzz/corpus/media_header/mp3
           else
             printf '%s' 'https://www.tiktok.com/@a/video/1' > fuzz/corpus/media_url/tiktok-url
             printf '%s' 'http://0x7f.1/' > fuzz/corpus/media_url/short-host

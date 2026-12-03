@@ -66,6 +66,11 @@ pub fn media_config(config: &Config) -> MediaConfig {
             max_concurrent_ingestions: usize::try_from(config.media_max_concurrent_ingestions)
                 .unwrap_or(usize::MAX)
                 .max(1),
+            progressive_max_pipelines: usize::try_from(config.media_progressive_max_pipelines)
+                .unwrap_or(usize::MAX)
+                .max(1),
+            progressive_max_nvenc: usize::try_from(config.media_progressive_max_nvenc)
+                .unwrap_or(usize::MAX),
             parallel_connections: usize::try_from(config.media_http_parallel_connections)
                 .unwrap_or(1)
                 .max(1),
@@ -97,6 +102,8 @@ pub fn media_config(config: &Config) -> MediaConfig {
             ytdlp: PathBuf::from(&config.ytdlp_binary),
             ytdlp_concurrent_fragments: config.ytdlp_concurrent_fragments,
             ytdlp_format: config.ytdlp_format.clone(),
+            ytdlp_progressive_video_format: config.ytdlp_progressive_video_format.clone(),
+            ytdlp_progressive_audio_format: config.ytdlp_progressive_audio_format.clone(),
             tiktok_cookie: optional_secret(&config.tiktok_cookie),
             youtube_cookie: optional_secret(&config.youtube_cookie),
         },
@@ -188,6 +195,23 @@ mod tests {
         assert_eq!(media.download.max_size_bytes, 7 * 1024 * 1024);
         assert_eq!(media.download.max_concurrent_ingestions, 3);
         assert_eq!(media.download.parallel_connections, 6);
+    }
+
+    #[test]
+    fn maps_progressive_pipeline_limits() {
+        let server = config(&[
+            ("API_URL", "http://localhost:3000"),
+            ("MEDIA_PROGRESSIVE_MAX_PIPELINES", "9"),
+            ("MEDIA_PROGRESSIVE_MAX_NVENC", "2"),
+        ]);
+        let media = media_config(&server);
+        assert_eq!(media.download.progressive_max_pipelines, 9);
+        assert_eq!(media.download.progressive_max_nvenc, 2);
+
+        let defaults = config(&[("API_URL", "http://localhost:3000")]);
+        let media = media_config(&defaults);
+        assert_eq!(media.download.progressive_max_pipelines, 6);
+        assert_eq!(media.download.progressive_max_nvenc, 3);
     }
 
     #[test]

@@ -1,5 +1,5 @@
 {
-    "network_filter":  "test(=discord::runtime::tests::gateway_reel_configure_par_environnement) or test(=tiktok_comment::tests::renders_a_carousel_comment) or test(=tiktok_comment::tests::renders_the_shared_comment_from_the_user_link) or test(=tiktok_comment::tests::resolves_the_short_link_to_a_comment_card) or test(=downloads_a_second_public_tiktok_video_from_cdn) or test(=downloads_public_tiktok_video_from_cdn) or test(=downloads_tiktok_photo_post_with_audio) or test(=ingests_a_direct_image_without_a_file_extension) or test(=ingests_a_giphy_page_end_to_end) or test(=ingests_a_page_without_open_graph_through_the_ytdlp_fallback) or test(=ingests_a_quoted_tweet_as_a_card_image) or test(=ingests_a_tenor_page_end_to_end) or test(=ingests_a_video_tweet_as_a_card_video) or test(=ingests_an_imgur_page_end_to_end) or test(=ingests_photo_tweet_as_a_card_image) or test(=ingests_text_tweet_as_a_card_image) or test(=ingests_youtube_source_end_to_end) or test(=resolves_tiktok_page_online) or test(=resolves_tweet_card) or test(=downloads_a_multi_segment_file_when_the_server_supports_ranges) or test(=progressive_stream_delivers_its_first_bytes_in_under_one_second) or test(=reports_latency_for_sample_sources) or test(=http::overlay::ingestion_tests::measures_uncached_direct_link_to_first_byte) or test(=ws::tests::real_live_plays_through_the_relay_until_stopped)",
+    "network_filter":  "test(=discord::runtime::tests::gateway_reel_configure_par_environnement) or test(=tiktok_comment::tests::renders_a_carousel_comment) or test(=tiktok_comment::tests::renders_the_shared_comment_from_the_user_link) or test(=tiktok_comment::tests::resolves_the_short_link_to_a_comment_card) or test(=downloads_a_second_public_tiktok_video_from_cdn) or test(=downloads_public_tiktok_video_from_cdn) or test(=downloads_tiktok_photo_post_with_audio) or test(=ingests_a_direct_image_without_a_file_extension) or test(=ingests_a_giphy_page_end_to_end) or test(=ingests_a_page_without_open_graph_through_the_ytdlp_fallback) or test(=ingests_a_quoted_tweet_as_a_card_image) or test(=ingests_a_tenor_page_end_to_end) or test(=ingests_a_video_tweet_as_a_card_video) or test(=ingests_an_imgur_page_end_to_end) or test(=ingests_photo_tweet_as_a_card_image) or test(=ingests_text_tweet_as_a_card_image) or test(=ingests_youtube_source_end_to_end) or test(=resolves_tiktok_page_online) or test(=resolves_tweet_card) or test(=downloads_a_multi_segment_file_when_the_server_supports_ranges) or test(=http::overlay::ingestion_tests::measures_uncached_direct_link_to_first_byte) or test(=ws::tests::real_live_plays_through_the_relay_until_stopped)",
     "tests":  [
                   {
                       "file":  "apps/lc-server/src/discord/runtime.rs",
@@ -26,6 +26,18 @@
                       "category":  "local"
                   },
                   {
+                      "file":  "apps/lc-server/src/http/overlay/media_progressive_tests.rs",
+                      "function":  "start_cs_on_a_ready_asset_starts_exactly_there",
+                      "filter":  "http::overlay::media_progressive_tests::start_cs_on_a_ready_asset_starts_exactly_there",
+                      "category":  "local"
+                  },
+                  {
+                      "file":  "apps/lc-server/src/http/overlay/media_progressive_tests.rs",
+                      "function":  "start_cs_on_a_ready_audio_starts_exactly_there",
+                      "filter":  "http::overlay::media_progressive_tests::start_cs_on_a_ready_audio_starts_exactly_there",
+                      "category":  "local"
+                  },
+                  {
                       "file":  "apps/lc-server/src/http/overlay/say_tests.rs",
                       "function":  "an_anonymous_text_hides_the_author_like_cdire",
                       "filter":  "http::overlay::say_tests::an_anonymous_text_hides_the_author_like_cdire",
@@ -41,6 +53,36 @@
                       "file":  "apps/lc-server/src/http/overlay/media_upload_tests.rs",
                       "function":  "an_uploaded_video_is_composed_with_real_ffmpeg",
                       "filter":  "http::overlay::media_upload_tests::an_uploaded_video_is_composed_with_real_ffmpeg",
+                      "category":  "local"
+                  },
+                  {
+                      "file":  "apps/lc-server/src/media/normalizing_tests.rs",
+                      "function":  "a_long_enough_start_is_probed_at_once",
+                      "filter":  "media::normalizing_tests::a_long_enough_start_is_probed_at_once",
+                      "category":  "local"
+                  },
+                  {
+                      "file":  "apps/lc-server/src/media/normalizing_tests.rs",
+                      "function":  "a_real_encode_stops_when_asked",
+                      "filter":  "media::normalizing_tests::a_real_encode_stops_when_asked",
+                      "category":  "local"
+                  },
+                  {
+                      "file":  "apps/lc-server/src/media/normalizing_tests.rs",
+                      "function":  "a_real_meter_stops_when_asked",
+                      "filter":  "media::normalizing_tests::a_real_meter_stops_when_asked",
+                      "category":  "local"
+                  },
+                  {
+                      "file":  "apps/lc-server/src/media/normalizing_tests.rs",
+                      "function":  "the_length_of_a_download_cut_short_is_unknown",
+                      "filter":  "media::normalizing_tests::the_length_of_a_download_cut_short_is_unknown",
+                      "category":  "local"
+                  },
+                  {
+                      "file":  "apps/lc-server/src/media/service.rs",
+                      "function":  "a_finalized_sound_keeps_its_link_and_its_cover",
+                      "filter":  "media::service::tests::a_finalized_sound_keeps_its_link_and_its_cover",
                       "category":  "local"
                   },
                   {
@@ -90,6 +132,72 @@
                       "function":  "real_live_plays_through_the_relay_until_stopped",
                       "filter":  "ws::tests::real_live_plays_through_the_relay_until_stopped",
                       "category":  "network"
+                  },
+                  {
+                      "file":  "crates/lc-media/src/loudness_live.rs",
+                      "function":  "a_stopped_meter_ends_as_failed",
+                      "filter":  "loudness_live::tests::a_stopped_meter_ends_as_failed",
+                      "category":  "local"
+                  },
+                  {
+                      "file":  "crates/lc-media/src/loudness_live.rs",
+                      "function":  "an_aborted_input_is_never_complete",
+                      "filter":  "loudness_live::tests::an_aborted_input_is_never_complete",
+                      "category":  "local"
+                  },
+                  {
+                      "file":  "crates/lc-media/src/loudness_live.rs",
+                      "function":  "measures_a_generated_tone_while_it_is_written",
+                      "filter":  "loudness_live::tests::measures_a_generated_tone_while_it_is_written",
+                      "category":  "local"
+                  },
+                  {
+                      "file":  "crates/lc-media/src/fragmented.rs",
+                      "function":  "a_source_aborted_after_its_end_does_not_complete_the_output",
+                      "filter":  "fragmented::tests::a_source_aborted_after_its_end_does_not_complete_the_output",
+                      "category":  "local"
+                  },
+                  {
+                      "file":  "crates/lc-media/src/fragmented.rs",
+                      "function":  "a_short_sound_is_whole_and_playable",
+                      "filter":  "fragmented::tests::a_short_sound_is_whole_and_playable",
+                      "category":  "local"
+                  },
+                  {
+                      "file":  "crates/lc-media/src/fragmented.rs",
+                      "function":  "a_stopped_output_ends_as_failed",
+                      "filter":  "fragmented::tests::a_stopped_output_ends_as_failed",
+                      "category":  "local"
+                  },
+                  {
+                      "file":  "crates/lc-media/src/fragmented.rs",
+                      "function":  "an_aborted_source_ends_the_output_as_failed",
+                      "filter":  "fragmented::tests::an_aborted_source_ends_the_output_as_failed",
+                      "category":  "local"
+                  },
+                  {
+                      "file":  "crates/lc-media/src/fragmented.rs",
+                      "function":  "first_fragment_reports_an_ffmpeg_that_fails_early",
+                      "filter":  "fragmented::tests::first_fragment_reports_an_ffmpeg_that_fails_early",
+                      "category":  "local"
+                  },
+                  {
+                      "file":  "crates/lc-media/src/fragmented.rs",
+                      "function":  "writes_a_playable_fragment_before_the_end",
+                      "filter":  "fragmented::tests::writes_a_playable_fragment_before_the_end",
+                      "category":  "local"
+                  },
+                  {
+                      "file":  "crates/lc-media/src/finalize.rs",
+                      "function":  "finalized_exact_output_is_faststart",
+                      "filter":  "finalize::tests::finalized_exact_output_is_faststart",
+                      "category":  "local"
+                  },
+                  {
+                      "file":  "crates/lc-media/src/finalize.rs",
+                      "function":  "finalized_estimated_output_reaches_the_exact_level",
+                      "filter":  "finalize::tests::finalized_estimated_output_reaches_the_exact_level",
+                      "category":  "local"
                   },
                   {
                       "file":  "crates/lc-media/src/tiktok_comment.rs",
@@ -420,18 +528,6 @@
                       "function":  "benchmark_volume",
                       "filter":  "migrate::tests::benchmark_volume",
                       "category":  "local"
-                  },
-                  {
-                      "file":  "crates/lc-media/tests/network.rs",
-                      "function":  "progressive_stream_delivers_its_first_bytes_in_under_one_second",
-                      "filter":  "progressive_stream_delivers_its_first_bytes_in_under_one_second",
-                      "category":  "network"
-                  },
-                  {
-                      "file":  "crates/lc-media/tests/network.rs",
-                      "function":  "reports_latency_for_sample_sources",
-                      "filter":  "reports_latency_for_sample_sources",
-                      "category":  "network"
                   },
                   {
                       "file":  "apps/lc-server/src/http/overlay/ingestion_tests.rs",

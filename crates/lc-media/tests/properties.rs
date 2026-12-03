@@ -12,9 +12,7 @@
 //! - `parse_media_url` never panics and only accepts bare `http`/`https`;
 //! - `resolve_redirect` never produces a non-HTTP(S) target;
 //! - `build_ytdlp_args` always places the url last, right after a `--`
-//!   terminator, so the url can never be read as a `yt-dlp` option;
-//! - `stream::parse_head` never panics on arbitrary bytes, and only the
-//!   complete synthetic MP4 header reports its `mvhd` duration.
+//!   terminator, so the url can never be read as a `yt-dlp` option.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -28,7 +26,6 @@ use lc_media::guard::{
     ip_block_reason, parse_media_url, resolve_redirect, ValidatedTarget, MAX_ERROR_BODY_BYTES,
     MAX_TEXT_RESPONSE_BYTES,
 };
-use lc_media::stream::parse_head;
 use proptest::prelude::*;
 // Extra imports besides the prelude: the regex-backed string strategy and
 // the error type used to fail a single generated case without aborting the
@@ -540,126 +537,6 @@ fn blocked_ipv6_reasons_pin_their_documented_labels() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Progressive MP4 header parsing (untrusted bytes)
-// ---------------------------------------------------------------------------
-
-/// Largest arbitrary input handed to [`parse_head`].
-const MAX_PARSE_HEAD_CASE_BYTES: usize = 4096;
-
-/// Writes a big-endian `u32` at `offset`.
-fn put_u32(bytes: &mut [u8], offset: usize, value: u32) {
-    bytes[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
-}
-
-/// Writes a big-endian `u64` at `offset`.
-fn put_u64(bytes: &mut [u8], offset: usize, value: u64) {
-    bytes[offset..offset + 8].copy_from_slice(&value.to_be_bytes());
-}
-
-/// Builds a 32-bit-sized MP4 box (the only layout the synthetic headers use).
-fn mp4_box(kind: &[u8], payload: &[u8]) -> Vec<u8> {
-    let size = u32::try_from(payload.len().saturating_add(8)).expect("taille de boîte");
-    let mut bytes = Vec::with_capacity(usize::try_from(size).expect("taille de boîte"));
-    bytes.extend_from_slice(&size.to_be_bytes());
-    bytes.extend_from_slice(kind);
-    bytes.extend_from_slice(payload);
-    bytes
-}
-
-/// Payload of an `mvhd` box, with the version-specific field offsets.
-fn mvhd_payload(version: u8, timescale: u32, duration: u64) -> Vec<u8> {
-    match version {
-        0 => {
-            let mut payload = vec![0u8; 20];
-            put_u32(&mut payload, 12, timescale);
-            put_u32(
-                &mut payload,
-                16,
-                u32::try_from(duration).expect("durée version 0"),
-            );
-            payload
-        }
-        _ => {
-            let mut payload = vec![0u8; 32];
-            payload[0] = 1;
-            put_u32(&mut payload, 20, timescale);
-            put_u64(&mut payload, 24, duration);
-            payload
-        }
-    }
-}
-
-/// A valid direct MP4 header: `ftyp` followed by a `moov` holding one `mvhd`.
-fn synthetic_head(version: u8, timescale: u32, duration: u64) -> Vec<u8> {
-    let moov = mp4_box(
-        b"moov",
-        &mp4_box(b"mvhd", &mvhd_payload(version, timescale, duration)),
-    );
-    let ftyp = mp4_box(b"ftyp", b"isom\0\0\0\0isom");
-    [ftyp, moov].concat()
-}
-
-/// Duration in rounded centiseconds, computed independently of the parser.
-fn expected_duration_cs(timescale: u32, duration: u64) -> i64 {
-    let scale = u128::from(timescale);
-    let centiseconds = (u128::from(duration) * 100 + scale / 2) / scale;
-    i64::try_from(centiseconds).unwrap_or(i64::MAX)
-}
-
-/// Synthetic headers for both `mvhd` versions and any timescale/duration.
-///
-/// Version 0 only has a 32-bit duration field, so its generated duration is
-/// truncated to that width; the expected value is computed from the value
-/// actually embedded in the header.
-fn synthetic_head_strategy() -> impl Strategy<Value = (Vec<u8>, i64)> {
-    (0u8..=1, 1u32..=u32::MAX, any::<u64>()).prop_map(|(version, timescale, raw_duration)| {
-        let duration = if version == 0 {
-            raw_duration & u64::from(u32::MAX)
-        } else {
-            raw_duration
-        };
-        (
-            synthetic_head(version, timescale, duration),
-            expected_duration_cs(timescale, duration),
-        )
-    })
-}
-
-proptest! {
-    /// Untrusted bytes of any shape are inspected without panicking.
-    #[test]
-    fn parse_head_never_panics_on_arbitrary_bytes(
-        bytes in proptest::collection::vec(any::<u8>(), 0..=MAX_PARSE_HEAD_CASE_BYTES),
-    ) {
-        drop(parse_head(&bytes));
-    }
-
-    /// A strict prefix of a complete header is never complete: it either
-    /// needs more bytes (`Ok(None)`) or is rejected, and only the full header
-    /// reports the duration embedded in `mvhd`.
-    #[test]
-    fn parse_head_only_completes_on_the_full_synthetic_header(
-        header in synthetic_head_strategy(),
-    ) {
-        let (bytes, expected_duration_cs) = header;
-        for end in 0..bytes.len() {
-            if let Ok(Some(info)) = parse_head(&bytes[..end]) {
-                return Err(TestCaseError::fail(format!(
-                    "a strict prefix of {end}/{} bytes parsed as complete: {info:?}",
-                    bytes.len()
-                )));
-            }
-        }
-        let info = parse_head(&bytes)
-            .expect("valid synthetic header")
-            .expect("complete synthetic header");
-        prop_assert_eq!(info.duration_cs, Some(expected_duration_cs));
-        prop_assert_eq!(info.width, None);
-        prop_assert_eq!(info.height, None);
-    }
-}
-
 /// The source-cookie importer is the only path between the admin paste and the
 /// Netscape cookie file `yt-dlp` reads: whatever the format, the accepted text
 /// must stay on one line, carry no control character, and re-import to itself.
@@ -776,6 +653,99 @@ mod cookie_import {
                     "cookie {name} imported from a foreign domain: {header:?}"
                 );
             }
+        }
+    }
+}
+
+mod loudness_live {
+    use std::time::Duration;
+
+    use lc_media::config::LoudnormTargets;
+    use lc_media::loudness_live::{
+        decide_gain, parse_frame_line, GainDecision, GainPolicy, LoudnessProgress,
+    };
+    use lc_media::transcode::AudioLevel;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn parse_frame_line_never_panics(line in any::<String>()) {
+            let _ = parse_frame_line(&line);
+        }
+
+        #[test]
+        fn decided_estimated_gain_never_exceeds_cap(
+            lufs in -100.0f64..20.0,
+            measured in 20.0f64..10_000.0,
+        ) {
+            let progress = LoudnessProgress {
+                measured_sec: measured,
+                integrated_lufs: Some(lufs),
+                sample_peak_dbfs: None,
+                complete: false,
+                failed: false,
+            };
+            let decision = decide_gain(
+                &progress,
+                Duration::from_secs(10),
+                None,
+                false,
+                &GainPolicy::DEFAULT,
+                &LoudnormTargets::default(),
+            );
+            if let GainDecision::Estimated(AudioLevel::Gain { gain_db, .. }) = decision {
+                prop_assert!(gain_db <= 6.0, "estimated boost {gain_db} above the cap");
+            }
+        }
+    }
+}
+
+/// The header of a media still being downloaded is untrusted.
+mod declared_duration {
+    use std::io::Cursor;
+
+    use lc_media::declared_duration::declares_duration;
+    use proptest::prelude::*;
+
+    const MP4: Option<&str> = Some("mov,mp4,m4a,3gp,3g2,mj2");
+
+    fn boxed(kind: [u8; 4], content: &[u8]) -> Vec<u8> {
+        let size = u32::try_from(content.len() + 8).expect("small box");
+        [&size.to_be_bytes()[..], &kind, content].concat()
+    }
+
+    proptest! {
+        #[test]
+        fn any_header_is_read_without_a_panic(
+            bytes in proptest::collection::vec(any::<u8>(), 0..4096),
+            id3 in any::<bool>(),
+        ) {
+            let prefix: &[u8] = if id3 { b"ID3" } else { b"" };
+            let file = [prefix, &bytes].concat();
+            let received = file.len() as u64;
+            for format in [MP4, Some("mp3"), Some("ogg"), None] {
+                let _ = declares_duration(format, &mut Cursor::new(&file), received);
+            }
+        }
+
+        /// Nothing after the first fragment, and no cut, makes a fragmented MP4
+        /// without an index look like a whole one.
+        #[test]
+        fn a_fragmented_mp4_never_states_its_duration(
+            before in proptest::collection::vec(any::<u8>(), 0..64),
+            after in proptest::collection::vec(any::<u8>(), 0..256),
+            cut in 0_usize..512,
+        ) {
+            let moov = [boxed(*b"mvhd", &before), boxed(*b"mvex", b"")].concat();
+            let mut file = [
+                boxed(*b"ftyp", &before),
+                boxed(*b"moov", &moov),
+                boxed(*b"moof", b""),
+                after,
+            ]
+            .concat();
+            file.truncate(cut);
+            prop_assert!(!declares_duration(MP4, &mut Cursor::new(&file), u64::MAX));
         }
     }
 }

@@ -167,6 +167,8 @@ global) : c'est elle qu'utilisent les tests.
 | `MEDIA_AUDIO_LOUDNORM_LRA` | `11` | |
 | `MEDIA_AUDIO_LOUDNORM_TP` | `-1.5` | |
 | `MEDIA_MAX_CONCURRENT_INGESTIONS` | `2` | annexe C migration-plan |
+| `MEDIA_PROGRESSIVE_MAX_PIPELINES` | `6` | pipelines progressifs simultanés (acquisition + normalisation en direct) ; minimum 1 |
+| `MEDIA_PROGRESSIVE_MAX_NVENC` | `3` | encodages NVENC simultanés d'un flux progressif (`0` = aucun) |
 | `MEDIA_URL_TTL_SEC` | `300` | ≤ `MEDIA_URL_TTL_MAX_SEC` (86 400) sinon erreur |
 | `MEDIA_URL_SECRET` | `""` | secret masqué |
 | `TWITTER_OEMBED_ENDPOINT` | `https://publish.twitter.com/oembed` | URL validée |

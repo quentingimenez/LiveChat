@@ -75,6 +75,8 @@ n'est jamais coupée par cette échéance.
 | `download.ingest_timeout` | `MEDIA_INGEST_TIMEOUT_MS` | 240 s (phase réseau : résolution + téléchargement) |
 | `download.max_size_bytes` | `MEDIA_MAX_SIZE_MB` | 2048 Mo |
 | `download.max_concurrent_ingestions` | `MEDIA_MAX_CONCURRENT_INGESTIONS` | 2 |
+| `download.progressive_max_pipelines` | `MEDIA_PROGRESSIVE_MAX_PIPELINES` | 6 (minimum 1) |
+| `download.progressive_max_nvenc` | `MEDIA_PROGRESSIVE_MAX_NVENC` | 3 (`0` = aucun encodage NVENC) |
 | `download.parallel_connections` | `MEDIA_HTTP_PARALLEL_CONNECTIONS` | 1 (connexions `Range` parallèles pour une URL directe qui annonce `Accept-Ranges: bytes` ; `1` = flux séquentiel) |
 | `download.user_agent` | `MEDIA_USER_AGENT` | Chrome/133 |
 | `download.short_url_timeout` | — | 8 s |
@@ -100,7 +102,8 @@ n'est jamais coupée par cette échéance.
 | `resolve.language` | `I18N` (préfixe `fr`) | `fr` |
 
 Les valeurs invalides retombent sur le défaut avec un `tracing::warn` ; les minimas sont
-forcés (1 h de TTL, 1 Mo, 1 ms, 1 ingestion, 1 connexion, 1 fragment). `TIKTOK_COOKIE` et
+forcés (1 h de TTL, 1 Mo, 1 ms, 1 ingestion, 1 pipeline progressif, 1 connexion,
+1 fragment). `TIKTOK_COOKIE` et
 `YOUTUBE_COOKIE` sont normalisés par `sanitize_tiktok_cookie` /
 `sanitize_youtube_cookie` (task-49, AUD-A4-013) puis réécrits par l'importeur
 `cookie::import_source_cookie` sous forme d'en-tête `name=value; name=value` : il accepte
@@ -301,25 +304,27 @@ Garde centrale (P0-1, audits AUD-A2/A4/A7/V) appliquée à **toute** requête r�
   `docs/rust/server-ingest.md`, §7).
 - `DownloadResult { path, kind, mime, size_bytes, source_url, title, text_chars }`.
 
-### Flux progressif (`stream`)
+### Flux progressif normalisé
 
-`ProgressiveStream::open(config, url, spool_dir)` ouvre un MP4 direct pour une
-lecture avant la fin du téléchargement. La source doit répondre
-`video/mp4`/`application/mp4`, annoncer sa longueur sous `download.max_size_bytes`,
-commencer par `ftyp` et placer son index `moov` **avant** `mdat` ; sinon
-`UNSUPPORTED_SOURCE` (un MP4 qui écrit `moov` en fin de fichier n'est pas lisible
-en flux, pas plus qu'une page web ou deux flux DASH). `open` lit l'en-tête — au
-plus `MAX_HEAD_SIZE` (8 Mio) — et en extrait `ProgressiveHead` : content-type,
-taille annoncée, durée `mvhd` (v0/v1) en centièmes de seconde, dimensions de la
-première piste vidéo. Le reste du flux est recopié en tâche de fond dans
-`progressive-{n}.mp4` sous `spool_dir`. `read_at(offset, max)` attend les octets
-pas encore reçus et rend `1..=max` octets (`Ok` vide à la fin normale ; les
-octets déjà couverts restent lisibles après un échec, un offset non couvert rend
-l'erreur) — c'est ce qui permet au serveur de servir un fichier incomplet en
-`200`/`206`. `finish()` attend la fin et **conserve** le spool (l'appelant le
-passe ensuite à `ingest_local_file`) ; `abort()` est idempotent et supprime le
-spool. Les tests ne touchent pas au réseau : ils construisent des boîtes MP4
-synthétiques.
+Tout lien dont l'acquisition est planifiable passe par le pipeline progressif.
+`acquire.rs` planifie et pompe la source dans des fichiers `GrowingFile` (HTTP,
+une ou deux pistes `yt-dlp`) ; le serveur enchaîne avec `NormalizingSource`
+(`apps/lc-server/src/media/normalizing.rs`), qui mesure le niveau en direct et
+fait écrire par ffmpeg une sortie fragmentée lisible avant la fin
+(`fragmented.rs`). L'overlay lit cette sortie dès le premier fragment ; à la fin,
+`finalize.rs` range le fichier définitif sans seconde normalisation : remux
+`faststart` pour un niveau exact, réencodage audio seul au niveau mesuré pour un
+niveau estimé. `ProgressiveHead` (`progressive_head.rs`) porte les métadonnées
+lues à l'ouverture (content-type, taille annoncée, durée, dimensions).
+
+Chaque processus `yt-dlp` travaille dans son propre dossier
+`acquire-*-work` (fragments, cookies), supprimé à la fin de sa supervision et au
+démarrage suivant. `declared_duration.rs` dit si l'en-tête d'un fichier encore
+incomplet donne la durée du média entier : seule cette durée, ou celle de la
+plateforme, est publiée. Une sortie n'est complète que si sa source l'est et si
+ffmpeg a réussi : une source coupée après ses derniers octets donne une sortie
+en échec. La pochette intégrée d'un son est extraite à la finalisation
+(`embedded_cover`).
 
 Mesures de référence (2026-11-30, serveur local + Brave, URLs
 `test-videos.co.uk` sans cache, première image = `loadeddata`) : un ajout board

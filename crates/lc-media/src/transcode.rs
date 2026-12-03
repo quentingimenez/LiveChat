@@ -464,6 +464,19 @@ pub async fn normalize_audio(
     Ok(normalized)
 }
 
+/// Extracts the embedded cover of the audio file `input` next to the stored
+/// `output`. Best effort: `None` without a cover.
+pub async fn embedded_cover(
+    input: &Path,
+    output: &Path,
+    config: &MediaConfig,
+) -> Option<NormalizedCover> {
+    let probed = probe::probe(&config.tools.ffprobe, input, config.download.timeout)
+        .await
+        .ok()?;
+    extract_cover(input, output, &probed.cover?, config).await
+}
+
 /// Smallest cover kept: below this, the "picture" is a placeholder.
 const MIN_COVER_BYTES: u64 = 256;
 
@@ -839,7 +852,7 @@ pub fn can_copy_without_transcode(probed: &ProbeInfo, config: &VideoConfig) -> b
 
 /// `true` when the video stream needs no encoding: H.264, 4:2:0 8-bit, at
 /// most the maximum height.
-fn video_stream_is_normalized(probed: &ProbeInfo, config: &VideoConfig) -> bool {
+pub(crate) fn video_stream_is_normalized(probed: &ProbeInfo, config: &VideoConfig) -> bool {
     let video_ok = probed.has_video && probed.video_codec.as_deref() == Some("h264");
     let pixel_ok = matches!(
         probed.pixel_format.as_deref(),
@@ -1052,7 +1065,7 @@ pub enum AudioLevel {
 /// A track this close to the target loudness keeps its level.
 pub const LEVEL_TOLERANCE_DB: f64 = 0.5;
 /// At or below this integrated loudness the track is silence: no gain.
-const SILENCE_LUFS: f64 = -70.0;
+pub(crate) const SILENCE_LUFS: f64 = -70.0;
 /// Lowest ceiling `alimiter` accepts.
 const MIN_LIMIT: f64 = 0.0625;
 
@@ -1112,13 +1125,18 @@ pub fn level_for(measured: Loudness, targets: &LoudnormTargets) -> AudioLevel {
     if gain_db.abs() <= LEVEL_TOLERANCE_DB && peak_ok {
         return AudioLevel::Keep;
     }
+    AudioLevel::Gain {
+        gain_db: (gain_db * 100.0).round() / 100.0,
+        limit: limiter_ceiling(targets),
+    }
+}
+
+/// Linear limiter ceiling of the true-peak target.
+pub(crate) fn limiter_ceiling(targets: &LoudnormTargets) -> f64 {
     let limit = 10f64
         .powf(targets.true_peak_dbtp / 20.0)
         .clamp(MIN_LIMIT, 1.0);
-    AudioLevel::Gain {
-        gain_db: (gain_db * 100.0).round() / 100.0,
-        limit: (limit * 1000.0).round() / 1000.0,
-    }
+    (limit * 1000.0).round() / 1000.0
 }
 
 /// Measures the track and chooses its treatment (see [`AudioLevel`]).
@@ -1161,7 +1179,7 @@ pub async fn measure_audio_level(
 }
 
 /// Audio filter of a level (and the output rate `loudnorm` needs).
-fn push_audio_level(args: &mut Vec<String>, level: &AudioLevel) {
+pub(crate) fn push_audio_level(args: &mut Vec<String>, level: &AudioLevel) {
     match level {
         AudioLevel::Keep => {}
         AudioLevel::Gain { gain_db, limit } => {

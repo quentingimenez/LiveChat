@@ -559,7 +559,10 @@ près :
    de room.
 2. `media.startOffsetSec` reste **toujours émis** (entier ou `null`) comme en v1
    (`messagesWorker.ts:81-91`) ; `media.startOffsetCs` (entier, optionnel) l'accompagne pour un
-   offset de board au centième et prime sur lui côté client.
+   offset de board au centième et prime sur lui côté client. Un média audio/vidéo encore
+   `PROCESSING` (servi par un flux progressif) ajoute `media.progressiveStartCs` (entier,
+   optionnel) : sa `url` porte `startCs` et le flux commence déjà à cette position, donc le client
+   ne doit **pas** re-seeker avec `startOffsetCs`/`startOffsetSec`.
 3. Les champs inconnus de `tweetCard` sont admis (voir §6.2.1).
 4. `payload.durationCs` (entier, optionnel, en centièmes de seconde) porte la durée réellement
    jouée **exactement** ; `durationSec = ceil(durationCs / 100)` reste émis pour les clients
@@ -921,6 +924,7 @@ un échec.
 
 ```
 {API_URL}/overlay/media/{assetId}?clientId={clientId}&exp={exp}&sig={sig}[&startOffsetSec={n}][#t={n}]
+{API_URL}/overlay/media/{assetId}?clientId={clientId}&exp={exp}&sig={sig}[&startCs={cs}]
 ```
 
 - `exp` : epoch **secondes** UTC = `now + ttl`, avec (rév. 2, §15.1) :
@@ -936,6 +940,10 @@ un échec.
 - `startOffsetSec` et le fragment `#t=` reproduisent l'URL v1
   (`messagesWorker.ts:74-79`) pour le renderer conservé ; ils ne sont **pas** couverts par la
   signature (impact uniquement sur le seek local, pas sur l'autorisation).
+- `startCs` (centièmes de seconde) remplace `startOffsetSec`/`#t=` pour un média progressif :
+  il demande une **fenêtre** du même média qui démarre déjà à cette position (le flux grandissant
+  n'a pas de taille connue, donc pas de `Range`). Il n'est pas couvert par la signature :
+  il choisit une position, pas un accès.
 - `MEDIA_URL_SECRET` : secret serveur (env, `docs/rust/migration-plan.md:150`), jamais exposé.
 - Le jeton `?token=` v1 est supprimé ; les URLs signées sont la seule authentification du média.
 
@@ -964,7 +972,11 @@ un échec.
 | OK | `200`/`206` stream, `Cache-Control: no-store`, `Accept-Ranges: bytes`, `Content-Type: <mime>` |
 
 Comparaison HMAC en temps constant. `HEAD` supporté (mêmes headers, sans corps). `Range`
-invalide → `416` (parité v1 `overlayRoutes.ts:147-198,317+`).
+invalide → `416` (parité v1 `overlayRoutes.ts:147-198,317+`). Pour un média audio/vidéo,
+`startCs` ajoute : `400 {"error":"media_bad_position"}` s'il n'est pas un entier,
+`416 {"error":"media_position_out_of_range"}` s'il atteint une durée connue, et
+`503 {"error":"media_window_unavailable"}` avec `Retry-After: 1` quand la fenêtre est
+refusée (momentanément) ; l'overlay retente alors la lecture.
 
 > **Décision gelée (rév. 2, §15.1)** : TTL **adaptatif** (formule §8.1). Un `HEAD`/`Range` arrivant
 > après `exp` reçoit `403 media_url_expired` et n'est **jamais** ré-autorisé en silence. Une pause

@@ -39,6 +39,11 @@ use std::path::PathBuf;
 use thiserror::Error;
 use url::Url;
 
+use lc_media::config::{
+    DEFAULT_PROGRESSIVE_MAX_NVENC, DEFAULT_PROGRESSIVE_MAX_PIPELINES,
+    DEFAULT_YTDLP_PROGRESSIVE_AUDIO_FORMAT, DEFAULT_YTDLP_PROGRESSIVE_VIDEO_FORMAT,
+};
+
 /// Environnement d'exécution par défaut (parité legacy).
 pub const DEFAULT_NODE_ENV: &str = "production";
 
@@ -345,6 +350,10 @@ pub struct Config {
     pub media_audio_loudnorm_tp: f64,
     /// `MEDIA_MAX_CONCURRENT_INGESTIONS` (défaut `2`, annexe C).
     pub media_max_concurrent_ingestions: u32,
+    /// `MEDIA_PROGRESSIVE_MAX_PIPELINES` (défaut `6`).
+    pub media_progressive_max_pipelines: u32,
+    /// `MEDIA_PROGRESSIVE_MAX_NVENC` (défaut `3`, `0` = aucun encodage NVENC).
+    pub media_progressive_max_nvenc: u32,
     /// `MEDIA_HTTP_PARALLEL_CONNECTIONS` (défaut `1`).
     ///
     /// Connexions simultanées pour un téléchargement direct par segments
@@ -369,6 +378,10 @@ pub struct Config {
     pub ytdlp_concurrent_fragments: u32,
     /// `YTDLP_FORMAT`.
     pub ytdlp_format: String,
+    /// `YTDLP_PROGRESSIVE_VIDEO_FORMAT`.
+    pub ytdlp_progressive_video_format: String,
+    /// `YTDLP_PROGRESSIVE_AUDIO_FORMAT`.
+    pub ytdlp_progressive_audio_format: String,
     /// `TIKTOK_COOKIE` (défaut vide).
     pub tiktok_cookie: Secret,
     /// `YOUTUBE_COOKIE` (défaut vide).
@@ -579,6 +592,18 @@ impl Config {
             "entier positif",
             parse_u32,
         )?;
+        let media_progressive_max_pipelines = env.parsed(
+            "MEDIA_PROGRESSIVE_MAX_PIPELINES",
+            u32::try_from(DEFAULT_PROGRESSIVE_MAX_PIPELINES).unwrap_or(u32::MAX),
+            "entier positif",
+            parse_u32,
+        )?;
+        let media_progressive_max_nvenc = env.parsed(
+            "MEDIA_PROGRESSIVE_MAX_NVENC",
+            u32::try_from(DEFAULT_PROGRESSIVE_MAX_NVENC).unwrap_or(u32::MAX),
+            "entier positif ou nul",
+            parse_u32,
+        )?;
         let media_http_parallel_connections = env.parsed(
             "MEDIA_HTTP_PARALLEL_CONNECTIONS",
             1,
@@ -613,6 +638,14 @@ impl Config {
         let ytdlp_concurrent_fragments =
             env.parsed("YTDLP_CONCURRENT_FRAGMENTS", 1, "entier positif", parse_u32)?;
         let ytdlp_format = env.string("YTDLP_FORMAT", DEFAULT_YTDLP_FORMAT);
+        let ytdlp_progressive_video_format = env.string(
+            "YTDLP_PROGRESSIVE_VIDEO_FORMAT",
+            DEFAULT_YTDLP_PROGRESSIVE_VIDEO_FORMAT,
+        );
+        let ytdlp_progressive_audio_format = env.string(
+            "YTDLP_PROGRESSIVE_AUDIO_FORMAT",
+            DEFAULT_YTDLP_PROGRESSIVE_AUDIO_FORMAT,
+        );
         let tiktok_cookie = env.secret("TIKTOK_COOKIE");
         let youtube_cookie = env.secret("YOUTUBE_COOKIE");
         let ffmpeg_binary = env.string("FFMPEG_BINARY", "ffmpeg");
@@ -680,6 +713,8 @@ impl Config {
             media_audio_loudnorm_lra,
             media_audio_loudnorm_tp,
             media_max_concurrent_ingestions,
+            media_progressive_max_pipelines,
+            media_progressive_max_nvenc,
             media_http_parallel_connections,
             media_url_ttl_sec,
             media_url_secret,
@@ -690,6 +725,8 @@ impl Config {
             ytdlp_binary,
             ytdlp_concurrent_fragments,
             ytdlp_format,
+            ytdlp_progressive_video_format,
+            ytdlp_progressive_audio_format,
             tiktok_cookie,
             youtube_cookie,
             ffmpeg_binary,
@@ -1104,6 +1141,8 @@ mod tests {
         assert!((config.media_audio_loudnorm_lra - 11.0).abs() < f64::EPSILON);
         assert!((config.media_audio_loudnorm_tp - (-1.5)).abs() < f64::EPSILON);
         assert_eq!(config.media_max_concurrent_ingestions, 2);
+        assert_eq!(config.media_progressive_max_pipelines, 6);
+        assert_eq!(config.media_progressive_max_nvenc, 3);
         assert_eq!(config.media_http_parallel_connections, 1);
         assert_eq!(config.media_url_ttl_sec, 300);
         assert!(config.media_url_secret.is_empty());
@@ -1120,6 +1159,14 @@ mod tests {
         assert_eq!(config.ytdlp_binary, "yt-dlp");
         assert_eq!(config.ytdlp_concurrent_fragments, 1);
         assert_eq!(config.ytdlp_format, DEFAULT_YTDLP_FORMAT);
+        assert_eq!(
+            config.ytdlp_progressive_video_format,
+            DEFAULT_YTDLP_PROGRESSIVE_VIDEO_FORMAT
+        );
+        assert_eq!(
+            config.ytdlp_progressive_audio_format,
+            DEFAULT_YTDLP_PROGRESSIVE_AUDIO_FORMAT
+        );
         assert!(config.tiktok_cookie.is_empty());
         assert_eq!(config.ffmpeg_binary, "ffmpeg");
         assert_eq!(config.ffprobe_binary, "ffprobe");
@@ -1171,6 +1218,8 @@ mod tests {
             ("MEDIA_AUDIO_LOUDNORM_LRA", "9"),
             ("MEDIA_AUDIO_LOUDNORM_TP", "-2"),
             ("MEDIA_MAX_CONCURRENT_INGESTIONS", "4"),
+            ("MEDIA_PROGRESSIVE_MAX_PIPELINES", "8"),
+            ("MEDIA_PROGRESSIVE_MAX_NVENC", "2"),
             ("MEDIA_HTTP_PARALLEL_CONNECTIONS", "6"),
             ("MEDIA_URL_TTL_SEC", "600"),
             ("MEDIA_URL_SECRET", "url-secret"),
@@ -1181,6 +1230,8 @@ mod tests {
             ("YTDLP_BINARY", "C:/tools/yt-dlp.exe"),
             ("YTDLP_CONCURRENT_FRAGMENTS", "3"),
             ("YTDLP_FORMAT", "best"),
+            ("YTDLP_PROGRESSIVE_VIDEO_FORMAT", "bestvideo"),
+            ("YTDLP_PROGRESSIVE_AUDIO_FORMAT", "bestaudio"),
             ("TIKTOK_COOKIE", "sessionid=abc"),
             ("YOUTUBE_COOKIE", "SAPISID=secret"),
             ("FFMPEG_BINARY", "C:/tools/ffmpeg.exe"),
@@ -1270,6 +1321,8 @@ mod tests {
         assert!((config.media_audio_loudnorm_lra - 9.0).abs() < f64::EPSILON);
         assert!((config.media_audio_loudnorm_tp - (-2.0)).abs() < f64::EPSILON);
         assert_eq!(config.media_max_concurrent_ingestions, 4);
+        assert_eq!(config.media_progressive_max_pipelines, 8);
+        assert_eq!(config.media_progressive_max_nvenc, 2);
         assert_eq!(config.media_http_parallel_connections, 6);
         assert_eq!(config.media_url_ttl_sec, 600);
         assert_eq!(config.media_url_secret.expose_secret(), "url-secret");
@@ -1286,6 +1339,8 @@ mod tests {
         assert_eq!(config.ytdlp_binary, "C:/tools/yt-dlp.exe");
         assert_eq!(config.ytdlp_concurrent_fragments, 3);
         assert_eq!(config.ytdlp_format, "best");
+        assert_eq!(config.ytdlp_progressive_video_format, "bestvideo");
+        assert_eq!(config.ytdlp_progressive_audio_format, "bestaudio");
         assert_eq!(config.tiktok_cookie.expose_secret(), "sessionid=abc");
         assert_eq!(config.youtube_cookie.expose_secret(), "SAPISID=secret");
         assert_eq!(config.ffmpeg_binary, "C:/tools/ffmpeg.exe");

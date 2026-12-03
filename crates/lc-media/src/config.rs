@@ -26,8 +26,21 @@ pub const TIKTOK_VISUAL_YTDLP_FORMAT: &str = "bv*[vcodec^=avc1][ext=mp4][height<
 /// Format `yt-dlp` relâché utilisé pour les nouvelles tentatives YouTube.
 pub const YOUTUBE_RELAXED_YTDLP_FORMAT: &str = "b/bv*+ba/best";
 
+/// Sélecteur `yt-dlp` par défaut de la piste vidéo progressive.
+pub const DEFAULT_YTDLP_PROGRESSIVE_VIDEO_FORMAT: &str =
+    "bv*[vcodec^=avc1][height<=1080][ext=mp4]/bv*[height<=1080]";
+
+/// Sélecteur `yt-dlp` par défaut de la piste audio progressive.
+pub const DEFAULT_YTDLP_PROGRESSIVE_AUDIO_FORMAT: &str = "ba[ext=m4a]/ba";
+
 /// User-agent utilisé pour récupérer les pages TikTok (desktop Chrome récent).
 pub const TIKTOK_PAGE_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36";
+
+/// Nombre maximal de pipelines progressifs simultanés par défaut.
+pub const DEFAULT_PROGRESSIVE_MAX_PIPELINES: usize = 6;
+
+/// Nombre maximal d'encodages NVENC simultanés d'un flux progressif par défaut.
+pub const DEFAULT_PROGRESSIVE_MAX_NVENC: usize = 3;
 
 /// Timeout de résolution des URL TikTok courtes (constante historique).
 pub const SHORT_URL_RESOLVE_TIMEOUT: Duration = Duration::from_secs(8);
@@ -77,6 +90,16 @@ pub struct DownloadConfig {
     pub max_size_bytes: u64,
     /// Nombre maximal d'ingestions simultanées (sémaphore du worker Phase 5b).
     pub max_concurrent_ingestions: usize,
+    /// Nombre maximal de pipelines progressifs simultanés
+    /// (`MEDIA_PROGRESSIVE_MAX_PIPELINES`, défaut 6, minimum 1).
+    ///
+    /// Un pipeline occupe une acquisition, une sortie ffmpeg et ses spools :
+    /// au-delà, `start` refuse le flux et la route retombe sur l'ingestion
+    /// complète.
+    pub progressive_max_pipelines: usize,
+    /// Nombre maximal d'encodages NVENC simultanés d'un flux progressif
+    /// (`MEDIA_PROGRESSIVE_MAX_NVENC`, défaut 3 ; `0` les refuse tous).
+    pub progressive_max_nvenc: usize,
     /// Nombre maximal de connexions HTTP pour un téléchargement direct
     /// (`MEDIA_HTTP_PARALLEL_CONNECTIONS`, défaut `1`).
     ///
@@ -216,6 +239,12 @@ pub struct ToolsConfig {
     pub ytdlp_concurrent_fragments: u32,
     /// Sélecteur de format yt-dlp (`YTDLP_FORMAT`).
     pub ytdlp_format: String,
+    /// Sélecteur `yt-dlp` de la piste vidéo progressive
+    /// (`YTDLP_PROGRESSIVE_VIDEO_FORMAT`).
+    pub ytdlp_progressive_video_format: String,
+    /// Sélecteur `yt-dlp` de la piste audio progressive
+    /// (`YTDLP_PROGRESSIVE_AUDIO_FORMAT`).
+    pub ytdlp_progressive_audio_format: String,
     /// Cookie TikTok (`TIKTOK_COOKIE`), sans le préfixe `cookie:`.
     pub tiktok_cookie: Option<String>,
     /// Cookie YouTube (`YOUTUBE_COOKIE`), sans le préfixe `cookie:`.
@@ -308,6 +337,21 @@ impl MediaConfig {
                 u64_var(&vars, "MEDIA_MAX_CONCURRENT_INGESTIONS", 2).max(1),
             )
             .unwrap_or(2),
+            progressive_max_pipelines: usize::try_from(
+                u64_var(
+                    &vars,
+                    "MEDIA_PROGRESSIVE_MAX_PIPELINES",
+                    u64::try_from(DEFAULT_PROGRESSIVE_MAX_PIPELINES).unwrap_or(u64::MAX),
+                )
+                .max(1),
+            )
+            .unwrap_or(DEFAULT_PROGRESSIVE_MAX_PIPELINES),
+            progressive_max_nvenc: usize::try_from(u64_var(
+                &vars,
+                "MEDIA_PROGRESSIVE_MAX_NVENC",
+                u64::try_from(DEFAULT_PROGRESSIVE_MAX_NVENC).unwrap_or(u64::MAX),
+            ))
+            .unwrap_or(DEFAULT_PROGRESSIVE_MAX_NVENC),
             parallel_connections: usize::try_from(
                 u64_var(&vars, "MEDIA_HTTP_PARALLEL_CONNECTIONS", 1).max(1),
             )
@@ -344,6 +388,16 @@ impl MediaConfig {
                 &vars,
                 "YTDLP_FORMAT",
                 DEFAULT_YTDLP_FORMAT,
+            )),
+            ytdlp_progressive_video_format: normalize_ytdlp_format(&string_var(
+                &vars,
+                "YTDLP_PROGRESSIVE_VIDEO_FORMAT",
+                DEFAULT_YTDLP_PROGRESSIVE_VIDEO_FORMAT,
+            )),
+            ytdlp_progressive_audio_format: normalize_ytdlp_format(&string_var(
+                &vars,
+                "YTDLP_PROGRESSIVE_AUDIO_FORMAT",
+                DEFAULT_YTDLP_PROGRESSIVE_AUDIO_FORMAT,
             )),
             tiktok_cookie: value(&vars, "TIKTOK_COOKIE").and_then(sanitize_tiktok_cookie),
             youtube_cookie: value(&vars, "YOUTUBE_COOKIE").and_then(sanitize_youtube_cookie),
@@ -418,6 +472,8 @@ pub const ENV_KEYS: &[&str] = &[
     "MEDIA_INGEST_TIMEOUT_MS",
     "MEDIA_MAX_SIZE_MB",
     "MEDIA_MAX_CONCURRENT_INGESTIONS",
+    "MEDIA_PROGRESSIVE_MAX_PIPELINES",
+    "MEDIA_PROGRESSIVE_MAX_NVENC",
     "MEDIA_HTTP_PARALLEL_CONNECTIONS",
     "MEDIA_USER_AGENT",
     "MEDIA_VIDEO_MAX_HEIGHT",
@@ -434,6 +490,8 @@ pub const ENV_KEYS: &[&str] = &[
     "YTDLP_BINARY",
     "YTDLP_CONCURRENT_FRAGMENTS",
     "YTDLP_FORMAT",
+    "YTDLP_PROGRESSIVE_VIDEO_FORMAT",
+    "YTDLP_PROGRESSIVE_AUDIO_FORMAT",
     "TIKTOK_COOKIE",
     "YOUTUBE_COOKIE",
     "YOUTUBE_OEMBED_ENDPOINT",
@@ -625,6 +683,8 @@ mod tests {
         assert_eq!(config.download.short_url_timeout, Duration::from_secs(8));
         assert_eq!(config.download.max_size_bytes, 2048 * BYTES_PER_MB);
         assert_eq!(config.download.max_concurrent_ingestions, 2);
+        assert_eq!(config.download.progressive_max_pipelines, 6);
+        assert_eq!(config.download.progressive_max_nvenc, 3);
         assert_eq!(config.download.parallel_connections, 1);
         assert_eq!(config.video.max_height, 1080);
         assert_eq!(config.video.encoder, VideoEncoder::Auto);
@@ -638,6 +698,14 @@ mod tests {
         assert_eq!(config.tools.ytdlp, PathBuf::from("yt-dlp"));
         assert_eq!(config.tools.ytdlp_concurrent_fragments, 1);
         assert_eq!(config.tools.ytdlp_format, DEFAULT_YTDLP_FORMAT);
+        assert_eq!(
+            config.tools.ytdlp_progressive_video_format,
+            DEFAULT_YTDLP_PROGRESSIVE_VIDEO_FORMAT
+        );
+        assert_eq!(
+            config.tools.ytdlp_progressive_audio_format,
+            DEFAULT_YTDLP_PROGRESSIVE_AUDIO_FORMAT
+        );
         assert_eq!(config.tools.tiktok_cookie, None);
         assert_eq!(config.tools.youtube_cookie, None);
         assert_eq!(
@@ -674,6 +742,8 @@ mod tests {
             ("MEDIA_INGEST_TIMEOUT_MS", "120000"),
             ("MEDIA_MAX_SIZE_MB", "512"),
             ("MEDIA_MAX_CONCURRENT_INGESTIONS", "4"),
+            ("MEDIA_PROGRESSIVE_MAX_PIPELINES", "9"),
+            ("MEDIA_PROGRESSIVE_MAX_NVENC", "2"),
             ("MEDIA_HTTP_PARALLEL_CONNECTIONS", "8"),
             ("MEDIA_VIDEO_MAX_HEIGHT", "720"),
             ("MEDIA_VIDEO_ENCODER", "h264_nvenc"),
@@ -704,6 +774,8 @@ mod tests {
         assert_eq!(config.download.ingest_timeout, Duration::from_secs(120));
         assert_eq!(config.download.max_size_bytes, 512 * BYTES_PER_MB);
         assert_eq!(config.download.max_concurrent_ingestions, 4);
+        assert_eq!(config.download.progressive_max_pipelines, 9);
+        assert_eq!(config.download.progressive_max_nvenc, 2);
         assert_eq!(config.download.parallel_connections, 8);
         assert_eq!(config.video.max_height, 720);
         assert_eq!(config.video.encoder, VideoEncoder::H264Nvenc);
@@ -766,6 +838,8 @@ mod tests {
             ("MEDIA_INGEST_TIMEOUT_MS", "0"),
             ("MEDIA_MAX_SIZE_MB", "0"),
             ("MEDIA_MAX_CONCURRENT_INGESTIONS", "0"),
+            ("MEDIA_PROGRESSIVE_MAX_PIPELINES", "0"),
+            ("MEDIA_PROGRESSIVE_MAX_NVENC", "0"),
             ("MEDIA_HTTP_PARALLEL_CONNECTIONS", "0"),
             ("YTDLP_CONCURRENT_FRAGMENTS", "0"),
             ("TWITTER_CARD_DURATION_SEC", "0"),
@@ -777,6 +851,8 @@ mod tests {
         assert_eq!(config.download.ingest_timeout, Duration::from_millis(1));
         assert_eq!(config.download.max_size_bytes, BYTES_PER_MB);
         assert_eq!(config.download.max_concurrent_ingestions, 1);
+        assert_eq!(config.download.progressive_max_pipelines, 1);
+        assert_eq!(config.download.progressive_max_nvenc, 0);
         assert_eq!(config.download.parallel_connections, 1);
         assert_eq!(config.tools.ytdlp_concurrent_fragments, 1);
         assert_eq!(config.resolve.twitter_card_duration, Duration::from_secs(1));
@@ -809,6 +885,18 @@ mod tests {
         assert_eq!(config.tools.ytdlp_format, DEFAULT_YTDLP_FORMAT);
         let custom = MediaConfig::from_pairs([("YTDLP_FORMAT", "bestvideo+bestaudio")]);
         assert_eq!(custom.tools.ytdlp_format, "bestvideo+bestaudio");
+        let progressive = MediaConfig::from_pairs([
+            ("YTDLP_PROGRESSIVE_VIDEO_FORMAT", "bestvideo"),
+            ("YTDLP_PROGRESSIVE_AUDIO_FORMAT", "bestaudio"),
+        ]);
+        assert_eq!(
+            progressive.tools.ytdlp_progressive_video_format,
+            "bestvideo"
+        );
+        assert_eq!(
+            progressive.tools.ytdlp_progressive_audio_format,
+            "bestaudio"
+        );
     }
 
     #[test]

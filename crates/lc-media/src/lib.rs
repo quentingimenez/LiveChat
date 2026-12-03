@@ -27,26 +27,32 @@
 
 pub use lc_domain::MediaKind;
 
+pub mod acquire;
 pub mod cache;
 pub mod card_canvas;
 pub mod compose;
 pub mod config;
 pub mod cookie;
+pub mod declared_duration;
 pub mod download;
 pub mod edit;
 pub mod error;
+pub mod finalize;
+pub mod fragmented;
+pub mod growing;
 pub mod guard;
 pub mod html;
 pub mod http;
 pub mod ingest;
 pub mod live;
+pub mod loudness_live;
 pub mod poster;
 pub mod probe;
 pub mod process;
+pub mod progressive_head;
 pub mod resolve;
 pub mod source;
 pub mod storage;
-pub mod stream;
 pub mod thumbnail;
 pub mod tiktok_comment;
 pub mod title;

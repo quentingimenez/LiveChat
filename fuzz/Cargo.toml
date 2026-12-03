@@ -42,15 +42,15 @@ doc = false
 bench = false
 
 [[bin]]
-name = "mp4_head"
-path = "fuzz_targets/mp4_head.rs"
+name = "html_parsers"
+path = "fuzz_targets/html_parsers.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
-name = "html_parsers"
-path = "fuzz_targets/html_parsers.rs"
+name = "media_header"
+path = "fuzz_targets/media_header.rs"
 test = false
 doc = false
 bench = false

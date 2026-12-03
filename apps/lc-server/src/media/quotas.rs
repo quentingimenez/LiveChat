@@ -157,13 +157,7 @@ pub async fn ensure_board_capacity(
     requested_bytes: i64,
 ) -> MediaServiceResult<()> {
     let current = board_usage_bytes(db, guild_id).await?;
-    let max = match db.guilds().board_quota_mb(guild_id).await? {
-        Some(quota_mb) => {
-            let megabytes = u64::try_from(quota_mb).unwrap_or(1).max(1);
-            i64::try_from(megabytes.saturating_mul(BYTES_PER_MEGABYTE)).unwrap_or(i64::MAX)
-        }
-        None => i64::try_from(config.storage.board_max_total_bytes).unwrap_or(i64::MAX),
-    };
+    let max = board_limit_bytes(db, config, guild_id).await?;
 
     if requested_bytes > 0 && current.saturating_add(requested_bytes) > max {
         return Err(MediaServiceError::Media(board_limit_error(
@@ -174,6 +168,33 @@ pub async fn ensure_board_capacity(
     }
 
     Ok(())
+}
+
+/// Storage limit of a guild's board, in bytes.
+async fn board_limit_bytes(
+    db: &Db,
+    config: &MediaConfig,
+    guild_id: &GuildId,
+) -> Result<i64, DbError> {
+    Ok(match db.guilds().board_quota_mb(guild_id).await? {
+        Some(quota_mb) => {
+            let megabytes = u64::try_from(quota_mb).unwrap_or(1).max(1);
+            i64::try_from(megabytes.saturating_mul(BYTES_PER_MEGABYTE)).unwrap_or(i64::MAX)
+        }
+        None => i64::try_from(config.storage.board_max_total_bytes).unwrap_or(i64::MAX),
+    })
+}
+
+/// Whether what a guild's board already holds is over its limit.
+///
+/// A stream joins the board before its size is known: this is its check, once
+/// the size is written.
+pub async fn board_is_over_limit(
+    db: &Db,
+    config: &MediaConfig,
+    guild_id: &GuildId,
+) -> MediaServiceResult<bool> {
+    Ok(board_usage_bytes(db, guild_id).await? > board_limit_bytes(db, config, guild_id).await?)
 }
 
 /// Construit l'erreur legacy de dépassement du board média.

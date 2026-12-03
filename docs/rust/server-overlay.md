@@ -273,6 +273,11 @@ sig = HMAC-SHA256(MEDIA_URL_SECRET, "assetId|clientId|exp")
   audio/vidéo `clamp(duration+120, 300, 86 400)`), jamais prolongé par ce handler ;
 - `startOffsetSec` et `#t=` ne sont pas signés et sont ignorés côté serveur
   (seul le lecteur les utilise) — `media.rs:69-70` ;
+- `startCs` (centièmes) est le pendant progressif de ces offsets : il n'est pas
+  signé et demande une **fenêtre** du média qui démarre à cette position. Un flux
+  progressif grandissant n'a pas de taille connue (`Accept-Ranges: none`), donc
+  un `Range` ne peut pas y chercher : la route ouvre une nouvelle sortie à
+  `startCs` (ou remuxe une fenêtre du fichier pour un asset `READY`) ;
 - **liaison à la lecture en cours (AUD-A2-004)** : une signature valide ne suffit
   plus ; le handler exige qu'un `playback_jobs` de la guilde du client référence
   l'asset (n'importe quel statut), sinon `403 {"error":"forbidden"}`. Parité
@@ -291,8 +296,9 @@ sig = HMAC-SHA256(MEDIA_URL_SECRET, "assetId|clientId|exp")
 | 5 | client existant et non révoqué | `403 media_url_invalid` |
 | 6 | asset existant, non expiré, et (`status == READY` ou flux progressif actif pour cet asset) | `404 {"error":"media_not_found"}` |
 | 7 | **liaison lecture** : `EXISTS(SELECT 1 FROM playback_jobs WHERE media_asset_id = ? AND guild_id = ?)` pour la guilde du client (AUD-A2-004) | `403 {"error":"forbidden"}` |
-| 8 | fichier présent et confiné dans `MEDIA_STORAGE_DIR` | `404 {"error":"media_not_found_on_disk"}` |
-| 9 | stream `HEAD`/`Range` | `200`/`206`/`416` |
+| 8 | `startCs` (audio/vidéo seulement) : absent → inchangé ; illisible → `400 media_bad_position` ; au-delà d'une durée connue → `416 media_position_out_of_range` ; fenêtre refusée → `503 media_window_unavailable` + `Retry-After: 1` |
+| 9 | fichier présent et confiné dans `MEDIA_STORAGE_DIR` | `404 {"error":"media_not_found_on_disk"}` |
+| 10 | stream `HEAD`/`Range` | `200`/`206`/`416` |
 
 Le plafond `exp` (AUD-A2-002, task-42) borne les signatures forgées ou les TTL
 abusifs : une URL dont `exp` dépasse `now + MEDIA_URL_TTL_MAX_SEC` (86 400 s par
@@ -326,6 +332,26 @@ la seconde barrière côté vérification.
   `416` au-delà de la fin, `HEAD` sans corps ; chaque corps de 64 Kio attend
   les octets suivants (`read_at`) au lieu de fermer la connexion. Le contrôle de
   liaison lecture (ligne 7 du tableau §6.2) reste exigé.
+- **Fenêtre `startCs` d'un flux progressif** : `cs == 0` sert la source
+  elle-même ; `cs > 0` appelle `ProgressiveSource::window(cs)` et sert la
+  nouvelle sortie (son `Arc` vit dans le corps : abandonner la réponse arrête
+  la sortie et supprime son fichier). La fenêtre réencode sa vidéo avec NVENC
+  (décodage depuis la keyframe puis rejet jusqu'à la position exacte) ; sans
+  NVENC ou sans permit libre elle est refusée (`503`). Un `HEAD` avec `cs > 0`
+  répond les en-têtes de la source sans ouvrir de fenêtre. Durée connue
+  atteinte → `416` ; refus de la fenêtre → `503 media_window_unavailable` avec
+  `Retry-After: 1`.
+- **Fenêtre `startCs` d'un asset `READY`** : sans flux progressif, la route
+  sonde le fichier puis réencode la fenêtre avec ffmpeg via le même pipeline
+  que les flux normalisés (`build_fragmented_args`) : vidéo NVENC exacte à
+  partir de `start_cs`, audio toujours réencodé (MP3 pour une source sans
+  vidéo). Un encode NVENC prend un permit de
+  `state.progressive.limits().nvenc` ; sans NVENC ou sans permit, `503`. Le
+  `Child`, la vidange de stderr (4 Kio finaux) et le permit vivent dans l'état
+  du corps ; abandonner la réponse tue ffmpeg (`kill_on_drop`) et libère le
+  permit. Réponse `200`, `Accept-Ranges: none`, `Cache-Control: no-store`,
+  sans `Content-Length` ; `HEAD` rend les en-têtes sans sonde ni processus. Le
+  binaire vient de `media_config_for_state(&state).tools.ffmpeg`.
 - `touch_asset` (`media.rs`) : `last_accessed_at = now` uniquement, best-effort,
   jamais bloquant (AUD-A2-005). Le stream **ne prolonge plus** `expires_at` :
   une lecture ne repousse plus le TTL de 12 h à chaque requête (comportement
@@ -502,13 +528,43 @@ Corps legacy : `{"url": "…", "title"?: "…", "message"?: "…", "forceRefresh
    (+ message lisible, ex. quota `BOARD_STORAGE_LIMIT_REACHED`),
    `unsupported_media` (upload), `internal_error` (base/pipeline indisponible).
 
-**Création anticipée (flux progressif)** : si `url` est une URL HTTP directe
-dont le MP4 commence par `ftyp`+`moov` (`lc_media::stream::open`), l'item est
-créé **avant** la fin du téléchargement : l'asset passe `PROCESSING`, sa durée
-`mvhd` est renseignée, la tâche de fond normalise le spool puis le met `READY`
+**Création anticipée (flux progressif normalisé)** : dès qu'une source est
+planifiable par `lc_media::acquire::plan_acquisition`, le serveur ouvre un
+`NormalizingSource` et crée l'item **avant** la fin du téléchargement : l'asset
+passe `PROCESSING`, sa durée `mvhd` est renseignée, l'overlay lit la sortie
+fragmentée normalisée pendant que la source arrive, puis
+`finalize_progressive` range le fichier `READY` sans seconde normalisation
 (`board.changed updated`). Les étapes 4-6 ci-dessus restent la voie des sources
-non progressives (moov en fin, HTML, YouTube). Une source refusée par le flux
-retombe silencieusement sur l'ingestion complète.
+que le plan d'acquisition refuse (musique TikTok, carrousel photo, manifeste
+HLS, source inconnue). Une source refusée par le flux retombe silencieusement
+sur l'ingestion complète.
+
+Le flux refuse aussi :
+
+- une page de direct (`live_page`) ;
+- une vidéo plus longue que la limite de durée du serveur ;
+- une source dont la durée est inconnue : sans elle, la lecture pourrait durer
+  moins longtemps que le média. La durée vient du plan d'acquisition, ou de
+  l'en-tête quand celui-ci la déclare (`lc_media::declared_duration` : MP4 non
+  fragmenté ou avec un `sidx` complet qui couvre tout le fichier, Matroska/WebM,
+  FLAC, MP3 dont le tag VBRI, Xing ou Info donne un nombre de trames non nul et
+  n'annonce pas moins d'octets que ceux déjà reçus). La durée qu'ffprobe déduit
+  d'un fichier incomplet n'est jamais utilisée.
+
+À la fin du flux, le média garde l'identité de son lien (`source_url`, titre,
+miniature de plateforme). Le titre trouvé pendant la lecture ne remplace pas un
+titre saisi. Le média est épinglé dans le cache dès qu'une carte le montre, celle
+de l'ajout ou une plus ancienne ; un item qui ferait dépasser le quota de sa
+guilde est retiré (`board.changed deleted`, journalisé) et libère son média si
+plus rien ne le montre, sans toucher aux items des autres guildes. Les flux qui
+finissent ensemble sont contrôlés l'un après l'autre. Seul un item créé par
+l'ajout peut être retiré : une carte déjà présente reste, que le flux échoue ou
+que le quota soit dépassé. Une carte supprimée ou dont le média a été remplacé
+pendant le flux n'est plus concernée. Si l'ajout qui a ouvert le flux échoue
+alors qu'un autre ajout l'a rejoint, le flux continue pour lui ; s'il est seul,
+le flux est abandonné et plus personne ne peut le rejoindre : le même lien,
+ajouté à ce moment-là, attend la fin de l'abandon puis ouvre son propre flux ;
+après 3 s d'attente, il passe par l'ingestion classique.
 
 Le résultat reste consultable une heure via §7.2.1 même si aucun socket n'était
 connecté au moment de la fin.
@@ -928,8 +984,8 @@ Flux progressifs (ajoutés avec le streaming des play-once et des ajouts board) 
 
 | Test | Couverture |
 |------|------------|
-| `apps/lc-server/src/media/progressive_tests.rs` (4) | `is_active`/`source`/`duration_cs`, `take` une seule fois, `close` coupe la source, asset inconnu |
-| `crates/lc-media/src/stream.rs` (17) | en-tête MP4 synthétique (ftyp/moov/mdat, mvhd v0-v1), refus moov après mdat, spool, `read_at`/`finish`/`abort` |
+| `apps/lc-server/src/media/progressive_tests.rs` | `is_active`/`source`/`duration_cs`, `take` une seule fois, `close` coupe la source, asset inconnu |
+| `crates/lc-media/src/{acquire,fragmented,finalize}.rs` | acquisition planifiée, sortie fragmentée lisible avant la fin, finalisation `faststart` ou niveau exact mesuré |
 | `apps/lc-overlay/dev/tests/board-processing.test.mjs` (3) | bandeau « En cours… », lecture toujours possible, disparition après `updated` |
 | `apps/lc-server/src/ws/session.rs` (1) | garde `media_not_ready` : un média `PROCESSING` n'est déclenchable qu'avec un flux progressif actif |
 

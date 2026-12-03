@@ -1,36 +1,50 @@
-//! Flux progressifs : un MP4 direct est lisible avant la fin de son
-//! téléchargement.
+//! Progressive streams: every supported link is read while it is downloaded
+//! and normalized on the fly.
 //!
-//! Le registre garde, par asset, la source en cours de flux et les métadonnées
-//! lues dans son en-tête (`mvhd`). C'est ce qui permet de créer le job de
-//! lecture — donc d'envoyer la trame `play` à l'overlay — dès que le serveur a
-//! de quoi démarrer le média, et de servir les octets déjà reçus au fil de
-//! l'eau. La normalisation complète suit ensuite en tâche détachée
-//! ([`MediaService::finish_progressive`]), pour que le média finisse `READY`
-//! dans le cache et redevienne un média ordinaire.
+//! For each asset the registry keeps the source being streamed and the
+//! metadata read from its header. That lets the server create the playback job
+//! — and send the `play` frame to the overlay — as soon as it can start the
+//! media, then serve the bytes already received. The source is acquired and
+//! normalized live ([`NormalizingSource`]): the overlay reads its normalized
+//! output from the first fragment without waiting for the download to finish.
+//! Once the stream ends, the output is finalized into the cache without a
+//! second normalization ([`MediaService::finalize_progressive`]): a `faststart`
+//! remux for an exact level, or audio re-rendered at the measured level for an
+//! estimated one. [`MediaService::finish_progressive`] remains only for a
+//! source that exposes no finalize inputs.
 //!
-//! Ce mode est volontairement limité aux sources HTTP directes dont le MP4 est
-//! lisible en flux (`moov` avant `mdat`) : YouTube produit deux flux DASH à
-//! muxer, et un MP4 qui place `moov` en fin de fichier ne peut pas commencer à
-//! jouer avant la fin du téléchargement. Dans ces cas, `start` échoue et
-//! l'ingestion classique reprend son cours.
+//! Every link whose acquisition is plannable is supported (YouTube with two
+//! tracks, TikTok, X, direct files, known `yt-dlp` pages). A source that
+//! [`lc_media::acquire::plan_acquisition`] refuses (TikTok music, photo
+//! carousel, HLS manifest, unknown source) makes `start` fail: the classic
+//! ingestion resumes.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use lc_domain::{GuildId, MediaAsset, MediaAssetId, MediaBoardItemId, MediaKind, MediaStatus};
+use lc_media::acquire::plan_acquisition;
 use lc_media::config::MediaConfig;
 use lc_media::error::{MediaError, MediaErrorCode, MediaResult};
-use lc_media::stream::{ProgressiveHead, ProgressiveStream};
+use lc_media::live::live_page;
+use lc_media::loudness_live::GainPolicy;
+use lc_media::progressive_head::ProgressiveHead;
+use lc_media::resolve::{resolve_media, ResolvedMedia};
+use lc_media::source::MediaSource;
+use lc_media::title::source_title;
+use lc_media::web::allows_ytdlp_fallback;
 use time::UtcDateTime;
-use tokio::sync::OnceCell;
+use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
 use super::assets;
 use super::errors::MediaServiceError;
+use super::normalizing::{
+    FfmpegProcesses, MediaProcesses, NormalizedOutcome, NormalizingSource, PermitProcesses,
+};
 use super::service::MediaService;
 use super::MediaServiceResult;
 
@@ -44,20 +58,33 @@ pub const PROGRESSIVE_SPOOL_DIR: &str = "progressive";
 
 /// Délai d'inactivité après lequel une source terminée peut être retirée.
 ///
-/// Le spool reste servi tant qu'un corps HTTP le tient ; une fois le dernier
-/// lecteur parti, la route média peut repasser au fichier normalisé, mais pas
-/// avant que les Range suivants n'aient eu le temps d'arriver (ils liraient des
-/// octets différents).
+/// Le spool reste servi tant qu'un corps HTTP le tient ; toute nouvelle requête
+/// lit le fichier final dès que l'asset est `READY`.
 pub const PROGRESSIVE_DRAIN_IDLE: Duration = Duration::from_secs(30);
 
 /// Période de scrutation du retrait (tests et production).
 pub const PROGRESSIVE_DRAIN_POLL: Duration = Duration::from_secs(1);
 
-/// Attente maximale d'un flux déjà réservé par un autre `start`.
-const RESERVATION_WAIT: Duration = Duration::from_secs(30);
+/// Attente maximale d'un flux déjà réservé par un autre `start` : de quoi
+/// couvrir une ouverture lente (téléchargement de la piste audio compris). Au-
+/// delà, le second ajout télécharge le média une deuxième fois.
+const RESERVATION_WAIT: Duration = Duration::from_secs(240);
+
+/// Longest wait of an add for a failed stream to leave its place.
+const ENDING_WAIT: Duration = Duration::from_secs(3);
 
 /// Période de scrutation pendant cette attente.
 const RESERVATION_POLL: Duration = Duration::from_millis(20);
+
+/// Paths needed to finalize a normalized stream into the cache.
+pub struct FinalizeInputs {
+    /// Normalized output file of this generation.
+    pub output: PathBuf,
+    /// Main acquisition file.
+    pub main: PathBuf,
+    /// Separate audio acquisition file, when the source was split.
+    pub audio: Option<PathBuf>,
+}
 
 /// Source d'un flux déjà ouvert, réduite à ce dont le serveur a besoin.
 ///
@@ -79,65 +106,130 @@ pub trait ProgressiveSource: Send + Sync {
     async fn finish(&self) -> MediaResult<u64>;
     /// Coupe la pompe et supprime le spool au mieux.
     fn abort(&self);
-}
-
-#[async_trait]
-impl ProgressiveSource for ProgressiveStream {
-    fn head(&self) -> &ProgressiveHead {
-        ProgressiveStream::head(self)
+    /// Stops this stream's own output, leaving the source running.
+    fn stop_output(&self) {
+        self.abort();
     }
-
-    fn spool_path(&self) -> &Path {
-        ProgressiveStream::spool_path(self)
+    /// A new output of the same source starting at `start_cs`.
+    async fn window(&self, start_cs: u64) -> MediaResult<Arc<dyn ProgressiveSource>> {
+        let _ = start_cs;
+        Err(MediaError::new(
+            MediaErrorCode::UnsupportedSource,
+            "ce flux ne peut pas être relancé à une position",
+        ))
     }
-
-    fn received_bytes(&self) -> u64 {
-        ProgressiveStream::received_bytes(self)
+    /// How the level of this stream was decided, once decided.
+    fn outcome(&self) -> Option<NormalizedOutcome> {
+        None
     }
-
-    fn is_finished(&self) -> bool {
-        ProgressiveStream::is_finished(self)
-    }
-
-    async fn read_at(&self, offset: u64, max: usize) -> MediaResult<Vec<u8>> {
-        ProgressiveStream::read_at(self, offset, max).await
-    }
-
-    async fn finish(&self) -> MediaResult<u64> {
-        ProgressiveStream::finish(self).await
-    }
-
-    fn abort(&self) {
-        ProgressiveStream::abort(self);
+    /// Paths needed to finalize the stream into the cache.
+    fn finalize_inputs(&self) -> Option<FinalizeInputs> {
+        None
     }
 }
 
-/// Ouvre un flux réseau ; remplaçable en test pour ne pas toucher au réseau.
+/// Ouvre un flux ; remplaçable en test pour ne pas toucher au réseau.
 #[async_trait]
 pub trait ProgressiveOpener: Send + Sync {
-    /// Ouvre `url`, écrit son spool sous `spool_dir` et rend la source.
+    /// Plans the acquisition of `source`, writes its spools under `spool_dir`
+    /// and returns the normalized live output.
     async fn open(
         &self,
         config: &MediaConfig,
-        url: &str,
+        source: &MediaSource,
+        resolved: Option<&ResolvedMedia>,
         spool_dir: &Path,
     ) -> MediaResult<Arc<dyn ProgressiveSource>>;
+
+    /// Title of the link, looked up while its stream plays.
+    async fn title(&self, _config: &MediaConfig, _source: &MediaSource) -> Option<String> {
+        None
+    }
 }
 
-/// Opener réel, adossé à [`ProgressiveStream`].
-struct StreamOpener;
+/// Concurrency limits shared by the progressive pipelines.
+#[derive(Clone)]
+pub struct ProgressiveLimits {
+    /// Normalized pipelines running at once.
+    pub pipelines: Arc<Semaphore>,
+    /// NVENC encodes running at once (see [`PermitProcesses`]).
+    pub nvenc: Arc<Semaphore>,
+}
+
+impl ProgressiveLimits {
+    /// Builds both semaphores from the media configuration.
+    ///
+    /// Values are clamped to [`Semaphore::MAX_PERMITS`]: `Semaphore::new`
+    /// panics above it, and a hostile or mistaken configuration must not take
+    /// the server down at startup.
+    #[must_use]
+    pub fn from_config(config: &MediaConfig) -> Self {
+        let pipelines = config
+            .download
+            .progressive_max_pipelines
+            .min(Semaphore::MAX_PERMITS);
+        let nvenc = config
+            .download
+            .progressive_max_nvenc
+            .min(Semaphore::MAX_PERMITS);
+        Self {
+            pipelines: Arc::new(Semaphore::new(pipelines)),
+            nvenc: Arc::new(Semaphore::new(nvenc)),
+        }
+    }
+}
+
+/// Real opener: plans the acquisition of a source and returns its normalized
+/// live output.
+pub struct NormalizingOpener {
+    /// Processes of the pipeline, already bounded by the NVENC permit.
+    processes: Arc<dyn MediaProcesses>,
+}
+
+impl NormalizingOpener {
+    /// Wraps the processes the normalized outputs run on.
+    #[must_use]
+    pub fn new(processes: Arc<dyn MediaProcesses>) -> Self {
+        Self { processes }
+    }
+}
 
 #[async_trait]
-impl ProgressiveOpener for StreamOpener {
+impl ProgressiveOpener for NormalizingOpener {
     async fn open(
         &self,
         config: &MediaConfig,
-        url: &str,
+        source: &MediaSource,
+        resolved: Option<&ResolvedMedia>,
         spool_dir: &Path,
     ) -> MediaResult<Arc<dyn ProgressiveSource>> {
-        Ok(Arc::new(
-            ProgressiveStream::open(config, url, spool_dir).await?,
-        ))
+        let plan = plan_acquisition(source, resolved, config).await?;
+        let source: Arc<NormalizingSource> = NormalizingSource::open(
+            Arc::clone(&self.processes),
+            config,
+            plan,
+            spool_dir,
+            GainPolicy::DEFAULT,
+            resolved.and_then(|resolved| resolved.duration_sec),
+        )
+        .await?;
+        Ok(source)
+    }
+
+    async fn title(&self, config: &MediaConfig, source: &MediaSource) -> Option<String> {
+        // Only `yt-dlp` knows the title of these pages: their URL would give a
+        // number instead.
+        if allows_ytdlp_fallback(&source.canonical_url) {
+            return None;
+        }
+        let resolved = match resolve_media(config, source).await {
+            Ok(resolved) => Some(resolved),
+            Err(error) => {
+                tracing::debug!(error = %error, "titre du flux introuvable");
+                None
+            }
+        };
+        source_title(source, resolved.as_ref(), None)
     }
 }
 
@@ -157,8 +249,17 @@ pub enum ProgressiveStart {
     Joined { asset: MediaAsset },
 }
 
-/// Board item à prévenir quand un flux se termine.
-pub type ProgressiveWaiter = (GuildId, Option<MediaBoardItemId>);
+/// Board item waiting for the end of a stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WaitingItem {
+    pub id: MediaBoardItemId,
+    /// The add that waits created it: it goes with a failed stream. A card that
+    /// was already on the board stays, whatever becomes of its media.
+    pub created: bool,
+}
+
+/// Guilde, et son item de board, à prévenir quand un flux se termine.
+pub type ProgressiveWaiter = (GuildId, Option<WaitingItem>);
 
 /// Entrée du registre pour un asset en cours de flux.
 struct Entry {
@@ -175,6 +276,9 @@ struct Entry {
     /// Vrai quand la fin du flux a été décidée : plus aucun lecteur ne peut
     /// s'enregistrer, la source ne sert plus qu'à finir de drainer.
     finished: bool,
+    /// Permit of the progressive pipeline, held as long as this entry lives.
+    /// `None` only for an entry inserted by a test.
+    _pipeline: Option<OwnedSemaphorePermit>,
 }
 
 /// Flux sorti du registre, prêt pour la phase de fin.
@@ -212,7 +316,11 @@ pub struct ProgressiveRegistry {
     /// Verrou court : jamais tenu à travers un `await` (d'où le `std`).
     state: StdMutex<RegistryState>,
     opener: Arc<dyn ProgressiveOpener>,
+    /// Pipeline and NVENC permits shared by every stream.
+    limits: ProgressiveLimits,
     stale_cleanup: OnceCell<()>,
+    /// See [`ProgressiveRegistry::settling`].
+    settling: tokio::sync::Mutex<()>,
 }
 
 /// Libère une réservation à tout retour de `start`, annulation comprise.
@@ -239,17 +347,37 @@ impl Default for ProgressiveRegistry {
 impl ProgressiveRegistry {
     #[must_use]
     pub fn new() -> Self {
-        Self::with_opener(Arc::new(StreamOpener))
+        Self::from_config(&MediaConfig::default())
     }
 
-    /// Construit un registre avec un opener injectable (tests sans réseau).
+    /// Builds the production registry from a media configuration: the limits
+    /// come from it and the opener runs the real normalized pipeline.
     #[must_use]
-    pub fn with_opener(opener: Arc<dyn ProgressiveOpener>) -> Self {
+    pub fn from_config(config: &MediaConfig) -> Self {
+        let limits = ProgressiveLimits::from_config(config);
+        let processes: Arc<dyn MediaProcesses> = Arc::new(PermitProcesses::new(
+            Arc::new(FfmpegProcesses::default()),
+            Arc::clone(&limits.nvenc),
+        ));
+        Self::with_limits(Arc::new(NormalizingOpener::new(processes)), limits)
+    }
+
+    /// Construit un registre avec un opener et des limites injectables.
+    #[must_use]
+    pub fn with_limits(opener: Arc<dyn ProgressiveOpener>, limits: ProgressiveLimits) -> Self {
         Self {
             state: StdMutex::new(RegistryState::default()),
             opener,
+            limits,
             stale_cleanup: OnceCell::new(),
+            settling: tokio::sync::Mutex::new(()),
         }
+    }
+
+    /// Limits of this registry, to keep them when the opener is replaced.
+    #[must_use]
+    pub fn limits(&self) -> ProgressiveLimits {
+        self.limits.clone()
     }
 
     /// Verrou court de l'état, tolérant au poison (aucun invariant n'est cassé
@@ -278,13 +406,15 @@ impl ProgressiveRegistry {
     ///
     /// Un asset déjà en cache est rendu tel quel ([`ProgressiveStart::Cached`]) :
     /// le chemin classique s'en occupe sans retélécharger. Une source qui ne se
-    /// prête pas au flux (YouTube, HTML, `moov` en fin) renvoie une erreur : à
-    /// l'appelant de retomber sur l'ingestion complète.
+    /// prête pas au flux (direct, page sans média, durée inconnue, vidéo trop
+    /// longue) renvoie une erreur : à l'appelant de retomber sur l'ingestion
+    /// complète.
     ///
     /// Un second `start` pour la même source ne rouvre jamais un flux : s'il
     /// arrive pendant l'ouverture du premier, il attend que l'entrée existe
     /// (borne [`RESERVATION_WAIT`]) puis rejoint le flux ; s'il arrive une fois
-    /// le flux installé, il le rejoint immédiatement.
+    /// le flux installé, il le rejoint immédiatement. Once the end of the stream
+    /// is decided, it uses the media, or waits for a failed stream to leave.
     pub async fn start(
         &self,
         service: &MediaService,
@@ -292,6 +422,10 @@ impl ProgressiveRegistry {
         guild_id: &GuildId,
         now: UtcDateTime,
     ) -> MediaServiceResult<ProgressiveStart> {
+        // A live has no end: it is relayed, never downloaded.
+        if live_page(raw).is_some() {
+            return Err(stream_unavailable("un direct passe par le relais"));
+        }
         let config = service.config();
         let ttl = assets::cache_ttl(config);
         let source = service.resolve_ingest_source(raw).await?;
@@ -305,22 +439,37 @@ impl ProgressiveRegistry {
         }
 
         let deadline = Instant::now() + RESERVATION_WAIT;
+        let mut ending = None;
         loop {
             match self.reserve_or_join(&source.source_hash, guild_id).await {
                 Reservation::Reserved => break,
-                Reservation::Joined(asset_id) | Reservation::Finished(asset_id) => {
+                Reservation::Joined(asset_id) => {
                     return self.joined(service, asset_id).await;
                 }
-                Reservation::Busy => {
-                    if Instant::now() >= deadline {
-                        return Err(stream_unavailable("un autre flux ouvre déjà cette source"));
+                Reservation::Finished(asset_id) => {
+                    let asset = service.db().media_assets().get(asset_id).await?;
+                    let Some(asset) = asset else {
+                        return Err(stream_unavailable("flux terminé sans asset"));
+                    };
+                    if asset.is_ready() {
+                        return Ok(ProgressiveStart::Cached(asset));
                     }
-                    tokio::time::sleep(RESERVATION_POLL).await;
+                    // A failed stream is about to leave its place. One that ended
+                    // well stays for its readers, whatever became of its media.
+                    let until = *ending.get_or_insert_with(|| Instant::now() + ENDING_WAIT);
+                    if Instant::now() >= until {
+                        return Err(stream_unavailable("le flux terminé est encore lu"));
+                    }
                 }
+                Reservation::Busy => {}
                 Reservation::Full => {
                     return Err(stream_unavailable("trop de flux progressifs simultanés"));
                 }
             }
+            if Instant::now() >= deadline {
+                return Err(stream_unavailable("un autre flux ouvre déjà cette source"));
+            }
+            tokio::time::sleep(RESERVATION_POLL).await;
         }
 
         // À partir d'ici la réservation est tenue : le garde la rend à tout
@@ -329,7 +478,7 @@ impl ProgressiveRegistry {
             registry: self,
             source_hash: source.source_hash.clone(),
         };
-        self.open_stream(service, &source, raw, &spool_dir, guild_id, now, ttl)
+        self.open_stream(service, &source, &spool_dir, guild_id, now, ttl)
             .await
     }
 
@@ -360,7 +509,7 @@ impl ProgressiveRegistry {
         Reservation::Reserved
     }
 
-    /// Charge l'asset d'un flux déjà existant (ou déjà fini).
+    /// Charge l'asset d'un flux déjà existant.
     async fn joined(
         &self,
         service: &MediaService,
@@ -386,12 +535,14 @@ impl ProgressiveRegistry {
     /// Ouvre la source (ouverture réseau incluse) puis installe son entrée.
     ///
     /// L'appelant tient la réservation de `source.source_hash` ; son garde la
-    /// libère après ce retour, quelle qu'en soit l'issue.
+    /// libère après ce retour. Le permit du pipeline est pris ici, après le
+    /// contrôle B5 et juste avant l'ouverture : il vit dans l'entrée jusqu'à
+    /// son retrait, et un refus précoce (B5, opener en échec) ne le consomme
+    /// pas pour autant.
     async fn open_stream(
         &self,
         service: &MediaService,
-        source: &lc_media::source::MediaSource,
-        raw: &str,
+        source: &MediaSource,
         spool_dir: &Path,
         guild_id: &GuildId,
         now: UtcDateTime,
@@ -414,8 +565,40 @@ impl ProgressiveRegistry {
             }
         }
 
-        let stream = self.opener.open(service.config(), raw, spool_dir).await?;
+        // B5 passé : le permit est pris juste avant l'ouverture, sinon un flux
+        // refusé par le contrôle ci-dessus garderait une place du pipeline.
+        // Il vit dans l'entrée jusqu'à son retrait ; toute erreur d'ouverture
+        // le rend en détruisant la variable locale.
+        let pipeline = match self.limits.pipelines.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                return Err(stream_unavailable(
+                    "trop de pipelines progressifs simultanés",
+                ));
+            }
+        };
+
+        // Registry start passes no resolved media for now: plan_acquisition
+        // fetches what it needs, and the resolver duration is a later
+        // improvement.
+        let stream = self
+            .opener
+            .open(service.config(), source, None, spool_dir)
+            .await?;
         let head = stream.head().clone();
+
+        // Opening can take minutes: another ingestion may own the row by now.
+        match taken_meanwhile(service, source, now).await {
+            Ok(None) => {}
+            Ok(Some(cached)) => {
+                stream.abort();
+                return Ok(ProgressiveStart::Cached(cached));
+            }
+            Err(error) => {
+                stream.abort();
+                return Err(error);
+            }
+        }
 
         // B3 : après l'ouverture réseau, tout échec d'écriture de la ligne doit
         // couper la pompe — sinon le téléchargement continue et le spool fuit.
@@ -455,6 +638,7 @@ impl ProgressiveRegistry {
                 kind,
                 last_access: Instant::now(),
                 finished: false,
+                _pipeline: Some(pipeline),
             },
         );
 
@@ -494,7 +678,7 @@ impl ProgressiveRegistry {
         &self,
         asset_id: &MediaAssetId,
         guild_id: &GuildId,
-        item: Option<MediaBoardItemId>,
+        item: Option<WaitingItem>,
     ) -> bool {
         let mut state = self.lock_state();
         let Some(entry) = state.entries.get_mut(asset_id) else {
@@ -516,6 +700,40 @@ impl ProgressiveRegistry {
             entry.waiters.push((guild_id.clone(), item));
         }
         true
+    }
+
+    /// Held while the cards of a finished stream are checked against the quota:
+    /// two streams ending together must not both give up their card.
+    pub async fn settling(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.settling.lock().await
+    }
+
+    /// Title of the link of a stream (see [`ProgressiveOpener::title`]).
+    pub async fn title(&self, config: &MediaConfig, source: &MediaSource) -> Option<String> {
+        self.opener.title(config, source).await
+    }
+
+    /// Items currently waiting on a stream, without closing the list.
+    pub async fn waiters(&self, asset_id: &MediaAssetId) -> Vec<ProgressiveWaiter> {
+        self.lock_state()
+            .entries
+            .get(asset_id)
+            .map(|entry| entry.waiters.clone())
+            .unwrap_or_default()
+    }
+
+    /// Closes the waiting list of a stream if nobody joined the add that opened
+    /// it, and returns whether it did.
+    ///
+    /// Both at once: nobody can join a stream whose end is decided.
+    pub async fn give_up_if_alone(&self, asset_id: &MediaAssetId) -> bool {
+        let mut state = self.lock_state();
+        let Some(entry) = state.entries.get_mut(asset_id) else {
+            return true;
+        };
+        let alone = entry.waiters.len() <= 1;
+        entry.finished |= alone;
+        alone
     }
 
     /// Ferme la liste des lecteurs d'un flux et rend leurs items.
@@ -594,7 +812,8 @@ impl ProgressiveRegistry {
     /// Supprime les spools laissés par un processus précédent (B7).
     ///
     /// Une fois par processus, au premier `start` : aucune entrée n'existe
-    /// encore, donc tout fichier `progressive-*` est un résidu de crash.
+    /// encore, donc tout fichier `progressive-*`, `acquire-*`, `normalized-*`
+    /// ou `cookies.txt` est un résidu de crash.
     async fn cleanup_stale_spools(&self, spool_dir: &Path) {
         self.stale_cleanup
             .get_or_init(|| cleanup_stale_spools(spool_dir))
@@ -620,9 +839,36 @@ impl ProgressiveRegistry {
                 kind: MediaKind::Video,
                 last_access: Instant::now(),
                 finished: false,
+                _pipeline: None,
             },
         );
     }
+}
+
+/// What another ingestion did of a row while its stream was opening.
+///
+/// Returns the media it made usable; fails while it is still working on it. A
+/// row that is `READY` but unusable (expired, file gone) is left to the stream.
+async fn taken_meanwhile(
+    service: &MediaService,
+    source: &MediaSource,
+    now: UtcDateTime,
+) -> MediaServiceResult<Option<MediaAsset>> {
+    let db = service.db();
+    let cached = assets::find_reusable(db, service.config(), &source.source_hash, now).await?;
+    if cached.is_some() {
+        return Ok(cached);
+    }
+    let row = db
+        .media_assets()
+        .get_by_source_hash(&source.source_hash)
+        .await?;
+    if row.is_some_and(|row| row.status == MediaStatus::Processing) {
+        return Err(stream_unavailable(
+            "une autre ingestion a commencé pendant l'ouverture du flux",
+        ));
+    }
+    Ok(None)
 }
 
 /// Erreur d'un flux indisponible : l'appelant retombe sur l'ingestion classique.
@@ -630,7 +876,19 @@ fn stream_unavailable(message: &str) -> MediaServiceError {
     MediaServiceError::Media(MediaError::new(MediaErrorCode::UnsupportedSource, message))
 }
 
-/// Supprime les fichiers `progressive-*` d'un dossier de spools, au mieux.
+/// File names a previous progressive pipeline may leave in the spool directory.
+const STALE_SPOOL_PREFIXES: &[&str] = &["progressive-", ACQUIRE_PREFIX, "normalized-"];
+
+/// Prefix of what an acquisition writes: its files and its `yt-dlp` directories.
+const ACQUIRE_PREFIX: &str = "acquire-";
+
+/// Suffix of the directory of a `yt-dlp` process.
+const WORK_SUFFIX: &str = "-work";
+
+/// The cookie file `yt-dlp` may have written in the spool directory.
+const STALE_COOKIE_FILE: &str = "cookies.txt";
+
+/// Supprime les fichiers de spool progressif d'un dossier, au mieux.
 async fn cleanup_stale_spools(spool_dir: &Path) {
     let mut entries = match tokio::fs::read_dir(spool_dir).await {
         Ok(entries) => entries,
@@ -653,22 +911,210 @@ async fn cleanup_stale_spools(spool_dir: &Path) {
                 return;
             }
         };
-        let is_file = entry
-            .file_type()
-            .await
-            .map(|kind| kind.is_file())
-            .unwrap_or(false);
+        let Ok(kind) = entry.file_type().await else {
+            continue;
+        };
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if !is_file || !name.starts_with("progressive-") {
+        let stale = name == STALE_COOKIE_FILE
+            || STALE_SPOOL_PREFIXES
+                .iter()
+                .any(|prefix| name.starts_with(prefix));
+        // Only a `yt-dlp` process leaves a directory (see `lc_media::acquire`).
+        let work = name.starts_with(ACQUIRE_PREFIX) && name.ends_with(WORK_SUFFIX);
+        let removed = if kind.is_dir() && work {
+            tokio::fs::remove_dir_all(entry.path()).await
+        } else if kind.is_file() && stale {
+            tokio::fs::remove_file(entry.path()).await
+        } else {
             continue;
-        }
-        if let Err(error) = tokio::fs::remove_file(entry.path()).await {
+        };
+        if let Err(error) = removed {
             tracing::debug!(
                 path = %entry.path().display(),
                 error = %error,
                 "spool progressif résiduel non supprimé"
             );
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use async_trait::async_trait;
+    use lc_db::{Db, DbConfig};
+    use lc_domain::SystemClock;
+    use lc_media::progressive_head::ProgressiveHead;
+    use lc_media::resolve::ResolvedMedia;
+    use tempfile::TempDir;
+    use time::macros::utc_datetime;
+
+    use super::*;
+
+    /// Source minimale : le registre ne fait que la garder et lire son en-tête.
+    struct FakeSource {
+        head: ProgressiveHead,
+    }
+
+    #[async_trait]
+    impl ProgressiveSource for FakeSource {
+        fn head(&self) -> &ProgressiveHead {
+            &self.head
+        }
+
+        fn spool_path(&self) -> &Path {
+            Path::new("progressive-permit-test.mp4")
+        }
+
+        fn received_bytes(&self) -> u64 {
+            0
+        }
+
+        fn is_finished(&self) -> bool {
+            true
+        }
+
+        async fn read_at(&self, _offset: u64, _max: usize) -> MediaResult<Vec<u8>> {
+            Ok(Vec::new())
+        }
+
+        async fn finish(&self) -> MediaResult<u64> {
+            Ok(0)
+        }
+
+        fn abort(&self) {}
+    }
+
+    /// Opener qui échoue au premier appel, puis rend un flux en mémoire.
+    struct FailingOnceOpener {
+        opens: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl ProgressiveOpener for FailingOnceOpener {
+        async fn open(
+            &self,
+            _config: &MediaConfig,
+            _source: &MediaSource,
+            _resolved: Option<&ResolvedMedia>,
+            _spool_dir: &Path,
+        ) -> MediaResult<Arc<dyn ProgressiveSource>> {
+            if self.opens.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(MediaError::new(
+                    MediaErrorCode::DownloadFailed,
+                    "opener en échec",
+                ));
+            }
+            Ok(Arc::new(FakeSource {
+                head: ProgressiveHead {
+                    content_type: "video/mp4".to_owned(),
+                    total_bytes: Some(6),
+                    duration_cs: Some(4_200),
+                    width: Some(1_280),
+                    height: Some(720),
+                },
+            }))
+        }
+    }
+
+    async fn fixture() -> (
+        TempDir,
+        Arc<MediaService>,
+        ProgressiveRegistry,
+        Arc<FailingOnceOpener>,
+    ) {
+        let dir = TempDir::new().expect("dossier temporaire");
+        let mut config = MediaConfig::default();
+        config.storage.directory = dir.path().join("media");
+        std::fs::create_dir_all(&config.storage.directory).expect("stockage temporaire");
+        let db = Db::open_in_memory(&DbConfig::default())
+            .await
+            .expect("base en mémoire");
+        let service = MediaService::new(config, db, Arc::new(SystemClock)).expect("service média");
+        let opener = Arc::new(FailingOnceOpener {
+            opens: AtomicUsize::new(0),
+        });
+        let registry = ProgressiveRegistry::with_limits(
+            opener.clone(),
+            ProgressiveLimits {
+                pipelines: Arc::new(Semaphore::new(1)),
+                nvenc: Arc::new(Semaphore::new(3)),
+            },
+        );
+        (dir, Arc::new(service), registry, opener)
+    }
+
+    #[test]
+    fn registry_limits_come_from_the_configuration() {
+        let mut config = MediaConfig::default();
+        config.download.progressive_max_pipelines = 2;
+        config.download.progressive_max_nvenc = 5;
+
+        let limits = ProgressiveRegistry::from_config(&config).limits();
+
+        assert_eq!(limits.pipelines.available_permits(), 2);
+        assert_eq!(limits.nvenc.available_permits(), 5);
+    }
+
+    #[test]
+    fn absurd_limits_are_clamped_instead_of_panicking() {
+        let mut config = MediaConfig::default();
+        config.download.progressive_max_pipelines = usize::MAX;
+        config.download.progressive_max_nvenc = usize::MAX;
+
+        let limits = ProgressiveLimits::from_config(&config);
+
+        assert_eq!(limits.pipelines.available_permits(), Semaphore::MAX_PERMITS);
+        assert_eq!(limits.nvenc.available_permits(), Semaphore::MAX_PERMITS);
+    }
+
+    /// Un opener en échec doit rendre son permit de pipeline : sans cela, un
+    /// échec transitoire rétrécirait définitivement la réserve de pipelines.
+    #[tokio::test]
+    async fn a_pipeline_permit_comes_back_after_an_opener_error() {
+        let (_dir, service, registry, opener) = fixture().await;
+        let now = utc_datetime!(2026-11-10 12:00:00);
+        let guild = GuildId::generate();
+
+        let error = registry
+            .start(
+                &service,
+                "https://example.test/permit-error.mp4",
+                &guild,
+                now,
+            )
+            .await
+            .err()
+            .expect("le premier opener doit échouer");
+        assert!(
+            matches!(error, MediaServiceError::Media(ref error) if error.is(MediaErrorCode::DownloadFailed)),
+            "{error:?}"
+        );
+        assert_eq!(
+            registry.limits().pipelines.available_permits(),
+            1,
+            "l'échec de l'opener a fui son permit"
+        );
+        assert_eq!(registry.reserved_len().await, 0);
+
+        let second = registry
+            .start(
+                &service,
+                "https://example.test/permit-error.mp4",
+                &guild,
+                now,
+            )
+            .await
+            .expect("le second start doit streamer");
+        assert!(matches!(second, ProgressiveStart::Streaming { .. }));
+        assert_eq!(opener.opens.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            registry.limits().pipelines.available_permits(),
+            0,
+            "l'entrée en streaming doit garder son permit"
+        );
     }
 }

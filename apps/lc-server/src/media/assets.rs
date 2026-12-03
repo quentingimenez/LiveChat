@@ -277,7 +277,7 @@ pub async fn mark_ready(
 ) -> MediaServiceResult<MediaAsset> {
     sqlx::query(
         "UPDATE media_assets \
-            SET source_url = ?, source_title = ?, kind = ?, mime = ?, \
+            SET source_url = ?, source_title = COALESCE(?, source_title), kind = ?, mime = ?, \
                 duration_sec = ?, duration_cs = ?, width = ?, height = ?, is_vertical = ?, \
                 storage_path = ?, \
                 size_bytes = ?, status = 'READY', error = NULL, last_accessed_at = ?, \
@@ -369,7 +369,7 @@ pub async fn mark_live(
 }
 
 /// Reporte sur la ligne `PROCESSING` les métadonnées de l'en-tête d'un flux
-/// progressif ([`lc_media::stream::ProgressiveHead`]).
+/// progressif ([`lc_media::progressive_head::ProgressiveHead`]).
 ///
 /// La durée vient de `mvhd` : sans elle le job de lecture prendrait la durée
 /// par défaut de la guilde, et l'overlay afficherait une barre fausse pendant
@@ -379,7 +379,7 @@ pub async fn mark_live(
 pub async fn update_progressive_metadata(
     db: &Db,
     asset_id: MediaAssetId,
-    head: &lc_media::stream::ProgressiveHead,
+    head: &lc_media::progressive_head::ProgressiveHead,
     now: UtcDateTime,
 ) -> MediaServiceResult<()> {
     let duration_cs = head.duration_cs.filter(|value| *value > 0);
@@ -393,12 +393,20 @@ pub async fn update_progressive_metadata(
         .and_then(|bytes| i64::try_from(bytes).ok())
         .unwrap_or(0);
 
+    let kind = if head.content_type.starts_with("audio/") {
+        MediaKind::Audio
+    } else {
+        MediaKind::Video
+    };
+
     sqlx::query(
         "UPDATE media_assets \
-            SET duration_cs = ?, duration_sec = ?, width = ?, height = ?, \
+            SET kind = ?, mime = ?, duration_cs = ?, duration_sec = ?, width = ?, height = ?, \
                 is_vertical = ?, size_bytes = ?, last_accessed_at = ? \
           WHERE id = ?",
     )
+    .bind(kind.as_db_str())
+    .bind(head.content_type.as_str())
     .bind(duration_cs)
     .bind(duration_sec)
     .bind(head.width)
@@ -412,6 +420,44 @@ pub async fn update_progressive_metadata(
     .map_err(lc_db::DbError::from)?;
 
     Ok(())
+}
+
+/// Records the title of a streamed link, found while it plays.
+pub async fn set_source_title(
+    db: &Db,
+    asset_id: MediaAssetId,
+    title: &str,
+) -> MediaServiceResult<()> {
+    sqlx::query("UPDATE media_assets SET source_title = ? WHERE id = ?")
+        .bind(title)
+        .bind(asset_id.to_canonical())
+        .execute(db.pool())
+        .await
+        .map_err(lc_db::DbError::from)?;
+    Ok(())
+}
+
+/// Gives an untitled board item the title of the link it shows; a typed title
+/// stays.
+///
+/// Returns whether the item changed.
+pub async fn title_untitled_item(
+    db: &Db,
+    item_id: lc_domain::MediaBoardItemId,
+    asset_id: MediaAssetId,
+    title: &str,
+) -> MediaServiceResult<bool> {
+    let updated = sqlx::query(
+        "UPDATE media_board_items SET title = ? \
+          WHERE id = ? AND media_asset_id = ? AND title IS NULL",
+    )
+    .bind(title)
+    .bind(item_id.to_canonical())
+    .bind(asset_id.to_canonical())
+    .execute(db.pool())
+    .await
+    .map_err(lc_db::DbError::from)?;
+    Ok(updated.rows_affected() > 0)
 }
 
 /// Épingle un asset `READY` (expiration à 100 ans) pour sa présence au board.
@@ -437,6 +483,34 @@ pub async fn pin(
             asset_id.to_string(),
         )))
     })
+}
+
+/// Same pin, when a card shows the media.
+///
+/// Both at once: the media of a card deleted meanwhile is not kept.
+pub async fn pin_if_on_board(
+    db: &Db,
+    asset_id: MediaAssetId,
+    now: UtcDateTime,
+) -> MediaServiceResult<()> {
+    let expiry = pinned_expiry(now);
+    sqlx::query(
+        "UPDATE media_assets \
+            SET last_accessed_at = ?, expires_at = ? \
+          WHERE (id = ? OR id = (SELECT cover_asset_id FROM media_assets WHERE id = ?)) \
+            AND status = 'READY' AND expires_at < ? \
+            AND EXISTS (SELECT 1 FROM media_board_items WHERE media_asset_id = ?)",
+    )
+    .bind(datetime_to_ms(now))
+    .bind(datetime_to_ms(expiry))
+    .bind(asset_id.to_canonical())
+    .bind(asset_id.to_canonical())
+    .bind(datetime_to_ms(expiry))
+    .bind(asset_id.to_canonical())
+    .execute(db.pool())
+    .await
+    .map_err(lc_db::DbError::from)?;
+    Ok(())
 }
 
 /// Rewrites the display source of an asset without touching its identity.
@@ -972,6 +1046,62 @@ mod tests {
             .expect("lecture")
             .expect("asset présent");
         assert_eq!(stored.expires_at, pinned_expiry(now));
+    }
+
+    /// The title found while a link plays only fills a card that has none, and
+    /// the answer tells whether the board must be told.
+    #[tokio::test]
+    async fn the_title_of_a_link_never_replaces_the_one_of_its_card() {
+        let (_dir, db) = database().await;
+        let now = test_now();
+        let asset = begin_processing(
+            &db,
+            &source("https://example.com/titled.mp4"),
+            now,
+            cache_ttl(&config()),
+        )
+        .await
+        .expect("asset");
+        for (guild, typed, changed, kept) in [
+            ("123456789012345678", Some("typed"), false, "typed"),
+            ("223456789012345678", None, true, "found"),
+        ] {
+            let item = MediaBoardItem {
+                id: MediaBoardItemId::new_v4(),
+                guild_id: GuildId::parse(guild).expect("guild"),
+                media_asset_id: asset.id,
+                title: typed.map(str::to_owned),
+                message: None,
+                created_by_discord_user_id: None,
+                created_by_name: None,
+                created_at: now,
+                artwork_asset_id: None,
+                artwork_on_overlay: false,
+                display_duration_sec: None,
+                display_scale_percent: None,
+                start_offset_cs: None,
+            };
+            db.media_board().create(&item).await.expect("card");
+            // The title of the media it showed before.
+            let replaced = MediaAssetId::new_v4();
+            assert!(!title_untitled_item(&db, item.id, replaced, "old")
+                .await
+                .expect("update"));
+            let updated = title_untitled_item(&db, item.id, asset.id, "found")
+                .await
+                .expect("update");
+            assert_eq!(updated, changed, "{typed:?}");
+            let stored = db.media_board().get(item.id).await.expect("read");
+            assert_eq!(stored.expect("card").title.as_deref(), Some(kept));
+            // A second title changes nothing any more.
+            assert!(!title_untitled_item(&db, item.id, asset.id, "later")
+                .await
+                .expect("update"));
+        }
+        let unknown = MediaBoardItemId::new_v4();
+        assert!(!title_untitled_item(&db, unknown, asset.id, "found")
+            .await
+            .expect("update"));
     }
 
     /// A start-up pass repairs the board rows an older build left with a short

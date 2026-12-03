@@ -6,3 +6,5 @@
 # the contract copy: keep both LF so every checkout builds the same checksums.
 crates/lc-db/migrations/*.sql text eol=lf
 docs/rust/schema-v3.sql text eol=lf
+# Coder runs the scripts of these files on Linux, pushed from a Windows checkout too
+deploy/coder/* text eol=lf

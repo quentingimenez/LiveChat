@@ -5,11 +5,12 @@
 //! this cache instead of comparing roles directly: overlay handlers, the Discord
 //! bot (through [`lc_discord::rights::RightsSource`]) and `POST /ingest`.
 //!
-//! A lock is never held across an `.await`: checks take a snapshot of the table
-//! through [`RightsStore::snapshot`] or the tiny read-lock helpers. The store is
+//! The table lock is never held across an `.await`: checks take a snapshot of the
+//! table through [`RightsStore::snapshot`] or the tiny read-lock helpers. The store is
 //! shared by cloning (`Arc<RwLock<…>>`), so every `AppState` clone sees the same
 //! rights.
 
+use std::future::Future;
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use lc_db::{Db, DbError};
@@ -26,6 +27,8 @@ const DISCORD_ADMIN_IS_ADMIN_DEFAULT: bool = true;
 #[derive(Clone, Debug, Default)]
 pub struct RightsStore {
     table: Arc<RwLock<RightsTable>>,
+    /// Held from reading the database to replacing `table`, see [`Self::reload`].
+    reloading: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl RightsStore {
@@ -39,6 +42,7 @@ impl RightsStore {
     pub fn with_table(table: RightsTable) -> Self {
         Self {
             table: Arc::new(RwLock::new(table)),
+            reloading: Arc::default(),
         }
     }
 
@@ -62,8 +66,21 @@ impl RightsStore {
     /// Unknown `surface`/`action`/`role` values are skipped with a warning: the
     /// admin route validates them before writing, so they can only come from a
     /// hand-edited database.
+    ///
+    /// Reloads run one at a time. Otherwise, of two concurrent changes, the
+    /// older read could be cached last and hide the newer change until the next
+    /// reload: a revoked right would stay granted.
     pub async fn reload(&self, db: &Db) -> Result<(), DbError> {
-        let table = load_table(db).await?;
+        self.reload_with(load_table(db)).await
+    }
+
+    /// Runs `load`, then caches the table it returns.
+    async fn reload_with(
+        &self,
+        load: impl Future<Output = Result<RightsTable, DbError>>,
+    ) -> Result<(), DbError> {
+        let _reloading = self.reloading.lock().await;
+        let table = load.await?;
         *self.write() = table;
         Ok(())
     }
@@ -240,6 +257,7 @@ impl lc_discord::rights::RightsSource for RightsStore {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use futures_util::FutureExt;
     use lc_db::{Db, DbConfig};
     use lc_domain::rights::{Action, RightsRole, Surface};
 
@@ -418,6 +436,68 @@ mod tests {
         save_table(&db, &[], Some(true)).await.unwrap();
         assert_eq!(stored_flag(&db).await, None);
         assert!(load_table(&db).await.unwrap().discord_admin_is_admin());
+    }
+
+    /// A reload that read the table before a change must not overwrite a reload
+    /// that read it after: the cache would keep a right the database revoked.
+    #[tokio::test]
+    async fn an_older_reload_never_overwrites_a_newer_one() {
+        let store = RightsStore::new();
+        // The only action granted to the guests.
+        let granted = std::cell::Cell::new(Action::Tts);
+        let gate = tokio::sync::Notify::new();
+        // Like `load_table`, reads what is stored once it is awaited.
+        let load = |wait: bool| {
+            let (granted, gate) = (&granted, &gate);
+            async move {
+                let mut table = lc_domain::rights::RightsTable::new();
+                table.set_override(Surface::Discord, granted.get(), RightsRole::Guest, true);
+                if wait {
+                    gate.notified().await;
+                }
+                Ok(table)
+            }
+        };
+
+        tokio::join!(
+            biased;
+            async { store.reload_with(load(true)).await.unwrap() },
+            async {
+                // The first reload has read `Tts`: grant `Stop` instead, reload
+                // again, and only then let the first one finish.
+                granted.set(Action::Stop);
+                let mut newer = std::pin::pin!(store.reload_with(load(false)));
+                let done = newer.as_mut().now_or_never().is_some();
+                gate.notify_one();
+                if !done {
+                    newer.await.unwrap();
+                }
+            }
+        );
+        assert!(store.allowed(Surface::Discord, Action::Stop, RightsRole::Guest));
+        assert!(!store.allowed(Surface::Discord, Action::Tts, RightsRole::Guest));
+    }
+
+    /// `reload` reads the database once its turn comes, not before waiting.
+    #[tokio::test]
+    async fn a_waiting_reload_sees_the_changes_made_meanwhile() {
+        let db = Db::open_in_memory(&DbConfig::default()).await.unwrap();
+        let store = RightsStore::new();
+        let turn = store.reloading.lock().await;
+        let mut reload = std::pin::pin!(store.reload(&db));
+        let wait = std::time::Duration::from_millis(100);
+        assert!(tokio::time::timeout(wait, reload.as_mut()).await.is_err());
+
+        let cell = RightsCell {
+            surface: Surface::Discord,
+            action: Action::Stop,
+            role: RightsRole::Guest,
+            allowed: true,
+        };
+        save_table(&db, &[cell], None).await.unwrap();
+        drop(turn);
+        reload.await.unwrap();
+        assert!(store.allowed(cell.surface, cell.action, cell.role));
     }
 
     #[test]

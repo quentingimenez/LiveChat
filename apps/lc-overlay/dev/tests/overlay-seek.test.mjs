@@ -10,6 +10,7 @@ import test from 'node:test';
 import vm from 'node:vm';
 
 import { planSeek, windowUrl } from '../../web/app/core/progressive-window.js';
+import { createOverlayLegacyPlaybackUtils } from '../../web/dist/renderer/overlay/legacy-playback-utils.js';
 
 const OVERLAY_SOURCE = readFileSync(new URL('../../web/overlay.js', import.meta.url), 'utf8');
 const MEDIA_URL = 'https://api.test/overlay/media/asset-1?clientId=client-1&exp=1735689600&sig=signature';
@@ -79,7 +80,7 @@ function loadOverlay(state) {
     __overlayLegacyMediaRenderUtils: {},
     __overlayLegacyPlayFlowUtils: {},
     __overlayLegacyCountdownUtils: {},
-    __overlayLegacyPlaybackUtils: {},
+    __overlayLegacyPlaybackUtils: createOverlayLegacyPlaybackUtils(),
     __overlayLegacyPlaybackSessionUtils: {},
     __overlayLegacyOverlayResetUtils: {},
     __overlayLegacyDiagnosticsUtils: {},
@@ -196,4 +197,31 @@ test('onSeek_loads_a_progressive_window_and_clears_the_pending_retry', async () 
   assert.deepEqual(overlay.seekCountdowns, [12345]);
   assert.equal(overlay.resumed.length, 1);
   assert.deepEqual(overlay.playbackStates, ['playing']);
+});
+
+test('onSeek_for_another_job_leaves_the_progressive_media_alone', async () => {
+  const element = new FakeElement();
+  const progressive = { url: MEDIA_URL, baseSec: 10, attempt: 3, targetSec: 10, retryTimer: 77 };
+  const state = {
+    activeGuildId: 'guild-1',
+    activePlayableElement: element,
+    activePlayback: { jobId: 'b' },
+    guildPaused: false,
+    progressive,
+  };
+  const before = { ...progressive };
+  const { src } = element;
+
+  const overlay = loadOverlay(state);
+  await Promise.resolve();
+  overlay.onSeek({ guildId: 'guild-1', jobId: 'a', positionMs: 18500, remainingMs: 1, paused: true });
+
+  // The window being loaded again keeps its pending retry.
+  assert.equal(element.src, src);
+  assert.equal(element.loadCalls, 0);
+  assert.equal(state.progressive, progressive);
+  assert.deepEqual(progressive, before);
+  assert.deepEqual(overlay.clearedTimers, []);
+  assert.deepEqual(overlay.seekCountdowns, []);
+  assert.equal(state.guildPaused, false);
 });

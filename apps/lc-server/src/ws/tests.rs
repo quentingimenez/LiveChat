@@ -23,7 +23,8 @@ use lc_db::{BoardItemEdit, Db};
 use lc_domain::{
     Guild, GuildId, GuildMember, GuildMemberId, GuildRole, JobSource, JobStatus, MediaAsset,
     MediaAssetId, MediaBoardItem, MediaBoardItemId, MediaKind as DomainMediaKind, MediaStatus,
-    OverlayClient, OverlayClientId, OverlaySessionMode, PlaybackJob, PlaybackJobId,
+    OverlayClient, OverlayClientId, OverlaySessionMode, PlaybackJob, PlaybackJobId, RightsAction,
+    RightsRole, RightsTable, Surface,
 };
 use lc_playback::PlaybackStateEvent;
 use lc_protocol::{
@@ -1754,6 +1755,165 @@ async fn invite_read_only_refuses_media_trigger() {
     let ack = recv_until_type(&mut socket, "ack").await;
     assert_eq!(ack["payload"]["ok"], false);
     assert_eq!(ack["payload"]["error"]["code"], "read_only");
+}
+
+/// Applique une matrice de droits connue au serveur de test.
+fn grant_overlay_rights(state: &AppState, cells: &[(RightsAction, RightsRole, bool)]) {
+    let mut table = RightsTable::new();
+    for (action, role, allowed) in cells {
+        table.set_override(Surface::Overlay, *action, *role, *allowed);
+    }
+    state.rights.replace(table);
+}
+
+/// Les mutations de lecture passent par la matrice des droits : un membre à qui
+/// l'action est refusée reçoit un `ack` `forbidden` et aucun état n'est diffusé.
+#[tokio::test]
+async fn rights_deny_playback_mutations_on_the_socket() {
+    let server = start_server().await;
+    let guild = seed_guild(&server.db).await;
+    let member_id = seed_member(&server.db, &guild, "Alice", None).await;
+    let client_id =
+        seed_overlay_client(&server.db, &guild, TOKEN, OverlaySessionMode::Normal).await;
+    server
+        .db
+        .overlay_clients()
+        .set_member(client_id, member_id)
+        .await
+        .expect("membre rattaché");
+    let asset_id = seed_media_asset(&server.db, 120).await;
+    let item_id = seed_ready_board_item(&server.db, &guild, asset_id).await;
+    let job_id = seed_job(
+        &server.db,
+        &guild,
+        asset_id,
+        120,
+        JobStatus::Playing,
+        Some(UtcDateTime::now()),
+    )
+    .await;
+
+    // triggerPlayback et stopPlayback refusés au membre.
+    grant_overlay_rights(
+        &server.state,
+        &[
+            (RightsAction::TriggerPlayback, RightsRole::Member, false),
+            (RightsAction::StopPlayback, RightsRole::Member, false),
+        ],
+    );
+
+    let mut socket = connect(server.addr).await;
+    handshake(&mut socket, TOKEN).await;
+
+    for (kind, id, payload) in [
+        (
+            "media.trigger",
+            "cli-rights-media",
+            json!({ "itemId": item_id.to_canonical(), "trigger": "shortcut" }),
+        ),
+        (
+            "stop.request",
+            "cli-rights-stop",
+            json!({ "jobId": job_id.to_canonical() }),
+        ),
+        (
+            "pause.request",
+            "cli-rights-pause",
+            json!({ "paused": true }),
+        ),
+        ("seek.request", "cli-rights-seek", json!({ "deltaSec": 5 })),
+    ] {
+        send_value(&mut socket, &envelope(kind, id, payload)).await;
+        let ack = recv_until_type(&mut socket, "ack").await;
+        assert_eq!(ack["payload"]["ref"], id, "{ack}");
+        assert_eq!(ack["payload"]["ok"], false, "{ack}");
+        assert_eq!(ack["payload"]["error"]["code"], "forbidden", "{ack}");
+    }
+    assert_eq!(
+        job_status(&server.db, job_id).await,
+        JobStatus::Playing,
+        "un refus ne doit rien arrêter"
+    );
+
+    // Rétablir les droits laisse passer immédiatement : le refus n'a pas
+    // consommé le throttle d'une seconde.
+    grant_overlay_rights(&server.state, &[]);
+    send_value(
+        &mut socket,
+        &envelope(
+            "stop.request",
+            "cli-rights-stop-allowed",
+            json!({ "jobId": job_id.to_canonical() }),
+        ),
+    )
+    .await;
+    let ack = recv_until_type(&mut socket, "ack").await;
+    assert_eq!(ack["payload"]["ref"], "cli-rights-stop-allowed");
+    assert_eq!(ack["payload"]["ok"], true, "{ack}");
+    let stop = recv_until_type(&mut socket, "stop").await;
+    assert_eq!(stop["payload"]["jobId"], job_id.to_canonical());
+    assert_eq!(job_status(&server.db, job_id).await, JobStatus::Done);
+}
+
+/// `stopPlayback` garde `stop.request` indépendamment de `triggerPlayback` :
+/// un membre peut lancer une lecture sans pouvoir l'arrêter.
+#[tokio::test]
+async fn rights_guard_stop_request_with_stop_playback() {
+    let server = start_server().await;
+    let guild = seed_guild(&server.db).await;
+    let member_id = seed_member(&server.db, &guild, "Alice", None).await;
+    let client_id =
+        seed_overlay_client(&server.db, &guild, TOKEN, OverlaySessionMode::Normal).await;
+    server
+        .db
+        .overlay_clients()
+        .set_member(client_id, member_id)
+        .await
+        .expect("membre rattaché");
+    let asset_id = seed_media_asset(&server.db, 120).await;
+    let item_id = seed_ready_board_item(&server.db, &guild, asset_id).await;
+    let job_id = seed_job(
+        &server.db,
+        &guild,
+        asset_id,
+        120,
+        JobStatus::Playing,
+        Some(UtcDateTime::now()),
+    )
+    .await;
+    grant_overlay_rights(
+        &server.state,
+        &[(RightsAction::StopPlayback, RightsRole::Member, false)],
+    );
+
+    let mut socket = connect(server.addr).await;
+    handshake(&mut socket, TOKEN).await;
+
+    // `media.trigger` reste autorisé (triggerPlayback par défaut).
+    send_value(
+        &mut socket,
+        &envelope(
+            "media.trigger",
+            "cli-rights-trigger-allowed",
+            json!({ "itemId": item_id.to_canonical(), "trigger": "shortcut" }),
+        ),
+    )
+    .await;
+    let ack = recv_until_type(&mut socket, "ack").await;
+    assert_eq!(ack["payload"]["ok"], true, "{ack}");
+
+    send_value(
+        &mut socket,
+        &envelope(
+            "stop.request",
+            "cli-rights-stop-denied",
+            json!({ "jobId": job_id.to_canonical() }),
+        ),
+    )
+    .await;
+    let ack = recv_until_type(&mut socket, "ack").await;
+    assert_eq!(ack["payload"]["error"]["code"], "forbidden", "{ack}");
+    assert_eq!(job_status(&server.db, job_id).await, JobStatus::Playing);
 }
 
 #[tokio::test]

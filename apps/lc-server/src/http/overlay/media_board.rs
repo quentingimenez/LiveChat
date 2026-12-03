@@ -537,11 +537,14 @@ pub async fn create_item(
     };
     // « Jouer une fois » déclenche une lecture au lieu d'ajouter au board :
     // c'est le droit d'un déclenchement manuel (`TriggerPlayback`), pas
-    // `AddMedia` (403 comme les autres refus).
+    // `AddMedia` (403 comme les autres refus). L'ajout au board est une
+    // opération `AddMedia`, même quand l'import ou l'upload sont mis en cache.
     if payload.play_once {
         if let Err(response) = require(&state, &auth, Permission::TriggerPlayback) {
             return response;
         }
+    } else if let Err(response) = require(&state, &auth, Permission::AddMedia) {
+        return response;
     }
     // The display time only belongs to a play once; its media kind is unknown
     // until the ingestion, so only the bounds are checked here.

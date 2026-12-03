@@ -554,6 +554,20 @@ pub async fn create_upload(
             return response;
         }
     }
+    // Adding a file to the board is an `AddMedia` operation, whether its bytes
+    // are uploaded, imported or served from the cache. A replacement stays an
+    // edit (`editOwnMedia`/`editAnyMedia`, checked with the target item) and a
+    // play once stays a `TriggerPlayback`.
+    let replaces_item = body
+        .replace_item_id
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|value| !value.is_empty());
+    if !montage_source && !body.play_once && !replaces_item {
+        if let Err(response) = require(&state, &auth, Permission::AddMedia) {
+            return response;
+        }
+    }
     // The display time only belongs to a play once. The file kind is decided
     // by the ingestion, so only the bounds are checked here.
     if !body.play_once && body.display_duration_sec.is_some() {

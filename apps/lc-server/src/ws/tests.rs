@@ -1732,13 +1732,26 @@ async fn leaving_member_does_not_stop_other_overlays() {
 async fn invite_read_only_refuses_media_trigger() {
     let server = start_server().await;
     let guild = seed_guild(&server.db).await;
-    seed_overlay_client(
+    let member_id = seed_member(&server.db, &guild, "Invité", None).await;
+    server
+        .db
+        .guild_members()
+        .set_role(member_id, GuildRole::Guest)
+        .await
+        .expect("rôle invité");
+    let client_id = seed_overlay_client(
         &server.db,
         &guild,
         TOKEN,
         OverlaySessionMode::InviteReadOnly,
     )
     .await;
+    server
+        .db
+        .overlay_clients()
+        .set_member(client_id, member_id)
+        .await
+        .expect("membre rattaché");
     let mut socket = connect(server.addr).await;
     let welcome = handshake(&mut socket, TOKEN).await;
     assert_eq!(welcome["payload"]["sessionMode"], "invite_read_only");
@@ -1754,7 +1767,130 @@ async fn invite_read_only_refuses_media_trigger() {
     .await;
     let ack = recv_until_type(&mut socket, "ack").await;
     assert_eq!(ack["payload"]["ok"], false);
-    assert_eq!(ack["payload"]["error"]["code"], "read_only");
+    // The guest has no `triggerPlayback`: the matrix refuses it, not the
+    // read-only session shortcut.
+    assert_eq!(ack["payload"]["error"]["code"], "forbidden");
+}
+
+/// A read-only session is a guest for the rights matrix: granting a playback
+/// right to guests lets the invited session act, up to the normal item checks.
+#[tokio::test]
+async fn invite_read_only_playback_mutations_follow_the_matrix() {
+    let server = start_server().await;
+    let guild = seed_guild(&server.db).await;
+    let member_id = seed_member(&server.db, &guild, "Invité", None).await;
+    server
+        .db
+        .guild_members()
+        .set_role(member_id, GuildRole::Guest)
+        .await
+        .expect("rôle invité");
+    let client_id = seed_overlay_client(
+        &server.db,
+        &guild,
+        TOKEN,
+        OverlaySessionMode::InviteReadOnly,
+    )
+    .await;
+    server
+        .db
+        .overlay_clients()
+        .set_member(client_id, member_id)
+        .await
+        .expect("membre rattaché");
+    grant_overlay_rights(
+        &server.state,
+        &[
+            (RightsAction::TriggerPlayback, RightsRole::Guest, true),
+            (RightsAction::StopPlayback, RightsRole::Guest, true),
+        ],
+    );
+
+    let mut socket = connect(server.addr).await;
+    handshake(&mut socket, TOKEN).await;
+
+    // Rights pass, then the unknown item is reported by the normal path.
+    send_value(
+        &mut socket,
+        &envelope(
+            "media.trigger",
+            "cli-guest-trigger",
+            json!({ "itemId": MediaBoardItemId::new_v4().to_canonical(), "trigger": "shortcut" }),
+        ),
+    )
+    .await;
+    let ack = recv_until_type(&mut socket, "ack").await;
+    assert_eq!(ack["payload"]["ok"], false, "{ack}");
+    assert_eq!(ack["payload"]["error"]["code"], "item_not_found", "{ack}");
+
+    send_value(
+        &mut socket,
+        &envelope("stop.request", "cli-guest-stop", json!({ "jobId": null })),
+    )
+    .await;
+    let ack = recv_until_type(&mut socket, "ack").await;
+    assert_eq!(ack["payload"]["ok"], true, "{ack}");
+
+    // No job is playing: these refusals come from the engine, not read-only.
+    send_value(
+        &mut socket,
+        &envelope(
+            "pause.request",
+            "cli-guest-pause",
+            json!({ "paused": true }),
+        ),
+    )
+    .await;
+    let ack = recv_until_type(&mut socket, "ack").await;
+    assert_eq!(ack["payload"]["error"]["code"], "nothing_playing", "{ack}");
+
+    send_value(
+        &mut socket,
+        &envelope("seek.request", "cli-guest-seek", json!({ "deltaSec": 5 })),
+    )
+    .await;
+    let ack = recv_until_type(&mut socket, "ack").await;
+    assert_eq!(ack["payload"]["error"]["code"], "nothing_playing", "{ack}");
+}
+
+/// The invited session must not inherit the attached member's role: an admin
+/// whose device is in `invite_read_only` is a guest for the matrix.
+#[tokio::test]
+async fn invite_read_only_session_maps_to_guest_rights() {
+    let server = start_server().await;
+    let guild = seed_guild(&server.db).await;
+    let member_id = seed_member(&server.db, &guild, "Alice", None).await;
+    let client_id = seed_overlay_client(
+        &server.db,
+        &guild,
+        TOKEN,
+        OverlaySessionMode::InviteReadOnly,
+    )
+    .await;
+    server
+        .db
+        .overlay_clients()
+        .set_member(client_id, member_id)
+        .await
+        .expect("membre rattaché");
+    grant_overlay_rights(
+        &server.state,
+        &[
+            (RightsAction::StopPlayback, RightsRole::Member, true),
+            (RightsAction::StopPlayback, RightsRole::Guest, false),
+        ],
+    );
+
+    let mut socket = connect(server.addr).await;
+    handshake(&mut socket, TOKEN).await;
+    send_value(
+        &mut socket,
+        &envelope("stop.request", "cli-guest-scope", json!({ "jobId": null })),
+    )
+    .await;
+    let ack = recv_until_type(&mut socket, "ack").await;
+    assert_eq!(ack["payload"]["ok"], false, "{ack}");
+    assert_eq!(ack["payload"]["error"]["code"], "forbidden", "{ack}");
 }
 
 /// Applique une matrice de droits connue au serveur de test.

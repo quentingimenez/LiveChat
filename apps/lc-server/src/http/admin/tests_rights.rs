@@ -10,8 +10,8 @@
 use axum::body::Body;
 use axum::http::{header, Method, Request as HttpRequest, StatusCode};
 use lc_domain::{
-    GuildId, GuildMember, GuildMemberId, GuildRole, IngestClient, IngestClientId, OverlayClient,
-    OverlaySessionMode, PairingCode,
+    GuildId, GuildMember, GuildMemberId, GuildRole, IngestClient, IngestClientId, MediaBoardItemId,
+    OverlayClient, OverlaySessionMode, PairingCode,
 };
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
@@ -55,6 +55,34 @@ async fn guest_overlay(harness: &Harness) -> (OverlayClient, String) {
         .await
         .expect("rattachement du client");
     (client, token)
+}
+
+/// Member overlay (member role `MEMBER`, normal session) with a known token.
+async fn member_overlay(harness: &Harness, name: &str) -> (GuildMember, String) {
+    let mut member = guild_member(&guild_id(), GuildRole::Member);
+    member.display_name = name.to_owned();
+    harness
+        .db
+        .guild_members()
+        .create(&member)
+        .await
+        .expect("membre");
+    let token = "c".repeat(64);
+    let mut client = overlay_client(&guild_id(), OverlaySessionMode::Normal);
+    client.token_hash = sha256_hex(&token);
+    harness
+        .db
+        .overlay_clients()
+        .create(&client)
+        .await
+        .expect("client overlay");
+    harness
+        .db
+        .overlay_clients()
+        .set_member(client.id, member.id)
+        .await
+        .expect("rattachement du client");
+    (member, token)
 }
 
 /// Member (with a linked Discord account) owning an ingest client.
@@ -125,6 +153,25 @@ async fn overlay_call(
     token: &str,
 ) -> (StatusCode, Value) {
     let (status, _, bytes) = harness.send(bearer_request(method, uri, token)).await;
+    (status, json_or_null(&bytes))
+}
+
+/// Overlay call carrying a JSON body.
+async fn overlay_json(
+    harness: &Harness,
+    method: Method,
+    uri: &str,
+    token: &str,
+    payload: &Value,
+) -> (StatusCode, Value) {
+    let request = HttpRequest::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(payload.to_string()))
+        .expect("requête de test valide");
+    let (status, _, bytes) = harness.send(request).await;
     (status, json_or_null(&bytes))
 }
 
@@ -433,4 +480,371 @@ async fn put_merges_with_previous_overrides() {
         find_action(&body, "overlay", "addMedia")["cells"]["guest"]["allowed"],
         true
     );
+}
+
+/// Role of a member in a `GET /overlay/admin/members` body.
+fn listed_role(body: &Value, member_id: &str) -> String {
+    body["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .find(|entry| entry["id"] == member_id)
+        .and_then(|entry| entry["role"].as_str())
+        .expect("membre listé")
+        .to_owned()
+}
+
+/// Adding a board item — by link or by upload — is an `AddMedia` operation.
+/// `editOwnMedia`/`editAnyMedia` only govern later edits.
+#[tokio::test]
+async fn board_adds_require_the_add_media_right() {
+    let harness = Harness::new().await;
+    let (_member, token) = member_overlay(&harness, "Bob").await;
+
+    let (status, body) = put_cell(&harness, "overlay", "addMedia", "member", false).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let item = json!({"url": "https://example.invalid/clip.mp4"});
+    let (status, body) = overlay_json(
+        &harness,
+        Method::POST,
+        "/overlay/media-board/items",
+        &token,
+        &item,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"], "forbidden");
+
+    let upload = json!({
+        "filename": "clip.mp4",
+        "size": 1024,
+        "sha256": "ab".repeat(32),
+        "contentType": "video/mp4",
+    });
+    let (status, body) = overlay_json(
+        &harness,
+        Method::POST,
+        "/overlay/media-board/uploads",
+        &token,
+        &upload,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"], "forbidden");
+
+    // Granting the right reopens both add paths.
+    let (status, body) = put_cell(&harness, "overlay", "addMedia", "member", true).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = overlay_json(
+        &harness,
+        Method::POST,
+        "/overlay/media-board/items",
+        &token,
+        &item,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert!(body["ingestionId"]
+        .as_str()
+        .is_some_and(|id| !id.is_empty()));
+
+    let (status, body) = overlay_json(
+        &harness,
+        Method::POST,
+        "/overlay/media-board/uploads",
+        &token,
+        &upload,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let upload_id = body["uploadId"].as_str().expect("uploadId");
+    let (status, _) = overlay_call(
+        &harness,
+        Method::DELETE,
+        &format!("/overlay/media-board/uploads/{upload_id}"),
+        &token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+/// A read-only session is a guest for the rights matrix, but it never writes
+/// the media board: the hard block wins even when `addMedia`/`edit*` is granted.
+#[tokio::test]
+async fn read_only_board_writes_stay_blocked_when_rights_are_granted() {
+    let harness = Harness::new().await;
+    let (_client, token) = guest_overlay(&harness).await;
+    for action in ["addMedia", "editOwnMedia", "editAnyMedia"] {
+        let (status, body) = put_cell(&harness, "overlay", action, "guest", true).await;
+        assert_eq!(status, StatusCode::OK, "{action}: {body}");
+    }
+
+    let item_id = MediaBoardItemId::new_v4().to_canonical();
+    let item_uri = format!("/overlay/media-board/items/{item_id}");
+    let cases: Vec<(Method, String, Option<Value>)> = vec![
+        (
+            Method::POST,
+            "/overlay/media-board/items".to_owned(),
+            Some(json!({"url": "https://example.invalid/clip.mp4"})),
+        ),
+        (
+            Method::POST,
+            "/overlay/media-board/uploads".to_owned(),
+            Some(json!({
+                "filename": "clip.mp4",
+                "size": 1024,
+                "sha256": "ab".repeat(32),
+                "contentType": "video/mp4",
+            })),
+        ),
+        (
+            Method::POST,
+            "/overlay/media-board/import".to_owned(),
+            Some(json!({"itemIds": []})),
+        ),
+        (
+            Method::POST,
+            "/overlay/media-board/compose".to_owned(),
+            Some(json!({"sources": []})),
+        ),
+        (
+            Method::PATCH,
+            item_uri.clone(),
+            Some(json!({"title": "pirate"})),
+        ),
+        (Method::DELETE, item_uri.clone(), None),
+        (
+            Method::POST,
+            format!("{item_uri}/edit"),
+            Some(json!({"sources": []})),
+        ),
+        (Method::POST, format!("{item_uri}/cover"), None),
+        (
+            Method::PUT,
+            format!("{item_uri}/artwork?filename=cover.png"),
+            Some(json!({})),
+        ),
+    ];
+    for (method, uri, payload) in cases {
+        let (status, body) = match payload {
+            Some(payload) => overlay_json(&harness, method, &uri, &token, &payload).await,
+            None => overlay_call(&harness, method, &uri, &token).await,
+        };
+        assert_eq!(status, StatusCode::FORBIDDEN, "{uri}: {body}");
+        assert_eq!(body["error"], "read_only_session", "{uri}: {body}");
+    }
+}
+
+/// Without a management right, a guest cannot even list or touch the guild.
+#[tokio::test]
+async fn guest_management_routes_are_denied_by_default() {
+    let harness = Harness::new().await;
+    let (_client, token) = guest_overlay(&harness).await;
+    let victim = guild_member(&guild_id(), GuildRole::Member);
+    harness
+        .db
+        .guild_members()
+        .create(&victim)
+        .await
+        .expect("membre à retirer");
+    let victim_uri = format!("/overlay/admin/members/{}", victim.id);
+    let calls = [
+        (Method::GET, "/overlay/admin/members".to_owned(), None),
+        (
+            Method::POST,
+            "/overlay/admin/invites".to_owned(),
+            Some(json!({"role": "member"})),
+        ),
+        (
+            Method::PATCH,
+            "/overlay/admin/settings".to_owned(),
+            Some(json!({"name": "pirate"})),
+        ),
+        (
+            Method::POST,
+            "/overlay/admin/purge".to_owned(),
+            Some(json!({"confirmGuildId": GUILD})),
+        ),
+        (Method::DELETE, victim_uri.clone(), None),
+        (Method::POST, format!("{victim_uri}/ban"), None),
+    ];
+    for (method, uri, payload) in calls {
+        let (status, body) = match payload {
+            Some(payload) => overlay_json(&harness, method, &uri, &token, &payload).await,
+            None => overlay_call(&harness, method, &uri, &token).await,
+        };
+        assert_eq!(status, StatusCode::FORBIDDEN, "{uri}: {body}");
+        assert_eq!(body["error"], "forbidden", "{uri}: {body}");
+    }
+    let (status, body) =
+        overlay_call(&harness, Method::GET, "/overlay/admin/members", &token).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+}
+
+/// The matrix governs the management families a guest operates from its own
+/// overlay: `manageMembers`/`manageInvites`/`manageSettings`/`purgeGuild` are
+/// applied, while role changes and admin invites still require the admin role.
+#[tokio::test]
+async fn guest_management_routes_allow_when_granted() {
+    let harness = Harness::new().await;
+    let (_client, token) = guest_overlay(&harness).await;
+
+    // `manageMembers` opens the list; changing a role still needs admin.
+    let (status, body) = put_cell(&harness, "overlay", "manageMembers", "guest", true).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) =
+        overlay_call(&harness, Method::GET, "/overlay/admin/members", &token).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let guest_member_id = body["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .find(|entry| entry["role"] == "guest")
+        .and_then(|entry| entry["id"].as_str())
+        .expect("membre invité listé")
+        .to_owned();
+    let (status, body) = overlay_json(
+        &harness,
+        Method::PATCH,
+        &format!("/overlay/admin/members/{guest_member_id}"),
+        &token,
+        &json!({"role": "member"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"], "forbidden");
+    let (status, body) =
+        overlay_call(&harness, Method::GET, "/overlay/admin/members", &token).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(listed_role(&body, &guest_member_id), "guest");
+
+    // The same right opens removal and ban, which stay recorded in the guild.
+    let removed = guild_member(&guild_id(), GuildRole::Member);
+    harness
+        .db
+        .guild_members()
+        .create(&removed)
+        .await
+        .expect("membre à retirer");
+    let (status, body) = overlay_call(
+        &harness,
+        Method::DELETE,
+        &format!("/overlay/admin/members/{}", removed.id),
+        &token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["removed"], true);
+    let banned = guild_member(&guild_id(), GuildRole::Member);
+    harness
+        .db
+        .guild_members()
+        .create(&banned)
+        .await
+        .expect("membre à bannir");
+    let (status, body) = overlay_call(
+        &harness,
+        Method::POST,
+        &format!("/overlay/admin/members/{}/ban", banned.id),
+        &token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["banned"], true);
+
+    // `manageInvites` opens invitations; admin invites still need admin.
+    let (status, body) = put_cell(&harness, "overlay", "manageInvites", "guest", true).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = overlay_json(
+        &harness,
+        Method::POST,
+        "/overlay/admin/invites",
+        &token,
+        &json!({"role": "member", "expiresInHours": 1, "maxUses": 1}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let code = body["invite"]["code"]
+        .as_str()
+        .expect("code d'invitation")
+        .to_owned();
+    let (status, body) = overlay_call(
+        &harness,
+        Method::POST,
+        &format!("/overlay/admin/invites/{code}/revoke"),
+        &token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["revoked"], true);
+    let (status, body) = overlay_json(
+        &harness,
+        Method::POST,
+        "/overlay/admin/invites",
+        &token,
+        &json!({"role": "admin"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"], "forbidden");
+
+    // `manageSettings` opens the settings route and is reflected immediately.
+    let (status, body) = put_cell(&harness, "overlay", "manageSettings", "guest", true).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = overlay_json(
+        &harness,
+        Method::PATCH,
+        "/overlay/admin/settings",
+        &token,
+        &json!({"name": "Matrice Invités"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = overlay_call(&harness, Method::GET, "/overlay/guild", &token).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["guild"]["name"], "Matrice Invités");
+
+    // Meanwhile the board stays a hard read-only block for the same guest.
+    let (status, body) = put_cell(&harness, "overlay", "addMedia", "guest", true).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = overlay_json(
+        &harness,
+        Method::POST,
+        "/overlay/media-board/items",
+        &token,
+        &json!({"url": "https://example.invalid/clip.mp4"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"], "read_only_session");
+
+    // `purgeGuild` keeps its strong confirmation, then deletes the guild.
+    let (status, body) = put_cell(&harness, "overlay", "purgeGuild", "guest", true).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = overlay_json(
+        &harness,
+        Method::POST,
+        "/overlay/admin/purge",
+        &token,
+        &json!({"confirmGuildId": "1"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"], "confirm_guild_id_mismatch");
+    let (status, body) = overlay_call(&harness, Method::GET, "/overlay/guild", &token).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, body) = overlay_json(
+        &harness,
+        Method::POST,
+        "/overlay/admin/purge",
+        &token,
+        &json!({"confirmGuildId": GUILD}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["purged"], true);
+    let (status, _) = overlay_call(&harness, Method::GET, "/overlay/guild", &token).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
 }

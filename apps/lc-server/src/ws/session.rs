@@ -954,17 +954,14 @@ async fn handle_client_message(
             );
         }
         ClientMessage::StopRequest(payload) => {
-            if session_mode == SessionMode::InviteReadOnly {
-                send_ack(
-                    hub,
-                    connection_id,
-                    request_id.as_str(),
-                    false,
-                    Some(ack_error("read_only", "arrêt refusé en lecture seule")),
-                );
-                return Ok(());
-            }
-            if !rights_allow_mutation(state, db, context.client_id, Permission::StopPlayback).await
+            if !rights_allow_mutation(
+                state,
+                db,
+                context.client_id,
+                session_mode,
+                Permission::StopPlayback,
+            )
+            .await
             {
                 send_ack(
                     hub,
@@ -1038,18 +1035,14 @@ async fn handle_client_message(
             }
         }
         ClientMessage::PauseRequest(payload) => {
-            if session_mode == SessionMode::InviteReadOnly {
-                send_ack(
-                    hub,
-                    connection_id,
-                    request_id.as_str(),
-                    false,
-                    Some(ack_error("read_only", "pause refusée en lecture seule")),
-                );
-                return Ok(());
-            }
-            if !rights_allow_mutation(state, db, context.client_id, Permission::TriggerPlayback)
-                .await
+            if !rights_allow_mutation(
+                state,
+                db,
+                context.client_id,
+                session_mode,
+                Permission::TriggerPlayback,
+            )
+            .await
             {
                 send_ack(
                     hub,
@@ -1171,18 +1164,14 @@ async fn handle_client_message(
             }
         }
         ClientMessage::SeekRequest(payload) => {
-            if session_mode == SessionMode::InviteReadOnly {
-                send_ack(
-                    hub,
-                    connection_id,
-                    request_id.as_str(),
-                    false,
-                    Some(ack_error("read_only", "seek refusé en lecture seule")),
-                );
-                return Ok(());
-            }
-            if !rights_allow_mutation(state, db, context.client_id, Permission::TriggerPlayback)
-                .await
+            if !rights_allow_mutation(
+                state,
+                db,
+                context.client_id,
+                session_mode,
+                Permission::TriggerPlayback,
+            )
+            .await
             {
                 send_ack(
                     hub,
@@ -1296,18 +1285,14 @@ async fn handle_client_message(
             }
         }
         ClientMessage::MediaTrigger(payload) => {
-            if session_mode == SessionMode::InviteReadOnly {
-                send_ack(
-                    hub,
-                    connection_id,
-                    request_id.as_str(),
-                    false,
-                    Some(ack_error("read_only", "média refusé en lecture seule")),
-                );
-                return Ok(());
-            }
-            if !rights_allow_mutation(state, db, context.client_id, Permission::TriggerPlayback)
-                .await
+            if !rights_allow_mutation(
+                state,
+                db,
+                context.client_id,
+                session_mode,
+                Permission::TriggerPlayback,
+            )
+            .await
             {
                 send_ack(
                     hub,
@@ -1764,19 +1749,26 @@ async fn trigger_author(db: &Db, client_id: OverlayClientId) -> (Option<String>,
 ///
 /// The member row backing the overlay client is read on every check, so a role
 /// changed from the console applies to the next frame without a reconnect. A
-/// database error is logged and treated as a denial.
+/// device forced to `invite_read_only` is a guest for the matrix, exactly like
+/// the HTTP overlay client role: the attached member's role must not be used.
+/// A database error is logged and treated as a denial.
 async fn rights_allow_mutation(
     state: &crate::app::AppState,
     db: &Db,
     client_id: OverlayClientId,
+    session_mode: SessionMode,
     permission: Permission,
 ) -> bool {
-    let role = match db.guild_members().get_for_overlay_client(client_id).await {
-        Ok(Some(member)) => member.role,
-        Ok(None) => GuildRole::Member,
-        Err(error) => {
-            warn!(error = %error, client = %client_id, "contrôle des droits impossible");
-            return false;
+    let role = if session_mode == SessionMode::InviteReadOnly {
+        GuildRole::Guest
+    } else {
+        match db.guild_members().get_for_overlay_client(client_id).await {
+            Ok(Some(member)) => member.role,
+            Ok(None) => GuildRole::Member,
+            Err(error) => {
+                warn!(error = %error, client = %client_id, "contrôle des droits impossible");
+                return false;
+            }
         }
     };
     state.rights.allowed(

@@ -284,8 +284,10 @@ export interface IngestionsResponse {
 }
 
 export interface AuditActor {
-  method: string;
-  name: string;
+  /** `null` quand la requête n’avait pas d’acteur (le serveur l’émet tel quel). */
+  method: string | null;
+  /** `null` quand la requête n’avait pas d’acteur nommé (le serveur l’émet tel quel). */
+  name: string | null;
 }
 
 export interface AuditEntry {

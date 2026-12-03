@@ -710,6 +710,9 @@ impl<S: PlaybackSink, C: Clock> PlaybackEngine<S, C> {
         guild_id: &GuildId,
         remaining_ms: Option<u64>,
     ) -> PlaybackResult<PauseResult> {
+        // Le verrou d'abord : un job lu avant lui peut être fini, et le suivant
+        // déjà lancé, au moment de poser la pause.
+        let mut inner = self.inner.lock().await;
         let now = self.clock.now();
         let mut playing = self.store.playing_jobs(guild_id).await?;
         // Même sélection que `current_job` : le job le plus récent.
@@ -719,7 +722,6 @@ impl<S: PlaybackSink, C: Clock> PlaybackEngine<S, C> {
         if self.is_live(&job).await? {
             return Ok(PauseResult::NotPausable);
         }
-        let mut inner = self.inner.lock().await;
         if let Some(existing) = inner.paused.get(guild_id) {
             return Ok(PauseResult::Paused(existing.clone()));
         }

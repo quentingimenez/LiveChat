@@ -88,7 +88,7 @@ middleware complète les corps JSON qui n'auraient que `error`.
 | `pub use app::{router, AppState}` | réexports pour les tests et les lanes |
 | `pub use config::{Config, ConfigError}` | réexports |
 | `pub use shutdown::{Shutdown, ShutdownSignal, DRAIN_TIMEOUT}` | réexports |
-| `pub const LISTEN_ADDRESS` | `Ipv4Addr::UNSPECIFIED` (`0.0.0.0`) |
+| `config::DEFAULT_LISTEN_ADDRESS` | `0.0.0.0`, remplaçable par `LISTEN_ADDRESS` |
 | `pub fn init_tracing(&Config)` | journalisation `tracing` (priorité `RUST_LOG` puis `LOG`) |
 | `pub async fn run(Config)` | point d'entrée du binaire ; erreur = code 1 |
 
@@ -132,6 +132,7 @@ global) : c'est elle qu'utilisent les tests.
 | `LOG` | `info` | `info` `debug` `error` `silent` `warning` (traduit en directive `tracing`) |
 | `RUST_LOG` | — | prioritaire sur `LOG` (format `EnvFilter`) |
 | `PORT` | `3000` | `0` accepté (port éphémère, utile aux tests) |
+| `LISTEN_ADDRESS` | `0.0.0.0` | adresse IP d'écoute ; les tests et outils locaux mettent `127.0.0.1`, que le pare-feu Windows accepte sans rien demander |
 | `I18N` | `fr` | parité legacy |
 | `API_URL` | **requis** | URL absolue http(s) ; son origine sert au CORS |
 | `ADMIN_UI_TOKEN` | `""` | vide = login secret désactivé ; sinon ≥ 32 caractères, ≥ 8 distincts, sans motif répété (refus au démarrage — changement cassant ; `openssl rand -base64 32`) ; secret masqué dans les logs |
@@ -444,7 +445,7 @@ L'état partagé est `AppState` (cloneable) : `config`, `db`, `clock`,
 - montée en charge WebSocket (heartbeat, close codes) : Phase 4 ;
 - limitation de débit « par route » (le legacy y réfléchissait) : le socle
   applique une limite par client, tuning possible en Phase 3b ;
-- support IPv6 complet : écoute IPv4 (`0.0.0.0`), voir risques ;
+- support IPv6 complet : écoute IPv4 (`0.0.0.0`) par défaut, voir risques ;
 - TLS : terminé par le reverse proxy (comme le legacy).
 
 ---
@@ -463,17 +464,17 @@ L'état partagé est `AppState` (cloneable) : `config`, `db`, `clock`,
 | Erreurs | handler Fastify (`internal_error`/`request_error`) | contrat central `ApiError` (`{"error","message"}`), normalisation des corps JSON incomplets, phrases françaises, aucune sortie d'outil exposée | cohérence avec les clients (extension, overlay, admin) et non-fuite des détails |
 | `.env` | `dotenv` | environnement du processus uniquement | le lanceur fournit l'environnement ; pas de dépendance |
 | `HIDE_COMMANDS_DISABLED` | chaîne `"false"` interprétée par le code Discord | booléen strict `false` | typage |
-| Écoute | `::` dual-stack | `0.0.0.0` IPv4 | démarrage garanti si IPv6 absent (voir risques) |
+| Écoute | `::` dual-stack | `0.0.0.0` IPv4 par défaut (`LISTEN_ADDRESS`) | démarrage garanti si IPv6 absent (voir risques) |
 | Journalisation | `pino` (`LOG`) | `tracing` (`RUST_LOG` prioritaire, sinon `LOG` traduit) | parité des niveaux + flexibilité Rust |
 
 ---
 
 ## 11. Risques connus et points Phase 3b
 
-1. **IPv4 seul** : le legacy écoutait en dual-stack. Un client qui résout
+1. **IPv4 seul par défaut** : le legacy écoutait en dual-stack. Un client qui résout
    `localhost` en `::1` d'abord doit basculer en IPv4 (comportement standard
-   des clients HTTP), mais un déploiement 100 % IPv6 ne fonctionnera pas.
-   À trancher en Phase 7 (installateur/reverse proxy) ; un double listen
+   des clients HTTP). Un déploiement 100 % IPv6 met `LISTEN_ADDRESS=::` ; sous
+   Windows, cette adresse ne répond plus aux clients IPv4. Un double listen
    IPv4+IPv6 est possible sans casser l'API.
 2. **Compression + Range** : `CompressionLayer` est global ; les réponses
    médias (ServeFile, 206/`Range`) ne doivent pas être compressées, sinon le

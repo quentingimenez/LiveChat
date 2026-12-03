@@ -33,7 +33,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 
 use thiserror::Error;
@@ -47,6 +47,15 @@ pub const DEVELOPMENT_NODE_ENV: &str = "development";
 
 /// Port d'écoute HTTP par défaut (parité legacy).
 pub const DEFAULT_PORT: u16 = 3000;
+/// Adresse d'écoute par défaut : toutes les interfaces IPv4.
+///
+/// Le legacy Node écoutait en dual-stack (`::`) ; on reste volontairement sur
+/// `0.0.0.0` pour ne jamais refuser de démarrer quand l'IPv6 est indisponible
+/// et parce que le socket IPv6 n'est pas dual-stack sur toutes les plateformes.
+/// Conséquence documentée : un client qui résout `localhost` en `::1` d'abord
+/// bascule sur IPv4 (comportement standard des clients HTTP). Un déploiement
+/// en IPv6 met `LISTEN_ADDRESS=::` (sous Windows, l'IPv4 n'y répond plus).
+pub const DEFAULT_LISTEN_ADDRESS: IpAddr = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
 
 /// Chemin de stockage média par défaut (relatif au répertoire de travail).
 pub const DEFAULT_MEDIA_STORAGE_DIR: &str = "./data/media";
@@ -243,6 +252,10 @@ pub struct Config {
     pub rust_log: Option<String>,
     /// `PORT` (défaut `3000` ; `0` = port éphémère choisi par l'OS).
     pub port: u16,
+    /// `LISTEN_ADDRESS` (default `0.0.0.0`): the address the server listens on.
+    /// The tests and local tools set `127.0.0.1`, which Windows Firewall
+    /// allows without asking.
+    pub listen_address: IpAddr,
     /// `I18N` (défaut `fr`).
     pub i18n: String,
     /// `API_URL` (obligatoire) : origine utilisée pour le CORS et les liens publics.
@@ -417,6 +430,12 @@ impl Config {
         )?;
         let rust_log = env.optional_string("RUST_LOG");
         let port = env.parsed("PORT", DEFAULT_PORT, "entier entre 0 et 65535", parse_u16)?;
+        let listen_address = env.parsed(
+            "LISTEN_ADDRESS",
+            DEFAULT_LISTEN_ADDRESS,
+            "adresse IP",
+            parse_ip_address,
+        )?;
         let i18n = env.string("I18N", "fr");
         let api_url = env.required_url("API_URL")?;
         let admin_ui_token = env.secret("ADMIN_UI_TOKEN");
@@ -621,6 +640,7 @@ impl Config {
             log_level,
             rust_log,
             port,
+            listen_address,
             i18n,
             api_url,
             admin_ui_token,
@@ -874,6 +894,10 @@ fn parse_bool(raw: &str) -> Option<bool> {
     }
 }
 
+fn parse_ip_address(raw: &str) -> Option<IpAddr> {
+    raw.parse().ok()
+}
+
 fn parse_u16(raw: &str) -> Option<u16> {
     raw.trim().parse::<u16>().ok()
 }
@@ -1003,6 +1027,8 @@ fn is_repetition_of_a_shorter_pattern(characters: &[char]) -> bool {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+    use std::net::Ipv6Addr;
+
     use super::*;
 
     fn pairs(values: &[(&str, &str)]) -> Vec<(String, String)> {
@@ -1036,6 +1062,7 @@ mod tests {
         assert_eq!(config.log_level.as_str(), "info");
         assert_eq!(config.rust_log, None);
         assert_eq!(config.port, 3000);
+        assert_eq!(config.listen_address, IpAddr::V4(Ipv4Addr::UNSPECIFIED));
         assert_eq!(config.i18n, "fr");
         assert_eq!(config.api_origin(), "http://localhost:3000");
         assert!(config.admin_ui_token.is_empty());
@@ -1110,6 +1137,7 @@ mod tests {
             ("LOG", "debug"),
             ("RUST_LOG", "lc_server=debug,tower_http=info"),
             ("PORT", "39123"),
+            ("LISTEN_ADDRESS", "127.0.0.1"),
             ("I18N", "en"),
             ("API_URL", "https://livechat.example.com/app"),
             ("ADMIN_UI_TOKEN", STRONG_ADMIN_TOKEN),
@@ -1179,6 +1207,7 @@ mod tests {
             Some("lc_server=debug,tower_http=info")
         );
         assert_eq!(config.port, 39123);
+        assert_eq!(config.listen_address, IpAddr::V4(Ipv4Addr::LOCALHOST));
         assert_eq!(config.i18n, "en");
         assert_eq!(config.api_origin(), "https://livechat.example.com");
         assert_eq!(config.admin_ui_token.expose_secret(), STRONG_ADMIN_TOKEN);
@@ -1309,6 +1338,37 @@ mod tests {
             }
             other => panic!("erreur inattendue : {other:?}"),
         }
+    }
+
+    #[test]
+    fn invalid_listen_address_is_reported_with_variable_and_value() {
+        for value in ["localhost", "127.0.0.1:3000", "0.0.0.0/0"] {
+            let error = Config::from_pairs(pairs(&[
+                ("API_URL", "http://localhost:3000"),
+                ("LISTEN_ADDRESS", value),
+            ]))
+            .expect_err("invalid listen address");
+            match error {
+                ConfigError::Invalid {
+                    name,
+                    value: reported,
+                    ..
+                } => {
+                    assert_eq!(name, "LISTEN_ADDRESS");
+                    assert_eq!(reported, value);
+                }
+                other => panic!("unexpected error: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn listen_address_accepts_ipv6() {
+        let config = config_with(&[
+            ("API_URL", "http://localhost:3000"),
+            ("LISTEN_ADDRESS", "::1"),
+        ]);
+        assert_eq!(config.listen_address, IpAddr::V6(Ipv6Addr::LOCALHOST));
     }
 
     #[test]
@@ -1763,6 +1823,7 @@ mod tests {
         let config = config_with(&[
             ("API_URL", "http://localhost:3000"),
             ("DATABASE_URL", "  "),
+            ("LISTEN_ADDRESS", " "),
             ("DISCORD_TOKEN", ""),
             ("DISCORD_CLIENT_SECRET", " "),
             ("ADMIN_DISCORD_USER_IDS", " , , "),
@@ -1770,6 +1831,7 @@ mod tests {
             ("ADDITIONAL_CORS_ORIGINS", ""),
         ]);
         assert_eq!(config.database_url, None);
+        assert_eq!(config.listen_address, DEFAULT_LISTEN_ADDRESS);
         assert!(config.discord_token.is_none());
         assert!(config.discord_client_secret.is_none());
         assert!(config.admin_discord_user_ids.is_empty());

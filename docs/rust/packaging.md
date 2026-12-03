@@ -82,7 +82,8 @@ n'est pas nécessaire en CI (cache GHA de `docker/build-push-action`).
 
 Le serveur **n'a pas de flag CLI** : `apps/lc-server/src/main.rs` appelle
 `Config::from_env()` puis `lc_server::run(config)`. Toute la configuration est
-environnementale ; `PORT` pilote le bind (`0.0.0.0:PORT`), il n'existe pas de `--bind`.
+environnementale ; `LISTEN_ADDRESS` et `PORT` pilotent le bind (`0.0.0.0:PORT` par défaut),
+il n'existe pas de `--bind`.
 Une configuration invalide ⇒ message `configuration invalide : …` sur stderr et **exit 1**
 (sans panic) ; un signal `SIGTERM` ⇒ arrêt propre (code 0 attendu).
 
@@ -107,6 +108,7 @@ Défauts posés **dans l'image** (surchargeables par `docker run -e` ou l'orches
 | Variable | Défaut image | Obligatoire | Note |
 | --- | --- | --- | --- |
 | `PORT` | `3000` | non | port d'écoute |
+| `LISTEN_ADDRESS` | `0.0.0.0` (défaut du binaire) | non | adresse IP d'écoute ; ne pas la changer dans un conteneur (le port publié n'atteint pas `127.0.0.1`) |
 | `API_URL` | `http://localhost:3000` | **oui** (défaut posé) | URL absolue http(s) ; origine CORS + base des URL médias (`{API_URL}/overlay/media/{assetId}`). **À surcharger avec l'origine publique réelle.** |
 | `DATABASE_URL` | `sqlite:///app/data/livechat.sqlite` | non | absent/vide ⇒ base désactivée (`/health db=disabled`) ; si configurée mais KO ⇒ exit 1 |
 | `MEDIA_STORAGE_DIR` | `/app/data/media` | non | stockage des médias ingérés |
@@ -304,7 +306,7 @@ jamais redémarrer sur une base déjà migrée. Procédure :
   `http://localhost:3000` (démarrage possible) et la documentation impose de la
   surcharger avec l'origine publique.
 - **`--bind` n'existe pas** : le brief proposait `lc-server --bind 0.0.0.0:3000` ; le
-  binaire n'a aucun flag, le bind vient de `PORT` + `LISTEN_ADDRESS = 0.0.0.0`.
+  binaire n'a aucun flag, le bind vient de `LISTEN_ADDRESS` (défaut `0.0.0.0`) + `PORT`.
 - **Migrations** : pas de sous-commande ; auto-migration idempotente au boot
   (`sqlx::migrate!` + `schema_version`), documentée §3.6.
 - **Healthcheck `degraded`** : `/health` répond 200 même dégradé ; le healthcheck Docker

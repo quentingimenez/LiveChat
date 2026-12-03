@@ -31,6 +31,8 @@ const child = spawn(binary, [], {
     // than a person.
     NODE_ENV: process.env.LC_E2E_NODE_ENV ?? 'test',
     PORT: port,
+    // This machine only: Windows Firewall then asks for nothing.
+    LISTEN_ADDRESS: '127.0.0.1',
     API_URL: `http://127.0.0.1:${port}`,
     DATABASE_URL: `sqlite://${databasePath}`,
     MEDIA_STORAGE_DIR: join(dir, 'media'),

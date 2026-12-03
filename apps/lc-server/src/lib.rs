@@ -43,7 +43,7 @@ pub mod wiring;
 pub mod ws;
 
 use std::future::IntoFuture as _;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -56,16 +56,6 @@ use tracing_subscriber::EnvFilter;
 pub use app::{router, AppState};
 pub use config::{Config, ConfigError};
 pub use shutdown::{Shutdown, ShutdownSignal, DRAIN_TIMEOUT};
-
-/// Adresse d'écoute : toutes les interfaces IPv4.
-///
-/// Le legacy Node écoutait en dual-stack (`::`) ; on reste volontairement sur
-/// `0.0.0.0` pour ne jamais refuser de démarrer quand l'IPv6 est indisponible
-/// et parce que le socket IPv6 n'est pas dual-stack sur toutes les plateformes.
-/// Conséquence documentée : un client qui résout `localhost` en `::1` d'abord
-/// bascule sur IPv4 (comportement standard des clients HTTP) ; le support
-/// IPv6 complet relève de la Phase 7 (reverse proxy / installateur).
-pub const LISTEN_ADDRESS: Ipv4Addr = Ipv4Addr::UNSPECIFIED;
 
 /// Initialise la journalisation globale (`tracing`).
 ///
@@ -256,7 +246,7 @@ async fn serve(config: Config) -> anyhow::Result<()> {
 
     let router = app::router_with_hub(state, Arc::clone(&hub));
 
-    let listener = bind_listener(config.port).await?;
+    let listener = bind_listener(SocketAddr::new(config.listen_address, config.port)).await?;
     let local_address = listener
         .local_addr()
         .context("adresse d'écoute locale illisible")?;
@@ -316,12 +306,11 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Lie la socket d'écoute IPv4 (toutes interfaces).
+/// Lie la socket d'écoute (`LISTEN_ADDRESS`, `PORT`).
 ///
-/// Le port occupé est le seul échec possible et il est remonté explicitement à
-/// `run()` (code de sortie 1), avec le contexte de la variable `PORT`.
-async fn bind_listener(port: u16) -> anyhow::Result<TcpListener> {
-    let address = SocketAddr::new(IpAddr::V4(LISTEN_ADDRESS), port);
+/// Un port occupé ou une adresse absente de la machine est remonté
+/// explicitement à `run()` (code de sortie 1), avec l'adresse demandée.
+async fn bind_listener(address: SocketAddr) -> anyhow::Result<TcpListener> {
     TcpListener::bind(address)
         .await
         .with_context(|| format!("écoute HTTP impossible sur {address}"))
@@ -337,7 +326,7 @@ async fn wait_for_drain(shutdown: Shutdown) {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-    use std::net::SocketAddr;
+    use std::net::{Ipv4Addr, SocketAddr};
     use std::time::Duration;
 
     use tokio::net::TcpListener;
@@ -347,6 +336,28 @@ mod tests {
     fn test_config() -> Config {
         let pairs = [("API_URL".to_owned(), "http://localhost:3000".to_owned())];
         Config::from_pairs(pairs).expect("configuration de test valide")
+    }
+
+    #[tokio::test]
+    async fn the_listener_is_bound_to_the_requested_address() {
+        let listener = bind_listener(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .expect("listener");
+        let address = listener.local_addr().expect("local address");
+        assert_eq!(address.ip(), Ipv4Addr::LOCALHOST);
+        assert_ne!(address.port(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_port_already_taken_is_reported_with_its_address() {
+        let taken = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("test socket");
+        let address = taken.local_addr().expect("local address");
+        let error = bind_listener(address)
+            .await
+            .expect_err("the port is already taken");
+        assert!(error.to_string().contains(&address.to_string()));
     }
 
     #[tokio::test]

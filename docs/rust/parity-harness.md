@@ -180,7 +180,8 @@ détaillée : [`parity/golden-v2/README.md`](parity/golden-v2/README.md).
 ## 6. Comparer une cible Rust
 
 ```powershell
-# cible = serveur Rust démarré avec la base migrée
+# cible = serveur Rust démarré avec la base migrée, sur cette machine seulement
+$env:LISTEN_ADDRESS = "127.0.0.1"
 cargo run -p lc-server
 
 cargo run -p xtask -- parity compare `

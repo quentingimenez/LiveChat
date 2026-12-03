@@ -23,6 +23,8 @@ services:
     environment:
       # Contrat de l'image (voir docs/rust/packaging.md §3) — surcharge .env si besoin.
       PORT: "3000"
+      # Le port publié n'atteint pas un serveur qui écoute sur 127.0.0.1.
+      LISTEN_ADDRESS: "0.0.0.0"
       DATABASE_URL: sqlite:///app/data/livechat.sqlite
       MEDIA_STORAGE_DIR: /app/data/media
       # AUD-COR-10 : par défaut le conteneur n'est joignable que depuis l'hôte

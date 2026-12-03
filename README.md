@@ -123,6 +123,9 @@ node --test apps/lc-overlay/dev/tests/*.mjs       # tests JS de l'overlay
 npm --prefix extension run ci:check               # extension : typecheck, lint, tests, build
 ```
 
+Sous Windows, `LISTEN_ADDRESS=127.0.0.1` évite la question du pare-feu au lancement du
+serveur : il n'écoute alors que sur cette machine (défaut : `0.0.0.0`, tout le réseau).
+
 `cargo build`/`cargo test` sur `lc-server` construit la console d'administration
 automatiquement (`npm ci` puis `npm run build` depuis `apps/lc-server/build.rs`) quand
 `apps/lc-admin-web` a changé ; sans Node, l'étape est ignorée avec un avertissement et le

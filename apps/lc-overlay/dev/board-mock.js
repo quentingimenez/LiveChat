@@ -1225,6 +1225,12 @@
   // shifts `startedAt` by the paused duration on resume. The mock does the
   // same so the board's queue bar can be exercised from its own button.
   const pauseStartedAt = new Map();
+  function liftPause(guildId, entry) {
+    pauseStartedAt.delete(guildId);
+    entry.connection.paused = false;
+    delete entry.connection.pausedJobId;
+    delete entry.connection.pausedRemainingMs;
+  }
   function setGuildPause(guildId, paused) {
     const entry = guilds.guilds.find((guild) => guild.membership.guildId === guildId);
     if (!entry) {
@@ -1240,6 +1246,7 @@
       const started = new Date(queue.playing.startedAt).getTime();
       const remaining = Number(queue.playing.durationSec) * 1000 - (Date.now() - started);
       entry.connection.paused = true;
+      entry.connection.pausedJobId = queue.playing.id;
       entry.connection.pausedRemainingMs = Math.max(0, Math.round(remaining));
       pauseStartedAt.set(guildId, Date.now());
     } else {
@@ -1247,9 +1254,7 @@
       if (pausedAt && queue.playing) {
         queue.playing.startedAt = new Date(new Date(queue.playing.startedAt).getTime() + (Date.now() - pausedAt)).toISOString();
       }
-      pauseStartedAt.delete(guildId);
-      entry.connection.paused = false;
-      delete entry.connection.pausedRemainingMs;
+      liftPause(guildId, entry);
     }
     emit('overlay://guilds', guildsCopy());
     return { ok: true };
@@ -1305,6 +1310,13 @@
         media: queue.playing.media || null,
         finishedAt: new Date().toISOString(),
       });
+    }
+    // Like the shell: the pause of a job ends with it.
+    for (const entry of guilds.guilds) {
+      if (entry.connection.paused) {
+        liftPause(entry.membership.guildId, entry);
+        emit('overlay://guilds', guildsCopy());
+      }
     }
     queue.playing = queue.pending.shift() || null;
     if (queue.playing) {

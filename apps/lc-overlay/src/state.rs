@@ -63,10 +63,10 @@ pub struct AppState {
     /// Arbitrage de l'écran unique entre les guildes : propriétaire courant,
     /// file locale et routage des rapports de lecture.
     screen: Mutex<ScreenArbiter>,
-    /// `true` quand le propriétaire de l'écran a changé depuis la dernière
-    /// publication : le board n'apprend `playing` (pastille « à l'antenne » du
-    /// rail) que par `overlay://guilds`, il faut donc le republier.
-    screen_owner_changed: AtomicBool,
+    /// `true` when a play or a stop changed what `overlay://guilds` carries (the
+    /// guild on screen, or a shared pause it lifted) since the last publication:
+    /// the board learns both only from that event.
+    guilds_changed: AtomicBool,
     last_state_sent: Mutex<Option<Instant>>,
     /// View requested by the tray before the board was loaded.
     pending_board_view: Mutex<Option<String>>,
@@ -86,7 +86,7 @@ impl AppState {
             nets: Mutex::new(BTreeMap::new()),
             net_commands: Mutex::new(BTreeMap::new()),
             screen: Mutex::new(ScreenArbiter::default()),
-            screen_owner_changed: AtomicBool::new(false),
+            guilds_changed: AtomicBool::new(false),
             last_state_sent: Mutex::new(None),
             pending_board_view: Mutex::new(None),
             pending_guild_removals: Mutex::new(Vec::new()),
@@ -231,22 +231,61 @@ impl AppState {
             net.guild_id = Some(payload.guild_id.clone());
             net.client_id = Some(payload.client_id.clone());
             net.session_mode = Some(session_mode_label(payload.session_mode).to_string());
-            net.paused = payload.paused;
-            net.paused_remaining_ms = if payload.paused {
-                payload.current_job.as_ref().map(|job| job.remaining_ms)
-            } else {
-                None
-            };
+            let job = payload.current_job.as_ref();
+            net.set_pause(
+                payload.paused,
+                job.map(|job| job.play.job_id.as_str()),
+                job.map(|job| job.remaining_ms),
+            );
             net.peers.clear();
         });
     }
 
-    /// Applique un `pause` partagé reçu du serveur.
-    pub fn set_net_pause(&self, guild_id: &str, paused: bool, remaining_ms: Option<u64>) {
-        self.with_net(guild_id, |net| {
-            net.paused = paused;
-            net.paused_remaining_ms = if paused { remaining_ms } else { None };
-        });
+    fn set_net_pause(
+        &self,
+        guild_id: &str,
+        paused: bool,
+        job_id: Option<&str>,
+        remaining_ms: Option<u64>,
+    ) {
+        self.with_net(guild_id, |net| net.set_pause(paused, job_id, remaining_ms));
+    }
+
+    /// Applies a shared pause or resume sent by the server.
+    pub fn apply_pause(&self, guild_id: &str, payload: &lc_protocol::PausePayload) {
+        self.set_net_pause(
+            guild_id,
+            payload.paused,
+            payload.job_id.as_deref(),
+            payload.remaining_ms,
+        );
+    }
+
+    /// Applies a shared seek sent by the server: it keeps the pause but moves
+    /// its frozen position.
+    pub fn apply_seek(&self, guild_id: &str, payload: &lc_protocol::SeekPayload) {
+        self.set_net_pause(
+            guild_id,
+            payload.paused,
+            Some(&payload.job_id),
+            Some(payload.remaining_ms),
+        );
+    }
+
+    /// Lifts the shared pause of a guild when `over` says its job is over.
+    ///
+    /// The server forgets a pause together with the paused job and sends no
+    /// `pause` frame for it: a `stop`, or the `play` of another job, is the only
+    /// sign this device gets. `over` receives the paused job, if it is known.
+    fn lift_pause_if(&self, guild_id: &str, over: impl FnOnce(Option<&str>) -> bool) {
+        let mut nets = self.lock_nets();
+        let Some(net) = nets.get_mut(guild_id).filter(|net| net.paused) else {
+            return;
+        };
+        if over(net.paused_job_id.as_deref()) {
+            net.set_pause(false, None, None);
+            self.guilds_changed.store(true, Ordering::SeqCst);
+        }
     }
 
     pub fn set_net_peers(&self, guild_id: &str, labels: Vec<String>) {
@@ -310,16 +349,17 @@ impl AppState {
     /// l'écran change de main, sans attendre qu'il redemande l'état.
     fn note_screen_owner(&self, before: Option<String>, after: Option<&str>) {
         if before.as_deref() != after {
-            self.screen_owner_changed.store(true, Ordering::SeqCst);
+            self.guilds_changed.store(true, Ordering::SeqCst);
         }
     }
 
-    /// Consomme le drapeau de changement de propriétaire de l'écran.
+    /// Consumes the "guilds changed" flag.
     ///
-    /// `true` quand une transition a changé la guilde à l'antenne depuis la
-    /// dernière publication : l'appelant doit émettre `overlay://guilds`.
-    pub fn take_screen_owner_change(&self) -> bool {
-        self.screen_owner_changed.swap(false, Ordering::SeqCst)
+    /// `true` when the guild on screen changed, or when a play or a stop lifted
+    /// a shared pause, since the last publication: the caller must emit
+    /// `overlay://guilds`.
+    pub fn take_guilds_change(&self) -> bool {
+        self.guilds_changed.swap(false, Ordering::SeqCst)
     }
 
     /// Décide du sort d'un `play` : affichage immédiat ou mise en file locale.
@@ -327,13 +367,22 @@ impl AppState {
     /// `showable` dit si l'overlay peut afficher quelque chose (activé et
     /// appairé) : sinon le `play` attend son tour au lieu de devenir un
     /// propriétaire fantôme que le renderer n'a jamais reçu.
+    ///
+    /// A `play` for another job than the paused one lifts the guild's pause. The
+    /// payload then carries `paused`: a job that comes back during its own pause
+    /// (welcome, catch-up) stays frozen as soon as it is rendered.
     pub fn present_play(
         &self,
         guild_id: &str,
         job_id: &str,
-        payload: serde_json::Value,
+        mut payload: serde_json::Value,
         showable: bool,
     ) -> PlayPresentation {
+        self.lift_pause_if(guild_id, |paused_job| paused_job != Some(job_id));
+        if let serde_json::Value::Object(map) = &mut payload {
+            let paused = self.net_snapshot_for(guild_id).paused;
+            map.insert("paused".to_string(), serde_json::Value::Bool(paused));
+        }
         let mut screen = self.lock_screen();
         let before = screen.screen_guild().map(str::to_owned);
         let presentation = screen.present(guild_id, job_id, payload, showable);
@@ -352,12 +401,18 @@ impl AppState {
 
     /// `stop` reçu du serveur pour une guilde : purge sa file, et libère
     /// l'écran seulement si elle l'occupe encore.
+    ///
+    /// Lifts the guild's pause when the stopped job is the paused one, even if
+    /// another guild owns the screen: the pause belongs to the guild.
     pub fn server_stop(
         &self,
         guild_id: &str,
         job_id: Option<&str>,
         showable: bool,
     ) -> StopDecision {
+        self.lift_pause_if(guild_id, |paused_job| {
+            job_id.is_none() || paused_job.is_none() || paused_job == job_id
+        });
         let mut screen = self.lock_screen();
         let before = screen.screen_guild().map(str::to_owned);
         let decision = screen.server_stop(guild_id, job_id, showable);
@@ -728,7 +783,7 @@ mod tests {
     fn screen_owner_changes_are_flagged_for_the_board() {
         let (_dir, state) = paired_state(&["111", "222"]);
         // Rien à republier tant que l'écran n'a pas changé de main.
-        assert!(!state.take_screen_owner_change());
+        assert!(!state.take_guilds_change());
 
         // Le board n'apprend `playing` (pastille « à l'antenne » du rail) que
         // par `overlay://guilds` : afficher un média doit le faire republier,
@@ -737,20 +792,20 @@ mod tests {
         let displayed =
             state.present_play("111", "job-a", serde_json::json!({"jobId": "job-a"}), true);
         assert!(matches!(displayed, PlayPresentation::Display(_)));
-        assert!(state.take_screen_owner_change());
+        assert!(state.take_guilds_change());
         // Le drapeau se consomme : aucune republication en boucle.
-        assert!(!state.take_screen_owner_change());
+        assert!(!state.take_guilds_change());
 
         // Un `stop` d'une guilde qui n'occupe pas l'écran non plus.
         assert!(!state.server_stop("222", None, true).display_cleared);
-        assert!(!state.take_screen_owner_change());
+        assert!(!state.take_guilds_change());
 
         // Un `play` mis en file ne change rien à l'antenne.
         assert_eq!(
             state.present_play("222", "job-b", serde_json::json!({"jobId": "job-b"}), true),
             PlayPresentation::Queued
         );
-        assert!(!state.take_screen_owner_change());
+        assert!(!state.take_guilds_change());
 
         // La fin de lecture libère l'écran et affiche le média suivant :
         // l'antenne change de guilde, le board doit le savoir.
@@ -759,18 +814,18 @@ mod tests {
             decision.next.as_ref().map(|next| next.job_id.as_str()),
             Some("job-b")
         );
-        assert!(state.take_screen_owner_change());
+        assert!(state.take_guilds_change());
 
         // Un rapport tardif pour un job déjà terminé ne touche pas l'écran.
         assert!(!state.report_stop(Some("job-a"), true).display_cleared);
-        assert!(!state.take_screen_owner_change());
+        assert!(!state.take_guilds_change());
 
         // Fin du média affiché sans suivant : l'écran redevient libre, la
         // pastille doit s'éteindre.
         let cleared = state.report_stop(Some("job-b"), true);
         assert!(cleared.display_cleared);
         assert!(cleared.next.is_none());
-        assert!(state.take_screen_owner_change());
+        assert!(state.take_guilds_change());
     }
 
     #[test]
@@ -797,7 +852,7 @@ mod tests {
     #[test]
     fn guilds_payload_freezes_the_shared_pause_position() {
         let (_dir, state) = paired_state(&["111"]);
-        state.set_net_pause("111", true, Some(12_500));
+        state.set_net_pause("111", true, Some("job-a"), Some(12_500));
         let payload = state.guilds_payload();
         assert_eq!(
             payload["guilds"][0]["connection"]["paused"],
@@ -807,10 +862,15 @@ mod tests {
             payload["guilds"][0]["connection"]["pausedRemainingMs"],
             serde_json::json!(12_500)
         );
+        // The board applies the pause to this job only.
+        assert_eq!(
+            payload["guilds"][0]["connection"]["pausedJobId"],
+            serde_json::json!("job-a")
+        );
 
         // La reprise lève la pause et efface la position gelée : la barre de la
         // board repart de `startedAt`, que le serveur a décalé du temps de pause.
-        state.set_net_pause("111", false, None);
+        state.set_net_pause("111", false, Some("job-a"), None);
         let payload = state.guilds_payload();
         assert_eq!(
             payload["guilds"][0]["connection"]["paused"],
@@ -820,6 +880,179 @@ mod tests {
             payload["guilds"][0]["connection"]["pausedRemainingMs"],
             serde_json::Value::Null
         );
+        assert_eq!(
+            payload["guilds"][0]["connection"]["pausedJobId"],
+            serde_json::Value::Null
+        );
+    }
+
+    /// `(paused, pausedJobId, pausedRemainingMs)` of a guild.
+    fn pause_of(state: &AppState, guild_id: &str) -> (bool, Option<String>, Option<u64>) {
+        let net = state.net_snapshot_for(guild_id);
+        (net.paused, net.paused_job_id, net.paused_remaining_ms)
+    }
+
+    const LIFTED: (bool, Option<String>, Option<u64>) = (false, None, None);
+
+    fn present(state: &AppState, guild_id: &str, job_id: &str) -> PlayPresentation {
+        state.present_play(guild_id, job_id, serde_json::json!({"jobId": job_id}), true)
+    }
+
+    /// `paused` value of the `play` handed to the renderer.
+    fn displayed_paused(presentation: PlayPresentation) -> serde_json::Value {
+        match presentation {
+            PlayPresentation::Display(payload) => payload["paused"].clone(),
+            PlayPresentation::Queued => panic!("the play should have been displayed"),
+        }
+    }
+
+    /// Guild 111 plays job A on this screen, then pauses it.
+    fn pause_job_a(state: &AppState) {
+        assert!(matches!(
+            present(state, "111", "job-a"),
+            PlayPresentation::Display(_)
+        ));
+        state.set_net_pause("111", true, Some("job-a"), Some(10_000));
+        assert!(state.take_guilds_change());
+    }
+
+    fn still_paused_on_job_a(state: &AppState) {
+        assert_eq!(
+            pause_of(state, "111"),
+            (true, Some("job-a".to_string()), Some(10_000))
+        );
+    }
+
+    #[test]
+    fn a_job_played_after_a_stopped_paused_job_is_not_paused() {
+        let (_dir, state) = paired_state(&["111"]);
+        pause_job_a(&state);
+        state.server_stop("111", Some("job-a"), true);
+        assert_eq!(pause_of(&state, "111"), LIFTED);
+        // Neither on the board nor on the screen.
+        assert_eq!(
+            displayed_paused(present(&state, "111", "job-b")),
+            serde_json::json!(false)
+        );
+        assert_eq!(pause_of(&state, "111"), LIFTED);
+    }
+
+    #[test]
+    fn a_stop_without_a_job_lifts_the_pause() {
+        let (_dir, state) = paired_state(&["111"]);
+        pause_job_a(&state);
+        state.server_stop("111", None, true);
+        assert_eq!(pause_of(&state, "111"), LIFTED);
+    }
+
+    #[test]
+    fn stopping_another_job_or_another_guild_keeps_the_pause() {
+        let (_dir, state) = paired_state(&["111", "222"]);
+        pause_job_a(&state);
+        state.server_stop("111", Some("job-z"), true);
+        state.server_stop("222", Some("job-a"), true);
+        state.server_stop("222", None, true);
+        present(&state, "222", "job-b");
+        still_paused_on_job_a(&state);
+        assert!(!state.take_guilds_change());
+    }
+
+    #[test]
+    fn a_pause_lifted_off_screen_is_published_to_the_board() {
+        let (_dir, state) = paired_state(&["111", "222"]);
+        present(&state, "222", "job-b");
+        state.set_net_pause("111", true, Some("job-a"), Some(10_000));
+        assert!(state.take_guilds_change());
+        // Guild 222 keeps the screen: only the pause changes.
+        assert!(
+            !state
+                .server_stop("111", Some("job-a"), true)
+                .display_cleared
+        );
+        assert!(state.take_guilds_change());
+        assert_eq!(pause_of(&state, "111"), LIFTED);
+        // Nothing left to lift: nothing to publish.
+        state.server_stop("111", Some("job-a"), true);
+        assert!(!state.take_guilds_change());
+    }
+
+    /// A paused job that ends or fails sends no `stop`: the next `play` is the
+    /// only sign that its pause is over.
+    #[test]
+    fn the_play_of_another_job_lifts_the_pause() {
+        let (_dir, state) = paired_state(&["111"]);
+        pause_job_a(&state);
+        assert_eq!(
+            displayed_paused(present(&state, "111", "job-b")),
+            serde_json::json!(false)
+        );
+        assert_eq!(pause_of(&state, "111"), LIFTED);
+        // The guild kept the screen: the flag comes from the lifted pause.
+        assert!(state.take_guilds_change());
+        present(&state, "111", "job-c");
+        assert!(!state.take_guilds_change());
+    }
+
+    #[test]
+    fn the_paused_job_shown_again_stays_paused() {
+        let (_dir, state) = paired_state(&["111"]);
+        pause_job_a(&state);
+        assert_eq!(
+            displayed_paused(present(&state, "111", "job-a")),
+            serde_json::json!(true)
+        );
+        still_paused_on_job_a(&state);
+        assert!(!state.take_guilds_change());
+    }
+
+    #[test]
+    fn a_pause_without_a_known_job_ends_with_any_stop_or_play() {
+        let (_dir, state) = paired_state(&["111"]);
+        state.set_net_pause("111", true, None, Some(10_000));
+        state.server_stop("111", Some("job-a"), true);
+        assert_eq!(pause_of(&state, "111"), LIFTED);
+        state.set_net_pause("111", true, None, Some(10_000));
+        assert_eq!(
+            displayed_paused(present(&state, "111", "job-b")),
+            serde_json::json!(false)
+        );
+    }
+
+    #[test]
+    fn pause_and_seek_frames_set_the_paused_job() {
+        let (_dir, state) = paired_state(&["111"]);
+        state.apply_pause(
+            "111",
+            &lc_protocol::PausePayload {
+                paused: true,
+                job_id: Some("job-a".to_string()),
+                remaining_ms: Some(10_000),
+            },
+        );
+        still_paused_on_job_a(&state);
+        let seek = |paused| lc_protocol::SeekPayload {
+            job_id: "job-b".to_string(),
+            position_ms: 1_000,
+            remaining_ms: 7_000,
+            paused,
+        };
+        state.apply_seek("111", &seek(true));
+        assert_eq!(
+            pause_of(&state, "111"),
+            (true, Some("job-b".to_string()), Some(7_000))
+        );
+        state.apply_seek("111", &seek(false));
+        assert_eq!(pause_of(&state, "111"), LIFTED);
+        state.set_net_pause("111", true, Some("job-a"), Some(10_000));
+        state.apply_pause(
+            "111",
+            &lc_protocol::PausePayload {
+                paused: false,
+                job_id: Some("job-a".to_string()),
+                remaining_ms: None,
+            },
+        );
+        assert_eq!(pause_of(&state, "111"), LIFTED);
     }
 
     #[test]
@@ -841,7 +1074,10 @@ mod tests {
             },
             paused: true,
             current_job: Some(lc_protocol::CurrentJobPayload {
-                play: lc_protocol::PlayPayload::default(),
+                play: lc_protocol::PlayPayload {
+                    job_id: "job-a".to_string(),
+                    ..lc_protocol::PlayPayload::default()
+                },
                 started_at: 0,
                 remaining_ms: 4_200,
             }),
@@ -850,6 +1086,23 @@ mod tests {
         let snapshot = state.net_snapshot_for("111");
         assert!(snapshot.paused);
         assert_eq!(snapshot.paused_remaining_ms, Some(4_200));
+        assert_eq!(snapshot.paused_job_id.as_deref(), Some("job-a"));
+
+        // The job the welcome brings back is displayed frozen.
+        assert_eq!(
+            displayed_paused(present(&state, "111", "job-a")),
+            serde_json::json!(true)
+        );
+
+        // The same welcome, not paused: nothing is left of the pause.
+        state.set_net_welcome(
+            "111",
+            &lc_protocol::WelcomePayload {
+                paused: false,
+                ..welcome
+            },
+        );
+        assert_eq!(pause_of(&state, "111"), (false, None, None));
     }
 
     #[test]

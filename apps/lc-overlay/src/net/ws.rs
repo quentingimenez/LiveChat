@@ -114,6 +114,24 @@ pub struct NetSnapshot {
     /// Temps restant gelé par cette pause, en millisecondes. `None` hors pause :
     /// la board s'en sert pour figer sa barre de progression à la bonne place.
     pub paused_remaining_ms: Option<u64>,
+    /// Job frozen by this pause, when the server named it. The board applies the
+    /// pause to this job only.
+    pub paused_job_id: Option<String>,
+}
+
+impl NetSnapshot {
+    /// Sets or lifts the shared pause. Lifting it forgets the job and its
+    /// frozen position.
+    pub(crate) fn set_pause(
+        &mut self,
+        paused: bool,
+        job_id: Option<&str>,
+        remaining_ms: Option<u64>,
+    ) {
+        self.paused = paused;
+        self.paused_job_id = job_id.filter(|_| paused).map(ToString::to_string);
+        self.paused_remaining_ms = remaining_ms.filter(|_| paused);
+    }
 }
 
 impl Default for NetSnapshot {
@@ -130,6 +148,7 @@ impl Default for NetSnapshot {
             last_error: None,
             paused: false,
             paused_remaining_ms: None,
+            paused_job_id: None,
         }
     }
 }
@@ -396,19 +415,20 @@ pub fn refresh_tray_from_any_thread(app: &AppHandle<Wry>) {
     }
 }
 
-/// Republie `overlay://guilds` quand l'écran a changé de guilde.
+/// Republie `overlay://guilds` quand l'écran a changé de guilde, ou quand un
+/// `play` ou un `stop` a levé une pause partagée.
 ///
 /// Le board ne connaît la pastille « à l'antenne » du rail que par le champ
 /// `playing` de ce payload : une transition d'écran qui ne le republie pas
 /// laisse la pastille figée jusqu'à la prochaine sélection de guilde.
-pub(crate) fn publish_screen_owner(app: &AppHandle<Wry>) {
-    if !app.state::<AppState>().take_screen_owner_change() {
+pub(crate) fn publish_guilds_change(app: &AppHandle<Wry>) {
+    if !app.state::<AppState>().take_guilds_change() {
         return;
     }
     if let Err(error) = events::emit_guilds_changed(app) {
         tracing::debug!(
             %error,
-            "échec d'émission de l'état des guildes après changement d'écran"
+            "échec d'émission de l'état des guildes après un play ou un stop"
         );
     }
 }
@@ -621,7 +641,7 @@ fn release_guild_playback(app: &AppHandle<Wry>, guild_id: &str) {
     let state = app.state::<AppState>();
     let showable = crate::windows::overlay_should_show(&state.config_snapshot());
     let decision = state.release_guild(guild_id, showable);
-    publish_screen_owner(app);
+    publish_guilds_change(app);
     if decision.display_cleared {
         events::stop_overlay_now(app, "disconnected");
     }
@@ -635,7 +655,7 @@ pub fn advance_local_queue(app: &AppHandle<Wry>) {
     let state = app.state::<AppState>();
     let showable = crate::windows::overlay_should_show(&state.config_snapshot());
     let next = state.advance_screen(showable);
-    publish_screen_owner(app);
+    publish_guilds_change(app);
     if let Some(next) = next {
         show_queued_play(app, next);
     }
@@ -1458,7 +1478,7 @@ impl SessionEffects for AppEffects {
         // qu'elle faisait attendre. Il purge toujours sa propre file.
         let showable = windows::overlay_should_show(&state.config_snapshot());
         let decision = state.server_stop(&self.guild_id, payload.job_id.as_deref(), showable);
-        publish_screen_owner(app);
+        publish_guilds_change(app);
         if !decision.display_cleared {
             tracing::info!(
                 guild_id = %self.guild_id,
@@ -1481,7 +1501,7 @@ impl SessionEffects for AppEffects {
 
     fn on_pause(&self, payload: &PausePayload) {
         let state = self.app.state::<AppState>();
-        state.set_net_pause(&self.guild_id, payload.paused, payload.remaining_ms);
+        state.apply_pause(&self.guild_id, payload);
         if let Err(error) = events::emit_guilds_changed(&self.app) {
             tracing::debug!(%error, "échec d'émission de l'état de pause vers la board");
         }
@@ -1504,7 +1524,7 @@ impl SessionEffects for AppEffects {
 
     fn on_seek(&self, payload: &SeekPayload) {
         let state = self.app.state::<AppState>();
-        state.set_net_pause(&self.guild_id, payload.paused, Some(payload.remaining_ms));
+        state.apply_seek(&self.guild_id, payload);
         if let Err(error) = events::emit_guilds_changed(&self.app) {
             tracing::debug!(%error, "échec d'émission de l'état de seek vers la board");
         }
@@ -1690,17 +1710,7 @@ impl AppEffects {
         let state = app.state::<AppState>();
         let config = state.config_snapshot();
         let value = match renderer_play_payload(payload, &config, &self.guild_id) {
-            Ok(mut value) => {
-                // Un média qui revient pendant une pause partagée reste figé
-                // dès son rendu (welcome/rattrapage), au lieu de repartir.
-                if let serde_json::Value::Object(map) = &mut value {
-                    map.insert(
-                        "paused".to_string(),
-                        serde_json::Value::Bool(state.net_snapshot_for(&self.guild_id).paused),
-                    );
-                }
-                value
-            }
+            Ok(value) => value,
             Err(error) => {
                 tracing::warn!(%error, "play non sérialisable");
                 return;
@@ -1708,7 +1718,7 @@ impl AppEffects {
         };
         let showable = windows::overlay_should_show(&config);
         let presentation = state.present_play(&self.guild_id, &payload.job_id, value, showable);
-        publish_screen_owner(app);
+        publish_guilds_change(app);
         match presentation {
             PlayPresentation::Queued => {
                 tracing::info!(

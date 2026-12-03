@@ -1185,9 +1185,37 @@ fn adopt_current_job(play: PlayPayload, remaining_ms: u64) -> PlayPayload {
         }
         let base = media.start_offset_sec.unwrap_or(0);
         media.start_offset_sec = Some(base.saturating_add(elapsed_sec));
+        // A progressive media starts at the base of its window, whatever the
+        // offsets say: it resumes in the window of the current position.
+        if let Some(base_cs) = media.progressive_start_cs {
+            let start_cs = base_cs.saturating_add(elapsed_cs);
+            if start_cs != base_cs {
+                if let Some(url) = window_url(&media.url, start_cs) {
+                    media.url = url;
+                    media.progressive_start_cs = Some(start_cs);
+                }
+            }
+        }
     }
     play.duration_sec = remaining_sec;
     play
+}
+
+/// `url` asking for the window that starts at `start_cs` (not a signed
+/// parameter); `None` when the URL cannot be read.
+fn window_url(url: &str, start_cs: u64) -> Option<String> {
+    let mut parsed = Url::parse(url).ok()?;
+    let kept: Vec<(String, String)> = parsed
+        .query_pairs()
+        .filter(|(name, _)| name != "startCs")
+        .map(|(name, value)| (name.into_owned(), value.into_owned()))
+        .collect();
+    parsed
+        .query_pairs_mut()
+        .clear()
+        .extend_pairs(kept)
+        .append_pair("startCs", &start_cs.to_string());
+    Some(parsed.into())
 }
 
 /// Guild identity fields refreshed by a `welcome`.
@@ -2891,6 +2919,57 @@ mod tests {
         let media = adopted.media.expect("média conservé");
         assert_eq!(media.start_offset_sec, None);
         assert_eq!(media.start_offset_cs, None);
+    }
+
+    #[test]
+    fn adopt_current_job_moves_the_window_of_a_progressive_media() {
+        // (window base, its URL) -> the URL of the window 6 s later. `startCs`
+        // is not signed: the overlay may rewrite it, and nothing else.
+        for (base_cs, url, expected_cs, expected_url) in [
+            (
+                0,
+                "http://127.0.0.1/overlay/media/a?token=t%2Bx&exp=9",
+                600,
+                "http://127.0.0.1/overlay/media/a?token=t%2Bx&exp=9&startCs=600",
+            ),
+            (
+                250,
+                "http://127.0.0.1/overlay/media/a?startCs=250&token=t%2Bx",
+                850,
+                "http://127.0.0.1/overlay/media/a?token=t%2Bx&startCs=850",
+            ),
+        ] {
+            let mut play = play_payload();
+            if let Some(media) = play.media.as_mut() {
+                media.url = url.to_owned();
+                media.progressive_start_cs = Some(base_cs);
+            }
+            let media = adopt_current_job(play, 4_000).media.expect("media kept");
+            assert_eq!(media.progressive_start_cs, Some(expected_cs));
+            assert_eq!(media.url, expected_url);
+        }
+    }
+
+    #[test]
+    fn adopt_current_job_keeps_an_unmoved_or_unreadable_window() {
+        // Nothing elapsed: the window is already the right one.
+        let mut play = play_payload();
+        if let Some(media) = play.media.as_mut() {
+            media.url = "http://127.0.0.1/overlay/media/a?token=t".to_owned();
+            media.progressive_start_cs = Some(0);
+        }
+        let media = adopt_current_job(play.clone(), 10_000)
+            .media
+            .expect("media kept");
+        assert_eq!(media.progressive_start_cs, Some(0));
+        assert_eq!(media.url, "http://127.0.0.1/overlay/media/a?token=t");
+        // An URL that cannot carry the position keeps the base it really has.
+        if let Some(media) = play.media.as_mut() {
+            media.url = "not a url".to_owned();
+        }
+        let media = adopt_current_job(play, 4_000).media.expect("media kept");
+        assert_eq!(media.progressive_start_cs, Some(0));
+        assert_eq!(media.url, "not a url");
     }
 
     #[test]

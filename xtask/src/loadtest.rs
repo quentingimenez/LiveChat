@@ -195,7 +195,8 @@ pub(crate) async fn run(options: &Options) -> Result<u8, LoadtestError> {
     );
     let mut guard = ServerGuard {
         child: Some(
-            spawn_server(&options.server_bin, port, &database_url, &media_dir)
+            server_command(&options.server_bin, port, &database_url, &media_dir)
+                .spawn()
                 .map_err(LoadtestError::Spawn)?,
         ),
     };
@@ -1484,18 +1485,15 @@ fn heartbeat_envelope(index: usize, seq: u32, client_id: &str, guild_id: &str) -
     })
 }
 
-/// Spawns the server binary with the load-test environment.
+/// The server process with the load-test environment.
 ///
 /// `NODE_ENV=development` is required: the loopback `/ingest` calls are
 /// exempt from the rate limiter only in development mode.
-fn spawn_server(
-    server_bin: &Path,
-    port: u16,
-    database_url: &str,
-    media_dir: &Path,
-) -> io::Result<Child> {
-    Command::new(server_bin)
+fn server_command(server_bin: &Path, port: u16, database_url: &str, media_dir: &Path) -> Command {
+    let mut command = Command::new(server_bin);
+    command
         .env("PORT", port.to_string())
+        .env("LISTEN_ADDRESS", "127.0.0.1")
         .env("API_URL", format!("http://127.0.0.1:{port}"))
         .env("DATABASE_URL", database_url)
         .env("MEDIA_STORAGE_DIR", media_dir)
@@ -1503,8 +1501,8 @@ fn spawn_server(
         .env("NODE_ENV", "development")
         .env("RUST_LOG", "warn")
         .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .spawn()
+        .stderr(Stdio::inherit());
+    command
 }
 
 /// Counts the entries of a directory — the `/proc/<pid>/fd` directory on
@@ -2129,6 +2127,30 @@ mod tests {
             LoadtestError::ServerBinaryMissing(path) => assert_eq!(path, missing),
             other => panic!("expected ServerBinaryMissing, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn the_server_under_load_listens_on_this_machine_only() {
+        let command = server_command(
+            Path::new("lc-server"),
+            4242,
+            "file:./load.sqlite",
+            Path::new("media"),
+        );
+        let value = |name: &str| {
+            command
+                .get_envs()
+                .find(|(key, _)| *key == name)
+                .and_then(|(_, value)| value)
+                .and_then(|value| value.to_str())
+                .map(str::to_owned)
+        };
+        assert_eq!(value("LISTEN_ADDRESS").as_deref(), Some("127.0.0.1"));
+        assert_eq!(value("PORT").as_deref(), Some("4242"));
+        assert_eq!(value("API_URL").as_deref(), Some("http://127.0.0.1:4242"));
+        assert_eq!(value("DATABASE_URL").as_deref(), Some("file:./load.sqlite"));
+        assert_eq!(value("MEDIA_STORAGE_DIR").as_deref(), Some("media"));
+        assert_eq!(value("NODE_ENV").as_deref(), Some("development"));
     }
 
     #[test]

@@ -306,7 +306,7 @@ test('the member role select sits on the identity line and stays compact', () =>
   // Without an explicit row the role cell (4th in the DOM order but 4th in the
   // grid) pushes the card values onto a second desktop row.
   for (const cell of [
-    '.line.is-member .avatar',
+    '.line.is-member .presence-avatar',
     '.line.is-member .member-cell',
     '.line.is-member .line-meta .seen',
     selector,

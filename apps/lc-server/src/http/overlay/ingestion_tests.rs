@@ -2180,6 +2180,28 @@ async fn two_streams_ending_together_give_up_one_card() {
     assert!(left.is_some() != right.is_some());
 }
 
+/// Takes the only connection of the database at the first moment `reached` holds
+/// between two queries. As long as it is kept, no ingestion goes past its next
+/// query.
+async fn hold_database(
+    harness: &Harness,
+    reached: impl AsyncFn() -> bool,
+) -> sqlx::pool::PoolConnection<sqlx::Sqlite> {
+    let pool = harness.db.pool();
+    assert_eq!(pool.options().get_max_connections(), 1);
+    let deadline = Instant::now() + StdDuration::from_secs(10);
+    loop {
+        // Each turn lets one query through: the connection goes to the first
+        // who asked for it.
+        let held = pool.acquire().await.unwrap();
+        tokio::time::sleep(StdDuration::from_millis(20)).await;
+        if reached().await {
+            return held;
+        }
+        assert!(Instant::now() < deadline, "the moment never comes");
+    }
+}
+
 /// Row left by an earlier failed ingestion of `url`.
 async fn insert_failed_asset(harness: &Harness, url: &str) -> MediaAsset {
     let source = lc_media::source::MediaSource::from_raw(url).unwrap();
@@ -2256,18 +2278,15 @@ async fn a_joined_card_survives_the_failed_add_of_the_stream_owner() {
     .await
     .unwrap();
 
-    let ingestion_id = add_board_link(&harness, TOKEN, url).await;
-    // The owner still has its card to write: the other guild joins here.
-    let deadline = Instant::now() + StdDuration::from_secs(10);
-    while !harness.state.progressive.is_active(&asset.id).await {
-        assert!(Instant::now() < deadline, "the stream does not start");
-        tokio::task::yield_now().await;
-    }
-    let registered = harness
-        .state
-        .progressive
-        .register_waiter(&asset.id, &other_guild(), waiting(&joined))
-        .await;
+    let streams = &harness.state.progressive;
+    let join = async {
+        // The owner still has its card to write: the other guild joins here.
+        let _held = hold_database(&harness, async || streams.is_active(&asset.id).await).await;
+        streams
+            .register_waiter(&asset.id, &other_guild(), waiting(&joined))
+            .await
+    };
+    let (ingestion_id, registered) = tokio::join!(add_board_link(&harness, TOKEN, url), join);
     assert!(registered);
     let entry = wait_ingestion(&harness.state, client.id.as_uuid(), &ingestion_id).await;
     assert_eq!(entry.status, IngestionStatus::Failed, "{entry:?}");
@@ -2462,13 +2481,11 @@ async fn add_link_to_an_ending_stream(
     asset_id: &MediaAssetId,
     url: &str,
 ) -> String {
+    let streams = &harness.state.progressive;
     let end = async {
-        let deadline = Instant::now() + StdDuration::from_secs(10);
-        while harness.state.progressive.waiters(asset_id).await.len() < 2 {
-            assert!(Instant::now() < deadline, "the add does not join");
-            tokio::task::yield_now().await;
-        }
-        let waiters = harness.state.progressive.finish_waiters(asset_id).await;
+        let joined = async || streams.waiters(asset_id).await.len() == 2;
+        let _held = hold_database(harness, joined).await;
+        let waiters = streams.finish_waiters(asset_id).await;
         assert!(waiters.contains(&(other_guild(), None)), "{waiters:?}");
     };
     let (ingestion_id, ()) = tokio::join!(add_board_link(harness, OTHER_TOKEN, url), end);

@@ -349,6 +349,35 @@ async fn insert_item_by(
     item
 }
 
+/// Membre `Member` de la guilde des fixtures, auteur des médias de board.
+async fn attach_member(db: &Db, display_name: &str) -> lc_domain::GuildMemberId {
+    let member = lc_domain::GuildMember {
+        id: GuildMemberId::new_v4(),
+        guild_id: guild(),
+        display_name: display_name.to_owned(),
+        avatar: None,
+        role: lc_domain::GuildRole::Member,
+        created_at: fixed_now(),
+        removed_at: None,
+        discord_user_id: Some("4242".to_owned()),
+        profile_custom: false,
+        discord_synced_at: None,
+    };
+    db.guild_members()
+        .create(&member)
+        .await
+        .expect("insertion membre");
+    member.id
+}
+
+/// Rattache `client` à `member` : les médias du client lui appartiennent.
+async fn link_member(db: &Db, client: &OverlayClient, member: GuildMemberId) {
+    db.overlay_clients()
+        .set_member(client.id, member)
+        .await
+        .expect("lien membre");
+}
+
 /// URL média signée (format protocole v2).
 fn signed_uri(asset: &MediaAsset, client: &OverlayClient, exp: u64) -> String {
     let signature = crate::media_url::sign(
@@ -2151,6 +2180,8 @@ async fn media_board_patch_and_delete_semantics() {
         .create(&other)
         .await
         .expect("client autre guilde");
+    let member = attach_member(&db, "Alice").await;
+    link_member(&db, &client, member).await;
 
     let asset = insert_asset(
         &db,
@@ -2171,6 +2202,10 @@ async fn media_board_patch_and_delete_semantics() {
         fixed_now(),
     )
     .await;
+    db.media_board()
+        .set_creator_member(item.id, member)
+        .await
+        .expect("auteur membre");
 
     let uri = format!("/overlay/media-board/items/{}", item.id.to_canonical());
 
@@ -2711,6 +2746,8 @@ async fn display_duration_fixture(
         Some("Alice"),
     );
     db.overlay_clients().create(&client).await.expect("client");
+    let member = attach_member(&db, "Alice").await;
+    link_member(&db, &client, member).await;
     let (name, mime) = match kind {
         MediaKind::Image => ("photo.png", "image/png"),
         _ => ("clip.mp4", "video/mp4"),
@@ -2726,6 +2763,10 @@ async fn display_duration_fixture(
     )
     .await;
     let item = insert_item(&db, &guild(), &asset, Some("Titre"), None, fixed_now()).await;
+    db.media_board()
+        .set_creator_member(item.id, member)
+        .await
+        .expect("auteur membre");
     let uri = format!("/overlay/media-board/items/{}", item.id.to_canonical());
     (app, db, uri)
 }
@@ -3053,6 +3094,8 @@ async fn exact_duration_fixture(dir: &Path) -> (Router, Db, String) {
         Some("Alice"),
     );
     db.overlay_clients().create(&client).await.expect("client");
+    let member = attach_member(&db, "Alice").await;
+    link_member(&db, &client, member).await;
     let asset = insert_asset(
         &db,
         dir,
@@ -3068,6 +3111,10 @@ async fn exact_duration_fixture(dir: &Path) -> (Router, Db, String) {
         .await
         .expect("durée exacte");
     let item = insert_item(&db, &guild(), &asset, Some("Titre"), None, fixed_now()).await;
+    db.media_board()
+        .set_creator_member(item.id, member)
+        .await
+        .expect("auteur membre");
     let uri = format!("/overlay/media-board/items/{}", item.id.to_canonical());
     (app, db, uri)
 }

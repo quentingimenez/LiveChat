@@ -90,6 +90,37 @@ pub(super) async fn member_token(harness: &Harness, role: GuildRole, name: &str)
     token(&harness.join(&harness.server_invite(role).await, name).await)
 }
 
+/// Jeton d'un membre appairé et identifiant du membre rattaché (son rôle est
+/// relu en base par les contrôles de droits).
+pub(super) async fn member_session(
+    harness: &Harness,
+    role: GuildRole,
+    name: &str,
+) -> (String, lc_domain::GuildMemberId) {
+    let token = member_token(harness, role, name).await;
+    let (status, body) = harness
+        .call(Method::GET, "/overlay/guild", Some(&token), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let id = body["member"]["id"].as_str().unwrap().parse().unwrap();
+    (token, id)
+}
+
+/// Enregistre `member` comme auteur du média de `item` (droit « modifier ses
+/// propres médias »).
+pub(super) async fn own(
+    harness: &Harness,
+    item: &MediaBoardItem,
+    member: lc_domain::GuildMemberId,
+) {
+    harness
+        .db
+        .media_board()
+        .set_creator_member(item.id, member)
+        .await
+        .unwrap();
+}
+
 /// Polls the caller's ingestion list until `ingestion_id` is finished.
 async fn finished_ingestion(harness: &Harness, token: &str, ingestion_id: &str) -> Value {
     let deadline = Instant::now() + StdDuration::from_secs(30);
@@ -270,13 +301,19 @@ async fn replacing_needs_the_right_to_edit_the_item_and_copying_the_right_to_add
 #[tokio::test]
 async fn a_recipe_that_does_not_fit_the_media_is_refused() {
     let harness = Harness::new().await;
-    let member = member_token(&harness, GuildRole::Member, "Bob").await;
+    let (member, author) = member_session(&harness, GuildRole::Member, "Bob").await;
     let video = asset(&harness, "a.mp4", MediaKind::Video, "video/mp4").await;
-    let video_item = item(&harness, &video).await.id.to_canonical();
+    let video_entry = item(&harness, &video).await;
+    own(&harness, &video_entry, author).await;
+    let video_item = video_entry.id.to_canonical();
     let audio = asset(&harness, "a.mp3", MediaKind::Audio, "audio/mpeg").await;
-    let audio_item = item(&harness, &audio).await.id.to_canonical();
+    let audio_entry = item(&harness, &audio).await;
+    own(&harness, &audio_entry, author).await;
+    let audio_item = audio_entry.id.to_canonical();
     let image = asset(&harness, "a.png", MediaKind::Image, "image/png").await;
-    let image_item = item(&harness, &image).await.id.to_canonical();
+    let image_entry = item(&harness, &image).await;
+    own(&harness, &image_entry, author).await;
+    let image_item = image_entry.id.to_canonical();
 
     for (item_id, body, message) in [
         (
@@ -338,10 +375,11 @@ async fn a_media_missing_from_the_disk_is_reported_at_once() {
 #[tokio::test]
 async fn a_failed_edit_is_reported_through_the_ingestion() {
     let harness = Harness::new().await;
-    let member = member_token(&harness, GuildRole::Member, "Bob").await;
+    let (member, author) = member_session(&harness, GuildRole::Member, "Bob").await;
     // Ten bytes are not a video: ffprobe (or its absence) fails the edit.
     let video = asset(&harness, "fake.mp4", MediaKind::Video, "video/mp4").await;
     let entry = item(&harness, &video).await;
+    own(&harness, &entry, author).await;
     let (status, response) = edit(
         &harness,
         &member,

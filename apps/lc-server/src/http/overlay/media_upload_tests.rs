@@ -13,8 +13,9 @@ use futures_util::stream;
 use lc_db::{Db, DbConfig};
 use lc_domain::rights::{Action, RightsRole, RightsTable, Surface};
 use lc_domain::{
-    FixedClock, GuildId, MediaAsset, MediaAssetId, MediaBoardItem, MediaBoardItemId, MediaKind,
-    MediaStatus, OverlayClient, OverlayClientId, OverlaySessionMode,
+    FixedClock, GuildId, GuildMember, GuildMemberId, GuildRole, MediaAsset, MediaAssetId,
+    MediaBoardItem, MediaBoardItemId, MediaKind, MediaStatus, OverlayClient, OverlayClientId,
+    OverlaySessionMode,
 };
 use lc_protocol::{BoardChange, MediaIngestionPayload, ServerMessage};
 use serde_json::{json, Value};
@@ -277,6 +278,28 @@ async fn insert_client_for_guild(
     };
     db.overlay_clients().create(&client).await.unwrap();
     client
+}
+
+/// Rattache `client` à un membre : les médias qu'il dépose lui appartiennent.
+pub(super) async fn attach_member(db: &Db, client: &OverlayClient) -> GuildMemberId {
+    let member = GuildMember {
+        id: GuildMemberId::new_v4(),
+        guild_id: guild(),
+        display_name: "Alice".to_owned(),
+        avatar: None,
+        role: GuildRole::Member,
+        created_at: fixed_now(),
+        removed_at: None,
+        discord_user_id: None,
+        profile_custom: false,
+        discord_synced_at: None,
+    };
+    db.guild_members().create(&member).await.unwrap();
+    db.overlay_clients()
+        .set_member(client.id, member.id)
+        .await
+        .unwrap();
+    member.id
 }
 
 pub(super) fn create_request(token: &str, description: &Value) -> Request<Body> {
@@ -1024,8 +1047,13 @@ async fn replacing_an_imported_link_keeps_its_source_url() {
     let dir = TempDir::new().unwrap();
     let (app, db, state, _hub) = harness(&dir.path().join("media"), 4).await;
     let client = insert_client(&db, OverlaySessionMode::Normal, TOKEN).await;
+    let author = attach_member(&db, &client).await;
     let source_url = "https://example.test/photo.png";
     let (original, item) = insert_imported_item(&db, &state, source_url).await;
+    db.media_board()
+        .set_creator_member(item.id, author)
+        .await
+        .unwrap();
 
     let (_, body) = send_json(&app, items_request(TOKEN)).await;
     assert_eq!(body["items"][0]["media"]["edited"], false);
@@ -1064,6 +1092,7 @@ async fn upload_with_replace_item_id_replaces_the_media_of_the_item() {
     let dir = TempDir::new().unwrap();
     let (app, db, state, hub) = harness(&dir.path().join("media"), 4).await;
     let client = insert_client(&db, OverlaySessionMode::Normal, TOKEN).await;
+    attach_member(&db, &client).await;
 
     let first = upload_and_wait(
         &app,
@@ -1169,6 +1198,7 @@ async fn replacement_upload_is_refused_for_another_kind_or_a_media_already_on_th
     let dir = TempDir::new().unwrap();
     let (app, db, state, hub) = harness(&dir.path().join("media"), 4).await;
     let client = insert_client(&db, OverlaySessionMode::Normal, TOKEN).await;
+    let author = attach_member(&db, &client).await;
 
     let first = upload_and_wait(
         &app,
@@ -1243,6 +1273,10 @@ async fn replacement_upload_is_refused_for_another_kind_or_a_media_already_on_th
         start_offset_cs: None,
     };
     db.media_board().create(&video_item).await.unwrap();
+    db.media_board()
+        .set_creator_member(video_item.id, author)
+        .await
+        .unwrap();
     let description = json!({"filename": "c.png", "replaceItemId": video_item.id.to_canonical()});
     let mut third = other_png();
     third.extend_from_slice(b"third");

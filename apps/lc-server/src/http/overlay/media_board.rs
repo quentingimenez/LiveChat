@@ -1771,26 +1771,15 @@ pub(super) async fn ensure_board_visible_for(
     }
 }
 
-/// `true` si le client peut modifier ou supprimer un média dont l'auteur est
-/// `creator_member_id`.
-///
-/// Un admin modifie tout ; un membre modifie ses propres médias. Un média sans
-/// auteur enregistré (antérieur aux rôles, ou ajouté depuis Discord) reste
-/// modifiable par tout membre, comme avant ; il en va de même pour un overlay
-/// sans membre rattaché.
-fn can_edit(state: &AppState, auth: &AuthedOverlayClient, creator_member_id: Option<&str>) -> bool {
-    let rights = state.rights.snapshot();
-    let role = auth.role().into();
-    if rights.allowed(Surface::Overlay, Action::EditAnyMedia, role) {
-        return true;
-    }
-    if !rights.allowed(Surface::Overlay, Action::EditOwnMedia, role) {
-        return false;
-    }
-    match (auth.member_id(), creator_member_id) {
-        (Some(member_id), Some(creator)) => member_id.to_canonical() == creator,
-        _ => true,
-    }
+/// Garde de modification d'un média existant (`403 forbidden` sinon).
+pub(super) async fn ensure_can_edit(
+    state: &AppState,
+    auth: &AuthedOverlayClient,
+    item_id: MediaBoardItemId,
+) -> Result<(), Response> {
+    let db = db(state)?;
+    let actor = ActorInfo::from_auth(state, auth);
+    ensure_actor_can_edit(db, &actor, item_id).await
 }
 
 /// Item of the caller's guild, or `404 item_not_found`.
@@ -1827,24 +1816,6 @@ pub(crate) async fn ensure_actor_can_edit(
         }
     };
     if actor.can_edit_item(creator.as_deref()) {
-        Ok(())
-    } else {
-        Err(error(StatusCode::FORBIDDEN, "forbidden"))
-    }
-}
-
-/// Garde de modification d'un média existant (`403 forbidden` sinon).
-pub(super) async fn ensure_can_edit(
-    state: &AppState,
-    auth: &AuthedOverlayClient,
-    item_id: MediaBoardItemId,
-) -> Result<(), Response> {
-    let db = db(state)?;
-    let creator = match db.media_board().creator_member(item_id).await {
-        Ok(creator) => creator.map(lc_domain::GuildMemberId::to_canonical),
-        Err(db_error) => return Err(db_failure("overlay_media_board.item_author", &db_error)),
-    };
-    if can_edit(state, auth, creator.as_deref()) {
         Ok(())
     } else {
         Err(error(StatusCode::FORBIDDEN, "forbidden"))
@@ -2630,6 +2601,7 @@ mod tests {
         Arc, Mutex, OnceLock,
     };
 
+    use lc_domain::rights::{Action, RightsRole, RightsTable, Surface};
     use lc_domain::{
         FixedClock, Guild, GuildId, GuildMember, GuildMemberId, GuildRole, MediaAsset,
         MediaAssetId, MediaBoardItem, MediaBoardItemId, MediaKind, MediaStatus, OverlayClient,
@@ -2719,8 +2691,8 @@ mod tests {
 
     use super::super::auth::{hash_token, AuthedOverlayClient};
     use super::{
-        coerce_flag, decode_cursor, encode_cursor, get_item_payload, list_items_payload,
-        normalize_limit, ItemTitle, ListQuery,
+        coerce_flag, decode_cursor, delete_item_payload, encode_cursor, get_item_payload,
+        list_items_payload, normalize_limit, update_item_payload, ItemTitle, ListQuery,
     };
     use axum::http::StatusCode;
 
@@ -3705,6 +3677,193 @@ mod tests {
         assert_eq!(alpha["thumbnail"]["width"], json!(cover.width));
         assert_eq!(body["items"][1]["favorite"], json!(false));
         assert!(body["items"][1]["thumbnail"].is_null());
+    }
+
+    /// Applique une matrice de droits connue au serveur de test.
+    fn grant_rights(state: &AppState, cells: &[(Action, RightsRole, bool)]) {
+        let mut table = RightsTable::new();
+        for (action, role, allowed) in cells {
+            table.set_override(Surface::Overlay, *action, *role, *allowed);
+        }
+        state.rights.replace(table);
+    }
+
+    /// Le propriétaire d'un média le modifie même quand « Modifier tous les
+    /// médias » est refusé : « modifier ses propres médias » le couvre.
+    #[tokio::test]
+    async fn the_creator_can_edit_its_own_media() {
+        let dir = TempDir::new().expect("tempdir");
+        let (state, db, client, ids) = seeded_board(dir.path()).await;
+        let alice = member(Some("4242"));
+        db.media_board()
+            .set_creator_member(ids[0], alice.id)
+            .await
+            .expect("auteur");
+        grant_rights(&state, &[(Action::EditAnyMedia, RightsRole::Member, false)]);
+
+        let body = list(
+            &state,
+            &client,
+            Some(alice.clone()),
+            query(None, None, None),
+        )
+        .await;
+        let alpha = body["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .find(|item| item["title"] == json!("100% Alpha"))
+            .expect("alpha");
+        assert_eq!(alpha["canEdit"], json!(true), "{alpha}");
+
+        let actor = ActorInfo::from_auth(&state, &auth(&client, Some(alice)));
+        let payload = update_item_payload(
+            &state,
+            &actor,
+            &ids[0].to_canonical(),
+            json!({ "title": "Mon média" }),
+        )
+        .await
+        .expect("le propriétaire modifie son média");
+        assert_eq!(payload["item"]["title"], json!("Mon média"), "{payload}");
+    }
+
+    /// Un média sans auteur n'appartient à personne : « modifier ses propres
+    /// médias » ne doit pas l'ouvrir à tous les membres.
+    #[tokio::test]
+    async fn a_media_without_a_creator_is_not_editable_under_own_media() {
+        let dir = TempDir::new().expect("tempdir");
+        let (state, db, client, ids) = seeded_board(dir.path()).await;
+        let alice = member(Some("4242"));
+        grant_rights(&state, &[(Action::EditAnyMedia, RightsRole::Member, false)]);
+
+        let body = list(
+            &state,
+            &client,
+            Some(alice.clone()),
+            query(None, None, None),
+        )
+        .await;
+        let alpha = body["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .find(|item| item["title"] == json!("100% Alpha"))
+            .expect("alpha");
+        assert_eq!(alpha["canEdit"], json!(false), "{alpha}");
+
+        let actor = ActorInfo::from_auth(&state, &auth(&client, Some(alice)));
+        let refused = update_item_payload(
+            &state,
+            &actor,
+            &ids[0].to_canonical(),
+            json!({ "title": "Tentative" }),
+        )
+        .await
+        .expect_err("PATCH refusé");
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        let refused = delete_item_payload(&state, &actor, &ids[0].to_canonical())
+            .await
+            .expect_err("DELETE refusé");
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        assert!(
+            db.media_board()
+                .get(ids[0])
+                .await
+                .expect("lecture du média")
+                .is_some(),
+            "le média est conservé"
+        );
+    }
+
+    /// Le média d'un autre membre reste protégé sans « modifier tous les
+    /// médias », même quand on peut modifier les siens.
+    #[tokio::test]
+    async fn another_members_media_is_not_editable_under_own_media() {
+        let dir = TempDir::new().expect("tempdir");
+        let (state, db, client, ids) = seeded_board(dir.path()).await;
+        let alice = member(Some("4242"));
+        let bob = member(Some("4343"));
+        db.media_board()
+            .set_creator_member(ids[1], bob.id)
+            .await
+            .expect("auteur");
+        grant_rights(&state, &[(Action::EditAnyMedia, RightsRole::Member, false)]);
+
+        let actor = ActorInfo::from_auth(&state, &auth(&client, Some(alice.clone())));
+        let refused = update_item_payload(
+            &state,
+            &actor,
+            &ids[1].to_canonical(),
+            json!({ "title": "Tentative" }),
+        )
+        .await
+        .expect_err("PATCH refusé");
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        let refused = delete_item_payload(&state, &actor, &ids[1].to_canonical())
+            .await
+            .expect_err("DELETE refusé");
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+
+        let body = list(&state, &client, Some(alice), query(None, None, None)).await;
+        let beta = body["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .find(|item| item["title"] == json!("Beta"))
+            .expect("beta");
+        assert_eq!(beta["canEdit"], json!(false), "{beta}");
+    }
+
+    /// « Modifier tous les médias » accordé aux membres couvre le média d'un
+    /// autre membre, y compris la suppression.
+    #[tokio::test]
+    async fn edit_any_media_allows_moderating_someone_elses_media() {
+        let dir = TempDir::new().expect("tempdir");
+        let (state, db, client, ids) = seeded_board(dir.path()).await;
+        let alice = member(Some("4242"));
+        let bob = member(Some("4343"));
+        db.media_board()
+            .set_creator_member(ids[1], bob.id)
+            .await
+            .expect("auteur");
+        grant_rights(&state, &[(Action::EditAnyMedia, RightsRole::Member, true)]);
+
+        let actor = ActorInfo::from_auth(&state, &auth(&client, Some(alice)));
+        let payload = delete_item_payload(&state, &actor, &ids[1].to_canonical())
+            .await
+            .expect("modération autorisée");
+        assert_eq!(payload["deleted"], json!(true), "{payload}");
+        assert!(db
+            .media_board()
+            .get(ids[1])
+            .await
+            .expect("lecture")
+            .is_none());
+    }
+
+    /// Un overlay sans membre rattaché n'a pas de médias « à lui » : sans
+    /// « modifier tous les médias », il ne peut modifier aucun média.
+    #[tokio::test]
+    async fn an_overlay_without_a_member_cannot_edit_under_own_media() {
+        let dir = TempDir::new().expect("tempdir");
+        let (state, _db, client, ids) = seeded_board(dir.path()).await;
+        grant_rights(&state, &[(Action::EditAnyMedia, RightsRole::Member, false)]);
+
+        let body = list(&state, &client, None, query(None, None, None)).await;
+        let alpha = body["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .find(|item| item["title"] == json!("100% Alpha"))
+            .expect("alpha");
+        assert_eq!(alpha["canEdit"], json!(false), "{alpha}");
+
+        let actor = ActorInfo::from_auth(&state, &auth(&client, None));
+        let refused = delete_item_payload(&state, &actor, &ids[0].to_canonical())
+            .await
+            .expect_err("DELETE refusé");
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
     }
 
     /// Insert 200 assets/items en une seule écriture groupée : le montage ne

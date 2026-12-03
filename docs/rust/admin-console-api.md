@@ -201,6 +201,18 @@ dans `AppState`) remplace les appels directs à `GuildRole::can` côté serveur
 `POST /ingest` qui relit à chaque envoi le rôle du membre auteur du client
 d'ingestion (membre exclu ou action refusée : `403 forbidden_role`).
 
+Les mutations de lecture passent aussi par la matrice : `stop.request` exige
+`stopPlayback` ; `media.trigger`, `pause.request` et `seek.request` exigent
+`triggerPlayback` (pas de permission de pause/seek propre). Le rôle du client
+est relu en base à chaque contrôle ; un refus répond un ack `forbidden` et ne
+diffuse rien (`docs/rust/server-ws.md`).
+
+`editOwnMedia` n'autorise que le média dont le membre est l'auteur enregistré
+(`media_board_items.created_by_member_id`, posé à la création d'un item et à la
+fin d'un envoi). Un média sans auteur connu (import historique) ou un client
+sans membre n'est donc modifiable que par `editAnyMedia` ou un opérateur : plus
+de repli permissif.
+
 ## 6. Messages WebSocket ajoutés (protocole overlay)
 
 - client → serveur, `hello` : champ ajouté `platform` (`windows`|`macos`|

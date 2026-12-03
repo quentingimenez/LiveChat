@@ -461,6 +461,9 @@ async fn a_video_is_edited_as_a_copy_then_replaced_with_real_ffmpeg() {
     let (app, db, state, hub) =
         upload::harness_with_real_tools(&dir.path().join("media"), 16).await;
     let client = upload::insert_client(&db, OverlaySessionMode::Normal, upload::TOKEN).await;
+    // Un membre lié dépose et modifie ses propres médias : sans ce lien, le
+    // média n'a pas d'auteur et `editOwnMedia` ne peut pas l'autoriser.
+    upload::attach_member(&db, &client).await;
     let client_id = client.id.as_uuid();
 
     let sample = dir.path().join("sample.mp4");
@@ -667,6 +670,9 @@ async fn an_audio_keeps_its_edited_volume_with_real_ffmpeg() {
     let (app, db, state, hub) =
         upload::harness_with_real_tools(&dir.path().join("media"), 16).await;
     let client = upload::insert_client(&db, OverlaySessionMode::Normal, upload::TOKEN).await;
+    // Même lien que pour la vidéo : le média a un auteur, donc son déposant
+    // peut le modifier avec `editOwnMedia`.
+    upload::attach_member(&db, &client).await;
     let client_id = client.id.as_uuid();
 
     let sample = dir.path().join("sample.mp3");

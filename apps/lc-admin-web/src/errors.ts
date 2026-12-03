@@ -44,15 +44,17 @@ export function describeError(error: unknown): string {
     if (error.status === 404 || error.status === 405) {
       return 'Indisponible sur ce serveur.';
     }
+    // A specific server code (invalid_secret, …) is more useful than the
+    // generic per-status message; only unknown codes fall back to it.
+    const known = CODE_MESSAGES[error.code];
+    if (known) {
+      return known;
+    }
     if (error.status === 401) {
       return CODE_MESSAGES.unauthorized;
     }
     if (error.status === 503) {
       return CODE_MESSAGES.admin_ui_disabled;
-    }
-    const known = CODE_MESSAGES[error.code];
-    if (known) {
-      return known;
     }
     if (error.status === 403) {
       return CODE_MESSAGES.forbidden;

@@ -28,7 +28,7 @@ use lc_domain::{
 use reqwest::Client;
 use serde_json::{json, Value};
 use time::UtcDateTime;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
 use tokio::time::{sleep, Instant};
@@ -115,7 +115,7 @@ async fn seed_database(db_path: &Path) {
 }
 
 /// Spawns the server binary. The environment mirrors the task-7 load harness
-/// (`xtask/src/loadtest.rs::spawn_server`) exactly; in particular
+/// (`xtask/src/loadtest.rs::server_command`) exactly; in particular
 /// `NODE_ENV=development` is required because the loopback `/ingest` calls are
 /// exempt from the rate limiter only in development mode.
 ///
@@ -130,6 +130,7 @@ fn spawn_server(
 ) -> io::Result<Child> {
     Command::new(server_bin)
         .env("PORT", port.to_string())
+        .env("LISTEN_ADDRESS", "127.0.0.1")
         .env("API_URL", format!("http://127.0.0.1:{port}"))
         .env("DATABASE_URL", database_url)
         .env("MEDIA_STORAGE_DIR", media_dir)
@@ -240,6 +241,22 @@ async fn post_confirmed_ingests(base_url: String, confirmed: mpsc::UnboundedSend
     }
 }
 
+/// The server under test must only answer on `127.0.0.1`: a server that
+/// listens on every interface makes Windows Firewall ask for a permission in
+/// each new build folder. `127.0.0.2` is another local address of the same
+/// machine (on Linux and Windows), which only an all-interfaces listener
+/// answers.
+async fn assert_listens_on_loopback_only(port: u16) {
+    assert!(
+        TcpStream::connect(("127.0.0.1", port)).await.is_ok(),
+        "the server must answer on 127.0.0.1"
+    );
+    assert!(
+        TcpStream::connect(("127.0.0.2", port)).await.is_err(),
+        "the server must not listen on every interface"
+    );
+}
+
 /// Kill the real `lc-server` mid-stream and prove it recovers: every
 /// confirmed ingest job must still be readable from the same database file
 /// after a restart on the same port.
@@ -261,6 +278,7 @@ async fn kill_and_restart_preserves_confirmed_ingest_jobs() {
     };
     guard.child = Some(spawn_server(&server_bin, port, &database_url, media_dir.path()).unwrap());
     wait_healthy(port, &mut guard).await;
+    assert_listens_on_loopback_only(port).await;
 
     let (confirmed_tx, mut confirmed_rx) = mpsc::unbounded_channel();
     guard.poster = Some(tokio::spawn(post_confirmed_ingests(

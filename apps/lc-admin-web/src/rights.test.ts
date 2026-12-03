@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import type { RightsResponse } from './api/types';
 import {
   changedCells,
   changedCellKeys,
@@ -10,6 +11,7 @@ import {
   rightsDirty,
   rightsPayload,
   setRightAllowed,
+  SURFACE_INTROS,
 } from './rights';
 import { rightsFixture } from './test-fixtures';
 
@@ -64,6 +66,20 @@ describe('rights matrix', () => {
     expect(rightsDirty(rightsFixture, defaults)).toBe(false);
   });
 
+  it('restores the Discord admin switch default along with the cells', () => {
+    const saved: RightsResponse = { ...rightsFixture, discordAdminIsAdmin: false };
+    const draft = setRightAllowed(cloneRights(saved), 'overlay', 'viewQueue', 'guest', true);
+
+    const defaults = resetRightsToDefaults(draft);
+
+    // A missing server_flags row means true (migration 0012, contract § 5):
+    // « Valeurs par défaut » has to restore the switch too, otherwise the
+    // operator can neither see nor save the default again.
+    expect(defaults.discordAdminIsAdmin).toBe(true);
+    expect(rightsDirty(saved, defaults)).toBe(true);
+    expect(rightsPayload(saved, defaults)).toEqual({ cells: [], discordAdminIsAdmin: true });
+  });
+
   it('computes effective permissions for a read-only guest session', () => {
     const memberPermissions = effectivePermissions(rightsFixture, 'member', 'normal', false);
     expect(memberPermissions.find((permission) => permission.action === 'viewQueue')?.granted).toBe(
@@ -87,8 +103,20 @@ describe('rights matrix', () => {
   });
 
   it('derives the documented enforcement column', () => {
-    expect(enforcement('overlay', 'viewQueue').className).toBe('is-ok');
-    expect(enforcement('extension', 'send').label).toBe('À l’appairage seulement');
-    expect(enforcement('extension', 'author').label).toBe('Non vérifié aujourd’hui');
+    expect(enforcement('overlay', 'viewQueue')).toEqual({
+      label: 'Vérifié par le serveur',
+      className: 'is-ok',
+    });
+    expect(enforcement('extension', 'pair').className).toBe('is-ok');
+    // POST /ingest re-reads the author member's role at every send: the console
+    // must not warn that rights are only checked when pairing (contract § 5).
+    expect(enforcement('extension', 'send')).toEqual({
+      label: 'Vérifié à chaque envoi',
+      className: 'is-ok',
+    });
+  });
+
+  it('does not claim extension rights are only checked when pairing', () => {
+    expect(SURFACE_INTROS.extension).not.toMatch(/vérifié qu.à l.appairage/);
   });
 });

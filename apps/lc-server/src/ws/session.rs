@@ -23,9 +23,10 @@ use axum::response::{IntoResponse, Response};
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use lc_db::Db;
+use lc_domain::rights::{Action as RightsAction, Surface};
 use lc_domain::{
-    now_ms, GuildId, JobSource, JobStatus, MediaBoardItemId, MediaKind, OverlayClientId,
-    PlaybackJob, PlaybackJobId,
+    now_ms, GuildId, GuildRole, JobSource, JobStatus, MediaBoardItemId, MediaKind, OverlayClientId,
+    Permission, PlaybackJob, PlaybackJobId,
 };
 use lc_media::probe::seconds_from_cs;
 use lc_playback::{
@@ -953,13 +954,24 @@ async fn handle_client_message(
             );
         }
         ClientMessage::StopRequest(payload) => {
-            if session_mode == SessionMode::InviteReadOnly {
+            if !rights_allow_mutation(
+                state,
+                db,
+                context.client_id,
+                session_mode,
+                Permission::StopPlayback,
+            )
+            .await
+            {
                 send_ack(
                     hub,
                     connection_id,
                     request_id.as_str(),
                     false,
-                    Some(ack_error("read_only", "arrêt refusé en lecture seule")),
+                    Some(ack_error(
+                        "forbidden",
+                        "arrêt refusé : droit « arrêter la lecture » non accordé",
+                    )),
                 );
                 return Ok(());
             }
@@ -1023,13 +1035,24 @@ async fn handle_client_message(
             }
         }
         ClientMessage::PauseRequest(payload) => {
-            if session_mode == SessionMode::InviteReadOnly {
+            if !rights_allow_mutation(
+                state,
+                db,
+                context.client_id,
+                session_mode,
+                Permission::TriggerPlayback,
+            )
+            .await
+            {
                 send_ack(
                     hub,
                     connection_id,
                     request_id.as_str(),
                     false,
-                    Some(ack_error("read_only", "pause refusée en lecture seule")),
+                    Some(ack_error(
+                        "forbidden",
+                        "pause refusée : droit « lancer une lecture » non accordé",
+                    )),
                 );
                 return Ok(());
             }
@@ -1141,13 +1164,24 @@ async fn handle_client_message(
             }
         }
         ClientMessage::SeekRequest(payload) => {
-            if session_mode == SessionMode::InviteReadOnly {
+            if !rights_allow_mutation(
+                state,
+                db,
+                context.client_id,
+                session_mode,
+                Permission::TriggerPlayback,
+            )
+            .await
+            {
                 send_ack(
                     hub,
                     connection_id,
                     request_id.as_str(),
                     false,
-                    Some(ack_error("read_only", "seek refusé en lecture seule")),
+                    Some(ack_error(
+                        "forbidden",
+                        "seek refusé : droit « lancer une lecture » non accordé",
+                    )),
                 );
                 return Ok(());
             }
@@ -1251,13 +1285,24 @@ async fn handle_client_message(
             }
         }
         ClientMessage::MediaTrigger(payload) => {
-            if session_mode == SessionMode::InviteReadOnly {
+            if !rights_allow_mutation(
+                state,
+                db,
+                context.client_id,
+                session_mode,
+                Permission::TriggerPlayback,
+            )
+            .await
+            {
                 send_ack(
                     hub,
                     connection_id,
                     request_id.as_str(),
                     false,
-                    Some(ack_error("read_only", "média refusé en lecture seule")),
+                    Some(ack_error(
+                        "forbidden",
+                        "média refusé : droit « lancer une lecture » non accordé",
+                    )),
                 );
                 return Ok(());
             }
@@ -1698,6 +1743,39 @@ async fn trigger_author(db: &Db, client_id: OverlayClientId) -> (Option<String>,
             (None, None)
         }
     }
+}
+
+/// `true` when the socket's owner may perform `permission` on its guild.
+///
+/// The member row backing the overlay client is read on every check, so a role
+/// changed from the console applies to the next frame without a reconnect. A
+/// device forced to `invite_read_only` is a guest for the matrix, exactly like
+/// the HTTP overlay client role: the attached member's role must not be used.
+/// A database error is logged and treated as a denial.
+async fn rights_allow_mutation(
+    state: &crate::app::AppState,
+    db: &Db,
+    client_id: OverlayClientId,
+    session_mode: SessionMode,
+    permission: Permission,
+) -> bool {
+    let role = if session_mode == SessionMode::InviteReadOnly {
+        GuildRole::Guest
+    } else {
+        match db.guild_members().get_for_overlay_client(client_id).await {
+            Ok(Some(member)) => member.role,
+            Ok(None) => GuildRole::Member,
+            Err(error) => {
+                warn!(error = %error, client = %client_id, "contrôle des droits impossible");
+                return false;
+            }
+        }
+    };
+    state.rights.allowed(
+        Surface::Overlay,
+        RightsAction::from_overlay_permission(permission),
+        role.into(),
+    )
 }
 
 /// Construit un payload `ack` et l'envoie via le canal de la connexion.

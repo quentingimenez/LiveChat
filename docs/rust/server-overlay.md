@@ -350,15 +350,25 @@ suivi en §12.1.
 | `normal` | `200` | `200`/`206` | comportement §7.2 | comportement §7.4 | comportement §7.5 |
 | `invite_read_only` | `200` | `200`/`206` | **`403 read_only_session`** | **`403 read_only_session`** | **`403 read_only_session`** |
 
-La garde `ensure_writable` est évaluée en tête des quatre handlers d'écriture
-(`create_item`, `upload_item`, `update_item`, `delete_item`), **avant** la
-validation de `url`/`title`/`message` et avant tout accès base : une session
-invitée ne reçoit ni `400` de validation, ni `404` d'identifiant, seulement le
-`403 {"error":"read_only_session"}`. Le mode appliqué est celui du jeton
-serveur (`overlay_clients.session_mode`) ; le mode n'étant jamais relu depuis la
+La garde `ensure_writable` est évaluée en tête des handlers d'écriture média
+(`create_item`, `upload_item`, `update_item`, `delete_item`, uploads, import,
+compose, édition, couverture, artwork, `say`), **avant** la validation de
+`url`/`title`/`message` et avant tout accès base : une session invitée ne reçoit
+ni `400` de validation, ni `404` d'identifiant, seulement le
+`403 {"error":"read_only_session"}`. Le mode appliqué est celui du jeton serveur
+(`overlay_clients.session_mode`) ; le mode n'étant jamais relu depuis la
 requête, aucun en-tête/corps ne peut élever une session invitée en session
 normale. Le flux média signé (§7.3) applique la même règle de visibilité à
 partir du rôle du client signé.
+
+Les **autres** routes overlay (queue, administration des membres et invitations,
+réglages, purge) ne sont pas couvertes par cette garde : elles suivent la
+matrice de droits (§5 de `admin-console-api.md`) et la session invitée y est
+évaluée comme rôle `guest`. Accorder `addMedia`, `editOwnMedia` ou
+`editAnyMedia` à `guest` n'ouvre donc jamais les écritures média ci-dessus,
+qui restent inaccessibles à une session `invite_read_only`. Les préférences
+personnelles (`PUT /overlay/media-board/items/{id}/favorite`) restent
+accessibles : elles ne modifient ni le board ni la guilde.
 
 ### 7.1 `GET /overlay/media-board/items` (`media_board.rs:119`)
 
@@ -573,7 +583,11 @@ sur son offre gratuite) :
    puis visibilité de la board de la guilde. `Cache-Control: no-store`.
 1. `POST /overlay/media-board/uploads`, corps JSON
    `{filename, size, title?, message?, contentType?, replaceItemId?, playOnce?, displayDurationSec?, sha256?, forceRefresh?}` :
-   ouvre une session d'envoi → `201 {"uploadId":"<uuid>"}`. Si `sha256` est
+   ouvre une session d'envoi → `201 {"uploadId":"<uuid>"}`. Un ajout au board
+   (ni `replaceItemId`, ni `playOnce`, ni `purpose:"montage"`) exige
+   `AddMedia` → `403 forbidden` sinon ; un remplacement reste une édition
+   (`editOwnMedia`/`editAnyMedia`, vérifié sur l'item cible) et une lecture
+   unique reste `TriggerPlayback`. Si `sha256` est
    fourni, que le cache est accessible et que `forceRefresh` est faux, le
    serveur démarre directement l'ingestion depuis l'asset en cache → `202
    {"ingestionId":"<uuid>"}` **sans session ni octets**. Le client doit accepter
@@ -612,6 +626,7 @@ Limites et erreurs synchrones :
 | `size` absent ou nul (ouverture) | 400 | `{"error":"invalid_payload",…}` |
 | `size` > `MEDIA_MAX_SIZE_MB` (2048 Mo par défaut), avant tout octet | 413 | `{"error":"payload_too_large","maxBytes":…}` |
 | `replaceItemId` hors de la guilde ou invalide / droit d'édition absent (ouverture) | 404 / 403 | `item_not_found` / `forbidden` |
+| Ajout au board sans `replaceItemId`/`playOnce`/montage et `AddMedia` absent (ouverture) | 403 | `{"error":"forbidden",…}` |
 | session `invite_read_only` (avant lecture du corps) | 403 | `{"error":"read_only_session"}` |
 | 8 sessions déjà ouvertes par le client | 429 | `{"error":"too_many_uploads"}` |
 | `offset` absent | 400 | `{"error":"invalid_payload",…}` |

@@ -135,21 +135,26 @@ pub fn plan_deferral(invocation: &Invocation) -> Deferral;
 ## 5. Comportement métier fidèle au legacy
 
 ### Droits (`rights.rs`)
-Vérifiés avant tout defer par `handlers::precheck`, une fois la guilde
-résolue ; un refus répond en éphémère, sans defer.
+Vérifiés par `handlers::precheck`, une fois la guilde résolue, avant le
+handler de commande ; un refus est toujours éphémère. Côté passerelle,
+l'acquittement a déjà eu lieu quand la commande en prévoit un (contrainte des
+3 s) : le refus édite alors la réponse différée (`EditDeferred`), ou remplace
+un placeholder public par un followup éphémère
+(`ReplaceWithEphemeralFollowup`) ; sans acquittement, il répond directement.
 
 | Commandes | Exigence | Refus |
 |---|---|---|
 | `/msg`, `/cmsg`, `/dire`, `/cdire` | compte Discord lié à un membre actif de la guilde qui peut lancer un média (pas un invité) | `not_linked`, `guest_not_allowed` |
 | `/media-add` | compte lié à un membre qui peut ajouter au board | idem |
-| `/stop`, `/overlays` | administrateur Discord du serveur, ou membre LiveChat `admin` lié | `admin_only` |
+| `/stop`, `/overlays` | membre LiveChat `admin` lié, ou administrateur Discord du serveur quand `discordAdminIsAdmin` est actif | `admin_only` |
 | `/dispo`, `/pair-code`, `/help`, `/info`, `/lier` | ouvertes (`/lier` vérifie lui-même l'administrateur) | — |
 
 Un utilisateur Discord non lié ne peut donc envoyer aucun média. Un membre
 créé depuis le panel ou une invitation lie son compte dans le board : « Mon
 profil » → « Lier mon compte Discord », avec un code `/pair-code` (mode
 normal) qu'il a lui-même demandé (`POST /overlay/profile/discord-link`). Le
-code est consommé ; un code d'administrateur Discord rend le membre `admin`.
+code est consommé ; un code d'administrateur Discord rend le membre `admin`
+tant que `discordAdminIsAdmin` est actif (voir `/pair-code`).
 Le code prouve le compte : le pseudo et l'avatar qu'il porte remplacent ceux
 du membre, comme au premier appairage, et le profil suit de nouveau Discord.
 
@@ -165,10 +170,17 @@ d'unicité (`pairing_codes().get`). Mode `normal` : expiration
 `now + max(1, PAIRING_CODE_TTL_MINUTES)` minutes ; mode `invite` : aucune
 expiration, `PairingMode::InviteReadOnly` (usage unique, overlay EXE seulement).
 La ligne `PairingCodeEntry` est créée dans `lc-db` avec l'auteur Discord
-(id, nom, image). `grants_admin = (mode == normal && author.is_admin)` : un
-administrateur Discord en mode normal produit un code qui donne le rôle LiveChat
-`admin` à l'appairage ; un code `invite` ne le donne jamais. Le rôle est figé à
-la consommation. Quand le drapeau est posé, la description ajoute une ligne
+(id, nom, image). `grants_admin = (mode == normal && author.is_admin &&
+discordAdminIsAdmin)` : un administrateur Discord en mode normal ne produit un
+code qui donne le rôle LiveChat `admin` que si l'interrupteur
+`discordAdminIsAdmin` est actif (défaut : actif) ; désactivé, son code est un
+code normal ordinaire et l'appairage crée un membre `member`, comme pour un
+utilisateur non-administrateur. Un code `invite` ne donne jamais l'admin. Le
+rôle est figé à la consommation : une modification ultérieure du drapeau ou
+des permissions Discord ne resynchronise pas les membres existants. Le même
+interrupteur décide si un administrateur Discord non lié est traité comme la
+colonne `admin` pour `/stop` et `/overlays` (`rights::check`). Quand le drapeau
+est posé (code qui accorde l'admin), la description ajoute une ligne
 courte localisée (« Ce code donne le rôle admin. »). La description reprend
 ensuite le texte legacy (`API URL`, code, « Expire dans N minute(s). », N = TTL
 effectif, minimum 1 minute). Embed bleu éphémère.

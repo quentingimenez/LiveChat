@@ -26,7 +26,7 @@ export const SURFACE_INTROS: Record<string, string> = {
   overlay:
     'Le rôle du membre s’applique à tous ses appareils. Un appareil en session « Lecture seule » est traité comme un invité, quel que soit le rôle.',
   extension:
-    'Une extension agit au nom de son auteur par défaut : c’est le rôle de ce membre qui compte. Aujourd’hui le rôle n’est vérifié qu’à l’appairage ; un membre rétrogradé ou exclu garde une extension qui fonctionne.',
+    'Une extension agit au nom de son auteur : c’est le rôle de ce membre qui compte. Le serveur le relit à chaque envoi, donc un droit modifié, une rétrogradation ou une exclusion s’appliquent dès l’envoi suivant.',
   discord:
     'Le compte Discord doit être lié à un membre de la guilde (Profil → « Lier mon compte Discord » dans l’overlay). Un compte non lié n’a que les commandes ouvertes à tous.',
 };
@@ -73,8 +73,6 @@ export const ACTION_METADATA: Record<string, Record<string, ActionMetadata>> = {
   extension: {
     pair: { label: 'Appairer une extension', detail: 'code créé depuis l’overlay' },
     send: { label: 'Envoyer un média à l’antenne', detail: 'POST /ingest' },
-    addBoard: { label: 'Ranger le média dans le board', detail: 'option de l’extension' },
-    author: { label: 'Signer au nom d’un autre membre' },
   },
   discord: {
     msg: { label: 'Afficher un message ou un média', detail: '/msg, /cmsg' },
@@ -100,19 +98,25 @@ export interface Enforcement {
   className: string;
 }
 
-/** The « Contrôle » column of the mockup, derived from the documented state. */
+/**
+ * The « Contrôle » column. Every action the server exposes is enforced
+ * (contract § 5): `pair` when the pairing code is used, `send` on each
+ * POST /ingest, which re-reads the author member's role.
+ */
 export function enforcement(surface: string, action: string): Enforcement {
-  if (surface === 'extension') {
-    if (action === 'pair') {
-      return { label: 'Vérifié par le serveur', className: 'is-ok' };
-    }
-    if (action === 'send') {
-      return { label: 'À l’appairage seulement', className: 'is-err' };
-    }
-    return { label: 'Non vérifié aujourd’hui', className: 'is-err' };
+  if (surface === 'extension' && action === 'send') {
+    return { label: 'Vérifié à chaque envoi', className: 'is-ok' };
   }
   return { label: 'Vérifié par le serveur', className: 'is-ok' };
 }
+
+/**
+ * `discordAdminIsAdmin` default, used when no `server_flags` row exists
+ * (migration 0012, contract § 5): a Discord server administrator counts as the
+ * admin role. The server owns this default; the console only mirrors it so
+ * « Valeurs par défaut » can restore the whole table.
+ */
+export const DISCORD_ADMIN_IS_ADMIN_DEFAULT = true;
 
 export function cloneRights(rights: RightsResponse): RightsResponse {
   return {
@@ -212,10 +216,11 @@ export function rightsPayload(saved: RightsResponse, draft: RightsResponse): Rig
   return payload;
 }
 
-/** « Valeurs par défaut » button: every editable cell returns to `default`. */
+/** « Valeurs par défaut » button: every editable cell and the Discord flag. */
 export function resetRightsToDefaults(rights: RightsResponse): RightsResponse {
   return {
     ...rights,
+    discordAdminIsAdmin: DISCORD_ADMIN_IS_ADMIN_DEFAULT,
     surfaces: rights.surfaces.map((surface) => ({
       ...surface,
       actions: surface.actions.map((action) => ({

@@ -157,7 +157,11 @@ place de `MEDIA_BOARD_MAX_TOTAL_MB` quand elle est renseignée.
 Table `role_rights (surface TEXT, action TEXT, role TEXT, allowed INTEGER,
 PRIMARY KEY (surface, action, role))` (migration `0012_role_rights.sql`), plus
 le drapeau `discordAdminIsAdmin` (table `server_flags(key, value)` dans la
-même migration). Une ligne absente = valeur par défaut.
+même migration). Une ligne absente = valeur par défaut. Une écriture qui remet
+une cellule (ou le drapeau) à sa valeur par défaut **supprime** la ligne au lieu
+de la réécrire : un `PUT` consécutif au bouton « Valeurs par défaut » ne laisse
+donc aucun override égal au défaut, et un futur changement de défaut produit
+s'applique. Une ligne héritée égale au défaut est ignorée à la lecture.
 
 Surfaces, actions et colonnes :
 
@@ -174,6 +178,17 @@ Surfaces, actions et colonnes :
   `lc_discord::rights::requirement`. `/lier` reste réservé aux administrateurs
   Discord et n'est pas réglable.
 
+Le drapeau `discordAdminIsAdmin` (défaut `true`, ligne absente de
+`server_flags`) traite un administrateur du serveur Discord comme la colonne
+`admin`. Il ne remplace pas un compte lié pour `msg`, `tts` et `mediaAdd`, qui
+exigent toujours un membre actif lié (`lc_discord::rights::check`) ; un
+administrateur non lié y reste dans la colonne `none`. Il commande aussi
+l'escalade de `/pair-code` : un administrateur Discord ne produit un code
+donnant le rôle LiveChat `admin` que si le drapeau est actif ; désactivé, son
+code normal crée un membre `member` comme celui d'un utilisateur
+non-administrateur (`lc_discord::handlers::handle_pair_code`). Le rôle est figé
+dans le code à l'émission.
+
 Cellules figées (renvoyées avec `"fixed": true`, refusées en écriture avec
 `400 fixed_right`) : toute la colonne `admin` de `overlay` et `extension`,
 `receiveMedia` pour tous, `discord.info` pour tous.
@@ -185,15 +200,29 @@ Cellules figées (renvoyées avec `"fixed": true`, refusées en écriture avec
  "discordAdminIsAdmin":true}
 ```
 `PUT /admin/api/rights` `{"cells":[{"surface","action","role","allowed"}],
-"discordAdminIsAdmin"?: bool}` → même réponse que le `GET`. Après écriture :
-le cache des droits est rechargé et les overlays connectés reçoivent
-`rights.changed` (§ 6).
+"discordAdminIsAdmin"?: bool}` → même réponse que le `GET`. `cells` peut être
+vide (seul le drapeau change) ; une cellule à sa valeur par défaut est supprimée
+de `role_rights`, et `discordAdminIsAdmin: true` supprime la ligne
+`server_flags`. Après écriture : le cache des droits est rechargé et les
+overlays connectés reçoivent `rights.changed` (§ 6).
 
 Application : un service `RightsStore` (cache en mémoire, `Arc<RwLock<…>>`
 dans `AppState`) remplace les appels directs à `GuildRole::can` côté serveur
 (`require` de l'overlay), à `requirement` côté bot, et est consulté par
 `POST /ingest` qui relit à chaque envoi le rôle du membre auteur du client
 d'ingestion (membre exclu ou action refusée : `403 forbidden_role`).
+
+Les mutations de lecture passent aussi par la matrice : `stop.request` exige
+`stopPlayback` ; `media.trigger`, `pause.request` et `seek.request` exigent
+`triggerPlayback` (pas de permission de pause/seek propre). Le rôle du client
+est relu en base à chaque contrôle ; un refus répond un ack `forbidden` et ne
+diffuse rien (`docs/rust/server-ws.md`).
+
+`editOwnMedia` n'autorise que le média dont le membre est l'auteur enregistré
+(`media_board_items.created_by_member_id`, posé à la création d'un item et à la
+fin d'un envoi). Un média sans auteur connu (import historique) ou un client
+sans membre n'est donc modifiable que par `editAnyMedia` ou un opérateur : plus
+de repli permissif.
 
 ## 6. Messages WebSocket ajoutés (protocole overlay)
 

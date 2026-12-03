@@ -223,7 +223,8 @@ impl ActorInfo {
     }
 
     /// Same rule as the overlay board: admins edit everything, members their own
-    /// media, and an item with no recorded author stays editable by members.
+    /// media. An item with no recorded author belongs to nobody: `EditOwnMedia`
+    /// does not cover it, so only `EditAnyMedia` may touch it.
     pub(crate) fn can_edit_item(&self, creator_member_id: Option<&str>) -> bool {
         if self.operator {
             return true;
@@ -236,7 +237,7 @@ impl ActorInfo {
         }
         match (self.member_id(), creator_member_id) {
             (Some(member_id), Some(creator)) => member_id.to_canonical() == creator,
-            _ => true,
+            _ => false,
         }
     }
 
@@ -684,8 +685,9 @@ mod session_mode_tests {
     use axum::Router;
     use lc_db::{Db, DbConfig};
     use lc_domain::{
-        FixedClock, GuildId, MediaAsset, MediaAssetId, MediaBoardItem, MediaBoardItemId, MediaKind,
-        MediaStatus, OverlayClient, OverlayClientId, OverlaySessionMode,
+        FixedClock, GuildId, GuildMember, GuildMemberId, GuildRole, MediaAsset, MediaAssetId,
+        MediaBoardItem, MediaBoardItemId, MediaKind, MediaStatus, OverlayClient, OverlayClientId,
+        OverlaySessionMode,
     };
     use serde_json::{json, Value};
     use tempfile::TempDir;
@@ -828,6 +830,23 @@ mod session_mode_tests {
         item
     }
 
+    async fn insert_member(db: &Db) -> GuildMemberId {
+        let member = GuildMember {
+            id: GuildMemberId::new_v4(),
+            guild_id: guild(),
+            display_name: "Alice".to_owned(),
+            avatar: None,
+            role: GuildRole::Member,
+            created_at: fixed_now(),
+            removed_at: None,
+            discord_user_id: None,
+            profile_custom: false,
+            discord_synced_at: None,
+        };
+        db.guild_members().create(&member).await.unwrap();
+        member.id
+    }
+
     fn request(
         method: Method,
         uri: &str,
@@ -940,14 +959,23 @@ mod session_mode_tests {
         assert_eq!(stored.title.as_deref(), Some("titre initial"));
     }
 
-    /// Session normale : comportement legacy inchangé.
+    /// Session normale : un membre rattaché modifie ses propres médias.
     #[tokio::test]
     async fn normal_session_mutations_stay_allowed() {
         let dir = TempDir::new().unwrap();
         let (app, db) = harness(dir.path()).await;
-        insert_client(&db, OverlaySessionMode::Normal, NORMAL_TOKEN).await;
+        let client = insert_client(&db, OverlaySessionMode::Normal, NORMAL_TOKEN).await;
+        let member = insert_member(&db).await;
+        db.overlay_clients()
+            .set_member(client.id, member)
+            .await
+            .unwrap();
         let asset = insert_asset(&db, dir.path()).await;
         let item = insert_item(&db, &asset, "titre initial").await;
+        db.media_board()
+            .set_creator_member(item.id, member)
+            .await
+            .unwrap();
 
         // POST sans url : on atteint bien la validation legacy `400`, pas la garde.
         let (status, body) = send_json(

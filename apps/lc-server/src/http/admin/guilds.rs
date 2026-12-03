@@ -38,6 +38,10 @@ use crate::discord::guild_leave::{DiscordGuildLeaver, LeaveOutcome};
 const INVALID_GUILD_ID: &str = "invalid_guild_id";
 const INVALID_PAYLOAD: &str = "invalid_payload";
 
+/// Borne haute des durées de média d'une guilde, en secondes (contrat
+/// `docs/rust/guilds-roles.md` : 1 à 86400, comme la route overlay et l'UI).
+const MAX_MEDIA_TIME_SEC: i64 = 86_400;
+
 /// Durée de vie d'un code admin émis par le panel serveur (7 jours).
 const ADMIN_CODE_TTL_HOURS: i64 = 24 * 7;
 /// Longueur maximale du nom d'une guilde.
@@ -567,8 +571,9 @@ pub(super) async fn admin_code(
 ///
 /// Partial body: `defaultMediaTime`, `maxMediaTime`, `displayMediaFull`,
 /// `name`, `guestsCanViewBoard`, `boardQuotaMb` (`null` = server quota).
-/// Integers `<= 0` (or `null`/empty string) clear a duration setting. No field
-/// at all, or a badly typed one, is `400 invalid_payload`.
+/// Integers `<= 0` (or `null`/empty string) clear a duration setting; values
+/// above 86400 seconds are `400 invalid_payload`. No field at all, or a badly
+/// typed one, is `400 invalid_payload`.
 ///
 /// The response is the `GET /admin/api/guilds/{guild_id}` entry, enriched with
 /// `updated` and the legacy `guild` object so existing panel callers keep
@@ -990,8 +995,8 @@ fn parse_guild_id(raw: &str) -> Result<GuildId, AdminError> {
 ///
 /// Retourne `None` si le champ est absent, `Some(Ok(valeur))` sinon, où
 /// `valeur` est `None` pour `null`/chaîne vide/`<= 0` (effacement) et
-/// `Some(entier)` pour un entier positif. `Some(Err(()))` signale un type
-/// invalide (`400 invalid_payload`).
+/// `Some(entier)` pour un entier dans `1..=86400`. `Some(Err(()))` signale un
+/// type invalide ou une valeur au-delà de 86400 (`400 invalid_payload`).
 fn optional_int_field(payload: &Value, key: &str) -> Option<Result<Option<i64>, ()>> {
     let value = payload.get(key)?;
 
@@ -1005,6 +1010,8 @@ fn optional_int_field(payload: &Value, key: &str) -> Option<Result<Option<i64>, 
             let floored = float.floor();
             if floored <= 0.0 {
                 Ok(None)
+            } else if floored > MAX_MEDIA_TIME_SEC as f64 {
+                Err(())
             } else {
                 // `as i64` sature (Rust >= 1.45) : pas de panic sur les extrêmes.
                 Ok(Some(floored as i64))
@@ -1072,6 +1079,9 @@ mod tests {
             "zero": 0.5,
             "text": "12",
             "negative": -5,
+            "upperBound": 86_400,
+            "aboveUpperBound": 86_401,
+            "wayAboveUpperBound": 90_000,
         });
 
         assert_eq!(optional_int_field(&body, "absent"), None);
@@ -1084,6 +1094,15 @@ mod tests {
         assert_eq!(optional_int_field(&body, "zero"), Some(Ok(None)));
         assert_eq!(optional_int_field(&body, "text"), Some(Err(())));
         assert_eq!(optional_int_field(&body, "negative"), Some(Ok(None)));
+        assert_eq!(
+            optional_int_field(&body, "upperBound"),
+            Some(Ok(Some(86_400)))
+        );
+        assert_eq!(optional_int_field(&body, "aboveUpperBound"), Some(Err(())));
+        assert_eq!(
+            optional_int_field(&body, "wayAboveUpperBound"),
+            Some(Err(()))
+        );
     }
 
     #[test]

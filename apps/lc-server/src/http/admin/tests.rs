@@ -2477,6 +2477,42 @@ async fn settings_patch_cree_puis_fusionne_les_champs() {
 }
 
 #[tokio::test]
+async fn settings_patch_borne_les_durees_a_86400() {
+    let harness = Harness::new().await;
+
+    let (status, body) = harness
+        .call_json(
+            Method::PATCH,
+            "/admin/api/guilds/42/settings",
+            &json!({ "maxMediaTime": 86_400 }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["guild"]["maxMediaTime"], 86_400);
+
+    for payload in [
+        json!({ "maxMediaTime": 90_000 }),
+        json!({ "maxMediaTime": 86_401 }),
+        json!({ "defaultMediaTime": 90_000 }),
+    ] {
+        let (status, body) = harness
+            .call_json(Method::PATCH, "/admin/api/guilds/42/settings", &payload)
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "payload: {payload}");
+        assert_eq!(body["error"], "invalid_payload", "payload: {payload}");
+    }
+
+    let stored = harness
+        .db()
+        .guilds()
+        .get(&GuildId::parse("42").expect("guilde"))
+        .await
+        .expect("lecture guilde")
+        .expect("guilde présente");
+    assert_eq!(stored.max_media_time, Some(86_400));
+}
+
+#[tokio::test]
 async fn settings_patch_payload_et_identifiants_invalides() {
     let harness = Harness::new().await;
 

@@ -22,6 +22,7 @@ use std::path::PathBuf;
 use lc_domain::entities::{MediaAsset, PlaybackJob};
 use lc_domain::enums::JobSource;
 use lc_domain::{MediaAssetId, MediaBoardItemId, MediaKind};
+use lc_media::compose::ComposeRecipe;
 use lc_media::edit::EditRecipe;
 use lc_media::error::{MediaError, MediaErrorCode};
 use lc_protocol::{
@@ -98,6 +99,20 @@ pub(super) enum IngestionInput {
         recipe: Box<EditRecipe>,
         /// Name of the result, without extension (shown as its source).
         filename_stem: String,
+    },
+    /// Montage from `POST /overlay/media-board/compose`: several stored files
+    /// of the guild placed on a video and an audio track.
+    Compose {
+        /// Stored files of the referenced items, already confined to the
+        /// storage, in the order of the recipe's source indices.
+        inputs: Vec<(PathBuf, MediaKind)>,
+        /// Montage recipe, validated again against the probed files.
+        recipe: Box<ComposeRecipe>,
+        /// Name of the result, without extension.
+        filename_stem: String,
+        /// Temporary files used only by this montage, deleted after the render
+        /// or when the ingestion never starts.
+        cleanup: super::media_upload::TempMontageSources,
     },
 }
 
@@ -191,6 +206,10 @@ async fn run_ingestion(
     };
 
     let source_offset_cs = source_offset_cs(&input);
+    // Temporary montage files stay alive until the whole ingestion succeeded:
+    // a failed render (or a board insertion error) gives its sources back to the
+    // registry so the client's retry of the same compose request finds them.
+    let mut compose_cleanup: Option<super::media_upload::TempMontageSources> = None;
 
     // Un lien direct MP4 peut commencer à diffuser avant la fin du
     // téléchargement : l'item (ou le job play-once) est créé tout de suite et
@@ -300,6 +319,18 @@ async fn run_ingestion(
             .ingest_edit(&source_path, kind, &recipe, &filename_stem)
             .await
             .map_err(|service_error| media_service_failure(&service_error)),
+        IngestionInput::Compose {
+            inputs,
+            recipe,
+            filename_stem,
+            cleanup,
+        } => {
+            compose_cleanup = Some(cleanup);
+            service
+                .ingest_compose(&inputs, &recipe, &filename_stem)
+                .await
+                .map_err(|service_error| media_service_failure(&service_error))
+        }
     };
 
     // The item is dated when it reaches the board, not when it was requested:
@@ -357,12 +388,24 @@ async fn run_ingestion(
     let dispatch_ok = completed.is_ok();
     match completed {
         Ok(CompletedIngestion::BoardItem(completed)) => {
-            finish_success(&state, &auth, &ingestion_id, completed)
+            // The board item exists: the temporary sources are no longer needed.
+            if let Some(cleanup) = compose_cleanup.take() {
+                cleanup.finish();
+            }
+            finish_success(&state, &auth, &ingestion_id, completed);
         }
         Ok(CompletedIngestion::PlaybackJob(job)) => {
-            finish_play_once(&state, &auth, &ingestion_id, job)
+            if let Some(cleanup) = compose_cleanup.take() {
+                cleanup.finish();
+            }
+            finish_play_once(&state, &auth, &ingestion_id, job);
         }
-        Err(failure) => finish_failure(&state, &auth, &ingestion_id, failure),
+        Err(failure) => {
+            // Back in the registry before the failure is announced: the
+            // client's retry of the same compose request must find them.
+            drop(compose_cleanup);
+            finish_failure(&state, &auth, &ingestion_id, failure);
+        }
     }
     // Le flux se termine hors de la requête : l'overlay joue déjà, la
     // normalisation complète suit et mettra l'asset `READY`.

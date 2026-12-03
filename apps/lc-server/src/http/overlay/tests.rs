@@ -349,6 +349,35 @@ async fn insert_item_by(
     item
 }
 
+/// Membre `Member` de la guilde des fixtures, auteur des médias de board.
+async fn attach_member(db: &Db, display_name: &str) -> lc_domain::GuildMemberId {
+    let member = lc_domain::GuildMember {
+        id: GuildMemberId::new_v4(),
+        guild_id: guild(),
+        display_name: display_name.to_owned(),
+        avatar: None,
+        role: lc_domain::GuildRole::Member,
+        created_at: fixed_now(),
+        removed_at: None,
+        discord_user_id: Some("4242".to_owned()),
+        profile_custom: false,
+        discord_synced_at: None,
+    };
+    db.guild_members()
+        .create(&member)
+        .await
+        .expect("insertion membre");
+    member.id
+}
+
+/// Rattache `client` à `member` : les médias du client lui appartiennent.
+async fn link_member(db: &Db, client: &OverlayClient, member: GuildMemberId) {
+    db.overlay_clients()
+        .set_member(client.id, member)
+        .await
+        .expect("lien membre");
+}
+
 /// URL média signée (format protocole v2).
 fn signed_uri(asset: &MediaAsset, client: &OverlayClient, exp: u64) -> String {
     let signature = crate::media_url::sign(
@@ -1098,6 +1127,52 @@ async fn pair_consume_admin_pairing_code_grants_admin() {
         .expect("lecture membre")
         .expect("membre créé");
     assert_eq!(member.role, GuildRole::Admin);
+}
+
+#[tokio::test]
+async fn pair_consume_code_without_grants_admin_creates_a_member() {
+    let dir = TempDir::new().expect("tempdir");
+    let (app, db) = harness(dir.path()).await;
+    // Le code d'un administrateur Discord dont le drapeau
+    // `discordAdminIsAdmin` est désactivé : `grants_admin = false`, donc le
+    // rôle suit le mode normal (`member`).
+    let code = pairing_entry(
+        "MEMBER42",
+        &guild(),
+        PairingMode::Normal,
+        false,
+        Some("Chef"),
+        Some(fixed_now() + Duration::minutes(5)),
+    );
+    db.pairing_codes()
+        .create(&code)
+        .await
+        .expect("code membre créé");
+
+    let (status, _, bytes) = send(
+        &app,
+        request(
+            Method::POST,
+            "/overlay/pair/consume",
+            None,
+            Some(&json!({"code": "MEMBER42"})),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let body = body_json(&bytes);
+    assert_eq!(body["role"], "member");
+    assert_eq!(body["sessionMode"], "normal");
+
+    let member_id =
+        GuildMemberId::parse(body["memberId"].as_str().expect("memberId")).expect("uuid");
+    let member = db
+        .guild_members()
+        .get(member_id)
+        .await
+        .expect("lecture membre")
+        .expect("membre créé");
+    assert_eq!(member.role, GuildRole::Member);
 }
 
 // --------------------------------------------------------------------------
@@ -2151,6 +2226,8 @@ async fn media_board_patch_and_delete_semantics() {
         .create(&other)
         .await
         .expect("client autre guilde");
+    let member = attach_member(&db, "Alice").await;
+    link_member(&db, &client, member).await;
 
     let asset = insert_asset(
         &db,
@@ -2171,6 +2248,10 @@ async fn media_board_patch_and_delete_semantics() {
         fixed_now(),
     )
     .await;
+    db.media_board()
+        .set_creator_member(item.id, member)
+        .await
+        .expect("auteur membre");
 
     let uri = format!("/overlay/media-board/items/{}", item.id.to_canonical());
 
@@ -2711,6 +2792,8 @@ async fn display_duration_fixture(
         Some("Alice"),
     );
     db.overlay_clients().create(&client).await.expect("client");
+    let member = attach_member(&db, "Alice").await;
+    link_member(&db, &client, member).await;
     let (name, mime) = match kind {
         MediaKind::Image => ("photo.png", "image/png"),
         _ => ("clip.mp4", "video/mp4"),
@@ -2726,6 +2809,10 @@ async fn display_duration_fixture(
     )
     .await;
     let item = insert_item(&db, &guild(), &asset, Some("Titre"), None, fixed_now()).await;
+    db.media_board()
+        .set_creator_member(item.id, member)
+        .await
+        .expect("auteur membre");
     let uri = format!("/overlay/media-board/items/{}", item.id.to_canonical());
     (app, db, uri)
 }
@@ -3053,6 +3140,8 @@ async fn exact_duration_fixture(dir: &Path) -> (Router, Db, String) {
         Some("Alice"),
     );
     db.overlay_clients().create(&client).await.expect("client");
+    let member = attach_member(&db, "Alice").await;
+    link_member(&db, &client, member).await;
     let asset = insert_asset(
         &db,
         dir,
@@ -3068,6 +3157,10 @@ async fn exact_duration_fixture(dir: &Path) -> (Router, Db, String) {
         .await
         .expect("durée exacte");
     let item = insert_item(&db, &guild(), &asset, Some("Titre"), None, fixed_now()).await;
+    db.media_board()
+        .set_creator_member(item.id, member)
+        .await
+        .expect("auteur membre");
     let uri = format!("/overlay/media-board/items/{}", item.id.to_canonical());
     (app, db, uri)
 }

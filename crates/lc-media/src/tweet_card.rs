@@ -1314,7 +1314,11 @@ mod tests {
     const PHOTO_FIXTURE: &str = include_str!("../tests/fixtures/twitter_syndication_photo.json");
     const QUOTE_FIXTURE: &str = include_str!("../tests/fixtures/twitter_syndication_quote.json");
     const REPLY_FIXTURE: &str = include_str!("../tests/fixtures/twitter_syndication_reply.json");
-    const PREVIEW_PATH: &str = r"C:\Users\SUPERK~1\AppData\Local\Temp\claude\68a8acc7ef5015a3\60808cc6-e051-4c46-99bd-bf2036662783\scratchpad\tweet-card-preview.png";
+    /// Where `writes_tweet_card_preview` leaves the card to look at by hand:
+    /// the system temporary directory, which exists on every machine.
+    fn preview_path() -> std::path::PathBuf {
+        std::env::temp_dir().join("lc-tweet-card-preview.png")
+    }
 
     fn content_from(raw: &str) -> TweetCardContent {
         let value: Value = serde_json::from_str(raw).unwrap();
@@ -1831,9 +1835,9 @@ mod tests {
     fn writes_tweet_card_preview() {
         let content = content_from(TEXT_FIXTURE);
         let png = render_tweet_card(&content).unwrap();
-        std::fs::write(PREVIEW_PATH, &png).expect("écriture de l'aperçu");
+        std::fs::write(preview_path(), &png).expect("écriture de l'aperçu");
         assert_valid_card(&png);
-        assert!(std::path::Path::new(PREVIEW_PATH).exists());
+        assert!(preview_path().exists());
     }
 
     #[test]

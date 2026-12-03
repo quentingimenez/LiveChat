@@ -30,6 +30,7 @@ pub use lc_domain::MediaKind;
 pub mod acquire;
 pub mod cache;
 pub mod card_canvas;
+pub mod compose;
 pub mod config;
 pub mod cookie;
 pub mod download;
@@ -64,6 +65,10 @@ pub mod web;
 pub use crate::cache::{
     board_total_bytes, cache_total_bytes, plan_board_eviction, plan_cache_eviction,
     purge_candidates, CacheEntry, CacheEvictionPlan,
+};
+pub use crate::compose::{
+    apply_compose, build_compose_args, build_filter_graph, ComposeClip, ComposePlan,
+    ComposePlanClip, ComposeRecipe, ComposeSource, ComposeTrack, MAX_CLIPS,
 };
 pub use crate::config::{
     DownloadConfig, LoudnormTargets, MediaConfig, ResolveConfig, StorageConfig, ToolsConfig,

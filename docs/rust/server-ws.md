@@ -129,9 +129,18 @@ d'erreur pour un `id` inconnu. Le champ `id` est **validé** avant tout traiteme
 | `playback.state` | `{jobId, state: playing\|paused, remainingMs?: number}` | throttle 1/s (excédent ignoré) ; `remainingMs` borné à `[0, 86_400_000]` ; transmet `PlaybackStateEvent` au moteur (busy lock + watchdog) ; `ended` ⇒ `1002 bad_playback_state` |
 | `playback.ended` | `{jobId, reason: completed\|manual\|error}` | transmet `PlaybackEndedEvent` ; idempotent côté moteur ; `jobId` invalide ⇒ `1002 bad_playback_state` |
 | `error` | `{jobId, code, message}` | log seulement (le watchdog libère le job) |
-| `stop.request` | `{jobId?, source?: user\|hotkey\|admin}` | en `invite_read_only` : ack `read_only` ; throttle 1/s (ack `rate_limited`) ; sans `jobId` ⇒ tous les jobs de la guilde ; ack `ok` **puis** `engine.stop(...)` qui diffuse `stop {reason:"manual"}` |
-| `media.trigger` | `{itemId, trigger: shortcut\|ui, message?}` | en lecture seule : ack `read_only` ; item inconnu ⇒ ack `item_not_found` ; média absent/non `READY`/expiré ⇒ ack `media_not_ready` ; `message` fourni remplace `item.message` (chaîne vide ⇒ pas de texte) et n'est jamais enregistré ; sans champ, repli sur `item.message` pour les anciens clients ; ack `ok` puis job `source = BOARD` et `engine.enqueue` (dispatch quand la file arrive à lui, **sans préemption**) |
+| `stop.request` | `{jobId?, source?: user\|hotkey\|admin}` | en `invite_read_only` : ack `read_only` ; droit `stopPlayback` refusé : ack `forbidden` ; throttle 1/s (ack `rate_limited`) ; sans `jobId` ⇒ tous les jobs de la guilde ; ack `ok` **puis** `engine.stop(...)` qui diffuse `stop {reason:"manual"}` |
+| `media.trigger` | `{itemId, trigger: shortcut\|ui, message?}` | en lecture seule : ack `read_only` ; droit `triggerPlayback` refusé : ack `forbidden` ; item inconnu ⇒ ack `item_not_found` ; média absent/non `READY`/expiré ⇒ ack `media_not_ready` ; `message` fourni remplace `item.message` (chaîne vide ⇒ pas de texte) et n'est jamais enregistré ; sans champ, repli sur `item.message` pour les anciens clients ; ack `ok` puis job `source = BOARD` et `engine.enqueue` (dispatch quand la file arrive à lui, **sans préemption**) |
 | `peers.request` | `{}` | throttle 2 s (excédent ignoré **sans** ack) ; ack `ok` puis broadcast `peers` |
+
+**Droits des mutations.** `stop.request`, `pause.request`, `seek.request` et
+`media.trigger` sont filtrés par la matrice `role_rights` de la surface
+`overlay`, avec le rôle membre du client relu en base à chaque contrôle (client
+non rattaché : rôle `member`, comme l'authentification HTTP). `stop.request`
+exige `stopPlayback`, les trois autres `triggerPlayback` : il n'existe pas de
+permission de pause/seek propre. Un refus répond un ack `{ok:false, error:
+{code:"forbidden", message}}` **avant** le throttle et toute écriture, et ne
+diffuse aucun état.
 
 Le type legacy `meme.trigger` n'est **plus accepté** : la désérialisation échoue
 comme pour tout type inconnu (close `1002`). Les clients envoient uniquement

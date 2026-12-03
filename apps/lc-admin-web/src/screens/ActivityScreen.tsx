@@ -15,6 +15,27 @@ import { describeError } from '../errors';
 import { plural } from '../format';
 import { useAsync } from '../use-async';
 
+/**
+ * Mirrors the server-side audit search (apps/lc-server/src/http/admin/audit.rs):
+ * case-insensitive substring on action, path, actor name and actor method, and
+ * a case-sensitive substring on the guild id. Live SSE entries go through the
+ * same filter as the rows fetched with `query`.
+ */
+export function matchesAuditQuery(entry: AuditEntry, query: string): boolean {
+  const search = query.trim();
+  if (!search) {
+    return true;
+  }
+  const needle = search.toLowerCase();
+  return (
+    entry.action.toLowerCase().includes(needle) ||
+    entry.path.toLowerCase().includes(needle) ||
+    (entry.actor.name ?? '').toLowerCase().includes(needle) ||
+    (entry.actor.method ?? '').toLowerCase().includes(needle) ||
+    (entry.guildId ?? '').includes(search)
+  );
+}
+
 export function ActivityScreen() {
   const { route, overview, liveAudit, notify } = useApp();
   const [query, setQuery] = useState('');
@@ -38,9 +59,11 @@ export function ActivityScreen() {
   const entries = useMemo(() => {
     const base = [...(audit.data?.items ?? []), ...older];
     const known = new Set(base.map((entry) => entry.id));
-    const live = liveAudit.filter((entry) => !known.has(entry.id));
+    const live = liveAudit.filter(
+      (entry) => !known.has(entry.id) && matchesAuditQuery(entry, appliedQuery),
+    );
     return [...live, ...base];
-  }, [audit.data, liveAudit, older]);
+  }, [appliedQuery, audit.data, liveAudit, older]);
 
   const loadMore = async () => {
     const before = audit.data?.nextBefore;

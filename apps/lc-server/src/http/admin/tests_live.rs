@@ -728,3 +728,197 @@ async fn live_guard_setting_reaches_the_playback_engine_at_once() {
     assert_eq!(body["settings"]["liveMaxDurationSec"]["value"], 43_200);
     assert_eq!(guard.seconds(), 43_200);
 }
+
+#[tokio::test]
+async fn a_montage_upload_is_not_added_to_the_board() {
+    let probes = TempDir::new().expect("dossier de sonde");
+    let probe = fake_ffprobe(probes.path(), AUDIO_PROBE_JSON);
+    let probe_binary = probe.to_string_lossy().into_owned();
+    let harness = Harness::with_pairs(&[("FFPROBE_BINARY", probe_binary.as_str())]).await;
+    insert_overlay_client(&harness).await;
+    let bytes = b"ID3\x04\x00\x00\x00\x00\x00\x00".to_vec();
+
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/overlay/media-board/uploads")
+        .header(header::AUTHORIZATION, format!("Bearer {OVERLAY_TOKEN}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({
+                "filename": "source.mp3",
+                "size": bytes.len(),
+                "purpose": "montage",
+            })
+            .to_string(),
+        ))
+        .expect("create montage upload request");
+    let (status, body) = send_json_request(&harness, request).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let upload_id = body["uploadId"].as_str().expect("upload id").to_owned();
+
+    let request = Request::builder()
+        .method(Method::PUT)
+        .uri(format!(
+            "/overlay/media-board/uploads/{upload_id}/parts?offset=0"
+        ))
+        .header(header::AUTHORIZATION, format!("Bearer {OVERLAY_TOKEN}"))
+        .body(Body::from(bytes))
+        .expect("part request");
+    let (status, body) = send_json_request(&harness, request).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri(format!("/overlay/media-board/uploads/{upload_id}/complete"))
+        .header(header::AUTHORIZATION, format!("Bearer {OVERLAY_TOKEN}"))
+        .body(Body::empty())
+        .expect("complete montage upload request");
+    let (status, body) = send_json_request(&harness, request).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let source_id = body["sourceId"].as_str().expect("source id").to_owned();
+    assert!(
+        body.get("ingestionId").is_none(),
+        "aucune ingestion : {body}"
+    );
+
+    let items = harness
+        .db()
+        .media_board()
+        .list_by_guild(&overlay_guild())
+        .await
+        .expect("board items");
+    assert!(
+        items.is_empty(),
+        "un import de montage ne crée pas de carte"
+    );
+
+    let request = Request::builder()
+        .method(Method::DELETE)
+        .uri(format!("/overlay/media-board/montage-sources/{source_id}"))
+        .header(header::AUTHORIZATION, format!("Bearer {OVERLAY_TOKEN}"))
+        .body(Body::empty())
+        .expect("discard montage source request");
+    let (status, body) = send_json_request(&harness, request).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+    // Le nettoyage après export réussit même quand la source a déjà été consommée.
+    let request = Request::builder()
+        .method(Method::DELETE)
+        .uri(format!("/overlay/media-board/montage-sources/{source_id}"))
+        .header(header::AUTHORIZATION, format!("Bearer {OVERLAY_TOKEN}"))
+        .body(Body::empty())
+        .expect("second discard montage source request");
+    let (status, body) = send_json_request(&harness, request).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+}
+
+/// `ffprobe` output for a sound-only file.
+const AUDIO_PROBE_JSON: &str =
+    r#"{"streams":[{"codec_type":"audio"}],"format":{"duration":"10.0"}}"#;
+
+/// A minimal `ffprobe` test double printing `json` on stdout.
+fn fake_ffprobe(directory: &Path, json: &str) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let path = directory.join("fake-ffprobe.cmd");
+        std::fs::write(&path, format!("@echo off\r\necho {json}\r\n")).expect("fake ffprobe");
+        path
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = directory.join("fake-ffprobe.sh");
+        std::fs::write(&path, format!("#!/bin/sh\nprintf '%s\\n' '{json}'\n"))
+            .expect("fake ffprobe");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("fake ffprobe permissions");
+        path
+    }
+}
+
+/// Uploads `source.mp3` with `purpose: "montage"` and returns its `sourceId`.
+async fn upload_montage_source(harness: &Harness) -> String {
+    let bytes = b"ID3\x04\x00\x00\x00\x00\x00\x00".to_vec();
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/overlay/media-board/uploads")
+        .header(header::AUTHORIZATION, format!("Bearer {OVERLAY_TOKEN}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({"filename": "source.mp3", "size": bytes.len(), "purpose": "montage"})
+                .to_string(),
+        ))
+        .expect("create montage upload request");
+    let (status, body) = send_json_request(harness, request).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let upload_id = body["uploadId"].as_str().expect("upload id").to_owned();
+    let request = Request::builder()
+        .method(Method::PUT)
+        .uri(format!(
+            "/overlay/media-board/uploads/{upload_id}/parts?offset=0"
+        ))
+        .header(header::AUTHORIZATION, format!("Bearer {OVERLAY_TOKEN}"))
+        .body(Body::from(bytes))
+        .expect("part request");
+    let (status, body) = send_json_request(harness, request).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri(format!("/overlay/media-board/uploads/{upload_id}/complete"))
+        .header(header::AUTHORIZATION, format!("Bearer {OVERLAY_TOKEN}"))
+        .body(Body::empty())
+        .expect("complete montage upload request");
+    let (status, body) = send_json_request(harness, request).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    body["sourceId"].as_str().expect("source id").to_owned()
+}
+
+#[tokio::test]
+async fn a_refused_montage_keeps_its_uploaded_sources_for_a_retry() {
+    // An invalid recipe (a sound on the video track) is answered 400 before any
+    // render: the uploaded file must stay available, otherwise fixing the
+    // recipe and exporting again fails with `montage_source_not_found`.
+    let probes = TempDir::new().expect("dossier de sonde");
+    let probe = fake_ffprobe(probes.path(), AUDIO_PROBE_JSON);
+    let probe_binary = probe.to_string_lossy().into_owned();
+    let harness = Harness::with_pairs(&[("FFPROBE_BINARY", probe_binary.as_str())]).await;
+    insert_overlay_client(&harness).await;
+    let source_id = upload_montage_source(&harness).await;
+
+    for attempt in 1..=2 {
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/overlay/media-board/compose")
+            .header(header::AUTHORIZATION, format!("Bearer {OVERLAY_TOKEN}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "sources": [format!("upload:{source_id}")],
+                    "recipe": {"clips": [{"source": 0, "track": "video", "outSec": 2}]},
+                })
+                .to_string(),
+            ))
+            .expect("compose request");
+        let (status, body) = send_json_request(&harness, request).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "tentative {attempt} : {body}"
+        );
+        assert_eq!(
+            body["error"], "invalid_payload",
+            "tentative {attempt} : {body}"
+        );
+    }
+
+    // The source and its temporary directory are owned by this test: discard
+    // them so no real `lc-media-upload-*` directory is left in the system temp.
+    let request = Request::builder()
+        .method(Method::DELETE)
+        .uri(format!("/overlay/media-board/montage-sources/{source_id}"))
+        .header(header::AUTHORIZATION, format!("Bearer {OVERLAY_TOKEN}"))
+        .body(Body::empty())
+        .expect("discard montage source request");
+    let (status, body) = send_json_request(&harness, request).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+}

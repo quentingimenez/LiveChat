@@ -123,7 +123,7 @@ Les rôles sont stockés en majuscules (`ADMIN`, `MEMBER`, `GUEST`) et sérialis
 
 `GuildRole::session_mode` fait la conversion inverse : `GUEST` donne `invite_read_only`, `ADMIN` et `MEMBER` donnent `normal`. `GuildRole::from_pairing_mode` convertit un code legacy : `NORMAL` donne `member`, `INVITE_READ_ONLY` donne `guest`.
 
-Un code `/pair-code` peut porter `grants_admin` (`pairing_codes.grants_admin`, migration 0007) : `lc-discord` le pose quand l'auteur Discord a la permission Administrateur **et** que le mode est `normal`. À la consommation, `POST /overlay/pair/consume` donne `admin` au nouveau membre ; le rôle est figé à l'appairage, aucune permission Discord n'est relue ensuite. Un code `invite` ne donne jamais l'admin.
+Un code `/pair-code` peut porter `grants_admin` (`pairing_codes.grants_admin`, migration 0007) : `lc-discord` le pose quand l'auteur Discord a la permission Administrateur, que le mode est `normal` **et** que le drapeau `discordAdminIsAdmin` est actif (défaut). Drapeau désactivé, son code est un code normal ordinaire : à la consommation, le membre créé est `member`. À la consommation avec `grants_admin`, `POST /overlay/pair/consume` donne `admin` au nouveau membre ; le rôle est figé à l'appairage, aucune permission Discord n'est relue ensuite. Un code `invite` ne donne jamais l'admin.
 
 ### Règle du dernier admin
 
@@ -324,7 +324,15 @@ Toutes les routes authentifiées acceptent uniquement `Authorization: Bearer <to
 | `DELETE` | `/overlay/queue/{jobId}` | `ModerateQueue` (admin) |
 | `DELETE` | `/overlay/queue` | `ModerateQueue` (admin) |
 | `GET` | `/overlay/media-board/items` | `ViewBoard` (invité selon `guests_can_view_board`) |
-| `POST` | `/overlay/media-board/items` | `AddMedia` (admin, membre) |
+| `POST` | `/overlay/media-board/items` | `AddMedia`, ou `TriggerPlayback` si `playOnce` |
+| `POST` | `/overlay/media-board/uploads` | `AddMedia` pour un ajout ; édition de l'item cible pour `replaceItemId` ; `TriggerPlayback` pour `playOnce` ; `AddMedia` pour `purpose:"montage"` |
+| `POST` | `/overlay/media-board/import` | `AddMedia` |
+| `POST` | `/overlay/media-board/compose` | `AddMedia` |
+| `POST` | `/overlay/media-board/items/{itemId}/edit` | `EditAnyMedia` ou `EditOwnMedia` + auteur ; `AddMedia` pour un nouvel item |
+| `POST` | `/overlay/media-board/items/{itemId}/cover` | `EditAnyMedia` ou `EditOwnMedia` + auteur |
+| `PUT` | `/overlay/media-board/items/{itemId}/artwork` | `EditAnyMedia` ou `EditOwnMedia` + auteur |
+| `PUT` | `/overlay/media-board/items/{itemId}/favorite` | aucun (préférence personnelle du membre, hors board) |
+| `POST` | `/overlay/say` | `TriggerPlayback` |
 | `GET` | `/overlay/media-board/media/{assetId}` | `ViewBoard` (invité selon `guests_can_view_board`) |
 | `PATCH` | `/overlay/media-board/items/{itemId}` | `EditAnyMedia` (admin) ou `EditOwnMedia` + auteur (membre) |
 | `DELETE` | `/overlay/media-board/items/{itemId}` | `EditAnyMedia` (admin) ou `EditOwnMedia` + auteur (membre) |
@@ -343,6 +351,17 @@ Toutes les routes authentifiées acceptent uniquement `Authorization: Bearer <to
 
 `GET /overlay/media/{assetId}` n'utilise pas de Bearer. Elle exige `clientId`, `exp` et `sig`, vérifie la signature HMAC-SHA256 de `assetId|clientId|exp`, l'expiration, l'existence d'un client actif et d'un job de lecture de sa guilde référençant le média. Réponses : flux `200`, `206` avec `Range`, `416` pour une plage invalide ; erreurs `403 media_url_invalid`, `403 media_url_expired`, `403 forbidden` (aucun job de la guilde), `404 media_not_found`, `404 media_not_found_on_disk`, `500`, `503`.
 
+Les colonnes guest/member/admin de la matrice (`docs/rust/admin-console-api.md` §5)
+gouvernent les routes de ce tableau, sauf les **écritures média** : une session
+`invite_read_only` reçoit `403 {"error":"read_only_session"}` sur le board
+(`POST items`/`uploads`/`import`/`compose`, `PATCH`/`DELETE item`, `edit`,
+`cover`, `artwork`, `say`), même si `addMedia`, `editOwnMedia` ou
+`editAnyMedia` sont accordés à `guest` — c'est une garde de session, pas un
+droit. Les routes queue, administration (membres, invitations, réglages, purge)
+suivent la matrice : un invité y accède quand la colonne `guest` accorde
+l'action (le changement de rôle et l'invitation d'un admin exigent en plus le
+rôle admin, cf. plus bas).
+
 ### Détail des routes authentifiées
 
 | Route | Corps | Réponse 200 | Erreurs propres |
@@ -359,7 +378,7 @@ Toutes les routes authentifiées acceptent uniquement `Authorization: Bearer <to
 | `DELETE /overlay/queue/{jobId}` | aucun | `{removed:true ou false}` | `403 forbidden` (non-admin) |
 | `DELETE /overlay/queue` | aucun | `{removedCount:n}` | `403 forbidden` (non-admin) |
 | `GET /overlay/media-board/items?q=&limit=&offset=` | aucun | `{total,limit,offset,items}` | `403 forbidden` (`guildId` différent ou board masqué aux invités) |
-| `POST /overlay/media-board/items` | `{"url":"…","title":"…","playOnce":false}` ; `url` obligatoire. `message` n'est lu que pour un `playOnce` (texte affiché pour cette lecture) et n'est jamais stocké sur l'item | `{created, item}` (`created:false` si déjà épinglé) | `400 invalid_payload`, `403 read_only_session`, `422 media_ingestion_failed` |
+| `POST /overlay/media-board/items` | `{"url":"…","title":"…","playOnce":false}` ; `url` obligatoire. `message` n'est lu que pour un `playOnce` (texte affiché pour cette lecture) et n'est jamais stocké sur l'item | `{created, item}` (`created:false` si déjà épinglé) | `400 invalid_payload`, `403 read_only_session`, `403 forbidden`, `422 media_ingestion_failed` |
 | `GET /overlay/media-board/media/{assetId}?clientId=&exp=&sig=` | aucun | flux binaire (`200`, `206`, `416`) | `403 media_url_invalid`, `403 media_url_expired`, `403 forbidden`, `404 media_not_found`, `404 media_not_found_on_disk` |
 | `PATCH /overlay/media-board/items/{itemId}` | `{"title":"…","message":"…"}` ; au moins un des deux | `{updated:true,item:{id,title,message}}` | `400 invalid_payload`, `403 read_only_session`, `403 forbidden`, `404 item_not_found` |
 | `DELETE /overlay/media-board/items/{itemId}` | aucun | `{deleted:true ou false}` | `403 read_only_session`, `403 forbidden` |

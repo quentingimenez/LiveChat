@@ -228,10 +228,18 @@ export function RolesScreen() {
                   }
                 />
                 <span>
-                  Un administrateur du serveur Discord a les droits « Admin » de ces commandes, même
-                  sans compte lié
+                  Un administrateur du serveur Discord est traité comme « Admin » pour ces
+                  commandes.
                 </span>
               </label>
+              {draft.discordAdminIsAdmin ? (
+                <p class="hint">
+                  Le commutateur ne remplace pas un compte lié : sans lien,{' '}
+                  <span class="mono">/msg</span>, <span class="mono">/dire</span> et{' '}
+                  <span class="mono">/media-add</span> restent régis par la colonne « Compte non
+                  lié ».
+                </p>
+              ) : null}
               <p class="hint">
                 <span class="mono">/lier</span> n’est pas réglable : seul un administrateur du
                 serveur Discord peut lier une guilde indépendante.

@@ -1298,11 +1298,18 @@ async fn play_once_link_is_accepted_without_the_add_media_right() {
 #[tokio::test]
 async fn update_and_delete_broadcast_board_changed() {
     let harness = Harness::new().await;
-    harness
+    let client = harness
         .insert_client(OverlaySessionMode::Normal, TOKEN, &guild())
         .await;
+    let member = harness.attach_member(&client, "Alice").await;
     let asset = harness.insert_asset(harness._media.path()).await;
     let item = harness.insert_item(&asset).await;
+    harness
+        .db
+        .media_board()
+        .set_creator_member(item.id, member.id)
+        .await
+        .unwrap();
     let item_id = item.id.to_canonical();
 
     let item_uri = format!("/overlay/media-board/items/{item_id}");

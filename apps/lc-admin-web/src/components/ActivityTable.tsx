@@ -44,7 +44,9 @@ export function ActivityTable({
           return (
             <tr key={entry.id}>
               <td class="soft">{ago(entry.at)}</td>
-              <td title={entry.actor.method}>{entry.actor.name || entry.actor.method}</td>
+              <td title={entry.actor.method ?? ''}>
+                {entry.actor.name || entry.actor.method || '—'}
+              </td>
               <td class="primary">{entry.action}</td>
               <td>
                 {entry.guildId && name ? (

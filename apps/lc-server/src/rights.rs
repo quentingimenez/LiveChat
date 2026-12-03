@@ -18,6 +18,10 @@ use lc_domain::rights::{Action, RightsRole, RightsTable, Surface};
 /// `server_flags` key of the `discordAdminIsAdmin` switch.
 pub const DISCORD_ADMIN_IS_ADMIN_FLAG: &str = "discordAdminIsAdmin";
 
+/// Built-in value of the switch, used to keep `server_flags` free of rows that
+/// merely repeat a default (`RightsTable::new`).
+const DISCORD_ADMIN_IS_ADMIN_DEFAULT: bool = true;
+
 /// Shared rights cache held by [`crate::app::AppState`].
 #[derive(Clone, Debug, Default)]
 pub struct RightsStore {
@@ -105,7 +109,21 @@ pub async fn load_table(db: &Db) -> Result<RightsTable, DbError> {
             tracing::warn!(%role, "role_rights row ignored: unknown role");
             continue;
         };
-        table.set_override(surface, action, role, allowed != 0);
+        let allowed = allowed != 0;
+        // A row that repeats the built-in default carries no information: the
+        // contract treats a missing row as "use the built-in default", and
+        // `save_table` deletes such rows. Skipping it here keeps the in-memory
+        // override set identical to the normalized storage.
+        if allowed == RightsTable::default_allowed(surface, action, role) {
+            tracing::debug!(
+                surface = surface.id(),
+                action = action.id(),
+                role = role.id(),
+                "role_rights row ignored: equals the built-in default"
+            );
+            continue;
+        }
+        table.set_override(surface, action, role, allowed);
     }
 
     if let Some(value) = server_flag(db, DISCORD_ADMIN_IS_ADMIN_FLAG).await? {
@@ -136,16 +154,19 @@ pub struct RightsCell {
     pub allowed: bool,
 }
 
-/// Applies the provided cells in one transaction (upsert).
+/// Applies the provided cells in one transaction.
 ///
 /// The admin console sends **only the cells the operator changed**
 /// (`rightsPayload` in `apps/lc-admin-web/src/rights.ts`), so omitted cells keep
-/// their stored override. An override explicitly set back to its built-in
-/// default stays stored but is indistinguishable from the default, which is what
-/// the console's « Valeurs par défaut » button produces.
+/// their stored override. A cell set back to its built-in default is **deleted**
+/// rather than stored: `docs/rust/admin-console-api.md` defines a missing row as
+/// "use the built-in default", so a stored row equal to the current default would
+/// shadow a future default change. The console's « Valeurs par défaut » button
+/// therefore produces deletions, not upserts.
 ///
 /// `discord_admin_is_admin` is only written when `Some`, so a `PUT` that sends
-/// only cells keeps the current switch.
+/// only cells keeps the current switch. Setting it back to its default (`true`)
+/// deletes the flag row for the same reason.
 pub async fn save_table(
     db: &Db,
     cells: &[RightsCell],
@@ -154,29 +175,48 @@ pub async fn save_table(
     let mut tx = db.pool().begin().await.map_err(DbError::Sqlx)?;
 
     for cell in cells {
-        sqlx::query(
-            "INSERT INTO role_rights (surface, action, role, allowed) VALUES (?, ?, ?, ?) \
-             ON CONFLICT (surface, action, role) DO UPDATE SET allowed = excluded.allowed",
-        )
-        .bind(cell.surface.id())
-        .bind(cell.action.id())
-        .bind(cell.role.id())
-        .bind(if cell.allowed { 1_i64 } else { 0_i64 })
-        .execute(&mut *tx)
-        .await
-        .map_err(DbError::Sqlx)?;
+        let default = RightsTable::default_allowed(cell.surface, cell.action, cell.role);
+        if cell.allowed == default {
+            sqlx::query("DELETE FROM role_rights WHERE surface = ? AND action = ? AND role = ?")
+                .bind(cell.surface.id())
+                .bind(cell.action.id())
+                .bind(cell.role.id())
+                .execute(&mut *tx)
+                .await
+                .map_err(DbError::Sqlx)?;
+        } else {
+            sqlx::query(
+                "INSERT INTO role_rights (surface, action, role, allowed) VALUES (?, ?, ?, ?) \
+                 ON CONFLICT (surface, action, role) DO UPDATE SET allowed = excluded.allowed",
+            )
+            .bind(cell.surface.id())
+            .bind(cell.action.id())
+            .bind(cell.role.id())
+            .bind(if cell.allowed { 1_i64 } else { 0_i64 })
+            .execute(&mut *tx)
+            .await
+            .map_err(DbError::Sqlx)?;
+        }
     }
 
     if let Some(value) = discord_admin_is_admin {
-        sqlx::query(
-            "INSERT INTO server_flags (key, value) VALUES (?, ?) \
-             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-        )
-        .bind(DISCORD_ADMIN_IS_ADMIN_FLAG)
-        .bind(if value { "true" } else { "false" })
-        .execute(&mut *tx)
-        .await
-        .map_err(DbError::Sqlx)?;
+        if value == DISCORD_ADMIN_IS_ADMIN_DEFAULT {
+            sqlx::query("DELETE FROM server_flags WHERE key = ?")
+                .bind(DISCORD_ADMIN_IS_ADMIN_FLAG)
+                .execute(&mut *tx)
+                .await
+                .map_err(DbError::Sqlx)?;
+        } else {
+            sqlx::query(
+                "INSERT INTO server_flags (key, value) VALUES (?, ?) \
+                 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            )
+            .bind(DISCORD_ADMIN_IS_ADMIN_FLAG)
+            .bind(if value { "true" } else { "false" })
+            .execute(&mut *tx)
+            .await
+            .map_err(DbError::Sqlx)?;
+        }
     }
 
     tx.commit().await.map_err(DbError::Sqlx)
@@ -306,6 +346,78 @@ mod tests {
         .unwrap();
         let table = load_table(&db).await.unwrap();
         assert_eq!(table.override_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn rows_equal_to_the_default_are_ignored() {
+        let db = Db::open_in_memory(&DbConfig::default()).await.unwrap();
+        // `addMedia` for a guest defaults to `false`: a legacy row written by the
+        // former reset behaviour must not count as an override.
+        sqlx::query(
+            "INSERT INTO role_rights (surface, action, role, allowed) \
+             VALUES ('overlay', 'addMedia', 'guest', 0)",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        let table = load_table(&db).await.unwrap();
+        assert_eq!(table.override_count(), 0);
+        assert!(!table.allowed(Surface::Overlay, Action::AddMedia, RightsRole::Guest));
+    }
+
+    /// Rows stored for one cell, the diagnostic used by the reset tests.
+    async fn stored_rows(db: &Db) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM role_rights")
+            .fetch_one(db.pool())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn setting_a_cell_back_to_its_default_removes_the_override() {
+        let db = Db::open_in_memory(&DbConfig::default()).await.unwrap();
+        let cell = |allowed| RightsCell {
+            surface: Surface::Overlay,
+            action: Action::TriggerPlayback,
+            role: RightsRole::Guest,
+            allowed,
+        };
+        // The built-in default for this cell is `false`: storing `true` creates
+        // an override, storing `false` again must leave no row behind.
+        save_table(&db, &[cell(true)], None).await.unwrap();
+        assert_eq!(stored_rows(&db).await, 1);
+
+        save_table(&db, &[cell(false)], None).await.unwrap();
+        assert_eq!(stored_rows(&db).await, 0);
+        let table = load_table(&db).await.unwrap();
+        assert_eq!(
+            table.override_of(Surface::Overlay, Action::TriggerPlayback, RightsRole::Guest),
+            None
+        );
+        assert!(!table.allowed(Surface::Overlay, Action::TriggerPlayback, RightsRole::Guest));
+    }
+
+    /// Stored `discordAdminIsAdmin` row, `None` when the default applies.
+    async fn stored_flag(db: &Db) -> Option<String> {
+        sqlx::query_scalar("SELECT value FROM server_flags WHERE key = ?")
+            .bind("discordAdminIsAdmin")
+            .fetch_optional(db.pool())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn setting_the_discord_flag_back_to_its_default_removes_the_row() {
+        let db = Db::open_in_memory(&DbConfig::default()).await.unwrap();
+
+        save_table(&db, &[], Some(false)).await.unwrap();
+        assert_eq!(stored_flag(&db).await.as_deref(), Some("false"));
+
+        // `true` is the built-in default: the row must go away so a future
+        // default change applies instead of being shadowed by a stale row.
+        save_table(&db, &[], Some(true)).await.unwrap();
+        assert_eq!(stored_flag(&db).await, None);
+        assert!(load_table(&db).await.unwrap().discord_admin_is_admin());
     }
 
     #[test]

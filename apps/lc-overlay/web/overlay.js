@@ -191,6 +191,13 @@
     placementEditor.syncLayout(state.overlayConfig?.layout);
   };
 
+  // A shared frame names the job it was asked for. It can reach this overlay
+  // once another job is on screen: that job must not be touched.
+  const isForAnotherJob = (payload) => {
+    const jobId = overlayLegacyPlaybackUtils.normalizeJobId(payload?.jobId);
+    return jobId !== null && jobId !== (state.activePlayback?.jobId ?? null);
+  };
+
   // Shared pause/resume: the server sends the same state to every overlay of
   // the guild. The media element is paused/resumed without echoing the event
   // back as a new pause request (see the suppress flags in the media render).
@@ -198,6 +205,9 @@
     const paused = payload?.paused === true;
     const guildId = typeof payload?.guildId === 'string' ? payload.guildId : null;
     if (guildId && typeof state.activeGuildId === 'string' && guildId !== state.activeGuildId) {
+      return;
+    }
+    if (isForAnotherJob(payload)) {
       return;
     }
     state.guildPaused = paused;
@@ -235,6 +245,9 @@
   const onSeek = (payload) => {
     const guildId = typeof payload?.guildId === 'string' ? payload.guildId : null;
     if (guildId && typeof state.activeGuildId === 'string' && guildId !== state.activeGuildId) {
+      return;
+    }
+    if (isForAnotherJob(payload)) {
       return;
     }
     const element = state.activePlayableElement;

@@ -1382,3 +1382,99 @@ async fn a_live_refuses_pause_and_seek() {
         SeekResult::NotSeekable
     );
 }
+
+/// Sink qui retient le moteur dans `on_play` (verrou tenu) jusqu'à l'ouverture.
+#[derive(Clone)]
+struct GatedSink {
+    /// Guilde dont le `play` est retenu.
+    held: GuildId,
+    entered: std::sync::Arc<tokio::sync::Semaphore>,
+    gate: std::sync::Arc<tokio::sync::Semaphore>,
+}
+
+impl lc_playback::PlaybackSink for GatedSink {
+    async fn on_play(&self, guild_id: &GuildId, _payload: lc_protocol::PlayPayload) -> usize {
+        if *guild_id == self.held {
+            self.entered.add_permits(1);
+            self.gate.acquire().await.unwrap().forget();
+        }
+        1
+    }
+
+    async fn on_stop(&self, _guild_id: &GuildId, _payload: lc_protocol::StopPayload) {}
+}
+
+/// Demande une pause pendant que le moteur est retenu par une autre guilde.
+/// Une seconde passe avant qu'il se libère ; `finish` y termine le job visé.
+async fn pause_while_busy(
+    finish: bool,
+) -> (
+    lc_playback::PlaybackEngine<GatedSink, support::SharedClock>,
+    GuildId,
+    lc_domain::PlaybackJob,
+    PauseResult,
+) {
+    let db = support::memory_db().await;
+    let clock = support::SharedClock::new(support::now());
+    let guild = support::guild_id();
+    let other = GuildId::parse("223456789012345678").unwrap();
+    let sink = GatedSink {
+        held: other.clone(),
+        entered: std::sync::Arc::new(tokio::sync::Semaphore::new(0)),
+        gate: std::sync::Arc::new(tokio::sync::Semaphore::new(0)),
+    };
+    let engine = lc_playback::PlaybackEngine::new(
+        db.clone(),
+        PlaybackConfig::default(),
+        sink.clone(),
+        clock.clone(),
+    );
+    let target = sample_job(guild.clone(), clock.now());
+    engine.enqueue(&target).await.unwrap();
+    let blocker = sample_job(other, clock.now());
+
+    let request = async {
+        sink.entered.acquire().await.unwrap().forget();
+        let pause = engine.pause(&guild, None);
+        tokio::pin!(pause);
+        let wait = std::time::Duration::from_millis(300);
+        assert!(
+            tokio::time::timeout(wait, pause.as_mut()).await.is_err(),
+            "la pause doit attendre le moteur"
+        );
+        if finish {
+            let jobs = db.playback_jobs();
+            jobs.finish(target.id, JobStatus::Done, clock.now())
+                .await
+                .unwrap();
+        }
+        clock.advance(TimeDuration::seconds(1));
+        sink.gate.add_permits(1);
+        pause.await.unwrap()
+    };
+    let (enqueued, result) = tokio::join!(engine.enqueue(&blocker), request);
+    enqueued.unwrap();
+    (engine, guild, target, result)
+}
+
+/// Une pause demandée pendant que le moteur est occupé porte sur ce qui joue
+/// quand elle est posée : un job fini entre-temps n'est pas mis en pause.
+#[tokio::test]
+async fn une_pause_en_attente_ne_fige_pas_un_job_fini() {
+    let (engine, guild, _, result) = pause_while_busy(true).await;
+    assert_eq!(result, PauseResult::NoJob);
+    assert!(engine.paused_state(&guild).await.is_none());
+}
+
+/// Le temps passé à attendre le moteur compte comme du temps joué : la pause
+/// est datée de l'instant où elle est posée.
+#[tokio::test]
+async fn une_pause_en_attente_est_datee_de_sa_pose() {
+    let (_, _, target, result) = pause_while_busy(false).await;
+    let PauseResult::Paused(pause) = result else {
+        panic!("la pause devait être posée : {result:?}");
+    };
+    assert_eq!(pause.job_id, Some(target.id));
+    assert_eq!(pause.paused_at, support::date(NOW_MS + 1_000));
+    assert_eq!(pause.remaining_ms, 4_000);
+}

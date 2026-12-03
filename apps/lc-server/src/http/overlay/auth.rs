@@ -77,10 +77,10 @@ impl AuthedOverlayClient {
     /// Rôle du client dans sa guilde.
     ///
     /// A session mode forced to `invite_read_only` by the admin console wins
-    /// over the attached member's role: the device is then read-only for every
-    /// REST route, without waiting for a reconnection. Otherwise the member's
-    /// role is authoritative, and an overlay without a member falls back to
-    /// the persisted session mode (`normal` → member role).
+    /// over the attached member's role: the device is then a guest for the
+    /// rights matrix, without waiting for a reconnection. Otherwise the
+    /// member's role is authoritative, and an overlay without a member falls
+    /// back to the persisted session mode (`normal` → member role).
     pub fn role(&self) -> lc_domain::GuildRole {
         if self.client.session_mode == lc_domain::OverlaySessionMode::InviteReadOnly {
             return lc_domain::GuildRole::Guest;
@@ -98,10 +98,13 @@ impl AuthedOverlayClient {
 
     /// `true` si la session est en lecture seule (rôle invité).
     ///
-    /// Les routes qui écrivent (board média : `POST`, `PATCH`, `DELETE`) doivent
-    /// refuser la requête avec `403 {"error":"read_only_session"}` lorsque
-    /// cette méthode renvoie `true` (cf. `media_board.rs`,
-    /// `ensure_writable`). Les routes de lecture (`GET`) restent autorisées.
+    /// Les écritures du board média (`POST`, `PATCH`, `DELETE` items, uploads,
+    /// import, compose, édition, couverture, artwork, `say`) refusent la requête
+    /// avec `403 {"error":"read_only_session"}` lorsque cette méthode renvoie
+    /// `true` (cf. `media_board.rs`, `ensure_writable`). Les autres routes
+    /// (queue, administration, réglages, purge) suivent la matrice de droits :
+    /// un invité y accède quand la colonne `guest` accorde l'action, et les
+    /// routes de lecture (`GET`) restent autorisées.
     pub fn is_read_only(&self) -> bool {
         self.role() == lc_domain::GuildRole::Guest
     }

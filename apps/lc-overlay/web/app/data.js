@@ -661,14 +661,21 @@ export function loadQueue(options = {}) {
   return dedupe(`queue:${guildId}`, () => loadQueueForGuild(guildId, quiet, render));
 }
 
-async function loadQueueForGuild(guildId, quiet, render = true) {
+async function loadQueueForGuild(guildId, quiet, renderRequested = true) {
   const token = requestToken(`queue:${guildId}`);
+  let render = renderRequested;
   try {
     const body = await apiForGuild(guildId, 'GET', '/overlay/queue');
     if (!isLatest(token) || guildId !== state.activeGuildId) {
       return;
     }
+    const previous = state.queue.playing;
     state.queue = { playing: body.playing || null, pending: body.pending || [], at: Date.now() };
+    // A background read leaves the view alone for the same job only: once the
+    // job changed or ended, what is on screen is wrong.
+    if ((previous && previous.id) !== (state.queue.playing && state.queue.playing.id)) {
+      render = true;
+    }
     state.queueLoaded = true;
     state.queueError = null;
     state.queueStale = false;

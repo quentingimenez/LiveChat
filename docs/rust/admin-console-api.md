@@ -178,7 +178,12 @@ Le drapeau `discordAdminIsAdmin` (défaut `true`, ligne absente de
 `server_flags`) traite un administrateur du serveur Discord comme la colonne
 `admin`. Il ne remplace pas un compte lié pour `msg`, `tts` et `mediaAdd`, qui
 exigent toujours un membre actif lié (`lc_discord::rights::check`) ; un
-administrateur non lié y reste dans la colonne `none`.
+administrateur non lié y reste dans la colonne `none`. Il commande aussi
+l'escalade de `/pair-code` : un administrateur Discord ne produit un code
+donnant le rôle LiveChat `admin` que si le drapeau est actif ; désactivé, son
+code normal crée un membre `member` comme celui d'un utilisateur
+non-administrateur (`lc_discord::handlers::handle_pair_code`). Le rôle est figé
+dans le code à l'émission.
 
 Cellules figées (renvoyées avec `"fixed": true`, refusées en écriture avec
 `400 fixed_right`) : toute la colonne `admin` de `overlay` et `extension`,

@@ -123,7 +123,7 @@ Les rôles sont stockés en majuscules (`ADMIN`, `MEMBER`, `GUEST`) et sérialis
 
 `GuildRole::session_mode` fait la conversion inverse : `GUEST` donne `invite_read_only`, `ADMIN` et `MEMBER` donnent `normal`. `GuildRole::from_pairing_mode` convertit un code legacy : `NORMAL` donne `member`, `INVITE_READ_ONLY` donne `guest`.
 
-Un code `/pair-code` peut porter `grants_admin` (`pairing_codes.grants_admin`, migration 0007) : `lc-discord` le pose quand l'auteur Discord a la permission Administrateur **et** que le mode est `normal`. À la consommation, `POST /overlay/pair/consume` donne `admin` au nouveau membre ; le rôle est figé à l'appairage, aucune permission Discord n'est relue ensuite. Un code `invite` ne donne jamais l'admin.
+Un code `/pair-code` peut porter `grants_admin` (`pairing_codes.grants_admin`, migration 0007) : `lc-discord` le pose quand l'auteur Discord a la permission Administrateur, que le mode est `normal` **et** que le drapeau `discordAdminIsAdmin` est actif (défaut). Drapeau désactivé, son code est un code normal ordinaire : à la consommation, le membre créé est `member`. À la consommation avec `grants_admin`, `POST /overlay/pair/consume` donne `admin` au nouveau membre ; le rôle est figé à l'appairage, aucune permission Discord n'est relue ensuite. Un code `invite` ne donne jamais l'admin.
 
 ### Règle du dernier admin
 

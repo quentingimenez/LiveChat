@@ -661,9 +661,13 @@ async fn handle_pair_code(
         ),
     };
     // Discord Administrator in normal mode → the paired overlay becomes a
-    // LiveChat admin. Frozen at pairing: later permission changes do not
-    // re-sync existing members.
-    let grants_admin = mode == PairingMode::Normal && author.is_admin;
+    // LiveChat admin, unless the Discord-admin switch is off: then the code
+    // behaves like any other member's and grants nothing beyond `member`.
+    // Frozen at pairing: later permission changes do not re-sync existing
+    // members.
+    let grants_admin = mode == PairingMode::Normal
+        && author.is_admin
+        && ctx.rights().table().discord_admin_is_admin();
     let entry = PairingCodeEntry {
         code,
         guild_id: guild_id.clone(),

@@ -1129,6 +1129,52 @@ async fn pair_consume_admin_pairing_code_grants_admin() {
     assert_eq!(member.role, GuildRole::Admin);
 }
 
+#[tokio::test]
+async fn pair_consume_code_without_grants_admin_creates_a_member() {
+    let dir = TempDir::new().expect("tempdir");
+    let (app, db) = harness(dir.path()).await;
+    // Le code d'un administrateur Discord dont le drapeau
+    // `discordAdminIsAdmin` est désactivé : `grants_admin = false`, donc le
+    // rôle suit le mode normal (`member`).
+    let code = pairing_entry(
+        "MEMBER42",
+        &guild(),
+        PairingMode::Normal,
+        false,
+        Some("Chef"),
+        Some(fixed_now() + Duration::minutes(5)),
+    );
+    db.pairing_codes()
+        .create(&code)
+        .await
+        .expect("code membre créé");
+
+    let (status, _, bytes) = send(
+        &app,
+        request(
+            Method::POST,
+            "/overlay/pair/consume",
+            None,
+            Some(&json!({"code": "MEMBER42"})),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let body = body_json(&bytes);
+    assert_eq!(body["role"], "member");
+    assert_eq!(body["sessionMode"], "normal");
+
+    let member_id =
+        GuildMemberId::parse(body["memberId"].as_str().expect("memberId")).expect("uuid");
+    let member = db
+        .guild_members()
+        .get(member_id)
+        .await
+        .expect("lecture membre")
+        .expect("membre créé");
+    assert_eq!(member.role, GuildRole::Member);
+}
+
 // --------------------------------------------------------------------------
 // GET /overlay/media/{assetId}
 // --------------------------------------------------------------------------

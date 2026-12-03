@@ -244,6 +244,42 @@ async fn pair_code_d_un_membre_n_accorde_pas_l_admin() {
 }
 
 #[tokio::test]
+async fn pair_code_admin_discord_ne_grante_pas_l_admin_quand_le_drapeau_est_desactive() {
+    let mut ctx = FakeBotContext::new().await.expect("contexte");
+    let mut table = ctx.rights_table();
+    table.set_discord_admin_is_admin(false);
+    ctx.set_rights(table);
+
+    let outcome = dispatch(
+        &ctx,
+        invocation(
+            CommandInput::PairCode(PairCodeInput {
+                mode: PairingMode::Normal,
+            }),
+            admin_author(),
+            Some(guild()),
+            Lang::Fr,
+        ),
+    )
+    .await;
+
+    // Le drapeau coupe l'escalade : l'admin Discord produit un code normal
+    // ordinaire, dont la consommation crée un membre `member`.
+    let codes = ctx.db().pairing_codes().list().await.expect("codes");
+    assert_eq!(codes.len(), 1);
+    assert!(
+        !codes[0].grants_admin,
+        "drapeau désactivé : le code ne doit accorder aucun rôle admin"
+    );
+    assert_eq!(codes[0].mode, PairingMode::Normal);
+    let description = description(&outcome);
+    assert!(
+        !description.contains(strings(Lang::Fr).pair_code_grants_admin),
+        "{description}"
+    );
+}
+
+#[tokio::test]
 async fn pair_code_sans_guilde_renvoie_une_erreur_generique() {
     let ctx = FakeBotContext::new().await.expect("contexte");
     let outcome = dispatch(

@@ -56,6 +56,7 @@ export interface DiscordLink {
 }
 
 export interface OverlayGuildSettings {
+  /** 0..1 fraction, not a percentage. */
   volume: number;
   mediaMuted: boolean;
   paused: boolean;

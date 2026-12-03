@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'preact/hooks';
+import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import {
   getGuild,
   getRights,
@@ -43,6 +43,18 @@ import { effectivePermissions, MODE_LABELS, roleLabel } from '../rights';
 import { useAsync } from '../use-async';
 
 type DeviceFilter = 'all' | 'online' | 'readonly' | 'outdated';
+
+/**
+ * The admin API stores an overlay volume as a 0..1 fraction, while the dialog's
+ * slider and label work in whole percents.
+ */
+export function volumePercentFromFraction(fraction: number): number {
+  return Math.round(Math.min(1, Math.max(0, fraction)) * 100);
+}
+
+export function volumeFractionFromPercent(percent: number): number {
+  return Math.min(100, Math.max(0, percent)) / 100;
+}
 
 const FILTERS: ReadonlyArray<{ value: DeviceFilter; label: string }> = [
   { value: 'all', label: 'Tous' },
@@ -395,6 +407,13 @@ export function DeviceDialog({
   const [paused, setPaused] = useState(false);
   const [busy, setBusy] = useState(false);
   const [saveError, setSaveError] = useState<unknown>(null);
+  const touched = useRef({
+    label: false,
+    mode: false,
+    volume: false,
+    mediaMuted: false,
+    paused: false,
+  });
 
   useEffect(() => {
     const controller = new AbortController();
@@ -430,12 +449,24 @@ export function DeviceDialog({
       return;
     }
     const enriched = detail.overlays?.clients?.find((item) => item.id === client.id);
-    setLabel(enriched?.label ?? client.label);
-    setMode(enriched?.sessionMode ?? client.sessionMode);
+    // A slow guild-detail response must not overwrite a field the user already
+    // edited; each field hydrates independently until it is touched.
+    if (!touched.current.label) {
+      setLabel(enriched?.label ?? client.label);
+    }
+    if (!touched.current.mode) {
+      setMode(enriched?.sessionMode ?? client.sessionMode);
+    }
     if (enriched?.guildSettings) {
-      setVolume(enriched.guildSettings.volume);
-      setMediaMuted(enriched.guildSettings.mediaMuted);
-      setPaused(enriched.guildSettings.paused);
+      if (!touched.current.volume) {
+        setVolume(volumePercentFromFraction(enriched.guildSettings.volume));
+      }
+      if (!touched.current.mediaMuted) {
+        setMediaMuted(enriched.guildSettings.mediaMuted);
+      }
+      if (!touched.current.paused) {
+        setPaused(enriched.guildSettings.paused);
+      }
     }
   }, [detail, client.id, client.label, client.sessionMode]);
 
@@ -467,7 +498,11 @@ export function DeviceDialog({
         sessionMode: mode,
       });
       if (detailAvailable) {
-        await updateOverlayGuildSettings(client.id, { volume, mediaMuted, paused });
+        await updateOverlayGuildSettings(client.id, {
+          volume: volumeFractionFromPercent(volume),
+          mediaMuted,
+          paused,
+        });
       }
       notify(
         `${trimmed || client.label} : session « ${MODE_LABELS[mode]} ».${
@@ -563,7 +598,10 @@ export function DeviceDialog({
           maxlength={120}
           aria-label="Nom de l’appareil"
           value={label}
-          onInput={(event) => setLabel(event.currentTarget.value)}
+          onInput={(event) => {
+            touched.current.label = true;
+            setLabel(event.currentTarget.value);
+          }}
         />
       </div>
 
@@ -575,7 +613,10 @@ export function DeviceDialog({
             name="mode"
             value="normal"
             checked={mode === 'normal'}
-            onChange={() => setMode('normal')}
+            onChange={() => {
+              touched.current.mode = true;
+              setMode('normal');
+            }}
           />
           <strong>Contrôle complet</strong>
           <span>
@@ -589,7 +630,10 @@ export function DeviceDialog({
             name="mode"
             value="invite_read_only"
             checked={mode === 'invite_read_only'}
-            onChange={() => setMode('invite_read_only')}
+            onChange={() => {
+              touched.current.mode = true;
+              setMode('invite_read_only');
+            }}
           />
           <strong>Lecture seule</strong>
           <span>
@@ -618,7 +662,10 @@ export function DeviceDialog({
                   max={100}
                   step={5}
                   value={volume}
-                  onInput={(event) => setVolume(Number(event.currentTarget.value))}
+                  onInput={(event) => {
+                    touched.current.volume = true;
+                    setVolume(Number(event.currentTarget.value));
+                  }}
                 />
                 <output class="num" for="dev-volume">
                   {volume} %
@@ -627,14 +674,20 @@ export function DeviceDialog({
               <span class="lbl">Son des médias</span>
               <Switch
                 checked={mediaMuted}
-                onChange={setMediaMuted}
+                onChange={(checked) => {
+                  touched.current.mediaMuted = true;
+                  setMediaMuted(checked);
+                }}
                 label="Couper le son"
                 hint="Les médias restent affichés, sans leur son."
               />
               <span class="lbl">Coupe locale</span>
               <Switch
                 checked={paused}
-                onChange={setPaused}
+                onChange={(checked) => {
+                  touched.current.paused = true;
+                  setPaused(checked);
+                }}
                 label="Couper cette guilde sur cet appareil"
                 hint="Plus aucun média de cette guilde ne s’affiche sur cet appareil."
               />

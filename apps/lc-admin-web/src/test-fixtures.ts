@@ -188,7 +188,7 @@ export const guildDetailFixture: GuildDetail = {
             role: 'admin' as const,
             overlayVersion: '3.4.0',
             platform: 'windows',
-            guildSettings: { volume: 80, mediaMuted: false, paused: false },
+            guildSettings: { volume: 0.8, mediaMuted: false, paused: false },
           }
         : {
             ...client,
@@ -196,7 +196,7 @@ export const guildDetailFixture: GuildDetail = {
             role: 'guest' as const,
             overlayVersion: '3.1.2',
             platform: 'windows',
-            guildSettings: { volume: 100, mediaMuted: false, paused: false },
+            guildSettings: { volume: 1, mediaMuted: false, paused: false },
           },
     ),
   },

@@ -848,3 +848,319 @@ async fn guest_management_routes_allow_when_granted() {
     let (status, _) = overlay_call(&harness, Method::GET, "/overlay/guild", &token).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
+
+/// Rows of the `rights.update` audit action, oldest first.
+async fn rights_audit_rows(harness: &Harness) -> Vec<(String, String, String, i64)> {
+    sqlx::query_as(
+        "SELECT action, method, path, status FROM admin_audit \
+         WHERE action = 'rights.update' ORDER BY id",
+    )
+    .fetch_all(harness.db().pool())
+    .await
+    .expect("audit rows")
+}
+
+/// Stored `role_rights` row of one cell, `None` when the default applies.
+async fn stored_cell(harness: &Harness, surface: &str, action: &str, role: &str) -> Option<i64> {
+    sqlx::query_scalar(
+        "SELECT allowed FROM role_rights \
+         WHERE surface = ? AND action = ? AND role = ?",
+    )
+    .bind(surface)
+    .bind(action)
+    .bind(role)
+    .fetch_optional(harness.db().pool())
+    .await
+    .expect("stored cell")
+}
+
+/// `PUT` of the Discord flag alone.
+async fn set_discord_flag(harness: &Harness, value: bool) -> (StatusCode, Value) {
+    harness
+        .call_json(
+            Method::PUT,
+            "/admin/api/rights",
+            &json!({"cells": [], "discordAdminIsAdmin": value}),
+        )
+        .await
+}
+
+#[tokio::test]
+async fn get_exposes_all_73_cells_with_their_flags() {
+    let harness = Harness::new().await;
+    let (status, body) = harness.call(Method::GET, "/admin/api/rights").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let mut editable = 0;
+    let mut fixed = 0;
+    for surface in body["surfaces"].as_array().expect("surfaces") {
+        for action in surface["actions"].as_array().expect("actions") {
+            for cell in action["cells"].as_object().expect("cells").values() {
+                assert!(cell["allowed"].is_boolean(), "{cell}");
+                assert!(cell["default"].is_boolean(), "{cell}");
+                if cell["fixed"] == true {
+                    fixed += 1;
+                } else {
+                    editable += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(editable, 52, "editable cells of the three surfaces");
+    assert_eq!(
+        fixed, 21,
+        "fixed cells: 13 admin overlay + receiveMedia, 2 admin extension, 4 discord.info"
+    );
+    assert_eq!(editable + fixed, 73);
+}
+
+/// Couverture exhaustive : chaque cellule éditable bascule dans les deux sens,
+/// le GET reflète la valeur, et le retour au défaut ne laisse aucune ligne.
+#[tokio::test]
+async fn every_editable_cell_toggles_both_ways() {
+    let harness = Harness::new().await;
+    let (status, body) = harness.call(Method::GET, "/admin/api/rights").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let mut cells: Vec<(String, String, String, bool)> = Vec::new();
+    for surface in body["surfaces"].as_array().expect("surfaces") {
+        let surface_id = surface["id"].as_str().expect("surface id").to_owned();
+        for action in surface["actions"].as_array().expect("actions") {
+            let action_id = action["id"].as_str().expect("action id").to_owned();
+            for (role, cell) in action["cells"].as_object().expect("cells") {
+                if cell["fixed"] == false {
+                    cells.push((
+                        surface_id.clone(),
+                        action_id.clone(),
+                        role.clone(),
+                        cell["default"].as_bool().expect("default"),
+                    ));
+                }
+            }
+        }
+    }
+    assert_eq!(cells.len(), 52);
+
+    for (surface, action, role, default) in cells {
+        let id = format!("{surface}.{action}.{role}");
+        let (status, response) = put_cell(&harness, &surface, &action, &role, !default).await;
+        assert_eq!(status, StatusCode::OK, "{id}: {response}");
+
+        let (status, get) = harness.call(Method::GET, "/admin/api/rights").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            find_action(&get, &surface, &action)["cells"][&role]["allowed"],
+            !default,
+            "{id}: GET after PUT"
+        );
+
+        // Back to the built-in default: the contract says a missing row means
+        // the default, so the override must be deleted, not rewritten.
+        let (status, _) = put_cell(&harness, &surface, &action, &role, default).await;
+        assert_eq!(status, StatusCode::OK, "{id}: reset");
+        assert_eq!(
+            stored_cell(&harness, &surface, &action, &role).await,
+            None,
+            "{id}: reset must delete the override row"
+        );
+    }
+}
+
+#[tokio::test]
+async fn every_fixed_cell_is_refused_without_partial_write() {
+    let harness = Harness::new().await;
+    let overlay_admin = [
+        "receiveMedia",
+        "viewQueue",
+        "viewBoard",
+        "triggerPlayback",
+        "stopPlayback",
+        "addMedia",
+        "editOwnMedia",
+        "editAnyMedia",
+        "moderateQueue",
+        "manageMembers",
+        "manageInvites",
+        "manageSettings",
+        "purgeGuild",
+    ];
+    let mut fixed: Vec<(&str, &str, &str)> = overlay_admin
+        .iter()
+        .map(|action| ("overlay", *action, "admin"))
+        .collect();
+    fixed.push(("overlay", "receiveMedia", "guest"));
+    fixed.push(("overlay", "receiveMedia", "member"));
+    fixed.push(("extension", "pair", "admin"));
+    fixed.push(("extension", "send", "admin"));
+    for role in ["none", "guest", "member", "admin"] {
+        fixed.push(("discord", "info", role));
+    }
+    assert_eq!(fixed.len(), 21);
+
+    for (surface, action, role) in fixed {
+        // A valid cell precedes the fixed one: the whole request must be
+        // rejected before anything is written.
+        let request = json!({"cells": [
+            {"surface": "overlay", "action": "triggerPlayback", "role": "guest", "allowed": true},
+            {"surface": surface, "action": action, "role": role, "allowed": false},
+        ]});
+        let (status, response) = harness
+            .call_json(Method::PUT, "/admin/api/rights", &request)
+            .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "{surface}.{action}.{role}: {response}"
+        );
+        assert_eq!(response["error"], "fixed_right");
+    }
+
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM role_rights")
+        .fetch_one(harness.db().pool())
+        .await
+        .expect("comptage");
+    assert_eq!(rows, 0, "a refused request must not write its valid cell");
+}
+
+#[tokio::test]
+async fn setting_the_discord_flag_back_to_true_removes_the_override() {
+    let harness = Harness::new().await;
+
+    let (status, body) = set_discord_flag(&harness, false).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["discordAdminIsAdmin"], false);
+    let stored: Option<String> =
+        sqlx::query_scalar("SELECT value FROM server_flags WHERE key = 'discordAdminIsAdmin'")
+            .fetch_optional(harness.db().pool())
+            .await
+            .expect("flag stocké");
+    assert_eq!(stored.as_deref(), Some("false"));
+
+    // `true` is the built-in default: the row must be deleted so a future
+    // default change applies instead of being shadowed.
+    let (status, body) = set_discord_flag(&harness, true).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["discordAdminIsAdmin"], true);
+    let stored: Option<String> =
+        sqlx::query_scalar("SELECT value FROM server_flags WHERE key = 'discordAdminIsAdmin'")
+            .fetch_optional(harness.db().pool())
+            .await
+            .expect("flag stocké");
+    assert_eq!(stored, None);
+}
+
+#[tokio::test]
+async fn duplicate_cells_are_refused_without_writing() {
+    let harness = Harness::new().await;
+    let cell = json!({
+        "surface": "overlay",
+        "action": "triggerPlayback",
+        "role": "guest",
+        "allowed": true,
+    });
+    let (status, body) = harness
+        .call_json(
+            Method::PUT,
+            "/admin/api/rights",
+            &json!({"cells": [cell.clone(), cell]}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"], "invalid_payload");
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM role_rights")
+        .fetch_one(harness.db().pool())
+        .await
+        .expect("comptage");
+    assert_eq!(rows, 0);
+}
+
+#[tokio::test]
+async fn empty_cells_only_audits_one_row() {
+    let harness = Harness::new().await;
+    let (status, body) = harness
+        .call_json(Method::PUT, "/admin/api/rights", &json!({"cells": []}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["discordAdminIsAdmin"], true);
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM role_rights")
+        .fetch_one(harness.db().pool())
+        .await
+        .expect("comptage");
+    assert_eq!(rows, 0);
+    assert_eq!(
+        rights_audit_rows(&harness).await,
+        vec![(
+            "rights.update".to_owned(),
+            "PUT".to_owned(),
+            "/admin/api/rights".to_owned(),
+            200
+        )]
+    );
+}
+
+#[tokio::test]
+async fn a_failed_put_still_writes_exactly_one_audit_row() {
+    let harness = Harness::new().await;
+    let (status, body) = put_cell(&harness, "overlay", "addMedia", "admin", false).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(
+        rights_audit_rows(&harness).await,
+        vec![(
+            "rights.update".to_owned(),
+            "PUT".to_owned(),
+            "/admin/api/rights".to_owned(),
+            400
+        )]
+    );
+}
+
+#[tokio::test]
+async fn a_put_from_a_foreign_origin_is_refused_without_writing() {
+    let harness = Harness::new().await;
+    let mut request = harness.request_json(
+        Method::PUT,
+        "/admin/api/rights",
+        &json!({"cells": [{
+            "surface": "overlay",
+            "action": "triggerPlayback",
+            "role": "guest",
+            "allowed": true,
+        }]}),
+    );
+    request.headers_mut().insert(
+        header::ORIGIN,
+        header::HeaderValue::from_static("https://evil.example"),
+    );
+    let (status, _, bytes) = harness.send(request).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(json_or_null(&bytes)["error"], "invalid_origin");
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM role_rights")
+        .fetch_one(harness.db().pool())
+        .await
+        .expect("comptage");
+    assert_eq!(rows, 0);
+}
+
+#[tokio::test]
+async fn two_concurrent_puts_on_the_same_cell_do_not_fail() {
+    // A file-backed database gives two real SQLite writers, unlike the
+    // single-connection in-memory harness.
+    let harness = Harness::with_file_db(2).await;
+    let (first, second) = tokio::join!(
+        put_cell(&harness, "overlay", "triggerPlayback", "guest", true),
+        put_cell(&harness, "overlay", "triggerPlayback", "guest", false),
+    );
+    assert_eq!(first.0, StatusCode::OK, "{}", first.1);
+    assert_eq!(second.0, StatusCode::OK, "{}", second.1);
+
+    // Last writer wins; the stored state stays consistent with the GET.
+    let (status, body) = harness.call(Method::GET, "/admin/api/rights").await;
+    assert_eq!(status, StatusCode::OK);
+    let allowed = find_action(&body, "overlay", "triggerPlayback")["cells"]["guest"]["allowed"]
+        .as_bool()
+        .expect("allowed");
+    assert_eq!(
+        stored_cell(&harness, "overlay", "triggerPlayback", "guest").await,
+        if allowed { Some(1) } else { None }
+    );
+}

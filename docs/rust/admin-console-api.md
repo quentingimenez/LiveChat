@@ -157,7 +157,11 @@ place de `MEDIA_BOARD_MAX_TOTAL_MB` quand elle est renseignée.
 Table `role_rights (surface TEXT, action TEXT, role TEXT, allowed INTEGER,
 PRIMARY KEY (surface, action, role))` (migration `0012_role_rights.sql`), plus
 le drapeau `discordAdminIsAdmin` (table `server_flags(key, value)` dans la
-même migration). Une ligne absente = valeur par défaut.
+même migration). Une ligne absente = valeur par défaut. Une écriture qui remet
+une cellule (ou le drapeau) à sa valeur par défaut **supprime** la ligne au lieu
+de la réécrire : un `PUT` consécutif au bouton « Valeurs par défaut » ne laisse
+donc aucun override égal au défaut, et un futur changement de défaut produit
+s'applique. Une ligne héritée égale au défaut est ignorée à la lecture.
 
 Surfaces, actions et colonnes :
 
@@ -196,9 +200,11 @@ Cellules figées (renvoyées avec `"fixed": true`, refusées en écriture avec
  "discordAdminIsAdmin":true}
 ```
 `PUT /admin/api/rights` `{"cells":[{"surface","action","role","allowed"}],
-"discordAdminIsAdmin"?: bool}` → même réponse que le `GET`. Après écriture :
-le cache des droits est rechargé et les overlays connectés reçoivent
-`rights.changed` (§ 6).
+"discordAdminIsAdmin"?: bool}` → même réponse que le `GET`. `cells` peut être
+vide (seul le drapeau change) ; une cellule à sa valeur par défaut est supprimée
+de `role_rights`, et `discordAdminIsAdmin: true` supprime la ligne
+`server_flags`. Après écriture : le cache des droits est rechargé et les
+overlays connectés reçoivent `rights.changed` (§ 6).
 
 Application : un service `RightsStore` (cache en mémoire, `Arc<RwLock<…>>`
 dans `AppState`) remplace les appels directs à `GuildRole::can` côté serveur

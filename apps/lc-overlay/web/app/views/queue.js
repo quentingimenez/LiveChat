@@ -355,6 +355,8 @@ let pauseGuildId = null;
 let lastPaused = null;
 let lastPausedRemaining = null;
 let onAirDragging = false;
+// The job the visible on-air bar was painted for, null while the bar is hidden.
+let onAirJobId = null;
 let lastPendingCount = 0;
 let pendingWidth = 0;
 // Kept across renders: replacing this node on every queue/guilds update would
@@ -446,6 +448,11 @@ export function tickQueueClock(now = Date.now()) {
   const playing = state.queue.playing;
   if (!playing) {
     return;
+  }
+  // The job changed since the bar was painted: the fill on screen still belongs
+  // to the previous media, so it must be replaced, not slid back to the start.
+  if (onAirJobId !== null && playing.id !== onAirJobId) {
+    renderOnAir();
   }
   const pause = sharedPause();
   const clock = queueClock(playing, now, pause);
@@ -901,6 +908,7 @@ export function renderOnAir() {
   const playing = state.queue.playing;
   if (!playing || !state.activeGuildId || locallyCut()) {
     bar.hidden = true;
+    onAirJobId = null;
     lastPendingCount = 0;
     return;
   }
@@ -910,7 +918,10 @@ export function renderOnAir() {
   const clock = queueClock(playing, Date.now(), pause);
   // Keep the currently visible position across the rebuild: pausing, resuming
   // or reopening the queue tab must not snap the fill back to the server ratio.
-  const visualRatio = onAirVisualRatio();
+  // Only for the same job: the fill left by the previous media ended at 100 %,
+  // and a new media must appear at its own position.
+  const visualRatio = playing.id === onAirJobId ? onAirVisualRatio() : null;
+  onAirJobId = playing.id;
   const { backSec, forwardSec } = seekStepSeconds();
   // Do not reserve the pending slot when the queue is empty: the seek track
   // takes the whole width. When the first media arrives, the slot expands and

@@ -6,6 +6,7 @@ import { api, run } from '../core/api.js';
 import { isObsolete, newestVersion, platformLabel, presenceSinceLabel as devicePresenceLabel, sessionModeLabel } from '../core/device-helpers.js';
 import { avatarNode, clearSettingsDirty, h, icon, resetOnDoubleClick } from '../core/dom.js';
 import { formatCode, relativeTime } from '../core/format.js';
+import { memberPresence } from '../core/member-presence.js';
 import { bindRangeFill } from '../core/range-fill.js';
 import { activeGuild, can, ROLE_LABELS, state } from '../core/state.js';
 import { DEFAULT_VOLUME_PERCENT } from '../core/sound.js';
@@ -192,16 +193,19 @@ function listCell(label, ...children) {
   return h('div', { class: 'list-cell', 'data-label': label }, ...children);
 }
 
-// A muted overlay closes its socket, so the server sees it offline. For this
-// device the reason is known: say so instead of a last-seen time.
-function presenceLabel(member, selfMuted) {
-  if (member.connected) {
-    return 'En ligne';
-  }
-  if (member.isSelf && selfMuted) {
-    return 'Guilde coupée ici';
-  }
-  return relativeTime(member.lastSeenAt);
+// Avatar of a member or device row. The dot repeats the « En ligne » label of
+// the row: decoration only.
+function presenceAvatar(name, avatar, online) {
+  return h(
+    'span',
+    { class: 'presence-avatar' },
+    avatarNode(name, avatar),
+    online ? h('span', { class: 'presence-dot', 'aria-hidden': 'true' }) : null,
+  );
+}
+
+function seenLabel(label, online) {
+  return h('span', { class: `sub seen${online ? ' is-online' : ''}` }, label);
 }
 
 function memberDevices(member) {
@@ -245,14 +249,15 @@ function memberMeta(member) {
 function renderMembers(status) {
   const guild = activeGuild();
   const selfMuted = Boolean(guild && guild.membership.muted);
-  const rows = state.members.map((member) =>
-    h(
+  const rows = state.members.map((member) => {
+    const presence = memberPresence(member, { selfMuted });
+    return h(
       'div',
-      { class: 'line is-member' },
+      { class: `line is-member${presence.online ? '' : ' is-off'}` },
       h(
         'div',
         { class: 'line-main' },
-        avatarNode(member.displayName, member.avatar),
+        presenceAvatar(member.displayName, member.avatar, presence.online),
         listCell(
           'Membre',
           h(
@@ -282,7 +287,7 @@ function renderMembers(status) {
       h(
         'div',
         { class: 'line-meta' },
-        listCell('Vu', h('span', { class: 'sub seen' }, presenceLabel(member, selfMuted))),
+        listCell('Vu', seenLabel(presence.label, presence.online)),
       ),
       h(
         'div',
@@ -301,8 +306,8 @@ function renderMembers(status) {
               h('button', { class: 'btn is-quiet is-danger', type: 'button', onClick: () => openBanDialog(member) }, 'Bannir…'),
             ),
       ),
-    ),
-  );
+    );
+  });
   return renderList({
     kind: 'member',
     tab: 'members',
@@ -463,13 +468,14 @@ function renderDevices(status) {
 
 function renderDevice(device, newest) {
   const platform = platformLabel(device.platform);
+  const online = Boolean(device.connected);
   return h(
     'div',
-    { class: `line is-device${device.connected ? '' : ' is-off'}` },
+    { class: `line is-device${online ? '' : ' is-off'}` },
     h(
       'div',
       { class: 'line-main' },
-      avatarNode(device.memberName || device.label, null),
+      presenceAvatar(device.memberName || device.label, null, online),
       listCell(
         'Appareil',
         h(
@@ -493,7 +499,7 @@ function renderDevice(device, newest) {
           platform ? h('span', { class: 'device-platform' }, platform) : null,
         ),
       ),
-      listCell('Vu', h('span', { class: 'sub seen' }, devicePresenceLabel(device))),
+      listCell('Vu', seenLabel(devicePresenceLabel(device), online)),
       listCell('Session', h('span', { class: 'badge' }, sessionModeLabel(device.sessionMode))),
     ),
     h(

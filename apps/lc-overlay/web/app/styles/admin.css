@@ -206,8 +206,37 @@
   font-size: 12px;
 }
 
+/* Same dimming for an offline member or device. */
+.line.is-member.is-off .avatar,
 .line.is-device.is-off .avatar {
   opacity: 0.55;
+}
+
+/* Online member or device: a dot on the avatar and a green label. */
+.presence-avatar {
+  position: relative;
+  flex: none;
+  width: 30px;
+  height: 30px;
+}
+
+.presence-dot {
+  position: absolute;
+  right: -3px;
+  bottom: -3px;
+  width: 14px;
+  height: 14px;
+  border: 2px solid var(--slate-800);
+  border-radius: 50%;
+  background: var(--green);
+  /* High-contrast mode would replace the fill. */
+  forced-color-adjust: none;
+}
+
+/* Beats the grey of `.line .sub`. */
+.line .seen.is-online {
+  color: var(--green-text);
+  font-weight: 600;
 }
 
 .device-range {
@@ -383,7 +412,7 @@
    meta wrapper, auto-placement would otherwise put the actions in the Rôle
    track and the presence in the Action one. */
 @media (min-width: 1121px) {
-  .line.is-member .avatar {
+  .line.is-member .presence-avatar {
     grid-column: 1;
     grid-row: 1;
   }

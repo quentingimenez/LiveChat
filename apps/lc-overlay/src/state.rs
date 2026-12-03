@@ -369,33 +369,56 @@ impl AppState {
     /// propriétaire fantôme que le renderer n'a jamais reçu.
     ///
     /// A `play` for another job than the paused one lifts the guild's pause. The
-    /// payload then carries `paused`: a job that comes back during its own pause
-    /// (welcome, catch-up) stays frozen as soon as it is rendered.
+    /// displayed payload carries `paused` (see [`Self::stamp_pause`]).
     pub fn present_play(
         &self,
         guild_id: &str,
         job_id: &str,
-        mut payload: serde_json::Value,
+        payload: serde_json::Value,
         showable: bool,
     ) -> PlayPresentation {
         self.lift_pause_if(guild_id, |paused_job| paused_job != Some(job_id));
-        if let serde_json::Value::Object(map) = &mut payload {
-            let paused = self.net_snapshot_for(guild_id).paused;
-            map.insert("paused".to_string(), serde_json::Value::Bool(paused));
-        }
         let mut screen = self.lock_screen();
         let before = screen.screen_guild().map(str::to_owned);
-        let presentation = screen.present(guild_id, job_id, payload, showable);
+        let mut presentation = screen.present(guild_id, job_id, payload, showable);
         self.note_screen_owner(before, screen.screen_guild());
+        if let PlayPresentation::Display(payload) = &mut presentation {
+            self.stamp_pause(guild_id, job_id, payload);
+        }
         presentation
+    }
+
+    /// Writes `paused` into a `play` handed to the renderer.
+    ///
+    /// A play must be stamped when it is shown, not when it enters the local
+    /// queue: the renderer ignores the pauses of a guild that is not on screen,
+    /// so a `pause` or a resume received while the play waits reaches it only
+    /// through this stamp. A pause freezes its own job, or any job of the guild
+    /// when the server did not name it (same rule as the board).
+    fn stamp_pause(&self, guild_id: &str, job_id: &str, payload: &mut serde_json::Value) {
+        let net = self.net_snapshot_for(guild_id);
+        let own_job = net
+            .paused_job_id
+            .is_none_or(|paused_job| paused_job == job_id);
+        if let serde_json::Value::Object(map) = payload {
+            let paused = net.paused && own_job;
+            map.insert("paused".to_string(), serde_json::Value::Bool(paused));
+        }
+    }
+
+    fn stamp_next(&self, next: Option<&mut QueuedPlay>) {
+        if let Some(next) = next {
+            self.stamp_pause(&next.guild_id, &next.job_id, &mut next.payload);
+        }
     }
 
     /// Affiche le prochain `play` en attente si l'écran est libre.
     pub fn advance_screen(&self, showable: bool) -> Option<QueuedPlay> {
         let mut screen = self.lock_screen();
         let before = screen.screen_guild().map(str::to_owned);
-        let next = screen.advance(showable);
+        let mut next = screen.advance(showable);
         self.note_screen_owner(before, screen.screen_guild());
+        self.stamp_next(next.as_mut());
         next
     }
 
@@ -415,8 +438,9 @@ impl AppState {
         });
         let mut screen = self.lock_screen();
         let before = screen.screen_guild().map(str::to_owned);
-        let decision = screen.server_stop(guild_id, job_id, showable);
+        let mut decision = screen.server_stop(guild_id, job_id, showable);
         self.note_screen_owner(before, screen.screen_guild());
+        self.stamp_next(decision.next.as_mut());
         decision
     }
 
@@ -424,8 +448,9 @@ impl AppState {
     pub fn release_guild(&self, guild_id: &str, showable: bool) -> StopDecision {
         let mut screen = self.lock_screen();
         let before = screen.screen_guild().map(str::to_owned);
-        let decision = screen.release_guild(guild_id, showable);
+        let mut decision = screen.release_guild(guild_id, showable);
         self.note_screen_owner(before, screen.screen_guild());
+        self.stamp_next(decision.next.as_mut());
         decision
     }
 
@@ -433,8 +458,9 @@ impl AppState {
     pub fn report_stop(&self, job_id: Option<&str>, showable: bool) -> ReportDecision {
         let mut screen = self.lock_screen();
         let before = screen.screen_guild().map(str::to_owned);
-        let decision = screen.report_stop(job_id, showable);
+        let mut decision = screen.report_stop(job_id, showable);
         self.note_screen_owner(before, screen.screen_guild());
+        self.stamp_next(decision.next.as_mut());
         decision
     }
 
@@ -1016,6 +1042,113 @@ mod tests {
             displayed_paused(present(&state, "111", "job-b")),
             serde_json::json!(false)
         );
+    }
+
+    /// Guild 111 plays job A while the play of job B, of guild 222, waits.
+    fn queue_job_b(state: &AppState) {
+        present(state, "111", "job-a");
+        assert_eq!(present(state, "222", "job-b"), PlayPresentation::Queued);
+    }
+
+    fn pause_job_b(state: &AppState) {
+        state.set_net_pause("222", true, Some("job-b"), Some(5_000));
+    }
+
+    /// Job and `paused` value of the play that left the local queue.
+    fn shown_next(next: Option<QueuedPlay>) -> (String, serde_json::Value) {
+        let next = next.expect("a waiting play should have left the queue");
+        (next.job_id, next.payload["paused"].clone())
+    }
+
+    fn shown(job_id: &str, paused: bool) -> (String, serde_json::Value) {
+        (job_id.to_string(), serde_json::json!(paused))
+    }
+
+    #[test]
+    fn a_play_paused_while_waiting_starts_paused_after_a_report() {
+        let (_dir, state) = paired_state(&["111", "222"]);
+        queue_job_b(&state);
+        pause_job_b(&state);
+        let decision = state.report_stop(Some("job-a"), true);
+        assert_eq!(shown_next(decision.next), shown("job-b", true));
+    }
+
+    #[test]
+    fn a_play_paused_while_waiting_starts_paused_after_a_stop() {
+        let (_dir, state) = paired_state(&["111", "222"]);
+        queue_job_b(&state);
+        pause_job_b(&state);
+        let decision = state.server_stop("111", Some("job-a"), true);
+        assert_eq!(shown_next(decision.next), shown("job-b", true));
+    }
+
+    #[test]
+    fn a_play_paused_while_waiting_starts_paused_after_a_release() {
+        let (_dir, state) = paired_state(&["111", "222"]);
+        queue_job_b(&state);
+        pause_job_b(&state);
+        let decision = state.release_guild("111", true);
+        assert_eq!(shown_next(decision.next), shown("job-b", true));
+    }
+
+    #[test]
+    fn a_play_paused_while_the_overlay_was_hidden_starts_paused() {
+        let (_dir, state) = paired_state(&["222"]);
+        let stale = serde_json::json!({"paused": false});
+        let hidden = state.present_play("222", "job-b", stale, false);
+        assert_eq!(hidden, PlayPresentation::Queued);
+        pause_job_b(&state);
+        assert_eq!(shown_next(state.advance_screen(true)), shown("job-b", true));
+    }
+
+    #[test]
+    fn a_play_resumed_while_waiting_starts_playing() {
+        let (_dir, state) = paired_state(&["111", "222"]);
+        pause_job_b(&state);
+        queue_job_b(&state);
+        state.set_net_pause("222", false, Some("job-b"), None);
+        let decision = state.report_stop(Some("job-a"), true);
+        assert_eq!(shown_next(decision.next), shown("job-b", false));
+    }
+
+    #[test]
+    fn a_play_queued_during_its_own_pause_stays_paused() {
+        let (_dir, state) = paired_state(&["111", "222"]);
+        pause_job_b(&state);
+        queue_job_b(&state);
+        let decision = state.report_stop(Some("job-a"), true);
+        assert_eq!(shown_next(decision.next), shown("job-b", true));
+    }
+
+    #[test]
+    fn the_pause_of_another_guild_does_not_freeze_a_waiting_play() {
+        let (_dir, state) = paired_state(&["111", "222"]);
+        queue_job_b(&state);
+        // No job named: only the guild tells this pause from one of job B.
+        state.set_net_pause("111", true, None, Some(10_000));
+        let decision = state.report_stop(Some("job-a"), true);
+        assert_eq!(shown_next(decision.next), shown("job-b", false));
+    }
+
+    #[test]
+    fn a_pause_freezes_only_its_own_job_among_the_waiting_plays() {
+        let (_dir, state) = paired_state(&["111", "222"]);
+        queue_job_b(&state);
+        present(&state, "222", "job-c");
+        state.set_net_pause("222", true, Some("job-c"), Some(5_000));
+        let decision = state.report_stop(Some("job-a"), true);
+        assert_eq!(shown_next(decision.next), shown("job-b", false));
+        let decision = state.report_stop(Some("job-b"), true);
+        assert_eq!(shown_next(decision.next), shown("job-c", true));
+    }
+
+    #[test]
+    fn a_pause_without_a_known_job_freezes_a_waiting_play() {
+        let (_dir, state) = paired_state(&["111", "222"]);
+        queue_job_b(&state);
+        state.set_net_pause("222", true, None, Some(5_000));
+        let decision = state.report_stop(Some("job-a"), true);
+        assert_eq!(shown_next(decision.next), shown("job-b", true));
     }
 
     #[test]

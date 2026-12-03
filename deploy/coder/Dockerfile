@@ -1,0 +1,62 @@
+# Coder workspace image for LiveChat: Rust, Node, ffmpeg and the Linux libraries
+# of the overlay. Built on the Docker host by main.tf.
+FROM node:24-bookworm-slim AS node
+
+FROM ubuntu:24.04
+
+# Keep in sync with deploy/server.Dockerfile.
+ARG YTDLP_VERSION=2026.10.26
+ARG YTDLP_SHA256=767ba9dce7052aa196f8b12652f433d76de128ba168966fa84b6394d5e6c6795
+# Keep in sync with apps/lc-admin-web/package-lock.json.
+ARG PLAYWRIGHT_VERSION=1.65.1
+# Keep in sync with .github/workflows/verification-nightly.yml.
+ARG NEXTEST_VERSION=0.9.151
+ARG MUTANTS_VERSION=27.1.0
+
+# The Tauri part of the list mirrors scripts/ci/install-linux-tauri-deps.sh.
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        build-essential ca-certificates curl wget file \
+        libwebkit2gtk-4.1-dev libgtk-3-dev libxdo-dev libayatana-appindicator3-dev \
+        librsvg2-dev libssl-dev pkg-config patchelf \
+        ffmpeg fonts-noto-color-emoji fonts-noto-core \
+        gh git jq less openssh-client procps ripgrep sqlite3 tmux unzip util-linux xz-utils \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=node /usr/local/bin/node /usr/local/bin/node
+COPY --from=node /usr/local/lib/node_modules /usr/local/lib/node_modules
+RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
+    && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
+    && npm install --global @anthropic-ai/claude-code \
+    && npx --yes "playwright@${PLAYWRIGHT_VERSION}" install-deps chromium \
+    && rm -rf /root/.npm /var/lib/apt/lists/*
+
+RUN set -eu; \
+    curl --fail --silent --show-error --location --retry 3 \
+        --output /usr/local/bin/yt-dlp \
+        "https://github.com/yt-dlp/yt-dlp/releases/download/${YTDLP_VERSION}/yt-dlp_linux"; \
+    echo "${YTDLP_SHA256}  /usr/local/bin/yt-dlp" | sha256sum --check --status; \
+    chmod 0755 /usr/local/bin/yt-dlp
+
+# The base image ships an `ubuntu` user on uid 1000: replace it.
+RUN userdel --remove ubuntu \
+    && useradd --uid 1000 --create-home --shell /bin/bash coder \
+    && install -d -o coder -g coder /opt/rustup /opt/cargo
+
+# A volume hides /home/coder at run time: main.tf copies this toolchain there.
+ENV RUSTUP_HOME=/opt/rustup
+USER coder
+RUN set -eu; \
+    export CARGO_HOME=/opt/cargo; \
+    curl --fail --silent --show-error --location --proto '=https' https://sh.rustup.rs \
+        | sh -s -- -y --no-modify-path --profile default --default-toolchain stable; \
+    /opt/cargo/bin/rustup component add rustfmt clippy; \
+    curl --fail --silent --show-error --location --proto '=https' \
+        https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.sh \
+        | PATH="/opt/cargo/bin:$PATH" bash; \
+    PATH="/opt/cargo/bin:$PATH" cargo binstall --no-confirm \
+        "cargo-nextest@${NEXTEST_VERSION}" "cargo-mutants@${MUTANTS_VERSION}" \
+        cargo-deny cargo-audit
+USER root
+
+ENV PATH=/home/coder/.cargo/bin:/home/coder/.local/bin:/opt/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin

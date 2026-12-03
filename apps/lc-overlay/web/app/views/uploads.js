@@ -512,7 +512,16 @@ function applyIngestionResult(entry, result) {
     return;
   }
   if (!result || result.ok !== true) {
-    failIngestion(entry, result && result.error);
+    const error = result && result.error;
+    // The cached copy disappeared after the server accepted the digest. The
+    // file is still here: send its bytes. Without the digest the server cannot
+    // answer from its cache again, so this happens once.
+    if (error && error.code === 'cache_miss' && entry.sha256) {
+      entry.sha256 = null;
+      requeue(entry);
+      return;
+    }
+    failIngestion(entry, error);
     return;
   }
   void finishIngestion(entry, result).catch(() => {
@@ -595,6 +604,8 @@ async function resyncGuild(guildId) {
     return;
   }
   resyncingGuilds.add(guildId);
+  // A file sent again meanwhile has an ingestion this answer may not know.
+  const asked = new Map(entries.map((entry) => [entry, entry.ingestionId]));
   try {
     const response = await invoke('guild_api', {
       payload: {
@@ -614,7 +625,7 @@ async function resyncGuild(guildId) {
       }
     }
     for (const entry of entries) {
-      if (!isLive(entry) || entry.status !== 'converting') {
+      if (!isLive(entry) || entry.status !== 'converting' || entry.ingestionId !== asked.get(entry)) {
         continue;
       }
       const item = byId.get(entry.ingestionId);
@@ -931,6 +942,11 @@ export function retryUpload(id) {
   if (!entry || entry.status !== 'failed' || entry.retryable === false) {
     return;
   }
+  requeue(entry);
+}
+
+// Puts an entry back in the queue, as if it had just been added.
+function requeue(entry) {
   entry.status = 'waiting';
   entry.error = null;
   entry.uploadId = null;

@@ -692,7 +692,7 @@ Limites et erreurs synchrones :
 | plus d'octets que `size` (fin de session) | 400 | `{"error":"invalid_payload",…}` |
 | complétion avant `size` octets (fin de session) | 400 | `{"error":"invalid_payload",…}` |
 | session inconnue, terminée ou d'un autre client | 404 | `{"error":"upload_not_found"}` |
-| 20 ingestions `processing` déjà actives (complétion) | 429 | `{"error":"too_many_ingestions"}` |
+| 20 ingestions `processing` déjà actives (complétion, ou ouverture prise dans le cache) | 429 | `{"error":"too_many_ingestions"}` |
 | base/service indisponible | 500/503 | `{"error":"internal_error"}` / `database_unavailable` |
 | fichier complet | 202 | `{"ingestionId":"<uuid>"}` |
 
@@ -706,7 +706,9 @@ Limites et erreurs synchrones :
   board reste `cached:false`. `onBoard` est calculé sur les items de la guilde.
 - un `sha256` valide et accessible sans `forceRefresh` démarre l'ingestion
   depuis l'asset déjà `READY` : `202 {"ingestionId"}` immédiat, aucune session
-  d'upload, aucun octet. Le même contenu peut ensuite être ajouté à une autre
+  d'upload, aucun octet. Si l'asset disparaît avant l'ingestion, elle échoue
+  avec `media.ingestion {ok:false, error:{code:"cache_miss"}}` : le client
+  renvoie les octets. Le même contenu peut ensuite être ajouté à une autre
   guilde si elle possède le hash ou si la carte y est déjà.
 - `forceRefresh:true` ne consulte pas ce raccourci et force le pipeline à
   réingérer les octets ; `ingest_file_with_cache` transmet le drapeau à

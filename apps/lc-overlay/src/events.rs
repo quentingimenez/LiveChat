@@ -561,6 +561,27 @@ mod tests {
     }
 
     #[test]
+    fn media_ingestion_payload_keeps_a_cache_miss_without_a_message() {
+        // What the server sends when the cached copy of a known file is gone:
+        // the board sends the bytes again when it reads this code.
+        let payload: MediaIngestionPayload = serde_json::from_value(json!({
+            "ingestionId": "ing-4",
+            "ok": false,
+            "error": { "code": "cache_miss" },
+        }))
+        .expect("payload");
+        assert_eq!(
+            media_ingestion_payload(&payload, "guild-1"),
+            json!({
+                "ingestionId": "ing-4",
+                "ok": false,
+                "error": { "code": "cache_miss" },
+                "guildId": "guild-1",
+            })
+        );
+    }
+
+    #[test]
     fn board_changed_payload_carries_the_guild_and_change() {
         let payload = BoardChangedPayload {
             change: BoardChange::Added,

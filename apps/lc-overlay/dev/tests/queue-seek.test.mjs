@@ -118,7 +118,7 @@ test('un rendu reprend la position visible au lieu de sauter', () => {
   const render = queue.slice(queue.indexOf('export function renderOnAir()'), queue.indexOf('bar.replaceChildren(layout)'));
   assert.match(queue, /function onAirVisualRatio\(\)/);
   assert.match(queue, /getComputedStyle\(fill\)\.transform/);
-  assert.match(render, /const visualRatio = onAirVisualRatio\(\)/);
+  assert.match(render, /const visualRatio = playing\.id === onAirJobId \? onAirVisualRatio\(\) : null/);
   assert.match(render, /seekBar\(playing, visualRatio\)/);
   assert.match(queue, /const initialRatio = Number\.isFinite\(visualRatio\) \? visualRatio : clock\.ratio/);
   assert.match(queue, /style: `transform:scaleX\(\$\{initialRatio\}\)`/);
@@ -130,7 +130,7 @@ test('un rendu reprend la position visible au lieu de sauter', () => {
   );
   // The rebuild only happens after the visible ratio has been read.
   assert.ok(
-    queue.indexOf('const visualRatio = onAirVisualRatio()') < queue.indexOf('bar.replaceChildren(layout)'),
+    queue.indexOf('const visualRatio = playing.id') < queue.indexOf('bar.replaceChildren(layout)'),
   );
 });
 

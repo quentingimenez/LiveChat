@@ -489,6 +489,214 @@ mod tests {
         );
     }
 
+    /// Commande représentative de chaque action de la surface `discord` (les
+    /// variantes cachées partagent l'action de leur commande publique).
+    fn command_for(action: Action) -> CommandKey {
+        match action {
+            Action::Msg => CommandKey::Send,
+            Action::Tts => CommandKey::Talk,
+            Action::MediaAdd => CommandKey::MediaAdd,
+            Action::Stop => CommandKey::Stop,
+            Action::Overlays => CommandKey::Overlays,
+            Action::PairCode => CommandKey::PairCode,
+            Action::Info => CommandKey::Info,
+            other => panic!("action sans commande Discord : {}", other.id()),
+        }
+    }
+
+    /// Matrice par défaut de la surface `discord`, colonnes dans l'ordre
+    /// `none`, `guest`, `member`, `admin`.
+    fn default_discord_matrix() -> [(Action, [bool; 4]); 7] {
+        [
+            (Action::Msg, [false, false, true, true]),
+            (Action::Tts, [false, false, true, true]),
+            (Action::MediaAdd, [false, false, true, true]),
+            (Action::Stop, [false, false, false, true]),
+            (Action::Overlays, [false, false, false, true]),
+            (Action::PairCode, [true, true, true, true]),
+            (Action::Info, [true, true, true, true]),
+        ]
+    }
+
+    /// Refus attendu quand une décision est négative.
+    fn expected_refusal(action: Action, role: RightsRole) -> Refusal {
+        match (action, role) {
+            (Action::Stop | Action::Overlays, _) => Refusal::AdminOnly,
+            (_, RightsRole::None) => Refusal::NotLinked,
+            _ => Refusal::RoleTooLow,
+        }
+    }
+
+    #[tokio::test]
+    async fn every_discord_action_is_reachable_from_a_command() {
+        for action in Surface::Discord.actions() {
+            let command = command_for(*action);
+            assert_eq!(command_action(command), Some(*action), "{}", action.id());
+        }
+    }
+
+    #[tokio::test]
+    async fn the_default_discord_matrix_decides_every_action_for_every_role() {
+        let none_ctx = FakeBotContext::new().await.unwrap();
+        let guest_ctx = FakeBotContext::new().await.unwrap();
+        guest_ctx
+            .link_author(&guild(), &member_author(), GuildRole::Guest)
+            .await
+            .unwrap();
+        let member_ctx = FakeBotContext::new().await.unwrap();
+        member_ctx
+            .link_author(&guild(), &member_author(), GuildRole::Member)
+            .await
+            .unwrap();
+        let admin_ctx = FakeBotContext::new().await.unwrap();
+        admin_ctx
+            .link_author(&guild(), &member_author(), GuildRole::Admin)
+            .await
+            .unwrap();
+
+        let contexts = [
+            (RightsRole::None, &none_ctx),
+            (RightsRole::Guest, &guest_ctx),
+            (RightsRole::Member, &member_ctx),
+            (RightsRole::Admin, &admin_ctx),
+        ];
+        for (action, expected) in default_discord_matrix() {
+            for (index, (role, ctx)) in contexts.iter().enumerate() {
+                let command = command_for(action);
+                let ctx = *ctx;
+                let table = ctx.rights_table();
+                assert_eq!(
+                    table.allowed(Surface::Discord, action, *role),
+                    expected[index],
+                    "défaut {} × {}",
+                    action.id(),
+                    role.id()
+                );
+                let decision = check(ctx, Some(&guild()), &member_author(), &table, command)
+                    .await
+                    .unwrap();
+                if expected[index] {
+                    assert_eq!(
+                        decision,
+                        Ok(()),
+                        "{} doit être autorisé pour {}",
+                        action.id(),
+                        role.id()
+                    );
+                } else {
+                    assert_eq!(
+                        decision,
+                        Err(expected_refusal(action, *role)),
+                        "{} doit être refusé pour {}",
+                        action.id(),
+                        role.id()
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn every_command_uses_the_none_column_for_an_unlinked_non_admin() {
+        let ctx = FakeBotContext::new().await.unwrap();
+        let table = ctx.rights_table();
+        for command in COMMANDS {
+            let decision = check(&ctx, Some(&guild()), &member_author(), &table, command.key)
+                .await
+                .unwrap();
+            match command_action(command.key) {
+                None => assert_eq!(decision, Ok(()), "{} est hors matrice", command.key.id()),
+                Some(Action::Info | Action::PairCode) => assert_eq!(
+                    decision,
+                    Ok(()),
+                    "{} est ouvert à la colonne none",
+                    command.key.id()
+                ),
+                Some(action) => assert_eq!(
+                    decision,
+                    Err(expected_refusal(action, RightsRole::None)),
+                    "{} est refusé à la colonne none",
+                    command.key.id()
+                ),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unlinked_discord_admin_follows_the_flag_without_replacing_a_link() {
+        let mut ctx = FakeBotContext::new().await.unwrap();
+        for flag in [true, false] {
+            let mut table = ctx.rights_table();
+            table.set_discord_admin_is_admin(flag);
+            ctx.set_rights(table);
+            let table = ctx.rights_table();
+            for (action, columns) in default_discord_matrix() {
+                let linked_command = matches!(action, Action::Msg | Action::Tts | Action::MediaAdd);
+                // The shortcut upgrades the admin column only when the author is
+                // linked; the historical linked-member commands keep their link
+                // requirement.
+                let expected = if flag && !linked_command {
+                    columns[3]
+                } else {
+                    columns[0]
+                };
+                let decision = check(
+                    &ctx,
+                    Some(&guild()),
+                    &admin_author(),
+                    &table,
+                    command_for(action),
+                )
+                .await
+                .unwrap();
+                if expected {
+                    assert_eq!(decision, Ok(()), "{} (flag={flag})", action.id());
+                } else {
+                    assert_eq!(
+                        decision,
+                        Err(expected_refusal(action, RightsRole::None)),
+                        "{} (flag={flag})",
+                        action.id()
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn disabling_the_flag_keeps_a_linked_member_admin() {
+        let mut ctx = FakeBotContext::new().await.unwrap();
+        ctx.link_author(&guild(), &member_author(), GuildRole::Admin)
+            .await
+            .unwrap();
+        let mut table = ctx.rights_table();
+        table.set_discord_admin_is_admin(false);
+        ctx.set_rights(table);
+        let table = ctx.rights_table();
+        for action in [
+            Action::Msg,
+            Action::Tts,
+            Action::MediaAdd,
+            Action::Stop,
+            Action::Overlays,
+        ] {
+            assert_eq!(
+                check(
+                    &ctx,
+                    Some(&guild()),
+                    &member_author(),
+                    &table,
+                    command_for(action)
+                )
+                .await
+                .unwrap(),
+                Ok(()),
+                "{}",
+                action.id()
+            );
+        }
+    }
+
     #[tokio::test]
     async fn lier_is_never_checked_here() {
         let ctx = FakeBotContext::new().await.unwrap();

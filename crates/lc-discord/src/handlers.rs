@@ -1181,4 +1181,83 @@ mod tests {
         assert_eq!(requests[0].guild_id, guild_id);
         assert!(ctx.db().guilds().get(&discord).await.unwrap().is_none());
     }
+
+    #[tokio::test]
+    async fn precheck_refuse_chaque_commande_configurable_avant_le_handler() {
+        use lc_domain::rights::{RightsTable, Surface};
+
+        // Closed table: every configurable discord cell is denied, so any path
+        // that skips the precheck would go on to the handler and answer
+        // something other than the ephemeral refusal asserted below.
+        let mut ctx = FakeBotContext::new().await.unwrap();
+        let mut table = RightsTable::new();
+        for action in Surface::Discord.actions() {
+            for role in Surface::Discord.columns() {
+                table.set_override(Surface::Discord, *action, *role, false);
+            }
+        }
+        ctx.set_rights(table);
+
+        let guild_id = standalone_guild(&ctx, "123456789012345678", "Precheck").await;
+        let input_for = |key: crate::catalog::CommandKey| match key {
+            crate::catalog::CommandKey::Send | crate::catalog::CommandKey::HideSend => {
+                CommandInput::Send(MediaSubmission::default())
+            }
+            crate::catalog::CommandKey::Talk | crate::catalog::CommandKey::HideTalk => {
+                CommandInput::Talk(TalkInput {
+                    text: None,
+                    voice: "bonjour".to_owned(),
+                })
+            }
+            crate::catalog::CommandKey::MediaAdd => {
+                CommandInput::MediaAdd(MediaSubmission::default())
+            }
+            crate::catalog::CommandKey::Link => CommandInput::Link(LinkInput {
+                code: "K7QXM2PD".to_owned(),
+            }),
+            crate::catalog::CommandKey::Overlays => CommandInput::Overlays,
+            crate::catalog::CommandKey::Help => CommandInput::Help,
+            crate::catalog::CommandKey::Info => CommandInput::Info,
+            crate::catalog::CommandKey::Alive => CommandInput::Alive,
+            crate::catalog::CommandKey::PairCode => CommandInput::PairCode(PairCodeInput {
+                mode: PairingMode::Normal,
+            }),
+            crate::catalog::CommandKey::Stop => CommandInput::Stop,
+        };
+
+        for command in crate::catalog::COMMANDS {
+            let invocation = Invocation::new(
+                Some(guild_id.clone()),
+                Lang::Fr,
+                member_author(),
+                input_for(command.key),
+            );
+            let refused = super::precheck(&ctx, &invocation).await;
+            if matches!(command.key, crate::catalog::CommandKey::Link) {
+                // `/lier` owns its own Discord-administrator check.
+                assert!(refused.is_none(), "{} est hors matrice", command.key.id());
+                continue;
+            }
+            if matches!(
+                command.key,
+                crate::catalog::CommandKey::Alive
+                    | crate::catalog::CommandKey::Help
+                    | crate::catalog::CommandKey::Info
+            ) {
+                // `info` is a fixed cell: closing every configurable cell leaves
+                // it open, which proves the fixed column decides, not a bypass.
+                assert!(
+                    refused.is_none(),
+                    "{} reste ouvert par sa cellule figée",
+                    command.key.id()
+                );
+                continue;
+            }
+            let Some(outcome) = refused else {
+                panic!("{} doit passer par le précontrôle", command.key.id());
+            };
+            assert!(outcome.reply.ephemeral, "{}", command.key.id());
+            assert_eq!(outcome.deferral, Deferral::None, "{}", command.key.id());
+        }
+    }
 }

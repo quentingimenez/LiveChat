@@ -43,6 +43,15 @@ RUN userdel --remove ubuntu \
     && useradd --uid 1000 --create-home --shell /bin/bash coder \
     && install -d -o coder -g coder /opt/rustup /opt/cargo
 
+# gh uses the GitHub access that Coder gives to git. /usr/local/bin comes first.
+RUN printf '%s\n' '#!/bin/sh' \
+        'if [ -z "${GH_TOKEN:-}" ]; then' \
+        '  GH_TOKEN=$(timeout 20 coder external-auth access-token github) || { echo "gh: no GitHub access from Coder" >&2; exit 1; }' \
+        '  export GH_TOKEN' \
+        'fi' \
+        'exec /usr/bin/gh "$@"' > /usr/local/bin/gh \
+    && chmod 0755 /usr/local/bin/gh
+
 # A volume hides /home/coder at run time: main.tf copies this toolchain there.
 ENV RUSTUP_HOME=/opt/rustup
 USER coder

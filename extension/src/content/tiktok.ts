@@ -8,6 +8,7 @@ import { initInpageTheme } from './inpage-theme';
 import { TIKTOK_BUTTON_LOGO_SIZE_PX, tiktokInpageStyles } from './inpage-styles';
 import { onTrustedPageEvent, resolveAllowedActionTarget } from './shared';
 import { startObservedScanner } from './scan-scheduler';
+import { getOwnAnchors, isElementInViewport, pickActionContainer } from './tiktok-action-container';
 
 // Blocs partagés importés du noyau commun.
 import {
@@ -40,18 +41,6 @@ const AUTH_STATUS_CACHE_MS = 1500;
 
 
 
-
-const ACTION_ANCHOR_SELECTORS = [
-  '[data-e2e="browse-share-icon"]',
-  '[data-e2e="share-icon"]',
-  '[data-e2e*="share-icon"]',
-  '[data-e2e="browse-comment-icon"]',
-  '[data-e2e="comment-icon"]',
-  '[data-e2e*="comment-icon"]',
-  '[data-e2e="browse-like-icon"]',
-  '[data-e2e="like-icon"]',
-  '[data-e2e*="like-icon"]',
-] as const;
 
 interface TikTokActiveTarget {
   itemId: string | null;
@@ -938,80 +927,21 @@ const removeInlineButton = (): void => {
   }
 };
 
-const isElementVisible = (element: HTMLElement): boolean => {
-  const rect = element.getBoundingClientRect();
-  return rect.width >= 8 && rect.height >= 8 && rect.bottom > 0 && rect.top < window.innerHeight;
-};
+const isElementVisible = (element: HTMLElement): boolean => isElementInViewport(element, window.innerHeight);
 
-const getAnchorsInRoot = (root: ParentNode): HTMLElement[] => {
-  const seen = new Set<HTMLElement>();
-  const anchors: HTMLElement[] = [];
-
-  for (const selector of ACTION_ANCHOR_SELECTORS) {
-    for (const node of Array.from(root.querySelectorAll<HTMLElement>(selector))) {
-      if (seen.has(node)) {
-        continue;
-      }
-
-      seen.add(node);
-      anchors.push(node);
-    }
-  }
-
-  return anchors;
-};
-
-const scoreContainer = (container: HTMLElement, anchorCount: number): number => {
-  const rect = container.getBoundingClientRect();
-  const rightBias = rect.left > window.innerWidth * 0.52 ? 1 : 0;
-  const sizePenalty = rect.width * rect.height;
-  return anchorCount * 100_000 + rightBias * 10_000 - sizePenalty;
-};
-
-const resolveActionContainer = (): HTMLElement | null => {
-  const anchors = getAnchorsInRoot(document).filter((node) => isElementVisible(node));
-
-  if (anchors.length === 0) {
-    return null;
-  }
-
-  const candidates = new Map<HTMLElement, number>();
-
-  for (const anchor of anchors) {
-    let node: HTMLElement | null = anchor;
-
-    while (node && node !== document.body) {
-      const rect = node.getBoundingClientRect();
-
-      // La colonne d'actions TikTok est étroite : 22 px sur le fil, 29 px sur
-      // la page vidéo. Un seuil à 40 px écartait la bonne colonne et retombait
-      // sur la rangée qui l'englobe (le bouton finissait à côté des icônes) ;
-      // les libellés des boutons ne font qu'une vingtaine de pixels de large.
-      if (rect.width >= 16 && rect.height >= 80 && rect.width <= 480 && rect.height <= window.innerHeight) {
-        const anchorCount = getAnchorsInRoot(node).filter((candidate) => isElementVisible(candidate)).length;
-
-        if (anchorCount >= 2) {
-          const score = scoreContainer(node, anchorCount);
-          const prev = candidates.get(node);
-
-          if (typeof prev !== 'number' || score > prev) {
-            candidates.set(node, score);
-          }
-        }
-      }
-
-      node = node.parentElement;
-    }
-  }
-
-  const sorted = [...candidates.entries()].sort((a, b) => b[1] - a[1]);
-  return sorted[0]?.[0] || null;
-};
+const resolveActionContainer = (): HTMLElement | null =>
+  pickActionContainer(document, {
+    viewportWidth: window.innerWidth,
+    viewportHeight: window.innerHeight,
+    elementFromPoint:
+      typeof document.elementFromPoint === 'function' ? (x, y) => document.elementFromPoint(x, y) : null,
+    current: latestActionContainer && document.contains(latestActionContainer) ? latestActionContainer : null,
+  });
 
 type ActionLayout = 'vertical' | 'horizontal';
 
 const detectActionLayout = (container: HTMLElement): ActionLayout => {
-  const actionAnchors = getAnchorsInRoot(container).filter((node) => isElementVisible(node)).slice(0, 8);
+  const actionAnchors = getOwnAnchors(container, window.innerHeight).slice(0, 8);
 
   if (actionAnchors.length >= 2) {
     let minX = Number.POSITIVE_INFINITY;

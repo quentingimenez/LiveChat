@@ -218,3 +218,32 @@ export const pointer = (
 };
 
 export const sites: Site[] = ['twitter', 'youtube', 'tiktok'];
+
+export interface Box {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
+const toRect = ({ left, top, width, height }: Box): DOMRect =>
+  ({
+    x: left, y: top, left, top, width, height,
+    right: left + width, bottom: top + height, toJSON: () => ({}),
+  }) as DOMRect;
+
+/**
+ * Bouchon de géométrie par élément : happy-dom ne fait pas de mise en page, donc
+ * chaque élément rend le rectangle qu'on lui a donné, et un rectangle vide sinon.
+ */
+export const installElementRects = (win: Window): ((element: Element, box: Box) => void) => {
+  const rects = new WeakMap<object, DOMRect>();
+  const empty = toRect({ left: 0, top: 0, width: 0, height: 0 });
+  (win as unknown as LooseWindow).Element.prototype.getBoundingClientRect = function (this: object): DOMRect {
+    return rects.get(this) ?? empty;
+  };
+
+  return (element, box) => {
+    rects.set(element, toRect(box));
+  };
+};

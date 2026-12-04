@@ -18,7 +18,11 @@
 //!    declared size was received, registers an ingestion and answers `202
 //!    {ingestionId}`; the temporary directory is moved into the detached
 //!    [`super::media_ingestion`] task and removed when that task ends.
-//! 4. `DELETE /overlay/media-board/uploads/{uploadId}` abandons a session.
+//! 4. `DELETE /overlay/media-board/uploads/{uploadId}` abandons a session, and
+//!    stops the part being received.
+//!
+//! A video or a sound may start playing before its upload ends: see
+//! [`super::media_upload_stream`].
 //!
 //! An upload opened with `purpose: "montage"` is not added to the board: its
 //! completion probes the file, answers `201 {sourceId}` instead of
@@ -43,6 +47,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -56,9 +61,11 @@ use futures_util::StreamExt as _;
 use lc_domain::rights::{Action, Surface};
 use lc_domain::{GuildId, MediaKind, Permission};
 use lc_media::error::MediaErrorCode;
+use lc_media::growing::{growing_file, GrowingWriter};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use tokio::io::AsyncWriteExt as _;
+use tokio::sync::Notify;
+use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::app::AppState;
@@ -75,6 +82,7 @@ use super::media_board::{
     too_many_ingestions, IngestionFailure,
 };
 use super::media_ingestion::{spawn_ingestion, BoardTarget, IngestionInput};
+use super::media_upload_stream::{spawn_upload_play, UploadPlay, UploadToPlay, UploadedFile};
 use super::{db, db_failure, internal_error, json_response, now};
 
 /// Largest body accepted for one part (90 MiB, under Cloudflare's 100 MB).
@@ -203,11 +211,13 @@ struct UploadSession {
     play_text: Option<String>,
     /// Declared total size.
     size: u64,
-    /// Bytes written so far.
-    received: u64,
     hasher: Sha256,
-    file: tokio::fs::File,
-    temp: UploadTempDir,
+    /// Received file, readable while it grows. Dropping the session before its
+    /// completion fails the file, so whatever reads it stops too.
+    writer: GrowingWriter,
+    temp: Arc<UploadTempDir>,
+    /// Plays the file before its end, when it can.
+    watcher: Option<JoinHandle<UploadPlay>>,
 }
 
 /// A registered session. The inner mutex serializes the parts; it holds
@@ -221,6 +231,10 @@ struct SessionSlot {
     /// Declared total size, also counted by the guild's montage byte cap.
     size: u64,
     touched: StdMutex<Instant>,
+    /// Told when the upload is cancelled, to stop the part being received.
+    cancelled: Notify,
+    #[cfg(test)]
+    file: lc_media::growing::GrowingFile,
     session: tokio::sync::Mutex<Option<UploadSession>>,
 }
 
@@ -289,11 +303,12 @@ impl UploadSessions {
     /// locks that insert it: two uploads cannot both take the last slot.
     fn insert(
         &self,
+        upload_id: Uuid,
         guild_id: GuildId,
         client_id: Uuid,
         session: UploadSession,
         montage_quota: Option<MontageQuota>,
-    ) -> Result<Uuid, SessionInsertError> {
+    ) -> Result<(), SessionInsertError> {
         self.purge_idle(Instant::now());
         // Expire before the usage snapshot: a source past its TTL must not keep
         // the slot of the upload being opened. Its directory is deleted once
@@ -330,7 +345,6 @@ impl UploadSessions {
                 return Err(SessionInsertError::MontageFull);
             }
         }
-        let upload_id = Uuid::new_v4();
         slots.insert(
             upload_id,
             Arc::new(SessionSlot {
@@ -339,10 +353,13 @@ impl UploadSessions {
                 montage_source: session.montage_source,
                 size: session.size,
                 touched: StdMutex::new(Instant::now()),
+                cancelled: Notify::new(),
+                #[cfg(test)]
+                file: session.writer.file(),
                 session: tokio::sync::Mutex::new(Some(session)),
             }),
         );
-        Ok(upload_id)
+        Ok(())
     }
 
     /// Count and declared bytes of this guild's open montage sessions.
@@ -363,6 +380,21 @@ impl UploadSessions {
 
     fn remove(&self, upload_id: Uuid) {
         self.lock().remove(&upload_id);
+    }
+
+    /// Discards a session and stops the part it is receiving, if any.
+    pub(super) fn cancel(&self, upload_id: Uuid) {
+        let slot = self.lock().remove(&upload_id);
+        if let Some(slot) = slot {
+            slot.cancelled.notify_one();
+        }
+    }
+
+    /// Received file of an open session.
+    #[cfg(test)]
+    pub(super) fn file(&self, upload_id: &str) -> Option<lc_media::growing::GrowingFile> {
+        let upload_id = Uuid::parse_str(upload_id).ok()?;
+        Some(self.lock().get(&upload_id)?.file.clone())
     }
 }
 
@@ -585,9 +617,9 @@ pub async fn create_upload(
         Err(response) => return response,
     };
     // A montage source is rendered on a video or audio track: an extension
-    // `montage_kind` does not know could never be used and must be refused
+    // `kind_from_extension` does not know could never be used and must be refused
     // before its bytes are received.
-    if montage_source && montage_kind(&filename).is_none() {
+    if montage_source && kind_from_extension(&filename).is_none() {
         return unsupported_montage_format();
     }
     let size = match body.size {
@@ -718,13 +750,33 @@ pub async fn create_upload(
             return internal_error();
         }
     };
-    let file = match tokio::fs::File::create(temp.file_path()).await {
-        Ok(file) => file,
+    let (writer, file) = match growing_file(temp.file_path()) {
+        Ok(growing) => growing,
         Err(error) => {
             tracing::error!(error = %error, "création du fichier temporaire d'upload impossible");
             return internal_error();
         }
     };
+    let temp = Arc::new(temp);
+    let upload_id = Uuid::new_v4();
+    // Only what joins the board or plays once may play before its end.
+    let watched = !montage_source
+        && !body.force_refresh
+        && !matches!(target, BoardTarget::Replace(_))
+        && kind_from_extension(&filename).is_some();
+    let watcher = watched.then(|| {
+        let upload = UploadToPlay {
+            upload_id,
+            filename: filename.clone(),
+            size,
+            file,
+            temp: Arc::clone(&temp),
+            target,
+            title: title.clone(),
+            play_text: play_text.clone(),
+        };
+        spawn_upload_play(state.clone(), auth.clone(), upload)
+    });
     let session = UploadSession {
         target,
         montage_source,
@@ -734,24 +786,26 @@ pub async fn create_upload(
         title,
         play_text,
         size,
-        received: 0,
         hasher: Sha256::new(),
-        file,
+        writer,
         temp,
+        watcher,
     };
-    let upload_id = match state.uploads.insert(
+    // A refused session drops its writer, which also ends the watcher.
+    match state.uploads.insert(
+        upload_id,
         auth.guild_id().clone(),
         auth.client.id.as_uuid(),
         session,
         montage_quota,
     ) {
-        Ok(upload_id) => upload_id,
+        Ok(()) => {}
         Err(SessionInsertError::TooManySessions) => {
             return ApiError::new(StatusCode::TOO_MANY_REQUESTS, "too_many_uploads")
                 .into_response();
         }
         Err(SessionInsertError::MontageFull) => return montage_sources_full(),
-    };
+    }
     json_response(
         StatusCode::CREATED,
         serde_json::json!({ "uploadId": upload_id }),
@@ -844,14 +898,20 @@ pub async fn put_part(
     let Some(session) = guard.as_mut() else {
         return upload_not_found();
     };
-    if offset != session.received {
-        return upload_conflict("upload_offset_mismatch", Some(session.received));
+    let received = session.writer.received();
+    if offset != received {
+        return upload_conflict("upload_offset_mismatch", Some(received));
     }
     slot.touch();
 
-    match receive_part(session, body).await {
+    let part = tokio::select! {
+        biased;
+        () = slot.cancelled.notified() => Err(upload_not_found()),
+        part = receive_part(session, body) => part,
+    };
+    match part {
         Ok(()) => {
-            let received = session.received;
+            let received = session.writer.received();
             slot.touch();
             json_response(StatusCode::OK, serde_json::json!({ "received": received }))
         }
@@ -882,22 +942,18 @@ async fn receive_part(session: &mut UploadSession, body: Body) -> Result<(), Res
                     .into_response(),
             );
         }
-        if session.received.saturating_add(length) > session.size {
+        if session.writer.received().saturating_add(length) > session.size {
             return Err(invalid_payload(
                 "La requête contient plus d’octets que la taille déclarée.",
             ));
         }
-        session.file.write_all(&chunk).await.map_err(|error| {
+        session.writer.append(&chunk).await.map_err(|error| {
             tracing::error!(error = %error, "écriture du fichier temporaire d'upload impossible");
             internal_error()
         })?;
         session.hasher.update(&chunk);
-        session.received += length;
     }
-    session.file.flush().await.map_err(|error| {
-        tracing::error!(error = %error, "écriture du fichier temporaire d'upload impossible");
-        internal_error()
-    })
+    Ok(())
 }
 
 /// Handler for `POST /overlay/media-board/uploads/{uploadId}/complete`.
@@ -921,7 +977,7 @@ pub async fn complete_upload(
     // Every exit removes the slot, including a future dropped while the montage
     // probe is awaited: the slot must not keep counting for `IDLE_TIMEOUT`.
     let mut cleanup = UploadSessionCleanup::new(&state.uploads, upload_id);
-    if session.received != session.size {
+    if session.writer.received() != session.size {
         state.uploads.remove(upload_id);
         cleanup.defuse();
         return invalid_payload("Le fichier n’a pas été reçu en totalité.");
@@ -936,13 +992,13 @@ pub async fn complete_upload(
         play_text,
         size,
         hasher,
-        file,
+        writer,
         temp,
-        ..
+        watcher,
     } = session;
-    drop(file);
 
     if montage_source {
+        writer.complete();
         // The extension only says what the file claims to be: decide the kind
         // from the real streams, so an audio-only `.mp4` is not put on the
         // video track and a file without any stream never reaches a render.
@@ -995,17 +1051,23 @@ pub async fn complete_upload(
         Ok(ingestion_id) => ingestion_id,
         Err(StartIngestionError::TooManyProcessing) => return too_many_ingestions(),
     };
-    // The task owns the temporary directory and removes it when it finishes.
+    let file = writer.file();
+    writer.complete();
+    // The directory goes with the last reader of the file.
     spawn_ingestion(
         state,
         auth,
         ingestion_id.clone(),
         IngestionInput::Upload {
-            temp,
-            filename,
-            content_type,
-            content_sha256: format!("{:x}", hasher.finalize()),
-            force_refresh,
+            file: UploadedFile {
+                temp,
+                file,
+                filename,
+                content_type,
+                content_sha256: format!("{:x}", hasher.finalize()),
+                force_refresh,
+            },
+            watcher,
         },
         target,
         title,
@@ -1019,17 +1081,17 @@ pub async fn complete_upload(
 
 /// Handler for `DELETE /overlay/media-board/uploads/{uploadId}`.
 ///
-/// A part still being received keeps its own reference and ends normally; the
-/// session is gone for every later request.
+/// A part still being received is stopped, and whatever reads the file fails.
 pub async fn cancel_upload(
     State(state): State<AppState>,
     auth: AuthedOverlayClient,
     AxumPath(upload_id): AxumPath<String>,
 ) -> Response {
-    let Some((upload_id, _slot)) = session_slot(&state, &auth, &upload_id) else {
+    let Some((upload_id, slot)) = session_slot(&state, &auth, &upload_id) else {
         return upload_not_found();
     };
-    state.uploads.remove(upload_id);
+    drop(slot);
+    state.uploads.cancel(upload_id);
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -1087,11 +1149,12 @@ fn default_title(filename: &str) -> String {
         .to_owned()
 }
 
-/// Kind a montage source may have from its filename extension.
+/// Kind of a video or a sound, from its filename extension; `None` for
+/// anything else.
 ///
-/// This is the cheap gate of `create_upload`; the real kind is decided by the
-/// probe once the file is on disk.
-fn montage_kind(filename: &str) -> Option<MediaKind> {
+/// This is a cheap gate: the real kind is decided from the streams once bytes
+/// are on disk.
+fn kind_from_extension(filename: &str) -> Option<MediaKind> {
     let extension = Path::new(filename)
         .extension()
         .and_then(|extension| extension.to_str())?
@@ -1742,6 +1805,8 @@ fn newest_upload_modification(directory: &std::path::Path) -> Option<SystemTime>
 /// into the detached ingestion task.
 pub(super) struct UploadTempDir {
     path: PathBuf,
+    /// Set once the directory has another owner.
+    kept: AtomicBool,
 }
 
 impl UploadTempDir {
@@ -1752,7 +1817,12 @@ impl UploadTempDir {
         for _ in 0..TEMP_CREATE_ATTEMPTS {
             let path = base.join(format!("{UPLOAD_TEMP_PREFIX}{}", Uuid::new_v4()));
             match tokio::fs::create_dir(&path).await {
-                Ok(()) => return Ok(Self { path }),
+                Ok(()) => {
+                    return Ok(Self {
+                        path,
+                        kept: AtomicBool::new(false),
+                    })
+                }
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(error) => return Err(error),
             }
@@ -1769,15 +1839,17 @@ impl UploadTempDir {
     }
 
     /// Gives up the automatic deletion: the caller now owns the directory.
-    pub(super) fn keep(mut self) -> PathBuf {
-        let path = std::mem::take(&mut self.path);
-        std::mem::forget(self);
-        path.join("upload.bin")
+    pub(super) fn keep(&self) -> PathBuf {
+        self.kept.store(true, Ordering::Release);
+        self.file_path()
     }
 }
 
 impl Drop for UploadTempDir {
     fn drop(&mut self) {
+        if self.kept.load(Ordering::Acquire) {
+            return;
+        }
         if let Err(error) = std::fs::remove_dir_all(&self.path) {
             if error.kind() != io::ErrorKind::NotFound {
                 tracing::warn!(
@@ -2057,6 +2129,8 @@ mod tests {
     fn a_dropped_upload_cleanup_removes_the_session_unless_defused() {
         let uploads = UploadSessions::default();
         let upload_id = Uuid::new_v4();
+        let dir = tempfile::TempDir::new().unwrap();
+        let (_writer, file) = growing_file(dir.path().join("upload.bin")).unwrap();
         let insert_slot = |uploads: &UploadSessions| {
             uploads.slots.lock().unwrap().insert(
                 upload_id,
@@ -2066,6 +2140,8 @@ mod tests {
                     montage_source: true,
                     size: 7,
                     touched: StdMutex::new(Instant::now()),
+                    cancelled: Notify::new(),
+                    file: file.clone(),
                     session: tokio::sync::Mutex::new(None),
                 }),
             );
@@ -2320,11 +2396,11 @@ mod tests {
 
     #[test]
     fn a_montage_extension_selects_the_candidate_kind() {
-        assert_eq!(montage_kind("clip.MP4"), Some(MediaKind::Video));
-        assert_eq!(montage_kind("voix.mp3"), Some(MediaKind::Audio));
-        assert_eq!(montage_kind("clip.ts"), None);
-        assert_eq!(montage_kind("photo.png"), None);
-        assert_eq!(montage_kind("sans-extension"), None);
+        assert_eq!(kind_from_extension("clip.MP4"), Some(MediaKind::Video));
+        assert_eq!(kind_from_extension("voix.mp3"), Some(MediaKind::Audio));
+        assert_eq!(kind_from_extension("clip.ts"), None);
+        assert_eq!(kind_from_extension("photo.png"), None);
+        assert_eq!(kind_from_extension("sans-extension"), None);
     }
 
     #[test]

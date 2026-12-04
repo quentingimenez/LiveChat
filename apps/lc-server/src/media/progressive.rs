@@ -4,7 +4,9 @@
 //! For each asset the registry keeps the source being streamed and the
 //! metadata read from its header. That lets the server create the playback job
 //! — and send the `play` frame to the overlay — as soon as it can start the
-//! media, then serve the bytes already received. The source is acquired and
+//! media, then serve the bytes already received. A file being uploaded is
+//! streamed the same way ([`ProgressiveRegistry::start_upload`]), under a
+//! temporary key until its content hash is known. The source is acquired and
 //! normalized live ([`NormalizingSource`]): the overlay reads its normalized
 //! output from the first fragment without waiting for the download to finish.
 //! Once the stream ends, the output is finalized into the cache without a
@@ -26,9 +28,10 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use lc_domain::{GuildId, MediaAsset, MediaAssetId, MediaBoardItemId, MediaKind, MediaStatus};
-use lc_media::acquire::plan_acquisition;
+use lc_media::acquire::{plan_acquisition, AcquirePlan, BorrowedFile};
 use lc_media::config::MediaConfig;
 use lc_media::error::{MediaError, MediaErrorCode, MediaResult};
+use lc_media::growing::GrowingFile;
 use lc_media::live::live_page;
 use lc_media::loudness_live::GainPolicy;
 use lc_media::progressive_head::ProgressiveHead;
@@ -126,6 +129,11 @@ pub trait ProgressiveSource: Send + Sync {
     fn finalize_inputs(&self) -> Option<FinalizeInputs> {
         None
     }
+    /// The upload this stream reads, once received whole: if the stream fails,
+    /// the file can still be converted the ordinary way.
+    fn whole_upload(&self) -> Option<BorrowedFile> {
+        None
+    }
 }
 
 /// Ouvre un flux ; remplaçable en test pour ne pas toucher au réseau.
@@ -141,10 +149,39 @@ pub trait ProgressiveOpener: Send + Sync {
         spool_dir: &Path,
     ) -> MediaResult<Arc<dyn ProgressiveSource>>;
 
+    /// Opens a file this server is receiving; its pipeline never deletes it.
+    async fn open_file(
+        &self,
+        _config: &MediaConfig,
+        _input: BorrowedFile,
+        _spool_dir: &Path,
+    ) -> MediaResult<Arc<dyn ProgressiveSource>> {
+        Err(uploads_not_supported())
+    }
+
+    /// Duration stated by a file being received, as soon as it can be read:
+    /// `None` when the file states none, an error when it cannot be read from
+    /// its start.
+    async fn declared_duration(
+        &self,
+        _config: &MediaConfig,
+        _file: &GrowingFile,
+    ) -> MediaResult<Option<f64>> {
+        Err(uploads_not_supported())
+    }
+
     /// Title of the link, looked up while its stream plays.
     async fn title(&self, _config: &MediaConfig, _source: &MediaSource) -> Option<String> {
         None
     }
+}
+
+/// Answer of an opener that only knows links.
+fn uploads_not_supported() -> MediaError {
+    MediaError::new(
+        MediaErrorCode::UnsupportedSource,
+        "ce flux ne lit pas les fichiers envoyés",
+    )
 }
 
 /// Concurrency limits shared by the progressive pipelines.
@@ -214,6 +251,33 @@ impl ProgressiveOpener for NormalizingOpener {
         )
         .await?;
         Ok(source)
+    }
+
+    async fn open_file(
+        &self,
+        config: &MediaConfig,
+        input: BorrowedFile,
+        spool_dir: &Path,
+    ) -> MediaResult<Arc<dyn ProgressiveSource>> {
+        let source: Arc<NormalizingSource> = NormalizingSource::open(
+            Arc::clone(&self.processes),
+            config,
+            AcquirePlan::Borrowed(input),
+            spool_dir,
+            GainPolicy::DEFAULT,
+            None,
+        )
+        .await?;
+        Ok(source)
+    }
+
+    async fn declared_duration(
+        &self,
+        config: &MediaConfig,
+        file: &GrowingFile,
+    ) -> MediaResult<Option<f64>> {
+        let probed = self.processes.probe_growing(config, file).await?;
+        Ok(probed.duration_sec)
     }
 
     async fn title(&self, config: &MediaConfig, source: &MediaSource) -> Option<String> {
@@ -295,6 +359,14 @@ struct RegistryState {
     entries: HashMap<MediaAssetId, Entry>,
     /// Empreintes dont un `start` tient la place avant d'avoir une entrée.
     reserved: HashSet<String>,
+}
+
+/// What a stream reads.
+enum StreamInput {
+    /// The link of its source, acquired by the server.
+    Link,
+    /// A file this server is receiving.
+    File(BorrowedFile),
 }
 
 /// Ce que réserve un `start` avant d'ouvrir le réseau.
@@ -426,9 +498,36 @@ impl ProgressiveRegistry {
         if live_page(raw).is_some() {
             return Err(stream_unavailable("un direct passe par le relais"));
         }
+        let source = service.resolve_ingest_source(raw).await?;
+        self.start_source(service, source, StreamInput::Link, guild_id, now)
+            .await
+    }
+
+    /// Starts the stream of a file this server is receiving, under the key of
+    /// `source` (see [`Self::start`]: same cache, same limits).
+    pub async fn start_upload(
+        &self,
+        service: &MediaService,
+        source: MediaSource,
+        input: BorrowedFile,
+        guild_id: &GuildId,
+        now: UtcDateTime,
+    ) -> MediaServiceResult<ProgressiveStart> {
+        self.start_source(service, source, StreamInput::File(input), guild_id, now)
+            .await
+    }
+
+    /// Shared body of [`Self::start`] and [`Self::start_upload`].
+    async fn start_source(
+        &self,
+        service: &MediaService,
+        source: MediaSource,
+        input: StreamInput,
+        guild_id: &GuildId,
+        now: UtcDateTime,
+    ) -> MediaServiceResult<ProgressiveStart> {
         let config = service.config();
         let ttl = assets::cache_ttl(config);
-        let source = service.resolve_ingest_source(raw).await?;
         let spool_dir = service.storage().root().join(PROGRESSIVE_SPOOL_DIR);
         self.cleanup_stale_spools(&spool_dir).await;
 
@@ -478,7 +577,7 @@ impl ProgressiveRegistry {
             registry: self,
             source_hash: source.source_hash.clone(),
         };
-        self.open_stream(service, &source, &spool_dir, guild_id, now, ttl)
+        self.open_stream(service, &source, input, &spool_dir, guild_id, now, ttl)
             .await
     }
 
@@ -543,6 +642,7 @@ impl ProgressiveRegistry {
         &self,
         service: &MediaService,
         source: &MediaSource,
+        input: StreamInput,
         spool_dir: &Path,
         guild_id: &GuildId,
         now: UtcDateTime,
@@ -581,10 +681,11 @@ impl ProgressiveRegistry {
         // Registry start passes no resolved media for now: plan_acquisition
         // fetches what it needs, and the resolver duration is a later
         // improvement.
-        let stream = self
-            .opener
-            .open(service.config(), source, None, spool_dir)
-            .await?;
+        let config = service.config();
+        let stream = match input {
+            StreamInput::Link => self.opener.open(config, source, None, spool_dir).await?,
+            StreamInput::File(file) => self.opener.open_file(config, file, spool_dir).await?,
+        };
         let head = stream.head().clone();
 
         // Opening can take minutes: another ingestion may own the row by now.
@@ -643,6 +744,59 @@ impl ProgressiveRegistry {
         );
 
         Ok(ProgressiveStart::Streaming { asset, head })
+    }
+
+    /// Gives the stream of an upload the key of its content, now known, and
+    /// returns whether it did.
+    ///
+    /// The key may belong to another media, or to a stream being opened: both
+    /// keep it, and this stream keeps its temporary one (see [`assets::rekey`]).
+    pub async fn rekey_upload(
+        &self,
+        service: &MediaService,
+        asset_id: MediaAssetId,
+        source_hash: &str,
+        now: UtcDateTime,
+    ) -> MediaServiceResult<bool> {
+        // The entry first: the same file sent meanwhile joins this stream.
+        let Some(pending) = self.take_key(asset_id, source_hash) else {
+            return Ok(false);
+        };
+        let rekeyed = assets::rekey(service.db(), asset_id, source_hash, now).await;
+        if !matches!(rekeyed, Ok(true)) {
+            if let Some(entry) = self.lock_state().entries.get_mut(&asset_id) {
+                entry.source_hash = pending;
+            }
+        }
+        rekeyed
+    }
+
+    /// Writes the key of a stream unless it is in use; returns the old one.
+    fn take_key(&self, asset_id: MediaAssetId, source_hash: &str) -> Option<String> {
+        let mut state = self.lock_state();
+        let taken = state.reserved.contains(source_hash)
+            || state
+                .entries
+                .values()
+                .any(|entry| entry.source_hash == source_hash);
+        if taken {
+            return None;
+        }
+        let entry = state.entries.get_mut(&asset_id)?;
+        Some(std::mem::replace(
+            &mut entry.source_hash,
+            source_hash.to_owned(),
+        ))
+    }
+
+    /// Duration of a file being received (see
+    /// [`ProgressiveOpener::declared_duration`]).
+    pub async fn declared_duration(
+        &self,
+        config: &MediaConfig,
+        file: &GrowingFile,
+    ) -> MediaResult<Option<f64>> {
+        self.opener.declared_duration(config, file).await
     }
 
     /// Source d'un flux actif (clone du `Arc`) pour le servir.

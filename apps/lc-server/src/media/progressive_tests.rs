@@ -16,8 +16,10 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use lc_db::{Db, DbConfig};
 use lc_domain::{GuildId, MediaAssetId, MediaBoardItemId, SystemClock};
+use lc_media::acquire::BorrowedFile;
 use lc_media::config::MediaConfig;
 use lc_media::error::{MediaError, MediaErrorCode, MediaResult};
+use lc_media::growing::{growing_file, GrowingWriter};
 use lc_media::progressive_head::ProgressiveHead;
 use lc_media::resolve::ResolvedMedia;
 use lc_media::source::MediaSource;
@@ -126,6 +128,8 @@ struct OpenerPlan {
     duration_cs: Option<i64>,
     content_type: &'static str,
     opens: AtomicUsize,
+    /// Files handed to the opener, for the uploads.
+    files: Mutex<Vec<PathBuf>>,
     aborted: Mutex<Vec<Arc<AtomicBool>>>,
 }
 
@@ -138,6 +142,7 @@ impl OpenerPlan {
             duration_cs: Some(4_200),
             content_type: "video/mp4",
             opens: AtomicUsize::new(0),
+            files: Mutex::new(Vec::new()),
             aborted: Mutex::new(Vec::new()),
         }
     }
@@ -214,6 +219,21 @@ impl ProgressiveOpener for FakeOpener {
         source.head.duration_cs = self.plan.duration_cs;
         source.head.content_type = self.plan.content_type.to_owned();
         Ok(Arc::new(source))
+    }
+
+    async fn open_file(
+        &self,
+        config: &MediaConfig,
+        input: BorrowedFile,
+        spool_dir: &Path,
+    ) -> MediaResult<Arc<dyn ProgressiveSource>> {
+        self.plan
+            .files
+            .lock()
+            .unwrap()
+            .push(input.file.path().to_path_buf());
+        let source = MediaSource::from_canonical("upload:file", "upload:file");
+        self.open(config, &source, None, spool_dir).await
     }
 }
 
@@ -1195,4 +1215,278 @@ async fn permits_return_when_the_entry_retires() {
         .expect("le permit doit être rendu avec l'entrée");
     assert!(matches!(second, ProgressiveStart::Streaming { .. }));
     assert_eq!(plan.opens(), 2);
+}
+
+/// A file being uploaded, as its stream receives it.
+fn upload_input(dir: &TempDir, name: &str) -> (GrowingWriter, BorrowedFile) {
+    let (writer, file) = growing_file(dir.path().join(name)).unwrap();
+    let input = BorrowedFile {
+        file,
+        owner: Arc::new(()),
+    };
+    (writer, input)
+}
+
+const PENDING_KEY: &str = "upload:pending:0001";
+const REAL_KEY: &str = "upload:sha256:cafe";
+
+fn pending_upload() -> MediaSource {
+    MediaSource::from_pending_upload("clip.mp4", "0001")
+}
+
+fn known_upload() -> MediaSource {
+    MediaSource::from_upload("clip.mp4", "cafe")
+}
+
+/// The content hash is unknown until the last byte: the stream of an upload
+/// lives under a temporary key.
+#[tokio::test]
+async fn an_upload_streams_under_its_temporary_key() {
+    let plan = Arc::new(OpenerPlan::new(TINY_PNG));
+    let (dir, service, registry) = fixture(plan.clone()).await;
+    let (_writer, input) = upload_input(&dir, "upload.bin");
+    let path = input.file.path().to_path_buf();
+    let guild = guild();
+
+    let started = registry
+        .start_upload(&service, pending_upload(), input, &guild, test_now())
+        .await
+        .expect("stream");
+    let ProgressiveStart::Streaming { asset, head } = started else {
+        panic!("a stream was expected");
+    };
+
+    assert_eq!(asset.source_hash, PENDING_KEY);
+    assert_eq!(asset.source_url, "upload:clip.mp4");
+    assert_eq!(asset.duration_cs, Some(4_200));
+    assert_eq!(head.duration_cs, Some(4_200));
+    assert!(registry.is_active(&asset.id).await);
+    assert_eq!(registry.waiters(&asset.id).await, vec![(guild, None)]);
+    assert_eq!(*plan.files.lock().unwrap(), vec![path]);
+    assert_eq!(registry.reserved_len().await, 0);
+}
+
+/// Once its bytes are known, the same file sent again joins the stream.
+#[tokio::test]
+async fn a_rekeyed_upload_is_joined_by_the_same_file() {
+    let plan = Arc::new(OpenerPlan::new(TINY_PNG));
+    let (dir, service, registry) = fixture(plan.clone()).await;
+    let (_writer, input) = upload_input(&dir, "first.bin");
+    let started = registry
+        .start_upload(&service, pending_upload(), input, &guild(), test_now())
+        .await
+        .expect("stream");
+    let ProgressiveStart::Streaming { asset, .. } = started else {
+        panic!("a stream was expected");
+    };
+
+    assert!(registry
+        .rekey_upload(&service, asset.id, REAL_KEY, test_now())
+        .await
+        .expect("rekey"));
+
+    let row = service
+        .db()
+        .media_assets()
+        .get(asset.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.source_hash, REAL_KEY);
+    let (_writer, second) = upload_input(&dir, "second.bin");
+    let joined = registry
+        .start_upload(&service, known_upload(), second, &guild(), test_now())
+        .await
+        .expect("joined");
+    let ProgressiveStart::Joined { asset: shared } = joined else {
+        panic!("the second upload should join the first");
+    };
+    assert_eq!(shared.id, asset.id);
+    assert_eq!(plan.opens(), 1, "the same file was opened twice");
+}
+
+/// Two media never share a key: the first owner keeps it.
+#[tokio::test]
+async fn a_taken_key_leaves_the_temporary_one() {
+    let plan = Arc::new(OpenerPlan::new(TINY_PNG));
+    let (dir, service, registry) = fixture(plan).await;
+    let ttl = time::Duration::hours(1);
+    let owner = assets::begin_processing(service.db(), &known_upload(), test_now(), ttl)
+        .await
+        .unwrap();
+    let (_writer, input) = upload_input(&dir, "upload.bin");
+    let started = registry
+        .start_upload(&service, pending_upload(), input, &guild(), test_now())
+        .await
+        .expect("stream");
+    let ProgressiveStart::Streaming { asset, .. } = started else {
+        panic!("a stream was expected");
+    };
+
+    assert!(!registry
+        .rekey_upload(&service, asset.id, REAL_KEY, test_now())
+        .await
+        .expect("no database error"));
+
+    let rows = service.db().media_assets();
+    let streamed = rows.get(asset.id).await.unwrap().unwrap();
+    assert_eq!(streamed.source_hash, PENDING_KEY);
+    let kept = rows.get_by_source_hash(REAL_KEY).await.unwrap().unwrap();
+    assert_eq!(kept.id, owner.id);
+    // The registry did not take the key either: nobody joins this stream.
+    let (_writer, second) = upload_input(&dir, "second.bin");
+    let refused = registry
+        .start_upload(&service, known_upload(), second, &guild(), test_now())
+        .await;
+    assert!(refused.is_err(), "the key belongs to another ingestion");
+}
+
+/// A file the server already has needs no stream.
+#[tokio::test]
+async fn a_known_upload_is_served_from_the_cache() {
+    let plan = Arc::new(OpenerPlan::new(TINY_PNG));
+    let (dir, service, registry) = fixture(plan.clone()).await;
+    let path = dir.path().join("known.png");
+    std::fs::write(&path, TINY_PNG).unwrap();
+    let known = service
+        .ingest_file(&path, "known.png", Some("image/png"), "cafe")
+        .await
+        .expect("known media");
+    let (_writer, input) = upload_input(&dir, "upload.bin");
+
+    let started = registry
+        .start_upload(&service, known_upload(), input, &guild(), test_now())
+        .await
+        .expect("cached");
+
+    let ProgressiveStart::Cached(asset) = started else {
+        panic!("the known media was expected");
+    };
+    assert_eq!(asset.id, known.id);
+    assert_eq!(plan.opens(), 0);
+}
+
+/// A refused upload keeps its file: it is ingested the ordinary way.
+#[tokio::test]
+async fn an_upload_without_a_free_pipeline_is_refused() {
+    let plan = Arc::new(OpenerPlan::new(TINY_PNG));
+    let limits = ProgressiveLimits {
+        pipelines: Arc::new(Semaphore::new(0)),
+        nvenc: Arc::new(Semaphore::new(3)),
+    };
+    let (dir, service, registry) = fixture_with_limits(plan.clone(), limits).await;
+    let (_writer, input) = upload_input(&dir, "upload.bin");
+    let file = input.file.clone();
+
+    let refused = registry
+        .start_upload(&service, pending_upload(), input, &guild(), test_now())
+        .await;
+
+    assert!(refused.is_err());
+    assert_eq!(plan.opens(), 0);
+    assert!(!file.is_finished() && file.path().exists());
+    assert!(service
+        .db()
+        .media_assets()
+        .get_by_source_hash(PENDING_KEY)
+        .await
+        .unwrap()
+        .is_none());
+}
+
+/// Without an opener that knows files, an upload is never streamed.
+#[tokio::test]
+async fn an_opener_without_files_refuses_the_uploads() {
+    struct LinksOnly;
+    #[async_trait]
+    impl ProgressiveOpener for LinksOnly {
+        async fn open(
+            &self,
+            _config: &MediaConfig,
+            _source: &MediaSource,
+            _resolved: Option<&ResolvedMedia>,
+            _spool_dir: &Path,
+        ) -> MediaResult<Arc<dyn ProgressiveSource>> {
+            Err(MediaError::new(MediaErrorCode::DownloadFailed, "link"))
+        }
+    }
+    let dir = TempDir::new().unwrap();
+    let (_writer, input) = upload_input(&dir, "upload.bin");
+    let config = MediaConfig::default();
+
+    let error = LinksOnly
+        .declared_duration(&config, &input.file)
+        .await
+        .expect_err("no duration");
+    assert!(error.is(MediaErrorCode::UnsupportedSource));
+    let Err(error) = LinksOnly.open_file(&config, input, dir.path()).await else {
+        panic!("no stream was expected");
+    };
+    assert!(error.is(MediaErrorCode::UnsupportedSource));
+}
+
+/// A stream of the same content keeps the key it opened with.
+#[tokio::test]
+async fn two_streams_never_share_a_key() {
+    let plan = Arc::new(OpenerPlan::new(TINY_PNG));
+    let (dir, service, registry) = fixture(plan).await;
+    let mut ids = Vec::new();
+    for id in ["0001", "0002"] {
+        let (_writer, input) = upload_input(&dir, id);
+        let source = MediaSource::from_pending_upload("clip.mp4", id);
+        let started = registry
+            .start_upload(&service, source, input, &guild(), test_now())
+            .await
+            .expect("stream");
+        let ProgressiveStart::Streaming { asset, .. } = started else {
+            panic!("a stream was expected");
+        };
+        ids.push(asset.id);
+    }
+
+    let rekey = |id| registry.rekey_upload(&service, id, REAL_KEY, test_now());
+    assert!(rekey(ids[0]).await.expect("first"));
+    // Only the registry knows the key: the row was deleted meanwhile.
+    sqlx::query("UPDATE media_assets SET source_hash = 'elsewhere' WHERE id = ?")
+        .bind(ids[0].to_canonical())
+        .execute(service.db().pool())
+        .await
+        .unwrap();
+    assert!(!rekey(ids[1]).await.expect("second"));
+    assert!(!rekey(MediaAssetId::new_v4()).await.expect("unknown stream"));
+}
+
+/// A stream being opened under a key keeps it.
+#[tokio::test]
+async fn the_key_of_a_stream_being_opened_is_taken() {
+    let plan = Arc::new(OpenerPlan::new(TINY_PNG).with_delay(Duration::from_millis(400)));
+    let (dir, service, registry) = fixture(plan).await;
+    let registry = Arc::new(registry);
+    let (_writer, input) = upload_input(&dir, "first.bin");
+    let started = registry
+        .start_upload(&service, pending_upload(), input, &guild(), test_now())
+        .await
+        .expect("stream");
+    let ProgressiveStart::Streaming { asset, .. } = started else {
+        panic!("a stream was expected");
+    };
+    let (_writer, second) = upload_input(&dir, "second.bin");
+    let opening = tokio::spawn({
+        let registry = Arc::clone(&registry);
+        let service = Arc::clone(&service);
+        async move {
+            registry
+                .start_upload(&service, known_upload(), second, &guild(), test_now())
+                .await
+        }
+    });
+    while registry.reserved_len().await == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    assert!(!registry
+        .rekey_upload(&service, asset.id, REAL_KEY, test_now())
+        .await
+        .expect("no database error"));
+    assert!(opening.await.unwrap().is_ok());
 }

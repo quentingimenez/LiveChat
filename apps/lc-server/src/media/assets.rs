@@ -255,6 +255,38 @@ pub async fn begin_processing(
     }
 }
 
+/// Changes the key of a row; returns `false` when another row has it, or when
+/// the row is gone.
+///
+/// A row that holds the key without any use left (failed, or expired before
+/// the purge) gives it up for a key of its own: otherwise the same content
+/// would be converted a second time.
+pub async fn rekey(
+    db: &Db,
+    asset_id: MediaAssetId,
+    source_hash: &str,
+    now: UtcDateTime,
+) -> MediaServiceResult<bool> {
+    sqlx::query(
+        "UPDATE media_assets SET source_hash = 'stale:' || id \
+          WHERE source_hash = ? AND id <> ? \
+            AND (status = 'FAILED' OR (status = 'READY' AND expires_at <= ?))",
+    )
+    .bind(source_hash)
+    .bind(asset_id.to_canonical())
+    .bind(datetime_to_ms(now))
+    .execute(db.pool())
+    .await
+    .map_err(lc_db::DbError::from)?;
+    let updated = sqlx::query("UPDATE OR IGNORE media_assets SET source_hash = ? WHERE id = ?")
+        .bind(source_hash)
+        .bind(asset_id.to_canonical())
+        .execute(db.pool())
+        .await
+        .map_err(lc_db::DbError::from)?;
+    Ok(updated.rows_affected() > 0)
+}
+
 /// Passe un asset en `READY` avec les métadonnées du fichier normalisé.
 ///
 /// L'identité de la ligne (`source_hash`) reste celle fixée par
@@ -855,6 +887,36 @@ mod tests {
 
     // Ce que protège ce test : la durée exacte normalisée arrive en base par
     // `mark_ready` (les deux colonnes cohérentes), et se relit telle quelle.
+    /// A key belongs to one row: the second one keeps its own.
+    #[tokio::test]
+    async fn a_row_takes_a_free_key_only() {
+        let (_dir, db) = database().await;
+        let now = test_now();
+        let ttl = Duration::hours(1);
+        let first = begin_processing(&db, &source("https://example.test/a.mp4"), now, ttl)
+            .await
+            .expect("first row");
+        let second = begin_processing(&db, &source("https://example.test/b.mp4"), now, ttl)
+            .await
+            .expect("second row");
+
+        assert!(rekey(&db, first.id, "free", now).await.expect("free key"));
+        assert!(!rekey(&db, second.id, "free", now).await.expect("taken key"));
+        assert!(!rekey(&db, MediaAssetId::new_v4(), "other", now)
+            .await
+            .expect("no row"));
+
+        let rows = db.media_assets();
+        assert_eq!(
+            rows.get(first.id).await.unwrap().unwrap().source_hash,
+            "free"
+        );
+        assert_eq!(
+            rows.get(second.id).await.unwrap().unwrap().source_hash,
+            second.source_hash
+        );
+    }
+
     #[tokio::test]
     async fn mark_ready_stores_the_exact_duration_in_centiseconds() {
         let (_dir, db) = database().await;

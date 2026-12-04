@@ -16,23 +16,30 @@
 //! creation as `http/ingest/submit.rs` without `saveToBoard`), the registry
 //! keeps the `jobId` and only the requesting client is notified — no
 //! `board.changed`, since no item was added.
+//!
+//! An upload may already play when its ingestion starts: see
+//! [`super::media_upload_stream`].
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use lc_domain::entities::{MediaAsset, PlaybackJob};
 use lc_domain::enums::JobSource;
-use lc_domain::{MediaAssetId, MediaBoardItemId, MediaKind};
+use lc_domain::{GuildId, MediaAssetId, MediaBoardItemId, MediaKind};
+use lc_media::acquire::BorrowedFile;
 use lc_media::compose::ComposeRecipe;
 use lc_media::edit::EditRecipe;
-use lc_media::error::{MediaError, MediaErrorCode};
-use lc_media::source::MediaSource;
+use lc_media::error::{MediaError, MediaErrorCode, MediaResult};
+use lc_media::source::{is_upload_url, MediaSource};
 use lc_protocol::{
     BoardChange, BoardChangedPayload, MediaIngestionError, MediaIngestionPayload, ServerMessage,
     MAX_MEDIA_TEXT_CHARS,
 };
 
+use tokio::task::JoinHandle;
+
 use crate::app::AppState;
 use crate::media::assets;
+use crate::media::errors::MediaServiceError;
 use crate::media::hook;
 use crate::media::jobs::{self, JobSpec};
 use crate::media::normalizing::NormalizedOutcome;
@@ -45,9 +52,12 @@ use crate::media::service::MediaService;
 use super::auth::AuthedOverlayClient;
 use super::media_board::{
     complete_board_item_with_offset, delete_item_and_release, media_service_failure,
-    released_expiry, replace_board_item_media, IngestionFailure, ItemTitle,
+    released_expiry, replace_board_item_media, CompletedBoardItem, IngestionFailure, ItemTitle,
 };
-use super::media_upload::{upload_service_failure, UploadTempDir};
+use super::media_upload::upload_service_failure;
+use super::media_upload_stream::{
+    ingest_upload, settle_sent_play, upload_play, UploadPlay, UploadedFile,
+};
 
 /// Where an ingested media goes on the board.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,16 +84,10 @@ pub(super) enum IngestionInput {
     },
     /// Raw file fully received through `/overlay/media-board/uploads`.
     Upload {
-        /// Temporary directory owned by the task and removed when it ends.
-        temp: UploadTempDir,
-        /// Original filename (already validated).
-        filename: String,
-        /// Content type hint sent by the client, if any.
-        content_type: Option<String>,
-        /// SHA-256 of the received bytes (upload cache key).
-        content_sha256: String,
-        /// Re-run the pipeline instead of reusing the cached asset.
-        force_refresh: bool,
+        /// The received file.
+        file: UploadedFile,
+        /// Watcher that may already play it.
+        watcher: Option<JoinHandle<UploadPlay>>,
     },
     /// An upload already known to the guild: no bytes are received, the cached
     /// asset is attached to the target.
@@ -218,10 +222,6 @@ async fn run_ingestion(
     // l'overlay lit les octets au fil de l'eau (voir `media::progressive`).
     // Une source qui ne s'y prête pas retombe silencieusement sur l'ingestion
     // complète.
-    let mut progressive_asset: Option<MediaAssetId> = None;
-    // Seul le `start` qui a ouvert le flux doit lancer sa tâche de fin : un
-    // second ajout rejoint le même flux et se contente d'y accrocher son item.
-    let mut progressive_owned = false;
     let ingested = match input {
         IngestionInput::Link { url, force_refresh } => {
             let streamable = !force_refresh
@@ -232,16 +232,7 @@ async fn run_ingestion(
                     .start(&service, &url, auth.guild_id(), state.clock.now())
                     .await
                 {
-                    Ok(ProgressiveStart::Cached(asset)) => Ok(asset),
-                    Ok(ProgressiveStart::Streaming { asset, .. }) => {
-                        progressive_asset = Some(asset.id);
-                        progressive_owned = true;
-                        Ok(asset)
-                    }
-                    Ok(ProgressiveStart::Joined { asset }) => {
-                        progressive_asset = Some(asset.id);
-                        Ok(asset)
-                    }
+                    Ok(start) => Ok(Ingested::from(start)),
                     Err(error) => {
                         tracing::debug!(
                             error = %error,
@@ -251,6 +242,7 @@ async fn run_ingestion(
                         service
                             .ingest(Some(&url), None, false)
                             .await
+                            .map(Ingested::ready)
                             .map_err(|service_error| media_service_failure(&service_error))
                     }
                 }
@@ -258,54 +250,25 @@ async fn run_ingestion(
                 service
                     .ingest(Some(&url), None, force_refresh)
                     .await
+                    .map(Ingested::ready)
                     .map_err(|service_error| media_service_failure(&service_error))
             }
         }
-        IngestionInput::Upload {
-            temp,
-            filename,
-            content_type,
-            content_sha256,
-            force_refresh,
-        } => {
-            let path = temp.file_path();
-            let result = service
-                .ingest_file_with_cache(
-                    &path,
-                    &filename,
-                    content_type.as_deref(),
-                    &content_sha256,
-                    force_refresh,
-                )
-                .await;
-            // The temporary directory is owned by the task and always removed
-            // once the ingest attempt is over (success or failure).
-            drop(temp);
-            if let Ok(asset) = &result {
-                // The bytes were received: this guild may now import the same
-                // content without uploading them again. A failure here must not
-                // fail the ingestion, the media is already stored.
-                if let Err(error) = service
-                    .db()
-                    .guild_upload_cache()
-                    .record(
-                        auth.guild_id(),
-                        asset.source_hash.as_str(),
-                        state.clock.now(),
-                    )
-                    .await
-                {
-                    tracing::warn!(
-                        error = %error,
-                        source_hash = %asset.source_hash,
-                        "enregistrement de l'empreinte d'upload impossible"
-                    );
+        IngestionInput::Upload { file, watcher } => {
+            let streamable = match upload_play(watcher).await {
+                UploadPlay::Sent(sent) if sent.is_alive(&service).await => {
+                    let completed = settle_sent_play(&state, &auth, &service, file, *sent).await;
+                    report_success(&state, &auth, &ingestion_id, &completed);
+                    log_processed(&ingestion_id, target_label, started);
+                    return;
                 }
-            }
-            result.map_err(|service_error| upload_service_failure(&service_error))
+                UploadPlay::Sent(_) => false,
+                UploadPlay::NotSent { streamable } => streamable,
+            };
+            ingest_upload(&state, &auth, &service, file, streamable).await
         }
         IngestionInput::Cached { source_hash } => match service.cached_upload(&source_hash).await {
-            Ok(Some(asset)) => Ok(asset),
+            Ok(Some(asset)) => Ok(Ingested::ready(asset)),
             Ok(None) => Err(IngestionFailure {
                 code: "cache_miss",
                 message: None,
@@ -320,6 +283,7 @@ async fn run_ingestion(
         } => service
             .ingest_edit(&source_path, kind, &recipe, &filename_stem)
             .await
+            .map(Ingested::ready)
             .map_err(|service_error| media_service_failure(&service_error)),
         IngestionInput::Compose {
             inputs,
@@ -331,79 +295,42 @@ async fn run_ingestion(
             service
                 .ingest_compose(&inputs, &recipe, &filename_stem)
                 .await
+                .map(Ingested::ready)
                 .map_err(|service_error| media_service_failure(&service_error))
         }
     };
 
-    // The item is dated when it reaches the board, not when it was requested:
-    // a long conversion must not land below the media added in the meantime.
-    let completed = match (ingested, target) {
-        (Ok(asset), BoardTarget::NewItem) => complete_board_item_with_offset(
-            &state,
-            &auth,
-            service.db(),
-            asset,
-            // An empty title falls back to the asset's source title.
-            ItemTitle::Requested(title),
-            message,
-            source_offset_cs,
-            state.clock.now(),
-        )
-        .await
-        .map(CompletedIngestion::BoardItem),
-        (Ok(asset), BoardTarget::Replace(item_id)) => replace_board_item_media(
-            &state,
-            &auth,
-            service.db(),
-            item_id,
-            asset,
-            state.clock.now(),
-        )
-        .await
-        .map(CompletedIngestion::BoardItem),
-        (
-            Ok(asset),
-            BoardTarget::PlayOnce {
-                display_duration_sec,
-            },
-        ) => complete_play_once(
-            &state,
-            &auth,
-            service.db(),
-            asset,
-            message,
-            display_duration_sec,
-            source_offset_cs,
-            state.clock.now(),
-        )
-        .await
-        .map(CompletedIngestion::PlaybackJob),
-        (Err(failure), _) => Err(failure),
+    let stream = ingested.as_ref().ok().and_then(|ingested| ingested.stream);
+    let completed = match ingested {
+        Ok(ingested) => {
+            let delivery = Delivery {
+                target,
+                title,
+                message,
+                source_offset_cs,
+            };
+            deliver(&state, &auth, &service, ingested.asset, delivery).await
+        }
+        Err(failure) => Err(failure),
     };
 
     // Un item créé par un flux progressif doit disparaître si la normalisation
     // échoue : son identifiant est retenu avant que `completed` soit consommé.
-    let progressive_item = match (&completed, progressive_asset) {
-        (Ok(CompletedIngestion::BoardItem(completed)), Some(_)) => Some(WaitingItem {
-            id: completed.item.id,
-            created: completed.created,
-        }),
-        _ => None,
-    };
-    let dispatch_ok = completed.is_ok();
+    let delivered = completed
+        .as_ref()
+        .ok()
+        .map(CompletedIngestion::waiting_item);
     match completed {
-        Ok(CompletedIngestion::BoardItem(completed)) => {
-            // The board item exists: the temporary sources are no longer needed.
+        Ok(completed) => {
+            // The media is where it goes: the temporary sources are no longer
+            // needed.
             if let Some(cleanup) = compose_cleanup.take() {
                 cleanup.finish();
             }
-            finish_success(&state, &auth, &ingestion_id, completed);
-        }
-        Ok(CompletedIngestion::PlaybackJob(job)) => {
-            if let Some(cleanup) = compose_cleanup.take() {
-                cleanup.finish();
+            report_success(&state, &auth, &ingestion_id, &completed);
+            if let CompletedIngestion::BoardItem(item) = &completed {
+                announce_board_item(&state, &auth, item);
             }
-            finish_play_once(&state, &auth, &ingestion_id, job);
         }
         Err(failure) => {
             // Back in the registry before the failure is announced: the
@@ -412,56 +339,183 @@ async fn run_ingestion(
             finish_failure(&state, &auth, &ingestion_id, failure);
         }
     }
-    // Le flux se termine hors de la requête : l'overlay joue déjà, la
-    // normalisation complète suit et mettra l'asset `READY`.
-    if let Some(asset_id) = progressive_asset {
-        if dispatch_ok {
-            // Chaque item créé (y compris sur un flux déjà ouvert par un autre
-            // ajout) rejoint les waiters avant le lancement de la fin.
-            let registered = state
-                .progressive
-                .register_waiter(&asset_id, auth.guild_id(), progressive_item)
-                .await;
-            if progressive_owned {
-                if registered {
-                    spawn_progressive_finish(state.clone(), asset_id);
-                } else {
-                    settle_without_stream(&state, auth.guild_id(), asset_id, progressive_item)
-                        .await;
-                }
-            } else if !registered {
-                // Le flux a fini entre le `start` et l'item : son statut dit
-                // s'il faut rafraîchir la carte ou la retirer.
-                settle_without_stream(&state, auth.guild_id(), asset_id, progressive_item).await;
-            }
-        } else if progressive_owned {
-            // Nothing was created by the owner of the stream. Others may have
-            // joined it: the download is fine, their cards live.
-            if state.progressive.give_up_if_alone(&asset_id).await {
-                abandon_progressive(&state, asset_id).await;
-            } else {
-                spawn_progressive_finish(state.clone(), asset_id);
-            }
+    if let Some(stream) = stream {
+        match delivered {
+            Some(item) => follow_stream(&state, auth.guild_id(), stream, item).await,
+            None => leave_stream(&state, stream).await,
         }
     }
-    // Ce que protège ce log : la latence perçue est celle de la requête
-    // complète (résolution, téléchargement, normalisation, écriture du board
-    // ou du job, envoi du message), pas seulement celle du pipeline média.
+    log_processed(&ingestion_id, target_label, started);
+}
+
+/// Ce que protège ce log : la latence perçue est celle de la requête complète
+/// (résolution, téléchargement, normalisation, écriture du board ou du job,
+/// envoi du message), pas seulement celle du pipeline média.
+fn log_processed(ingestion_id: &str, target: &'static str, started: std::time::Instant) {
     tracing::info!(
         ingestion_id = %ingestion_id,
-        target = target_label,
+        target,
         elapsed_ms = crate::media::service::elapsed_ms(started),
         "ingestion : requête traitée"
     );
 }
 
+/// A media to put where it goes, and its stream if it is still running.
+pub(super) struct Ingested {
+    pub(super) asset: MediaAsset,
+    pub(super) stream: Option<RunningStream>,
+}
+
+impl Ingested {
+    /// A media completely ingested.
+    pub(super) fn ready(asset: MediaAsset) -> Self {
+        Self {
+            asset,
+            stream: None,
+        }
+    }
+}
+
+impl From<ProgressiveStart> for Ingested {
+    fn from(start: ProgressiveStart) -> Self {
+        let (asset, owned) = match start {
+            ProgressiveStart::Cached(asset) => return Self::ready(asset),
+            ProgressiveStart::Streaming { asset, .. } => (asset, true),
+            ProgressiveStart::Joined { asset } => (asset, false),
+        };
+        let stream = RunningStream {
+            asset_id: asset.id,
+            owned,
+        };
+        Self {
+            asset,
+            stream: Some(stream),
+        }
+    }
+}
+
+/// A stream that an ingestion started or joined.
+#[derive(Clone, Copy)]
+pub(super) struct RunningStream {
+    pub(super) asset_id: MediaAssetId,
+    /// Seul le `start` qui a ouvert le flux doit lancer sa tâche de fin : un
+    /// second ajout rejoint le même flux et se contente d'y accrocher son item.
+    pub(super) owned: bool,
+}
+
+/// Makes `item` wait for the end of a stream, and starts that end once the
+/// owner of the stream put its media where it goes.
+///
+/// Le flux se termine hors de la requête : l'overlay joue déjà, la
+/// normalisation complète suit et mettra l'asset `READY`. Chaque item créé (y
+/// compris sur un flux déjà ouvert par un autre ajout) rejoint les waiters avant
+/// le lancement de la fin.
+pub(super) async fn follow_stream(
+    state: &AppState,
+    guild_id: &GuildId,
+    stream: RunningStream,
+    item: Option<WaitingItem>,
+) {
+    let registered = state
+        .progressive
+        .register_waiter(&stream.asset_id, guild_id, item)
+        .await;
+    if !registered {
+        // Le flux a fini entre le `start` et l'item : son statut dit s'il faut
+        // rafraîchir la carte ou la retirer.
+        settle_without_stream(state, guild_id, stream.asset_id, item).await;
+    } else if stream.owned {
+        spawn_progressive_finish(state.clone(), stream.asset_id);
+    }
+}
+
+/// Nothing was created by this ingestion. Others may have joined its stream:
+/// the download is fine, their cards live.
+async fn leave_stream(state: &AppState, stream: RunningStream) {
+    if !stream.owned {
+        return;
+    }
+    if state.progressive.give_up_if_alone(&stream.asset_id).await {
+        abandon_progressive(state, stream.asset_id).await;
+    } else {
+        spawn_progressive_finish(state.clone(), stream.asset_id);
+    }
+}
+
+/// Where an ingested media goes, and with what.
+pub(super) struct Delivery {
+    pub(super) target: BoardTarget,
+    pub(super) title: Option<String>,
+    /// See [`spawn_ingestion`].
+    pub(super) message: Option<String>,
+    pub(super) source_offset_cs: Option<i64>,
+}
+
+/// Puts an ingested media where it goes.
+pub(super) async fn deliver(
+    state: &AppState,
+    auth: &AuthedOverlayClient,
+    service: &MediaService,
+    asset: MediaAsset,
+    delivery: Delivery,
+) -> Result<CompletedIngestion, IngestionFailure> {
+    let db = service.db();
+    // The item is dated when it reaches the board, not when it was requested:
+    // a long conversion must not land below the media added in the meantime.
+    let now = state.clock.now();
+    match delivery.target {
+        BoardTarget::NewItem => complete_board_item_with_offset(
+            state,
+            auth,
+            db,
+            asset,
+            // An empty title falls back to the asset's source title.
+            ItemTitle::Requested(delivery.title),
+            delivery.message,
+            delivery.source_offset_cs,
+            now,
+        )
+        .await
+        .map(CompletedIngestion::BoardItem),
+        BoardTarget::Replace(item_id) => {
+            replace_board_item_media(state, auth, db, item_id, asset, now)
+                .await
+                .map(CompletedIngestion::BoardItem)
+        }
+        BoardTarget::PlayOnce {
+            display_duration_sec,
+        } => complete_play_once(
+            state,
+            auth,
+            db,
+            asset,
+            delivery.message,
+            display_duration_sec,
+            delivery.source_offset_cs,
+            now,
+        )
+        .await
+        .map(CompletedIngestion::PlaybackJob),
+    }
+}
+
 /// Business outcome of a completed ingestion.
 #[derive(Debug)]
-enum CompletedIngestion {
+pub(super) enum CompletedIngestion {
     /// The media reached the board (new, deduplicated or replaced item).
-    BoardItem(super::media_board::CompletedBoardItem),
+    BoardItem(CompletedBoardItem),
     /// The media became a playback job without any board item (play once).
     PlaybackJob(PlaybackJob),
+}
+
+impl CompletedIngestion {
+    /// The card that waits for the end of a stream, if there is one.
+    pub(super) fn waiting_item(&self) -> Option<WaitingItem> {
+        match self {
+            Self::BoardItem(completed) => Some(completed.waiting_item()),
+            Self::PlaybackJob(_) => None,
+        }
+    }
 }
 
 /// Author shown with a play-once job: the overlay member's live profile, else
@@ -525,13 +579,25 @@ async fn complete_play_once(
     }
 }
 
-/// Updates the registry, sends `media.ingestion`, and broadcasts
-/// `board.changed`: `added` for a new item, `updated` for a replaced media.
-fn finish_success(
+/// Reports a successful ingestion to the client that asked for it.
+fn report_success(
     state: &AppState,
     auth: &AuthedOverlayClient,
     ingestion_id: &str,
-    completed: super::media_board::CompletedBoardItem,
+    completed: &CompletedIngestion,
+) {
+    match completed {
+        CompletedIngestion::BoardItem(item) => report_board_item(state, auth, ingestion_id, item),
+        CompletedIngestion::PlaybackJob(job) => report_play_once(state, auth, ingestion_id, job),
+    }
+}
+
+/// Updates the registry and sends `media.ingestion` with the board item.
+fn report_board_item(
+    state: &AppState,
+    auth: &AuthedOverlayClient,
+    ingestion_id: &str,
+    completed: &CompletedBoardItem,
 ) {
     let item_id = completed.item.id.to_canonical();
     state.ingestions.complete_success(
@@ -545,7 +611,7 @@ fn finish_success(
         ingestion_id: ingestion_id.to_owned(),
         ok: true,
         created: Some(completed.created),
-        item_id: Some(item_id.clone()),
+        item_id: Some(item_id),
         job_id: None,
         error: None,
     };
@@ -553,31 +619,50 @@ fn finish_success(
         &auth.client.id.as_uuid(),
         ServerMessage::MediaIngestion(payload),
     );
+}
 
+/// Tells the guild about a board item: `added` for a new item, `updated` for a
+/// replaced media, nothing for an item that was already there.
+pub(super) fn announce_board_item(
+    state: &AppState,
+    auth: &AuthedOverlayClient,
+    completed: &CompletedBoardItem,
+) {
     let change = if completed.created {
-        Some(BoardChange::Added)
+        BoardChange::Added
     } else if completed.replaced {
-        Some(BoardChange::Updated)
+        BoardChange::Updated
     } else {
-        None
+        return;
     };
-    if let Some(change) = change {
-        state.admin_hub.broadcast_to_guild(
-            auth.guild_id(),
-            ServerMessage::BoardChanged(BoardChangedPayload { change, item_id }),
-        );
-    }
+    notify_board(state, auth.guild_id(), change, completed.item.id);
+}
+
+/// Broadcasts `board.changed` to a guild.
+pub(super) fn notify_board(
+    state: &AppState,
+    guild_id: &GuildId,
+    change: BoardChange,
+    item_id: MediaBoardItemId,
+) {
+    state.admin_hub.broadcast_to_guild(
+        guild_id,
+        ServerMessage::BoardChanged(BoardChangedPayload {
+            change,
+            item_id: item_id.to_canonical(),
+        }),
+    );
 }
 
 /// Updates the registry and sends the `media.ingestion` payload of a
 /// play-once, carrying the created job instead of a board item.
 ///
 /// Nothing was added to the board, so no `board.changed` is broadcast.
-fn finish_play_once(
+fn report_play_once(
     state: &AppState,
     auth: &AuthedOverlayClient,
     ingestion_id: &str,
-    job: PlaybackJob,
+    job: &PlaybackJob,
 ) {
     let job_id = job.id.to_canonical();
     state
@@ -695,46 +780,19 @@ fn spawn_progressive_finish(state: AppState, asset_id: MediaAssetId) {
             Ok(_) => finalize_route(source.as_ref()),
             Err(_) => FinalizeRoute::FullIngestion,
         };
+        // A failed stream of an upload received whole can still convert its file.
+        let upload = source.whole_upload();
         // Le clone du registre doit être le dernier avant l'attente de retrait :
         // sans ce drop, `retire_when_idle` ne verrait jamais `strong_count == 1`.
         drop(source);
 
-        if let Err(error) = finished {
-            tracing::warn!(error = %error, asset_id = %asset_id, "flux progressif interrompu");
-            fail_progressive_stream(&state, asset_id, &error).await;
-            return;
-        }
-        let service = match MediaService::for_state(&state) {
-            Ok(service) => service,
-            Err(error) => {
-                tracing::warn!(
-                    error = %error,
-                    asset_id = %asset_id,
-                    "service média indisponible après le flux"
-                );
-                let failure = MediaError::new(
-                    MediaErrorCode::TranscodeFailed,
-                    format!("service média indisponible après le flux : {error}"),
-                );
-                fail_progressive_stream(&state, asset_id, &failure).await;
-                return;
-            }
-        };
-        let finalized = match route {
-            FinalizeRoute::Normalized { inputs, outcome } => {
-                let has_video = content_type.starts_with("video/");
-                service
-                    .finalize_progressive(asset_id, &inputs, &outcome, has_video)
-                    .await
-            }
-            FinalizeRoute::FullIngestion => {
-                service
-                    .finish_progressive(asset_id, &spool, Some(content_type.as_str()))
-                    .await
-            }
-        };
+        let finalized =
+            match finalize_stream(&state, asset_id, finished, route, &spool, &content_type).await {
+                Err(error) => convert_upload(&state, asset_id, upload, &content_type, error).await,
+                finalized => finalized,
+            };
         match finalized {
-            Ok(asset) => {
+            Ok((service, asset)) => {
                 tracing::info!(asset_id = %asset.id, "ingestion : flux progressif prêt");
                 let waiters = state.progressive.finish_waiters(&asset_id).await;
                 let kept = settle_ready_items(&state, &service, &asset, waiters).await;
@@ -756,19 +814,112 @@ fn spawn_progressive_finish(state: AppState, asset_id: MediaAssetId) {
                 );
                 tokio::join!(late_title, retired);
             }
-            Err(error) => {
-                tracing::warn!(
-                    error = %error,
-                    asset_id = %asset_id,
-                    "normalisation du flux progressif en échec"
-                );
-                let failure = error.media_error().cloned().unwrap_or_else(|| {
-                    MediaError::new(MediaErrorCode::TranscodeFailed, error.to_string())
-                });
-                fail_progressive_stream(&state, asset_id, &failure).await;
-            }
+            Err(failure) => fail_progressive_stream(&state, asset_id, &failure).await,
         }
     });
+}
+
+/// Ends a stream: its output goes into the cache, or the error says why not.
+async fn finalize_stream(
+    state: &AppState,
+    asset_id: MediaAssetId,
+    finished: MediaResult<u64>,
+    route: FinalizeRoute,
+    spool: &Path,
+    content_type: &str,
+) -> Result<(MediaService, MediaAsset), MediaError> {
+    if let Err(error) = finished {
+        tracing::warn!(error = %error, asset_id = %asset_id, "flux progressif interrompu");
+        return Err(error);
+    }
+    let service = service_after_stream(state, asset_id)?;
+    let finalized = match route {
+        FinalizeRoute::Normalized { inputs, outcome } => {
+            let has_video = content_type.starts_with("video/");
+            service
+                .finalize_progressive(asset_id, &inputs, &outcome, has_video)
+                .await
+        }
+        FinalizeRoute::FullIngestion => {
+            service
+                .finish_progressive(asset_id, spool, Some(content_type))
+                .await
+        }
+    };
+    match finalized {
+        Ok(asset) => Ok((service, asset)),
+        Err(error) => Err(stream_failure(
+            asset_id,
+            &error,
+            "normalisation du flux progressif en échec",
+        )),
+    }
+}
+
+/// Converts the upload of a failed stream the ordinary way, into the same row:
+/// the cards that show it stay. Gives `error` back when there is no file
+/// received whole, or when the stream was ended on purpose (cancelled, stalled,
+/// refused): it then left the registry, and its upload goes its own way.
+async fn convert_upload(
+    state: &AppState,
+    asset_id: MediaAssetId,
+    upload: Option<BorrowedFile>,
+    content_type: &str,
+    error: MediaError,
+) -> Result<(MediaService, MediaAsset), MediaError> {
+    let Some(upload) = upload else {
+        return Err(error);
+    };
+    if !state.progressive.is_active(&asset_id).await {
+        return Err(error);
+    }
+    tracing::warn!(
+        error = %error,
+        asset_id = %asset_id,
+        "flux d'upload en échec : conversion ordinaire du fichier reçu"
+    );
+    let service = service_after_stream(state, asset_id)?;
+    match service
+        .finish_progressive(asset_id, upload.file.path(), Some(content_type))
+        .await
+    {
+        Ok(asset) => Ok((service, asset)),
+        Err(error) => Err(stream_failure(
+            asset_id,
+            &error,
+            "conversion du fichier d'un flux d'upload en échec",
+        )),
+    }
+}
+
+fn service_after_stream(
+    state: &AppState,
+    asset_id: MediaAssetId,
+) -> Result<MediaService, MediaError> {
+    MediaService::for_state(state).map_err(|error| {
+        tracing::warn!(
+            error = %error,
+            asset_id = %asset_id,
+            "service média indisponible après le flux"
+        );
+        MediaError::new(
+            MediaErrorCode::TranscodeFailed,
+            format!("service média indisponible après le flux : {error}"),
+        )
+    })
+}
+
+/// Logs why the end of a stream failed and gives the error the items get.
+fn stream_failure(
+    asset_id: MediaAssetId,
+    error: &MediaServiceError,
+    what: &'static str,
+) -> MediaError {
+    tracing::warn!(error = %error, asset_id = %asset_id, "{what}");
+    error
+        .media_error()
+        .cloned()
+        .unwrap_or_else(|| MediaError::new(MediaErrorCode::TranscodeFailed, error.to_string()))
 }
 
 /// Settles the items of a stream whose asset is now `READY`.
@@ -832,6 +983,10 @@ pub(super) async fn settle_ready_items(
 async fn title_progressive_stream(state: AppState, asset_id: MediaAssetId) -> Option<String> {
     let service = MediaService::for_state(&state).ok()?;
     let asset = service.db().media_assets().get(asset_id).await.ok()??;
+    // An uploaded file has no page to read a title from.
+    if is_upload_url(&asset.source_url) {
+        return None;
+    }
     let source = MediaSource::from_canonical(&asset.source_url, asset.source_url.clone());
     let title = state.progressive.title(service.config(), &source).await?;
     apply_progressive_title(&state, service.db(), asset_id, &title).await;
@@ -944,7 +1099,7 @@ async fn mark_progressive_failed(state: &AppState, asset_id: MediaAssetId, error
 /// Le flux a disparu avant que son item soit enregistré : applique son statut.
 async fn settle_without_stream(
     state: &AppState,
-    guild_id: &lc_domain::GuildId,
+    guild_id: &GuildId,
     asset_id: MediaAssetId,
     item: Option<WaitingItem>,
 ) {
@@ -968,7 +1123,7 @@ async fn settle_without_stream(
 }
 
 /// Abandonne un flux dont le propriétaire n'a pas pu créer son item.
-async fn abandon_progressive(state: &AppState, asset_id: MediaAssetId) {
+pub(super) async fn abandon_progressive(state: &AppState, asset_id: MediaAssetId) {
     let failure = MediaError::new(
         MediaErrorCode::DownloadFailed,
         "ajout au board impossible après l'ouverture du flux progressif",
@@ -981,7 +1136,7 @@ async fn abandon_progressive(state: &AppState, asset_id: MediaAssetId) {
 /// A card deleted by a member, or that shows another media by now, is left alone.
 async fn fail_progressive_item(
     state: &AppState,
-    guild_id: &lc_domain::GuildId,
+    guild_id: &GuildId,
     asset_id: MediaAssetId,
     item: Option<WaitingItem>,
 ) {
@@ -1006,9 +1161,21 @@ async fn fail_progressive_item(
         notify_progressive_ready(state, &[(guild_id.clone(), Some(item))]);
         return;
     }
+    remove_card(state, db, guild_id, item.id, asset_id, artwork_asset_id).await;
+}
+
+/// Removes a card that still shows `asset_id`, and tells its guild.
+pub(super) async fn remove_card(
+    state: &AppState,
+    db: &lc_db::Db,
+    guild_id: &GuildId,
+    item_id: MediaBoardItemId,
+    asset_id: MediaAssetId,
+    artwork_asset_id: Option<MediaAssetId>,
+) {
     let deleted = delete_item_and_release(
         db,
-        item.id,
+        item_id,
         guild_id,
         Some(asset_id),
         &[Some(asset_id), artwork_asset_id],
@@ -1016,19 +1183,11 @@ async fn fail_progressive_item(
     )
     .await;
     match deleted {
-        Ok(true) => {
-            state.admin_hub.broadcast_to_guild(
-                guild_id,
-                ServerMessage::BoardChanged(BoardChangedPayload {
-                    change: BoardChange::Deleted,
-                    item_id: item.id.to_canonical(),
-                }),
-            );
-        }
+        Ok(true) => notify_board(state, guild_id, BoardChange::Deleted, item_id),
         Ok(false) => {}
         Err(error) => tracing::warn!(
             error = %error,
-            "retrait de l'item de board impossible après un flux en échec"
+            "retrait de l'item de board impossible après un flux"
         ),
     }
 }

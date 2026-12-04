@@ -697,6 +697,12 @@ async fn an_audio_keeps_its_edited_volume_with_real_ffmpeg() {
         upload::wait_finished(&state, client_id, body["ingestionId"].as_str().unwrap()).await;
     assert_eq!(uploaded.status, IngestionStatus::Ready, "{uploaded:?}");
     let item_id = uploaded.item_id.unwrap();
+    // An uploaded sound is announced while it is still converted: its file can
+    // be edited once its card is updated.
+    upload::wait_until("the sound was never ready", || {
+        hub.updated_count(&upload::guild()) == 1
+    })
+    .await;
 
     let (status, body) = post_edit(
         &app,
@@ -711,7 +717,7 @@ async fn an_audio_keeps_its_edited_volume_with_real_ffmpeg() {
         upload::wait_finished(&state, client_id, body["ingestionId"].as_str().unwrap()).await;
     assert_eq!(replaced.status, IngestionStatus::Ready, "{replaced:?}");
     assert_eq!(replaced.created, Some(false));
-    assert_eq!(hub.updated_count(&upload::guild()), 1);
+    assert_eq!(hub.updated_count(&upload::guild()), 2);
 
     let (_, items) = upload::send_json(&app, upload::items_request(upload::TOKEN)).await;
     assert_eq!(items["total"], 1);

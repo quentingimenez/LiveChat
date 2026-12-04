@@ -3,15 +3,17 @@
 //! La board lit le fichier par morceaux et les pousse via
 //! `media_upload_chunk`. Le shell ouvre un envoi sur le serveur
 //! (`POST {serverUrl}/overlay/media-board/uploads`), diffuse les morceaux en
-//! parties brutes de [`PART_TARGET_BYTES`] environ
-//! (`PUT …/uploads/{uploadId}/parts?offset=`), puis le termine
-//! (`POST …/uploads/{uploadId}/complete`). Les parties restent sous la limite
-//! de corps de requête d'un proxy placé devant le serveur (Cloudflare refuse
-//! plus de 100 Mo). Le jeton de la guilde ne quitte jamais le shell Rust.
+//! parties brutes (`PUT …/uploads/{uploadId}/parts?offset=`, voir
+//! [`PartSizes`]), puis le termine (`POST …/uploads/{uploadId}/complete`). Les
+//! parties restent sous la limite de corps de requête d'un proxy placé devant
+//! le serveur (Cloudflare refuse plus de 100 Mo) et durent environ deux
+//! secondes : un proxy peut garder une partie entière avant de la transmettre,
+//! et le serveur joue le média dès qu'il en a reçu assez. Le jeton de la guilde
+//! ne quitte jamais le shell Rust.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::Value;
@@ -24,10 +26,13 @@ use crate::net::api;
 pub(crate) const MAX_CONCURRENT_UPLOADS: usize = 8;
 /// Largest chunk accepted from the board (8 MiB).
 pub(crate) const MAX_CHUNK_BYTES: usize = 8 * 1024 * 1024;
-/// A part ends with the chunk that reaches this size (64 MiB), so a part
-/// never exceeds 72 MiB: under the server's 90 MiB and Cloudflare's 100 MB.
-pub(crate) const PART_TARGET_BYTES: u64 = 64 * 1024 * 1024;
-const _: () = assert!(PART_TARGET_BYTES + MAX_CHUNK_BYTES as u64 <= 90 * 1024 * 1024);
+/// The board sends the file in chunks of the first part's size.
+const _: () = assert!(PartSizes::DEFAULT.first <= MAX_CHUNK_BYTES as u64);
+/// A part never exceeds 72 MiB: under the server's 90 MiB and Cloudflare's
+/// 100 MB.
+const _: () = assert!(PartSizes::DEFAULT.largest + MAX_CHUNK_BYTES as u64 <= 90 * 1024 * 1024);
+/// A part is at most this many times the previous one.
+const PART_GROWTH: u64 = 4;
 /// Longest accepted file name, in characters.
 const MAX_FILENAME_CHARS: usize = 255;
 /// A part can take long on a slow link; server-side checks are quick.
@@ -254,14 +259,41 @@ pub(crate) fn build_client(insecure: bool) -> Result<reqwest::Client, String> {
         .map_err(|error| format!("client HTTP impossible : {error}"))
 }
 
+/// Sizes at which the parts of an upload end (with the chunk that reaches
+/// them).
+pub(crate) struct PartSizes {
+    /// The first part, and the smallest one.
+    pub(crate) first: u64,
+    pub(crate) largest: u64,
+    /// Time a part should take.
+    pub(crate) duration: Duration,
+}
+
+impl PartSizes {
+    pub(crate) const DEFAULT: Self = Self {
+        // One chunk of the board.
+        first: 4 * 1024 * 1024,
+        largest: 64 * 1024 * 1024,
+        duration: Duration::from_secs(2),
+    };
+
+    /// Size of the part that follows one of `sent` bytes answered after
+    /// `elapsed`.
+    fn after(&self, sent: u64, elapsed: Duration) -> u64 {
+        let in_time = sent as f64 / elapsed.as_secs_f64() * self.duration.as_secs_f64();
+        (in_time as u64)
+            .min(sent.saturating_mul(PART_GROWTH))
+            .clamp(self.first, self.largest)
+    }
+}
+
 /// Where and how an upload is sent.
 pub(crate) struct UploadTarget {
     pub(crate) client: reqwest::Client,
     pub(crate) server_url: String,
     pub(crate) allow_insecure: bool,
     pub(crate) token: String,
-    /// Size at which a part ends ([`PART_TARGET_BYTES`] outside tests).
-    pub(crate) part_target: u64,
+    pub(crate) part_sizes: PartSizes,
 }
 
 impl UploadTarget {
@@ -333,11 +365,14 @@ pub(crate) async fn run_upload(
     };
 
     let mut offset = 0_u64;
+    let mut part_target = target.part_sizes.first;
     while let Some(first) = receiver.recv().await {
+        let started = Instant::now();
         let mut url = target.url(&format!("{upload_path}/parts"))?;
         url.query_pairs_mut()
             .append_pair("offset", &offset.to_string());
-        let (response, sent, ended) = send_part(&target, url, first, &mut receiver).await;
+        let (response, sent, ended) =
+            send_part(&target, url, part_target, first, &mut receiver).await;
         let response = response?;
         if !response.ok {
             return Ok(response);
@@ -346,6 +381,7 @@ pub(crate) async fn run_upload(
         if ended {
             break;
         }
+        part_target = target.part_sizes.after(sent, started.elapsed());
     }
 
     let response = target
@@ -366,6 +402,7 @@ pub(crate) async fn run_upload(
 async fn send_part(
     target: &UploadTarget,
     url: Url,
+    part_target: u64,
     first: UploadChunk,
     receiver: &mut mpsc::Receiver<UploadChunk>,
 ) -> (Result<api::ApiResponse, String>, u64, bool) {
@@ -391,7 +428,6 @@ async fn send_part(
             .map_err(unreachable)?;
         Ok(api::read_response(response).await)
     };
-    let part_target = target.part_target;
     let forward = async move {
         let mut sent = first.len() as u64;
         if part_sender.send(first).await.is_err() {
@@ -910,13 +946,19 @@ mod tests {
         }
     }
 
-    fn target(server_url: String, part_target: u64) -> UploadTarget {
+    /// An upload whose parts all have one size.
+    fn target(server_url: String, part_size: u64) -> UploadTarget {
+        let part_sizes = PartSizes {
+            first: part_size,
+            largest: part_size,
+            duration: Duration::from_secs(2),
+        };
         UploadTarget {
             client: build_client(true).expect("client"),
             server_url,
             allow_insecure: true,
             token: "test-token".to_string(),
-            part_target,
+            part_sizes,
         }
     }
 
@@ -970,6 +1012,79 @@ mod tests {
         // Completed: nothing is cancelled afterwards.
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_part_is_what_can_be_sent_in_its_time() {
+        const MIB: u64 = 1024 * 1024;
+        let sizes = PartSizes::DEFAULT;
+        let after = |mib: u64, millis: u64| {
+            sizes.after(mib * MIB, Duration::from_millis(millis)) as f64 / MIB as f64
+        };
+        // Two seconds at the speed of the last part.
+        assert_eq!(after(4, 1_000), 8.0);
+        assert_eq!(after(16, 4_000), 8.0);
+        assert_eq!(after(16, 1_600), 20.0);
+        // Never more than four times the last part, however fast it was.
+        assert_eq!(after(4, 10), 16.0);
+        assert_eq!(after(4, 0), 16.0);
+        // Never less than the first one, never more than the largest one.
+        assert_eq!(after(4, 60_000), 4.0);
+        assert_eq!(after(32, 100), 64.0);
+        assert_eq!(after(72, 1), 64.0);
+        assert_eq!(sizes.after(u64::MAX, Duration::ZERO), 64 * MIB);
+    }
+
+    /// Sends 40 chunks of 7 bytes and returns the size of each part.
+    async fn part_lengths(part_sizes: PartSizes) -> Vec<usize> {
+        let (server_url, mut requests) = mock_server(accepting).await;
+        let (sender, receiver) = mpsc::channel(4);
+        let target = UploadTarget {
+            part_sizes,
+            ..target(server_url, 1)
+        };
+        let upload = tokio::spawn(run_upload(
+            target,
+            json!({"filename": "clip.mp4", "size": 280}),
+            receiver,
+        ));
+        for _ in 0..40 {
+            sender.send(b"abcdefg".to_vec()).await.expect("morceau");
+        }
+        drop(sender);
+        upload.await.expect("tâche d'envoi").expect("réponse");
+        let mut lengths = Vec::new();
+        while let Ok(request) = requests.try_recv() {
+            if request.method == "PUT" {
+                let offset: usize = lengths.iter().sum();
+                assert!(request.target.ends_with(&format!("?offset={offset}")));
+                lengths.push(request.body.len());
+            }
+        }
+        lengths
+    }
+
+    #[tokio::test]
+    async fn parts_grow_while_they_are_sent_quickly() {
+        let lengths = part_lengths(PartSizes {
+            first: 7,
+            largest: 100,
+            duration: Duration::from_secs(3600),
+        })
+        .await;
+        // 7, then 4 times more, then the largest: 100 ends with the 15th chunk.
+        assert_eq!(lengths, [7, 28, 105, 105, 35]);
+    }
+
+    #[tokio::test]
+    async fn parts_stay_small_while_they_are_sent_slowly() {
+        let lengths = part_lengths(PartSizes {
+            first: 50,
+            largest: 1000,
+            duration: Duration::ZERO,
+        })
+        .await;
+        assert_eq!(lengths, [56, 56, 56, 56, 56]);
     }
 
     #[tokio::test]

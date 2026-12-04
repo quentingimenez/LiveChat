@@ -67,6 +67,7 @@ Conventions appliquées dans tout le module :
 | `http/overlay/media.rs` | `GET /media/{assetId}` signé HMAC, `ServeFile` | handler :81, `sign_media_url` :189, `resolve_media_file` :214, `serve_file` :263, `touch_asset` :300 |
 | `http/overlay/media_board.rs` | CRUD board, ingestion asynchrone, liste des ingestions | handlers `create_item`, `list_ingestions`, `complete_board_item` |
 | `http/overlay/media_upload.rs` | upload brut → dossier temporaire → tâche asynchrone | `upload_item`, `UploadTempDir` |
+| `http/overlay/media_upload_stream.rs` | lecture d'un upload avant sa fin : règle de départ, flux, vraie clé à la complétion | `spawn_upload_play`, `ingest_upload`, `settle_sent_play` |
 | `http/overlay/media_ingestion.rs` | tâche `tokio::spawn` : pipeline, item, registre, WS | `spawn_ingestion`, `run_ingestion` |
 | `http/overlay/say.rs` | `POST /overlay/say` : synthèse vocale depuis le board (équivalent de `/dire` et `/cdire`) | `say`, `parse_request` ; tests `say_tests.rs` (Piper remplacé par `fixtures/fake-piper.*`) |
 | `http/overlay/ingest_code.rs` | codes d'appairage de l'extension et jeton du raccourci iOS | `create_ingest_code`, `create_ingest_client`, `ingest_client_kind` |
@@ -728,6 +729,45 @@ Limites et erreurs synchrones :
   itemId:<l'item>}` puis `board.changed {change:"updated"}` (voir §7.2.3 pour
   les règles du remplacement).
 
+**Lecture avant la fin de l'envoi** (`media_upload_stream.rs`) : un ajout au
+board ou une lecture unique d'une vidéo ou d'un son démarre sur les overlays
+pendant l'envoi, déjà au bon volume. Les images, les remplacements, les sources
+de montage et `forceRefresh` gardent la voie ordinaire.
+
+1. L'ouverture lance une tâche qui regarde le fichier grandir toutes les 250 ms.
+   Le fichier est lu depuis son début ; un fichier illisible ainsi (`moov` à la
+   fin, courant sur les vidéos de téléphone) garde la voie ordinaire.
+2. La **règle de départ** (`lc_media::upload_pace`) doit passer, car un départ
+   trop tôt fige tous les overlays. `D` durée, `S` taille, `B` octets reçus,
+   `silence` plus long moment sans octet (2 s au moins), `vitesse` la plus basse
+   entre la moyenne et les 10 dernières secondes :
+   `((S − B) / vitesse + silence) × 1,25 + 3 s ≤ D / 2` (le reste arrive à
+   temps) et `silence × 1,25 + 3 s ≤ (B / S) × D / 2` (ce qui est là couvre le
+   prochain silence). Aucune place de conversion n'est prise avant.
+3. Le flux normalisé s'ouvre sur le fichier sous la clé provisoire
+   `upload:pending:<uploadId>`. La règle est vérifiée une seconde fois, puis la
+   carte ou la lecture est créée. La conversion **emprunte** le fichier : si elle
+   échoue avant `complete`, l'envoi continue par la voie ordinaire ; si elle
+   échoue après, le fichier reçu est converti une seconde fois dans le même asset,
+   avec la même carte.
+4. `complete` donne au flux sa vraie clé `upload:sha256:<hex>` et répond dans
+   `media.ingestion` avec la carte déjà créée. Un asset mort qui a déjà cette
+   clé (en échec, ou prêt mais expiré) la perd. Si un asset vivant l'a, la carte
+   passe sur lui ; si la board le montre déjà, la carte est rendue
+   (`created:false`). Une lecture unique continue sans changement.
+5. Si la règle n'est jamais passée pour un fichier lisible, `complete` ouvre le
+   même flux sur le fichier complet, sans attendre la conversion entière.
+6. Un envoi annulé, en erreur ou refusé arrête le flux comme un téléchargement
+   raté : lecture en échec, carte retirée. Un envoi déjà lu qui ne reçoit plus
+   rien pendant 30 s + deux fois son plus long silence avant le départ arrête
+   seulement sa lecture, avant que les overlays ne se figent : s'il reprend,
+   `complete` prend la voie ordinaire, et le fichier n'est pas reconverti dans
+   l'asset arrêté.
+
+Une partie gardée entière par un proxy (Nginx Proxy Manager le fait par défaut)
+arrive en un bloc : la lecture démarre seulement plus tard. L'overlay envoie des
+parties d'environ 2 s pour cette raison (`docs/rust/overlay-bridge.md`).
+
 ### 7.2.3 `POST /overlay/media-board/items/{itemId}/edit` (`media_edit.rs:edit_item`)
 
 Édition ffmpeg de l'audio ou de la vidéo d'un item (les images sont éditées
@@ -988,6 +1028,8 @@ Flux progressifs (ajoutés avec le streaming des play-once et des ajouts board) 
 |------|------------|
 | `apps/lc-server/src/media/progressive_tests.rs` | `is_active`/`source`/`duration_cs`, `take` une seule fois, `close` coupe la source, asset inconnu |
 | `crates/lc-media/src/{acquire,fragmented,finalize}.rs` | acquisition planifiée, sortie fragmentée lisible avant la fin, finalisation `faststart` ou niveau exact mesuré |
+| `crates/lc-media/src/upload_pace.rs`, `crates/lc-media/tests/upload_pace.rs` | règle de départ d'un upload ; propriété : une fois passée, la lecture ne manque jamais d'un octet |
+| `apps/lc-server/src/http/overlay/media_upload_stream_tests.rs` | départ avant la fin, règle vérifiée deux fois, envoi annulé ou arrêté, vraie clé, cartes déplacées ou rendues |
 | `apps/lc-overlay/dev/tests/board-processing.test.mjs` (3) | bandeau « En cours… », lecture toujours possible, disparition après `updated` |
 | `apps/lc-server/src/ws/session.rs` (1) | garde `media_not_ready` : un média `PROCESSING` n'est déclenchable qu'avec un flux progressif actif |
 

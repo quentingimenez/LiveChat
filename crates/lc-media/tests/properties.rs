@@ -749,3 +749,229 @@ mod declared_duration {
         }
     }
 }
+
+/// A fragmented MP4 still being written is searched at any moment, and the
+/// entry found is the last keyframe at or before the position.
+mod fragment_cut {
+    use std::io::Cursor;
+
+    use lc_media::fragment_cut::{CutSearch, CutState, FragmentCut};
+    use proptest::prelude::*;
+
+    const TIMESCALE: u32 = 1_000;
+    const SOUND_TIMESCALE: u32 = 48_000;
+
+    fn boxed(kind: [u8; 4], content: &[u8]) -> Vec<u8> {
+        let size = u32::try_from(content.len() + 8).expect("small box");
+        [&size.to_be_bytes()[..], &kind, content].concat()
+    }
+
+    fn words(values: &[u32]) -> Vec<u8> {
+        values
+            .iter()
+            .flat_map(|value| value.to_be_bytes())
+            .collect()
+    }
+
+    fn track(id: u32, handler: [u8; 4], timescale: u32) -> Vec<u8> {
+        let media = [
+            boxed(*b"mdhd", &words(&[0, 0, 0, timescale, 0, 0])),
+            boxed(*b"hdlr", &[&words(&[0, 0])[..], &handler].concat()),
+        ]
+        .concat();
+        let track = [
+            boxed(*b"tkhd", &words(&[0, 0, 0, id, 0])),
+            boxed(*b"mdia", &media),
+        ]
+        .concat();
+        boxed(*b"trak", &track)
+    }
+
+    fn header(sound: bool) -> Vec<u8> {
+        let defaults = |id| boxed(*b"trex", &words(&[0, id, 1, 0, 0, 0]));
+        let mut tracks = track(1, *b"vide", TIMESCALE);
+        let mut extends = defaults(1);
+        if sound {
+            tracks.extend(track(2, *b"soun", SOUND_TIMESCALE));
+            extends.extend(defaults(2));
+        }
+        tracks.extend(boxed(*b"mvex", &extends));
+        [boxed(*b"ftyp", b"isom"), boxed(*b"moov", &tracks)].concat()
+    }
+
+    /// A fragment of a file.
+    #[derive(Clone, Copy, Debug)]
+    struct Fragment {
+        /// Delay after the previous one, milliseconds.
+        delay: u32,
+        keyframe: bool,
+        /// Whether its sound, if any, comes with it.
+        sound: bool,
+        /// Whether its date is written on 64 bits.
+        wide: bool,
+        /// How long after its decoding its first picture is shown.
+        shown_after: i32,
+    }
+
+    fn fragments() -> impl Strategy<Value = Vec<Fragment>> {
+        let fragment = (0_u32..3_000, any::<[bool; 3]>(), -200_i32..200);
+        let fragment =
+            fragment.prop_map(|(delay, [keyframe, sound, wide], shown_after)| Fragment {
+                delay,
+                keyframe,
+                sound,
+                wide,
+                shown_after,
+            });
+        proptest::collection::vec(fragment, 0..40)
+    }
+
+    fn traf(id: u32, time: u32, wide: bool, run: &[u32]) -> Vec<u8> {
+        let date: &[u32] = if wide {
+            &[0x0100_0000, 0, time]
+        } else {
+            &[0, time]
+        };
+        let traf = [
+            boxed(*b"tfhd", &words(&[0x0002_0000, id])),
+            boxed(*b"tfdt", &words(date)),
+            boxed(*b"trun", &words(run)),
+        ];
+        boxed(*b"traf", &traf.concat())
+    }
+
+    /// A file made of `fragments`, with the offset and the date of each.
+    fn file(fragments: &[Fragment], sound: bool) -> (Vec<u8>, Vec<(u64, u32, Fragment)>) {
+        let mut bytes = header(sound);
+        let mut time = 1_000;
+        let mut index = Vec::new();
+        for fragment in fragments {
+            time += fragment.delay;
+            index.push((bytes.len() as u64, time, *fragment));
+            let flags = if fragment.keyframe { 0 } else { 0x0001_0000 };
+            let shown_after = fragment.shown_after.cast_unsigned();
+            let decoded = time.wrapping_sub(shown_after);
+            let run = [0x0100_0804, 1, flags, shown_after];
+            let mut trafs = traf(1, decoded, fragment.wide, &run);
+            if sound && fragment.sound {
+                let sound_time = time / TIMESCALE * SOUND_TIMESCALE;
+                trafs.extend(traf(2, sound_time, fragment.wide, &[0, 1]));
+            }
+            bytes.extend(boxed(*b"moof", &trafs));
+            bytes.extend(boxed(*b"mdat", &[1; 5]));
+        }
+        (bytes, index)
+    }
+
+    /// Searches while the file grows by `step` bytes, up to its end.
+    fn grown(bytes: &[u8], target_cs: u64, step: usize) -> CutState {
+        let mut search = CutSearch::new(target_cs, 0);
+        let mut received = 0;
+        while received < bytes.len() {
+            received = bytes.len().min(received + step);
+            let part = &bytes[..received];
+            let state = search.advance(&mut Cursor::new(part), received as u64, false);
+            if state != CutState::Waiting {
+                return state;
+            }
+        }
+        CutState::Waiting
+    }
+
+    proptest! {
+        #[test]
+        fn the_entry_is_the_last_keyframe_before_the_position(
+            fragments in fragments(),
+            sound in any::<bool>(),
+            target_cs in 0_u64..6_000,
+            late_ms in 0_u32..1_000,
+        ) {
+            let (bytes, index) = file(&fragments, sound);
+            let start = index.first().map_or(0, |(_, time, _)| *time - late_ms);
+            let target = start + u32::try_from(target_cs * 10).expect("small");
+            let before: Vec<_> = index.iter().take_while(|(_, time, _)| *time <= target).collect();
+            let entry = before.iter().rev().find(|(_, _, fragment)| {
+                fragment.keyframe && (fragment.sound || !sound)
+            });
+            let expected = entry.map_or(CutState::Unusable, |(offset, _, _)| {
+                CutState::Found(FragmentCut {
+                    header_len: header(sound).len() as u64,
+                    offset: *offset,
+                    start_us: i64::from(start) * 1_000,
+                })
+            });
+            let late_us = i64::from(late_ms) * 1_000;
+            let search = |finished| {
+                CutSearch::new(target_cs, late_us).advance(
+                    &mut Cursor::new(&bytes),
+                    bytes.len() as u64,
+                    finished,
+                )
+            };
+            prop_assert_eq!(search(true), expected);
+            let passed = before.len() < index.len();
+            prop_assert_eq!(search(false), if passed { expected } else { CutState::Waiting });
+        }
+
+        /// The answer does not depend on how the file arrived, even a damaged one.
+        #[test]
+        fn a_growing_file_gives_the_same_answer(
+            fragments in fragments(),
+            sound in any::<bool>(),
+            damage in proptest::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 0..4),
+            target_cs in 0_u64..6_000,
+            step in 1_usize..200,
+        ) {
+            let (mut bytes, _) = file(&fragments, sound);
+            for (place, value) in damage {
+                let place = place.index(bytes.len());
+                bytes[place] = value;
+            }
+            let whole = CutSearch::new(target_cs, 0).advance(
+                &mut Cursor::new(&bytes),
+                bytes.len() as u64,
+                false,
+            );
+            prop_assert_eq!(grown(&bytes, target_cs, step), whole);
+        }
+
+        #[test]
+        fn any_bytes_are_searched_without_a_panic(
+            bytes in proptest::collection::vec(any::<u8>(), 0..64),
+            place in 0_usize..8,
+            target_cs in any::<u64>(),
+            received in any::<u64>(),
+            finished in any::<bool>(),
+        ) {
+            // Anywhere in an MP4, down to the boxes that are read.
+            let track = |kind| boxed(*b"traf", &boxed(kind, &bytes));
+            let start = boxed(*b"ftyp", b"isom");
+            let file = match place {
+                0 => bytes.clone(),
+                1 => [start, bytes.clone()].concat(),
+                2 => [start, boxed(*b"moov", &boxed(*b"mvex", &bytes))].concat(),
+                3 => [start, boxed(*b"moov", &[boxed(*b"mvex", &[]), bytes.clone()].concat())].concat(),
+                4 => [header(true), boxed(*b"moof", &bytes)].concat(),
+                5 => [header(true), boxed(*b"moof", &track(*b"tfhd"))].concat(),
+                6 => {
+                    let traf = [boxed(*b"tfhd", &words(&[0x0002_0000, 1])), boxed(*b"tfdt", &bytes)];
+                    [header(true), boxed(*b"moof", &boxed(*b"traf", &traf.concat()))].concat()
+                }
+                _ => {
+                    let traf = [
+                        boxed(*b"tfhd", &words(&[0x0002_0000, 1])),
+                        boxed(*b"tfdt", &words(&[0, 0])),
+                        boxed(*b"trun", &bytes),
+                    ];
+                    [header(true), boxed(*b"moof", &boxed(*b"traf", &traf.concat()))].concat()
+                }
+            };
+            let length = file.len() as u64;
+            let received = if received % 2 == 0 { length } else { received };
+            let state = CutSearch::new(target_cs, 0).advance(&mut Cursor::new(&file), received, finished);
+            if let CutState::Found(cut) = state {
+                prop_assert!(cut.header_len <= cut.offset && cut.offset < received);
+            }
+        }
+    }
+}

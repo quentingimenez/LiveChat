@@ -8,7 +8,7 @@
 use std::process::Stdio;
 use std::time::Duration;
 
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::watch;
 
@@ -253,7 +253,7 @@ impl LoudnessMeter {
         });
         let (stop, mut stopped) = watch::channel(false);
         tokio::spawn(async move {
-            let feeder = tokio::spawn(feed(input.clone(), stdin));
+            let feeder = tokio::spawn(feed(input.reader(0), stdin));
             let run = run_meter(child, stderr, &progress_tx);
             let outcome = tokio::select! {
                 outcome = run => outcome,
@@ -302,10 +302,9 @@ impl LoudnessProgress {
 /// Fails when the input could not be read to its end: ffmpeg then sees a clean
 /// end of file and exits 0 on a truncated source.
 pub(crate) async fn feed(
-    input: GrowingFile,
+    mut reader: impl AsyncRead + Unpin,
     mut stdin: tokio::process::ChildStdin,
 ) -> MediaResult<()> {
-    let mut reader = input.reader(0);
     let mut buffer = vec![0u8; 64 * 1024];
     loop {
         match reader.read(&mut buffer).await {

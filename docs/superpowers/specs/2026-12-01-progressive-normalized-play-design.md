@@ -226,6 +226,34 @@ direct MP4 links: the board's seek controls, the overlay's remote seek (`positio
 - The mechanism (a new output generation addressed by the overlay, a position in the media URL,
   or another way) is **left to the builder**, under these constraints; the overlay may change.
 
+**A far seek must not decode the source from its start** (found by the Unraid canary of
+2026-12-03: a seek to 317 s took 33 s, because ffmpeg cannot seek in a pipe and decoded everything
+before the position). While the source still arrives, a window that starts at a position takes the
+first of these ways that works:
+
+1. **Enter the source** (`crates/lc-media/src/fragment_cut.rs`), once its bytes reach the position:
+   - a plain MP4 whose header comes first says where each sample is: ffmpeg jumps by itself
+     (`-ss` before the piped input). Only for a single file: near its start ffmpeg may find no
+     picture, because it cannot go back in what it already read;
+   - a fragmented MP4 is entered at the last keyframe at or before the position: ffmpeg is fed its
+     header (without the index), then the bytes from that keyframe. Its dates are kept
+     (`-copyts`), counted from the start that `ffprobe` gives. A file is not cut when its fragments
+     give absolute offsets or no date, when its header holds samples, or when a picture comes
+     without its sound. With a sound in its own file, that file must start at zero (30 ms at most).
+2. **Enter the first output**, for a video: it is a fragmented MP4 that the server writes, so it is
+   entered in the same way. Its sound is already at the right level and is copied. The window only
+   waits for an output that copies the video: one that encodes it is too slow to wait for.
+   Every keyframe starts a fragment of the output (`frag_keyframe`). Not when the first picture of
+   the source comes more than 100 ms after its start.
+3. **Decode the source from its start**, as before: audio in a format that cannot be entered, a
+   video whose first output does not cover the position in time, or a window of the two other ways
+   that ended without a fragment.
+
+Known limit: the keyframes are those that the file tells. A file that lies about them starts a
+window late, on the first true one.
+
+A source that is whole on disk is opened as a file, as before. A window never enters another window.
+
 ### 4.7 Concurrency
 
 **My call:** progressive pipelines get their own limit, separate from the full pipeline's

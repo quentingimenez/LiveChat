@@ -93,6 +93,18 @@
                   },
                   {
                       "file":  "apps/lc-server/src/media/normalizing_tests.rs",
+                      "function":  "a_real_window_opens_far_in_a_growing_source",
+                      "filter":  "media::normalizing_tests::a_real_window_opens_far_in_a_growing_source",
+                      "category":  "local"
+                  },
+                  {
+                      "file":  "apps/lc-server/src/media/normalizing_tests.rs",
+                      "function":  "a_real_window_opens_near_the_start_of_a_large_source",
+                      "filter":  "media::normalizing_tests::a_real_window_opens_near_the_start_of_a_large_source",
+                      "category":  "local"
+                  },
+                  {
+                      "file":  "apps/lc-server/src/media/normalizing_tests.rs",
                       "function":  "the_length_of_a_download_cut_short_is_unknown",
                       "filter":  "media::normalizing_tests::the_length_of_a_download_cut_short_is_unknown",
                       "category":  "local"
@@ -173,6 +185,18 @@
                       "file":  "crates/lc-media/src/loudness_live.rs",
                       "function":  "measures_a_generated_tone_while_it_is_written",
                       "filter":  "loudness_live::tests::measures_a_generated_tone_while_it_is_written",
+                      "category":  "local"
+                  },
+                  {
+                      "file":  "crates/lc-media/src/fragmented.rs",
+                      "function":  "a_fragmented_output_is_entered_while_it_grows",
+                      "filter":  "fragmented::tests::a_fragmented_output_is_entered_while_it_grows",
+                      "category":  "local"
+                  },
+                  {
+                      "file":  "crates/lc-media/src/fragmented.rs",
+                      "function":  "a_growing_source_is_entered_at_its_position",
+                      "filter":  "fragmented::tests::a_growing_source_is_entered_at_its_position",
                       "category":  "local"
                   },
                   {

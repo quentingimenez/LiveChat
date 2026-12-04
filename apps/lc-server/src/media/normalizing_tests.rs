@@ -21,6 +21,7 @@ use async_trait::async_trait;
 use lc_media::acquire::{AcquirePlan, Acquired, BorrowedFile};
 use lc_media::config::MediaConfig;
 use lc_media::error::{MediaError, MediaErrorCode, MediaResult};
+use lc_media::fragment_cut::FragmentCut;
 use lc_media::fragmented::{FragmentedJob, InputFeed, OutputInputs, VideoTreatment};
 use lc_media::growing::{growing_file, GrowingFile, GrowingWriter};
 use lc_media::loudness_live::{GainPolicy, LoudnessProgress};
@@ -40,8 +41,13 @@ use super::progressive::{NormalizingOpener, ProgressiveOpener, ProgressiveSource
 enum InputsKind {
     SingleStdin,
     SingleFile,
+    SingleIndexed,
+    SingleCut,
     SplitStdin,
     SplitFile,
+    SplitIndexed,
+    SplitCut,
+    Normalized,
 }
 
 /// One job handed to the fake fragmented process.
@@ -50,6 +56,8 @@ struct RecordedJob {
     start_cs: u64,
     level: AudioLevel,
     inputs: InputsKind,
+    /// File entered by the job, and where.
+    cut: Option<(PathBuf, FragmentCut)>,
     video: VideoTreatment,
 }
 
@@ -77,7 +85,15 @@ struct FakeProcesses {
     jobs: Mutex<Vec<RecordedJob>>,
     output_writers: Mutex<Vec<Arc<tokio::sync::Mutex<Option<GrowingWriter>>>>>,
     output_aborts: Arc<AtomicUsize>,
+    /// What was already received of the main file.
+    main_bytes: Vec<u8>,
+    /// What each output writes first.
+    output_bytes: Vec<u8>,
     first_fragment_fails: bool,
+    /// Windows that enter something never produce their first fragment.
+    entered_window_fails: bool,
+    /// When the audio file starts.
+    audio_start_sec: Option<f64>,
     /// Later outputs never produce their first fragment.
     first_fragment_hangs: AtomicBool,
     sequence: AtomicUsize,
@@ -99,7 +115,11 @@ impl FakeProcesses {
             jobs: Mutex::new(Vec::new()),
             output_writers: Mutex::new(Vec::new()),
             output_aborts: Arc::new(AtomicUsize::new(0)),
+            main_bytes: b"main-bytes of no MP4".to_vec(),
+            output_bytes: b"fragment of no MP4".to_vec(),
             first_fragment_fails: false,
+            entered_window_fails: false,
+            audio_start_sec: Some(0.0),
             first_fragment_hangs: AtomicBool::new(false),
             sequence: AtomicUsize::new(0),
         }
@@ -115,6 +135,16 @@ impl FakeProcesses {
         self
     }
 
+    fn with_main(mut self, bytes: Vec<u8>) -> Self {
+        self.main_bytes = bytes;
+        self
+    }
+
+    fn with_output(mut self, bytes: Vec<u8>) -> Self {
+        self.output_bytes = bytes;
+        self
+    }
+
     fn with_probe_delay(mut self, delay: Duration) -> Self {
         self.probe_delay = delay;
         self
@@ -122,6 +152,16 @@ impl FakeProcesses {
 
     fn with_probe_error(mut self, error: MediaError) -> Self {
         self.probe_error = Some(error);
+        self
+    }
+
+    fn with_entered_window_failure(mut self) -> Self {
+        self.entered_window_fails = true;
+        self
+    }
+
+    fn with_audio_start(mut self, seconds: Option<f64>) -> Self {
+        self.audio_start_sec = seconds;
         self
     }
 
@@ -188,6 +228,27 @@ impl FakeProcesses {
         }
     }
 
+    /// The download goes on.
+    async fn grow_main(&self, bytes: &[u8]) {
+        let writer = self.state.lock().unwrap().main_writer.take();
+        let mut writer = writer.expect("main writer");
+        writer.append(bytes).await.expect("append");
+        self.state.lock().unwrap().main_writer = Some(writer);
+    }
+
+    /// The writer of the first output.
+    async fn first_output_writer(&self) -> tokio::sync::OwnedMutexGuard<Option<GrowingWriter>> {
+        let writer = Arc::clone(&self.output_writers.lock().unwrap()[0]);
+        writer.lock_owned().await
+    }
+
+    /// The first output goes on.
+    async fn grow_first_output(&self, bytes: &[u8]) {
+        let mut writer = self.first_output_writer().await;
+        let writer = writer.as_mut().expect("first output writer");
+        writer.append(bytes).await.expect("append");
+    }
+
     async fn take_output_writer(&self) -> Option<GrowingWriter> {
         let writers = self.output_writers.lock().unwrap().clone();
         for writer in writers {
@@ -220,7 +281,7 @@ impl MediaProcesses for FakeProcesses {
         let (mut main_writer, main_file) =
             growing_file(dir.join(format!("fake-{sequence}-main.bin"))).expect("main spool");
         main_writer
-            .append(b"main-bytes")
+            .append(&self.main_bytes)
             .await
             .expect("main append");
         let audio = if matches!(&plan, AcquirePlan::Split { .. }) {
@@ -274,7 +335,7 @@ impl MediaProcesses for FakeProcesses {
     async fn probe_growing(
         &self,
         _config: &MediaConfig,
-        _file: &GrowingFile,
+        file: &GrowingFile,
     ) -> MediaResult<ProbeInfo> {
         if let Some(error) = &self.probe_error {
             return Err(error.clone());
@@ -282,7 +343,14 @@ impl MediaProcesses for FakeProcesses {
         if !self.probe_delay.is_zero() {
             tokio::time::sleep(self.probe_delay).await;
         }
-        Ok(self.probe.clone())
+        let mut probe = self.probe.clone();
+        if self
+            .audio_file()
+            .is_some_and(|audio| audio.path() == file.path())
+        {
+            probe.start_sec = self.audio_start_sec;
+        }
+        Ok(probe)
     }
 
     fn spawn_fragmented(
@@ -291,26 +359,39 @@ impl MediaProcesses for FakeProcesses {
         job: FragmentedJob,
         out: GrowingWriter,
     ) -> MediaResult<Box<dyn LiveOutput>> {
-        let inputs = match &job.inputs {
-            OutputInputs::Single {
-                from: InputFeed::Stdin(_),
-            } => InputsKind::SingleStdin,
-            OutputInputs::Single {
-                from: InputFeed::File(_),
-            } => InputsKind::SingleFile,
-            OutputInputs::Split {
-                video: InputFeed::Stdin(_),
-                ..
-            } => InputsKind::SplitStdin,
-            OutputInputs::Split {
-                video: InputFeed::File(_),
-                ..
-            } => InputsKind::SplitFile,
+        let (feed, split) = match &job.inputs {
+            OutputInputs::Single { from } => (Some(from), false),
+            OutputInputs::Split { video, .. } => (Some(video), true),
+            OutputInputs::Normalized { .. } => (None, false),
+        };
+        let inputs = match (feed, split) {
+            (None, _) => InputsKind::Normalized,
+            (Some(InputFeed::Stdin(_)), false) => InputsKind::SingleStdin,
+            (Some(InputFeed::File(_)), false) => InputsKind::SingleFile,
+            (Some(InputFeed::Indexed(_)), false) => InputsKind::SingleIndexed,
+            (Some(InputFeed::Cut { .. }), false) => InputsKind::SingleCut,
+            (Some(InputFeed::Stdin(_)), true) => InputsKind::SplitStdin,
+            (Some(InputFeed::File(_)), true) => InputsKind::SplitFile,
+            (Some(InputFeed::Indexed(_)), true) => InputsKind::SplitIndexed,
+            (Some(InputFeed::Cut { .. }), true) => InputsKind::SplitCut,
+        };
+        let entered = !matches!(
+            inputs,
+            InputsKind::SingleStdin
+                | InputsKind::SingleFile
+                | InputsKind::SplitStdin
+                | InputsKind::SplitFile
+        );
+        let cut = match (&job.inputs, feed) {
+            (OutputInputs::Normalized { output: file, cut }, _)
+            | (_, Some(InputFeed::Cut { file, cut })) => Some((file.path().to_path_buf(), *cut)),
+            _ => None,
         };
         self.jobs.lock().unwrap().push(RecordedJob {
             start_cs: job.start_cs,
             level: job.level,
             inputs,
+            cut,
             video: job.video,
         });
         let writer = Arc::new(tokio::sync::Mutex::new(Some(out)));
@@ -321,7 +402,9 @@ impl MediaProcesses for FakeProcesses {
         Ok(Box::new(FakeOutput {
             writer,
             aborts: Arc::clone(&self.output_aborts),
-            fail_first_fragment: self.first_fragment_fails,
+            bytes: self.output_bytes.clone(),
+            fail_first_fragment: self.first_fragment_fails
+                || (entered && self.entered_window_fails),
             hang_first_fragment: self.first_fragment_hangs.load(Ordering::SeqCst),
         }))
     }
@@ -355,6 +438,7 @@ impl LiveMeter for FakeMeter {
 struct FakeOutput {
     writer: Arc<tokio::sync::Mutex<Option<GrowingWriter>>>,
     aborts: Arc<AtomicUsize>,
+    bytes: Vec<u8>,
     fail_first_fragment: bool,
     hang_first_fragment: bool,
 }
@@ -373,13 +457,83 @@ impl LiveOutput for FakeOutput {
         }
         let mut slot = self.writer.lock().await;
         if let Some(writer) = slot.as_mut() {
-            writer.append(b"fragment").await?;
+            writer.append(&self.bytes).await?;
         }
         Ok(())
     }
 
     fn abort(&self) {
         self.aborts.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+fn mp4_box(kind: [u8; 4], content: &[u8]) -> Vec<u8> {
+    let size = u32::try_from(8 + content.len()).expect("small box");
+    [&size.to_be_bytes()[..], &kind, content].concat()
+}
+
+fn words(values: &[u32]) -> Vec<u8> {
+    values
+        .iter()
+        .flat_map(|value| value.to_be_bytes())
+        .collect()
+}
+
+/// Header of a fragmented MP4 with one video track, in milliseconds.
+fn mp4_header() -> Vec<u8> {
+    let media = [
+        mp4_box(*b"mdhd", &words(&[0, 0, 0, 1_000])),
+        mp4_box(*b"hdlr", &[&words(&[0, 0])[..], b"vide"].concat()),
+    ]
+    .concat();
+    let track = [
+        mp4_box(*b"tkhd", &words(&[0, 0, 0, 1])),
+        mp4_box(*b"mdia", &media),
+    ]
+    .concat();
+    let moov = [
+        mp4_box(*b"trak", &track),
+        mp4_box(*b"mvex", &mp4_box(*b"trex", &words(&[0, 1, 1, 0, 0, 0]))),
+    ]
+    .concat();
+    [mp4_box(*b"ftyp", b"isom"), mp4_box(*b"moov", &moov)].concat()
+}
+
+/// Start of a plain MP4 that is still being downloaded.
+fn plain_mp4_start() -> Vec<u8> {
+    let media = mp4_box(*b"mdat", &[0; 4_096]);
+    let header = mp4_box(*b"moov", &mp4_box(*b"trak", b""));
+    [mp4_box(*b"ftyp", b"isom"), header, media[..64].to_vec()].concat()
+}
+
+/// A fragment that starts with a keyframe at `seconds`.
+fn mp4_fragment(seconds: u32) -> Vec<u8> {
+    let traf = [
+        mp4_box(*b"tfhd", &words(&[0x0002_0000, 1])),
+        mp4_box(*b"tfdt", &words(&[0, seconds * 1_000])),
+        mp4_box(*b"trun", &words(&[0, 1])),
+    ]
+    .concat();
+    [
+        mp4_box(*b"moof", &mp4_box(*b"traf", &traf)),
+        mp4_box(*b"mdat", b"media"),
+    ]
+    .concat()
+}
+
+/// A fragmented MP4 with a keyframe at each of `seconds`.
+fn mp4_output(seconds: &[u32]) -> Vec<u8> {
+    let fragments = seconds.iter().flat_map(|second| mp4_fragment(*second));
+    mp4_header().into_iter().chain(fragments).collect()
+}
+
+/// Where the fragment `index` of [`mp4_output`] is entered.
+fn mp4_cut(index: usize) -> FragmentCut {
+    let header_len = mp4_header().len();
+    FragmentCut {
+        header_len: header_len as u64,
+        offset: (header_len + index * mp4_fragment(0).len()) as u64,
+        start_us: 0,
     }
 }
 
@@ -395,6 +549,8 @@ fn probe_video() -> ProbeInfo {
         has_video: true,
         has_audio: true,
         cover: None,
+        start_sec: Some(0.0),
+        video_start_sec: Some(0.0),
     }
 }
 
@@ -749,6 +905,8 @@ async fn a_window_at_the_start_keeps_the_copied_video() {
         let jobs = processes.jobs();
         let video = &jobs.last().expect("job").video;
         assert_eq!(*video == VideoTreatment::Copy, copied, "{start_cs}");
+        // Nothing in this output can be entered: the source is read again.
+        assert_eq!(jobs.last().expect("job").inputs, InputsKind::SingleStdin);
     }
 
     let mut writers = Vec::new();
@@ -1196,6 +1354,778 @@ async fn a_window_restarts_the_output_at_its_position() {
     );
 }
 
+/// Opens `plan` with everything decided; the source still arrives.
+async fn open_growing(
+    processes: &Arc<FakeProcesses>,
+    plan: AcquirePlan,
+    dir: &TempDir,
+) -> Arc<NormalizingSource> {
+    let task = open_task(
+        Arc::clone(processes),
+        MediaConfig::default(),
+        plan,
+        dir.path().to_path_buf(),
+    );
+    let sender = wait_for_meter(processes).await;
+    sender.send_modify(|progress| {
+        progress.measured_sec = 30.0;
+        progress.integrated_lufs = Some(-20.0);
+        progress.complete = true;
+    });
+    processes.complete_audio();
+    task.await.expect("task").expect("open")
+}
+
+/// Opens a window in its own task.
+fn window_task(
+    source: &Arc<NormalizingSource>,
+    start_cs: u64,
+) -> tokio::task::JoinHandle<MediaResult<Arc<dyn ProgressiveSource>>> {
+    let source = Arc::clone(source);
+    tokio::spawn(async move { source.window(start_cs).await })
+}
+
+/// A source that still arrives is entered as close to the position as its format
+/// allows, not decoded from its start. Its volume is still to be set.
+#[tokio::test]
+async fn a_window_enters_a_source_that_still_arrives() {
+    let fragmented = mp4_output(&[0, 10, 20]);
+    for (main, plan, inputs, cut) in [
+        (
+            plain_mp4_start(),
+            single_plan(),
+            InputsKind::SingleIndexed,
+            None,
+        ),
+        (
+            fragmented.clone(),
+            single_plan(),
+            InputsKind::SingleCut,
+            Some(mp4_cut(1)),
+        ),
+        (
+            fragmented.clone(),
+            split_plan(),
+            InputsKind::SplitCut,
+            Some(mp4_cut(1)),
+        ),
+    ] {
+        let dir = TempDir::new().expect("temp dir");
+        let processes = Arc::new(
+            FakeProcesses::new(probe_video())
+                .with_main(main)
+                // The source is closer than the output made from it.
+                .with_output(fragmented.clone()),
+        );
+        let source = open_growing(&processes, plan, &dir).await;
+
+        let window = tokio::time::timeout(Duration::from_secs(5), source.window(1_234)).await;
+
+        let _window = window.expect("in time").expect("window");
+        let jobs = processes.jobs();
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[1].start_cs, 1_234);
+        assert_eq!(jobs[1].inputs, inputs);
+        let main = processes.main_file().path().to_path_buf();
+        assert_eq!(jobs[1].cut, cut.map(|cut| (main, cut)));
+        assert_ne!(jobs[1].level, AudioLevel::Keep);
+        assert_eq!(jobs[1].level, jobs[0].level);
+        assert!(matches!(
+            &jobs[1].video,
+            VideoTreatment::Encode { encoder, scale: Some(_), .. } if encoder == NVENC_ENCODER
+        ));
+    }
+}
+
+/// ffmpeg skips nothing that it already read: near the start of an indexed file
+/// it may find no picture. With its sound apart, the output would go on without.
+#[tokio::test]
+async fn an_indexed_source_with_its_sound_apart_is_not_entered() {
+    let dir = TempDir::new().expect("temp dir");
+    let processes = Arc::new(
+        FakeProcesses::new(probe_video())
+            .with_main(plain_mp4_start())
+            .with_output(mp4_output(&[0, 10, 20])),
+    );
+    let source = open_growing(&processes, split_plan(), &dir).await;
+    let _window = source.window(1_234).await.expect("window");
+    assert_eq!(processes.jobs()[1].inputs, InputsKind::Normalized);
+}
+
+/// The file may not be what it seemed: what cannot be entered is decoded from
+/// its start.
+#[tokio::test]
+async fn a_window_that_fails_to_enter_starts_again_from_the_start() {
+    let fragmented = || mp4_output(&[0, 10, 20]);
+    for (main, plan, output, entered, restarted) in [
+        (
+            plain_mp4_start(),
+            single_plan(),
+            b"no MP4".to_vec(),
+            InputsKind::SingleIndexed,
+            InputsKind::SingleStdin,
+        ),
+        (
+            fragmented(),
+            split_plan(),
+            b"no MP4".to_vec(),
+            InputsKind::SplitCut,
+            InputsKind::SplitStdin,
+        ),
+        (
+            b"main-bytes of no MP4".to_vec(),
+            single_plan(),
+            fragmented(),
+            InputsKind::Normalized,
+            InputsKind::SingleStdin,
+        ),
+    ] {
+        let dir = TempDir::new().expect("temp dir");
+        let processes = Arc::new(
+            FakeProcesses::new(probe_video())
+                .with_main(main)
+                .with_output(output)
+                .with_entered_window_failure(),
+        );
+        let source = open_growing(&processes, plan, &dir).await;
+
+        let window = tokio::time::timeout(Duration::from_secs(5), source.window(1_234)).await;
+
+        let window = window.expect("in time").expect("window");
+        let jobs = processes.jobs();
+        assert_eq!(jobs.len(), 3);
+        assert_eq!(jobs[1].inputs, entered);
+        assert_eq!(jobs[2].inputs, restarted);
+        assert_eq!(jobs[2].start_cs, 1_234);
+        assert_eq!(jobs[2].level, jobs[0].level);
+        assert!(matches!(
+            &jobs[2].video,
+            VideoTreatment::Encode { scale: Some(_), .. }
+        ));
+        assert_eq!(processes.output_aborts(), 1, "only the failed output stops");
+        // The first output, the new one, and the source apart.
+        let left = std::fs::read_dir(dir.path())
+            .expect("spool")
+            .filter(|entry| {
+                let name = entry.as_ref().expect("entry").file_name();
+                name.to_string_lossy().contains("normalized")
+            });
+        assert_eq!(left.count(), 2, "the failed output was left behind");
+        drop(window);
+    }
+}
+
+/// The dates of a cut are the ones of the file it comes from.
+#[tokio::test]
+async fn a_cut_counts_from_the_start_of_the_source() {
+    for (start_sec, video_start_sec, index, start_us) in [
+        (Some(1.0), Some(1.0), 1, 1_000_000),
+        // The sound starts before the picture, 3 s here: the keyframe at 10 s is
+        // at 13 s.
+        (Some(-3.0), Some(0.0), 0, -3_000_000),
+    ] {
+        let dir = TempDir::new().expect("temp dir");
+        let mut probe = probe_video();
+        probe.start_sec = start_sec;
+        probe.video_start_sec = video_start_sec;
+        let processes = Arc::new(FakeProcesses::new(probe).with_main(mp4_output(&[0, 10, 20])));
+        let source = open_growing(&processes, single_plan(), &dir).await;
+        let _window = source.window(1_234).await.expect("window");
+        let expected = FragmentCut {
+            start_us,
+            ..mp4_cut(index)
+        };
+        assert_eq!(
+            processes.jobs()[1].cut.as_ref().map(|(_, cut)| *cut),
+            Some(expected)
+        );
+    }
+}
+
+/// Without its dates, a source is not entered, and neither is its output.
+#[tokio::test]
+async fn a_source_without_its_dates_is_not_entered() {
+    for (start_sec, video_start_sec) in [(None, Some(0.0)), (Some(0.0), None)] {
+        for (main, output) in [
+            (mp4_output(&[0, 10, 20]), b"no MP4".to_vec()),
+            (b"main-bytes of no MP4".to_vec(), mp4_output(&[0, 10, 20])),
+        ] {
+            let dir = TempDir::new().expect("temp dir");
+            let mut probe = probe_video();
+            probe.start_sec = start_sec;
+            probe.video_start_sec = video_start_sec;
+            let processes = FakeProcesses::new(probe)
+                .with_main(main)
+                .with_output(output);
+            let processes = Arc::new(processes);
+            let source = open_growing(&processes, single_plan(), &dir).await;
+            let _window = source.window(1_234).await.expect("window");
+            assert_eq!(processes.jobs()[1].inputs, InputsKind::SingleStdin);
+        }
+    }
+}
+
+/// A sound in its own file keeps its dates when the picture is cut: they must
+/// start together.
+#[tokio::test]
+async fn a_sound_that_starts_apart_is_not_played_with_a_cut() {
+    for (audio_start, inputs) in [
+        (Some(0.0), InputsKind::SplitCut),
+        (Some(-0.007), InputsKind::SplitCut),
+        (Some(0.03), InputsKind::SplitCut),
+        (Some(0.031), InputsKind::SplitStdin),
+        (Some(-0.031), InputsKind::SplitStdin),
+        (None, InputsKind::SplitStdin),
+    ] {
+        let dir = TempDir::new().expect("temp dir");
+        let processes = Arc::new(
+            FakeProcesses::new(probe_video())
+                .with_main(mp4_output(&[0, 10, 20]))
+                .with_audio_start(audio_start),
+        );
+        let source = open_growing(&processes, split_plan(), &dir).await;
+        let _window = source.window(1_234).await.expect("window");
+        assert_eq!(processes.jobs()[1].inputs, inputs, "{audio_start:?}");
+    }
+}
+
+/// The first output starts its picture and its sound together: one that starts
+/// them apart is not entered.
+#[tokio::test]
+async fn an_output_whose_picture_comes_late_is_not_entered() {
+    for (video_start_sec, entered) in [
+        (0.1, Some(-100_000)),
+        (0.101, None),
+        (-0.1, Some(100_000)),
+        (-0.101, None),
+    ] {
+        let dir = TempDir::new().expect("temp dir");
+        let mut probe = probe_video();
+        probe.video_start_sec = Some(video_start_sec);
+        let processes = FakeProcesses::new(probe).with_output(mp4_output(&[0, 10, 20]));
+        let processes = Arc::new(processes);
+        let source = open_growing(&processes, single_plan(), &dir).await;
+        let _window = source.window(1_234).await.expect("window");
+        let cut = processes.jobs()[1]
+            .cut
+            .as_ref()
+            .map(|(_, cut)| cut.start_us);
+        assert_eq!(cut, entered, "{video_start_sec}");
+    }
+}
+
+/// The one at the start is read whole, as it was the first time.
+#[tokio::test]
+async fn a_window_at_the_start_reads_a_growing_source_whole() {
+    let dir = TempDir::new().expect("temp dir");
+    let processes = Arc::new(FakeProcesses::new(probe_video()).with_main(plain_mp4_start()));
+    let source = open_growing(&processes, single_plan(), &dir).await;
+    for (start_cs, inputs) in [(0, InputsKind::SingleStdin), (1, InputsKind::SingleIndexed)] {
+        let _window = source.window(start_cs).await.expect("window");
+        assert_eq!(processes.jobs().pop().expect("job").inputs, inputs);
+    }
+}
+
+/// Whatever its format, a source is only played past a position once it has
+/// been downloaded up to there. An encoded video waits too.
+#[tokio::test]
+async fn a_window_waits_for_the_download_to_reach_it() {
+    for codec in ["h264", "hevc"] {
+        let dir = TempDir::new().expect("temp dir");
+        let mut probe = probe_video();
+        probe.video_codec = Some(codec.to_string());
+        let main = mp4_output(&[0, 10]);
+        let processes = Arc::new(FakeProcesses::new(probe).with_main(main));
+        let source = open_growing(&processes, single_plan(), &dir).await;
+
+        let mut window = window_task(&source, 2_500);
+        for second in [20, 30] {
+            let waited = tokio::time::timeout(Duration::from_millis(300), &mut window).await;
+            assert!(waited.is_err(), "opened before {second} s");
+            assert_eq!(processes.jobs().len(), 1);
+            processes.grow_main(&mp4_fragment(second)).await;
+        }
+
+        let window = tokio::time::timeout(Duration::from_secs(5), window).await;
+        let _window = window.expect("in time").expect("task").expect("window");
+        let job = processes.jobs().pop().expect("job");
+        assert_eq!(job.inputs, InputsKind::SingleCut);
+        assert_eq!(job.cut.map(|(_, cut)| cut), Some(mp4_cut(2)));
+        match job.video {
+            VideoTreatment::Encode { source_codec, .. } => {
+                assert_eq!(source_codec.as_deref(), Some(codec));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+/// The end of the download answers a window that waits for it.
+#[tokio::test]
+async fn a_window_stops_waiting_at_the_end_of_the_download() {
+    for whole in [true, false] {
+        let dir = TempDir::new().expect("temp dir");
+        let main = mp4_output(&[0, 10]);
+        let processes = Arc::new(FakeProcesses::new(probe_video()).with_main(main));
+        let source = open_growing(&processes, single_plan(), &dir).await;
+        let mut window = window_task(&source, 2_500);
+        let waited = tokio::time::timeout(Duration::from_millis(300), &mut window).await;
+        assert!(waited.is_err(), "the source is not there yet");
+        let inputs = if whole {
+            processes.complete_main();
+            InputsKind::SingleFile
+        } else {
+            processes.fail_main();
+            InputsKind::SingleStdin
+        };
+        let window = tokio::time::timeout(Duration::from_secs(5), window).await;
+        let _window = window.expect("in time").expect("task").expect("window");
+        assert_eq!(processes.jobs().pop().expect("job").inputs, inputs);
+    }
+}
+
+/// The header of a sound is enough to enter it.
+#[tokio::test]
+async fn an_audio_window_enters_a_growing_source() {
+    let dir = TempDir::new().expect("temp dir");
+    let mut sound = probe_video();
+    sound.has_video = false;
+    let processes = Arc::new(FakeProcesses::new(sound).with_main(plain_mp4_start()));
+    let source = open_growing(&processes, single_plan(), &dir).await;
+    let _window = source.window(1_234).await.expect("window");
+    let job = processes.jobs().pop().expect("job");
+    assert_eq!(job.inputs, InputsKind::SingleIndexed);
+    assert_eq!(job.video, VideoTreatment::NoVideo);
+}
+
+/// Another format would be decoded from its start: the window enters the first
+/// output at the keyframe before its position. That output already has the
+/// decided volume and size.
+#[tokio::test]
+async fn a_window_enters_the_first_output_of_another_format() {
+    for plan in [single_plan(), split_plan()] {
+        let dir = TempDir::new().expect("temp dir");
+        let output = mp4_output(&[0, 10, 20]);
+        let processes = Arc::new(FakeProcesses::new(probe_video()).with_output(output));
+        let source = open_growing(&processes, plan, &dir).await;
+
+        let window = source.window(1_234).await.expect("window");
+
+        let jobs = processes.jobs();
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[1].start_cs, 1_234);
+        assert_eq!(jobs[1].inputs, InputsKind::Normalized);
+        let entered = (source.spool_path().to_path_buf(), mp4_cut(1));
+        assert_eq!(jobs[1].cut, Some(entered));
+        assert_eq!(jobs[1].level, AudioLevel::Keep);
+        assert_ne!(jobs[0].level, AudioLevel::Keep);
+        match &jobs[1].video {
+            VideoTreatment::Encode {
+                encoder,
+                scale,
+                source_codec,
+                ..
+            } => {
+                assert_eq!(encoder, NVENC_ENCODER);
+                assert_eq!(*scale, None);
+                assert_eq!(source_codec.as_deref(), Some("h264"));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_ne!(window.spool_path(), source.spool_path());
+        assert_eq!(window.outcome(), source.outcome());
+        assert_eq!(processes.meter_count(), 1, "the window measured again");
+    }
+}
+
+/// A copied output follows the download closely: waiting for it is faster than
+/// decoding the source from its start.
+#[tokio::test]
+async fn a_window_waits_for_the_first_output_to_reach_it() {
+    let dir = TempDir::new().expect("temp dir");
+    let output = mp4_output(&[0, 10]);
+    let processes = Arc::new(FakeProcesses::new(probe_video()).with_output(output));
+    let source = open_growing(&processes, single_plan(), &dir).await;
+
+    let mut window = window_task(&source, 2_500);
+    for second in [20, 25] {
+        let waited = tokio::time::timeout(Duration::from_millis(300), &mut window).await;
+        assert!(waited.is_err(), "opened before {second} s");
+        assert_eq!(processes.jobs().len(), 1);
+        processes.grow_first_output(&mp4_fragment(second)).await;
+    }
+    // The keyframe at 25 s is the position itself, and it may not be the last.
+    let waited = tokio::time::timeout(Duration::from_millis(300), &mut window).await;
+    assert!(
+        waited.is_err(),
+        "opened before the output passed the position"
+    );
+    processes.grow_first_output(&mp4_fragment(30)).await;
+
+    let window = tokio::time::timeout(Duration::from_secs(5), window).await;
+    let _window = window.expect("in time").expect("task").expect("window");
+    let jobs = processes.jobs();
+    assert_eq!(jobs.len(), 2);
+    assert_eq!(jobs[1].cut.as_ref().map(|(_, cut)| *cut), Some(mp4_cut(3)));
+}
+
+/// An output that ends is entered at its last keyframe.
+#[tokio::test]
+async fn a_window_past_the_last_keyframe_of_an_ended_output_enters_it() {
+    let dir = TempDir::new().expect("temp dir");
+    let output = mp4_output(&[0, 10]);
+    let processes = Arc::new(FakeProcesses::new(probe_video()).with_output(output));
+    let source = open_growing(&processes, single_plan(), &dir).await;
+    let writer = processes.take_output_writer().await.expect("writer");
+    writer.complete();
+
+    let window = tokio::time::timeout(Duration::from_secs(5), source.window(2_500)).await;
+
+    let _window = window.expect("in time").expect("window");
+    let jobs = processes.jobs();
+    assert_eq!(jobs[1].cut.as_ref().map(|(_, cut)| *cut), Some(mp4_cut(1)));
+}
+
+/// An encoded first output is slower than decoding the source: it is entered
+/// where it already is, never waited for.
+#[tokio::test]
+async fn a_window_never_waits_for_an_encoded_output() {
+    let dir = TempDir::new().expect("temp dir");
+    let mut probe = probe_video();
+    probe.video_codec = Some("hevc".to_string());
+    let output = mp4_output(&[0, 10, 20]);
+    let processes = Arc::new(FakeProcesses::new(probe).with_output(output));
+    let source = open_growing(&processes, single_plan(), &dir).await;
+    let codec = |video: &VideoTreatment| match video {
+        VideoTreatment::Encode { source_codec, .. } => source_codec.clone(),
+        other => panic!("{other:?}"),
+    };
+
+    for (start_cs, inputs, source_codec) in [
+        (1_500, InputsKind::Normalized, "h264"),
+        (2_500, InputsKind::SingleStdin, "hevc"),
+    ] {
+        let window = tokio::time::timeout(Duration::from_secs(5), source.window(start_cs)).await;
+        let _window = window.expect("in time").expect("window");
+        let job = processes.jobs().pop().expect("job");
+        assert_eq!(job.inputs, inputs, "{start_cs}");
+        assert_eq!(codec(&job.video).as_deref(), Some(source_codec));
+        assert_eq!(
+            job.level == AudioLevel::Keep,
+            inputs == InputsKind::Normalized
+        );
+    }
+}
+
+/// A whole source is seeked directly, even when it ends while the window waits.
+#[tokio::test]
+async fn a_window_on_a_whole_source_reads_its_file() {
+    let dir = TempDir::new().expect("temp dir");
+    let output = mp4_output(&[0, 10, 20]);
+    let processes = Arc::new(FakeProcesses::new(probe_video()).with_output(output));
+    let source = open_growing(&processes, single_plan(), &dir).await;
+
+    let mut waiting = window_task(&source, 2_500);
+    let waited = tokio::time::timeout(Duration::from_millis(300), &mut waiting).await;
+    assert!(waited.is_err(), "the output is not there yet");
+    processes.complete_main();
+    let window = tokio::time::timeout(Duration::from_secs(5), waiting).await;
+    let _waited = window.expect("in time").expect("task").expect("window");
+    assert_eq!(processes.jobs()[1].inputs, InputsKind::SingleFile);
+    assert_ne!(processes.jobs()[1].level, AudioLevel::Keep);
+
+    let _covered = source.window(1_234).await.expect("window");
+    assert_eq!(processes.jobs()[2].inputs, InputsKind::SingleFile);
+}
+
+/// A failed first output says nothing about the source.
+#[tokio::test]
+async fn a_window_after_a_failed_output_reads_the_source() {
+    let dir = TempDir::new().expect("temp dir");
+    let output = mp4_output(&[0, 10, 20]);
+    let processes = Arc::new(FakeProcesses::new(probe_video()).with_output(output));
+    let source = open_growing(&processes, single_plan(), &dir).await;
+
+    let mut waiting = window_task(&source, 2_500);
+    let waited = tokio::time::timeout(Duration::from_millis(300), &mut waiting).await;
+    assert!(waited.is_err(), "the output is not there yet");
+    let writer = processes.take_output_writer().await.expect("writer");
+    writer.fail(MediaError::new(MediaErrorCode::TranscodeFailed, "cut"));
+    let window = tokio::time::timeout(Duration::from_secs(5), waiting).await;
+    let _waited = window.expect("in time").expect("task").expect("window");
+    assert_eq!(processes.jobs()[1].inputs, InputsKind::SingleStdin);
+
+    let _covered = source.window(1_234).await.expect("window");
+    assert_eq!(processes.jobs()[2].inputs, InputsKind::SingleStdin);
+}
+
+/// A window reads the output it entered until its end: retiring the first
+/// generation must not remove it before.
+#[tokio::test]
+async fn a_running_window_keeps_the_output_it_entered() {
+    let dir = TempDir::new().expect("temp dir");
+    let output = mp4_output(&[0, 10, 20]);
+    let processes = Arc::new(FakeProcesses::new(probe_video()).with_output(output));
+    let source = open_growing(&processes, single_plan(), &dir).await;
+    let first_path = source.spool_path().to_path_buf();
+    let windows = [
+        source.window(1_234).await.expect("window"),
+        source.window(1_500).await.expect("window"),
+    ];
+    let main = processes.main_file();
+
+    source.abort();
+    source.stop_output();
+    drop(source);
+
+    let [first, last] = windows;
+    assert!(first_path.exists(), "the output of a window was removed");
+    assert_eq!(processes.output_aborts(), 0, "the output was stopped");
+    drop(first);
+    assert!(first_path.exists(), "another window still reads it");
+    assert_eq!(processes.output_aborts(), 1, "only its own output stops");
+
+    drop(last);
+    assert!(!first_path.exists(), "the output survived its last window");
+    assert_eq!(processes.output_aborts(), 3);
+    assert!(!main.path().exists(), "the source survived its last window");
+}
+
+/// A seek replaced while its window still waits leaves nothing behind.
+#[tokio::test]
+async fn a_cancelled_wait_leaves_nothing_behind() {
+    let mp4 = mp4_output(&[0, 10]);
+    for processes in [
+        FakeProcesses::new(probe_video()).with_output(mp4.clone()),
+        FakeProcesses::new(probe_video()).with_main(mp4),
+    ] {
+        let dir = TempDir::new().expect("temp dir");
+        let processes = Arc::new(processes);
+        let source = open_growing(&processes, single_plan(), &dir).await;
+        let first_path = source.spool_path().to_path_buf();
+        let main = processes.main_file();
+
+        let waited = tokio::time::timeout(Duration::from_millis(300), source.window(2_500)).await;
+
+        assert!(waited.is_err(), "the window must still be waiting");
+        assert_eq!(processes.jobs().len(), 1);
+        assert!(first_path.exists());
+        source.abort();
+        assert_eq!(processes.output_aborts(), 1);
+        assert!(!first_path.exists(), "the output was kept for nobody");
+        assert!(!main.path().exists(), "the source was kept for nobody");
+    }
+}
+
+/// A window that cannot open is refused at once, and a sound has no keyframe.
+#[tokio::test]
+async fn a_window_that_enters_no_output_does_not_wait() {
+    let dir = TempDir::new().expect("temp dir");
+    let output = mp4_output(&[0, 10]);
+    let processes = Arc::new(
+        FakeProcesses::new(probe_video())
+            .with_output(output.clone())
+            .with_nvenc(false),
+    );
+    let source = open_growing(&processes, single_plan(), &dir).await;
+    let refused = tokio::time::timeout(Duration::from_secs(5), source.window(2_500)).await;
+    let error = refused.expect("at once").err().expect("refused");
+    assert!(error.message().contains("NVENC"), "{error:?}");
+    let processes = Arc::new(
+        FakeProcesses::new(probe_video())
+            .with_main(output.clone())
+            .with_nvenc(false),
+    );
+    let source = open_growing(&processes, single_plan(), &dir).await;
+    let refused = tokio::time::timeout(Duration::from_secs(5), source.window(2_500)).await;
+    let error = refused.expect("at once").err().expect("refused");
+    assert!(error.message().contains("NVENC"), "{error:?}");
+
+    let dir = TempDir::new().expect("temp dir");
+    let mut sound = probe_video();
+    sound.has_video = false;
+    let processes = Arc::new(FakeProcesses::new(sound).with_output(output));
+    let source = open_growing(&processes, single_plan(), &dir).await;
+    let window = tokio::time::timeout(Duration::from_secs(5), source.window(500)).await;
+    let _window = window.expect("at once").expect("window");
+    assert_eq!(processes.jobs()[1].inputs, InputsKind::SingleStdin);
+}
+
+/// Real outputs, with a processor encode in place of NVENC.
+struct ProcessorOutputs {
+    main: GrowingFile,
+    inputs: Mutex<Vec<&'static str>>,
+}
+
+#[async_trait]
+impl MediaProcesses for ProcessorOutputs {
+    async fn start_acquisition(
+        &self,
+        _plan: AcquirePlan,
+        _config: &MediaConfig,
+        _dir: &Path,
+    ) -> MediaResult<Acquired> {
+        Ok(Acquired {
+            main: self.main.clone(),
+            audio: None,
+            owner: None,
+        })
+    }
+
+    fn spawn_meter(
+        &self,
+        _config: &MediaConfig,
+        _input: GrowingFile,
+    ) -> MediaResult<Box<dyn LiveMeter>> {
+        panic!("the volume is not measured")
+    }
+
+    async fn probe_growing(
+        &self,
+        config: &MediaConfig,
+        file: &GrowingFile,
+    ) -> MediaResult<ProbeInfo> {
+        let limit = Duration::from_secs(30);
+        lc_media::probe::probe(&config.tools.ffprobe, file.path(), limit).await
+    }
+
+    fn spawn_fragmented(
+        &self,
+        config: &MediaConfig,
+        mut job: FragmentedJob,
+        out: GrowingWriter,
+    ) -> MediaResult<Box<dyn LiveOutput>> {
+        self.inputs.lock().unwrap().push(match &job.inputs {
+            OutputInputs::Normalized { .. } => "output",
+            OutputInputs::Single {
+                from: InputFeed::Indexed(_),
+            } => "indexed",
+            OutputInputs::Single {
+                from: InputFeed::Cut { .. },
+            } => "cut",
+            _ => "other",
+        });
+        if let VideoTreatment::Encode {
+            encoder, preset, ..
+        } = &mut job.video
+        {
+            *encoder = "libx264".to_string();
+            *preset = "ultrafast".to_string();
+        }
+        FfmpegProcesses::default().spawn_fragmented(config, job, out)
+    }
+
+    async fn nvenc_available(&self, _config: &MediaConfig) -> bool {
+        true
+    }
+}
+
+/// Opens a window in a real video that still arrives, then lets it end. Returns
+/// what each job read, and the length of the window.
+async fn real_window(
+    name: &str,
+    picture: &str,
+    movflags: &str,
+    start_cs: u64,
+) -> (Vec<&'static str>, f64) {
+    let mut config = MediaConfig::default();
+    config.video.audio_normalize = false;
+    let dir = TempDir::new().expect("temp dir");
+    let video = dir.path().join(name);
+    let mut ffmpeg = std::process::Command::new(&config.tools.ffmpeg);
+    ffmpeg
+        .args(["-v", "error", "-f", "lavfi", "-i", picture])
+        .args(["-f", "lavfi", "-i", "sine=d=40", "-c:a", "aac"])
+        .args(["-c:v", "libx264", "-preset", "veryfast", "-g", "100"])
+        .args(["-pix_fmt", "yuv420p"]);
+    if !movflags.is_empty() {
+        ffmpeg.args(["-movflags", movflags]);
+    }
+    let status = ffmpeg.arg(&video).status().expect("ffmpeg");
+    assert!(status.success());
+    let bytes = std::fs::read(&video).expect("video");
+    let (mut writer, main) = growing_file(dir.path().join("spool")).expect("spool");
+    let received = bytes.len() * 9 / 10;
+    writer.append(&bytes[..received]).await.expect("append");
+    let processes = Arc::new(ProcessorOutputs {
+        main,
+        inputs: Mutex::new(Vec::new()),
+    });
+    let source = NormalizingSource::open(
+        Arc::clone(&processes) as Arc<dyn MediaProcesses>,
+        &config,
+        single_plan(),
+        dir.path(),
+        GainPolicy::DEFAULT,
+        Some(40.0),
+    )
+    .await
+    .expect("open");
+
+    let limit = Duration::from_secs(30);
+    let window = tokio::time::timeout(limit, source.window(start_cs)).await;
+
+    let window = window.expect("in time").expect("window");
+    assert!(!window.is_finished());
+    writer.append(&bytes[received..]).await.expect("append");
+    writer.complete();
+    let ended = tokio::time::timeout(limit, window.finish()).await;
+    ended.expect("the window goes on").expect("window");
+    let probed = lc_media::probe::probe(&config.tools.ffprobe, window.spool_path(), limit)
+        .await
+        .expect("probe");
+    assert!(probed.has_audio && probed.has_video);
+    let inputs = processes.inputs.lock().unwrap().clone();
+    (inputs, probed.duration_sec.expect("duration"))
+}
+
+/// The same with real videos: a far window opens while the source still
+/// arrives, and lasts until its end.
+#[tokio::test]
+#[ignore = "needs ffmpeg"]
+async fn a_real_window_opens_far_in_a_growing_source() {
+    for (name, movflags, entered) in [
+        ("video.mp4", "+faststart", "indexed"),
+        (
+            "fragments.mp4",
+            "frag_keyframe+empty_moov+default_base_moof",
+            "cut",
+        ),
+        // Fragments that tell where they are from the start of the file.
+        ("absolute.mp4", "frag_keyframe+empty_moov", "output"),
+        ("video.ts", "", "output"),
+    ] {
+        let picture = "testsrc2=size=320x180:rate=25:duration=40";
+        let (inputs, duration) = real_window(name, picture, movflags, 3_000).await;
+        assert_eq!(inputs, ["other", entered], "{name}");
+        assert!((duration - 10.0).abs() < 0.3, "{name}: {duration} s");
+    }
+}
+
+/// ffmpeg cannot go back in what it read to know the source: it finds nothing to
+/// show there.
+#[tokio::test]
+#[ignore = "needs ffmpeg"]
+async fn a_real_window_opens_near_the_start_of_a_large_source() {
+    let picture = "testsrc2=size=640x360:rate=25:duration=40,noise=alls=60:allf=t";
+    let (inputs, duration) = real_window("video.mp4", picture, "+faststart", 100).await;
+    assert_eq!(inputs, ["other", "indexed", "other"]);
+    assert!((duration - 39.0).abs() < 0.3, "{duration} s");
+}
+
+/// Only the first output starts with the source: the dates of a window are its
+/// own.
+#[tokio::test]
+async fn a_window_never_enters_another_window() {
+    let dir = TempDir::new().expect("temp dir");
+    let output = mp4_output(&[0, 10, 20]);
+    let processes = Arc::new(FakeProcesses::new(probe_video()).with_output(output));
+    let source = open_growing(&processes, single_plan(), &dir).await;
+    let window = source.window(1_234).await.expect("window");
+    let _other = window.window(1_234).await.expect("window of a window");
+    assert_eq!(processes.jobs()[2].inputs, InputsKind::SingleStdin);
+}
+
 /// A copied first generation cannot start a window between keyframes: the
 /// window must re-encode its video with NVENC.
 #[tokio::test(start_paused = true)]
@@ -1470,7 +2400,11 @@ impl Borrowed {
     async fn new(dir: &TempDir) -> Self {
         let (mut writer, file) =
             growing_file(dir.path().join("upload.bin")).expect("borrowed spool");
-        writer.append(b"upload-bytes").await.expect("append");
+        // Long enough to be told apart from the start of an MP4 at once.
+        writer
+            .append(b"upload-bytes of no MP4")
+            .await
+            .expect("append");
         Self {
             writer,
             file,
@@ -1746,6 +2680,26 @@ async fn stop_output_keeps_the_source_running() {
     let window = source.window(0).await.expect("a window after stop_output");
     assert_eq!(processes.jobs().len(), 2);
     assert_ne!(window.spool_path(), first_path);
+}
+
+/// The cached file is made from the normalized output, and the exact level from
+/// the received files.
+#[tokio::test]
+async fn the_final_file_is_made_from_the_output_and_the_received_files() {
+    for (plan, split) in [(split_plan(), true), (single_plan(), false)] {
+        let dir = TempDir::new().expect("temp dir");
+        let processes = Arc::new(FakeProcesses::new(probe_video()));
+        let source = open_growing(&processes, plan, &dir).await;
+
+        let inputs = source.finalize_inputs().expect("inputs");
+
+        assert_eq!(inputs.output, source.spool_path());
+        assert_eq!(inputs.main, processes.main_file().path());
+        let received = processes.state.lock().unwrap().audio_file.clone();
+        assert_eq!(received.is_some(), split);
+        let received = received.map(|audio| audio.path().to_path_buf());
+        assert_eq!(inputs.audio, received);
+    }
 }
 
 /// A source that needs an encode without a usable NVENC falls back.

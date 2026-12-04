@@ -121,6 +121,22 @@ pub fn media_header(data: &[u8]) {
         &mut std::io::Cursor::new(data),
         received
     ));
+    fragment_cut(data, received);
+}
+
+/// Searches the entry of a fragmented file: it is always a place in the file.
+fn fragment_cut(data: &[u8], received: u64) {
+    use lc_media::fragment_cut::{CutSearch, CutState};
+    for finished in [false, true] {
+        let mut input = std::io::Cursor::new(data);
+        match CutSearch::new(500, 0).advance(&mut input, received, finished) {
+            CutState::Found(cut) => {
+                assert!(cut.header_len <= cut.offset && cut.offset < received);
+            }
+            CutState::Waiting => assert!(!finished),
+            CutState::Indexed | CutState::Unusable => {}
+        }
+    }
 }
 
 #[cfg(test)]

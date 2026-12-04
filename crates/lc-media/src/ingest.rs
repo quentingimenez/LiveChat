@@ -40,6 +40,163 @@ pub struct IngestedMedia {
     pub normalized: NormalizedMedia,
 }
 
+impl IngestedMedia {
+    /// Removes the other stored variants of its source: a file of another
+    /// extension left by an earlier conversion. Covers stay. Best effort: a
+    /// failure is logged.
+    ///
+    /// Called once nothing points at them any more: never before the media
+    /// that replaces them is published (audit A4-007).
+    pub fn remove_replaced_variants(&self) {
+        let path = &self.normalized.storage_path;
+        let Some(root) = path.parent() else {
+            return;
+        };
+        let storage = MediaStorage::from_root(root.to_path_buf());
+        match storage.remove_other_variants(&self.source.source_hash, path) {
+            Ok(0) => {}
+            Ok(removed) => {
+                tracing::debug!(
+                    source_hash = %self.source.source_hash,
+                    removed,
+                    "anciennes variantes média supprimées"
+                );
+            }
+            Err(error) => {
+                tracing::warn!(
+                    source_hash = %self.source.source_hash,
+                    "nettoyage des anciennes variantes impossible : {error}"
+                );
+            }
+        }
+    }
+}
+
+/// A converted media that is not published yet.
+///
+/// Its files sit in the storage root under names of their own (see
+/// [`MediaStorage::unpublished_base_path`]): the stored media of the same
+/// source keeps playing while the caller decides. [`Self::publish`] gives them
+/// their published names; dropped unpublished, they are removed.
+///
+/// It holds the lock of its source ([`lock_source_hash`]) from the start of
+/// the conversion until it is dropped: another ingestion of the media waits,
+/// the purge does not remove it, and the cache eviction leaves it alone
+/// ([`try_lock_source_hash`]) while the caller switches its row. A caller
+/// whose row bears another hash takes that lock too with [`Self::lock_row`].
+#[derive(Debug)]
+pub struct StagedMedia {
+    /// The conversion, with the paths of the unpublished files.
+    ingested: IngestedMedia,
+    /// Base of the published names: `<root>/<hash>`.
+    published_base: PathBuf,
+    /// Set once the files have their published names.
+    published: bool,
+    /// The lock of the source: released when this value is dropped, and for
+    /// a moment by [`Self::lock_row`] when it must come second.
+    source_lock: Option<OwnedMutexGuard<()>>,
+}
+
+impl StagedMedia {
+    /// The conversion, with the paths of the unpublished files.
+    pub fn ingested(&self) -> &IngestedMedia {
+        &self.ingested
+    }
+
+    /// Size of the converted media in bytes.
+    pub fn size_bytes(&self) -> u64 {
+        self.ingested.normalized.size_bytes
+    }
+
+    /// Takes the lock of the row the caller is about to write, when that row
+    /// bears another hash than the media (a short link the caller could not
+    /// follow, and the pipeline could). `None` for the same hash: its lock is
+    /// already held. To call before [`Self::publish`].
+    ///
+    /// Two locks are always taken in the order of their hashes, so two
+    /// ingestions that need the same pair never wait for each other. When
+    /// the lock of the media comes second, it is let go and taken again
+    /// after the other: nothing is published yet, and another ingestion of
+    /// the media that slips in simply publishes before this one.
+    pub async fn lock_row(&mut self, row_hash: &str) -> Option<OwnedMutexGuard<()>> {
+        let media_hash = self.ingested.source.source_hash.clone();
+        match row_hash.cmp(media_hash.as_str()) {
+            std::cmp::Ordering::Equal => None,
+            std::cmp::Ordering::Greater => Some(lock_source_hash(row_hash).await),
+            std::cmp::Ordering::Less => {
+                self.source_lock = None;
+                let row_lock = lock_source_hash(row_hash).await;
+                self.source_lock = Some(lock_source_hash(&media_hash).await);
+                Some(row_lock)
+            }
+        }
+    }
+
+    /// Gives the files their published names, in place of the stored files of
+    /// the same names: the media of the source changes here. The other
+    /// variants stay (see [`IngestedMedia::remove_replaced_variants`]).
+    ///
+    /// Called once. The lock of the source stays held until this value is
+    /// dropped: the caller points its row at the files first. A cover that
+    /// cannot be published is dropped: the media goes without it.
+    pub fn publish(&mut self) -> MediaResult<IngestedMedia> {
+        let media = self
+            .published_base
+            .with_extension(extension_of(&self.ingested.normalized.storage_path));
+        MediaStorage::commit_file(&self.ingested.normalized.storage_path, &media)?;
+        self.ingested.normalized.storage_path = media;
+        self.published = true;
+        if let Some(cover) = self.ingested.normalized.cover.take() {
+            let mut extension = std::ffi::OsString::from("cover.");
+            extension.push(extension_of(&cover.storage_path));
+            let published = self.published_base.with_extension(extension);
+            match MediaStorage::commit_file(&cover.storage_path, &published) {
+                Ok(()) => {
+                    self.ingested.normalized.cover = Some(transcode::NormalizedCover {
+                        storage_path: published,
+                        ..cover
+                    });
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        source_hash = %self.ingested.source.source_hash,
+                        "pochette non publiée : {error}"
+                    );
+                }
+            }
+        }
+        Ok(self.ingested.clone())
+    }
+
+    /// Publishes for a caller that has no row to switch first, then removes
+    /// the variants it replaces, before the lock of the source is released.
+    pub fn publish_replacing(mut self) -> MediaResult<IngestedMedia> {
+        let ingested = self.publish()?;
+        ingested.remove_replaced_variants();
+        Ok(ingested)
+    }
+}
+
+impl Drop for StagedMedia {
+    fn drop(&mut self) {
+        if self.published {
+            return;
+        }
+        let normalized = &self.ingested.normalized;
+        let cover = normalized.cover.as_ref().map(|cover| &cover.storage_path);
+        for path in std::iter::once(&normalized.storage_path).chain(cover) {
+            // Best effort, like a failed publication: a file left here is an
+            // orphan that the purge removes after its grace period.
+            let _removed = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Extension of a converted file (`mp4`, `jpg`…), empty if it has none.
+fn extension_of(path: &Path) -> &std::ffi::OsStr {
+    path.extension().unwrap_or_default()
+}
+
 /// An edit rendered to a temporary file, removed when this value is dropped.
 #[derive(Debug)]
 pub struct RenderedEdit {
@@ -116,19 +273,30 @@ static SOURCE_LOCKS: OnceLock<StdMutex<HashMap<String, Arc<Mutex<()>>>>> = OnceL
 /// fichier d'un asset `READY` expiré : une ingestion concurrente du même média
 /// pourrait sinon publier puis voir ses fichiers supprimés (AUD-V2-S-004).
 pub async fn lock_source_hash(source_hash: &str) -> OwnedMutexGuard<()> {
+    source_lock(source_hash).lock_owned().await
+}
+
+/// Takes the lock of a `source_hash` if it is free, without waiting.
+///
+/// `None` means an ingestion of that media is under way (from its conversion
+/// to its publication, see [`StagedMedia`]) or a purge holds it: the cache
+/// eviction leaves such a media alone.
+pub fn try_lock_source_hash(source_hash: &str) -> Option<OwnedMutexGuard<()>> {
+    source_lock(source_hash).try_lock_owned().ok()
+}
+
+/// The lock of a `source_hash`, created on first use.
+fn source_lock(source_hash: &str) -> Arc<Mutex<()>> {
     let registry = SOURCE_LOCKS.get_or_init(|| StdMutex::new(HashMap::new()));
-    let lock = {
-        let mut locks = registry
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        // Purge les verrous qui ne sont plus référencés que par la table.
-        locks.retain(|_, lock| Arc::strong_count(lock) > 1);
-        locks
-            .entry(source_hash.to_owned())
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone()
-    };
-    lock.lock_owned().await
+    let mut locks = registry
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // Purge les verrous qui ne sont plus référencés que par la table.
+    locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+    locks
+        .entry(source_hash.to_owned())
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
 }
 
 /// Pipeline d'ingestion réutilisable (limiteur + configuration).
@@ -224,9 +392,15 @@ impl MediaPipeline {
     /// [`crate::config::DownloadConfig::ingest_timeout`] ; la normalisation qui
     /// suit a son propre budget.
     pub async fn ingest_url(&self, raw: &str) -> MediaResult<IngestedMedia> {
+        self.stage_url(raw).await?.publish_replacing()
+    }
+
+    /// Like [`Self::ingest_url`], without publishing: the stored media of the
+    /// source keeps playing until the caller publishes this one.
+    pub async fn stage_url(&self, raw: &str) -> MediaResult<StagedMedia> {
         let deadline = self.network_deadline();
         let source = self.resolve_source_bounded(raw, deadline).await?;
-        self.ingest_source_inner(&source, deadline).await
+        self.stage_source_inner(&source, deadline).await
     }
 
     /// Résout une URL brute sous l'échéance réseau (cœur de [`Self::ingest_url`]).
@@ -255,15 +429,17 @@ impl MediaPipeline {
     /// son propre budget.
     pub async fn ingest_source(&self, source: &MediaSource) -> MediaResult<IngestedMedia> {
         let deadline = self.network_deadline();
-        self.ingest_source_inner(source, deadline).await
+        self.stage_source_inner(source, deadline)
+            .await?
+            .publish_replacing()
     }
 
     /// Corps de [`Self::ingest_source`], avec l'échéance réseau.
-    async fn ingest_source_inner(
+    async fn stage_source_inner(
         &self,
         source: &MediaSource,
         deadline: tokio::time::Instant,
-    ) -> MediaResult<IngestedMedia> {
+    ) -> MediaResult<StagedMedia> {
         match source.source_kind {
             SourceKind::LocalFile | SourceKind::Gtts | SourceKind::Unknown => {
                 return Err(MediaError::new(
@@ -301,7 +477,7 @@ impl MediaPipeline {
             resolve_ms = elapsed_ms(started),
             "ingestion : source résolue"
         );
-        self.ingest_resolved_inner(source, resolved, deadline).await
+        self.stage_resolved_inner(source, resolved, deadline).await
     }
 
     /// Ingère une source avec des métadonnées de résolution déjà connues.
@@ -315,19 +491,21 @@ impl MediaPipeline {
         resolved: Option<ResolvedMedia>,
     ) -> MediaResult<IngestedMedia> {
         let deadline = self.network_deadline();
-        self.ingest_resolved_inner(source, resolved, deadline).await
+        self.stage_resolved_inner(source, resolved, deadline)
+            .await?
+            .publish_replacing()
     }
 
     /// Corps de [`Self::ingest_resolved`], avec l'échéance réseau.
-    async fn ingest_resolved_inner(
+    async fn stage_resolved_inner(
         &self,
         source: &MediaSource,
         resolved: Option<ResolvedMedia>,
         deadline: tokio::time::Instant,
-    ) -> MediaResult<IngestedMedia> {
+    ) -> MediaResult<StagedMedia> {
         let started = std::time::Instant::now();
         let _permit = self.limiter.acquire().await?;
-        let _source_lock = lock_source_hash(&source.source_hash).await;
+        let source_lock = lock_source_hash(&source.source_hash).await;
         let wait_ms = elapsed_ms(started);
         let temp_dir = tempfile::TempDir::new().map_err(|error| {
             MediaError::from_io(
@@ -346,25 +524,21 @@ impl MediaPipeline {
             )
             .await?;
         let download_ms = elapsed_ms(step);
+        let download_bytes = download.size_bytes;
         let step = std::time::Instant::now();
-        let normalized = self
-            .normalize_and_store(source, &download, false, false)
+        let staged = self
+            .stage_normalized(source, resolved, download, false, false, source_lock)
             .await?;
         tracing::info!(
             source_kind = ?source.source_kind,
             wait_ms,
             download_ms,
-            download_bytes = download.size_bytes,
+            download_bytes,
             normalize_ms = elapsed_ms(step),
             total_ms = elapsed_ms(started),
             "ingestion : média prêt"
         );
-        Ok(IngestedMedia {
-            source: source.clone(),
-            resolved,
-            download,
-            normalized,
-        })
+        Ok(staged)
     }
 
     /// Ingests a local file already written to a temporary directory.
@@ -405,7 +579,22 @@ impl MediaPipeline {
         content_type_hint: Option<&str>,
         content_sha256: &str,
     ) -> MediaResult<IngestedMedia> {
-        self.ingest_local(
+        self.stage_local_file_with_hash(path, original_filename, content_type_hint, content_sha256)
+            .await?
+            .publish_replacing()
+    }
+
+    /// Like [`Self::ingest_local_file_with_hash`], without publishing: the
+    /// stored media of the source keeps playing until the caller publishes
+    /// this one.
+    pub async fn stage_local_file_with_hash(
+        &self,
+        path: &Path,
+        original_filename: &str,
+        content_type_hint: Option<&str>,
+        content_sha256: &str,
+    ) -> MediaResult<StagedMedia> {
+        self.stage_local(
             path,
             original_filename,
             content_type_hint,
@@ -427,7 +616,20 @@ impl MediaPipeline {
         content_type_hint: Option<&str>,
         content_sha256: &str,
     ) -> MediaResult<IngestedMedia> {
-        self.ingest_local(
+        self.stage_edited_file_with_hash(path, original_filename, content_type_hint, content_sha256)
+            .await?
+            .publish_replacing()
+    }
+
+    /// Like [`Self::ingest_edited_file_with_hash`], without publishing.
+    pub async fn stage_edited_file_with_hash(
+        &self,
+        path: &Path,
+        original_filename: &str,
+        content_type_hint: Option<&str>,
+        content_sha256: &str,
+    ) -> MediaResult<StagedMedia> {
+        self.stage_local(
             path,
             original_filename,
             content_type_hint,
@@ -561,18 +763,18 @@ impl MediaPipeline {
     ///
     /// A local upload has no network phase: `ingest_timeout` does not bound it.
     /// The normalization is bounded by the proportional budget of each ffmpeg.
-    async fn ingest_local(
+    async fn stage_local(
         &self,
         path: &Path,
         original_filename: &str,
         content_type_hint: Option<&str>,
         content_sha256: &str,
         already_normalized: bool,
-    ) -> MediaResult<IngestedMedia> {
+    ) -> MediaResult<StagedMedia> {
         let source = MediaSource::from_upload(original_filename, content_sha256);
         let started = std::time::Instant::now();
         let _permit = self.limiter.acquire().await?;
-        let _source_lock = lock_source_hash(&source.source_hash).await;
+        let source_lock = lock_source_hash(&source.source_hash).await;
         let wait_ms = elapsed_ms(started);
 
         let size_bytes = local_file_size(path).await?;
@@ -616,8 +818,15 @@ impl MediaPipeline {
             text_chars: None,
         };
         let step = std::time::Instant::now();
-        let normalized = self
-            .normalize_and_store(&source, &download, true, already_normalized)
+        let staged = self
+            .stage_normalized(
+                &source,
+                None,
+                download,
+                true,
+                already_normalized,
+                source_lock,
+            )
             .await?;
         tracing::info!(
             wait_ms,
@@ -626,28 +835,27 @@ impl MediaPipeline {
             total_ms = elapsed_ms(started),
             "ingestion locale : média prêt"
         );
-        Ok(IngestedMedia {
-            source,
-            resolved: None,
-            download,
-            normalized,
-        })
+        Ok(staged)
     }
 
-    /// Normalizes and publishes an already available file (download or upload).
+    /// Normalizes an already available file (download or upload) into the
+    /// storage, under names that are not published yet (see [`StagedMedia`]).
     ///
     /// Shared by `ingest_url` and `ingest_local_file`: size checks, canonical
-    /// storage root, transcoding and stale-variant cleanup. Local uploads allow
-    /// small raster images; remote sources keep the stricter guard. The input is
-    /// never removed here. `already_normalized` skips the loudness
-    /// normalization (output of an edit).
-    async fn normalize_and_store(
+    /// storage root and transcoding. Local uploads allow small raster images;
+    /// remote sources keep the stricter guard. The input is never removed here.
+    /// `already_normalized` skips the loudness normalization (output of an
+    /// edit). `source_lock` is the lock of the source, taken before the
+    /// download: the staged media keeps it.
+    async fn stage_normalized(
         &self,
         source: &MediaSource,
-        download: &DownloadResult,
+        resolved: Option<ResolvedMedia>,
+        download: DownloadResult,
         local_upload: bool,
         already_normalized: bool,
-    ) -> MediaResult<NormalizedMedia> {
+        source_lock: OwnedMutexGuard<()>,
+    ) -> MediaResult<StagedMedia> {
         if download.size_bytes > self.config.download.max_size_bytes {
             return Err(MediaError::new(
                 MediaErrorCode::FileTooLarge,
@@ -659,7 +867,7 @@ impl MediaPipeline {
         // cassé...) doit faire échouer l'ingestion avant toute écriture.
         let canonical_root = storage.ensure_canonical()?;
         let storage = MediaStorage::from_root(canonical_root);
-        let output_base = storage.output_base_path(&source.source_hash);
+        let output_base = storage.unpublished_base_path(&source.source_hash);
         let unnormalized_config;
         let config = if already_normalized {
             let mut config = self.config.clone();
@@ -710,34 +918,25 @@ impl MediaPipeline {
             )
             .await?
         };
-        if normalized.size_bytes > self.config.download.max_size_bytes {
-            let _removed = storage.remove_path(&normalized.storage_path);
+        // From here the files are owned: an error below removes them.
+        let staged = StagedMedia {
+            ingested: IngestedMedia {
+                source: source.clone(),
+                resolved,
+                download,
+                normalized,
+            },
+            published_base: storage.output_base_path(&source.source_hash),
+            published: false,
+            source_lock: Some(source_lock),
+        };
+        if staged.size_bytes() > self.config.download.max_size_bytes {
             return Err(MediaError::new(
                 MediaErrorCode::FileTooLarge,
                 "le média normalisé dépasse la taille maximale autorisée",
             ));
         }
-        // Les variantes obsolètes ne sont supprimées qu'après publication
-        // atomique du nouveau fichier : un échec de transcodage ne détruit
-        // jamais le média précédent (audit A4-007).
-        match storage.remove_other_variants(&source.source_hash, &normalized.storage_path) {
-            Ok(removed) => {
-                if removed > 0 {
-                    tracing::debug!(
-                        source_hash = %source.source_hash,
-                        removed,
-                        "anciennes variantes média supprimées"
-                    );
-                }
-            }
-            Err(error) => {
-                tracing::warn!(
-                    source_hash = %source.source_hash,
-                    "nettoyage des anciennes variantes impossible : {error}"
-                );
-            }
-        }
-        Ok(normalized)
+        Ok(staged)
     }
 }
 
@@ -1156,6 +1355,391 @@ mod tests {
             .await
             .expect("une ingestion locale n'a pas de phase réseau à borner");
         assert_eq!(ingested.normalized.kind, MediaKind::Image);
+    }
+
+    fn local_pipeline(directory: &Path) -> MediaPipeline {
+        let mut config = MediaConfig::default();
+        config.storage.directory = directory.join("media");
+        config.tools.ffprobe = directory.join("missing-ffprobe");
+        MediaPipeline::new(config).unwrap()
+    }
+
+    fn stored_names(root: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// A conversion waits beside the stored media of its source, which keeps
+    /// its bytes until the publication swaps them.
+    #[tokio::test]
+    async fn a_staged_conversion_replaces_the_stored_media_only_when_published() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let pipeline = local_pipeline(directory.path());
+        let digest = "a".repeat(64);
+        let first = directory.path().join("first.bin");
+        tokio::fs::write(&first, TINY_PNG).await.unwrap();
+        let stored = pipeline
+            .ingest_local_file_with_hash(&first, "tiny.png", None, &digest)
+            .await
+            .unwrap();
+        let published = stored.normalized.storage_path.clone();
+
+        let mut other = TINY_PNG.to_vec();
+        other.extend_from_slice(b"other");
+        let second = directory.path().join("second.bin");
+        tokio::fs::write(&second, &other).await.unwrap();
+        let mut staged = pipeline
+            .stage_local_file_with_hash(&second, "tiny.png", None, &digest)
+            .await
+            .unwrap();
+        let waiting = staged.ingested().normalized.storage_path.clone();
+
+        assert_ne!(waiting, published);
+        assert_eq!(std::fs::read(&waiting).unwrap(), other);
+        assert_eq!(std::fs::read(&published).unwrap(), TINY_PNG);
+        assert_eq!(staged.size_bytes(), other.len() as u64);
+
+        let ingested = staged.publish().unwrap();
+
+        assert_eq!(ingested.normalized.storage_path, published);
+        assert_eq!(std::fs::read(&published).unwrap(), other);
+        assert!(!waiting.exists());
+        assert_eq!(stored_names(published.parent().unwrap()).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_unpublished_conversion_leaves_nothing_behind() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let pipeline = local_pipeline(directory.path());
+        let input = directory.path().join("input.bin");
+        tokio::fs::write(&input, TINY_PNG).await.unwrap();
+
+        let staged = pipeline
+            .stage_local_file_with_hash(&input, "tiny.png", None, &"b".repeat(64))
+            .await
+            .unwrap();
+        let waiting = staged.ingested().normalized.storage_path.clone();
+        assert!(waiting.exists());
+        drop(staged);
+
+        assert_eq!(
+            stored_names(waiting.parent().unwrap()),
+            Vec::<String>::new()
+        );
+    }
+
+    /// The size limit is a maximum: a conversion of exactly that size is kept.
+    #[tokio::test]
+    async fn a_conversion_of_the_maximum_size_is_kept() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let mut config = MediaConfig::default();
+        config.storage.directory = directory.path().join("media");
+        config.tools.ffprobe = directory.path().join("missing-ffprobe");
+        config.download.max_size_bytes = TINY_PNG.len() as u64;
+        let pipeline = MediaPipeline::new(config).unwrap();
+        let input = directory.path().join("input.bin");
+        tokio::fs::write(&input, TINY_PNG).await.unwrap();
+
+        let staged = pipeline
+            .stage_local_file_with_hash(&input, "tiny.png", None, &"d".repeat(64))
+            .await
+            .expect("a conversion at the limit is not too large");
+
+        assert_eq!(staged.size_bytes(), TINY_PNG.len() as u64);
+    }
+
+    /// From its conversion until it is dropped, a staged media holds the lock
+    /// of its source: published or not, nothing else writes, purges or evicts
+    /// the media while its row is switched.
+    #[tokio::test]
+    async fn a_staged_conversion_holds_the_lock_of_its_source() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let pipeline = local_pipeline(directory.path());
+        let input = directory.path().join("input.bin");
+        tokio::fs::write(&input, TINY_PNG).await.unwrap();
+        let digest = "e".repeat(64);
+        let source_hash = MediaSource::from_upload("tiny.png", &digest).source_hash;
+
+        let mut staged = pipeline
+            .stage_local_file_with_hash(&input, "tiny.png", None, &digest)
+            .await
+            .unwrap();
+        assert!(try_lock_source_hash(&source_hash).is_none());
+        staged.publish().unwrap();
+        assert!(
+            try_lock_source_hash(&source_hash).is_none(),
+            "still held while the caller switches its row"
+        );
+        drop(staged);
+        assert!(try_lock_source_hash(&source_hash).is_some());
+
+        let unpublished = pipeline
+            .stage_local_file_with_hash(&input, "tiny.png", None, &digest)
+            .await
+            .unwrap();
+        assert!(try_lock_source_hash(&source_hash).is_none());
+        drop(unpublished);
+        assert!(try_lock_source_hash(&source_hash).is_some());
+    }
+
+    /// A media staged from `TINY_PNG` under the digest made of `letter`.
+    async fn staged_upload(directory: &Path, letter: &str) -> (StagedMedia, String) {
+        let pipeline = local_pipeline(directory);
+        let input = directory.join(format!("input-{letter}.bin"));
+        tokio::fs::write(&input, TINY_PNG).await.unwrap();
+        let digest = letter.repeat(64);
+        let source_hash = MediaSource::from_upload("tiny.png", &digest).source_hash;
+        let staged = pipeline
+            .stage_local_file_with_hash(&input, "tiny.png", None, &digest)
+            .await
+            .unwrap();
+        (staged, source_hash)
+    }
+
+    /// `true` while `waiting` cannot end: it waits for a lock.
+    async fn still_waits<F: std::future::Future + Unpin>(waiting: &mut F) -> bool {
+        tokio::time::timeout(Duration::from_millis(50), waiting)
+            .await
+            .is_err()
+    }
+
+    /// The row of the media itself needs no second lock: asking for it must
+    /// not wait for the lock the staged media already holds.
+    #[tokio::test]
+    async fn the_row_of_the_media_itself_needs_no_other_lock() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let (mut staged, media_hash) = staged_upload(directory.path(), "1").await;
+
+        let row_lock = tokio::time::timeout(Duration::from_secs(5), staged.lock_row(&media_hash))
+            .await
+            .expect("a lock already held must not be waited for");
+
+        assert!(row_lock.is_none());
+        assert!(try_lock_source_hash(&media_hash).is_none());
+    }
+
+    /// A row whose hash sorts after the media: its lock is waited for with
+    /// the lock of the media held, the media comes first.
+    #[tokio::test]
+    async fn a_row_sorted_after_the_media_is_locked_second() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let (mut staged, media_hash) = staged_upload(directory.path(), "2").await;
+        let row_hash = "zz-lock-row-test:after";
+        assert!(row_hash > media_hash.as_str());
+        let busy = lock_source_hash(row_hash).await;
+
+        let row_lock = {
+            let waiting = staged.lock_row(row_hash);
+            tokio::pin!(waiting);
+            assert!(still_waits(&mut waiting).await);
+            assert!(try_lock_source_hash(&media_hash).is_none());
+            drop(busy);
+            waiting.await
+        };
+
+        assert!(row_lock.is_some());
+        assert!(try_lock_source_hash(row_hash).is_none());
+        assert!(try_lock_source_hash(&media_hash).is_none());
+    }
+
+    /// A row whose hash sorts before the media: the lock of the media is let
+    /// go while the row is waited for, then taken again. Whoever holds the
+    /// row may be waiting for the media.
+    #[tokio::test]
+    async fn a_row_sorted_before_the_media_is_locked_first() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let (mut staged, media_hash) = staged_upload(directory.path(), "3").await;
+        let row_hash = "aa-lock-row-test:before";
+        assert!(row_hash < media_hash.as_str());
+        let busy = lock_source_hash(row_hash).await;
+
+        let row_lock = {
+            let waiting = staged.lock_row(row_hash);
+            tokio::pin!(waiting);
+            assert!(still_waits(&mut waiting).await);
+            let free = try_lock_source_hash(&media_hash);
+            assert!(free.is_some(), "the media must be let go meanwhile");
+            drop(free);
+            drop(busy);
+            waiting.await
+        };
+
+        assert!(row_lock.is_some());
+        assert!(try_lock_source_hash(row_hash).is_none());
+        assert!(try_lock_source_hash(&media_hash).is_none());
+    }
+
+    /// Two ingestions whose row is the media of the other (the same short
+    /// link, followed by one and not by the other) both end: neither waits
+    /// for the other for ever.
+    #[tokio::test]
+    async fn two_ingestions_crossing_their_rows_both_end() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let (mut first, first_hash) = staged_upload(directory.path(), "4").await;
+        let (mut second, second_hash) = staged_upload(directory.path(), "5").await;
+
+        let both = async {
+            tokio::join!(
+                async {
+                    let row_lock = first.lock_row(&second_hash).await;
+                    assert!(row_lock.is_some());
+                    drop(row_lock);
+                    drop(first);
+                },
+                async {
+                    let row_lock = second.lock_row(&first_hash).await;
+                    assert!(row_lock.is_some());
+                    drop(row_lock);
+                    drop(second);
+                },
+            )
+        };
+        tokio::time::timeout(Duration::from_secs(5), both)
+            .await
+            .expect("the two ingestions wait for each other");
+
+        assert!(try_lock_source_hash(&first_hash).is_some());
+        assert!(try_lock_source_hash(&second_hash).is_some());
+    }
+
+    /// A lock nobody holds leaves the registry at the next lookup: the table
+    /// does not grow with every media ever ingested.
+    #[tokio::test]
+    async fn an_unused_source_lock_leaves_the_registry() {
+        let unused = "registry-test:unused";
+        drop(lock_source_hash(unused).await);
+        // Any lookup prunes the locks that only the table still holds.
+        let _held = lock_source_hash("registry-test:held").await;
+
+        let registry = SOURCE_LOCKS
+            .get()
+            .expect("registry")
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert!(!registry.contains_key(unused));
+        assert!(registry.contains_key("registry-test:held"));
+    }
+
+    /// Writes `name` in `root` and returns its path.
+    fn stored_file(root: &Path, name: &str, content: &[u8]) -> PathBuf {
+        let path = root.join(name);
+        std::fs::write(&path, content).unwrap();
+        path
+    }
+
+    /// A conversion staged in `root` by hand, with a cover when given.
+    fn staged_by_hand(root: &Path, cover: Option<PathBuf>) -> StagedMedia {
+        let storage = MediaStorage::from_root(root.to_path_buf());
+        let media = stored_file(root, "unpublished-00000001-hash.mp3", b"new sound");
+        StagedMedia {
+            ingested: IngestedMedia {
+                source: MediaSource::from_upload("sound.mp3", &"c".repeat(64)),
+                resolved: None,
+                download: DownloadResult {
+                    path: root.join("input.mp3"),
+                    kind: Some(MediaKind::Audio),
+                    mime: Some("audio/mpeg".to_owned()),
+                    size_bytes: 9,
+                    source_url: "upload:sound.mp3".to_owned(),
+                    title: None,
+                    text_chars: None,
+                },
+                normalized: NormalizedMedia {
+                    kind: MediaKind::Audio,
+                    mime: "audio/mpeg".to_owned(),
+                    duration_sec: Some(1),
+                    duration_cs: Some(100),
+                    width: None,
+                    height: None,
+                    is_vertical: false,
+                    storage_path: media,
+                    size_bytes: 9,
+                    cover: cover.map(|storage_path| transcode::NormalizedCover {
+                        mime: "image/jpeg".to_owned(),
+                        width: Some(1),
+                        height: Some(1),
+                        storage_path,
+                        size_bytes: 9,
+                    }),
+                },
+            },
+            published_base: storage.output_base_path("hash"),
+            published: false,
+            source_lock: Some(
+                try_lock_source_hash(&format!("staged-by-hand:{}", root.display()))
+                    .expect("a lock of its own"),
+            ),
+        }
+    }
+
+    /// The cover of a sound moves with it, under the name of its source.
+    #[test]
+    fn a_published_sound_takes_its_cover_with_it() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let root = directory.path();
+        stored_file(root, "hash.cover.jpg", b"old cover");
+        let cover = stored_file(root, "unpublished-00000001-hash.cover.jpg", b"new cover");
+
+        let ingested = staged_by_hand(root, Some(cover)).publish().unwrap();
+
+        assert_eq!(ingested.normalized.storage_path, root.join("hash.mp3"));
+        let cover = ingested.normalized.cover.expect("cover");
+        assert_eq!(cover.storage_path, root.join("hash.cover.jpg"));
+        assert_eq!(cover.mime, "image/jpeg");
+        assert_eq!(std::fs::read(&cover.storage_path).unwrap(), b"new cover");
+        assert_eq!(
+            stored_names(root),
+            vec!["hash.cover.jpg".to_owned(), "hash.mp3".to_owned()]
+        );
+    }
+
+    /// A cover that cannot be published does not hold the media back.
+    #[test]
+    fn a_sound_is_published_without_a_cover_that_fails() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let root = directory.path();
+        let missing = root.join("unpublished-00000001-hash.cover.jpg");
+
+        let ingested = staged_by_hand(root, Some(missing)).publish().unwrap();
+
+        assert_eq!(ingested.normalized.cover, None);
+        assert_eq!(stored_names(root), vec!["hash.mp3".to_owned()]);
+    }
+
+    /// Dropped unpublished, a conversion takes its cover away too.
+    #[test]
+    fn an_unpublished_sound_leaves_neither_file_nor_cover() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let root = directory.path();
+        let cover = stored_file(root, "unpublished-00000001-hash.cover.jpg", b"new cover");
+
+        drop(staged_by_hand(root, Some(cover)));
+
+        assert_eq!(stored_names(root), Vec::<String>::new());
+    }
+
+    /// Published with nothing to switch first, a media also removes the other
+    /// stored variants of its source; covers stay.
+    #[tokio::test]
+    async fn publishing_for_good_removes_the_replaced_variants() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let root = directory.path();
+        stored_file(root, "hash.mp4", b"old video");
+        stored_file(root, "hash.cover.png", b"old cover");
+        let mut staged = staged_by_hand(root, None);
+        staged.ingested.source.source_hash = "hash".to_owned();
+
+        let ingested = staged.publish_replacing().unwrap();
+
+        assert_eq!(ingested.normalized.storage_path, root.join("hash.mp3"));
+        assert_eq!(
+            stored_names(root),
+            vec!["hash.cover.png".to_owned(), "hash.mp3".to_owned()]
+        );
     }
 
     /// Le téléchargement d'une source distante reste borné par l'échéance

@@ -480,10 +480,17 @@ paramétrable en interne (`run_command_with_limit`, privé) pour les tests.
 - **Single-flight par `source_hash` (P1-09)** : `lock_source_hash(&source.source_hash)`
   sérialise les ingestions concurrentes de la même source (deux requêtes simultanées
   réutilisent/complètent le même fichier au lieu de se supprimer mutuellement) ; les
-  verrous sans référence sont élagués. La fonction est publique : le worker de purge du
-  serveur prend le même verrou avant d'évincer un asset `READY` expiré, pour ne pas
+  verrous sans référence sont élagués. Le verrou est pris au début de la conversion et
+  voyage avec la `StagedMedia` : il reste tenu après `publish`, jusqu'à ce qu'elle soit
+  abandonnée (`drop`), pour que le serveur écrive la ligne avant qu'une autre ingestion,
+  une purge ou une éviction voie le média. Un appelant dont la ligne porte une autre
+  empreinte prend aussi ce second verrou avec `StagedMedia::lock_row` : deux verrous se
+  prennent toujours dans l'ordre de leurs empreintes (celui du média est relâché puis
+  repris s'il doit passer second), donc jamais d'interblocage. La fonction est publique : le worker de purge
+  du serveur prend le même verrou avant d'évincer un asset `READY` expiré, pour ne pas
   supprimer des fichiers pendant une ingestion concurrente du même média
-  (AUD-V2-S-004).
+  (AUD-V2-S-004). `try_lock_source_hash` (sans attente) sert à l'éviction du budget
+  cache : un média dont le verrou est tenu n'est jamais évincé.
 - En cas d'échec, l'erreur `MediaError` remonte avec le code legacy ; Phase 5b la
   persiste en `[CODE] message` sur l'asset FAILED.
 - Une ingestion réussie publie ses durées à `INFO`, une ligne par étape : `ingestion :
@@ -562,10 +569,12 @@ paramétrable en interne (`run_command_with_limit`, privé) pour les tests.
   (AUD-V2-S-001/002/004).
 - **Dette P2 résolue (task-49, AUD-COR-13 / AUD-V2-S-003)** : `POST
   /overlay/media-board/items` passe désormais par `MediaService::ingest` — cache
-  `READY`/`source_hash`, sémaphore, budget cache, `record_failure` ;
-  l'asset existant est rafraîchi par le pipeline puis épinglé via `assets::pin`,
-  et un échec `forceRefresh` supprime les variantes partielles
-  (`discard_partial_files`). Un `forceRefresh` remplace aussi la cover
+  `READY`/`source_hash`, sémaphore, budget cache, échec (`fail`) ;
+  l'asset existant est rafraîchi par le pipeline puis épinglé via `assets::pin`.
+  Un `forceRefresh` convertit sous un nom à part (`MediaPipeline::stage_url`,
+  `StagedMedia`) pendant que l'ancien média reste servi, et ne publie qu'après
+  le budget cache ; s'il échoue, l'ancien média reste en place. Un `forceRefresh`
+  remplace aussi la cover
   (`spawn_cover_refresh`) : miniature de plateforme ou frame du nouveau média,
   l'ancienne restant en place jusqu'à l'attachement de la nouvelle, puis son
   fichier est supprimé. Les variantes périmées restent nettoyées lors d'une

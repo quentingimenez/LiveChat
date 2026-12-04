@@ -155,6 +155,10 @@ async fn ready_cached_asset(
 /// Conditions identiques au legacy : statut `READY`, non expiré et fichier
 /// toujours présent sur disque. Un asset réutilisé voit son expiration repoussée
 /// (`touchMediaAsset`).
+///
+/// A forced refresh starts from it too: the row it keeps playing is touched
+/// like a cache hit, so it is the last media the cache would evict and it does
+/// not expire while the new one is made.
 pub async fn find_reusable(
     db: &Db,
     config: &MediaConfig,
@@ -699,19 +703,24 @@ pub async fn attach_cover(
     Ok(cover_id)
 }
 
-/// Passe un asset en `FAILED` avec `"[CODE] message"` et une expiration courte.
+/// Passe un asset `PROCESSING` en `FAILED` avec `"[CODE] message"` et une
+/// expiration courte ; rend `true` s'il l'a fait.
+///
+/// A row that is not `PROCESSING` any more is left as it is: another
+/// ingestion of the same media may have made it playable meanwhile, and a late
+/// failure must not break the cards that show it.
 pub async fn mark_failed(
     db: &Db,
     asset_id: MediaAssetId,
     error: &MediaError,
     now: UtcDateTime,
-) -> MediaServiceResult<()> {
+) -> MediaServiceResult<bool> {
     let detail = failure_detail(error);
 
-    sqlx::query(
+    let updated = sqlx::query(
         "UPDATE media_assets \
             SET status = 'FAILED', error = ?, last_accessed_at = ?, expires_at = ? \
-          WHERE id = ?",
+          WHERE id = ? AND status = 'PROCESSING'",
     )
     .bind(detail)
     .bind(datetime_to_ms(now))
@@ -721,7 +730,7 @@ pub async fn mark_failed(
     .await
     .map_err(lc_db::DbError::from)?;
 
-    Ok(())
+    Ok(updated.rows_affected() > 0)
 }
 
 /// Texte persisté dans `media_assets.error` : `"[CODE] message"` tronqué à 500
@@ -1275,10 +1284,11 @@ mod tests {
             MediaErrorCode::DownloadFailed,
             "échec du téléchargement de la source",
         );
-        mark_failed(&db, asset.id, &error, now)
+        let failed = mark_failed(&db, asset.id, &error, now)
             .await
             .expect("marquage FAILED");
 
+        assert!(failed);
         let stored = db
             .media_assets()
             .get(asset.id)
@@ -1291,6 +1301,48 @@ mod tests {
             Some("[DOWNLOAD_FAILED] échec du téléchargement de la source")
         );
         assert_eq!(stored.expires_at, now + FAILED_TTL);
+    }
+
+    /// A failure that comes late never breaks a row another ingestion made
+    /// playable meanwhile.
+    #[tokio::test]
+    async fn a_failure_only_fails_a_row_still_processing() {
+        let (dir, db) = database().await;
+        let source = source("https://example.com/twice.mp4");
+        let now = test_now();
+        let ttl = TimeDuration::hours(1);
+        let asset = begin_processing(&db, &source, now, ttl)
+            .await
+            .expect("ligne PROCESSING");
+        let path = dir.path().join("twice.mp4");
+        let ready = ReadyAsset {
+            source_hash: source.source_hash.clone(),
+            source_url: source.canonical_url.clone(),
+            source_title: None,
+            kind: MediaKind::Video,
+            mime: "video/mp4".to_owned(),
+            duration_sec: Some(1),
+            duration_cs: Some(100),
+            width: None,
+            height: None,
+            is_vertical: false,
+            storage_path: path.to_string_lossy().into_owned(),
+            size_bytes: 5,
+        };
+        mark_ready(&db, asset.id, &ready, now, ttl)
+            .await
+            .expect("READY");
+        let error = MediaError::new(MediaErrorCode::DownloadFailed, "trop tard");
+
+        let failed = mark_failed(&db, asset.id, &error, now)
+            .await
+            .expect("lecture");
+
+        assert!(!failed);
+        let stored = db.media_assets().get(asset.id).await.unwrap().unwrap();
+        assert_eq!(stored.status, MediaStatus::Ready);
+        assert_eq!(stored.error, None);
+        assert_eq!(stored.storage_path, ready.storage_path);
     }
 
     #[tokio::test]
@@ -1358,6 +1410,34 @@ mod tests {
             .await
             .expect("recherche")
             .is_none());
+    }
+
+    /// A live has no file: it is never served from the cache, so every
+    /// ingestion of its link checks again that it still runs.
+    #[tokio::test]
+    async fn a_live_is_never_a_cache_hit() {
+        let (_dir, db) = database().await;
+        let now = test_now();
+        let ttl = TimeDuration::hours(1);
+        let source = source("https://www.youtube.com/watch?v=liveNow");
+        let asset = begin_processing(&db, &source, now, ttl)
+            .await
+            .expect("ligne");
+        let live = LiveDetails {
+            source_url: source.canonical_url.clone(),
+            title: None,
+            width: None,
+            height: None,
+        };
+        let stored = mark_live(&db, asset.id, &live, now, ttl)
+            .await
+            .expect("direct");
+        assert_eq!(stored.status, MediaStatus::Ready);
+        assert_eq!(stored.storage_path, "");
+
+        assert!(!is_cached(&db, &source.source_hash, now)
+            .await
+            .expect("lookup"));
     }
 
     #[tokio::test]

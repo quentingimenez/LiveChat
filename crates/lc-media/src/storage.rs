@@ -91,6 +91,21 @@ impl MediaStorage {
         self.root.join(sanitize_hash(source_hash))
     }
 
+    /// Base (without extension) where a conversion writes before it is
+    /// published: `<root>/unpublished-<seq>-<hash>`, unique in the process.
+    ///
+    /// Its files do not start with `<hash>.`, so they are no variant of the
+    /// source: nothing serves them, and another ingestion of the source does
+    /// not remove them. Left by a crash, they are orphans that the purge
+    /// removes after its grace period.
+    pub fn unpublished_base_path(&self, source_hash: &str) -> PathBuf {
+        let sequence = STAGING_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        self.root.join(format!(
+            "unpublished-{sequence:08x}-{}",
+            sanitize_hash(source_hash)
+        ))
+    }
+
     /// Chemin complet d'une variante à partir de son type MIME.
     pub fn output_path(&self, source_hash: &str, mime: &str) -> PathBuf {
         let extension = extension_from_mime(mime).unwrap_or(FALLBACK_EXTENSION);

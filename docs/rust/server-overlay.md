@@ -518,7 +518,7 @@ Corps legacy : `{"url": "…", "title"?: "…", "message"?: "…", "forceRefresh
    `MediaService::for_state` puis `service.ingest(Some(&url), None,
    force_refresh)` — même cache `READY`/`source_hash`, même sémaphore
    `MEDIA_MAX_CONCURRENT_INGESTIONS`, même budget cache et même
-   `record_failure` (`FAILED` + message `[CODE] …`) que `/ingest`, puis
+   échec (`fail` : `FAILED` + message `[CODE] …`) que `/ingest`, puis
    `complete_board_item` (dédoublonnage, quota, épinglage, insertion, auteur) ;
 5. **fin de tâche** : le registre passe `ready` (`created`, `itemId`) ou `failed`
    (`error {code, message?}`), puis `media.ingestion` est envoyé à **toutes** les
@@ -952,7 +952,7 @@ pub fn sign_media_url(
 |---|-------|---------------------|
 | 1 | `?token=` **entièrement supprimé** ; Bearer obligatoire pour le CRUD board, URL signée (`board:` namespace) pour le flux binaire | protocole v2 §9 ; les balises `<video>`/`<img>` n'ont pas d'en-tête possible, elles utilisent le `mediaUrl` signé porté par chaque item (§7.1/§7.3). Les mutations restent soumises à la garde `invite_read_only` (§7.0) |
 | 2 | `GET /overlay/config` supprimé | protocole v2 ; config locale overlay (Tauri) |
-| 3 | Ingestion média du board **asynchrone** : `202 {ingestionId}`, travail dans une tâche `tokio::spawn` détachée de la connexion HTTP | plus de coupure proxy (Cloudflare 100 s / Nginx 90 s) qui annule la conversion ; registre partagé, plafond de 20 `processing` par client, rattrapage via `GET /ingestions`, notification `media.ingestion` (AUD-V2-S-003, AUD-A2-006/007). L'ingestion reste déléguée à `MediaService` (cache, sémaphore, budget, `record_failure`, nettoyage) |
+| 3 | Ingestion média du board **asynchrone** : `202 {ingestionId}`, travail dans une tâche `tokio::spawn` détachée de la connexion HTTP | plus de coupure proxy (Cloudflare 100 s / Nginx 90 s) qui annule la conversion ; registre partagé, plafond de 20 `processing` par client, rattrapage via `GET /ingestions`, notification `media.ingestion` (AUD-V2-S-003, AUD-A2-006/007). L'ingestion reste déléguée à `MediaService` (cache, sémaphore, budget, échec `fail`, nettoyage) |
 | 4 | Une lecture `/overlay/media` **ne prolonge plus** `expires_at` (seul `last_accessed_at` est touché) | AUD-A2-005 : le legacy repoussait le TTL de 12 h à chaque requête, gonflant la rétention. Seules l'ingestion, le pin board et la libération de pin modifient l'expiration |
 | 5 | Troncature titre/message/nom par **caractères Unicode** (`chars`) | le legacy JS tronquait par unités UTF-16 ; écart uniquement sur paires de substitution (emoji) — bénin, plus correct |
 | 6 | `createdAt` ISO-8601 ms via `to_rfc3339_opts` | même format observable que `Date.toJSON()` |

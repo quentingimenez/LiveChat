@@ -20,6 +20,7 @@ use lc_domain::ids::GuildId;
 use lc_media::cache::{plan_cache_eviction, CacheEntry, CacheEvictionPlan};
 use lc_media::config::MediaConfig;
 use lc_media::error::{MediaError, MediaErrorCode};
+use lc_media::ingest::try_lock_source_hash;
 use lc_media::storage::MediaStorage;
 use time::UtcDateTime;
 
@@ -65,11 +66,27 @@ async fn query_asset_ids(db: &Db, sql: &str) -> Result<HashSet<String>, DbError>
     Ok(ids.into_iter().collect())
 }
 
+/// Held while a cache budget is applied, evictions included. Nothing is
+/// waited for under it (the locks of the evicted media are only tried), so
+/// it never blocks behind a conversion.
+static CACHE_BUDGET: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Applique le budget du cache avant de persister un nouveau média.
 ///
 /// `required_bytes` est la taille du fichier normalisé, `exclude_source_hash`
 /// l'empreinte du média en cours d'ingestion (jamais évincé). En cas de budget
 /// insuffisant, renvoie `CACHE_STORAGE_LIMIT_REACHED` (422 côté route).
+///
+/// The media being ingested is not counted either: a forced refresh keeps its
+/// row `READY` while it runs, and the new file replaces the one counted there.
+///
+/// A media whose source lock is held is never evicted, like an active one: an
+/// ingestion of it is under way (a forced refresh keeps its row `READY`) or a
+/// purge has it. The lock of each evicted media is held while it goes.
+///
+/// One budget is applied at a time ([`CACHE_BUDGET`]): two media settled
+/// together would plan to evict the same one, and the second would be
+/// refused room that the first is making.
 pub async fn enforce_cache_budget(
     db: &Db,
     storage: &MediaStorage,
@@ -77,17 +94,37 @@ pub async fn enforce_cache_budget(
     required_bytes: u64,
     exclude_source_hash: Option<&str>,
 ) -> MediaServiceResult<()> {
-    let entries = cache_entries(db).await?;
-    let plan = plan_cache_eviction(
-        &entries,
-        required_bytes,
-        config.storage.cache_max_total_bytes,
-        exclude_source_hash,
-    );
-
-    if !plan.has_capacity {
-        return Err(MediaServiceError::Media(cache_limit_error(&plan)));
-    }
+    let _budget = CACHE_BUDGET.lock().await;
+    let mut entries = cache_entries(db).await?;
+    entries.retain(|entry| exclude_source_hash != Some(entry.key.as_str()));
+    let (plan, _evicted_locks) = loop {
+        let plan = plan_cache_eviction(
+            &entries,
+            required_bytes,
+            config.storage.cache_max_total_bytes,
+            exclude_source_hash,
+        );
+        if !plan.has_capacity {
+            return Err(MediaServiceError::Media(cache_limit_error(&plan)));
+        }
+        let mut locks = Vec::with_capacity(plan.evicted_keys.len());
+        let mut busy = Vec::new();
+        for key in &plan.evicted_keys {
+            match try_lock_source_hash(key) {
+                Some(lock) => locks.push(lock),
+                None => busy.push(key.as_str()),
+            }
+        }
+        if busy.is_empty() {
+            break (plan, locks);
+        }
+        // Each pass protects at least one more media: the loop ends.
+        for entry in &mut entries {
+            if busy.contains(&entry.key.as_str()) {
+                entry.active = true;
+            }
+        }
+    };
 
     for key in &plan.evicted_keys {
         let Some(asset) = db.media_assets().get_by_source_hash(key).await? else {
@@ -373,6 +410,113 @@ mod tests {
             .await
             .expect("lecture")
             .is_some());
+    }
+
+    /// A media an ingestion is writing (its source lock is held) is passed
+    /// over: the next least recently used one goes instead.
+    #[tokio::test]
+    async fn a_media_being_ingested_is_not_evicted() {
+        let fixture = fixture(10, 1_000).await;
+        let dir = fixture.config.storage.directory.clone();
+        let older = fixture.now - Duration::hours(2);
+        let recent = fixture.now - Duration::minutes(5);
+        let busy = insert_asset(&fixture.db, &dir, "quotas-busy-lru", 6, older).await;
+        let free = insert_asset(&fixture.db, &dir, "quotas-free-mru", 6, recent).await;
+        let _ingestion = lc_media::ingest::lock_source_hash(&busy.source_hash).await;
+
+        enforce_cache_budget(&fixture.db, &fixture.storage, &fixture.config, 0, None)
+            .await
+            .expect("room made");
+
+        let assets = fixture.db.media_assets();
+        assert!(assets.get(busy.id).await.expect("lecture").is_some());
+        assert!(tokio::fs::try_exists(&busy.storage_path).await.unwrap());
+        assert!(assets.get(free.id).await.expect("lecture").is_none());
+    }
+
+    /// With only media being ingested to evict, the budget refuses, like
+    /// with active ones.
+    #[tokio::test]
+    async fn media_being_ingested_cannot_make_room() {
+        let fixture = fixture(10, 1_000).await;
+        let dir = fixture.config.storage.directory.clone();
+        let busy = insert_asset(&fixture.db, &dir, "quotas-busy-only", 6, fixture.now).await;
+        let _ingestion = lc_media::ingest::lock_source_hash(&busy.source_hash).await;
+
+        let error = enforce_cache_budget(&fixture.db, &fixture.storage, &fixture.config, 6, None)
+            .await
+            .expect_err("nothing can be evicted");
+
+        assert_eq!(
+            error.media_error().map(MediaError::code),
+            Some(MediaErrorCode::CacheStorageLimitReached)
+        );
+        assert!(fixture
+            .db
+            .media_assets()
+            .get(busy.id)
+            .await
+            .expect("lecture")
+            .is_some());
+    }
+
+    /// The media being replaced leaves the count, the others stay in it.
+    /// Two budgets are never applied at once: the second waits for the
+    /// evictions of the first, then counts what is left.
+    #[tokio::test]
+    async fn a_budget_waits_for_the_one_being_applied() {
+        let fixture = fixture(10, 1_000).await;
+        let dir = fixture.config.storage.directory.clone();
+        let old = insert_asset(&fixture.db, &dir, "quotas-serial", 6, fixture.now).await;
+        let other_budget = CACHE_BUDGET.lock().await;
+
+        {
+            let enforcing =
+                enforce_cache_budget(&fixture.db, &fixture.storage, &fixture.config, 6, None);
+            tokio::pin!(enforcing);
+            let waits = tokio::time::timeout(std::time::Duration::from_millis(50), &mut enforcing)
+                .await
+                .is_err();
+            assert!(waits, "one budget at a time");
+            let assets = fixture.db.media_assets();
+            assert!(assets.get(old.id).await.expect("lecture").is_some());
+            drop(other_budget);
+            enforcing.await.expect("room made");
+        }
+
+        let assets = fixture.db.media_assets();
+        assert!(assets.get(old.id).await.expect("lecture").is_none());
+    }
+
+    #[tokio::test]
+    async fn only_the_replaced_media_leaves_the_count() {
+        let fixture = fixture(10, 1_000).await;
+        let dir = fixture.config.storage.directory.clone();
+        let replaced = insert_asset(&fixture.db, &dir, "quotas-replaced", 6, fixture.now).await;
+        let other = insert_asset(
+            &fixture.db,
+            &dir,
+            "quotas-other",
+            6,
+            fixture.now - Duration::hours(1),
+        )
+        .await;
+
+        // 6 (other) + 6 (new file) > 10: the other one goes, the replaced one
+        // is not counted.
+        enforce_cache_budget(
+            &fixture.db,
+            &fixture.storage,
+            &fixture.config,
+            6,
+            Some(replaced.source_hash.as_str()),
+        )
+        .await
+        .expect("room made");
+
+        let assets = fixture.db.media_assets();
+        assert!(assets.get(other.id).await.expect("lecture").is_none());
+        assert!(assets.get(replaced.id).await.expect("lecture").is_some());
     }
 
     #[tokio::test]

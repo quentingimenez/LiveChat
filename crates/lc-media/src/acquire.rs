@@ -959,6 +959,7 @@ mod tests {
             kind: MediaKind::Video,
             mime: Some("video/mp4".to_string()),
             codec: Some("h264".to_string()),
+            width: Some(1280),
             height: Some(720),
             session_cookies: vec![("tt_chain_token".to_string(), "abc".to_string())],
         }

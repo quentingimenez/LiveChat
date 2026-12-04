@@ -280,6 +280,7 @@ User's decision (2026-12-02): an H.264 variant within `config.video.max_height` 
 vertical videos) comes first so the video is copied. Real pages (checked 2026-12-02) carry
 `bitrateInfo[]` entries `{ "GearName", "Bitrate", "CodecType": "h264" | "h265_hvc1", "PlayAddr": { "Width", "Height", "UrlList": [...] } }`;
 H.264 stops at 1024 tall, 1920 tall is HEVC only (it would be scaled to 1080 and re-encoded).
+Superseded on 2026-12-03: the limit applies to the short side for H.264 (see spec §4.5).
 
 **Files:**
 - Modify: `crates/lc-media/src/resolve/tiktok.rs` (`collect_video_urls`, `collect_play_addrs`,

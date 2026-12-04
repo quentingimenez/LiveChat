@@ -668,7 +668,8 @@ pub async fn normalize_video(
         VIDEO_MIME,
         &output,
         reference,
-        Some(config.video.max_height),
+        // A copied picture keeps its size, even above the maximum height.
+        (plan == VideoPlan::Transcode).then_some(config.video.max_height),
         duration_cs,
     )
 }
@@ -851,18 +852,22 @@ pub fn can_copy_without_transcode(probed: &ProbeInfo, config: &VideoConfig) -> b
 }
 
 /// `true` when the video stream needs no encoding: H.264, 4:2:0 8-bit, at
-/// most the maximum height.
+/// most the maximum height on its short side.
+///
+/// A vertical 720x1280 picture is a 720p one: encoding it again would only
+/// cost time and quality. A picture that is encoded anyway is still scaled to
+/// the maximum height (see [`scale_filter`]).
 pub(crate) fn video_stream_is_normalized(probed: &ProbeInfo, config: &VideoConfig) -> bool {
     let video_ok = probed.has_video && probed.video_codec.as_deref() == Some("h264");
     let pixel_ok = matches!(
         probed.pixel_format.as_deref(),
         None | Some("yuv420p" | "yuvj420p")
     );
-    let height_ok = probed
-        .height
-        .map(|height| height <= config.max_height)
-        .unwrap_or(true);
-    video_ok && pixel_ok && height_ok
+    let size_ok = probed.height.is_none_or(|height| {
+        let short_side = probed.width.map_or(height, |width| width.min(height));
+        short_side <= config.max_height
+    });
+    video_ok && pixel_ok && size_ok
 }
 
 /// Résout l'encodeur et le preset à utiliser.
@@ -935,6 +940,18 @@ impl CapabilityCache {
         self.set(binary, available);
         available
     }
+
+    /// Runs `probe` ahead of the first use and remembers only a yes.
+    async fn warm<F>(&self, binary: &Path, probe: F) -> bool
+    where
+        F: Future<Output = bool>,
+    {
+        let available = probe.await;
+        if available {
+            self.set(binary, true);
+        }
+        available
+    }
 }
 
 /// `true` when this ffmpeg can really encode with `h264_nvenc`.
@@ -946,6 +963,17 @@ impl CapabilityCache {
 pub async fn has_nvenc(ffmpeg: &Path, timeout: Duration) -> bool {
     NVENC_CAPABILITY
         .get_or_probe(ffmpeg, probe_nvenc(ffmpeg, timeout))
+        .await
+}
+
+/// Runs the [`has_nvenc`] test ahead of the first media.
+///
+/// Only a yes is remembered: at startup a busy machine or a GPU that is not
+/// ready yet must not turn the GPU off for the life of the process. The first
+/// media then runs the test again.
+pub async fn warm_nvenc(ffmpeg: &Path, timeout: Duration) -> bool {
+    NVENC_CAPABILITY
+        .warm(ffmpeg, probe_nvenc(ffmpeg, timeout))
         .await
 }
 
@@ -1548,6 +1576,77 @@ mod tests {
     }
 
     #[test]
+    fn a_vertical_stream_is_limited_by_its_short_side() {
+        let config = video_config();
+        let max = config.video.max_height;
+        assert_eq!(max, 1080);
+        for (width, height, copied) in [
+            (Some(720), Some(1280), true),
+            (Some(1080), Some(1920), true),
+            (Some(1081), Some(1921), false),
+            (Some(1920), Some(1080), true),
+            (Some(1920), Some(1081), false),
+            (Some(1080), Some(1081), true),
+            (None, Some(1080), true),
+            (None, Some(1081), false),
+            (Some(1920), None, true),
+        ] {
+            let probed = ProbeInfo {
+                width,
+                height,
+                ..probed_video()
+            };
+            assert_eq!(
+                video_stream_is_normalized(&probed, &config.video),
+                copied,
+                "{width:?}x{height:?}"
+            );
+        }
+    }
+
+    /// A copied picture is stored with the size of the file: no ffmpeg runs
+    /// for a silent H.264 MP4, so this also runs where ffmpeg is missing.
+    #[tokio::test]
+    async fn a_copied_vertical_video_keeps_its_real_size() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let input = directory.path().join("vertical.mp4");
+        std::fs::write(&input, vec![7_u8; 4096]).unwrap();
+        let probed = ProbeInfo {
+            width: Some(1080),
+            height: Some(1920),
+            audio_codec: None,
+            has_audio: false,
+            ..probed_video()
+        };
+        let mut config = video_config();
+        config.tools.ffmpeg = PathBuf::from("definitely-missing-ffmpeg-binary");
+        config.tools.ffprobe = PathBuf::from("definitely-missing-ffprobe-binary");
+        assert_eq!(
+            plan_video(&probed, &config.video, true),
+            VideoPlan::CopyFile
+        );
+
+        let normalized = normalize_video(
+            &input,
+            &directory.path().join("out"),
+            Some(&probed),
+            &config,
+        )
+        .await
+        .expect("copied");
+
+        assert_eq!(
+            (normalized.width, normalized.height),
+            (Some(1080), Some(1920))
+        );
+        assert!(normalized.is_vertical);
+        assert_eq!(
+            std::fs::read(&normalized.storage_path).unwrap(),
+            std::fs::read(&input).unwrap()
+        );
+    }
+
+    #[test]
     fn copy_decision_matches_legacy_rules() {
         let config = video_config();
         assert!(can_copy_without_transcode(&probed_video(), &config.video));
@@ -1820,6 +1919,16 @@ mod tests {
                 .await
         );
         assert_eq!(probes.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn warming_remembers_only_a_yes() {
+        let cache = CapabilityCache::new();
+        let ffmpeg = Path::new("/usr/bin/ffmpeg");
+        assert!(!cache.warm(ffmpeg, async { false }).await);
+        assert_eq!(cache.get(ffmpeg), None);
+        assert!(cache.warm(ffmpeg, async { true }).await);
+        assert_eq!(cache.get(ffmpeg), Some(true));
     }
 
     #[tokio::test]

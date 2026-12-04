@@ -194,6 +194,10 @@ at `complete`.
   1080×1920 exists only in HEVC; but `MEDIA_VIDEO_MAX_HEIGHT` (1080) caps the height of vertical
   videos too, so the HEVC variant would only become 608×1080 after re-encoding: the copy is
   faster for about 5 % fewer pixels.
+- **User's decision (2026-12-03), replaces the limit above for H.264:** some pages do have H.264
+  at 720×1280 (measured: 7.0 s before the first picture with the HEVC 576×1024 re-encoded, 1.4 s
+  for a copied link). The limit applies to the short side of an H.264 video, so 720×1280 and
+  1080×1920 are copied. A video that is re-encoded is still scaled to the maximum height.
 - When the video is not H.264 (HEVC TikTok without an H.264 variant, VP9/AV1 from other sites,
   uploads), it is re-encoded into the fragmented output (NVENC when available, as today). The
   first fragment then waits for the first encoded fragment. **Not measured**: the builder measures

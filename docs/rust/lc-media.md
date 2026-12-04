@@ -80,7 +80,7 @@ n'est jamais coupée par cette échéance.
 | `download.parallel_connections` | `MEDIA_HTTP_PARALLEL_CONNECTIONS` | 1 (connexions `Range` parallèles pour une URL directe qui annonce `Accept-Ranges: bytes` ; `1` = flux séquentiel) |
 | `download.user_agent` | `MEDIA_USER_AGENT` | Chrome/133 |
 | `download.short_url_timeout` | — | 8 s |
-| `video.max_height` | `MEDIA_VIDEO_MAX_HEIGHT` | 1080 |
+| `video.max_height` | `MEDIA_VIDEO_MAX_HEIGHT` | 1080 (H.264 copié : limite sur le petit côté, donc 1080×1920 passe ; vidéo réencodée : hauteur maximale) |
 | `video.encoder` | `MEDIA_VIDEO_ENCODER` (`auto`/`libx264`/`h264_nvenc`) | `auto` |
 | `video.cpu_preset` / `video.nvenc_preset` | `MEDIA_VIDEO_PRESET` / `MEDIA_VIDEO_NVENC_PRESET` | `ultrafast` / `p4` |
 | `video.audio_normalize` | `MEDIA_AUDIO_NORMALIZE_ENABLED` | `true` |
@@ -675,16 +675,18 @@ ffmpeg 9.0 on generated 30 s samples, process pinned to 4 cores:
 
 Rules (`transcode::plan_video`):
 
-- `CopyFile`: MP4/MOV, H.264 yuv420p, AAC or no audio, height ≤ max — copied
-  as it is (no loudnorm, as before).
-- `CopyVideo`: the picture is H.264 yuv420p ≤ max height but the container or
+- `CopyFile`: MP4/MOV, H.264 yuv420p, AAC or no audio, short side ≤ max
+  height — copied as it is (no loudnorm, as before). A vertical 720×1280 or
+  1080×1920 picture is therefore copied with the default limit of 1080.
+- `CopyVideo`: the picture is H.264 yuv420p, short side ≤ max height, but the container or
   the audio codec is not: `-c:v copy`, audio encoded to AAC through `loudnorm`
   (or copied when it is AAC and normalization is off), `+faststart`. If ffmpeg
   refuses the copy, the full transcode runs.
-- `Transcode`: everything else.
+- `Transcode`: everything else, scaled to at most the max height (a vertical
+  HEVC 1080×1920 becomes 608×1080: the height of a 1080p screen).
 
 Also: a `loudnorm` output is set back to 48 kHz (it was left at 96 kHz AAC);
-NVENC is tested once per process with a real tiny encode instead of reading
+NVENC is tested once per process, in the background at server startup, with a real tiny encode instead of reading
 `ffmpeg -encoders` before every transcode (a CPU-only build that lists
 `h264_nvenc` no longer starts each transcode with a failed NVENC attempt); a
 plain copy is not probed a second time.

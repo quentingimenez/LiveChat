@@ -224,6 +224,9 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     // Assets stored before `duration_cs` keep only whole seconds: probe their
     // files once, in the background, so playback gets the exact duration.
     media::spawn_duration_backfill(&state);
+    // The GPU encoder check takes about a second: run it now, in the
+    // background, rather than during the first media of a restarted server.
+    let _encoder_check = media::spawn_encoder_check(&state);
 
     // Runtime Discord facultatif : `Disabled` (token absent) et l'absence de base
     // ne bloquent jamais le démarrage. La sonde `/health` est branchée avant la

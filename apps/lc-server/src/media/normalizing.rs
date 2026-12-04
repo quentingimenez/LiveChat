@@ -23,9 +23,10 @@ use lc_media::acquire::{start_acquisition as start_acquire, AcquirePlan, Acquire
 use lc_media::config::{MediaConfig, VideoEncoder};
 use lc_media::declared_duration::declares_duration;
 use lc_media::error::{MediaError, MediaErrorCode, MediaResult};
+use lc_media::fragment_cut::{CutSearch, CutState, FragmentCut};
 use lc_media::fragmented::{
-    plan_video_treatment, window_video_treatment, FragmentedJob, FragmentedOutput, InputFeed,
-    OutputInputs, VideoTreatment,
+    cut_video_treatment, plan_video_treatment, window_video_treatment, FragmentedJob,
+    FragmentedOutput, InputFeed, OutputInputs, VideoTreatment,
 };
 use lc_media::growing::{growing_file, GrowingFile, GrowingWriter};
 use lc_media::ingest::enforce_video_duration_limit;
@@ -45,6 +46,14 @@ const PROBE_HEAD_BYTES: u64 = 2 * 1024 * 1024;
 const PROBE_RETRY_BYTES: u64 = 8 * 1024 * 1024;
 /// Delay between two readings while the gain decision waits.
 const DECISION_POLL: Duration = Duration::from_millis(100);
+/// Delay between two searches while a window waits for its position.
+const CUT_POLL: Duration = Duration::from_millis(100);
+/// Furthest from zero that a sound in its own file starts, next to a source that
+/// is entered, microseconds.
+const MAX_AUDIO_START_US: u64 = 30_000;
+/// Longest delay between the first picture and the start of a source whose output
+/// is entered, microseconds.
+const MAX_LATE_US: u64 = 100_000;
 /// Sequence of normalized output files, unique for the life of the process.
 static NORMALIZED_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -445,11 +454,33 @@ impl Drop for OutputGuard {
     }
 }
 
-/// A progressive source that plays a normalized output while it is written.
-pub struct NormalizingSource {
-    shared: Arc<Shared>,
+/// One normalized output: its process and its file, gone with the last holder.
+struct Generation {
     output: GrowingFile,
     live: Arc<dyn LiveOutput>,
+}
+
+impl Generation {
+    fn abort(&self) {
+        self.live.abort();
+        self.output.abort();
+    }
+}
+
+impl Drop for Generation {
+    fn drop(&mut self) {
+        self.abort();
+    }
+}
+
+/// A progressive source that plays a normalized output while it is written.
+///
+/// Its own output is dropped first: it may still read the others.
+pub struct NormalizingSource {
+    generation: Arc<Generation>,
+    /// Output this window reads, when it entered one.
+    _entered: Option<Arc<Generation>>,
+    shared: Arc<Shared>,
     head: ProgressiveHead,
     first_generation: bool,
 }
@@ -746,8 +777,8 @@ impl NormalizingSource {
                 spool_dir: spool_dir.to_path_buf(),
                 retired: AtomicBool::new(false),
             }),
-            output,
-            live,
+            generation: Arc::new(Generation { output, live }),
+            _entered: None,
             head,
             first_generation: true,
         });
@@ -760,18 +791,9 @@ impl NormalizingSource {
         let started = std::time::Instant::now();
         let shared = &self.shared;
         ensure_acquisition_usable(shared).await?;
-        let inputs = match &shared.acquired.audio {
-            Some(audio) => {
-                audio.wait_finished().await?;
-                OutputInputs::Split {
-                    video: feed(&shared.acquired.main),
-                    audio: audio.path().to_path_buf(),
-                }
-            }
-            None => OutputInputs::Single {
-                from: feed(&shared.acquired.main),
-            },
-        };
+        if let Some(audio) = &shared.acquired.audio {
+            audio.wait_finished().await?;
+        }
         let video = if start_cs > 0 {
             window_video_treatment(
                 &shared.treatment,
@@ -782,14 +804,78 @@ impl NormalizingSource {
         } else {
             shared.treatment.clone()
         };
-        let no_video = video == VideoTreatment::NoVideo;
-        let (writer, output) = growing_file(normalized_path(&shared.spool_dir, no_video))?;
+        if start_cs > 0 {
+            if let Some((job, entered)) = self.entered_job(start_cs, &video).await {
+                let origin = origin_name(&job.inputs);
+                match self.open_window(job, entered, started).await {
+                    Ok(window) => return Ok(window),
+                    // The file is not what it seemed.
+                    Err(error) => {
+                        tracing::warn!(%error, start_cs, origin, "progressive: window not entered");
+                    }
+                }
+            }
+        }
+        let job = self.source_job(feed(&shared.acquired.main), start_cs, video);
+        self.open_window(job, None, started).await
+    }
+
+    /// Job of a window at `start_cs` that does not decode the source from its
+    /// start, with the output it enters, if any.
+    async fn entered_job(
+        &self,
+        start_cs: u64,
+        video: &VideoTreatment,
+    ) -> Option<(FragmentedJob, Option<Arc<Generation>>)> {
+        if let Some(main) = enter_source(&self.shared, start_cs).await {
+            return Some((self.source_job(main, start_cs, video.clone()), None));
+        }
+        if *video == VideoTreatment::NoVideo {
+            return None;
+        }
+        let (entered, cut) = self.enter_output(start_cs).await?;
         let job = FragmentedJob {
-            inputs,
+            inputs: OutputInputs::Normalized {
+                output: entered.output.clone(),
+                cut,
+            },
             start_cs,
-            video: video.clone(),
-            level: shared.level.clone(),
+            video: cut_video_treatment(video.clone()),
+            level: AudioLevel::Keep,
         };
+        Some((job, Some(entered)))
+    }
+
+    /// Job of a window on the source, whose main file is read from `main`.
+    fn source_job(&self, main: InputFeed, start_cs: u64, video: VideoTreatment) -> FragmentedJob {
+        let shared = &self.shared;
+        FragmentedJob {
+            inputs: match &shared.acquired.audio {
+                Some(audio) => OutputInputs::Split {
+                    video: main,
+                    audio: audio.path().to_path_buf(),
+                },
+                None => OutputInputs::Single { from: main },
+            },
+            start_cs,
+            video,
+            level: shared.level.clone(),
+        }
+    }
+
+    /// Starts the output of a window; `entered` is the one it reads, if any.
+    async fn open_window(
+        &self,
+        job: FragmentedJob,
+        entered: Option<Arc<Generation>>,
+        started: std::time::Instant,
+    ) -> MediaResult<Arc<dyn ProgressiveSource>> {
+        let shared = &self.shared;
+        let start_cs = job.start_cs;
+        let origin = origin_name(&job.inputs);
+        let no_video = job.video == VideoTreatment::NoVideo;
+        let video = treatment_name(&job.video);
+        let (writer, output) = growing_file(normalized_path(&shared.spool_dir, no_video))?;
         // Any error or cancellation from here removes the output.
         let mut guard = OutputGuard {
             output: Some(output.clone()),
@@ -806,7 +892,8 @@ impl NormalizingSource {
         tracing::info!(
             start_cs,
             elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-            video = treatment_name(&video),
+            video,
+            origin,
             "progressive: window"
         );
         let head = ProgressiveHead {
@@ -818,22 +905,48 @@ impl NormalizingSource {
         };
         Ok(Arc::new(NormalizingSource {
             shared: Arc::clone(shared),
-            output,
-            live,
+            generation: Arc::new(Generation { output, live }),
+            _entered: entered,
             head,
             first_generation: false,
         }))
     }
-}
 
-impl Drop for NormalizingSource {
-    fn drop(&mut self) {
-        // A generation that is dropped without abort() must not leave its own
-        // ffmpeg process and spool behind. The first generation keeps its
-        // explicit abort() semantics: the shared meter and acquisition are not
-        // touched here.
-        self.live.abort();
-        self.output.abort();
+    /// The first output, and where a window at `start_cs` can enter it.
+    ///
+    /// This is for a source that ffmpeg would decode from its start. A copied
+    /// output follows the download, so it is waited for. An encoded one is
+    /// slower than that decoding: it is only entered where it already is.
+    async fn enter_output(&self, start_cs: u64) -> Option<(Arc<Generation>, FragmentCut)> {
+        // The dates of a window are its own.
+        if !self.first_generation {
+            return None;
+        }
+        // An output starts its sound and its picture together, whatever the
+        // source does.
+        let (_, late_us) = source_dates(&self.shared.probed)?;
+        if late_us.unsigned_abs() > MAX_LATE_US {
+            return None;
+        }
+        let entered = Arc::clone(&self.generation);
+        let mut search = CutSearch::new(start_cs, late_us);
+        while !is_whole(&self.shared.acquired.main) && entered.output.failure().is_none() {
+            match advance(&mut search, &entered.output).await {
+                CutState::Found(cut) => return Some((entered, cut)),
+                CutState::Waiting if self.shared.treatment == VideoTreatment::Copy => {
+                    tokio::time::sleep(CUT_POLL).await;
+                }
+                CutState::Waiting | CutState::Indexed | CutState::Unusable => break,
+            }
+        }
+        None
+    }
+
+    /// Stops this output, unless a window still reads it.
+    fn release_output(&self) {
+        if Arc::strong_count(&self.generation) == 1 {
+            self.generation.abort();
+        }
     }
 }
 
@@ -844,28 +957,27 @@ impl ProgressiveSource for NormalizingSource {
     }
 
     fn spool_path(&self) -> &Path {
-        self.output.path()
+        self.generation.output.path()
     }
 
     fn received_bytes(&self) -> u64 {
-        self.output.received()
+        self.generation.output.received()
     }
 
     fn is_finished(&self) -> bool {
-        self.output.is_finished()
+        self.generation.output.is_finished()
     }
 
     async fn read_at(&self, offset: u64, max: usize) -> MediaResult<Vec<u8>> {
-        self.output.read_at(offset, max).await
+        self.generation.output.read_at(offset, max).await
     }
 
     async fn finish(&self) -> MediaResult<u64> {
-        self.output.wait_finished().await
+        self.generation.output.wait_finished().await
     }
 
     fn abort(&self) {
-        self.live.abort();
-        self.output.abort();
+        self.release_output();
         if self.first_generation {
             if let Some(meter) = &self.shared.meter {
                 meter.abort();
@@ -880,8 +992,7 @@ impl ProgressiveSource for NormalizingSource {
     }
 
     fn stop_output(&self) {
-        self.live.abort();
-        self.output.abort();
+        self.release_output();
     }
 
     async fn window(&self, start_cs: u64) -> MediaResult<Arc<dyn ProgressiveSource>> {
@@ -894,7 +1005,7 @@ impl ProgressiveSource for NormalizingSource {
 
     fn finalize_inputs(&self) -> Option<FinalizeInputs> {
         Some(FinalizeInputs {
-            output: self.output.path().to_path_buf(),
+            output: self.generation.output.path().to_path_buf(),
             main: self.shared.acquired.main.path().to_path_buf(),
             audio: self
                 .shared
@@ -979,6 +1090,88 @@ fn feed(file: &GrowingFile) -> InputFeed {
     }
 }
 
+/// Input feed of a growing source for a window at `start_cs`.
+///
+/// ffmpeg would decode a piped source from its start: an MP4 is entered at the
+/// position instead, once it was downloaded up to there.
+async fn enter_source(shared: &Shared, start_cs: u64) -> Option<InputFeed> {
+    let source = &shared.acquired.main;
+    let (start_us, late_us) = source_dates(&shared.probed)?;
+    let mut search = CutSearch::new(start_cs, late_us);
+    while !source.is_finished() {
+        match advance(&mut search, source).await {
+            CutState::Found(cut) => {
+                let file = source.clone();
+                // The header may move the dates.
+                let cut = FragmentCut { start_us, ..cut };
+                let usable = audio_starts_with_the_source(shared).await;
+                return usable.then_some(InputFeed::Cut { file, cut });
+            }
+            // ffmpeg finds nothing near the start of a pipe that it already
+            // read: with a sound apart, the window would go on without picture.
+            CutState::Indexed if shared.acquired.audio.is_none() => {
+                return Some(InputFeed::Indexed(source.clone()));
+            }
+            CutState::Waiting => tokio::time::sleep(CUT_POLL).await,
+            CutState::Indexed | CutState::Unusable => return None,
+        }
+    }
+    None
+}
+
+/// When a source starts, and how long after its first picture comes,
+/// microseconds.
+fn source_dates(probed: &ProbeInfo) -> Option<(i64, i64)> {
+    let start = micros(probed.start_sec?);
+    let late = if probed.has_video {
+        micros(probed.video_start_sec?).saturating_sub(start)
+    } else {
+        0
+    };
+    Some((start, late))
+}
+
+/// Whether a sound in its own file starts at zero: it keeps its dates next to a
+/// cut, which starts there.
+async fn audio_starts_with_the_source(shared: &Shared) -> bool {
+    let Some(audio) = &shared.acquired.audio else {
+        return true;
+    };
+    let probed = shared.processes.probe_growing(&shared.config, audio).await;
+    probed
+        .ok()
+        .and_then(|probed| probed.start_sec)
+        .is_some_and(|start| micros(start).unsigned_abs() <= MAX_AUDIO_START_US)
+}
+
+/// Seconds as microseconds.
+fn micros(seconds: f64) -> i64 {
+    (seconds * 1_000_000.0).round() as i64
+}
+
+/// Searches what was received of `file`.
+async fn advance(search: &mut CutSearch, file: &GrowingFile) -> CutState {
+    let mut next = search.clone();
+    let path = file.path().to_path_buf();
+    // In this order: what was received of a finished file is all of it.
+    let finished = file.is_finished();
+    let received = file.received();
+    let searched = tokio::task::spawn_blocking(move || {
+        let state = match std::fs::File::open(path) {
+            Ok(mut file) => next.advance(&mut file, received, finished),
+            Err(_) => CutState::Unusable,
+        };
+        (next, state)
+    });
+    match searched.await {
+        Ok((next, state)) => {
+            *search = next;
+            state
+        }
+        Err(_) => CutState::Unusable,
+    }
+}
+
 /// Aborts a meter when one was started.
 fn abort_meter(meter: Option<&dyn LiveMeter>) {
     if let Some(meter) = meter {
@@ -1058,6 +1251,21 @@ fn outcome_name(outcome: &NormalizedOutcome) -> &'static str {
     match outcome {
         NormalizedOutcome::Exact { .. } => "exact",
         NormalizedOutcome::Estimated { .. } => "estimated",
+    }
+}
+
+/// Log name of where a window starts to read.
+fn origin_name(inputs: &OutputInputs) -> &'static str {
+    let main = match inputs {
+        OutputInputs::Single { from } => from,
+        OutputInputs::Split { video, .. } => video,
+        OutputInputs::Normalized { .. } => return "output",
+    };
+    match main {
+        InputFeed::Stdin(_) => "start",
+        InputFeed::Indexed(_) => "index",
+        InputFeed::Cut { .. } => "keyframe",
+        InputFeed::File(_) => "file",
     }
 }
 

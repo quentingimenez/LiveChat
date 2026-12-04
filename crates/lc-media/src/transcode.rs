@@ -1470,6 +1470,8 @@ mod tests {
             has_video: true,
             has_audio: true,
             cover: None,
+            start_sec: None,
+            video_start_sec: None,
         }
     }
 

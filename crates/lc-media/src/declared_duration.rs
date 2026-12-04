@@ -83,16 +83,16 @@ fn index_entries(input: &mut (impl Read + Seek), index: &Mp4Box) -> Result<u16> 
 }
 
 /// Position of an MP4 box.
-struct Mp4Box {
-    kind: [u8; 4],
+pub(crate) struct Mp4Box {
+    pub(crate) kind: [u8; 4],
     /// First byte after its header.
-    content: u64,
+    pub(crate) content: u64,
     /// First byte after the box.
-    end: u64,
+    pub(crate) end: u64,
 }
 
 /// Reads the header of the box at `offset`; `None` when its size is unusable.
-fn read_box(input: &mut (impl Read + Seek), offset: u64) -> Result<Option<Mp4Box>> {
+pub(crate) fn read_box(input: &mut (impl Read + Seek), offset: u64) -> Result<Option<Mp4Box>> {
     input.seek(SeekFrom::Start(offset))?;
     let mut header = [0_u8; 8];
     input.read_exact(&mut header)?;
@@ -118,7 +118,11 @@ fn read_box(input: &mut (impl Read + Seek), offset: u64) -> Result<Option<Mp4Box
 
 /// Whether `parent` holds a `kind` box. A box that cannot be read to its end is
 /// an error: it may hold anything.
-fn has_child(input: &mut (impl Read + Seek), parent: &Mp4Box, kind: [u8; 4]) -> Result<bool> {
+pub(crate) fn has_child(
+    input: &mut (impl Read + Seek),
+    parent: &Mp4Box,
+    kind: [u8; 4],
+) -> Result<bool> {
     let mut offset = parent.content;
     for _ in 0..MAX_MP4_BOXES {
         if offset >= parent.end {

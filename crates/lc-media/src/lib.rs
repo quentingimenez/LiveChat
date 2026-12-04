@@ -38,6 +38,7 @@ pub mod download;
 pub mod edit;
 pub mod error;
 pub mod finalize;
+pub mod fragment_cut;
 pub mod fragmented;
 pub mod growing;
 pub mod guard;

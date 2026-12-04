@@ -11,7 +11,7 @@ use axum::body::Body;
 use axum::http::{header, Method, Request as HttpRequest, StatusCode};
 use lc_domain::{
     GuildId, GuildMember, GuildMemberId, GuildRole, IngestClient, IngestClientId, MediaBoardItemId,
-    OverlayClient, OverlaySessionMode, PairingCode,
+    OverlayClient, OverlaySessionMode, PairingCode, PlaybackJobId,
 };
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
@@ -620,6 +620,14 @@ async fn read_only_board_writes_stay_blocked_when_rights_are_granted() {
             Some(json!({"sources": []})),
         ),
         (Method::POST, format!("{item_uri}/cover"), None),
+        (
+            Method::POST,
+            format!(
+                "/overlay/queue/{}/board",
+                PlaybackJobId::new_v4().to_canonical()
+            ),
+            None,
+        ),
         (
             Method::PUT,
             format!("{item_uri}/artwork?filename=cover.png"),

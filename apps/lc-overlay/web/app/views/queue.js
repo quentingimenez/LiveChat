@@ -6,7 +6,7 @@ import { openContextMenu } from '../core/contextmenu.js';
 import { h, icon } from '../core/dom.js';
 import { seekStepSeconds } from '../core/device-settings.js';
 import { formatDuration, relativeTime } from '../core/format.js';
-import { historyStatus } from '../core/history-status.js';
+import { canAddHistoryToBoard, historyStatus } from '../core/history-status.js';
 import { invoke } from '../core/ipc.js';
 import { jobMeta, jobOriginLabel, jobOriginTitle, jobTitle } from '../core/job-format.js';
 import { queueClock, resumedPlaying } from '../core/queue-clock.js';
@@ -794,6 +794,19 @@ function renderHistory() {
       jobWhat(job, null),
       h('span', { class: 'sub ellipsis' }, job.authorName ? `par ${job.authorName}` : '—'),
       h('span', { class: 'sub', title: job.finishedAt || '' }, relativeTime(job.finishedAt)),
+      // Always a cell, so the grid keeps its columns on rows without a button.
+      canAddHistoryToBoard(job, can('addMedia'))
+        ? h(
+            'button',
+            {
+              class: 'btn is-quiet icon-btn',
+              'aria-label': `Ajouter ${jobTitle(job)} au board`,
+              title: 'Ajouter au board',
+              onClick: (event) => addHistoryToBoard(job, event.currentTarget),
+            },
+            icon('plus'),
+          )
+        : h('span'),
     );
   });
   return h(
@@ -810,6 +823,21 @@ function renderHistory() {
     h('summary', null, `Historique (${items.length})`),
     h('div', { class: 'list' }, rows),
   );
+}
+
+// Adds a played-once media to the board. The server reuses the job's stored
+// media (no download); the board itself is refreshed by `board.changed`, and
+// the history is re-read so the row turns into a « Board » one.
+async function addHistoryToBoard(job, control) {
+  await performAction(control, `history-board:${job.id}`, () => api('POST', `/overlay/queue/${encodeURIComponent(job.id)}/board`), {
+    success: (result) => (result && result.added === false ? 'Ce média est déjà sur le board.' : 'Média ajouté au board.'),
+    onSuccess: () => loadQueue({ fresh: true, quiet: true }),
+    // The media may have left the server's cache since the history was read.
+    onError: (error) => {
+      notify(error.message, true);
+      return loadQueue({ fresh: true, quiet: true });
+    },
+  });
 }
 
 export async function stopPlayback(control) {

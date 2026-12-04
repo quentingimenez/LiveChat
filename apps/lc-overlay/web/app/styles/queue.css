@@ -104,7 +104,7 @@
 }
 
 .line.is-history {
-  grid-template-columns: 24px minmax(0, 1fr) 160px 110px;
+  grid-template-columns: 24px minmax(0, 1fr) 160px 110px 28px;
 }
 
 .history-status {

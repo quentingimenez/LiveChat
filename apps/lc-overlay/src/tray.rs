@@ -1,7 +1,8 @@
 //! Shell notification icon and context menu.
 //!
 //! The tray menu is deliberately minimal: a status header, access to the board
-//! and its settings, the global mute, one checkbox per paired guild and quit.
+//! and its settings, the log folder, the global mute, one checkbox per paired
+//! guild and quit.
 //! Device settings (autostart, text, display, volume, updates) live in
 //! [`crate::device_settings`] for the future Settings page.
 //!
@@ -19,6 +20,7 @@ use tauri::{AppHandle, Manager, Wry};
 use crate::config::OverlayConfig;
 use crate::device_settings;
 use crate::events;
+use crate::logfile::{self, LogHandle};
 use crate::net::ws::ConnectionStatus;
 use crate::state::AppState;
 use crate::updater;
@@ -29,6 +31,7 @@ pub const TRAY_ID: &str = "main-tray";
 const ID_HEADER: &str = "tray.header";
 const ID_OPEN_BOARD: &str = "tray.open_board";
 const ID_SETTINGS: &str = "tray.settings";
+const ID_OPEN_LOGS: &str = "tray.open_logs";
 const ID_GENERAL_MUTE: &str = "tray.general_mute";
 const ID_MEDIA_MUTE: &str = "tray.media_mute";
 const ID_GUILD_PREFIX: &str = "tray.guild.";
@@ -174,6 +177,10 @@ fn menu_model(
         MenuEntry::Action {
             id: ID_SETTINGS.to_string(),
             label: "Paramètres…".to_string(),
+        },
+        MenuEntry::Action {
+            id: ID_OPEN_LOGS.to_string(),
+            label: "Ouvrir le dossier des journaux".to_string(),
         },
         MenuEntry::Separator,
         MenuEntry::Check {
@@ -405,11 +412,21 @@ fn open_settings(app: &AppHandle<Wry>) {
     }
 }
 
+/// Shows the folder of the log files, the one place to look at after an
+/// incident on this PC.
+fn open_log_folder(app: &AppHandle<Wry>) {
+    let log = app.state::<LogHandle>();
+    if let Err(error) = logfile::open_folder(log.dir()) {
+        tracing::warn!(%error, "ouverture du dossier des journaux impossible");
+    }
+}
+
 /// Gère les entrées du menu tray.
 pub fn handle_menu_event(app: &AppHandle<Wry>, id: &str) {
     match id {
         ID_OPEN_BOARD => windows::show_board(app),
         ID_SETTINGS => open_settings(app),
+        ID_OPEN_LOGS => open_log_folder(app),
         ID_GENERAL_MUTE => toggle_general_mute(app),
         ID_MEDIA_MUTE => toggle_media_mute(app),
         ID_QUIT => {
@@ -434,7 +451,7 @@ pub fn handle_menu_event(app: &AppHandle<Wry>, id: &str) {
 mod tests {
     use super::{
         guild_entry_label, menu_model, tooltip_text, MenuEntry, ID_GENERAL_MUTE, ID_MEDIA_MUTE,
-        ID_OPEN_BOARD, ID_QUIT, ID_SETTINGS,
+        ID_OPEN_BOARD, ID_OPEN_LOGS, ID_QUIT, ID_SETTINGS,
     };
     use crate::config::{Membership, OverlayConfig};
     use crate::net::ws::ConnectionStatus;
@@ -502,6 +519,7 @@ mod tests {
                 MenuEntry::Separator,
                 action(ID_OPEN_BOARD, "Ouvrir la board"),
                 action(ID_SETTINGS, "Paramètres…"),
+                action(ID_OPEN_LOGS, "Ouvrir le dossier des journaux"),
                 MenuEntry::Separator,
                 check(ID_GENERAL_MUTE, "Couper tous les médias ici", false, true),
                 check(ID_MEDIA_MUTE, "Couper le son des médias", false, true),

@@ -44,6 +44,7 @@ apps/lc-overlay/
   src/
     main.rs               # windows_subsystem release + appel run()
     lib.rs                # tracing, plugins, setup, run, boucle d'événements
+    logfile.rs            # journal sur disque : rotation, masquage des secrets, débit des pages, couche tracing, tests (§16)
     config.rs             # OverlayConfig 16 champs, ConfigStore, normalisations, tests
     display.rs            # DisplayInfo, sélection d'écran, helpers purs, tests
     state.rs              # AppState (config + Ready + buffer + bindings actifs), tests
@@ -276,16 +277,21 @@ Ordre et identifiants :
    `overlay://navigate` avec `{"view":"settings"}`. La vue est aussi mémorisée
    dans `AppState::pending_board_view` (la board peut ne pas être encore
    chargée) et consommée une seule fois par `board_take_pending_view`.
-5. séparateur
-6. `tray.general_mute` — Couper tous les médias ici : cochée = `enabled == false`.
+5. `tray.open_logs` — Ouvrir le dossier des journaux : ouvre le dossier du
+   journal sur disque dans l'explorateur de fichiers (§16), en le créant s'il
+   n'existe pas encore.
+6. séparateur
+7. `tray.general_mute` — Couper tous les médias ici : cochée = `enabled == false`.
    Pendant cette coupe locale, les cases de guilde sont grisées.
-7. `tray.guild.<id>` — une case par guilde appairée : cochée = la guilde
+8. `tray.media_mute` — Couper le son des médias : les médias restent affichés,
+   sans leur son ; grisée pendant la coupe générale.
+9. `tray.guild.<id>` — une case par guilde appairée : cochée = la guilde
    diffuse (non muette), décochée = coupée ici. Le libellé reprend le nom de
    la guilde (repli `Guilde <id>`, troncature à 48 caractères) et ajoute
    ` — <statut>` si elle n'est pas connectée. Le clic passe par
    `commands::set_guild_muted`, partagé avec la commande `guild_set_muted`.
-8. séparateur
-9. `tray.quit` — Quitter.
+10. séparateur
+11. `tray.quit` — Quitter.
 
 Entrées retirées : statut détaillé, Reconnecter, Afficher l'overlay, Ouvrir
 LiveChat, Rejoindre, Overlay activé, autostart, texte, écrans, volume et mises à
@@ -399,7 +405,7 @@ handshake ; timeout de 5 s → purge + `warn`. `overlay://settings` et
 
 Commandes exposées (via `tauri::generate_handler!`) :
 `overlay_get_config`, `overlay_renderer_ready`, `overlay_report_error`,
-`overlay_report_playback_state`, `overlay_report_playback_stop`,
+`overlay_log`, `overlay_report_playback_state`, `overlay_report_playback_stop`,
 `pairing_consume`, `media_board_get_bindings`, `media_board_set_bindings`,
 `media_board_trigger`, `media_board_stop`, `media_board_stop_local`, `overlay_check_updates`,
 `overlay_install_update`, `open_repository`, `board_take_pending_view`, `settings_get`,
@@ -423,7 +429,9 @@ n'appellent aucune commande IPC et affichent uniquement leur page locale.
 fenêtre d'appairage (il reste à supprimer).
 
 Chaque capability ne demande que `core:default` (aucun accès `fs`, `shell` ou
-`opener`) : le shell n'ouvre pas de process externe.
+`opener`) : une page ne peut ouvrir aucun process externe. Le shell en ouvre
+deux lui-même, sur une cible que les pages ne choisissent pas : le dépôt du
+projet (`open_repository`) et le dossier des journaux (entrée du tray, §16).
 
 CSP (`tauri.conf.json`) :
 
@@ -533,3 +541,91 @@ Tauri 2.12 : `WebviewWindow::set_ignore_cursor_events(true)`,
 Tout ajout devra conserver : `#![deny(unsafe_code)]` hors `win32`,
 `clippy -D warnings`, `cargo fmt --check`, tests unitaires et
 `cargo tauri build --debug --no-bundle`.
+
+## 16. Journal sur disque
+
+Le build release n'a pas de console : sans fichier, rien ne reste d'un incident
+sur le PC d'un membre. Le module `src/logfile.rs` écrit donc un journal, ouvert
+depuis le tray (« Ouvrir le dossier des journaux »).
+
+### 16.1 Emplacement
+
+Un dossier par produit, à côté des données WebView du même produit :
+
+| Produit | Dossier |
+| --- | --- |
+| LiveChat (stable) | `%LOCALAPPDATA%\com.livechat\logs` |
+| LiveChat Next (bêta) | `%LOCALAPPDATA%\com.livechat.next\logs` |
+| build de développement (`debug_assertions`) | `%LOCALAPPDATA%\com.livechat\logs-dev` |
+| instance isolée (`LIVECHAT_CONFIG_PATH`) | `logs` à côté du fichier de configuration |
+
+Sans `%LOCALAPPDATA%` (hors Windows), le dossier temporaire le remplace.
+Résolution : `logfile::resolve_log_dir`.
+
+### 16.2 Taille bornée
+
+- `overlay.log` est le fichier en cours ; il ne dépasse jamais 1 Mio
+  (`MAX_FILE_BYTES`). Une ligne qui le ferait dépasser déclenche une rotation :
+  `overlay.log` devient `overlay.1.log`, `overlay.1.log` devient
+  `overlay.2.log`, et l'ancien `overlay.2.log` est supprimé
+  (`KEPT_ARCHIVES = 2`). Le dossier pèse donc au plus 3 Mio.
+- La taille est relue sur le disque à chaque ligne : les lignes d'un autre
+  process (deuxième instance qui va quitter) comptent.
+- Un ancien fichier qui ne peut pas être déplacé (verrouillé, dossier à sa
+  place) reste où il est et la rotation continue. Si c'est le fichier en cours
+  qui ne peut pas être déplacé, il est vidé : la borne tient dans tous les cas.
+- Une erreur d'écriture (dossier en lecture seule, disque plein, dossier
+  supprimé) perd la ligne et rien d'autre : l'app démarre et joue, et la ligne
+  suivante rouvre le fichier. Rien n'est créé avant la première ligne.
+
+### 16.3 Contenu
+
+Une ligne par événement : horodatage UTC, niveau, source entre crochets.
+
+```text
+2026-12-04T10:15:30.123Z INFO  [shell] lc_overlay::net::ws: stop reçu reason=Some(User) guild_id=123
+2026-12-04T10:15:30.124Z INFO  [shell] lc_overlay::events: événement remis à la page overlay event=overlay://stop job_id=ab12
+2026-12-04T10:15:31.001Z ERROR [overlay] renderer_console_error: [lc-overlay-bridge] listener overlay://stop jobId=ab12 en erreur : TypeError: …
+2026-12-04T10:15:32.870Z WARN  [overlay] media_diagnostic: [OVERLAY] Media element stalled jobId=ab12 kind=video …
+```
+
+- `[shell]` : les événements `tracing` du shell. Le fichier a son propre
+  filtre, indépendant de `RUST_LOG` (qui ne règle que la console des builds de
+  développement) : `info` et au-dessus pour `lc_overlay`, `warn` et au-dessus
+  pour les autres crates. Les lignes `info` racontent la lecture : démarrage et
+  sortie, connexion (`welcome reçu`, `nouvelle tentative de connexion`), `play
+  reçu`, `stop reçu`, remise de l'événement à la page ou mise en attente
+  (`events::deliver_or_buffer`), arrêt demandé par un raccourci ou par la
+  board, fin de lecture signalée par la page (ou ignorée, avec la raison).
+- `[overlay]` et `[board]` : les lignes des pages, sous le label de la fenêtre
+  qui appelle (jamais un texte choisi par la page). Elles arrivent par
+  `overlay_report_error` (erreur non capturée, promesse rejetée, `console.error`,
+  échec de rendu : écrite ici puis relayée au serveur comme avant) et par
+  `overlay_log` (journal seul : erreurs et blocages d'un élément média, et les
+  `console.error` au-delà des 20 relayés au serveur par chargement de page).
+  Une erreur levée dans un écouteur du bridge passe par `console.error` et
+  nomme son événement, son job et sa pile.
+
+### 16.4 Garde-fous
+
+Toute ligne, du shell comme d'une page, passe par `logfile::sanitize` :
+
+- **Secrets** : une URL perd son utilisateur, sa query et son fragment
+  (`https://hôte/overlay/media/a1?***` : pas de `sig` d'URL signée, pas de
+  jeton) ; la valeur d'une clé dont le nom contient `token`, `secret`,
+  `password`, `authorization`, `cookie`, `signature`, ou vaut `sig`, est
+  remplacée par `***`, comme le mot qui suit `Bearer` et la valeur de
+  `code: …` / `"code":"…"` (code d'appairage d'un payload affiché). `code=…`
+  (code d'erreur ou de fermeture) et les valeurs `true`/`false`/`yes`/`no`
+  restent lisibles.
+- **Une ligne par événement** : un saut de ligne devient `\n` en clair, tout
+  autre caractère de contrôle une espace ; un texte ne peut pas fabriquer une
+  seconde ligne.
+- **Longueur** : 4 000 caractères par ligne, 2 000 pour le message d'une page,
+  64 pour son code et son identifiant de job (lettres, chiffres, `_ - . :`).
+- **Débit des pages** : chaque fenêtre a 30 lignes d'avance puis une ligne
+  toutes les 10 s (`PAGE_BURST`, `PAGE_REFILL`) ; les lignes refusées sont
+  comptées et annoncées par la ligne suivante (`N lignes de cette page
+  ignorées`).
+
+Rien de ce journal n'est envoyé au serveur.

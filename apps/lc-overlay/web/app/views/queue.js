@@ -11,6 +11,7 @@ import { invoke } from '../core/ipc.js';
 import { jobMeta, jobOriginLabel, jobOriginTitle, jobTitle } from '../core/job-format.js';
 import { queueClock, resumedPlaying } from '../core/queue-clock.js';
 import { seekRatioFromPointer } from '../core/queue-seek.js';
+import { requestGuildStop, stopRequest } from '../core/queue-stop.js';
 import { moveInQueue, moveToQueue, queueJobIds } from '../core/queue-order.js';
 import { can, describeError, state, activeGuild } from '../core/state.js';
 import { notify } from '../core/toast.js';
@@ -841,8 +842,16 @@ async function addHistoryToBoard(job, control) {
 }
 
 export async function stopPlayback(control) {
+  // The stop names the media this board shows as playing: if the guild already
+  // moved on to the next one, the server stops nothing for the others.
+  const guildId = state.activeGuildId;
+  const playing = state.queue.playing;
+  if (!stopRequest(guildId, playing)) {
+    notify('Aucun média en cours pour cette guilde.');
+    return;
+  }
   await performAction(control, 'queue-stop', async () => {
-    const response = await invoke('media_board_stop', { payload: { guildId: state.activeGuildId } });
+    const response = await requestGuildStop(guildId, playing, invoke);
     if (response && !response.ok) {
       throw new Error(describeError(response.reason));
     }

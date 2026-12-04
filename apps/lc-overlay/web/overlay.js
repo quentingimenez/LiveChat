@@ -198,6 +198,19 @@
     return jobId !== null && jobId !== (state.activePlayback?.jobId ?? null);
   };
 
+  // A stop names the media it was asked for (`jobId`), or at least its guild
+  // (purge, revocation). An overlay showing another media keeps it: it may be
+  // one media late, or already on the next one. The shell's own stops (overlay
+  // disabled, preview ended, guild disconnected) name nothing and remove
+  // whatever is shown.
+  const isStopForAnotherMedia = (payload) => {
+    if (overlayLegacyPlaybackUtils.normalizeJobId(payload?.jobId) !== null) {
+      return isForAnotherJob(payload);
+    }
+    const guildId = typeof payload?.guildId === 'string' && payload.guildId !== '' ? payload.guildId : null;
+    return guildId !== null && guildId !== state.activeGuildId;
+  };
+
   // Shared pause/resume: the server sends the same state to every overlay of
   // the guild. The media element is paused/resumed without echoing the event
   // back as a new pause request (see the suppress flags in the media render).
@@ -366,10 +379,14 @@
           playbackCountdownHandlers.setPlaybackState('paused');
         }
       },
-      onStop: (payload) =>
+      onStop: (payload) => {
+        if (isStopForAnotherMedia(payload)) {
+          return;
+        }
         playbackCountdownHandlers.clearOverlay({
           reason: overlayLegacyPlaybackUtils.stopReportReason(payload),
-        }),
+        });
+      },
       onSettings,
       onPause,
       onSeek,

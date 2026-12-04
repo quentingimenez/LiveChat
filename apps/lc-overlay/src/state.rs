@@ -16,7 +16,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::config::{ConfigStore, MediaBindings, OverlayConfig, OverlayConfigView};
 use crate::events::EventBuffer;
 use crate::net::ws::{ConnectionStatus, NetCommand, NetSnapshot};
-use crate::screen::{PlayPresentation, ReportDecision, ScreenArbiter, StopDecision};
+use crate::screen::{OwnedJob, PlayPresentation, ReportDecision, ScreenArbiter, StopDecision};
 
 /// Cadence maximale d'envoi de `playback.state` (contrat v2 : 1 msg/s).
 const PLAYBACK_STATE_MIN_INTERVAL: Duration = Duration::from_secs(1);
@@ -464,6 +464,17 @@ impl AppState {
         decision
     }
 
+    /// Owner of a job the renderer still reports although it left the screen
+    /// (see [`ScreenArbiter::released_job`]).
+    pub fn released_job(&self, job_id: &str) -> Option<OwnedJob> {
+        self.lock_screen().released_job(job_id).cloned()
+    }
+
+    /// Job on screen with the guild owning it, read under one lock.
+    pub fn screen_job(&self) -> Option<OwnedJob> {
+        self.lock_screen().screen().cloned()
+    }
+
     /// Job à l'écran, toutes guildes confondues.
     pub fn playback_job(&self) -> Option<String> {
         self.lock_screen()
@@ -771,6 +782,33 @@ mod tests {
         state.remove_net("111");
         assert!(!state.has_supervisor("111"));
         assert_eq!(state.supervised_guilds(), vec!["222".to_string()]);
+    }
+
+    #[test]
+    fn the_screen_job_names_the_media_on_screen_and_its_guild() {
+        let (_dir, state) = paired_state(&["111", "222"]);
+        assert_eq!(state.screen_job(), None);
+        state.present_play("222", "job-b", serde_json::json!({"jobId": "job-b"}), true);
+        // A play waiting behind the screen is not on screen.
+        state.present_play("111", "job-a", serde_json::json!({"jobId": "job-a"}), true);
+        assert_eq!(
+            state.screen_job(),
+            Some(OwnedJob {
+                guild_id: "222".to_string(),
+                job_id: "job-b".to_string(),
+            })
+        );
+        assert_eq!(state.released_job("job-b"), None);
+        state.server_stop("222", Some("job-b"), false);
+        assert_eq!(state.screen_job(), None);
+        // The renderer may still play it: the state names its owner.
+        assert_eq!(
+            state.released_job("job-b"),
+            Some(OwnedJob {
+                guild_id: "222".to_string(),
+                job_id: "job-b".to_string(),
+            })
+        );
     }
 
     #[test]

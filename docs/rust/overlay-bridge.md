@@ -312,9 +312,28 @@ Convention retenue et implémentée dans `apps/lc-overlay/web/bridge.js` (`COMMA
 | `getMediaBindings` | `meme-board:get-bindings` | `media_board_get_bindings` | `{}` | `MediaBoardBindingsResponse` |
 | `setMediaBindings` | `meme-board:set-bindings` | `media_board_set_bindings` | `{ payload: MediaBoardSetBindingsRequest }` | `MediaBoardSetBindingsResponse` |
 | `triggerMedia` | `meme-board:trigger` | `media_board_trigger` | `{ payload: MediaBoardTriggerRequest }` | `MediaBoardTriggerResponse` (voir §13.1) |
-| `stopMediaPlayback` | `meme-board:stop` | `media_board_stop` | `{}` | `MediaBoardActionResponse` |
+| `stopMediaPlayback` | `meme-board:stop` | `media_board_stop` | aucun (le board appelle la commande avec `{ payload: { guildId, jobId } }`) | `MediaBoardActionResponse` |
 | `requestGuildPause` | — (nouveau) | `overlay_request_guild_pause` | `{ payload: { paused, guildId?, remainingMs? } }` | `()` |
 | — (board) | — (nouveau) | `media_board_seek` | `{ payload: { guildId?, deltaSec?, positionRatio? } }` | `MediaBoardActionResponse` |
+
+Un arrêt demandé à la guilde nomme son média. Le board envoie à `media_board_stop` le job qu'il
+affiche comme en cours (`{ payload: { guildId, jobId } }`) ; le raccourci d'arrêt nomme le job à l'écran
+de l'appareil ; sans `jobId` (`stopMediaPlayback()` du bridge), la commande vise le job à l'écran s'il
+est de cette guilde. Le shell en fait un `stop.request {jobId}` : le serveur n'arrête que ce job, donc
+un overlay en retard d'un média n'arrête pas le suivant, déjà affiché chez les autres. Sans job à
+nommer, rien n'est demandé au serveur (`nothing_playing` pour le board, rien pour le raccourci).
+
+Le `overlay://stop` transmis au renderer porte `jobId` et `guildId`. Le renderer ne retire que le
+média nommé (c'est aussi le cas d'un arrêt local, `reason: "local"`, qui nomme son job) ; sans média
+nommé, il ne retire que celui de cette guilde ; les arrêts propres au shell (`{ reason }` seul :
+overlay désactivé, fin d'aperçu, guilde déconnectée) retirent ce qui est affiché. Un `stop` mis en
+attente tant que le renderer n'est pas prêt retire de l'attente le `play` qu'il arrête.
+
+Rattrapage : le shell transmet aussi au renderer un `stop` reçu quand l'écran est déjà libre, et le
+renderer déclare chaque seconde le job qu'il joue (`overlay_report_playback_state`). Si ce job a quitté
+l'écran du shell, le shell lui renvoie un arrêt local nommant ce job et ne relaie rien au serveur. Le
+rapport de fin d'un arrêt local n'envoie rien au serveur, sauf si le média nommé était revenu à l'écran
+entre-temps : l'écran est alors libéré et la guilde prévenue par `playback.ended {reason:"local"}`.
 
 Côté board, la pause partagée passe par `media_board_pause` (`{ payload: { guildId?, paused, remainingMs? } }`,
 réponse `MediaBoardActionResponse`), comme `media_board_stop`. Le seek partagé passe par `media_board_seek`

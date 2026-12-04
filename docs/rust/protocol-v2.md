@@ -385,6 +385,13 @@ lecture seule → `ack {ok:false, error:{code:"read_only"}}` sans arrêt ; sinon
 {ok:true}` puis `stop {reason:"manual", jobId}` à la room. Une demande par seconde max (excédent →
 ack `rate_limited`).
 
+L'overlay nomme toujours son média (`jobId`) : celui que son écran affiche pour le raccourci, celui
+que le board montre en cours pour le bouton. Un overlay en retard d'un média vise alors un job déjà
+terminé : le serveur ne libère rien (le job suivant continue pour les autres), acquitte, et diffuse
+quand même `stop {reason:"manual", jobId}` pour que cet overlay retire le média nommé. Seul un arrêt
+qui a libéré un job est journalisé (`overlay.playback_stop`). L'arrêt sans `jobId` reste accepté par
+le serveur (overlays antérieurs).
+
 ### 5.7 `media.trigger`
 
 ```json

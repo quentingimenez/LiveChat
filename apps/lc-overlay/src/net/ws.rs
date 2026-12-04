@@ -1476,20 +1476,29 @@ impl SessionEffects for AppEffects {
         // Un `stop` ne concerne l'écran que si cette guilde l'occupe encore
         // pour ce job (ou sans job ciblé) ; sinon il annule seulement ce
         // qu'elle faisait attendre. Il purge toujours sa propre file.
+        //
+        // The renderer is told whenever the screen was freed or was already
+        // free: it may have missed the stop that freed it. The payload names
+        // the media and its guild, so a renderer showing another media keeps it.
         let showable = windows::overlay_should_show(&state.config_snapshot());
         let decision = state.server_stop(&self.guild_id, payload.job_id.as_deref(), showable);
         publish_guilds_change(app);
-        if !decision.display_cleared {
+        if !decision.tell_renderer {
             tracing::info!(
                 guild_id = %self.guild_id,
                 dropped = decision.dropped,
-                "stop reçu d'une guilde qui n'occupe pas l'écran"
+                "stop reçu pour un média qui n'est pas à l'écran"
             );
             return;
         }
-        match serde_json::to_value(payload) {
+        match renderer_stop_payload(payload, &self.guild_id) {
             Ok(value) => {
-                tracing::info!(reason = ?payload.reason, guild_id = %self.guild_id, "stop reçu");
+                tracing::info!(
+                    reason = ?payload.reason,
+                    guild_id = %self.guild_id,
+                    screen_freed = decision.display_cleared,
+                    "stop reçu"
+                );
                 events::deliver_or_buffer(app, state.overlay_ready(), OverlayEvent::stop(value));
             }
             Err(error) => tracing::warn!(%error, "stop non sérialisable"),
@@ -1698,6 +1707,22 @@ pub(crate) fn renderer_play_payload(
         if let Some(show_text) = membership.and_then(|membership| membership.show_text) {
             object.insert("showText".to_string(), serde_json::json!(show_text));
         }
+    }
+    Ok(value)
+}
+
+/// `overlay://stop` payload of a server `stop`: the frame's payload plus the
+/// guild it comes from.
+///
+/// The renderer removes the media only if it is the named one (`jobId`), or,
+/// for a stop naming none, if it belongs to that guild.
+pub(crate) fn renderer_stop_payload(
+    payload: &StopPayload,
+    guild_id: &str,
+) -> Result<serde_json::Value, serde_json::Error> {
+    let mut value = serde_json::to_value(payload)?;
+    if let serde_json::Value::Object(object) = &mut value {
+        object.insert("guildId".to_string(), serde_json::json!(guild_id));
     }
     Ok(value)
 }
@@ -3100,6 +3125,28 @@ mod tests {
         assert_eq!(effective_volume(2.0, 3.0), 1.0);
         assert_eq!(effective_volume(-1.0, 0.5), 0.0);
         assert_eq!(effective_volume(0.8, 1.0), 0.8);
+    }
+
+    #[test]
+    fn renderer_stop_payload_names_the_media_and_its_guild() {
+        // The renderer removes the named media only; a stop naming none
+        // (purge, revocation) is limited to its guild.
+        let stop = StopPayload {
+            reason: lc_protocol::StopReason::Manual,
+            job_id: Some("job-1".to_string()),
+        };
+        assert_eq!(
+            renderer_stop_payload(&stop, "guild-1").expect("serialize"),
+            serde_json::json!({ "reason": "manual", "jobId": "job-1", "guildId": "guild-1" })
+        );
+        let purge = StopPayload {
+            reason: lc_protocol::StopReason::Purge,
+            job_id: None,
+        };
+        assert_eq!(
+            renderer_stop_payload(&purge, "guild-2").expect("serialize"),
+            serde_json::json!({ "reason": "purge", "jobId": null, "guildId": "guild-2" })
+        );
     }
 
     #[test]

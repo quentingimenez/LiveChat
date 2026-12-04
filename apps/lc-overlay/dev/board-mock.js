@@ -1782,7 +1782,11 @@
         case 'media_board_trigger':
           return delay(250, trigger(payload.itemId));
         case 'media_board_stop':
-          finishPlaying();
+          // Like the server: only the named media is stopped, so a board one
+          // media late stops nothing.
+          if (queue.playing && (!payload || !payload.jobId || payload.jobId === queue.playing.id)) {
+            finishPlaying();
+          }
           return Promise.resolve({ ok: true });
         case 'media_board_stop_local':
           // Like the shell: only this device's overlay is cleared, the guild

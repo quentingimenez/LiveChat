@@ -96,6 +96,8 @@ export const ERROR_LABELS = {
   trigger_refused: 'Le serveur a refusé la lecture.',
   read_only: 'Les invités ne peuvent pas lancer de média.',
   item_not_found: 'Ce média n’est plus sur le board.',
+  job_not_found: 'Cette lecture n’est plus dans l’historique.',
+  media_unavailable: 'Ce média n’est plus disponible sur le serveur.',
   media_not_ready: 'Ce média n’est pas encore prêt. Réessaie dans un instant.',
   rate_limited: 'Trop de lectures d’affilée : attends un peu.',
   internal_error: 'Le serveur n’a pas pu lancer ce média.',

@@ -1282,3 +1282,278 @@ async fn member_with_manage_invites_cannot_create_admin_invite() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["invite"]["role"], "admin");
 }
+
+/// Harness whose guild broadcasts are recorded.
+async fn harness_with_hub() -> (Harness, Arc<RecordingAdminHub>) {
+    let mut harness = Harness::new().await;
+    let hub = Arc::new(RecordingAdminHub::default());
+    harness.state = harness
+        .state
+        .clone()
+        .with_admin_hub(hub.clone() as Arc<dyn AdminHub>);
+    harness.app = crate::app::router(harness.state.clone());
+    (harness, hub)
+}
+
+fn board_uri(job: &PlaybackJob) -> String {
+    format!("/overlay/queue/{}/board", job.id.to_canonical())
+}
+
+/// A media played once is not on the board: the history offers to add it. The
+/// route pins the job's asset as a new item (source title, the job's start
+/// offset, the caller as author), tells the guild, and a second call only
+/// reports the existing item.
+#[tokio::test]
+async fn a_played_once_media_is_added_to_the_board_from_the_history() {
+    let (harness, hub) = harness_with_hub().await;
+    let admin = harness
+        .join(&harness.server_invite(GuildRole::Admin).await, "Alice")
+        .await;
+    let admin_token = token(&admin);
+    let (asset, _) = seed_asset(&harness, "once.bin", 2048).await;
+    sqlx::query("UPDATE media_assets SET source_title = 'Clip du soir' WHERE id = ?")
+        .bind(asset.id.to_string())
+        .execute(harness.db.pool())
+        .await
+        .unwrap();
+    let mut job = playback_job(
+        &harness.guild_id,
+        JobStatus::Done,
+        Some(asset.id),
+        Some(fixed_now() - Duration::minutes(1)),
+    );
+    job.start_offset_cs = Some(2_700);
+    seed_job(&harness, &job).await;
+
+    // Before: the history says the media is addable.
+    let (_, body) = harness
+        .call(
+            Method::GET,
+            "/overlay/queue/history",
+            Some(&admin_token),
+            None,
+        )
+        .await;
+    assert_eq!(body["items"][0]["origin"], "once");
+    assert_eq!(body["items"][0]["media"]["ready"], true);
+
+    let (status, body) = harness
+        .call(Method::POST, &board_uri(&job), Some(&admin_token), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["added"], true);
+
+    let item = harness
+        .db
+        .media_board()
+        .get_by_guild_and_asset(&harness.guild_id, asset.id)
+        .await
+        .unwrap()
+        .expect("board item");
+    assert_eq!(body["itemId"], item.id.to_canonical());
+    assert_eq!(item.title.as_deref(), Some("Clip du soir"));
+    assert_eq!(item.message, None);
+    assert_eq!(item.start_offset_cs, Some(2_700));
+    assert_eq!(item.created_by_name.as_deref(), Some("Alice"));
+    // Pinned: the cache purge must not take the media of a board item.
+    let pinned = harness
+        .db
+        .media_assets()
+        .get(asset.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(pinned.expires_at > fixed_now() + Duration::days(365));
+
+    let added: Vec<String> = hub
+        .broadcasts()
+        .into_iter()
+        .filter_map(|(guild_id, message)| match message {
+            ServerMessage::BoardChanged(payload)
+                if guild_id == harness.guild_id
+                    && payload.change == lc_protocol::BoardChange::Added =>
+            {
+                Some(payload.item_id)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(added, vec![item.id.to_canonical()]);
+
+    // After: the same history row now comes from the board.
+    let (_, body) = harness
+        .call(
+            Method::GET,
+            "/overlay/queue/history",
+            Some(&admin_token),
+            None,
+        )
+        .await;
+    assert_eq!(body["items"][0]["origin"], "board");
+
+    // A second click adds nothing and announces nothing.
+    let (status, body) = harness
+        .call(Method::POST, &board_uri(&job), Some(&admin_token), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["added"], false);
+    assert_eq!(body["itemId"], item.id.to_canonical());
+    let board_events = hub
+        .broadcasts()
+        .into_iter()
+        .filter(|(_, message)| matches!(message, ServerMessage::BoardChanged(_)))
+        .count();
+    assert_eq!(board_events, 1);
+}
+
+/// What the route refuses: a job of another guild or an unknown one, a job
+/// without a usable media, and a caller who may not add media.
+#[tokio::test]
+async fn adding_a_history_media_to_the_board_is_guarded() {
+    let (harness, hub) = harness_with_hub().await;
+    let admin = harness
+        .join(&harness.server_invite(GuildRole::Admin).await, "Alice")
+        .await;
+    let admin_token = token(&admin);
+    let finished = Some(fixed_now() - Duration::minutes(1));
+
+    // Another guild's job, even with a ready media.
+    let elsewhere = harness.second_guild("Autre guilde").await;
+    let (foreign_asset, _) = seed_asset(&harness, "foreign.bin", 1024).await;
+    let foreign = playback_job(
+        &elsewhere,
+        JobStatus::Done,
+        Some(foreign_asset.id),
+        finished,
+    );
+    seed_job(&harness, &foreign).await;
+    let unknown = playback_job(&harness.guild_id, JobStatus::Done, None, finished);
+    for uri in [
+        board_uri(&foreign),
+        board_uri(&unknown),
+        "/overlay/queue/not-a-job/board".to_owned(),
+    ] {
+        let (status, body) = harness
+            .call(Method::POST, &uri, Some(&admin_token), None)
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{uri}: {body}");
+        assert_eq!(body["error"], "job_not_found", "{uri}: {body}");
+    }
+
+    // A text job has no media; a failed media cannot be shown on the board.
+    let direct = playback_job(&harness.guild_id, JobStatus::Done, None, finished);
+    seed_job(&harness, &direct).await;
+    let (broken_asset, _) = seed_asset(&harness, "broken.bin", 1024).await;
+    sqlx::query("UPDATE media_assets SET status = 'FAILED' WHERE id = ?")
+        .bind(broken_asset.id.to_string())
+        .execute(harness.db.pool())
+        .await
+        .unwrap();
+    let broken = playback_job(
+        &harness.guild_id,
+        JobStatus::Failed,
+        Some(broken_asset.id),
+        finished,
+    );
+    seed_job(&harness, &broken).await;
+    for job in [&direct, &broken] {
+        let (status, body) = harness
+            .call(Method::POST, &board_uri(job), Some(&admin_token), None)
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"], "media_unavailable", "{body}");
+    }
+    // The history tells the board not to offer the failed media.
+    let (_, body) = harness
+        .call(
+            Method::GET,
+            "/overlay/queue/history",
+            Some(&admin_token),
+            None,
+        )
+        .await;
+    let broken_row = body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == broken.id.to_canonical())
+        .expect("broken row");
+    assert_eq!(broken_row["media"]["ready"], false);
+
+    // Without `addMedia`, a member is refused although the media is fine.
+    let (asset, _) = seed_asset(&harness, "fine.bin", 1024).await;
+    let job = playback_job(&harness.guild_id, JobStatus::Done, Some(asset.id), finished);
+    seed_job(&harness, &job).await;
+    let member = harness.invite_and_join(&admin_token, "member", "Bob").await;
+    let mut rights = harness.state.rights.snapshot();
+    rights.set_override(
+        Surface::Overlay,
+        Action::AddMedia,
+        RightsRole::Member,
+        false,
+    );
+    harness.state.rights.replace(rights);
+    let (status, body) = harness
+        .call(Method::POST, &board_uri(&job), Some(&token(&member)), None)
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"], "forbidden");
+
+    // Nothing reached a board, and nobody was told otherwise.
+    for asset_id in [foreign_asset.id, broken_asset.id, asset.id] {
+        for guild_id in [&harness.guild_id, &elsewhere] {
+            let item = harness
+                .db
+                .media_board()
+                .get_by_guild_and_asset(guild_id, asset_id)
+                .await
+                .unwrap();
+            assert!(item.is_none());
+        }
+    }
+    assert!(hub
+        .broadcasts()
+        .iter()
+        .all(|(_, message)| !matches!(message, ServerMessage::BoardChanged(_))));
+}
+
+/// The board quota applies as for any other addition: the refusal carries the
+/// sentence shown to the member and nothing is added.
+#[tokio::test]
+async fn a_history_media_over_the_board_quota_is_refused() {
+    let (harness, _hub) = harness_with_hub().await;
+    let admin = harness
+        .join(&harness.server_invite(GuildRole::Admin).await, "Alice")
+        .await;
+    let admin_token = token(&admin);
+    sqlx::query("UPDATE guilds SET board_quota_mb = 1 WHERE id = ?")
+        .bind(harness.guild_id.as_str())
+        .execute(harness.db.pool())
+        .await
+        .unwrap();
+    let (asset, _) = seed_asset(&harness, "big.bin", 2 * MIB).await;
+    let job = playback_job(
+        &harness.guild_id,
+        JobStatus::Done,
+        Some(asset.id),
+        Some(fixed_now()),
+    );
+    seed_job(&harness, &job).await;
+
+    let (status, body) = harness
+        .call(Method::POST, &board_uri(&job), Some(&admin_token), None)
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"], "media_ingestion_failed");
+    assert_eq!(
+        body["message"],
+        "la board de la guilde dépasserait la limite de 1 Mo"
+    );
+    let item = harness
+        .db
+        .media_board()
+        .get_by_guild_and_asset(&harness.guild_id, asset.id)
+        .await
+        .unwrap();
+    assert!(item.is_none());
+}

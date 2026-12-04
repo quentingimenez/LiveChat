@@ -323,6 +323,7 @@ Toutes les routes authentifiées acceptent uniquement `Authorization: Bearer <to
 | `POST` | `/overlay/queue/reorder` | `ModerateQueue` (admin) |
 | `DELETE` | `/overlay/queue/{jobId}` | `ModerateQueue` (admin) |
 | `DELETE` | `/overlay/queue` | `ModerateQueue` (admin) |
+| `POST` | `/overlay/queue/{jobId}/board` | `AddMedia` |
 | `GET` | `/overlay/media-board/items` | `ViewBoard` (invité selon `guests_can_view_board`) |
 | `POST` | `/overlay/media-board/items` | `AddMedia`, ou `TriggerPlayback` si `playOnce` |
 | `POST` | `/overlay/media-board/uploads` | `AddMedia` pour un ajout ; édition de l'item cible pour `replaceItemId` ; `TriggerPlayback` pour `playOnce` ; `AddMedia` pour `purpose:"montage"` |
@@ -377,6 +378,7 @@ rôle admin, cf. plus bas).
 | `POST /overlay/queue/reorder` | `{"jobIds":["…"]}` : la liste **complète** des `PENDING` dans le nouvel ordre | `{reordered:true, count:n}` | `400 invalid_payload`, `400 invalid_job_id`, `400 duplicate_job_id`, `403 forbidden`, `409 stale_queue` |
 | `DELETE /overlay/queue/{jobId}` | aucun | `{removed:true ou false}` | `403 forbidden` (non-admin) |
 | `DELETE /overlay/queue` | aucun | `{removedCount:n}` | `403 forbidden` (non-admin) |
+| `POST /overlay/queue/{jobId}/board` | aucun : ajoute au board le média du job (« Ajouter au board » de l'historique, pour un média joué une fois) | `{added, itemId}` (`added:false` si déjà sur le board) | `403 read_only_session`, `403 forbidden`, `404 job_not_found`, `409 media_unavailable` (pas de média, ou média non prêt ou purgé), `422 media_ingestion_failed` (+ `message`, board plein) |
 | `GET /overlay/media-board/items?q=&limit=&offset=` | aucun | `{total,limit,offset,items}` | `403 forbidden` (`guildId` différent ou board masqué aux invités) |
 | `POST /overlay/media-board/items` | `{"url":"…","title":"…","playOnce":false}` ; `url` obligatoire. `message` n'est lu que pour un `playOnce` (texte affiché pour cette lecture) et n'est jamais stocké sur l'item | `{created, item}` (`created:false` si déjà épinglé) | `400 invalid_payload`, `403 read_only_session`, `403 forbidden`, `422 media_ingestion_failed` |
 | `GET /overlay/media-board/media/{assetId}?clientId=&exp=&sig=` | aucun | flux binaire (`200`, `206`, `416`) | `403 media_url_invalid`, `403 media_url_expired`, `403 forbidden`, `404 media_not_found`, `404 media_not_found_on_disk` |

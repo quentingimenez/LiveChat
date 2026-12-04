@@ -415,6 +415,10 @@ pub fn router() -> Router<AppState> {
             "/overlay/queue/{job_id}",
             axum::routing::delete(queue::remove_job),
         )
+        .route(
+            "/overlay/queue/{job_id}/board",
+            post(queue::add_job_to_board),
+        )
         .route("/overlay/say", post(say::say));
 
     // Administrative routes of the guild: one audit layer journals each

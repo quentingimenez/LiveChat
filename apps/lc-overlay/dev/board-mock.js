@@ -282,17 +282,22 @@
       // Média joué une fois (ou ingéré par un client) : aucun item de board,
       // donc pas de titre de board, mais le titre de la source et les détails
       // du média restent affichés.
-      { id: 'j4', status: 'pending', title: null, sourceTitle: 'Vidéo envoyée par un client', text: null, authorName: 'Max', durationSec: 12, kind: 'video', origin: 'once', media: { id: 'a-once', kind: 'video', mime: 'video/mp4', durationSec: 212, width: 1920, height: 1080, isVertical: false, sizeBytes: 12 * 1024 * 1024, sourceUrl: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ' } },
+      { id: 'j4', status: 'pending', title: null, sourceTitle: 'Vidéo envoyée par un client', text: null, authorName: 'Max', durationSec: 12, kind: 'video', origin: 'once', media: { id: 'a-once', kind: 'video', mime: 'video/mp4', durationSec: 212, width: 1920, height: 1080, isVertical: false, sizeBytes: 12 * 1024 * 1024, sourceUrl: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ', ready: true } },
     ],
   };
   // `GET /overlay/queue/history` : lectures terminées et échecs, du plus récent
   // au plus ancien. Les lectures finies pendant la session s'y ajoutent.
   const queueHistory = [
-    { id: 'h0', status: 'done', title: null, sourceTitle: 'Clip envoyé une fois', text: null, authorName: 'Max', durationSec: 12, kind: 'video', origin: 'once', media: { id: 'a-once', kind: 'video', mime: 'video/mp4', durationSec: 95, width: 1920, height: 1080, isVertical: false, sizeBytes: 8 * 1024 * 1024, sourceUrl: 'https://youtu.be/dQw4w9WgXcQ' }, finishedAt: new Date(now - 6 * 60000).toISOString() },
+    { id: 'h0', status: 'done', title: null, sourceTitle: 'Clip envoyé une fois', text: null, authorName: 'Max', durationSec: 12, kind: 'video', origin: 'once', media: { id: 'a-once', kind: 'video', mime: 'video/mp4', durationSec: 95, width: 1920, height: 1080, isVertical: false, sizeBytes: 8 * 1024 * 1024, sourceUrl: 'https://youtu.be/dQw4w9WgXcQ', ready: true }, finishedAt: new Date(now - 6 * 60000).toISOString() },
     { id: 'h1', status: 'done', title: 'Bruh', sourceTitle: null, text: null, authorName: 'Léa', durationSec: 4, kind: 'image', origin: 'board', media: items[1].media, finishedAt: new Date(now - 12 * 60000).toISOString() },
     // Un média retiré de la file : `FAILED` en base, marqué `removedAt`.
     { id: 'h1b', status: 'failed', title: null, sourceTitle: null, text: '« mdr »', authorName: 'Max', durationSec: 5, kind: null, origin: 'direct', media: null, removedAt: new Date(now - 20 * 60000).toISOString(), removedBy: 'Quentin', finishedAt: new Date(now - 20 * 60000).toISOString() },
     { id: 'h2', status: 'failed', title: null, sourceTitle: null, text: 'gg les gars', authorName: 'Max', durationSec: 5, kind: null, origin: 'direct', media: null, finishedAt: new Date(now - 48 * 60000).toISOString() },
+    // Autres médias joués une fois : un fichier envoyé, un son, et un média
+    // en échec que le serveur ne dit pas prêt (pas de bouton « Ajouter »).
+    { id: 'h2b', status: 'done', title: null, sourceTitle: null, text: null, authorName: 'Léa', durationSec: 5, kind: 'image', origin: 'once', media: { id: 'a-once-2', kind: 'image', mime: 'image/png', durationSec: null, width: 1200, height: 800, isVertical: false, sizeBytes: 640 * 1024, sourceUrl: 'upload:capture%20du%20match.png', ready: true }, finishedAt: new Date(now - 55 * 60000).toISOString() },
+    { id: 'h2c', status: 'done', title: null, sourceTitle: 'Bruitage de trompette', text: null, authorName: 'Quentin', durationSec: 3, kind: 'audio', origin: 'once', media: { id: 'a-once-3', kind: 'audio', mime: 'audio/mpeg', durationSec: 3, width: null, height: null, isVertical: false, sizeBytes: 90 * 1024, sourceUrl: 'https://example.com/trompette.mp3', ready: true }, finishedAt: new Date(now - 70 * 60000).toISOString() },
+    { id: 'h2d', status: 'failed', title: null, sourceTitle: 'Vidéo illisible', text: null, authorName: 'Max', durationSec: 10, kind: 'video', origin: 'once', media: { id: 'a-once-4', kind: 'video', mime: 'video/mp4', durationSec: 10, width: 1280, height: 720, isVertical: false, sizeBytes: 3 * 1024 * 1024, sourceUrl: 'https://example.com/cassee.mp4', ready: false }, finishedAt: new Date(now - 90 * 60000).toISOString() },
     { id: 'h3', status: 'done', title: 'Vine boom', sourceTitle: null, text: null, authorName: 'Quentin', durationSec: 3, kind: 'audio', origin: 'board', media: items[2].media, finishedAt: new Date(now - 3 * 3600000).toISOString() },
   ];
 
@@ -977,6 +982,31 @@
       const limit = Number.isFinite(parsed) ? Math.min(100, Math.max(1, Math.trunc(parsed))) : 30;
       const entries = queueHistory.slice(0, limit);
       return ok({ count: entries.length, items: entries });
+    }
+    // `POST /overlay/queue/{jobId}/board` : « Ajouter au board » de l'historique.
+    const jobToBoard = /^\/overlay\/queue\/([^/?]+)\/board$/.exec(path);
+    if (jobToBoard && method === 'POST') {
+      const jobId = decodeURIComponent(jobToBoard[1]);
+      const job = queueHistory.concat(queue.pending).find((candidate) => candidate.id === jobId);
+      if (!job) {
+        return { ok: false, status: 404, body: { error: 'job_not_found' } };
+      }
+      if (!job.media || job.media.ready !== true) {
+        return { ok: false, status: 409, body: { error: 'media_unavailable' } };
+      }
+      if (job.origin === 'board') {
+        return ok({ added: false, itemId: 'item-0' });
+      }
+      const item = createItem({ contentType: job.media.mime, title: job.sourceTitle, received: job.media.sizeBytes });
+      // Same media played again: every row of that asset now comes from the board.
+      for (const entry of queueHistory.concat(queue.pending)) {
+        if (entry.media && entry.media.id === job.media.id) {
+          entry.origin = 'board';
+          entry.title = item.title;
+        }
+      }
+      boardChanged('111', 'added', item.id);
+      return ok({ added: true, itemId: item.id });
     }
     if (path === '/overlay/guild') {
       // Like the shell: the info of the *active* guild (name and overlay count

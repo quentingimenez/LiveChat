@@ -6,6 +6,7 @@
 //! | `GET` | `/overlay/queue/history` | tout membre (`ViewQueue`) |
 //! | `POST` | `/overlay/queue/reorder` | admin (`ModerateQueue`) |
 //! | `DELETE` | `/overlay/queue/{jobId}` | admin (`ModerateQueue`) |
+//! | `POST` | `/overlay/queue/{jobId}/board` | `AddMedia`, session non invitée |
 //! | `DELETE` | `/overlay/queue` | admin (`ModerateQueue`) |
 //!
 //! La file est lue dans l'ordre explicite `queue_position ASC`, départagé par
@@ -30,23 +31,38 @@
 //! cas. Un `FAILED` sans `removed_at` reste un vrai échec de lecture.
 //! Le job en cours ne se retire pas ici : il s'arrête par `stop.request` (WS),
 //! qui libère proprement la lecture.
+//!
+//! `POST /overlay/queue/{jobId}/board` adds the media of a job to the board:
+//! the history offers it for a media played once (`origin: "once"`). No
+//! download happens, the job's asset becomes a board item through
+//! [`super::media_board::complete_board_item_with_offset`], so deduplication,
+//! quota, pinning and author follow the usual rules. `media.ready` in the job
+//! payload tells the board whether the asset can still be added (a purged
+//! asset has no `media` at all). Answer `200 {added, itemId}` (`added:false`
+//! when the media was already on the board); `404 job_not_found`, `409
+//! media_unavailable`, `422 media_ingestion_failed` (+ `message`, board full).
 
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::response::Response;
+use axum::response::{IntoResponse as _, Response};
 use axum::Json;
 use lc_db::Db;
-use lc_domain::{GuildId, Permission, PlaybackJobId};
+use lc_domain::{GuildId, MediaStatus, Permission, PlaybackJobId};
+use lc_protocol::{BoardChange, BoardChangedPayload, ServerMessage};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sqlx::sqlite::SqliteRow;
 use sqlx::Row as _;
 
 use crate::app::AppState;
+use crate::http::error::ApiError;
 
 use super::auth::AuthedOverlayClient;
 use super::guild::require;
+use super::media_board::{
+    complete_board_item_with_offset, ensure_writable, IngestionFailure, ItemTitle,
+};
 use super::{audit as overlay_audit, db, db_failure, json_response, now};
 
 /// Nombre maximal de jobs renvoyés (garde-fou d'affichage).
@@ -76,7 +92,7 @@ const JOB_SELECT: &str = "SELECT j.id, j.status, j.text, j.author_name, \
         j.author_image, j.duration_sec, j.duration_cs, j.submission_date, j.started_at, \
         j.finished_at, j.removed_at, j.removed_by, j.media_asset_id, \
         b.id AS board_item_id, b.title AS title, \
-        a.kind AS media_kind, a.source_title, a.mime, \
+        a.kind AS media_kind, a.status AS media_status, a.source_title, a.mime, \
         a.duration_sec AS media_duration_sec, a.duration_cs AS media_duration_cs, \
         a.width, a.height, \
         a.is_vertical, a.size_bytes, a.source_url \
@@ -106,6 +122,10 @@ fn media_payload(row: &SqliteRow) -> Result<Value, sqlx::Error> {
     let is_vertical = row
         .try_get::<Option<i64>, _>("is_vertical")?
         .is_some_and(|value| value != 0);
+    // Only a ready asset can be shown on a board (see `add_job_to_board`).
+    let ready = row
+        .try_get::<Option<String>, _>("media_status")?
+        .is_some_and(|status| status == MediaStatus::Ready.as_db_str());
     Ok(json!({
         "id": row.try_get::<Option<String>, _>("media_asset_id")?,
         "kind": kind.to_ascii_lowercase(),
@@ -117,6 +137,7 @@ fn media_payload(row: &SqliteRow) -> Result<Value, sqlx::Error> {
         "isVertical": is_vertical,
         "sizeBytes": row.try_get::<Option<i64>, _>("size_bytes")?,
         "sourceUrl": row.try_get::<Option<String>, _>("source_url")?,
+        "ready": ready,
     }))
 }
 
@@ -472,5 +493,127 @@ pub async fn clear_queue(State(state): State<AppState>, auth: AuthedOverlayClien
             json_response(StatusCode::OK, payload)
         }
         Err(response) => response,
+    }
+}
+
+/// `404 job_not_found`: unknown job, or a job of another guild.
+fn job_not_found() -> Response {
+    super::error(StatusCode::NOT_FOUND, "job_not_found")
+}
+
+/// `409 media_unavailable`: the job has no media, or its media is not ready
+/// (failed, still processing, or purged from the cache).
+fn media_unavailable() -> Response {
+    super::error(StatusCode::CONFLICT, "media_unavailable")
+}
+
+/// REST error of a refused board addition: a server fault stays a plain `500
+/// internal_error`, anything else is `422` with the board's own sentence
+/// (quota), which is built by the server and never comes from an input.
+fn board_failure_error(failure: IngestionFailure) -> ApiError {
+    if failure.code == "internal_error" {
+        return ApiError::internal();
+    }
+    let error = ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, failure.code);
+    match failure.message {
+        Some(message) => error.with_owned_message(message),
+        None => error,
+    }
+}
+
+/// Handler `POST /overlay/queue/{jobId}/board`: adds the media of a job of the
+/// guild to its board (the history's « Ajouter au board »).
+pub async fn add_job_to_board(
+    State(state): State<AppState>,
+    auth: AuthedOverlayClient,
+    Path(job_id_raw): Path<String>,
+) -> Response {
+    if let Err(response) = ensure_writable(&auth) {
+        return response;
+    }
+    if let Err(response) = require(&state, &auth, Permission::AddMedia) {
+        return response;
+    }
+    let Ok(job_id) = job_id_raw.trim().parse::<PlaybackJobId>() else {
+        return job_not_found();
+    };
+    let db = match db(&state) {
+        Ok(db) => db,
+        Err(response) => return response,
+    };
+    let job = match db.playback_jobs().get(job_id).await {
+        Ok(Some(job)) if &job.guild_id == auth.guild_id() => job,
+        Ok(_) => return job_not_found(),
+        Err(db_error) => return db_failure("overlay_queue.board_job", &db_error),
+    };
+    let Some(asset_id) = job.media_asset_id else {
+        return media_unavailable();
+    };
+    let asset = match db.media_assets().get(asset_id).await {
+        Ok(Some(asset)) if asset.is_ready() => asset,
+        Ok(_) => return media_unavailable(),
+        Err(db_error) => return db_failure("overlay_queue.board_asset", &db_error),
+    };
+    // The caption of the play is never stored on the board; the item takes the
+    // source title and keeps the start offset the media was played with.
+    let completed = match complete_board_item_with_offset(
+        &state,
+        &auth,
+        db,
+        asset,
+        ItemTitle::Requested(None),
+        None,
+        job.start_offset_cs,
+        now(&state),
+    )
+    .await
+    {
+        Ok(completed) => completed,
+        Err(failure) => return board_failure_error(failure).into_response(),
+    };
+    let item_id = completed.item.id.to_canonical();
+    if completed.created {
+        state.admin_hub.broadcast_to_guild(
+            auth.guild_id(),
+            ServerMessage::BoardChanged(BoardChangedPayload {
+                change: BoardChange::Added,
+                item_id: item_id.clone(),
+            }),
+        );
+    }
+    json_response(
+        StatusCode::OK,
+        json!({"added": completed.created, "itemId": item_id}),
+    )
+}
+
+#[cfg(test)]
+mod board_failure_tests {
+    use super::*;
+
+    /// A database fault while adding to the board is the server's problem
+    /// (500), not a media the member could fix (422).
+    #[test]
+    fn a_server_fault_is_a_500_and_a_refusal_a_422() {
+        let fault = board_failure_error(IngestionFailure {
+            code: "internal_error",
+            message: None,
+        });
+        assert_eq!(fault.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(fault.code(), "internal_error");
+
+        let full = board_failure_error(IngestionFailure {
+            code: "media_ingestion_failed",
+            message: Some("la board est pleine".to_owned()),
+        });
+        assert_eq!(full.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(full.code(), "media_ingestion_failed");
+        assert_eq!(full.body()["message"], "la board est pleine");
+
+        let bare = board_failure_error(IngestionFailure {
+            code: "media_ingestion_failed",
+            message: None,
+        });
+        assert_eq!(bare.status(), StatusCode::UNPROCESSABLE_ENTITY);
     }
 }

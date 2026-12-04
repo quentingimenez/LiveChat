@@ -306,7 +306,7 @@ globale au serveur, comme le legacy. Une base absente renvoie `Unavailable` →
 Le board média (`POST /overlay/media-board/items` et
 les envois `/overlay/media-board/uploads`) utilise la **même** `MediaService`
 (AUD-V2-S-003) : cache `READY`/`source_hash`, sémaphore, budget cache,
-`record_failure` et nettoyage `discard_partial_files` sont partagés. Ces deux
+échec (`fail`) et nettoyage `discard_partial_files` sont partagés. Ces deux
 routes sont désormais **asynchrones** : elles valident la requête, enregistrent
 l'ingestion, répondent `202 {ingestionId}` puis laissent une tâche `tokio::spawn`
 détachée de la connexion HTTP exécuter le pipeline et l'insertion board. La fin
@@ -375,12 +375,37 @@ pas la passe).
 1. Cache hit : asset `READY`, non expiré, fichier présent sur disque
    (`tokio::fs::try_exists`) → expiration repoussée à `max(expiration, now+TTL)`
    puis retour immédiat (pas de réseau, pas de pipeline) sauf `forceRefresh=true`.
+   Un direct n'a pas de fichier : il n'est jamais un cache hit, son lien est
+   sondé à chaque ingestion.
 2. Cache miss : `begin_processing` crée ou réarme la ligne par `source_hash`
-   (`PROCESSING`, expiration TTL cache) avant le téléchargement.
-3. Succès : budget cache vérifié, puis `mark_ready` persiste kind/MIME/durée/
-   dimensions/orientation/chemin/taille et pousse `expires_at` à `now+TTL`.
-4. Échec : `mark_failed` écrit `"[CODE] message"` (tronqué à 500 caractères,
-   format legacy `[DOWNLOAD_FAILED] …`) et fixe `expires_at = now + 1 h`.
+   (`PROCESSING`, expiration TTL cache) avant le téléchargement. Exception : une
+   ligne encore lisible (`READY`, non expirée, fichier présent, donc un
+   `forceRefresh`) reste `READY` et continue d'être servie pendant la conversion ;
+   elle est touchée comme un cache hit (`find_reusable`), pour être évincée en
+   dernier et ne pas expirer pendant la conversion.
+3. Succès : la conversion est écrite sous un nom à part
+   (`unpublished-<seq>-<hash>.<ext>`), sous le verrou du média converti, que la
+   `StagedMedia` garde jusqu'à la fin. Quand la ligne porte une autre empreinte
+   (lien court non suivi), son verrou est pris aussi (`StagedMedia::lock_row`) :
+   deux verrous se prennent toujours dans l'ordre de leurs empreintes, pour que
+   deux ingestions ne s'attendent jamais l'une l'autre. Le budget cache est
+   vérifié, un seul à la fois (le fichier remplacé n'y compte pas ; un média
+   dont le verrou est tenu n'est jamais évincé), puis le fichier prend son nom
+   publié (`<hash>.<ext>`, remplacement atomique), `mark_ready` persiste
+   kind/MIME/durée/dimensions/orientation/chemin/taille et pousse `expires_at` à
+   `now+TTL`, et les autres variantes de la source sont supprimées. Une ligne
+   supprimée pendant la conversion (purge d'un admin) est recréée : aucun
+   fichier publié ne reste sans ligne.
+4. Échec : rien n'est publié et le fichier à part est supprimé. Seule une
+   écriture en base qui échoue après la publication laisse le nouveau fichier
+   publié : la ligne garde alors ses anciennes métadonnées jusqu'à la
+   prochaine ingestion du média. Une ligne `PROCESSING` passe `FAILED`
+   (`mark_failed` écrit `"[CODE] message"`, tronqué à 500 caractères, format
+   legacy `[DOWNLOAD_FAILED] …`, et fixe `expires_at = now + 1 h`) et perd ses
+   fichiers. Une ligne restée `READY` par un `forceRefresh` ne change pas :
+   l'ancien média reste servi dans toutes les guildes. `mark_failed` ne touche
+   qu'une ligne encore `PROCESSING` : une autre ingestion qui l'a rendue lisible
+   entre-temps n'est pas défaite.
 
 **SQL direct** : `lc-db` n'expose que `update_status(id, status, error)`, alors
 que le passage en `READY` doit écrire l'ensemble des métadonnées ; de même
@@ -597,6 +622,7 @@ correctif d'auteur live (`http::ingest` : 42 tests). Suite complète
 | `media::jobs` | 5 | durées par défaut/guilde/explicite, image, offset riche |
 | `media::display_duration` | 12 | cartes tweet et commentaire TikTok, durée persistée, plafonds, défaut de guilde |
 | `media::service` | 4 | cache hit sans réseau, échec pipeline → FAILED, source absente, nettoyage fichier après échec `forceRefresh` |
+| `tests/forced_refresh.rs` | 12 | `forceRefresh` d'un envoi ou d'un lien : l'ancien média reste servi après un échec de conversion ou de budget ou un direct terminé, et il est touché au départ ; remplacement en place réussi (envoi, lien, lien devenu direct), fichier remplacé hors budget ; première ingestion en échec → FAILED sans fichier |
 | `media::html` | 4 | sanitizer tweet allowlist : tags/attrs autorisés, blocs actifs supprimés, `href`/`src` http(s), texte conservé |
 | `media::confinement` | 2 | racine créée/canonicalisée idempotente, chemins vides/fichiers refusés |
 | `media::purge` | 3 | FAILED/PROCESSING périmés supprimés (fichier inclus), assets épinglés board conservés et READY expiré évincé, transit/orphelins supprimés seulement après la grâce |
@@ -640,11 +666,12 @@ Vérifications de la lane (task-49) : `cargo fmt -p lc-media -p lc-server -- --c
   board. Cohérent avec une configuration d'environnement immuable, mais rend les
   tests de routes dépendants de la première configuration vue ; les tests média
   contournent le global via `MediaService::new`. Réinitialisation = redémarrage.
-- **`forceRefresh`** : le téléchargement est refait et les variantes partielles
-  sont supprimées en cas d'échec (`discard_partial_files`) ; les anciens fichiers
-  d'un asset étaient déjà nettoyés par le pipeline avant publication atomique.
-  L'invalidation de cache est donc effective, mais aucune purge opportuniste des
-  autres assets n'est déclenchée dans la foulée (worker de purge séparé).
+- **`forceRefresh`** : le téléchargement est refait pendant que l'ancien média
+  reste servi ; le nouveau ne le remplace qu'une fois converti et accepté par le
+  budget cache (voir « Cycle des assets »). Un échec laisse l'ancien en place ;
+  seule une ligne qui n'était pas lisible passe `FAILED` et perd ses fichiers
+  (`discard_partial_files`). Aucune purge opportuniste des autres assets n'est
+  déclenchée dans la foulée (worker de purge séparé).
 - **Dette — SQL direct** : `assets.rs`/`quotas.rs` utilisent `db.pool()` pour le
   passage complet en `READY`, l'éviction et le total du board, faute de méthodes
   dans les repositories `lc-db`. À promouvoir en méthodes de repository

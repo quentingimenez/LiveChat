@@ -3,8 +3,9 @@
 //! Le service reproduit `mediaIngestion.ts` : hit de cache par `source_hash`,
 //! passage de l'asset en `PROCESSING`, exécution du pipeline (résolution,
 //! téléchargement, probe, transcodage), vérification du budget du cache puis
-//! persistance `READY`. Toute erreur du pipeline marque l'asset `FAILED` avec le
-//! code legacy (`[CODE] message`) pour que l'overlay admin puisse l'afficher.
+//! persistance `READY`. Une erreur du pipeline marque l'asset `FAILED` avec le
+//! code legacy (`[CODE] message`) pour que l'overlay admin puisse l'afficher,
+//! sauf s'il est encore lisible (rafraîchissement forcé) : il reste alors servi.
 //!
 //! Le service ne dépend pas du hub WebSocket : la lecture est déclenchée par un
 //! hook injecté (voir [`crate::media::hook`], contrat Phase 4b).
@@ -21,7 +22,9 @@ use lc_media::config::MediaConfig;
 use lc_media::edit::{project_clip_onto_render, EditRecipe};
 use lc_media::error::{MediaError, MediaErrorCode};
 use lc_media::finalize;
-use lc_media::ingest::{hash_local_file, IngestedMedia, MediaPipeline, RenderedEdit};
+use lc_media::ingest::{
+    hash_local_file, lock_source_hash, IngestedMedia, MediaPipeline, RenderedEdit, StagedMedia,
+};
 use lc_media::live::{live_page, probe_live, LiveProbe};
 use lc_media::source::MediaSource;
 use lc_media::transcode::{self, AUDIO_MIME, VIDEO_MIME};
@@ -162,15 +165,14 @@ impl MediaService {
             }
         }
 
-        let asset = assets::begin_processing(&self.db, &source, now, ttl).await?;
+        let asset_id = self.ingestion_row(&source, now, ttl).await?;
 
         let pipeline_started = std::time::Instant::now();
-        let ingested = match self.pipeline.ingest_url(raw).await {
-            Ok(ingested) => ingested,
+        let staged = match self.pipeline.stage_url(raw).await {
+            Ok(staged) => staged,
             // A video link that turns out to be a running live (YouTube).
             Err(error) if error.code() == MediaErrorCode::LiveStream => {
-                self.discard_partial_files(&source.source_hash);
-                return self.ingest_live(&source, Some(asset.id)).await;
+                return self.ingest_live(&source, Some(asset_id)).await;
             }
             Err(error) => {
                 tracing::warn!(
@@ -181,36 +183,15 @@ impl MediaService {
                     total_ms = elapsed_ms(started),
                     "ingestion : téléchargement ou normalisation en échec"
                 );
-                self.record_failure(asset.id, &error, now).await;
-                self.discard_partial_files(&source.source_hash);
+                self.fail(asset_id, &source.source_hash, &error, now).await;
                 return Err(MediaServiceError::Media(error));
             }
         };
         let pipeline_ms = elapsed_ms(pipeline_started);
 
-        let ready = ReadyAsset::from_ingested(&ingested);
-
-        // Vérifie le budget AVANT de persister le fichier normalisé en base,
-        // comme le legacy (en cas d'échec, l'asset reste FAILED). L'asset écarté
-        // du budget est celui de la ligne écrite, pas l'empreinte résolue par le
-        // pipeline : les deux peuvent différer (lien court non suivi).
-        if let Err(error) = quotas::enforce_cache_budget(
-            &self.db,
-            &self.storage,
-            &self.config,
-            ready.size_bytes_u64(),
-            Some(asset.source_hash.as_str()),
-        )
-        .await
-        {
-            if let Some(media_error) = error.media_error() {
-                self.record_failure(asset.id, media_error, now).await;
-            }
-            self.discard_partial_files(&source.source_hash);
-            return Err(error);
-        }
-
-        let ready_asset = assets::mark_ready(&self.db, asset.id, &ready, now, ttl).await?;
+        // The row is the one written for the link, not the hash the pipeline
+        // resolved: the two can differ (a short link not followed).
+        let (ready_asset, ingested) = self.settle(asset_id, &source, staged, now, ttl).await?;
         self.attach_cover(&ready_asset, &ingested).await;
         // The cover never delays the media: the platform's thumbnail or a
         // frame of the video is made on its own task once the media is ready.
@@ -404,8 +385,10 @@ impl MediaService {
     ///
     /// Nothing is downloaded. A live that is not running is refused with
     /// [`MediaErrorCode::LiveOffline`]: no new asset is written, and the row
-    /// `pending` started for it (a video link found to be live) is marked
-    /// failed. The probe is kept for the relay that follows.
+    /// `pending` of a video link found to be live fails like any other
+    /// ingestion of it (see [`Self::fail`]). A running live replaces the
+    /// files of that row: a live has none. The probe is kept for the relay
+    /// that follows.
     async fn ingest_live(
         &self,
         source: &MediaSource,
@@ -418,13 +401,13 @@ impl MediaService {
                 let error =
                     MediaError::new(MediaErrorCode::LiveOffline, "ce direct n'est pas en cours");
                 if let Some(asset_id) = pending {
-                    self.record_failure(asset_id, &error, now).await;
+                    self.fail(asset_id, &source.source_hash, &error, now).await;
                 }
                 return Err(MediaServiceError::Media(error));
             }
             Err(error) => {
                 if let Some(asset_id) = pending {
-                    self.record_failure(asset_id, &error, now).await;
+                    self.fail(asset_id, &source.source_hash, &error, now).await;
                 }
                 return Err(MediaServiceError::Media(error));
             }
@@ -444,7 +427,13 @@ impl MediaService {
             width: stream.width.map(i64::from),
             height: stream.height.map(i64::from),
         };
-        let asset = assets::mark_live(&self.db, asset_id, &details, now, ttl).await?;
+        let asset = {
+            let _source_lock = lock_source_hash(&source.source_hash).await;
+            let asset = assets::mark_live(&self.db, asset_id, &details, now, ttl).await?;
+            // A live keeps no file: those of the media it replaces go.
+            self.discard_partial_files(&source.source_hash);
+            asset
+        };
         tracing::info!(
             asset = %asset.id,
             source = %asset.source_url,
@@ -707,11 +696,11 @@ impl MediaService {
             }
         }
 
-        let asset = assets::begin_processing(&self.db, &source, now, ttl).await?;
+        let asset_id = self.ingestion_row(&source, now, ttl).await?;
 
-        let pipeline_result = if edited {
+        let staged = if edited {
             self.pipeline
-                .ingest_edited_file_with_hash(
+                .stage_edited_file_with_hash(
                     path,
                     original_filename,
                     content_type_hint,
@@ -720,7 +709,7 @@ impl MediaService {
                 .await
         } else {
             self.pipeline
-                .ingest_local_file_with_hash(
+                .stage_local_file_with_hash(
                     path,
                     original_filename,
                     content_type_hint,
@@ -728,38 +717,101 @@ impl MediaService {
                 )
                 .await
         };
-        let ingested = match pipeline_result {
-            Ok(ingested) => ingested,
+        let staged = match staged {
+            Ok(staged) => staged,
             Err(error) => {
-                self.record_failure(asset.id, &error, now).await;
-                self.discard_partial_files(&source.source_hash);
+                self.fail(asset_id, &source.source_hash, &error, now).await;
                 return Err(MediaServiceError::Media(error));
             }
         };
 
-        let ready = ReadyAsset::from_ingested(&ingested);
-        if let Err(error) = quotas::enforce_cache_budget(
-            &self.db,
-            &self.storage,
-            &self.config,
-            ready.size_bytes_u64(),
-            Some(ready.source_hash.as_str()),
-        )
-        .await
-        {
-            if let Some(media_error) = error.media_error() {
-                self.record_failure(asset.id, media_error, now).await;
-            }
-            self.discard_partial_files(&source.source_hash);
-            return Err(error);
-        }
-
-        let ready_asset = assets::mark_ready(&self.db, asset.id, &ready, now, ttl).await?;
+        let (ready_asset, ingested) = self.settle(asset_id, &source, staged, now, ttl).await?;
         self.attach_cover(&ready_asset, &ingested).await;
         // A video upload gets a frame of itself as its card picture: its first
         // frame is often black.
         spawn_cover_fetch(&self.thumbnail_context(), &ready_asset, None, None);
         Ok(ready_asset)
+    }
+
+    /// The row of an ingestion that reuses nothing.
+    ///
+    /// A playable row (`READY`, file present, see [`assets::find_reusable`])
+    /// is never set back to `PROCESSING`: a forced refresh leaves it playing
+    /// until the new media replaces it, and its failure leaves it as it is
+    /// (see [`Self::fail`]). It is touched like a cache hit, so the cache
+    /// evicts it last and it does not expire meanwhile. Any other row
+    /// (re)starts `PROCESSING`.
+    async fn ingestion_row(
+        &self,
+        source: &MediaSource,
+        now: time::UtcDateTime,
+        ttl: time::Duration,
+    ) -> MediaServiceResult<lc_domain::MediaAssetId> {
+        if let Some(playable) =
+            assets::find_reusable(&self.db, &self.config, &source.source_hash, now).await?
+        {
+            return Ok(playable.id);
+        }
+        let asset = assets::begin_processing(&self.db, source, now, ttl).await?;
+        Ok(asset.id)
+    }
+
+    /// Puts a conversion in the cache, for the row of `source`: the budget
+    /// first, then the files take their published names and the row points at
+    /// them, then the variants they replace go. Refused, nothing is published,
+    /// and the row fails like any ingestion of it (see [`Self::fail`]).
+    ///
+    /// The staged media holds the lock of the media it converted; the row may
+    /// bear another hash (a short link not followed), whose lock is taken too
+    /// (see [`StagedMedia::lock_row`]: one order, no two ingestions waiting
+    /// for each other). A purge, an eviction or another ingestion of the same
+    /// media never sees half of it.
+    async fn settle(
+        &self,
+        asset_id: lc_domain::MediaAssetId,
+        source: &MediaSource,
+        mut staged: StagedMedia,
+        now: time::UtcDateTime,
+        ttl: time::Duration,
+    ) -> MediaServiceResult<(MediaAsset, IngestedMedia)> {
+        let row_hash = source.source_hash.as_str();
+        let _row_lock = staged.lock_row(row_hash).await;
+        // Vérifie le budget AVANT de publier le fichier normalisé, comme le
+        // legacy.
+        if let Err(error) = quotas::enforce_cache_budget(
+            &self.db,
+            &self.storage,
+            &self.config,
+            staged.size_bytes(),
+            Some(row_hash),
+        )
+        .await
+        {
+            if let Some(media_error) = error.media_error() {
+                self.fail_locked(asset_id, row_hash, media_error, now).await;
+            }
+            return Err(error);
+        }
+        // The row may have gone while the media was converted (an admin
+        // deleted it): the media gets a new one, never files no row points at.
+        let asset_id = if self.db.media_assets().get(asset_id).await?.is_some() {
+            asset_id
+        } else {
+            assets::begin_processing(&self.db, source, now, ttl)
+                .await?
+                .id
+        };
+        let ingested = match staged.publish() {
+            Ok(ingested) => ingested,
+            Err(error) => {
+                self.fail_locked(asset_id, row_hash, &error, now).await;
+                return Err(MediaServiceError::Media(error));
+            }
+        };
+        let ready = ReadyAsset::from_ingested(&ingested);
+        let asset = assets::mark_ready(&self.db, asset_id, &ready, now, ttl).await?;
+        ingested.remove_replaced_variants();
+        Ok((asset, ingested))
     }
 
     /// Records the embedded cover of an audio file. Best effort: without it
@@ -777,29 +829,56 @@ impl MediaService {
         }
     }
 
-    /// Marque l'asset en échec et journalise si même l'écriture échoue.
-    async fn record_failure(
+    /// Ends a failed ingestion of the row of `row_hash`.
+    ///
+    /// A row still `PROCESSING` becomes `FAILED` and loses its files. A
+    /// playable row stays as it is: the row a forced refresh left playing, or
+    /// one another ingestion made playable meanwhile. The cards that show it,
+    /// in every guild, keep playing its media.
+    async fn fail(
         &self,
-        asset_id: lc_domain::ids::MediaAssetId,
+        asset_id: lc_domain::MediaAssetId,
+        row_hash: &str,
         error: &MediaError,
         now: time::UtcDateTime,
     ) {
-        if let Err(failure) = assets::mark_failed(&self.db, asset_id, error, now).await {
-            tracing::warn!(
-                asset_id = %asset_id.to_canonical(),
-                error = %failure,
-                "impossible de marquer l'asset média en échec"
-            );
+        let _source_lock = lock_source_hash(row_hash).await;
+        self.fail_locked(asset_id, row_hash, error, now).await;
+    }
+
+    /// [`Self::fail`], for a caller that holds the lock of the source.
+    async fn fail_locked(
+        &self,
+        asset_id: lc_domain::MediaAssetId,
+        row_hash: &str,
+        error: &MediaError,
+        now: time::UtcDateTime,
+    ) {
+        match assets::mark_failed(&self.db, asset_id, error, now).await {
+            Ok(true) => self.discard_partial_files(row_hash),
+            Ok(false) => {
+                tracing::warn!(
+                    asset_id = %asset_id.to_canonical(),
+                    error = %error,
+                    "ingestion en échec : le média déjà prêt reste servi"
+                );
+            }
+            Err(failure) => {
+                tracing::warn!(
+                    asset_id = %asset_id.to_canonical(),
+                    error = %failure,
+                    "impossible de marquer l'asset média en échec"
+                );
+            }
         }
     }
 
     /// Supprime les fichiers de stockage d'une source dont l'ingestion a échoué.
     ///
-    /// AUD-A2-007 : avec `forceRefresh`, les variantes précédentes sont
-    /// remplacées ; en cas d'échec du pipeline, le fichier partiel (ou l'ancien
-    /// fichier devenu orphelin) ne doit pas survivre à une ligne `FAILED`, sinon
-    /// le disque se remplit sans référence en base. Best-effort : un échec de
-    /// nettoyage est journalisé mais ne masque jamais l'erreur d'ingestion.
+    /// AUD-A2-007 : le fichier partiel, ou l'ancien fichier devenu orphelin, ne
+    /// doit pas survivre à une ligne `FAILED`, sinon le disque se remplit sans
+    /// référence en base. Best-effort : un échec de nettoyage est journalisé
+    /// mais ne masque jamais l'erreur d'ingestion.
     fn discard_partial_files(&self, source_hash: &str) {
         match self.storage.remove_variants(source_hash) {
             Ok(0) => {}
@@ -1282,6 +1361,7 @@ mod tests {
             error.media_error().is_some(),
             "erreur média attendue : {error:?}"
         );
+        // The refresh failed: the media it was meant to replace still plays.
         let stored = fixture
             .db
             .media_assets()
@@ -1290,7 +1370,193 @@ mod tests {
             .expect("lecture")
             .expect("asset existant");
         assert_eq!(stored.id, asset.id);
-        assert_eq!(stored.status, MediaStatus::Failed);
+        assert_eq!(stored.status, MediaStatus::Ready);
+    }
+
+    /// A row deleted while its media was converted (an admin purge) gets a
+    /// new one: published files never stay without a row pointing at them.
+    #[tokio::test]
+    async fn settle_gives_a_new_row_to_a_media_whose_row_is_gone() {
+        let fixture = fixture().await;
+        let service = MediaService::new(
+            fixture.config.clone(),
+            fixture.db.clone(),
+            Arc::new(SystemClock),
+        )
+        .expect("service");
+        let digest = "b".repeat(64);
+        let input = fixture._dir.path().join("vanished.png");
+        std::fs::write(&input, crate::media::progressive_tests::TINY_PNG).expect("image");
+        let source = MediaSource::from_upload("vanished.png", &digest);
+        let staged = service
+            .pipeline
+            .stage_local_file_with_hash(&input, "vanished.png", Some("image/png"), &digest)
+            .await
+            .expect("conversion");
+        let gone = MediaAssetId::new_v4();
+
+        let (asset, _ingested) = service
+            .settle(
+                gone,
+                &source,
+                staged,
+                UtcDateTime::now(),
+                assets::cache_ttl(&fixture.config),
+            )
+            .await
+            .expect("a new row");
+
+        assert_ne!(asset.id, gone);
+        assert_eq!(asset.status, MediaStatus::Ready);
+        let row = fixture
+            .db
+            .media_assets()
+            .get_by_source_hash(&source.source_hash)
+            .await
+            .expect("lecture")
+            .expect("ligne recréée");
+        assert_eq!(row.id, asset.id);
+        assert_eq!(row.status, MediaStatus::Ready);
+        assert_eq!(
+            std::fs::read(&row.storage_path).ok().as_deref(),
+            Some(crate::media::progressive_tests::TINY_PNG)
+        );
+    }
+
+    /// What a test waits before it says that a future is stuck on a lock.
+    const LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
+
+    /// The row of a short link that was not followed bears another hash than
+    /// the media: `settle` writes it under its lock too, so a purge or
+    /// another ingestion of that row never crosses the swap.
+    #[tokio::test]
+    async fn settle_waits_for_the_lock_of_a_row_of_another_hash() {
+        let fixture = fixture().await;
+        let service = MediaService::new(
+            fixture.config.clone(),
+            fixture.db.clone(),
+            Arc::new(SystemClock),
+        )
+        .expect("service");
+        let digest = "c".repeat(64);
+        let input = fixture._dir.path().join("crossed.png");
+        std::fs::write(&input, crate::media::progressive_tests::TINY_PNG).expect("image");
+        let staged = service
+            .pipeline
+            .stage_local_file_with_hash(&input, "crossed.png", Some("image/png"), &digest)
+            .await
+            .expect("conversion");
+        let row_source = MediaSource::from_upload("row.png", &"d".repeat(64));
+        let now = UtcDateTime::now();
+        let ttl = assets::cache_ttl(&fixture.config);
+        let row = assets::begin_processing(&fixture.db, &row_source, now, ttl)
+            .await
+            .expect("ligne");
+        let busy = lock_source_hash(&row_source.source_hash).await;
+
+        let settled = {
+            let settling = service.settle(row.id, &row_source, staged, now, ttl);
+            tokio::pin!(settling);
+            let waits = tokio::time::timeout(LOCK_WAIT, &mut settling)
+                .await
+                .is_err();
+            assert!(waits, "the row is written under its own lock");
+            assert_eq!(status_of(&fixture, row.id).await, MediaStatus::Processing);
+            drop(busy);
+            settling.await
+        };
+
+        let (asset, _ingested) = settled.expect("settled");
+        assert_eq!(asset.id, row.id);
+        assert_eq!(asset.status, MediaStatus::Ready);
+    }
+
+    /// A failure is recorded under the lock of its source: it never removes
+    /// the files another ingestion of the same media is publishing.
+    #[tokio::test]
+    async fn a_failure_waits_for_the_lock_of_its_source() {
+        let fixture = fixture().await;
+        let service = MediaService::new(
+            fixture.config.clone(),
+            fixture.db.clone(),
+            Arc::new(SystemClock),
+        )
+        .expect("service");
+        let source = MediaSource::from_upload("late.png", &"e".repeat(64));
+        let now = UtcDateTime::now();
+        let ttl = assets::cache_ttl(&fixture.config);
+        let row = assets::begin_processing(&fixture.db, &source, now, ttl)
+            .await
+            .expect("ligne");
+        let error = MediaError::new(MediaErrorCode::DownloadFailed, "trop tard");
+        let busy = lock_source_hash(&source.source_hash).await;
+
+        {
+            let failing = service.fail(row.id, &source.source_hash, &error, now);
+            tokio::pin!(failing);
+            let waits = tokio::time::timeout(LOCK_WAIT, &mut failing).await.is_err();
+            assert!(waits, "the failure is recorded under the lock");
+            assert_eq!(status_of(&fixture, row.id).await, MediaStatus::Processing);
+            drop(busy);
+            failing.await;
+        }
+
+        assert_eq!(status_of(&fixture, row.id).await, MediaStatus::Failed);
+    }
+
+    /// A live takes the place of its row under the lock of its source, like
+    /// any other ingestion of it.
+    #[tokio::test]
+    async fn a_live_waits_for_the_lock_of_its_source() {
+        let mut fixture = fixture().await;
+        fixture.config.tools.ytdlp = fake_ytdlp("fake-ytdlp-probe-online");
+        let service = MediaService::new(
+            fixture.config.clone(),
+            fixture.db.clone(),
+            Arc::new(SystemClock),
+        )
+        .expect("service");
+        let hash = source_hash("https://www.twitch.tv/lockedchannel");
+        let busy = lock_source_hash(&hash).await;
+
+        let ingestion = tokio::spawn(async move {
+            service
+                .ingest(Some("https://www.twitch.tv/lockedchannel"), None, false)
+                .await
+        });
+        // The row of the live is written just before its lock is asked for.
+        let assets = fixture.db.media_assets();
+        let row = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                if let Some(row) = assets.get_by_source_hash(&hash).await.expect("lecture") {
+                    break row;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the row of the live");
+        tokio::time::sleep(LOCK_WAIT).await;
+        assert_eq!(status_of(&fixture, row.id).await, MediaStatus::Processing);
+        assert!(!ingestion.is_finished());
+        drop(busy);
+
+        let asset = ingestion.await.expect("task").expect("direct en cours");
+        assert_eq!(asset.id, row.id);
+        assert_eq!(asset.kind, MediaKind::Live);
+        assert_eq!(asset.status, MediaStatus::Ready);
+    }
+
+    /// Status of a row, read again from the database.
+    async fn status_of(fixture: &Fixture, asset_id: MediaAssetId) -> MediaStatus {
+        fixture
+            .db
+            .media_assets()
+            .get(asset_id)
+            .await
+            .expect("lecture")
+            .expect("ligne")
+            .status
     }
 
     /// Hors lien court, l'identité écrite est celle de `MediaSource` : la

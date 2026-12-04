@@ -93,7 +93,8 @@ pub use crate::guard::{
     MAX_REDIRECTS,
 };
 pub use crate::ingest::{
-    ingest_url, lock_source_hash, IngestLimiter, IngestedMedia, MediaPipeline, RenderedEdit,
+    ingest_url, lock_source_hash, try_lock_source_hash, IngestLimiter, IngestedMedia,
+    MediaPipeline, RenderedEdit, StagedMedia,
 };
 pub use crate::probe::{parse_probe_json, probe, probe_args, ProbeInfo};
 pub use crate::resolve::{resolve_media, ResolvedMedia, TweetCard};

@@ -790,6 +790,7 @@ fn finalize_with_min_size(
     if kind == MediaKind::Video {
         let has_video = probed.map(|probed| probed.has_video).unwrap_or(true);
         if !has_video {
+            let _removed = fs::remove_file(output);
             return Err(MediaError::new(
                 MediaErrorCode::InvalidMedia,
                 "le fichier normalisé ne contient pas de flux vidéo",
@@ -2253,6 +2254,30 @@ mod tests {
             "video/mp4",
             &path,
             Some(&probed_video()),
+            Some(1080),
+            Some(500),
+        )
+        .unwrap_err();
+        assert!(error.is(MediaErrorCode::InvalidMedia));
+        assert!(!path.exists());
+    }
+
+    /// A refused output leaves nothing behind: it is not published yet, and
+    /// nothing else removes it before the orphan purge.
+    #[test]
+    fn finalize_removes_a_video_without_a_picture() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let path = directory.path().join("sound-only.mp4");
+        std::fs::write(&path, vec![0_u8; 4096]).unwrap();
+        let sound_only = ProbeInfo {
+            has_video: false,
+            ..probed_video()
+        };
+        let error = finalize(
+            MediaKind::Video,
+            "video/mp4",
+            &path,
+            Some(&sound_only),
             Some(1080),
             Some(500),
         )

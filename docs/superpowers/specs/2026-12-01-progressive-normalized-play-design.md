@@ -134,7 +134,12 @@ For each progressive ingestion:
    within the configured limits, else re-encoded (section 4.5); audio `volume` + limiter + AAC.
    Video and audio-with-video sources produce a **fragmented MP4**
    (`empty_moov+default_base_moof`, 0.5 s fragments); audio-only sources produce MP3, which
-   already plays progressively.
+   already plays progressively. Its header waits for the first fragment (`delay_moov`), to tell
+   with an edit list when each track starts: the output keeps the dates of its source from zero,
+   so a picture or a sound that starts late stays late. Without it, ffmpeg glues the first sample
+   of each track to zero: a browser then plays a late sound at once, seconds early, and the
+   finalization at the exact level, which takes the sound from the source again, shifts it by
+   tens of milliseconds (the delay of the B-frames, or of the start of an AAC sound).
 6. **Serve** the growing output through the existing progressive route (ranges, `read_at` waiting
    for bytes), and dispatch the play (job or board item) as soon as the first fragment exists.
 7. **Finish** in the background: when the gain was exact, the output is remuxed into the final
@@ -237,14 +242,20 @@ first of these ways that works:
      picture, because it cannot go back in what it already read;
    - a fragmented MP4 is entered at the last keyframe at or before the position: ffmpeg is fed its
      header (without the index), then the bytes from that keyframe. Its dates are kept
-     (`-copyts`), counted from the start that `ffprobe` gives. A file is not cut when its fragments
-     give absolute offsets or no date, when its header holds samples, or when a picture comes
-     without its sound. With a sound in its own file, that file must start at zero (30 ms at most).
+     (`-copyts`), counted from the start that `ffprobe` gives. They are read as ffmpeg reads
+     them: moved by the edit list of their track (the last one with a whole edit, with as many
+     edits as its length holds, in the clock of the file read before the track; only version 1
+     of a header box has 64-bit dates). A file is not cut when its fragments give absolute
+     offsets or no date, when its header holds samples, or when a picture comes without its
+     sound; nor when ffmpeg would refuse its edit list (an edit shorter than zero, a shift beyond
+     64 bits), read it with a clock it puts in place of a missing or broken one, or read an edit
+     list or a clock of the file where they are not looked for (ffmpeg reads these boxes almost
+     anywhere in the header). With a sound in its own file, that file must start at zero (30 ms at most).
 2. **Enter the first output**, for a video: it is a fragmented MP4 that the server writes, so it is
    entered in the same way. Its sound is already at the right level and is copied. The window only
    waits for an output that copies the video: one that encodes it is too slow to wait for.
-   Every keyframe starts a fragment of the output (`frag_keyframe`). Not when the first picture of
-   the source comes more than 100 ms after its start.
+   Every keyframe starts a fragment of the output (`frag_keyframe`). The output keeps the dates of
+   its source from zero: they are its positions.
 3. **Decode the source from its start**, as before: audio in a format that cannot be entered, a
    video whose first output does not cover the position in time, or a window of the two other ways
    that ended without a fragment.

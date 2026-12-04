@@ -338,6 +338,9 @@ mod tests {
 
     use std::io::{Read, Seek, SeekFrom};
 
+    use crate::fragmented::VideoTreatment;
+    use crate::sync_check;
+
     /// Arguments of a test ffmpeg run.
     fn arguments(items: &[&str]) -> Vec<String> {
         items.iter().map(|item| (*item).to_string()).collect()
@@ -560,5 +563,44 @@ mod tests {
             (measured - target).abs() <= 0.5,
             "final loudness {measured:.2} LUFS is not within 0.5 LU of the target {target:.2}"
         );
+    }
+
+    /// The picture of a finalized file is the one of the output. Its sound is the
+    /// one of the output too, or comes again from the source at the exact level:
+    /// in both cases it stays in time with the picture, even when it starts late.
+    #[tokio::test]
+    #[ignore = "nécessite ffmpeg/ffprobe installés"]
+    async fn a_finalized_file_keeps_its_sound_in_time_with_its_picture() {
+        let config = MediaConfig::default();
+        let directory = tempfile::tempdir().expect("tempdir");
+        for sound_late in [0.0, 1.0] {
+            let source = directory.path().join(format!("source-{sound_late}.mp4"));
+            sync_check::make_signal_source(&config, &source, 0.0, sound_late).await;
+            let treatments = [VideoTreatment::Copy, sync_check::software_encode()];
+            for (index, video) in treatments.into_iter().enumerate() {
+                let path = |kind: &str| {
+                    let name = format!("{sound_late}-{index}-{kind}.mp4");
+                    directory.path().join(name)
+                };
+                let output = path("output");
+                sync_check::write_output(&config, &source, &output, video.clone()).await;
+                let exact = path("exact");
+                finalize_exact(&config, &output, &exact)
+                    .await
+                    .expect("exact finalization");
+                let estimated = path("estimated");
+                finalize_estimated(&config, &output, &source, None, true, &estimated)
+                    .await
+                    .expect("estimated finalization");
+                for (kind, file) in [("exact", &exact), ("estimated", &estimated)] {
+                    let lag = sync_check::picture_lag(&config, file).await;
+                    assert!(
+                        lag.abs() <= 0.02,
+                        "{kind} file of {video:?}, sound {sound_late} s late: \
+                         the picture comes {lag} s after the sound"
+                    );
+                }
+            }
+        }
     }
 }

@@ -550,7 +550,6 @@ fn probe_video() -> ProbeInfo {
         has_audio: true,
         cover: None,
         start_sec: Some(0.0),
-        video_start_sec: Some(0.0),
     }
 }
 
@@ -1518,17 +1517,16 @@ async fn a_window_that_fails_to_enter_starts_again_from_the_start() {
 /// The dates of a cut are the ones of the file it comes from.
 #[tokio::test]
 async fn a_cut_counts_from_the_start_of_the_source() {
-    for (start_sec, video_start_sec, index, start_us) in [
-        (Some(1.0), Some(1.0), 1, 1_000_000),
+    for (start_sec, keyframes, index, start_us) in [
+        (Some(1.0), [1, 11, 21], 1, 1_000_000),
         // The sound starts before the picture, 3 s here: the keyframe at 10 s is
         // at 13 s.
-        (Some(-3.0), Some(0.0), 0, -3_000_000),
+        (Some(-3.0), [0, 10, 20], 0, -3_000_000),
     ] {
         let dir = TempDir::new().expect("temp dir");
         let mut probe = probe_video();
         probe.start_sec = start_sec;
-        probe.video_start_sec = video_start_sec;
-        let processes = Arc::new(FakeProcesses::new(probe).with_main(mp4_output(&[0, 10, 20])));
+        let processes = Arc::new(FakeProcesses::new(probe).with_main(mp4_output(&keyframes)));
         let source = open_growing(&processes, single_plan(), &dir).await;
         let _window = source.window(1_234).await.expect("window");
         let expected = FragmentCut {
@@ -1542,26 +1540,33 @@ async fn a_cut_counts_from_the_start_of_the_source() {
     }
 }
 
-/// Without its dates, a source is not entered, and neither is its output.
+/// Without its start, a source is not entered. Its output still is: its dates
+/// are its own.
 #[tokio::test]
-async fn a_source_without_its_dates_is_not_entered() {
-    for (start_sec, video_start_sec) in [(None, Some(0.0)), (Some(0.0), None)] {
-        for (main, output) in [
-            (mp4_output(&[0, 10, 20]), b"no MP4".to_vec()),
-            (b"main-bytes of no MP4".to_vec(), mp4_output(&[0, 10, 20])),
-        ] {
-            let dir = TempDir::new().expect("temp dir");
-            let mut probe = probe_video();
-            probe.start_sec = start_sec;
-            probe.video_start_sec = video_start_sec;
-            let processes = FakeProcesses::new(probe)
-                .with_main(main)
-                .with_output(output);
-            let processes = Arc::new(processes);
-            let source = open_growing(&processes, single_plan(), &dir).await;
-            let _window = source.window(1_234).await.expect("window");
-            assert_eq!(processes.jobs()[1].inputs, InputsKind::SingleStdin);
-        }
+async fn a_source_without_its_start_is_not_entered() {
+    for (main, output, inputs) in [
+        (
+            mp4_output(&[0, 10, 20]),
+            // Long enough to be seen at once as no MP4: the output is searched.
+            b"fragment of no MP4".to_vec(),
+            InputsKind::SingleStdin,
+        ),
+        (
+            b"main-bytes of no MP4".to_vec(),
+            mp4_output(&[0, 10, 20]),
+            InputsKind::Normalized,
+        ),
+    ] {
+        let dir = TempDir::new().expect("temp dir");
+        let mut probe = probe_video();
+        probe.start_sec = None;
+        let processes = FakeProcesses::new(probe)
+            .with_main(main)
+            .with_output(output);
+        let processes = Arc::new(processes);
+        let source = open_growing(&processes, single_plan(), &dir).await;
+        let _window = source.window(1_234).await.expect("window");
+        assert_eq!(processes.jobs()[1].inputs, inputs);
     }
 }
 
@@ -1589,28 +1594,20 @@ async fn a_sound_that_starts_apart_is_not_played_with_a_cut() {
     }
 }
 
-/// The first output starts its picture and its sound together: one that starts
-/// them apart is not entered.
+/// The output keeps the dates of its source, from zero: its dates are its
+/// positions, whatever its source starts with.
 #[tokio::test]
-async fn an_output_whose_picture_comes_late_is_not_entered() {
-    for (video_start_sec, entered) in [
-        (0.1, Some(-100_000)),
-        (0.101, None),
-        (-0.1, Some(100_000)),
-        (-0.101, None),
-    ] {
+async fn an_output_is_entered_at_its_own_dates() {
+    for start_sec in [Some(0.0), Some(-3.0), Some(0.5), None] {
         let dir = TempDir::new().expect("temp dir");
         let mut probe = probe_video();
-        probe.video_start_sec = Some(video_start_sec);
+        probe.start_sec = start_sec;
         let processes = FakeProcesses::new(probe).with_output(mp4_output(&[0, 10, 20]));
         let processes = Arc::new(processes);
         let source = open_growing(&processes, single_plan(), &dir).await;
         let _window = source.window(1_234).await.expect("window");
-        let cut = processes.jobs()[1]
-            .cut
-            .as_ref()
-            .map(|(_, cut)| cut.start_us);
-        assert_eq!(cut, entered, "{video_start_sec}");
+        let cut = processes.jobs()[1].cut.as_ref().map(|(_, cut)| *cut);
+        assert_eq!(cut, Some(mp4_cut(1)), "{start_sec:?}");
     }
 }
 

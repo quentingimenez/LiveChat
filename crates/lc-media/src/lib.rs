@@ -54,6 +54,8 @@ pub mod progressive_head;
 pub mod resolve;
 pub mod source;
 pub mod storage;
+#[cfg(test)]
+mod sync_check;
 pub mod thumbnail;
 pub mod tiktok_comment;
 pub mod title;

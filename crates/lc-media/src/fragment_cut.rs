@@ -58,31 +58,31 @@ pub enum CutState {
 pub struct CutSearch {
     /// Position searched, microseconds from the start of the file.
     target_us: i128,
-    /// How long after this start the first picture comes, microseconds.
-    late_us: i64,
+    /// Date where the file starts, microseconds.
+    start_us: i64,
     /// Offset of the next box to read.
     position: u64,
     /// Number of boxes read.
     boxes: u32,
     header: Option<Header>,
-    /// When the file starts, microseconds.
-    start_us: Option<i128>,
     /// Offset of the last fragment that starts with a keyframe.
     keyframe: Option<u64>,
 }
 
 impl CutSearch {
-    /// Searches the entry for `target_cs`, centiseconds from the start of a file
-    /// whose first picture comes `late_us` microseconds after this start.
+    /// Searches the entry for `target_cs`, centiseconds from `start_us`, the
+    /// date in microseconds where the file starts.
+    ///
+    /// The dates are read as ffmpeg reads them: moved by the edit list of their
+    /// track.
     #[must_use]
-    pub fn new(target_cs: u64, late_us: i64) -> Self {
+    pub fn new(target_cs: u64, start_us: i64) -> Self {
         Self {
             target_us: i128::from(target_cs) * 10_000,
-            late_us,
+            start_us,
             position: 0,
             boxes: 0,
             header: None,
-            start_us: None,
             keyframe: None,
         }
     }
@@ -158,14 +158,7 @@ impl CutSearch {
             Some(track) => Some(first_sample(moof, track)?),
             None => None,
         };
-        if let Some(video) = &video {
-            let start = video.time_us - i128::from(self.late_us);
-            self.start_us.get_or_insert(start);
-        }
-        let Some(start_us) = self.start_us else {
-            return Ok(false);
-        };
-        let past = |sample: &Sample| sample.time_us - start_us > self.target_us;
+        let past = |sample: &Sample| sample.time_us - i128::from(self.start_us) > self.target_us;
         if video.iter().chain(audio.iter().flatten()).any(past) {
             return Ok(true);
         }
@@ -183,7 +176,7 @@ impl CutSearch {
             Some(FragmentCut {
                 header_len: self.header.as_ref()?.end,
                 offset: self.keyframe?,
-                start_us: self.start_us?.try_into().ok()?,
+                start_us: self.start_us,
             })
         };
         cut().map_or(CutState::Unusable, CutState::Found)
@@ -207,6 +200,8 @@ struct Track {
     timescale: u32,
     /// Flags of the samples that state none.
     default_flags: u32,
+    /// Ticks taken off the dates of its samples, as its edit list tells.
+    shift: i128,
 }
 
 /// First sample of a track in a fragment.
@@ -233,9 +228,23 @@ fn read_content(input: &mut (impl Read + Seek), found: &Mp4Box) -> Result<Vec<u8
 
 /// Reads a `moov` box; `None` without a video that can be entered.
 fn read_header(moov: &[u8], end: u64) -> Option<Header> {
+    // ffmpeg reads the clock of the file wherever it is.
+    let clocks = children(moov).filter(|(kind, _)| kind == b"mvhd").count();
+    if !only_where_read(moov, *b"mvhd", clocks) {
+        return None;
+    }
     let mut video = None;
     let mut audio = None;
-    for (_, trak) in children(moov).filter(|(kind, _)| kind == b"trak") {
+    // As in ffmpeg, a track counts in the clock of the file read before it.
+    let mut file_timescale = None;
+    for (kind, content) in children(moov) {
+        if &kind == b"mvhd" {
+            file_timescale = after_dates(content);
+        }
+        if &kind != b"trak" {
+            continue;
+        }
+        let trak = content;
         let Some(media) = child(trak, *b"mdia") else {
             continue;
         };
@@ -249,7 +258,7 @@ fn read_header(moov: &[u8], end: u64) -> Option<Header> {
             _ => continue,
         };
         if played.is_none() {
-            *played = Some(read_track(moov, trak, media)?);
+            *played = Some(read_track(moov, trak, media, file_timescale)?);
         }
     }
     Some(Header {
@@ -269,23 +278,115 @@ fn has_samples(media: &[u8]) -> bool {
         .any(|(_, sizes)| u32_at(sizes, 8) != Some(0))
 }
 
-fn read_track(moov: &[u8], trak: &[u8], media: &[u8]) -> Option<Track> {
+/// A track in the clock `file_timescale` of its file, if it has one.
+fn read_track(
+    moov: &[u8],
+    trak: &[u8],
+    media: &[u8],
+    file_timescale: Option<u32>,
+) -> Option<Track> {
     let id = after_dates(child(trak, *b"tkhd")?)?;
-    let timescale = after_dates(child(media, *b"mdhd")?)?;
+    let timescale = clock(after_dates(child(media, *b"mdhd")?)?)?;
     let default_flags = children(child(moov, *b"mvex")?)
         .filter(|(kind, _)| kind == b"trex")
         .find(|(_, defaults)| u32_at(defaults, 4) == Some(id))
         .and_then(|(_, defaults)| u32_at(defaults, 20))?;
-    (timescale > 0).then_some(Track {
+    Some(Track {
         id,
         timescale,
         default_flags,
+        shift: edit_shift(trak, timescale, file_timescale)?,
     })
 }
 
-/// Value that follows the creation and modification dates of a header box.
+/// Ticks that ffmpeg takes off the dates of a track: where its media starts,
+/// less an empty edit that comes first. As in ffmpeg, the other edits do not
+/// move the dates, and the last list of the track with a whole edit counts.
+///
+/// `None` for a list that ffmpeg refuses or that is not looked for where it is,
+/// or one that needs the clock of the file when none was read before the track.
+fn edit_shift(trak: &[u8], timescale: u32, file_timescale: Option<u32>) -> Option<i128> {
+    let lists: Vec<&[u8]> = children(trak)
+        .filter(|(kind, _)| kind == b"edts")
+        .flat_map(|(_, edits)| children(edits))
+        .filter(|(kind, _)| kind == b"elst")
+        .map(|(_, list)| list)
+        .collect();
+    // ffmpeg reads a list anywhere in the track, and refuses an edit that
+    // lasts less than zero in any of them.
+    if !only_where_read(trak, *b"elst", lists.len())
+        || lists
+            .iter()
+            .copied()
+            .flat_map(edits)
+            .any(|(duration, _)| duration < 0)
+    {
+        return None;
+    }
+    let Some(list) = lists.iter().rfind(|list| edits(list).next().is_some()) else {
+        return Some(0);
+    };
+    let mut empty = 0;
+    let mut start = 0;
+    let mut first_media = 0;
+    for (index, (duration, time)) in edits(list).take(2).enumerate() {
+        if index == 0 && time == -1 {
+            empty = duration;
+            first_media = 1;
+        } else if index == first_media {
+            // Any other time below zero is not read.
+            start = time.max(0);
+        }
+    }
+    if empty == 0 && start == 0 {
+        return Some(0);
+    }
+    // The empty edit counts in the clock of the file, rounded to the nearest
+    // tick of the track. ffmpeg cannot date a track beyond 64 bits of ticks.
+    let file_timescale = i128::from(clock(file_timescale?)?);
+    let ticks = (empty * i128::from(timescale) + file_timescale / 2) / file_timescale;
+    Some(start - i128::from(i64::try_from(ticks).ok()?))
+}
+
+/// The `(duration, media time)` edits of a list, as ffmpeg reads them: as many
+/// as its length holds, whatever its count says, signed except a duration on
+/// 32 bits.
+fn edits(list: &[u8]) -> impl Iterator<Item = (i128, i128)> + '_ {
+    let wide = list.first() == Some(&1);
+    let size = if wide { 20 } else { 12 };
+    let edits = list.get(8..).unwrap_or_default();
+    edits.chunks_exact(size).filter_map(move |edit| {
+        Some(if wide {
+            (
+                u64_at(edit, 0)?.cast_signed().into(),
+                u64_at(edit, 8)?.cast_signed().into(),
+            )
+        } else {
+            (
+                u32_at(edit, 0)?.into(),
+                u32_at(edit, 4)?.cast_signed().into(),
+            )
+        })
+    })
+}
+
+/// Whether `kind` shows up in `content` only as the `read` boxes that are
+/// looked for: ffmpeg reads such a box anywhere.
+fn only_where_read(content: &[u8], kind: [u8; 4], read: usize) -> bool {
+    content.windows(4).filter(|bytes| *bytes == kind).count() == read
+}
+
+/// A clock that ffmpeg reads as it is: ticks per second above zero, on 31 bits.
+fn clock(ticks: u32) -> Option<u32> {
+    (1..=i32::MAX.cast_unsigned())
+        .contains(&ticks)
+        .then_some(ticks)
+}
+
+/// Value that follows the creation and modification dates of a header box: on
+/// 64 bits in its version 1 only, as ffmpeg reads them.
 fn after_dates(header: &[u8]) -> Option<u32> {
-    let dates = if *header.first()? == 0 { 8 } else { 16 };
+    let dates = if *header.first()? == 1 { 16 } else { 8 };
     u32_at(header, 4 + dates)
 }
 
@@ -338,7 +439,7 @@ fn read_sample(traf: &[u8], header: &[u8], run: &[u8], track: &Track) -> Option<
     // Signed in both versions of the box, as ffmpeg reads it.
     let shown_after = fields.take(0x800)?.unwrap_or(0).cast_signed();
     let flags = first_flags.or(own_flags).unwrap_or(default_flags);
-    let ticks = i128::from(decoded) + i128::from(shown_after);
+    let ticks = i128::from(decoded) + i128::from(shown_after) - track.shift;
     Some(Sample {
         // Always rounded down: two dates stay as far apart as they are.
         time_us: (ticks * 1_000_000).div_euclid(i128::from(track.timescale)),
@@ -404,6 +505,11 @@ fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_be_bytes(value.try_into().ok()?))
 }
 
+fn u64_at(bytes: &[u8], at: usize) -> Option<u64> {
+    let value = bytes.get(at..at.checked_add(8)?)?;
+    Some(u64::from_be_bytes(value.try_into().ok()?))
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
@@ -430,6 +536,11 @@ mod tests {
     }
 
     fn trak(id: u32, handler: [u8; 4], timescale: u32) -> Vec<u8> {
+        edited_trak(id, handler, timescale, &[])
+    }
+
+    /// A track with its `edts` box.
+    fn edited_trak(id: u32, handler: [u8; 4], timescale: u32, edits: &[u8]) -> Vec<u8> {
         let media = [
             boxed(*b"mdhd", &words(&[0, 0, 0, timescale, 0, 0])),
             boxed(
@@ -442,10 +553,45 @@ mod tests {
             *b"trak",
             &[
                 boxed(*b"tkhd", &words(&[0, 0, 0, id, 0])),
+                edits.to_vec(),
                 boxed(*b"mdia", &media),
             ]
             .concat(),
         )
+    }
+
+    /// `edts` box listing `(duration, media time)` edits, in 64 bits when `wide`.
+    fn edit_list(wide: bool, entries: &[(u64, i64)]) -> Vec<u8> {
+        let version = if wide { 0x0100_0000 } else { 0 };
+        let mut list = words(&[version, u32::try_from(entries.len()).unwrap()]);
+        for (duration, time) in entries {
+            if wide {
+                list.extend(duration.to_be_bytes());
+                list.extend(time.to_be_bytes());
+            } else {
+                let time = i32::try_from(*time).unwrap().cast_unsigned();
+                list.extend(words(&[u32::try_from(*duration).unwrap(), time]));
+            }
+            // Played at normal speed.
+            list.extend(words(&[0x0001_0000]));
+        }
+        boxed(*b"edts", &boxed(*b"elst", &list))
+    }
+
+    /// [`header`] with a clock of `ticks` per second for the file, and an edit
+    /// list on each track.
+    fn edited_header(ticks: u32, video: &[u8], audio: &[u8]) -> Vec<u8> {
+        let moov = [
+            boxed(
+                *b"mvhd",
+                &words(&[&[0, 0, 0, ticks][..], &[0; 21]].concat()),
+            ),
+            edited_trak(AUDIO, *b"soun", 48_000, audio),
+            edited_trak(VIDEO, *b"vide", TIMESCALE, video),
+            boxed(*b"mvex", &[trex(AUDIO, KEY), trex(VIDEO, DELTA)].concat()),
+        ]
+        .concat();
+        [boxed(*b"ftyp", b"isom\0\0\x02\0"), boxed(*b"moov", &moov)].concat()
     }
 
     fn trex(id: u32, flags: u32) -> Vec<u8> {
@@ -615,34 +761,235 @@ mod tests {
         assert_eq!(search(&bytes, 100, false), found(first));
     }
 
-    /// A video with B-frames does not start at zero: a position counts from its
-    /// first picture, as in ffmpeg.
+    /// ffmpeg moves the dates of a track by its edit list: a video with B-frames
+    /// shows its first picture at zero, a sound may start late.
     #[test]
-    fn a_position_counts_from_the_first_picture() {
-        let late = |seconds: u32, flags| {
+    fn the_dates_are_read_after_the_edit_lists() {
+        // Each picture is shown 0.125 s after it is decoded.
+        let shown_late = |seconds: u32, flags| {
             let video = traf(VIDEO, u64::from(seconds * TIMESCALE), flags, TIMESCALE / 8);
             [moof(&[video, sound(seconds)]), boxed(*b"mdat", &[1])].concat()
         };
-        let mut bytes = [header(), late(0, KEY)].concat();
-        let offset = bytes.len() as u64;
-        bytes.extend([late(2, KEY), late(9, DELTA)].concat());
-        let found = |offset| {
+        let body = [shown_late(0, KEY), shown_late(2, KEY), shown_late(9, DELTA)];
+        let pictures = edit_list(false, &[(9_000, i64::from(TIMESCALE / 8))]);
+        let found = |head: &[u8], index: usize| {
+            let before: usize = body[..index].iter().map(Vec::len).sum();
             CutState::Found(FragmentCut {
-                header_len: header().len() as u64,
-                offset,
-                start_us: 125_000,
+                header_len: head.len() as u64,
+                offset: (head.len() + before) as u64,
+                start_us: 0,
             })
         };
-        assert_eq!(search(&bytes, 199, false), found(header().len() as u64));
-        assert_eq!(search(&bytes, 200, false), found(offset));
-        assert_eq!(search(&bytes, 899, false), found(offset));
+        let head = edited_header(1_000, &pictures, &[]);
+        let bytes = [head.clone(), body.concat()].concat();
+        assert_eq!(search(&bytes, 199, false), found(&head, 0));
+        assert_eq!(search(&bytes, 200, false), found(&head, 1));
+        assert_eq!(search(&bytes, 899, false), found(&head, 1));
         assert_eq!(search(&bytes, 900, false), CutState::Waiting);
+        // Without its list, the keyframe at 2 s is shown at 2.125 s.
+        let bytes = [header(), body.concat()].concat();
+        assert_eq!(search(&bytes, 200, false), found(&header(), 0));
+        // The sound starts 1.5 s late: the fragment at 2 s ends at 3.5 s.
+        let sound = edit_list(true, &[(1_500, -1), (9_000, 0)]);
+        let head = edited_header(1_000, &pictures, &sound);
+        let bytes = [head.clone(), body.concat()].concat();
+        assert_eq!(search(&bytes, 349, false), found(&head, 0));
+        assert_eq!(search(&bytes, 350, false), found(&head, 1));
     }
 
-    /// A date too far for ffmpeg comes from a broken file.
+    /// A list whose dates need a clock that ffmpeg does not read as it is.
     #[test]
-    fn a_start_out_of_reach_is_unusable() {
-        let far = |time: u64| {
+    fn a_track_whose_edit_list_cannot_be_read_is_unusable() {
+        let pictures = edit_list(false, &[(9_000, i64::from(TIMESCALE / 8))]);
+        let (_, offsets) = file(20, 4);
+        let body = file(20, 4).0[offsets[0] as usize..].to_vec();
+        let entry = |head: Vec<u8>| search(&[head, body.clone()].concat(), 300, false);
+        let mvhd = |ticks| {
+            boxed(
+                *b"mvhd",
+                &words(&[&[0, 0, 0, ticks][..], &[0; 21]].concat()),
+            )
+        };
+        let moov = |boxes: &[Vec<u8>]| {
+            let mut moov = boxes.concat();
+            moov.extend(boxed(
+                *b"mvex",
+                &[trex(AUDIO, KEY), trex(VIDEO, DELTA)].concat(),
+            ));
+            [boxed(*b"ftyp", b"isom\0\0\x02\0"), boxed(*b"moov", &moov)].concat()
+        };
+        let sound = || edited_trak(AUDIO, *b"soun", 48_000, &[]);
+        // A clock of the file on 31 bits is read; ffmpeg replaces any other.
+        let largest = i32::MAX.cast_unsigned();
+        assert!(matches!(
+            entry(edited_header(largest, &pictures, &[])),
+            CutState::Found(_)
+        ));
+        for ticks in [0, largest + 1] {
+            assert_eq!(
+                entry(edited_header(ticks, &pictures, &[])),
+                CutState::Unusable
+            );
+        }
+        // The clock of the file comes after the track: ffmpeg does not move it.
+        let video = edited_trak(VIDEO, *b"vide", TIMESCALE, &pictures);
+        let late_clock = moov(&[sound(), video, mvhd(1_000)]);
+        assert_eq!(entry(late_clock), CutState::Unusable);
+        // The same for the clock of the track.
+        for ticks in [0, largest + 1] {
+            let video = edited_trak(VIDEO, *b"vide", ticks, &[]);
+            assert_eq!(
+                entry(moov(&[mvhd(1_000), sound(), video])),
+                CutState::Unusable
+            );
+        }
+        // ffmpeg reads a list anywhere in the track, and the clock of the file
+        // anywhere before it: elsewhere than where they are looked for, they
+        // make the file unusable.
+        let inside = |boxes: &[Vec<u8>]| edited_trak(VIDEO, *b"vide", TIMESCALE, &boxes.concat());
+        let video = inside(std::slice::from_ref(&pictures));
+        let read = entry(moov(&[mvhd(1_000), sound(), video.clone()]));
+        assert!(matches!(read, CutState::Found(_)), "{read:?}");
+        for video in [
+            inside(&[boxed(*b"elst", &pictures[16..])]),
+            inside(&[boxed(*b"udta", &pictures)]),
+            inside(&[mvhd(2_000), pictures.clone()]),
+        ] {
+            assert_eq!(
+                entry(moov(&[mvhd(1_000), sound(), video])),
+                CutState::Unusable
+            );
+        }
+        let nested = boxed(*b"udta", &mvhd(2_000));
+        assert_eq!(
+            entry(moov(&[mvhd(1_000), nested, sound(), video])),
+            CutState::Unusable
+        );
+    }
+
+    /// What each list takes off the dates, in ticks of a track of 15 360 per
+    /// second, in a file of 1 000 per second.
+    #[test]
+    fn an_edit_list_shifts_the_dates_as_ffmpeg_does() {
+        let shift = |list: Vec<u8>, file| edit_shift(&list, TIMESCALE, file);
+        let clock = Some(1_000);
+        for wide in [false, true] {
+            let list = |entries: &[(u64, i64)]| edit_list(wide, entries);
+            // The media starts after its first ticks: B-frames, or the priming
+            // of a sound.
+            assert_eq!(shift(list(&[(9_000, 1_920)]), clock), Some(1_920));
+            // An empty edit comes first: 1.5 s in the clock of the file.
+            let late = (1_500, -1);
+            assert_eq!(shift(list(&[late, (9_000, 0)]), clock), Some(-23_040));
+            assert_eq!(
+                shift(list(&[late, (9_000, 1_920)]), clock),
+                Some(1_920 - 23_040)
+            );
+            assert_eq!(shift(list(&[late]), clock), Some(-23_040));
+            // Only the first edit with media counts.
+            let first = list(&[(9_000, 1_920), (9_000, 99)]);
+            assert_eq!(shift(first, clock), Some(1_920));
+            let after = list(&[late, late, (9_000, 99)]);
+            assert_eq!(shift(after, clock), Some(-23_040));
+            // A media time below zero is not a start.
+            assert_eq!(shift(list(&[(9_000, -2)]), clock), Some(0));
+            // Rounded to the nearest tick of the track: 1/7 s is 2 194.3 ticks,
+            // 2/7 s is 4 388.6.
+            assert_eq!(shift(list(&[(1, -1)]), Some(7)), Some(-2_194));
+            assert_eq!(shift(list(&[(2, -1)]), Some(7)), Some(-4_389));
+            // Without a clock of the file that ffmpeg reads as it is, only a
+            // list that moves nothing is read.
+            for file in [None, Some(0), Some(0x8000_0000)] {
+                assert_eq!(shift(list(&[(9_000, 1_920)]), file), None);
+                assert_eq!(shift(list(&[(1_500, -1)]), file), None);
+                assert_eq!(shift(list(&[(9_000, 0)]), file), Some(0));
+                assert_eq!(shift(list(&[]), file), Some(0));
+            }
+            let largest = Some(i32::MAX.cast_unsigned());
+            assert_eq!(shift(list(&[(1, -1)]), largest), Some(0));
+            // The length of the list tells how many edits it holds, whatever
+            // its count says.
+            let mut counted = list(&[late, (9_000, 1_920)]);
+            for count in [0, 1, 9] {
+                counted[23] = count;
+                assert_eq!(shift(counted.clone(), clock), Some(1_920 - 23_040));
+            }
+            // An edit cut short is not read.
+            let mut edits = counted[16..].to_vec();
+            edits.truncate(edits.len() - 4);
+            let cut = boxed(*b"edts", &boxed(*b"elst", &edits));
+            assert_eq!(shift(cut, clock), Some(-23_040));
+            // The last list of the track counts.
+            let elst = |entries: &[(u64, i64)]| list(entries)[8..].to_vec();
+            let lists = [elst(&[(9_000, 99)]), elst(&[(9_000, 1_920)])].concat();
+            assert_eq!(shift(boxed(*b"edts", &lists), clock), Some(1_920));
+            let boxes = [list(&[(9_000, 99)]), list(&[(9_000, 1_920)])].concat();
+            assert_eq!(shift(boxes, clock), Some(1_920));
+            // Unless it has no whole edit: the one before it stays.
+            let whole = list(&[(9_000, 0)])[16..].to_vec();
+            let short = whole.len() - 1;
+            for last in [&whole[..0], &whole[..4], &whole[..8], &whole[..short]] {
+                let lists = [elst(&[late, (9_000, 0)]), boxed(*b"elst", last)].concat();
+                assert_eq!(shift(boxed(*b"edts", &lists), clock), Some(-23_040));
+                let alone = boxed(*b"edts", &boxed(*b"elst", last));
+                assert_eq!(shift(alone, clock), Some(0));
+            }
+        }
+        // ffmpeg refuses an edit that lasts less than zero, on 64 bits, wherever
+        // it is in the track: as a third edit, or in a list replaced later.
+        let wide = |entries: &[(u64, i64)]| edit_list(true, entries);
+        let read = |list: Vec<u8>| edit_shift(&list, TIMESCALE, clock);
+        let below = 1 << 63;
+        assert_eq!(read(wide(&[(below, -1)])), None);
+        assert_eq!(read(wide(&[(1_500, -1), (9_000, 0), (u64::MAX, 0)])), None);
+        let lists = [&wide(&[(below, 0)])[8..], &wide(&[(9_000, 1_920)])[8..]].concat();
+        assert_eq!(read(boxed(*b"edts", &lists)), None);
+        // From zero to the largest, it is read.
+        let largest = below - 1;
+        assert_eq!(read(wide(&[(0, 1_920)])), Some(1_920));
+        assert_eq!(read(wide(&[(largest, 1_920)])), Some(1_920));
+        // Beyond 64 bits of ticks, ffmpeg cannot date the track.
+        let rescaled = |file| edit_shift(&wide(&[(largest, -1)]), TIMESCALE, Some(file));
+        assert_eq!(rescaled(TIMESCALE), Some(-i128::from(i64::MAX)));
+        assert_eq!(rescaled(TIMESCALE - 1), None);
+        // Half a tick is one: 0.5 is 1, 1.5 is 2.
+        let half = |duration| edit_shift(&wide(&[(duration, -1)]), TIMESCALE, Some(2 * TIMESCALE));
+        assert_eq!(half(1), Some(-1));
+        assert_eq!(half(3), Some(-2));
+        // No list, or a box without one.
+        assert_eq!(edit_shift(b"", TIMESCALE, None), Some(0));
+        assert_eq!(edit_shift(&boxed(*b"edts", b""), TIMESCALE, None), Some(0));
+    }
+
+    /// As in ffmpeg, only a header box of version 1 has its dates on 64 bits.
+    #[test]
+    fn a_header_box_above_version_one_is_read_as_version_zero() {
+        let pictures = edit_list(false, &[(1_500, -1), (9_000, 0)]);
+        let (bytes, offsets) = file(20, 4);
+        let body = &bytes[offsets[0] as usize..];
+        let entry = |head: &[u8]| search(&[head, body].concat(), 300, false);
+        let head = edited_header(1_000, &pictures, &[]);
+        let expected = entry(&head);
+        assert!(matches!(expected, CutState::Found(_)), "{expected:?}");
+        // The clock of the file and the number of each track.
+        let versions: Vec<usize> = head
+            .windows(4)
+            .enumerate()
+            .filter(|(_, kind)| *kind == b"mvhd" || *kind == b"tkhd")
+            .map(|(at, _)| at + 4)
+            .collect();
+        assert_eq!(versions.len(), 3);
+        let mut versioned = head;
+        for at in versions {
+            versioned[at] = 2;
+        }
+        assert_eq!(entry(&versioned), expected);
+    }
+
+    /// Dates far from zero are compared without overflow.
+    #[test]
+    fn a_date_far_from_zero_is_read_whole() {
+        let far = |time: u64, start_us| {
             let video = [
                 boxed(*b"tfhd", &words(&[0x0002_0000, VIDEO])),
                 tfdt(time),
@@ -651,19 +998,18 @@ mod tests {
             .concat();
             let video = boxed(*b"traf", &video);
             let file = [header(), moof(&[video, sound(0)])].concat();
-            search(&file, 0, true)
+            CutSearch::new(0, start_us).advance(&mut Cursor::new(&file), file.len() as u64, true)
         };
-        assert_eq!(far(u64::MAX), CutState::Unusable);
-        let hour = far(3_600 * u64::from(TIMESCALE));
-        assert!(
-            matches!(
-                hour,
-                CutState::Found(FragmentCut {
-                    start_us: 3_600_000_000,
-                    ..
-                })
-            ),
-            "{hour:?}"
+        // Past the position at once: nothing comes before it.
+        assert_eq!(far(u64::MAX, 0), CutState::Unusable);
+        // The file starts an hour after zero: the position counts from there.
+        assert_eq!(
+            far(3_600 * u64::from(TIMESCALE), 3_600_000_000),
+            CutState::Found(FragmentCut {
+                header_len: header().len() as u64,
+                offset: header().len() as u64,
+                start_us: 3_600_000_000,
+            })
         );
     }
 
@@ -828,12 +1174,12 @@ mod tests {
         assert_eq!(search(&undated, 300, false), CutState::Unusable);
     }
 
-    /// The sound may start before the first picture.
+    /// The file may start before its first picture, or after its date zero.
     #[test]
     fn a_position_counts_from_the_start_of_the_file() {
         let (bytes, offsets) = file(20, 4);
-        let at = |target_cs, late_us| {
-            let mut search = CutSearch::new(target_cs, late_us);
+        let at = |target_cs, start_us| {
+            let mut search = CutSearch::new(target_cs, start_us);
             search.advance(&mut Cursor::new(&bytes), bytes.len() as u64, false)
         };
         let found = |index: usize, start_us| {
@@ -843,13 +1189,12 @@ mod tests {
                 start_us,
             })
         };
-        // The first picture comes 1.5 s after the start: the keyframe at 4 s is
-        // at 5.5 s.
-        assert_eq!(at(550, 1_500_000), found(8, -1_500_000));
-        assert_eq!(at(549, 1_500_000), found(4, -1_500_000));
-        assert_eq!(at(350, -500_000), found(8, 500_000));
-        assert_eq!(at(349, -500_000), found(4, 500_000));
-        assert_eq!(at(149, 1_500_000), CutState::Unusable);
+        // The file starts 1.5 s before zero: the keyframe at 4 s is at 5.5 s.
+        assert_eq!(at(550, -1_500_000), found(8, -1_500_000));
+        assert_eq!(at(549, -1_500_000), found(4, -1_500_000));
+        assert_eq!(at(350, 500_000), found(8, 500_000));
+        assert_eq!(at(349, 500_000), found(4, 500_000));
+        assert_eq!(at(149, -1_500_000), CutState::Unusable);
     }
 
     /// Its first pictures are not in a fragment.
@@ -1144,5 +1489,287 @@ mod tests {
         let offset = bytes.len() as u64;
         bytes.extend([filled, fragment(9.0, KEY)].concat());
         assert_eq!(search(&bytes, 300, false), found(offset));
+    }
+
+    /// A file written by ffmpeg, as a source or an output can be.
+    async fn make_real_file(
+        config: &crate::config::MediaConfig,
+        path: &std::path::Path,
+        picture_late: f64,
+        sound_late: Option<f64>,
+        movflags: &str,
+    ) {
+        let picture =
+            format!("testsrc2=size=160x90:rate=25:duration=12,setpts=PTS+{picture_late}/TB");
+        // `-copyts` keeps the late start of each input.
+        let mut args = vec!["-hide_banner", "-loglevel", "error", "-y", "-copyts"];
+        args.extend(["-f", "lavfi", "-i", &picture]);
+        let sound = sound_late.map(|late| {
+            format!("sine=frequency=440:sample_rate=48000:duration=16,asetpts=PTS+{late}/TB")
+        });
+        if let Some(sound) = &sound {
+            args.extend(["-f", "lavfi", "-i", sound]);
+        }
+        // A keyframe every 2 s, with B-frames, in fragments of half a second.
+        args.extend([
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-pix_fmt",
+            "yuv420p",
+            "-bf",
+            "2",
+            "-g",
+            "50",
+            "-keyint_min",
+            "50",
+            "-sc_threshold",
+            "0",
+        ]);
+        if sound.is_some() {
+            args.extend(["-c:a", "aac"]);
+        }
+        let path = path.to_str().expect("utf-8 path");
+        args.extend(["-movflags", movflags, "-frag_duration", "500000", path]);
+        crate::sync_check::run(&config.tools.ffmpeg, &args).await;
+    }
+
+    /// Where ffmpeg starts the file, seconds.
+    async fn real_start(config: &crate::config::MediaConfig, path: &str) -> f64 {
+        let args = [
+            "-v",
+            "error",
+            "-show_entries",
+            "format=start_time",
+            "-of",
+            "csv=p=0",
+            path,
+        ];
+        let start = crate::sync_check::run(&config.tools.ffprobe, &args).await;
+        String::from_utf8_lossy(&start)
+            .trim()
+            .parse()
+            .expect("start of the file")
+    }
+
+    /// Date in seconds and offset of each keyframe, as ffmpeg reads them.
+    async fn real_keyframes(config: &crate::config::MediaConfig, path: &str) -> Vec<(f64, u64)> {
+        let args = [
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "packet=pts_time,pos,flags",
+            "-of",
+            "compact=p=0",
+            path,
+        ];
+        let packets = crate::sync_check::run(&config.tools.ffprobe, &args).await;
+        let field = |line: &str, name: &str| -> String {
+            line.split('|')
+                .find_map(|item| item.strip_prefix(name)?.strip_prefix('='))
+                .unwrap_or_else(|| panic!("{name} in {line}"))
+                .to_string()
+        };
+        String::from_utf8_lossy(&packets)
+            .lines()
+            .filter(|line| field(line, "flags").starts_with('K'))
+            .map(|line| {
+                let date = field(line, "pts_time").parse().expect("date");
+                (date, field(line, "pos").parse().expect("offset"))
+            })
+            .collect()
+    }
+
+    /// `bytes` with the content of the boxes on `path` changed by `change`.
+    fn rewritten(bytes: &[u8], path: &[[u8; 4]], change: &dyn Fn(&[u8]) -> Vec<u8>) -> Vec<u8> {
+        let Some((kind, rest)) = path.split_first() else {
+            return change(bytes);
+        };
+        children(bytes)
+            .flat_map(|(found, content)| {
+                let content = if found == *kind {
+                    rewritten(content, rest, change)
+                } else {
+                    content.to_vec()
+                };
+                boxed(found, &content)
+            })
+            .collect()
+    }
+
+    /// Where the header of a file ends, and where each of its fragments starts.
+    fn layout(file: &[u8]) -> (u64, Vec<u64>) {
+        let (mut header_end, mut fragments, mut at) = (0, Vec::new(), 0);
+        while let Some(size) = u32_at(file, at) {
+            assert!(size >= 8, "box of {size} bytes at {at}");
+            let end = at + size as usize;
+            match file.get(at + 4..at + 8) {
+                Some(kind) if kind == b"moov" => header_end = end as u64,
+                Some(kind) if kind == b"moof" => fragments.push(at as u64),
+                _ => {}
+            }
+            at = end;
+        }
+        (header_end, fragments)
+    }
+
+    /// A header changed as no muxer writes it, and whether it is still entered.
+    type Change = (&'static str, fn(&[u8]) -> Vec<u8>, bool);
+
+    /// Headers that ffmpeg reads all the same, in a file of one track.
+    const CHANGES: [Change; 7] = [
+        ("as-written", <[u8]>::to_vec, true),
+        (
+            "empty-list-after",
+            |file| {
+                let after = |edts: &[u8]| [edts, &boxed(*b"elst", &[0; 8])].concat();
+                rewritten(file, &[*b"moov", *b"trak", *b"edts"], &after)
+            },
+            true,
+        ),
+        (
+            "list-cut-short-after",
+            |file| {
+                let after = |edts: &[u8]| [edts, &boxed(*b"elst", &[0; 4])].concat();
+                rewritten(file, &[*b"moov", *b"trak", *b"edts"], &after)
+            },
+            true,
+        ),
+        (
+            "mvhd-version-2",
+            |file| {
+                let version = |mvhd: &[u8]| [&[2][..], &mvhd[1..]].concat();
+                rewritten(file, &[*b"moov", *b"mvhd"], &version)
+            },
+            true,
+        ),
+        (
+            "tkhd-version-2",
+            |file| {
+                let version = |tkhd: &[u8]| [&[2][..], &tkhd[1..]].concat();
+                rewritten(file, &[*b"moov", *b"trak", *b"tkhd"], &version)
+            },
+            true,
+        ),
+        // ffmpeg reads these lists; they are not looked for there.
+        (
+            "list-in-the-track",
+            |file| {
+                let unboxed = |trak: &[u8]| -> Vec<u8> {
+                    children(trak)
+                        .flat_map(|(kind, content)| match &kind {
+                            b"edts" => content.to_vec(),
+                            _ => boxed(kind, content),
+                        })
+                        .collect()
+                };
+                rewritten(file, &[*b"moov", *b"trak"], &unboxed)
+            },
+            false,
+        ),
+        (
+            "list-in-the-media",
+            |file| {
+                let moved = |trak: &[u8]| -> Vec<u8> {
+                    let edts = boxed(*b"edts", child(trak, *b"edts").expect("edts"));
+                    children(trak)
+                        .flat_map(|(kind, content)| match &kind {
+                            b"edts" => Vec::new(),
+                            b"mdia" => boxed(kind, &[&edts, content].concat()),
+                            _ => boxed(kind, content),
+                        })
+                        .collect()
+                };
+                rewritten(file, &[*b"moov", *b"trak"], &moved)
+            },
+            false,
+        ),
+    ];
+
+    /// Files as ffmpeg writes them: the entry is the fragment of the last
+    /// keyframe that ffmpeg itself dates at or before the position, counted from
+    /// where the file starts. The positions are 10 ms before a keyframe and 30 ms
+    /// after it: less than the 80 ms of B-frames taken off by an edit list.
+    /// Without sound, the file of the late picture starts 4 s after zero, with
+    /// an empty edit: no sound stops the search. Its header is also changed in
+    /// ways that ffmpeg reads all the same.
+    #[tokio::test]
+    #[ignore = "nécessite ffmpeg/ffprobe installés"]
+    async fn a_real_file_is_entered_at_the_keyframe_that_ffmpeg_dates() {
+        let config = crate::config::MediaConfig::default();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let edited = "dash+frag_keyframe+empty_moov+delay_moov+default_base_moof";
+        // Without edit list, the first picture is moved to zero.
+        let plain = "dash+frag_keyframe+empty_moov+default_base_moof";
+        for (name, picture_late, sound_late, movflags) in [
+            ("late-picture", 4.0, None, edited),
+            ("late-picture-with-sound", 4.0, Some(0.0), edited),
+            ("late-sound", 0.0, Some(1.0), edited),
+            ("without-edit-list", 0.0, None, plain),
+            ("without-edit-list-with-sound", 0.0, Some(0.0), plain),
+        ] {
+            let path = dir.path().join(format!("{name}.mp4"));
+            make_real_file(&config, &path, picture_late, sound_late, movflags).await;
+            let written = std::fs::read(&path).expect("read");
+            let changes = if name == "late-picture" {
+                &CHANGES[..]
+            } else {
+                &CHANGES[..1]
+            };
+            for (change, rewrite, entered) in changes {
+                let name = format!("{name}, {change}");
+                let path = dir.path().join(format!("{name}.mp4"));
+                let bytes = rewrite(&written);
+                std::fs::write(&path, &bytes).expect("write");
+                let text = path.to_str().expect("utf-8 path");
+                let start = real_start(&config, text).await;
+                if sound_late.is_none() {
+                    assert!(
+                        (start - picture_late).abs() < 0.1,
+                        "{name} starts at {start} s"
+                    );
+                }
+                let start_us = (start * 1_000_000.0).round() as i64;
+                let keyframes = real_keyframes(&config, text).await;
+                assert_eq!(keyframes.len(), 6, "{name}: {keyframes:?}");
+                let (header_len, fragments) = layout(&bytes);
+                for index in 1..keyframes.len() {
+                    let at = (keyframes[index].0 - start) * 100.0;
+                    assert!((at - at.round()).abs() < 0.01, "{name}: {keyframes:?}");
+                    let at = at.round() as u64;
+                    for (target_cs, keyframe) in [(at + 3, index), (at - 1, index - 1)] {
+                        // The first one is left out: no sound comes with it when
+                        // the sound starts late.
+                        if keyframe == 0 {
+                            continue;
+                        }
+                        let mut search = CutSearch::new(target_cs, start_us);
+                        let state =
+                            search.advance(&mut Cursor::new(&bytes), bytes.len() as u64, true);
+                        // The fragment that holds the keyframe.
+                        let at_keyframe = fragments
+                            .iter()
+                            .copied()
+                            .filter(|&offset| offset < keyframes[keyframe].1)
+                            .max();
+                        let expected = match at_keyframe {
+                            Some(offset) if *entered => CutState::Found(FragmentCut {
+                                header_len,
+                                offset,
+                                start_us,
+                            }),
+                            _ => CutState::Unusable,
+                        };
+                        assert_eq!(
+                            state, expected,
+                            "{name} at {target_cs} cs: keyframes {keyframes:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

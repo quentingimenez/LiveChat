@@ -306,6 +306,7 @@ Convention retenue et implémentée dans `apps/lc-overlay/web/bridge.js` (`COMMA
 | `getConfig` | `overlay:get-config` | `overlay_get_config` | `{}` (aucun payload) | `OverlayConfig` |
 | `rendererReady` | `overlay:renderer-ready` | `overlay_renderer_ready` | `{}` | `()` (fire-and-forget) |
 | `reportError` | `overlay:error` | `overlay_report_error` | `{ payload: OverlayErrorPayload }` | `()` |
+| `log` | — (nouveau) | `overlay_log` | `{ payload: { level: 'warn' \| 'error', code?, jobId?, message } }` | `()` (fire-and-forget) |
 | `reportPlaybackState` | `overlay:playback-state` | `overlay_report_playback_state` | `{ payload: OverlayPlaybackStatePayload }` | `()` |
 | `reportPlaybackStop` | `overlay:playback-stop` | `overlay_report_playback_stop` | `{ payload: OverlayPlaybackStopPayload }` | `()` |
 | `consumePairing` | `pairing:consume` | `pairing_consume` | `{ payload: PairingConsumeRequest }` | `PairingConsumeResponse` |
@@ -334,6 +335,15 @@ renderer déclare chaque seconde le job qu'il joue (`overlay_report_playback_sta
 l'écran du shell, le shell lui renvoie un arrêt local nommant ce job et ne relaie rien au serveur. Le
 rapport de fin d'un arrêt local n'envoie rien au serveur, sauf si le média nommé était revenu à l'écran
 entre-temps : l'écran est alors libéré et la guilde prévenue par `playback.ended {reason:"local"}`.
+
+`log` écrit une ligne dans le journal du PC (`docs/rust/lc-overlay-shell.md` §16) et n'envoie rien au serveur ;
+`reportError` écrit la même ligne puis relaie l'erreur au serveur, comme avant. Les deux commandes sont ouvertes aux
+fenêtres `overlay` et `board`. Le shell ne fait pas confiance au payload : la fenêtre est celle qui appelle, `level`
+inconnu vaut `warn`, `code` et `jobId` sont réduits à 64 caractères sans espace, `message` à 2 000 caractères, les
+secrets et les sauts de ligne sont retirés, et chaque fenêtre a un débit borné (30 lignes d'avance, puis une toutes
+les 10 s). `renderer-errors.js` y envoie les `console.error` au-delà des 20 relayés au serveur par chargement de
+page ; une erreur levée dans un écouteur (`invokeListener`) passe par `console.error` avec son événement, son job et
+sa pile ; les erreurs et blocages d'un élément média (`legacy-media-diagnostics.js`) y vont par `log`.
 
 Côté board, la pause partagée passe par `media_board_pause` (`{ payload: { guildId?, paused, remainingMs? } }`,
 réponse `MediaBoardActionResponse`), comme `media_board_stop`. Le seek partagé passe par `media_board_seek`
@@ -638,7 +648,8 @@ après les correctifs `AUD-A6-002/003/004/005/008/015` (task-43).
   fenêtre `pairing` (fichier restant à supprimer).
 - La matrice `commands::COMMAND_MATRIX` limite les commandes par label :
   overlay = handshake/télémétrie ; board = media-board, lecture config,
-  check_updates, appairage, guildes et `board_take_pending_view`. Toute autre
+  check_updates, appairage, guildes et `board_take_pending_view` ; les deux
+  ont `overlay_report_error` et `overlay_log` (journal du PC). Toute autre
   combinaison est refusée avec un message explicite (testé par
   `commands::tests::command_matrix_is_window_scoped`).
 

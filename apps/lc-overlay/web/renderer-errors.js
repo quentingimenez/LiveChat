@@ -27,6 +27,23 @@
         }
     }
 
+    // File only: what the server receives stays bounded by the caller.
+    function logError(code, message) {
+        try {
+            var bridge = window.livechatOverlay;
+            if (!bridge || typeof bridge.log !== 'function') {
+                return;
+            }
+            bridge.log({
+                level: 'error',
+                code: code,
+                message: message
+            });
+        } catch (error) {
+            // Logging must never break the renderer.
+        }
+    }
+
     function describeError(event) {
         if (!event) {
             return 'unknown error';
@@ -57,22 +74,27 @@
 
     // Les scripts legacy attrapent leurs erreurs de boot et les journalisent
     // via `console.error` (ex. « Overlay bootstrap failed: ... »). On les
-    // relaie au shell pour qu'elles soient visibles hors DevTools.
+    // relaie au shell pour qu'elles soient visibles hors DevTools : les 20
+    // premières vont au journal du PC et au serveur, les suivantes au journal
+    // seulement (le shell y borne le débit de chaque page).
     var reportedConsoleErrors = 0;
     var originalConsoleError = console.error.bind(console);
 
     console.error = function () {
+        var parts = [];
+        for (var index = 0; index < arguments.length; index += 1) {
+            try {
+                parts.push(String(arguments[index]));
+            } catch (error) {
+                parts.push('[unserializable]');
+            }
+        }
+        var message = parts.join(' ').slice(0, 1000);
         if (reportedConsoleErrors < 20) {
             reportedConsoleErrors += 1;
-            var parts = [];
-            for (var index = 0; index < arguments.length; index += 1) {
-                try {
-                    parts.push(String(arguments[index]));
-                } catch (error) {
-                    parts.push('[unserializable]');
-                }
-            }
-            sendError('renderer_console_error', parts.join(' ').slice(0, 1000));
+            sendError('renderer_console_error', message);
+        } else {
+            logError('renderer_console_error', message);
         }
         originalConsoleError.apply(null, arguments);
     };

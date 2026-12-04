@@ -100,6 +100,14 @@ impl OverlayEvent {
         }
     }
 
+    /// Job named by the payload, `-` when it names none (log lines).
+    pub fn job_id(&self) -> &str {
+        self.payload()
+            .get("jobId")
+            .and_then(Value::as_str)
+            .unwrap_or("-")
+    }
+
     fn is_same_kind(&self, other: &Self) -> bool {
         matches!(
             (self, other),
@@ -388,20 +396,33 @@ pub fn stop_overlay_now(app: &AppHandle<Wry>, reason: &str) {
 pub fn deliver_or_buffer(app: &AppHandle<Wry>, overlay_ready: bool, event: OverlayEvent) {
     let state = app.state::<AppState>();
     if !overlay_should_show(&state.config_snapshot()) {
-        tracing::debug!(
+        tracing::info!(
             event = event.name(),
+            job_id = event.job_id(),
             "événement overlay ignoré : overlay désactivé ou appareil non appairé"
         );
         return;
     }
 
     if overlay_ready {
-        if let Err(error) = emit_to_overlay(app, &event) {
-            tracing::warn!(event = event.name(), %error, "échec d'émission de l'événement overlay");
+        match emit_to_overlay(app, &event) {
+            Ok(()) => tracing::info!(
+                event = event.name(),
+                job_id = event.job_id(),
+                "événement remis à la page overlay"
+            ),
+            Err(error) => {
+                tracing::warn!(event = event.name(), %error, "échec d'émission de l'événement overlay");
+            }
         }
         return;
     }
 
+    tracing::info!(
+        event = event.name(),
+        job_id = event.job_id(),
+        "page overlay pas encore prête : événement mis en attente"
+    );
     let buffer = state.pending_events();
     buffer.enqueue(event);
     if buffer.arm_timeout() {
@@ -443,8 +464,15 @@ pub fn flush_pending(app: &AppHandle<Wry>) {
         return;
     }
     for event in pending {
-        if let Err(error) = emit_to_overlay(app, &event) {
-            tracing::warn!(event = event.name(), %error, "échec de rejeu d'un événement overlay");
+        match emit_to_overlay(app, &event) {
+            Ok(()) => tracing::info!(
+                event = event.name(),
+                job_id = event.job_id(),
+                "événement en attente remis à la page overlay"
+            ),
+            Err(error) => {
+                tracing::warn!(event = event.name(), %error, "échec de rejeu d'un événement overlay");
+            }
         }
     }
 }
@@ -467,6 +495,16 @@ mod tests {
         assert_eq!(pending[1].name(), EVENT_PLAY);
         assert_eq!(pending[1].payload(), &json!({"jobId": "b"}));
         assert!(buffer.is_empty());
+    }
+
+    #[test]
+    fn an_event_names_its_job_for_the_log() {
+        assert_eq!(
+            OverlayEvent::stop(json!({"jobId": "job-7"})).job_id(),
+            "job-7"
+        );
+        assert_eq!(OverlayEvent::play(json!({"reason": "local"})).job_id(), "-");
+        assert_eq!(OverlayEvent::pause(json!({"jobId": 7})).job_id(), "-");
     }
 
     #[test]

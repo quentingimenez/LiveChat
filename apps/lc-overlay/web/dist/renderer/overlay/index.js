@@ -39,8 +39,10 @@ window.__overlayLegacyDiagnosticsUtils = createOverlayLegacyMediaDiagnosticsUtil
     toRedactedMediaUrl: overlayLegacyUtils.toRedactedMediaUrl,
     hasTokenInMediaUrl: overlayLegacyUtils.hasTokenInMediaUrl,
     getHtmlMediaErrorLabel: overlayLegacyUtils.getHtmlMediaErrorLabel,
+    // Media errors and stalls also go to the log file of the PC.
     logWarning: (message) => {
         console.warn(message);
+        window.livechatOverlay?.log?.({ level: 'warn', code: 'media_diagnostic', message });
     }
 });
 window.__overlayLegacyMediaOffsetUtils = createOverlayLegacyMediaOffsetUtils({

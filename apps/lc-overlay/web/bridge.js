@@ -40,6 +40,7 @@
     getConfig: 'overlay_get_config',
     rendererReady: 'overlay_renderer_ready',
     reportError: 'overlay_report_error',
+    log: 'overlay_log',
     reportPlaybackState: 'overlay_report_playback_state',
     reportPlaybackStop: 'overlay_report_playback_stop',
     requestGuildPause: 'overlay_request_guild_pause',
@@ -299,11 +300,22 @@
     };
   }
 
+  // What broke and where: the stack of an `Error`, else its description.
+  function describeFailure(cause) {
+    return cause instanceof Error && typeof cause.stack === 'string' && cause.stack
+      ? cause.stack
+      : describeError(cause);
+  }
+
+  // A listener that throws must leave a trace outside the dev tools: the
+  // page's `console.error` is relayed to the shell (renderer-errors.js), which
+  // writes it to the log file. The line names the job the event was about.
   function invokeListener(callback, payload, eventName) {
     try {
       callback(payload);
     } catch (error) {
-      console.error(LOG_PREFIX + ' listener ' + eventName + ' en erreur : ' + describeError(error));
+      const jobId = payload && typeof payload.jobId === 'string' && payload.jobId ? ' jobId=' + payload.jobId : '';
+      console.error(LOG_PREFIX + ' listener ' + eventName + jobId + ' en erreur : ' + describeFailure(error));
     }
   }
 
@@ -478,6 +490,10 @@
       case COMMANDS.reportError:
         result = undefined;
         console.debug(LOG_PREFIX + ' [mock] reportError', normalizeMockErrorPayload(payload));
+        break;
+
+      case COMMANDS.log:
+        result = undefined;
         break;
 
       case COMMANDS.reportPlaybackState:
@@ -739,6 +755,12 @@
       }
 
       return sendCommand('reportError', COMMANDS.reportError, asPayloadArg(payload));
+    },
+
+    // Writes one line to the log file of this PC: { level: 'warn' | 'error',
+    // code, jobId?, message }. Nothing is sent to the server.
+    log: function (payload) {
+      return sendCommand('log', COMMANDS.log, asPayloadArg(payload));
     },
 
     reportPlaybackState: function (payload) {

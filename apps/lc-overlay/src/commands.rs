@@ -8,7 +8,7 @@
 //! `stop.request` (plus de stub `socket_unavailable`).
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use lc_protocol::{
@@ -26,6 +26,7 @@ use uuid::Uuid;
 use crate::config::{LayoutZone, MediaBindings, Membership, OverlayConfigView};
 use crate::events;
 use crate::layout_preview;
+use crate::logfile::{LogHandle, PageLevel, PageReport};
 use crate::net::api;
 use crate::net::artwork;
 use crate::net::fetch;
@@ -63,6 +64,7 @@ const COMMAND_MATRIX: &[(&str, &[&str])] = &[
             "overlay_get_config",
             "overlay_renderer_ready",
             "overlay_report_error",
+            "overlay_log",
             "overlay_report_playback_state",
             "overlay_report_playback_stop",
             "overlay_request_guild_pause",
@@ -74,6 +76,7 @@ const COMMAND_MATRIX: &[(&str, &[&str])] = &[
         &[
             "overlay_get_config",
             "overlay_report_error",
+            "overlay_log",
             "media_board_get_bindings",
             "media_board_set_bindings",
             "media_board_trigger",
@@ -891,11 +894,13 @@ pub fn overlay_renderer_ready(
     Ok(())
 }
 
-/// `overlay_report_error` — erreur remontée par le renderer, relayée au serveur.
+/// `overlay_report_error` — erreur remontée par le renderer : écrite dans le
+/// journal de ce PC (dans la limite de débit de la page), puis relayée au serveur.
 #[tauri::command]
 pub fn overlay_report_error(
     window: WebviewWindow<Wry>,
     app: AppHandle<Wry>,
+    log: State<'_, LogHandle>,
     payload: Value,
 ) -> Result<(), String> {
     ensure_allowed(&window, "overlay_report_error")?;
@@ -909,12 +914,18 @@ pub fn overlay_report_error(
         .message
         .filter(|message| !message.trim().is_empty())
         .unwrap_or_else(|| payload.to_string());
-    tracing::warn!(%code, %message, "erreur signalée par le renderer overlay");
     let state = app.state::<AppState>();
     let job_id = parsed
         .job_id
         .filter(|job_id| !job_id.trim().is_empty())
         .unwrap_or_default();
+    // Not a `tracing::warn!`: a page in an error loop would fill the log file.
+    log.page_report(
+        window.label(),
+        &PageReport::new(PageLevel::Error, Some(&code), Some(&job_id), &message),
+        Instant::now(),
+    );
+    tracing::debug!(%code, "erreur signalée par le renderer");
     let message = ClientMessage::Error(lc_protocol::ClientErrorPayload {
         job_id: job_id.clone(),
         code,
@@ -926,6 +937,23 @@ pub fn overlay_report_error(
         }
         None => tracing::debug!("erreur renderer non relayée : aucune guilde destinataire"),
     }
+    Ok(())
+}
+
+/// `overlay_log` — a page writes one line to the log file of this PC. Nothing
+/// is sent to the server; the shell bounds the length and the rate.
+#[tauri::command]
+pub fn overlay_log(
+    window: WebviewWindow<Wry>,
+    log: State<'_, LogHandle>,
+    payload: Value,
+) -> Result<(), String> {
+    ensure_allowed(&window, "overlay_log")?;
+    log.page_report(
+        window.label(),
+        &PageReport::from_payload(&payload),
+        Instant::now(),
+    );
     Ok(())
 }
 
@@ -1000,14 +1028,14 @@ pub fn overlay_report_playback_stop(
     if local && job_id.is_none() {
         // Without its job, the report cannot be matched to the screen: the
         // media now on screen must not be released for it.
-        tracing::debug!("fin de lecture ignorée : arrêt local sans job");
+        tracing::info!("fin de lecture ignorée : arrêt local sans job");
         return Ok(());
     }
     let showable = crate::windows::overlay_should_show(&state.config_snapshot());
     let decision = state.report_stop(job_id.as_deref(), showable);
     ws::publish_guilds_change(&app);
     let Some(ended_for) = decision.ended_for else {
-        tracing::debug!(
+        tracing::info!(
             job_id = ?job_id,
             "fin de lecture ignorée : plus rien à l'écran pour ce job"
         );
@@ -1016,9 +1044,18 @@ pub fn overlay_report_playback_stop(
     let Some(reason) =
         ended_reason_for_report(local, decision.display_cleared, parsed.reason.as_deref())
     else {
-        tracing::debug!("fin de lecture ignorée : arrêt local déjà signalé");
+        tracing::info!(
+            job_id = %ended_for.job_id,
+            "fin de lecture ignorée : arrêt local déjà signalé"
+        );
         return Ok(());
     };
+    tracing::info!(
+        job_id = %ended_for.job_id,
+        guild_id = %ended_for.guild_id,
+        reason = ?parsed.reason,
+        "fin de lecture signalée par la page"
+    );
     // La trame part vers la guilde qui possédait ce job, pas vers celle du
     // média qui a pris sa place entre-temps.
     send_protocol_to(
@@ -1281,6 +1318,12 @@ pub fn media_board_stop(
         targeted_stop(&target.job_id),
         "media_board_stop",
     );
+    tracing::info!(
+        guild_id = %target.guild_id,
+        job_id = %target.job_id,
+        sent,
+        "arrêt de lecture demandé depuis la board"
+    );
     if !sent {
         return Ok(action_failure(ws::undeliverable_reason_for(
             &app.state::<AppState>(),
@@ -1342,6 +1385,7 @@ pub fn media_board_stop_local(
 ) -> Result<MediaBoardActionResponse, String> {
     ensure_allowed(&window, "media_board_stop_local")?;
     let stopped = stop_local_playback(&app);
+    tracing::info!(stopped, "arrêt local demandé depuis la board");
     Ok(MediaBoardActionResponse {
         ok: stopped,
         reason: if stopped {
@@ -2341,6 +2385,10 @@ mod tests {
         assert!(command_allowed("overlay", "overlay_get_config"));
         assert!(command_allowed("overlay", "overlay_renderer_ready"));
         assert!(command_allowed("overlay", "overlay_report_error"));
+        assert!(command_allowed("overlay", "overlay_log"));
+        assert!(command_allowed("board", "overlay_log"));
+        assert!(!command_allowed("identify-0", "overlay_log"));
+        assert!(!command_allowed("", "overlay_log"));
         assert!(command_allowed("overlay", "overlay_placement_finish"));
         assert!(!command_allowed("board", "overlay_placement_finish"));
         assert!(!command_allowed("overlay", "pairing_consume"));

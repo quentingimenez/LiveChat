@@ -91,8 +91,11 @@ export function createOverlayLegacyUtils() {
         }
         try {
             const parsed = new URL(value);
-            if (parsed.searchParams.has('token')) {
-                parsed.searchParams.set('token', '***');
+            // `token` is the legacy query, `sig` the signature of a signed media URL.
+            for (const secret of ['token', 'sig']) {
+                if (parsed.searchParams.has(secret)) {
+                    parsed.searchParams.set(secret, '***');
+                }
             }
             return parsed.toString();
         }

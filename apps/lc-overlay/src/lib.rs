@@ -30,6 +30,7 @@ pub mod display;
 pub mod events;
 mod fingerprint;
 pub mod layout_preview;
+pub mod logfile;
 pub mod net;
 pub mod placement;
 pub mod repository;
@@ -51,14 +52,22 @@ use tauri::{Manager, Wry};
 use crate::config::ConfigStore;
 use crate::state::AppState;
 
-fn init_tracing() {
-    use tracing_subscriber::EnvFilter;
+/// Two outputs: the console (dev builds only, the release build has none) with
+/// the `RUST_LOG` filter, and the log file with its own fixed filter
+/// ([`logfile::layer`]).
+fn init_tracing(log: &logfile::LogHandle) {
+    use tracing_subscriber::layer::SubscriberExt as _;
+    use tracing_subscriber::util::SubscriberInitExt as _;
+    use tracing_subscriber::{EnvFilter, Layer as _};
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
         EnvFilter::new("lc_overlay=info,tauri=warn,tauri_plugin_global_shortcut=warn")
     });
-    if let Err(error) = tracing_subscriber::fmt()
-        .with_env_filter(filter)
+    let console = tracing_subscriber::fmt::layer()
         .with_target(true)
+        .with_filter(filter);
+    if let Err(error) = tracing_subscriber::registry()
+        .with(console)
+        .with(logfile::layer(log.clone()))
         .try_init()
     {
         eprintln!("lc-overlay: initialisation du logging impossible: {error}");
@@ -169,11 +178,17 @@ fn handler_closures() -> impl Fn(
 
 /// Démarre l'application overlay.
 pub fn run() -> Result<(), Box<dyn Error>> {
-    init_tracing();
-
     // Contexte construit tôt : le `productName` sert de nom de valeur `Run` au
-    // plugin autostart (LiveChat vs LiveChat Next pour la coexistence bêta).
+    // plugin autostart (LiveChat vs LiveChat Next pour la coexistence bêta), et
+    // l'identifiant donne à chaque produit son dossier de journaux.
     let context = tauri::generate_context!();
+    let log = logfile::LogHandle::open(logfile::log_dir_from_env(&context.config().identifier));
+    init_tracing(&log);
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        journal = %log.dir().display(),
+        "overlay : démarrage"
+    );
     let product_name = context
         .config()
         .product_name
@@ -186,6 +201,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         .manage(AppState::new(initial_store()))
         .manage(net::upload::UploadRegistry::default())
         .manage(updater::UpdaterState::default())
+        .manage(log)
         .plugin(tauri_plugin_single_instance::init(
             |app: &tauri::AppHandle<Wry>, argv: Vec<String>, _cwd: String| {
                 handle_second_instance(app, argv);
@@ -209,6 +225,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             commands::overlay_get_config,
             commands::overlay_renderer_ready,
             commands::overlay_report_error,
+            commands::overlay_log,
             commands::overlay_report_playback_state,
             commands::overlay_report_playback_stop,
             commands::overlay_request_guild_pause,

@@ -20,6 +20,18 @@ variable "data_root" {
   description = "Folder of the Docker host that holds the workspaces, on a large disk."
 }
 
+# Optional repository of global Claude rules, installed by its install.sh.
+variable "config_repo" {
+  type        = string
+  description = "HTTPS address of a repository of global Claude rules, or empty."
+  default     = ""
+}
+
+# Gives git access to private repositories. Coder asks for it once per user.
+data "coder_external_auth" "github" {
+  id = "github"
+}
+
 data "coder_workspace" "me" {}
 data "coder_workspace_owner" "me" {}
 
@@ -39,10 +51,28 @@ resource "coder_agent" "main" {
   startup_script = <<-EOT
     #!/bin/sh
     set -eu
-    if [ ! -d "$HOME/LiveChat/.git" ]; then
-      git clone https://github.com/quentingimenez/LiveChat.git "$HOME/LiveChat"
+    # Git waits forever when the GitHub access is revoked, hence the timeouts.
+    # A clone lands in its final folder only when it is complete.
+    fetch() {
+      rm -rf "$2.new"
+      timeout -k 5 "$3" git clone --quiet "$1" "$2.new" && mv -T "$2.new" "$2"
+    }
+
+    # Global rules first: a failure there must not stop the project's clone.
+    config="$HOME/.claude-config"
+    if [ -d "$config" ]; then
+      timeout -k 5 60 git -C "$config" pull --ff-only --quiet || echo "global rules: update failed, keeping the last version" >&2
+    elif [ -n "${var.config_repo}" ]; then
+      fetch "${var.config_repo}" "$config" 60 || echo "global rules: clone failed" >&2
+    fi
+    if [ -f "$config/install.sh" ]; then sh "$config/install.sh" || true; fi
+
+    if [ ! -d "$HOME/LiveChat" ]; then
+      fetch https://github.com/quentingimenez/LiveChat.git "$HOME/LiveChat" 900
     fi
   EOT
+  # A session opened early would miss the rules and the project.
+  startup_script_behavior = "blocking"
 
   env = {
     LISTEN_ADDRESS = "127.0.0.1"
@@ -104,7 +134,7 @@ resource "docker_container" "workspace" {
     add = ["CHOWN", "KILL", "SETUID", "SETGID"]
   }
 
-  cpus        = "16"
+  cpus        = "40"
   memory      = 32768
   memory_swap = 32768
 
@@ -129,6 +159,8 @@ resource "docker_container" "workspace" {
   env = [
     "HOME=/home/coder",
     "USER=coder",
+    # /var/tmp, used by SQLite, is on Docker's own storage.
+    "TMPDIR=/tmp",
     "RUSTUP_HOME=/home/coder/.rustup",
     "CODER_AGENT_TOKEN=${coder_agent.main.token}",
     "CODER_INIT_SCRIPT=${coder_agent.main.init_script}",

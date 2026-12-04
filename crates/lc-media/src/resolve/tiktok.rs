@@ -63,6 +63,8 @@ pub struct MediaCandidate {
     pub mime: Option<String>,
     /// Codec reported by the page (`CodecType`), e.g. `"h264"`.
     pub codec: Option<String>,
+    /// Width reported by the page (`PlayAddr.Width`), if known.
+    pub width: Option<i64>,
     /// Height reported by the page (`PlayAddr.Height`), if known.
     pub height: Option<i64>,
     /// Cookies de la réponse HTTP qui a servi cette URL.
@@ -133,8 +135,8 @@ impl TikTokPage {
     /// Orders video candidates by playback preference, then keeps the first
     /// [`MAX_VIDEO_CANDIDATES`].
     ///
-    /// H.264 streams within `max_height` come first because the server only
-    /// copies those; the other codecs follow, then candidates whose height is
+    /// H.264 streams within `max_height` on their short side come first because
+    /// the server only copies those; the other codecs follow, then candidates whose height is
     /// unknown, then those above the limit. The sort is stable, so candidates
     /// that share a rank keep their current order. Truncating only after the
     /// sort keeps the short variants that a lower `max_height` selects.
@@ -147,21 +149,29 @@ impl TikTokPage {
 
 /// Sort key of a video candidate for [`TikTokPage::order_video_candidates`].
 ///
-/// Rank 0 is H.264 within the height limit, rank 1 another codec within the
-/// limit (both tallest first), rank 2 an unknown height (stable order), and
-/// rank 3 a height above the limit (shortest first). The height is negated
-/// with saturation so a hostile `i64::MIN` cannot overflow.
+/// Rank 0 is H.264 within the limit, rank 1 another codec within the limit
+/// (both tallest first), rank 2 an unknown height (stable order), and rank 3 a
+/// candidate above the limit (shortest first). H.264 is limited by its short
+/// side, the rule of [`crate::transcode::plan_video`] for a copy. Another codec
+/// is encoded again to at most the maximum height, so a taller source only
+/// costs time. The height is negated with saturation so a hostile `i64::MIN`
+/// cannot overflow.
 fn video_priority(candidate: &MediaCandidate, max_height: Option<u32>) -> (u8, i64) {
     let is_h264 = candidate
         .codec
         .as_deref()
         .is_some_and(|codec| codec.eq_ignore_ascii_case("h264"));
-    match candidate.height {
-        Some(height) if max_height.is_none_or(|max| height <= i64::from(max)) => {
-            (if is_h264 { 0 } else { 1 }, height.saturating_neg())
-        }
-        Some(height) => (3, height),
-        None => (2, 0),
+    let Some(height) = candidate.height else {
+        return (2, 0);
+    };
+    let limited_side = match candidate.width {
+        Some(width) if is_h264 => width.min(height),
+        _ => height,
+    };
+    if max_height.is_none_or(|max| limited_side <= i64::from(max)) {
+        (if is_h264 { 0 } else { 1 }, height.saturating_neg())
+    } else {
+        (3, height)
     }
 }
 
@@ -606,6 +616,9 @@ fn push_candidates(target: &mut Vec<MediaCandidate>, candidates: Vec<MediaCandid
             if known.codec.is_none() {
                 known.codec = candidate.codec;
             }
+            if known.width.is_none() {
+                known.width = candidate.width;
+            }
             if known.height.is_none() {
                 known.height = candidate.height;
             }
@@ -754,6 +767,7 @@ fn collect_video_candidates(value: &Value, out: &mut Vec<MediaCandidate>) {
                 kind: MediaKind::Video,
                 mime: Some("video/mp4".to_string()),
                 codec: None,
+                width: None,
                 height: None,
                 session_cookies: Vec::new(),
             });
@@ -762,7 +776,7 @@ fn collect_video_candidates(value: &Value, out: &mut Vec<MediaCandidate>) {
     fill_bitrate_metadata(value, out, 0);
 }
 
-/// Copies the codec and height of each `bitrateInfo` entry onto the
+/// Copies the codec and size of each `bitrateInfo` entry onto the
 /// candidates its `PlayAddr` lists.
 fn fill_bitrate_metadata(value: &Value, out: &mut Vec<MediaCandidate>, depth: usize) {
     if depth > 10 {
@@ -790,8 +804,8 @@ fn fill_bitrate_metadata(value: &Value, out: &mut Vec<MediaCandidate>, depth: us
     }
 }
 
-/// Fills the missing codec and height of the URLs listed by one
-/// `bitrateInfo` entry, adding the URLs that the plain traversal missed.
+/// Fills the missing codec and size of the URLs listed by one `bitrateInfo`
+/// entry, adding the URLs that the plain traversal missed.
 fn apply_bitrate_entry(entry: &Value, out: &mut Vec<MediaCandidate>) {
     let Value::Object(fields) = entry else {
         return;
@@ -805,10 +819,13 @@ fn apply_bitrate_entry(entry: &Value, out: &mut Vec<MediaCandidate>) {
     let Some(play_addr) = fields.get("PlayAddr").or_else(|| fields.get("playAddr")) else {
         return;
     };
-    let height = ["Height", "height"]
-        .into_iter()
-        .find_map(|key| play_addr.get(key).and_then(Value::as_i64))
-        .filter(|height| *height > 0);
+    let side = |keys: [&str; 2]| {
+        keys.into_iter()
+            .find_map(|key| play_addr.get(key).and_then(Value::as_i64))
+            .filter(|side| *side > 0)
+    };
+    let width = side(["Width", "width"]);
+    let height = side(["Height", "height"]);
     let mut urls = Vec::new();
     for key in ["UrlList", "urlList", "url_list"] {
         if let Some(found) = play_addr.get(key) {
@@ -826,6 +843,9 @@ fn apply_bitrate_entry(entry: &Value, out: &mut Vec<MediaCandidate>) {
             if candidate.codec.is_none() {
                 candidate.codec.clone_from(&codec);
             }
+            if candidate.width.is_none() {
+                candidate.width = width;
+            }
             if candidate.height.is_none() {
                 candidate.height = height;
             }
@@ -835,6 +855,7 @@ fn apply_bitrate_entry(entry: &Value, out: &mut Vec<MediaCandidate>) {
                 kind: MediaKind::Video,
                 mime: Some("video/mp4".to_string()),
                 codec: codec.clone(),
+                width,
                 height,
                 session_cookies: Vec::new(),
             });
@@ -910,6 +931,7 @@ fn collect_audio_candidates(value: &Value, out: &mut Vec<MediaCandidate>) {
                 kind: MediaKind::Audio,
                 mime: Some("audio/mpeg".to_string()),
                 codec: None,
+                width: None,
                 height: None,
                 session_cookies: Vec::new(),
             });
@@ -970,6 +992,7 @@ fn collect_photo_slides(value: &Value, out: &mut Vec<Vec<MediaCandidate>>, depth
                                 kind: MediaKind::Image,
                                 url,
                                 codec: None,
+                                width: None,
                                 height: None,
                                 session_cookies: Vec::new(),
                             });
@@ -1056,6 +1079,7 @@ pub fn photo_slides_from_raw_html(page_html: &str) -> Vec<Vec<MediaCandidate>> {
                     kind: MediaKind::Image,
                     url,
                     codec: None,
+                    width: None,
                     height: None,
                     session_cookies: Vec::new(),
                 })
@@ -1255,6 +1279,114 @@ mod tests {
         assert_eq!(avc.height, Some(1024));
     }
 
+    /// Variants of a real vertical post: the only H.264 one is 720x1280.
+    fn vertical_page(sizes: &[(&str, &str, &str)]) -> TikTokPage {
+        let entries: Vec<String> = sizes
+            .iter()
+            .map(|(name, codec, size)| {
+                format!(
+                    r#"{{"CodecType":"{codec}","PlayAddr":{{"UrlList":["https://v16.test/{name}.mp4"],{size}}}}}"#
+                )
+            })
+            .collect();
+        let payload = format!(
+            r#"{{"itemStruct":{{"video":{{"bitrateInfo":[{}]}}}}}}"#,
+            entries.join(",")
+        );
+        parse_page_html(
+            &universal_page(&payload),
+            "https://www.tiktok.com/@a/video/7311111111111111111",
+        )
+    }
+
+    #[test]
+    fn a_vertical_h264_variant_is_limited_by_its_short_side() {
+        let mut page = vertical_page(&[
+            ("hevc1080", "h265_hvc1", r#""Width":1080,"Height":1920"#),
+            ("hevc540", "h265_hvc1", r#""Width":576,"Height":1024"#),
+            ("avc720", "h264", r#""Width":720,"Height":1280"#),
+        ]);
+        page.order_video_candidates(Some(1080));
+        assert_eq!(
+            video_urls(&page),
+            [
+                "https://v16.test/avc720.mp4",
+                "https://v16.test/hevc540.mp4",
+                "https://v16.test/hevc1080.mp4",
+            ]
+        );
+        assert_eq!(page.video_candidates[0].width, Some(720));
+    }
+
+    #[test]
+    fn the_short_side_limit_is_inclusive_for_h264() {
+        let mut page = vertical_page(&[
+            ("avc1081", "h264", r#""Width":1081,"Height":1921"#),
+            ("hevc1080", "h265_hvc1", r#""Width":1920,"Height":1080"#),
+            ("hevc1081", "h265_hvc1", r#""Width":1920,"Height":1081"#),
+            ("avc1080", "h264", r#""Width":1080,"Height":1920"#),
+            ("wide1440", "h264", r#""Width":2560,"Height":1440"#),
+        ]);
+        page.order_video_candidates(Some(1080));
+        assert_eq!(
+            video_urls(&page),
+            [
+                "https://v16.test/avc1080.mp4",
+                "https://v16.test/hevc1080.mp4",
+                "https://v16.test/hevc1081.mp4",
+                "https://v16.test/wide1440.mp4",
+                "https://v16.test/avc1081.mp4",
+            ]
+        );
+    }
+
+    #[test]
+    fn hostile_widths_are_unknown() {
+        for width in ["0", "-5", "-9223372036854775808", r#""720""#] {
+            let size = format!(r#""Width":{width},"Height":1280"#);
+            let mut page = vertical_page(&[
+                ("avc", "h264", &size),
+                ("hevc", "h265_hvc1", r#""Width":576,"Height":1024"#),
+            ]);
+            page.order_video_candidates(Some(1080));
+            assert_eq!(
+                video_urls(&page),
+                ["https://v16.test/hevc.mp4", "https://v16.test/avc.mp4"],
+                "{width}"
+            );
+            assert_eq!(page.video_candidates[1].width, None, "{width}");
+        }
+    }
+
+    #[test]
+    fn the_width_fills_a_candidate_known_without_metadata() {
+        let entry = serde_json::json!({
+            "CodecType": "h264",
+            "PlayAddr": {
+                "UrlList": ["https://v16.test/0.mp4"],
+                "Width": 720,
+                "Height": 1280
+            }
+        });
+        let mut out = vec![known_candidate(0)];
+        apply_bitrate_entry(&entry, &mut out);
+        assert_eq!(out[0].width, Some(720));
+        // The first size seen is kept.
+        let other = serde_json::json!({
+            "PlayAddr": { "UrlList": ["https://v16.test/0.mp4"], "width": 360 }
+        });
+        apply_bitrate_entry(&other, &mut out);
+        assert_eq!(out[0].width, Some(720));
+        // Merging two pages fills it the same way.
+        let mut target = vec![known_candidate(0)];
+        push_candidates(&mut target, out);
+        assert_eq!(target[0].width, Some(720));
+        let mut narrower = known_candidate(0);
+        narrower.width = Some(360);
+        push_candidates(&mut target, vec![narrower]);
+        assert_eq!(target[0].width, Some(720));
+    }
+
     #[test]
     fn without_a_limit_h264_still_comes_first() {
         let mut page = parse_page_html(
@@ -1339,6 +1471,7 @@ mod tests {
             kind: MediaKind::Video,
             mime: None,
             codec: None,
+            width: None,
             height: None,
             session_cookies: Vec::new(),
         }
@@ -1643,6 +1776,7 @@ mod tests {
             kind: MediaKind::Video,
             mime: Some("video/mp4".to_string()),
             codec: None,
+            width: None,
             height: None,
             session_cookies: cookies
                 .iter()

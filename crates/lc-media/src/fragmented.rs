@@ -129,7 +129,8 @@ pub fn plan_video_treatment(
 /// A copied video can only restart on a keyframe, and an output seek on a pipe
 /// restarts on a non-keyframe. A window therefore re-encodes its video with
 /// NVENC (decoding from the keyframe and discarding up to the requested
-/// position is exact), or is refused when NVENC is unavailable.
+/// position is exact), or is refused when NVENC is unavailable. It keeps the
+/// size of a copied picture, so that the picture does not change during a play.
 pub fn window_video_treatment(
     first: &VideoTreatment,
     probed: &ProbeInfo,
@@ -147,10 +148,14 @@ pub fn window_video_treatment(
                 ));
             }
             let (_, preset) = resolve_video_encoder(&config.video, true);
+            let max_height = match first {
+                VideoTreatment::Copy => u32::MAX,
+                _ => config.video.max_height,
+            };
             Ok(VideoTreatment::Encode {
                 encoder: NVENC_ENCODER.to_string(),
                 preset,
-                scale: scale_filter(Some(probed), config.video.max_height),
+                scale: scale_filter(Some(probed), max_height),
                 source_codec: probed.video_codec.clone(),
             })
         }
@@ -758,11 +763,41 @@ mod tests {
     }
 
     #[test]
-    fn a_copied_window_is_reencoded_with_nvenc() {
+    fn a_vertical_h264_stream_is_copied() {
         let config = MediaConfig::default();
-        let probed = probed(1_440, "hevc");
+        let probed = probed(1_280, "h264");
+        assert_eq!(probed.width, Some(720));
+        assert_eq!(
+            plan_video_treatment(&probed, &config, false),
+            VideoTreatment::Copy
+        );
+    }
+
+    /// The picture must not shrink when a play jumps into a copied video.
+    #[test]
+    fn a_copied_window_keeps_the_size_of_the_copied_picture() {
+        let config = MediaConfig::default();
+        let probed = probed(1_920, "h264");
         let treatment = window_video_treatment(&VideoTreatment::Copy, &probed, &config, true)
             .expect("NVENC window");
+        assert_eq!(
+            treatment,
+            VideoTreatment::Encode {
+                encoder: NVENC_ENCODER.to_string(),
+                preset: config.video.nvenc_preset,
+                scale: Some("scale=trunc(iw/2)*2:trunc(ih/2)*2".to_string()),
+                source_codec: Some("h264".to_string()),
+            }
+        );
+    }
+
+    #[test]
+    fn a_software_encoded_window_is_reencoded_with_nvenc() {
+        let config = MediaConfig::default();
+        let probed = probed(1_440, "hevc");
+        let first = plan_video_treatment(&probed, &config, false);
+        let treatment =
+            window_video_treatment(&first, &probed, &config, true).expect("NVENC window");
         assert_eq!(
             treatment,
             VideoTreatment::Encode {
@@ -1294,7 +1329,7 @@ mod tests {
     #[test]
     fn a_source_above_the_limit_is_scaled_to_the_maximum_height() {
         let max = MediaConfig::default().video.max_height;
-        let args = encode_args(&probed(max + 360, "h264"), false, file_input());
+        let args = encode_args(&probed(max + 360, "hevc"), false, file_input());
         let filter = &args[position(&args, "-vf") + 1];
         assert!(filter.starts_with(&format!("scale=-2:{max}")), "{filter}");
     }

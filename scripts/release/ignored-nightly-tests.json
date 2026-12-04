@@ -447,6 +447,12 @@
                   },
                   {
                       "file":  "crates/lc-media/tests/normalize_ffmpeg.rs",
+                      "function":  "a_vertical_h264_video_is_copied_at_its_real_size",
+                      "filter":  "a_vertical_h264_video_is_copied_at_its_real_size",
+                      "category":  "local"
+                  },
+                  {
+                      "file":  "crates/lc-media/tests/normalize_ffmpeg.rs",
                       "function":  "builds_single_photo_carousel_with_audio",
                       "filter":  "builds_single_photo_carousel_with_audio",
                       "category":  "local"

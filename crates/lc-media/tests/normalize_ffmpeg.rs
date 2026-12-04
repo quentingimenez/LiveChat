@@ -312,6 +312,57 @@ async fn normalized_mp4_keeps_its_video_and_normalizes_its_audio() {
     );
 }
 
+/// A vertical H.264 picture within the limit on its short side is copied, and
+/// the stored size is the one of the file, not a scaled one.
+#[tokio::test]
+#[ignore = "needs ffmpeg and ffprobe"]
+async fn a_vertical_h264_video_is_copied_at_its_real_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = config(dir.path());
+    config.video.max_height = 240;
+    let input = dir.path().join("vertical.mp4");
+    run(
+        &config.tools.ffmpeg,
+        &[
+            "-y",
+            "-hide_banner",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=2:size=240x426:rate=30",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=2",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            input.to_str().unwrap(),
+        ],
+    );
+
+    for (name, audio_normalize) in [("remux", true), ("copy", false)] {
+        config.video.audio_normalize = audio_normalize;
+        let output = dir.path().join("media").join(name);
+        let normalized = normalize_local_media(&input, None, &output, &config)
+            .await
+            .expect("normalized");
+        assert_eq!(
+            packets_md5(&config, &normalized.storage_path, "0:V:0"),
+            packets_md5(&config, &input, "0:V:0"),
+            "{name}"
+        );
+        assert_eq!(normalized.width, Some(240), "{name}");
+        assert_eq!(normalized.height, Some(426), "{name}");
+        assert!(normalized.is_vertical, "{name}");
+    }
+}
+
 /// Another video codec is still fully transcoded, and the normalized track
 /// is 48 kHz (loudnorm alone would leave 96 kHz).
 #[tokio::test]

@@ -817,7 +817,7 @@ async fn a_probe_waits_for_enough_bytes_or_for_the_end() {
 }
 
 /// An `ffmpeg` that lists NVENC and succeeds at everything.
-fn ffmpeg_with_nvenc(dir: &std::path::Path) -> PathBuf {
+pub(super) fn ffmpeg_with_nvenc(dir: &std::path::Path) -> PathBuf {
     #[cfg(windows)]
     {
         let path = dir.join("ffmpeg.cmd");

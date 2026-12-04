@@ -356,6 +356,72 @@ async fn stop_cible_puis_global() {
 }
 
 #[tokio::test]
+async fn un_stop_en_retard_ne_touche_pas_au_media_suivant() {
+    // Un overlay en retard d'un média demande l'arrêt de celui qu'il affiche
+    // encore, alors que la guilde joue déjà le suivant.
+    let h = harness(1).await;
+    let guild = h.guild_id.clone();
+
+    let first = sample_job(guild.clone(), h.clock.now());
+    h.engine.enqueue(&first).await.unwrap();
+    let second = sample_job(guild.clone(), h.clock.now());
+    h.engine.enqueue(&second).await.unwrap();
+    let third = sample_job(guild.clone(), h.clock.now());
+    h.engine.enqueue(&third).await.unwrap();
+    h.engine
+        .stop(&guild, Some(first.id), StopRequestSource::User)
+        .await
+        .unwrap();
+    assert_eq!(h.stored_job(second.id).await.status, JobStatus::Playing);
+    assert_eq!(h.sink.play_calls().len(), 2);
+
+    let late = h
+        .engine
+        .stop(&guild, Some(first.id), StopRequestSource::User)
+        .await
+        .unwrap();
+
+    // Rien n'est arrêté : le deuxième joue toujours, le troisième attend.
+    assert!(late.stopped.is_empty());
+    assert_eq!(h.stored_job(second.id).await.status, JobStatus::Playing);
+    assert_eq!(h.stored_job(third.id).await.status, JobStatus::Pending);
+    assert_eq!(h.sink.play_calls().len(), 2);
+    // Le `stop` diffusé nomme le média demandé : seuls les overlays qui
+    // l'affichent encore le retirent.
+    let first_id = first.id.to_canonical();
+    assert_eq!(late.payload.job_id.as_deref(), Some(first_id.as_str()));
+    let stops = h.sink.stop_calls();
+    assert_eq!(stops.len(), 2);
+    assert_eq!(stops[1].job_id.as_deref(), Some(first_id.as_str()));
+}
+
+#[tokio::test]
+async fn un_stop_en_retard_garde_la_pause_du_media_suivant() {
+    let h = harness(1).await;
+    let guild = h.guild_id.clone();
+
+    let first = sample_job(guild.clone(), h.clock.now());
+    h.engine.enqueue(&first).await.unwrap();
+    let second = sample_job(guild.clone(), h.clock.now());
+    h.engine.enqueue(&second).await.unwrap();
+    h.engine
+        .stop(&guild, Some(first.id), StopRequestSource::User)
+        .await
+        .unwrap();
+    h.engine.pause(&guild, None).await.unwrap();
+    let paused = h.engine.paused_state(&guild).await.expect("pause posée");
+    assert_eq!(paused.job_id, Some(second.id));
+
+    h.engine
+        .stop(&guild, Some(first.id), StopRequestSource::User)
+        .await
+        .unwrap();
+
+    assert_eq!(h.engine.paused_state(&guild).await, Some(paused));
+    assert_eq!(h.stored_job(second.id).await.status, JobStatus::Playing);
+}
+
+#[tokio::test]
 async fn stop_avec_raison_revoked() {
     let h = harness(1).await;
     let guild = h.guild_id.clone();

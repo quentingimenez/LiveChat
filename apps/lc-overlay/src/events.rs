@@ -111,6 +111,28 @@ impl OverlayEvent {
     }
 }
 
+/// Non-empty string field of an event payload.
+fn named<'a>(payload: &'a Value, field: &str) -> Option<&'a str> {
+    payload
+        .get(field)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+/// Whether a `stop` payload stops the media of a `play` payload: the named job
+/// (`jobId`), else any media of the named guild (`guildId`), else anything.
+/// Same rule as the renderer's (`web/overlay.js`).
+fn stop_applies_to(stop: &Value, play: &Value) -> bool {
+    if let Some(job_id) = named(stop, "jobId") {
+        return named(play, "jobId") == Some(job_id);
+    }
+    if let Some(guild_id) = named(stop, "guildId") {
+        return named(play, "guildId") == Some(guild_id);
+    }
+    true
+}
+
 /// Buffer borné conservant le dernier `play`, le dernier `stop`, la dernière
 /// `pause` et le dernier `seek`.
 #[derive(Debug, Default)]
@@ -131,8 +153,18 @@ impl EventBuffer {
     }
 
     /// Ajoute un événement en conservant au plus le dernier de chaque type.
+    ///
+    /// A stop also removes the pending play it stops: only the last stop is
+    /// kept, so a later stop for another media would otherwise leave that play
+    /// to be shown once the renderer is ready.
     pub fn enqueue(&self, event: OverlayEvent) {
         let mut events = self.lock();
+        if let OverlayEvent::Stop { payload: stop } = &event {
+            events.retain(|pending| match pending {
+                OverlayEvent::Play { payload: play } => !stop_applies_to(stop, play),
+                _ => true,
+            });
+        }
         events.retain(|pending| !pending.is_same_kind(&event));
         events.push(event);
         while events.len() > MAX_PENDING {
@@ -446,6 +478,83 @@ mod tests {
         assert!(buffer.len() <= MAX_PENDING);
         let pending = buffer.drain();
         assert_eq!(pending.last().map(OverlayEvent::name), Some(EVENT_STOP));
+    }
+
+    #[test]
+    fn a_buffered_stop_removes_the_buffered_play_it_stops() {
+        // The media was stopped before the renderer was ready, then a stop for
+        // another media replaced the buffered stop: the stopped media must not
+        // be shown at the flush.
+        let buffer = EventBuffer::new();
+        buffer.enqueue(OverlayEvent::play(json!({"jobId": "a", "guildId": "g1"})));
+        buffer.enqueue(OverlayEvent::stop(
+            json!({"reason": "manual", "jobId": "a", "guildId": "g1"}),
+        ));
+        buffer.enqueue(OverlayEvent::stop(
+            json!({"reason": "manual", "jobId": "z", "guildId": "g2"}),
+        ));
+        let pending = buffer.drain();
+        assert_eq!(
+            pending.iter().map(OverlayEvent::name).collect::<Vec<_>>(),
+            vec![EVENT_STOP]
+        );
+    }
+
+    #[test]
+    fn a_buffered_stop_keeps_the_buffered_play_of_another_media() {
+        let play = json!({"jobId": "b", "guildId": "g1"});
+        for stop in [
+            json!({"reason": "manual", "jobId": "a", "guildId": "g1"}),
+            json!({"reason": "purge", "jobId": null, "guildId": "g2"}),
+        ] {
+            let buffer = EventBuffer::new();
+            buffer.enqueue(OverlayEvent::play(play.clone()));
+            buffer.enqueue(OverlayEvent::stop(stop.clone()));
+            let pending = buffer.drain();
+            assert_eq!(
+                pending.iter().map(OverlayEvent::name).collect::<Vec<_>>(),
+                vec![EVENT_PLAY, EVENT_STOP],
+                "stop {stop}"
+            );
+            assert_eq!(pending[0].payload(), &play);
+        }
+    }
+
+    #[test]
+    fn a_stop_stops_its_job_else_its_guild_else_anything() {
+        let play = json!({"jobId": "b", "guildId": "g1"});
+        // The job, whatever the guild says; blanks around it do not count.
+        assert!(stop_applies_to(
+            &json!({"jobId": "b", "guildId": "g2"}),
+            &play
+        ));
+        assert!(stop_applies_to(&json!({"jobId": " b "}), &play));
+        assert!(!stop_applies_to(
+            &json!({"jobId": "a", "guildId": "g1"}),
+            &play
+        ));
+        // No job named (purge, revocation): the guild.
+        for job_id in [json!(null), json!(""), json!("  ")] {
+            assert!(stop_applies_to(
+                &json!({"jobId": job_id, "guildId": "g1"}),
+                &play
+            ));
+            assert!(!stop_applies_to(
+                &json!({"jobId": job_id, "guildId": "g2"}),
+                &play
+            ));
+        }
+        // A local preview belongs to no guild: a guild stop leaves it.
+        assert!(!stop_applies_to(
+            &json!({"guildId": "g1"}),
+            &json!({"test": true})
+        ));
+        // The shell's own stops name nothing.
+        assert!(stop_applies_to(&json!({"reason": "disabled"}), &play));
+        assert!(stop_applies_to(
+            &json!({"reason": "disabled"}),
+            &json!({"test": true})
+        ));
     }
 
     #[test]

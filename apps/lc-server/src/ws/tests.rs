@@ -1494,6 +1494,115 @@ async fn stop_for_everyone_is_journalled_as_an_overlay_action() {
     }
 }
 
+/// Rows of the journal for a stop asked from an overlay.
+async fn playback_stop_audit_rows(db: &Db) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM admin_audit WHERE action = 'overlay.playback_stop'")
+        .fetch_one(db.pool())
+        .await
+        .expect("lecture du journal")
+}
+
+/// Waits for the session to have handled every frame sent so far (frames of
+/// one socket are processed in order; `peers.request` is acked).
+async fn wait_for_session(socket: &mut WsClient, id: &str) {
+    send_value(socket, &envelope("peers.request", id, json!({}))).await;
+    loop {
+        let ack = recv_until_type(socket, "ack").await;
+        if ack["payload"]["ref"] == id {
+            return;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_stop_naming_its_media_is_journalled_like_a_stop_for_everyone() {
+    // The overlay names the media it stops: that stop still ends the playback
+    // of every overlay of the guild, so it is journalled.
+    let server = start_server().await;
+    let guild = seed_guild(&server.db).await;
+    seed_overlay_client(&server.db, &guild, TOKEN, OverlaySessionMode::Normal).await;
+    let asset_id = seed_media_asset(&server.db, 12).await;
+    let job_id = seed_job(
+        &server.db,
+        &guild,
+        asset_id,
+        12,
+        JobStatus::Playing,
+        Some(UtcDateTime::now()),
+    )
+    .await;
+    let mut socket = connect(server.addr).await;
+    handshake(&mut socket, TOKEN).await;
+
+    send_value(
+        &mut socket,
+        &envelope(
+            "stop.request",
+            "cli-stop-named-0001",
+            json!({ "jobId": job_id.to_canonical(), "source": "user" }),
+        ),
+    )
+    .await;
+    let stop = recv_until_type(&mut socket, "stop").await;
+    assert_eq!(stop["payload"]["jobId"], job_id.to_canonical());
+    wait_for_session(&mut socket, "cli-peers-sync-0002").await;
+
+    assert_eq!(job_status(&server.db, job_id).await, JobStatus::Done);
+    assert_eq!(playback_stop_audit_rows(&server.db).await, 1);
+}
+
+#[tokio::test]
+async fn a_late_stop_names_a_finished_media_and_leaves_the_next_one_playing() {
+    // An overlay still showing a finished media asks to stop it while the
+    // guild already plays the next one: nothing changes for the others, and
+    // the late overlay is told to remove the media it named.
+    let server = start_server().await;
+    let guild = seed_guild(&server.db).await;
+    seed_overlay_client(&server.db, &guild, TOKEN, OverlaySessionMode::Normal).await;
+    let asset_id = seed_media_asset(&server.db, 12).await;
+    let finished = seed_job(
+        &server.db,
+        &guild,
+        asset_id,
+        12,
+        JobStatus::Done,
+        Some(UtcDateTime::now()),
+    )
+    .await;
+    let playing = seed_job(
+        &server.db,
+        &guild,
+        asset_id,
+        12,
+        JobStatus::Playing,
+        Some(UtcDateTime::now()),
+    )
+    .await;
+    let mut socket = connect(server.addr).await;
+    handshake(&mut socket, TOKEN).await;
+
+    send_value(
+        &mut socket,
+        &envelope(
+            "stop.request",
+            "cli-stop-late-0001",
+            json!({ "jobId": finished.to_canonical(), "source": "user" }),
+        ),
+    )
+    .await;
+    let ack = recv_until_type(&mut socket, "ack").await;
+    assert_eq!(ack["payload"]["ref"], "cli-stop-late-0001");
+    assert_eq!(ack["payload"]["ok"], true);
+    let stop = recv_until_type(&mut socket, "stop").await;
+    assert_eq!(stop["payload"]["reason"], "manual");
+    assert_eq!(stop["payload"]["jobId"], finished.to_canonical());
+    wait_for_session(&mut socket, "cli-peers-sync-0003").await;
+
+    assert_eq!(job_status(&server.db, playing).await, JobStatus::Playing);
+    // Nothing was stopped: nothing to journal.
+    assert_eq!(playback_stop_audit_rows(&server.db).await, 0);
+}
+
 /// Sends a `playback.ended` then waits for the session to have handled it
 /// (frames of one socket are processed in order; `peers.request` is acked).
 async fn send_playback_ended(socket: &mut WsClient, job_id: PlaybackJobId, reason: &str) {

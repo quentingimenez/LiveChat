@@ -54,6 +54,11 @@ pub struct StopDecision {
     pub dropped: usize,
     /// L'écran a été libéré : il faut délivrer `stop` au renderer.
     pub display_cleared: bool,
+    /// The renderer must be told about this stop: the screen was freed, or it
+    /// was already free. A renderer left behind with the stopped media (it
+    /// missed an earlier stop) then removes it; the stop names its media, so
+    /// a renderer showing anything else keeps it.
+    pub tell_renderer: bool,
     /// `play` suivant à afficher, s'il y en a un.
     pub next: Option<QueuedPlay>,
 }
@@ -103,6 +108,24 @@ impl ScreenArbiter {
             .iter()
             .find(|queued| queued.job_id == job_id)
             .map(|queued| queued.guild_id.as_str())
+    }
+
+    /// Owner of a job that left this screen, `None` for the job on screen and
+    /// for a job this screen never showed.
+    ///
+    /// The renderer reports the job it plays every second. One the screen no
+    /// longer holds means the renderer missed its stop: the shell names it
+    /// again. A local preview (test card, layout template) is not a job of the
+    /// screen and is left alone.
+    pub fn released_job(&self, job_id: &str) -> Option<&OwnedJob> {
+        if self
+            .screen
+            .as_ref()
+            .is_some_and(|owner| owner.job_id == job_id)
+        {
+            return None;
+        }
+        self.recent.iter().find(|owner| owner.job_id == job_id)
     }
 
     /// `(job_id, durée en ms)` des `play` d'une guilde en file locale, dans
@@ -181,6 +204,10 @@ impl ScreenArbiter {
     /// jobs). L'écran n'est libéré que si cette guilde y est encore, pour ce
     /// job précis ou sans job ciblé : un `stop` qui arrive après que le média
     /// suivant a pris l'écran ne doit pas l'effacer.
+    ///
+    /// A stop received while the screen is free is still handed to the
+    /// renderer (`tell_renderer`): the shell cannot know that the renderer
+    /// applied the stop that freed the screen.
     pub fn server_stop(
         &mut self,
         guild_id: &str,
@@ -195,6 +222,7 @@ impl ScreenArbiter {
             return StopDecision {
                 dropped,
                 display_cleared: false,
+                tell_renderer: self.screen.is_none(),
                 next: None,
             };
         }
@@ -205,6 +233,7 @@ impl ScreenArbiter {
         StopDecision {
             dropped,
             display_cleared: true,
+            tell_renderer: true,
             next: self.advance(showable),
         }
     }
@@ -671,6 +700,100 @@ mod tests {
             arbiter.screen().map(|owner| owner.job_id.as_str()),
             Some("a2")
         );
+    }
+
+    #[test]
+    fn un_stop_qui_libere_l_ecran_est_transmis_au_renderer() {
+        let mut arbiter = ScreenArbiter::default();
+        present(&mut arbiter, GUILD_A, "a1");
+        assert!(arbiter.server_stop(GUILD_A, Some("a1"), true).tell_renderer);
+    }
+
+    #[test]
+    fn un_stop_recu_sur_un_ecran_libre_est_quand_meme_transmis_au_renderer() {
+        // The renderer may still show the media of a stop it missed: every
+        // later stop reaches it, instead of being dropped by the shell.
+        let mut arbiter = ScreenArbiter::default();
+        present(&mut arbiter, GUILD_A, "a1");
+        assert!(
+            arbiter
+                .server_stop(GUILD_A, Some("a1"), true)
+                .display_cleared
+        );
+        for job_id in [Some("a1"), None] {
+            let again = arbiter.server_stop(GUILD_A, job_id, true);
+            assert!(!again.display_cleared);
+            assert!(again.tell_renderer, "stop {job_id:?} sur un écran libre");
+        }
+        // A screen that never showed anything is free too.
+        assert!(
+            ScreenArbiter::default()
+                .server_stop(GUILD_B, Some("b1"), true)
+                .tell_renderer
+        );
+    }
+
+    #[test]
+    fn un_stop_qui_ne_concerne_pas_le_media_affiche_n_est_pas_transmis() {
+        // Another media of the guild took the screen.
+        let mut arbiter = ScreenArbiter::default();
+        present(&mut arbiter, GUILD_A, "a1");
+        present(&mut arbiter, GUILD_A, "a2");
+        assert!(!arbiter.server_stop(GUILD_A, Some("a1"), true).tell_renderer);
+        // Another guild owns the screen.
+        let mut arbiter = ScreenArbiter::default();
+        present(&mut arbiter, GUILD_A, "a1");
+        queue(&mut arbiter, GUILD_B, "b1");
+        assert!(!arbiter.server_stop(GUILD_B, Some("b1"), true).tell_renderer);
+        assert!(!arbiter.server_stop(GUILD_B, None, true).tell_renderer);
+    }
+
+    // --- Renderer resté sur un média libéré ---------------------------------
+
+    #[test]
+    fn un_media_arrete_par_le_serveur_est_un_media_libere() {
+        // The renderer reports the job it plays: one the screen no longer
+        // holds means it missed the stop.
+        let mut arbiter = ScreenArbiter::default();
+        present(&mut arbiter, GUILD_A, "a1");
+        assert_eq!(arbiter.released_job("a1"), None, "encore à l'écran");
+        arbiter.server_stop(GUILD_A, Some("a1"), true);
+        assert_eq!(arbiter.released_job("a1"), Some(&owned(GUILD_A, "a1")));
+    }
+
+    #[test]
+    fn un_media_remplace_ou_arrete_ici_est_un_media_libere() {
+        let mut arbiter = ScreenArbiter::default();
+        present(&mut arbiter, GUILD_A, "a1");
+        present(&mut arbiter, GUILD_A, "a2");
+        assert_eq!(arbiter.released_job("a1"), Some(&owned(GUILD_A, "a1")));
+        assert_eq!(arbiter.released_job("a2"), None);
+        // Stopped on this device only.
+        arbiter.report_stop(None, true);
+        assert_eq!(arbiter.released_job("a2"), Some(&owned(GUILD_A, "a2")));
+    }
+
+    #[test]
+    fn un_media_jamais_affiche_n_est_pas_un_media_libere() {
+        // A test card or a layout preview is not a job of the screen, and a
+        // play still waiting was never shown.
+        let mut arbiter = ScreenArbiter::default();
+        present(&mut arbiter, GUILD_A, "a1");
+        queue(&mut arbiter, GUILD_B, "b1");
+        assert_eq!(arbiter.released_job("apercu"), None);
+        assert_eq!(arbiter.released_job("b1"), None);
+    }
+
+    #[test]
+    fn un_media_revenu_a_l_ecran_n_est_plus_un_media_libere() {
+        // The connection dropped (the job left the screen), then the server
+        // sent the job again at the reconnection.
+        let mut arbiter = ScreenArbiter::default();
+        present(&mut arbiter, GUILD_A, "a1");
+        arbiter.release_guild(GUILD_A, true);
+        assert_eq!(arbiter.released_job("a1"), Some(&owned(GUILD_A, "a1")));
+        present(&mut arbiter, GUILD_A, "a1");
+        assert_eq!(arbiter.released_job("a1"), None);
     }
 
     #[test]

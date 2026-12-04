@@ -34,6 +34,7 @@ use crate::net::pairing::{self, PairingRequest};
 use crate::net::upload::{self, UploadEntry, UploadRegistry};
 use crate::net::ws::{self, NetCommand};
 use crate::placement;
+use crate::screen::OwnedJob;
 use crate::settings::{self, SettingsActionResponse, SettingsSetResponse, SettingsView};
 use crate::state::{AppState, GuildRemoval};
 use crate::tray;
@@ -253,6 +254,17 @@ struct GuildRequest {
     body: Option<Value>,
 }
 
+/// Payload of `media_board_stop`: the guild and the media the board shows as
+/// playing.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BoardStopRequest {
+    #[serde(default)]
+    guild_id: Option<String>,
+    #[serde(default)]
+    job_id: Option<String>,
+}
+
 /// Payload de `media_board_pause` / `overlay_request_guild_pause`.
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -420,6 +432,28 @@ fn ended_reason_from_label(label: Option<&str>) -> PlaybackEndedReason {
         Some("error") => PlaybackEndedReason::Error,
         _ => PlaybackEndedReason::Completed,
     }
+}
+
+/// Reason of the `playback.ended` sent for an end report of the renderer;
+/// `None` when the server is told nothing.
+///
+/// The shell that asks a stop on this device only (`local`) tells the server
+/// itself and frees the screen before the renderer obeys: the renderer's
+/// report then finds the job off screen and ends nothing. A local stop can
+/// also name a media that came back on screen meanwhile (a catch-up stop sent
+/// just before the guild reconnected and played it again). The renderer
+/// removed it, so this report freed the screen (`screen_freed`): the guild is
+/// told, as a stop of this device only, instead of leaving a job on a screen
+/// that shows nothing.
+fn ended_reason_for_report(
+    local: bool,
+    screen_freed: bool,
+    label: Option<&str>,
+) -> Option<PlaybackEndedReason> {
+    if !local {
+        return Some(ended_reason_from_label(label));
+    }
+    screen_freed.then_some(PlaybackEndedReason::Local)
 }
 
 /// The renderer reports the end of a playback stopped on this device only.
@@ -923,6 +957,16 @@ pub fn overlay_report_playback_state(
         tracing::trace!("playback.state limité à 1 msg/s");
         return Ok(());
     }
+    // The renderer still plays a media that left this screen: it missed the
+    // stop. Name the media again, as a local stop so its end report ends
+    // nothing for the other overlays. The server is told nothing: for it,
+    // this device no longer plays that job.
+    if state.released_job(&job_id).is_some() {
+        tracing::warn!(job_id = %job_id, "le renderer joue encore un média retiré de l'écran : stop renvoyé");
+        let stop = events::OverlayEvent::stop(local_stop_payload(&job_id));
+        events::deliver_or_buffer(&app, state.overlay_ready(), stop);
+        return Ok(());
+    }
     let remaining_ms = parsed
         .remaining_ms
         .filter(|remaining| remaining.is_finite() && *remaining > 0.0)
@@ -950,14 +994,15 @@ pub fn overlay_report_playback_stop(
 ) -> Result<(), String> {
     ensure_allowed(&window, "overlay_report_playback_stop")?;
     let parsed = serde_json::from_value::<RendererPlaybackStopPayload>(payload).unwrap_or_default();
-    if is_local_stop_report(parsed.reason.as_deref()) {
-        // `stop_local_playback` already told the server and freed the screen:
-        // a `playback.ended` here would end the job for every overlay.
-        tracing::debug!("fin de lecture ignorée : arrêt local déjà signalé");
-        return Ok(());
-    }
+    let local = is_local_stop_report(parsed.reason.as_deref());
     let state = app.state::<AppState>();
     let job_id = parsed.job_id.filter(|job_id| !job_id.trim().is_empty());
+    if local && job_id.is_none() {
+        // Without its job, the report cannot be matched to the screen: the
+        // media now on screen must not be released for it.
+        tracing::debug!("fin de lecture ignorée : arrêt local sans job");
+        return Ok(());
+    }
     let showable = crate::windows::overlay_should_show(&state.config_snapshot());
     let decision = state.report_stop(job_id.as_deref(), showable);
     ws::publish_guilds_change(&app);
@@ -968,6 +1013,12 @@ pub fn overlay_report_playback_stop(
         );
         return Ok(());
     };
+    let Some(reason) =
+        ended_reason_for_report(local, decision.display_cleared, parsed.reason.as_deref())
+    else {
+        tracing::debug!("fin de lecture ignorée : arrêt local déjà signalé");
+        return Ok(());
+    };
     // La trame part vers la guilde qui possédait ce job, pas vers celle du
     // média qui a pris sa place entre-temps.
     send_protocol_to(
@@ -975,7 +1026,7 @@ pub fn overlay_report_playback_stop(
         &ended_for.guild_id,
         ClientMessage::PlaybackEnded(PlaybackEndedPayload {
             job_id: ended_for.job_id.clone(),
-            reason: ended_reason_from_label(parsed.reason.as_deref()),
+            reason,
         }),
         "overlay_report_playback_stop",
     );
@@ -1144,24 +1195,65 @@ pub async fn media_board_trigger(
     }
 }
 
-/// Stops the active guild playback (board button and `shortcuts.stop`).
-pub(crate) fn stop_active_media(app: &AppHandle<Wry>) -> bool {
-    let state = app.state::<AppState>();
-    match target_guild(&state, None) {
-        Some(guild_id) => send_protocol_to(
-            app,
-            &guild_id,
-            ClientMessage::StopRequest(StopRequestPayload {
-                job_id: None,
-                source: Some(StopRequestSource::User),
-            }),
-            "media_board_stop",
-        ),
-        None => false,
+/// Media named by a stop asked on this device, with the guild to ask.
+///
+/// A stop always names the media its user sees. The server then stops that
+/// media only: an overlay still showing a finished media cannot stop the next
+/// one, already playing for the others.
+///
+/// - The board names the media it shows as playing (`job_id`) in `guild_id`.
+/// - Without a named media, the stop is for the media on `screen`: the stop
+///   shortcut (no guild either), or a board that names none (then only when
+///   the screen shows that guild).
+///
+/// `None`: nothing to ask the server.
+fn stop_target(
+    screen: Option<&OwnedJob>,
+    guild_id: Option<&str>,
+    job_id: Option<&str>,
+) -> Option<OwnedJob> {
+    let named = job_id.map(str::trim).filter(|job_id| !job_id.is_empty());
+    if let (Some(guild_id), Some(job_id)) = (guild_id, named) {
+        return Some(OwnedJob {
+            guild_id: guild_id.to_string(),
+            job_id: job_id.to_string(),
+        });
     }
+    screen
+        .filter(|owner| guild_id.is_none_or(|guild_id| owner.guild_id == guild_id))
+        .cloned()
 }
 
-/// `media_board_stop` — arrêt manuel via `stop.request`.
+/// `stop.request` of one media.
+fn targeted_stop(job_id: &str) -> ClientMessage {
+    ClientMessage::StopRequest(StopRequestPayload {
+        job_id: Some(job_id.to_string()),
+        source: Some(StopRequestSource::User),
+    })
+}
+
+/// Stops, for its whole guild, the media on this device's screen
+/// (`shortcuts.stop`). Returns `false` when nothing was asked to the server.
+///
+/// With a free screen nothing is asked: this device does not show what the
+/// guild plays. A renderer still showing a media the shell released is caught
+/// up by its own reports (see `overlay_report_playback_state`).
+pub(crate) fn stop_active_media(app: &AppHandle<Wry>) -> bool {
+    let state = app.state::<AppState>();
+    let Some(target) = stop_target(state.screen_job().as_ref(), None, None) else {
+        tracing::info!("arrêt demandé sans média à l'écran : rien à arrêter");
+        return false;
+    };
+    send_protocol_to(
+        app,
+        &target.guild_id,
+        targeted_stop(&target.job_id),
+        "media_board_stop",
+    )
+}
+
+/// `media_board_stop` — arrêt manuel via `stop.request`, for the media the
+/// board names (`{ guildId, jobId }`).
 #[tauri::command]
 pub fn media_board_stop(
     window: WebviewWindow<Wry>,
@@ -1170,25 +1262,29 @@ pub fn media_board_stop(
 ) -> Result<MediaBoardActionResponse, String> {
     ensure_allowed(&window, "media_board_stop")?;
     let parsed = payload
-        .map(|payload| serde_json::from_value::<GuildRequest>(payload).unwrap_or_default())
+        .map(|payload| serde_json::from_value::<BoardStopRequest>(payload).unwrap_or_default())
         .unwrap_or_default();
     let state = app.state::<AppState>();
     let Some(guild_id) = target_guild(&state, parsed.guild_id.as_deref()) else {
         return Ok(action_failure("socket_unavailable"));
     };
+    let Some(target) = stop_target(
+        state.screen_job().as_ref(),
+        Some(&guild_id),
+        parsed.job_id.as_deref(),
+    ) else {
+        return Ok(action_failure("nothing_playing"));
+    };
     let sent = send_protocol_to(
         &app,
-        &guild_id,
-        ClientMessage::StopRequest(StopRequestPayload {
-            job_id: None,
-            source: Some(StopRequestSource::User),
-        }),
+        &target.guild_id,
+        targeted_stop(&target.job_id),
         "media_board_stop",
     );
     if !sent {
         return Ok(action_failure(ws::undeliverable_reason_for(
             &app.state::<AppState>(),
-            &guild_id,
+            &target.guild_id,
         )));
     }
     Ok(MediaBoardActionResponse {
@@ -1953,11 +2049,14 @@ pub async fn overlay_install_update(
 #[cfg(test)]
 mod tests {
     use super::{
-        command_allowed, import_unauthorized_guild, is_local_stop_report, local_stop_payload,
-        same_server, upload_start_description,
+        command_allowed, ended_reason_for_report, import_unauthorized_guild, is_local_stop_report,
+        local_stop_payload, same_server, stop_target, targeted_stop, upload_start_description,
+        BoardStopRequest,
     };
     use crate::config::Membership;
     use crate::net::api::ApiResponse;
+    use crate::screen::OwnedJob;
+    use lc_protocol::{ClientMessage, PlaybackEndedReason, StopRequestSource};
 
     #[test]
     fn an_upload_start_keeps_the_montage_purpose() {
@@ -2121,6 +2220,108 @@ mod tests {
         let payload = local_stop_payload("job-1");
         assert_eq!(payload["reason"], "local");
         assert_eq!(payload["jobId"], "job-1");
+    }
+
+    fn owned(guild_id: &str, job_id: &str) -> OwnedJob {
+        OwnedJob {
+            guild_id: guild_id.to_string(),
+            job_id: job_id.to_string(),
+        }
+    }
+
+    #[test]
+    fn the_stop_shortcut_names_the_media_on_screen() {
+        // Whatever guild the board has open: the user stops what they see.
+        let screen = owned("222", "job-b");
+        assert_eq!(stop_target(Some(&screen), None, None), Some(screen));
+    }
+
+    #[test]
+    fn the_stop_shortcut_asks_nothing_for_a_free_screen() {
+        // Asking the guild to stop « whatever plays » would stop, for everyone,
+        // a media this device does not show.
+        assert_eq!(stop_target(None, None, None), None);
+    }
+
+    #[test]
+    fn the_board_stop_names_the_media_the_board_shows() {
+        let screen = owned("111", "job-a");
+        for shown in [None, Some(&screen)] {
+            assert_eq!(
+                stop_target(shown, Some("111"), Some("job-b")),
+                Some(owned("111", "job-b"))
+            );
+        }
+        // The board may show another guild than the one on screen.
+        assert_eq!(
+            stop_target(Some(&screen), Some("222"), Some(" job-c ")),
+            Some(owned("222", "job-c"))
+        );
+    }
+
+    #[test]
+    fn a_board_stop_naming_no_media_stops_the_screen_of_its_guild_only() {
+        let screen = owned("111", "job-a");
+        for job_id in [None, Some(""), Some("  ")] {
+            assert_eq!(
+                stop_target(Some(&screen), Some("111"), job_id),
+                Some(screen.clone())
+            );
+            assert_eq!(stop_target(Some(&screen), Some("222"), job_id), None);
+            assert_eq!(stop_target(None, Some("111"), job_id), None);
+        }
+    }
+
+    #[test]
+    fn a_stop_request_names_its_media() {
+        let ClientMessage::StopRequest(request) = targeted_stop("job-a") else {
+            panic!("stop.request attendu");
+        };
+        assert_eq!(request.job_id.as_deref(), Some("job-a"));
+        assert_eq!(request.source, Some(StopRequestSource::User));
+    }
+
+    #[test]
+    fn the_board_stop_payload_reads_the_guild_and_the_media() {
+        let parsed: BoardStopRequest =
+            serde_json::from_value(serde_json::json!({ "guildId": "111", "jobId": "job-a" }))
+                .expect("payload");
+        assert_eq!(parsed.guild_id.as_deref(), Some("111"));
+        assert_eq!(parsed.job_id.as_deref(), Some("job-a"));
+        let empty: BoardStopRequest =
+            serde_json::from_value(serde_json::json!({})).expect("payload vide");
+        assert!(empty.guild_id.is_none() && empty.job_id.is_none());
+    }
+
+    #[test]
+    fn an_end_report_tells_the_server_how_the_media_ended() {
+        for screen_freed in [false, true] {
+            assert_eq!(
+                ended_reason_for_report(false, screen_freed, None),
+                Some(PlaybackEndedReason::Completed)
+            );
+            assert_eq!(
+                ended_reason_for_report(false, screen_freed, Some("manual")),
+                Some(PlaybackEndedReason::Manual)
+            );
+        }
+    }
+
+    #[test]
+    fn the_end_report_of_a_local_stop_tells_the_server_nothing() {
+        // The shell that asked the stop already told the server and freed the
+        // screen: a second frame would end the job for every overlay.
+        assert_eq!(ended_reason_for_report(true, false, Some("local")), None);
+    }
+
+    #[test]
+    fn a_local_stop_that_removed_the_media_on_screen_is_told_as_local() {
+        // The named media came back on screen before the renderer obeyed: the
+        // screen was freed by the report, never as a completed playback.
+        assert_eq!(
+            ended_reason_for_report(true, true, Some("local")),
+            Some(PlaybackEndedReason::Local)
+        );
     }
 
     #[test]

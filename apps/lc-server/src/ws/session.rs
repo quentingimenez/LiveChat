@@ -1009,18 +1009,18 @@ async fn handle_client_message(
             match engine.stop(&context.guild_id, job_id, source).await {
                 Ok(outcome) => {
                     debug!(stopped = outcome.stopped.len(), "stop.request appliqué");
-                    // A stop without a job id stops the guild's playback for
-                    // everyone: journal it like the console's stop route.
-                    if job_id.is_none() {
-                        crate::http::overlay::record_playback_stop(
-                            state,
-                            db,
-                            &context.guild_id,
-                            context.client_id,
-                            outcome.stopped.len(),
-                        )
-                        .await;
-                    }
+                    // A stop that ended a job ended it for every overlay of
+                    // the guild, whether it named the job or not: journal it
+                    // like the console's stop route. One that stopped nothing
+                    // (a late overlay naming a finished media) is not recorded.
+                    crate::http::overlay::record_playback_stop(
+                        state,
+                        db,
+                        &context.guild_id,
+                        context.client_id,
+                        outcome.stopped.len(),
+                    )
+                    .await;
                 }
                 Err(error) => {
                     warn!(error = %error, "échec de stop.request");

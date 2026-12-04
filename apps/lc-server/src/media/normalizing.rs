@@ -9,7 +9,8 @@
 //! measuring the track again.
 //!
 //! Every failure before the first fragment aborts the meter, the output and the
-//! acquisition files: the caller then falls back to the full ingestion.
+//! acquisition files: the caller then falls back to the full ingestion. A
+//! borrowed file (an upload) is never aborted: it belongs to its caller.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -18,7 +19,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use lc_domain::MediaKind;
-use lc_media::acquire::{start_acquisition as start_acquire, AcquirePlan, Acquired};
+use lc_media::acquire::{start_acquisition as start_acquire, AcquirePlan, Acquired, BorrowedFile};
 use lc_media::config::{MediaConfig, VideoEncoder};
 use lc_media::declared_duration::declares_duration;
 use lc_media::error::{MediaError, MediaErrorCode, MediaResult};
@@ -412,7 +413,7 @@ struct Shared {
 impl Drop for Shared {
     fn drop(&mut self) {
         if self.retired.load(Ordering::Acquire) {
-            abort_acquisition(&self.acquired);
+            self.acquired.abort();
         }
     }
 }
@@ -502,7 +503,7 @@ impl Drop for OpenGuard {
             meter.abort();
         }
         if let Some(acquired) = &self.acquired {
-            abort_acquisition(acquired);
+            acquired.abort();
         }
     }
 }
@@ -530,10 +531,7 @@ impl NormalizingSource {
         let mut guard = OpenGuard::default();
 
         let acquired = processes.start_acquisition(plan, config, spool_dir).await?;
-        guard.acquired = Some(Acquired {
-            main: acquired.main.clone(),
-            audio: acquired.audio.clone(),
-        });
+        guard.acquired = Some(acquired.clone());
 
         // The meter starts before the probe, and the decision budget counts
         // from this moment: a slow probe cannot delay the first fragment.
@@ -876,7 +874,7 @@ impl ProgressiveSource for NormalizingSource {
             // with the last of them (see `Drop for Shared`).
             self.shared.retired.store(true, Ordering::Release);
             if Arc::strong_count(&self.shared) == 1 {
-                abort_acquisition(&self.shared.acquired);
+                self.shared.acquired.abort();
             }
         }
     }
@@ -905,6 +903,10 @@ impl ProgressiveSource for NormalizingSource {
                 .as_ref()
                 .map(|audio| audio.path().to_path_buf()),
         })
+    }
+
+    fn whole_upload(&self) -> Option<BorrowedFile> {
+        self.shared.acquired.whole_borrowed()
     }
 }
 
@@ -974,14 +976,6 @@ fn feed(file: &GrowingFile) -> InputFeed {
         InputFeed::File(file.path().to_path_buf())
     } else {
         InputFeed::Stdin(file.clone())
-    }
-}
-
-/// Aborts both acquisition files, if any.
-fn abort_acquisition(acquired: &Acquired) {
-    acquired.main.abort();
-    if let Some(audio) = &acquired.audio {
-        audio.abort();
     }
 }
 
@@ -1055,7 +1049,7 @@ fn source_kind(plan: &AcquirePlan) -> &'static str {
         AcquirePlan::Split { .. } => "split",
         AcquirePlan::Http { .. } => "http",
         AcquirePlan::YtdlpSingle { .. } => "ytdlp",
-        AcquirePlan::Growing(_) => "growing",
+        AcquirePlan::Borrowed(_) => "upload",
     }
 }
 

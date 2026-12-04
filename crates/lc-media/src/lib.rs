@@ -61,6 +61,7 @@ pub mod translate;
 pub mod tweet_card;
 pub mod tweet_card_video;
 pub mod twitch;
+pub mod upload_pace;
 pub mod web;
 
 pub use crate::cache::{

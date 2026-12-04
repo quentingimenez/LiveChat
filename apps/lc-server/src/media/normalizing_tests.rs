@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use lc_media::acquire::{AcquirePlan, Acquired};
+use lc_media::acquire::{AcquirePlan, Acquired, BorrowedFile};
 use lc_media::config::MediaConfig;
 use lc_media::error::{MediaError, MediaErrorCode, MediaResult};
 use lc_media::fragmented::{FragmentedJob, InputFeed, OutputInputs, VideoTreatment};
@@ -33,7 +33,7 @@ use super::normalizing::{
     FfmpegProcesses, LiveMeter, LiveOutput, MediaProcesses, NormalizedOutcome, NormalizingSource,
     PermitProcesses,
 };
-use super::progressive::ProgressiveSource;
+use super::progressive::{NormalizingOpener, ProgressiveOpener, ProgressiveSource};
 
 /// How the inputs of a recorded fragmented job were fed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -208,6 +208,14 @@ impl MediaProcesses for FakeProcesses {
         _config: &MediaConfig,
         dir: &Path,
     ) -> MediaResult<Acquired> {
+        if let AcquirePlan::Borrowed(borrowed) = plan {
+            self.state.lock().unwrap().main_file = Some(borrowed.file.clone());
+            return Ok(Acquired {
+                main: borrowed.file,
+                audio: None,
+                owner: Some(borrowed.owner),
+            });
+        }
         let sequence = self.sequence.fetch_add(1, Ordering::SeqCst);
         let (mut main_writer, main_file) =
             growing_file(dir.join(format!("fake-{sequence}-main.bin"))).expect("main spool");
@@ -235,6 +243,7 @@ impl MediaProcesses for FakeProcesses {
         Ok(Acquired {
             main: main_file,
             audio,
+            owner: None,
         })
     }
 
@@ -1447,6 +1456,230 @@ async fn a_running_window_keeps_the_acquisition_of_a_retired_source() {
 
     drop(window);
     assert!(!main.path().exists(), "the source survived its last window");
+}
+
+/// A file that belongs to the caller, as an upload still being received.
+struct Borrowed {
+    writer: GrowingWriter,
+    file: GrowingFile,
+    /// Dropped with its last owner.
+    owner: Arc<()>,
+}
+
+impl Borrowed {
+    async fn new(dir: &TempDir) -> Self {
+        let (mut writer, file) =
+            growing_file(dir.path().join("upload.bin")).expect("borrowed spool");
+        writer.append(b"upload-bytes").await.expect("append");
+        Self {
+            writer,
+            file,
+            owner: Arc::new(()),
+        }
+    }
+
+    fn plan(&self) -> AcquirePlan {
+        AcquirePlan::Borrowed(BorrowedFile {
+            file: self.file.clone(),
+            owner: Arc::clone(&self.owner) as Arc<_>,
+        })
+    }
+
+    /// Whether the caller can go on as if nothing had read its file.
+    async fn assert_untouched(&mut self) {
+        assert!(!self.file.is_finished(), "the borrowed file was stopped");
+        assert!(self.file.path().exists(), "the borrowed file was removed");
+        self.writer
+            .append(b"more")
+            .await
+            .expect("the upload can go on");
+    }
+}
+
+/// The upload goes on after a pipeline that could not start.
+#[tokio::test(start_paused = true)]
+async fn a_failed_opening_leaves_the_borrowed_file() {
+    let dir = TempDir::new().expect("temp dir");
+    let mut borrowed = Borrowed::new(&dir).await;
+    let processes = Arc::new(FakeProcesses::new(probe_video()).with_first_fragment_failure());
+    let task = open_task(
+        Arc::clone(&processes),
+        MediaConfig::default(),
+        borrowed.plan(),
+        dir.path().join("spool"),
+    );
+    std::fs::create_dir_all(dir.path().join("spool")).expect("spool dir");
+    let sender = wait_for_meter(&processes).await;
+    sender.send_modify(|progress| progress.complete = true);
+    open_error(task.await.expect("task"));
+
+    assert_eq!(processes.output_aborts(), 1);
+    assert_eq!(processes.meter_aborts(), 1);
+    borrowed.assert_untouched().await;
+    assert_eq!(Arc::strong_count(&borrowed.owner), 1, "the owner leaked");
+}
+
+/// A cancelled opening leaves the upload alone too.
+#[tokio::test(start_paused = true)]
+async fn a_cancelled_opening_leaves_the_borrowed_file() {
+    let dir = TempDir::new().expect("temp dir");
+    let mut borrowed = Borrowed::new(&dir).await;
+    let processes = Arc::new(FakeProcesses::new(probe_video()));
+    let task = open_task(
+        Arc::clone(&processes),
+        MediaConfig::default(),
+        borrowed.plan(),
+        dir.path().to_path_buf(),
+    );
+    let _sender = wait_for_meter(&processes).await;
+    task.abort();
+    drop(task.await);
+
+    assert_eq!(processes.meter_aborts(), 1);
+    borrowed.assert_untouched().await;
+    assert_eq!(Arc::strong_count(&borrowed.owner), 1, "the owner leaked");
+}
+
+/// Stopping the stream stops what it started, not the upload it reads.
+#[tokio::test(start_paused = true)]
+async fn an_abort_leaves_the_borrowed_file() {
+    let dir = TempDir::new().expect("temp dir");
+    let mut borrowed = Borrowed::new(&dir).await;
+    let processes = Arc::new(FakeProcesses::new(probe_video()));
+    let task = open_task(
+        Arc::clone(&processes),
+        MediaConfig::default(),
+        borrowed.plan(),
+        dir.path().to_path_buf(),
+    );
+    let sender = wait_for_meter(&processes).await;
+    sender.send_modify(|progress| progress.complete = true);
+    let source = task.await.expect("task").expect("open");
+
+    source.abort();
+    assert_eq!(processes.meter_aborts(), 1);
+    assert_eq!(processes.output_aborts(), 1);
+    borrowed.assert_untouched().await;
+    drop(source);
+    borrowed.assert_untouched().await;
+}
+
+/// A stream that fails once its upload is here still gives the file back, with
+/// what keeps it on disk.
+#[tokio::test(start_paused = true)]
+async fn a_stream_gives_its_upload_back_once_received_whole() {
+    let dir = TempDir::new().expect("temp dir");
+    let borrowed = Borrowed::new(&dir).await;
+    let processes = Arc::new(FakeProcesses::new(probe_video()));
+    let task = open_task(
+        Arc::clone(&processes),
+        MediaConfig::default(),
+        borrowed.plan(),
+        dir.path().to_path_buf(),
+    );
+    let sender = wait_for_meter(&processes).await;
+    sender.send_modify(|progress| progress.complete = true);
+    let source = task.await.expect("task").expect("open");
+    assert!(source.whole_upload().is_none(), "the upload still runs");
+
+    borrowed.writer.complete();
+
+    let whole = source.whole_upload().expect("the received file");
+    assert_eq!(whole.file.path(), borrowed.file.path());
+    drop(source);
+    assert_eq!(
+        Arc::strong_count(&borrowed.owner),
+        2,
+        "the file went with the stream"
+    );
+}
+
+/// The upload folder must outlive every reader of the upload.
+#[tokio::test(start_paused = true)]
+async fn the_owner_is_kept_until_the_last_window_is_gone() {
+    let dir = TempDir::new().expect("temp dir");
+    let borrowed = Borrowed::new(&dir).await;
+    let processes = Arc::new(FakeProcesses::new(probe_video()));
+    let task = open_task(
+        Arc::clone(&processes),
+        MediaConfig::default(),
+        borrowed.plan(),
+        dir.path().to_path_buf(),
+    );
+    let sender = wait_for_meter(&processes).await;
+    sender.send_modify(|progress| progress.complete = true);
+    let source = task.await.expect("task").expect("open");
+    let window = source.window(1_234).await.expect("window");
+
+    source.abort();
+    drop(source);
+    assert_eq!(
+        Arc::strong_count(&borrowed.owner),
+        2,
+        "a window lost the folder it reads"
+    );
+    drop(window);
+    assert_eq!(Arc::strong_count(&borrowed.owner), 1, "the owner leaked");
+}
+
+/// The opener of the server reads an upload without owning it.
+#[tokio::test(start_paused = true)]
+async fn the_opener_streams_a_borrowed_file() {
+    let dir = TempDir::new().expect("temp dir");
+    let mut borrowed = Borrowed::new(&dir).await;
+    let processes = Arc::new(FakeProcesses::new(probe_video()));
+    let opener = NormalizingOpener::new(Arc::clone(&processes) as Arc<dyn MediaProcesses>);
+    let config = MediaConfig::default();
+    assert_eq!(
+        opener
+            .declared_duration(&config, &borrowed.file)
+            .await
+            .expect("duration"),
+        Some(600.0)
+    );
+
+    let input = BorrowedFile {
+        file: borrowed.file.clone(),
+        owner: Arc::clone(&borrowed.owner) as Arc<_>,
+    };
+    let spool = dir.path().to_path_buf();
+    let task = tokio::spawn(async move { opener.open_file(&config, input, &spool).await });
+    let sender = wait_for_meter(&processes).await;
+    sender.send_modify(|progress| progress.complete = true);
+    let source = task.await.expect("task").expect("open");
+
+    assert_eq!(source.head().duration_cs, Some(60_000));
+    assert_eq!(
+        source.finalize_inputs().expect("inputs").main,
+        borrowed.file.path()
+    );
+    source.abort();
+    borrowed.assert_untouched().await;
+}
+
+/// An upload that fails before the first fragment refuses the stream.
+#[tokio::test(start_paused = true)]
+async fn a_failed_borrowed_file_refuses_the_opening() {
+    let dir = TempDir::new().expect("temp dir");
+    let Borrowed {
+        writer,
+        file,
+        owner,
+    } = Borrowed::new(&dir).await;
+    let processes = Arc::new(FakeProcesses::new(probe_video()));
+    let task = open_task(
+        Arc::clone(&processes),
+        MediaConfig::default(),
+        AcquirePlan::Borrowed(BorrowedFile { file, owner }),
+        dir.path().to_path_buf(),
+    );
+    let _sender = wait_for_meter(&processes).await;
+    writer.fail(MediaError::new(
+        MediaErrorCode::DownloadFailed,
+        "upload cancelled",
+    ));
+    let error = open_error(task.await.expect("task"));
+    assert!(error.message().contains("upload cancelled"), "{error:?}");
 }
 
 /// A seek replaced while its window still starts leaves nothing behind.

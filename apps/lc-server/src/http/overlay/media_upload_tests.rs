@@ -341,7 +341,7 @@ pub(super) fn complete_request(token: &str, upload_id: &str) -> Request<Body> {
     upload_id_request(Method::POST, token, upload_id, "/complete")
 }
 
-fn cancel_request(token: &str, upload_id: &str) -> Request<Body> {
+pub(super) fn cancel_request(token: &str, upload_id: &str) -> Request<Body> {
     upload_id_request(Method::DELETE, token, upload_id, "")
 }
 
@@ -365,7 +365,7 @@ fn compose_request(token: &str, body: Value) -> Request<Body> {
 }
 
 /// Opens an upload of `size` bytes and returns its id.
-async fn open_upload(app: &Router, token: &str, description: Value) -> String {
+pub(super) async fn open_upload(app: &Router, token: &str, description: Value) -> String {
     let (status, body) = send_json(app, create_request(token, &description)).await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     body["uploadId"].as_str().unwrap().to_owned()
@@ -939,6 +939,144 @@ async fn open_uploads_are_limited_per_client_and_expire_when_idle() {
     open_upload(&app, TOKEN, description).await;
 }
 
+/// A part whose bytes the test sends one by one.
+///
+/// Returns the sender of the bytes and the running request; dropping the sender
+/// ends the part.
+pub(super) fn open_part(
+    app: &Router,
+    upload_id: &str,
+    offset: usize,
+) -> (
+    tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    tokio::task::JoinHandle<(StatusCode, Value)>,
+) {
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    let chunks = stream::poll_fn(move |context| {
+        receiver
+            .poll_recv(context)
+            .map(|chunk| chunk.map(Ok::<_, std::io::Error>))
+    });
+    let request = part_request(TOKEN, upload_id, offset, Body::from_stream(chunks));
+    let app = app.clone();
+    let part = tokio::spawn(async move { send_json(&app, request).await });
+    (sender, part)
+}
+
+/// Waits (bounded) until `condition` holds.
+pub(super) async fn wait_until(what: &str, condition: impl Fn() -> bool) {
+    let deadline = Instant::now() + StdDuration::from_secs(10);
+    while !condition() {
+        assert!(Instant::now() < deadline, "{what}");
+        tokio::time::sleep(StdDuration::from_millis(5)).await;
+    }
+}
+
+/// A play can start while the upload runs: the bytes are readable at once.
+#[tokio::test]
+async fn received_bytes_are_readable_before_the_part_ends() {
+    let dir = TempDir::new().unwrap();
+    let (app, db, state, _hub) = harness(&dir.path().join("media"), 4).await;
+    insert_client(&db, OverlaySessionMode::Normal, TOKEN).await;
+    let description = json!({"filename": "photo.png", "size": TINY_PNG.len()});
+    let upload_id = open_upload(&app, TOKEN, description).await;
+    let file = state.uploads.file(&upload_id).expect("upload file");
+
+    let (sender, part) = open_part(&app, &upload_id, 0);
+    sender.send(TINY_PNG[..20].to_vec()).unwrap();
+    wait_until("the first bytes never came", || file.received() == 20).await;
+    assert_eq!(file.read_at(5, 100).await.unwrap(), &TINY_PNG[5..20]);
+    assert!(!part.is_finished());
+    assert!(!file.is_finished());
+
+    sender.send(TINY_PNG[20..].to_vec()).unwrap();
+    drop(sender);
+    let (status, body) = part.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["received"], TINY_PNG.len());
+    assert!(!file.is_finished(), "only `complete` ends the file");
+
+    let (status, body) = send_json(&app, complete_request(TOKEN, &upload_id)).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert!(file.is_finished());
+    assert_eq!(file.failure(), None);
+}
+
+/// A cancelled upload stops at once, even in the middle of a part: what plays
+/// it must not wait for bytes nobody wants any more.
+#[tokio::test]
+async fn a_cancelled_upload_fails_its_file_during_a_part() {
+    let dir = TempDir::new().unwrap();
+    let (app, db, state, _hub) = harness(&dir.path().join("media"), 4).await;
+    insert_client(&db, OverlaySessionMode::Normal, TOKEN).await;
+    let description = json!({"filename": "photo.png", "size": TINY_PNG.len()});
+    let upload_id = open_upload(&app, TOKEN, description).await;
+    let file = state.uploads.file(&upload_id).expect("upload file");
+    let path = file.path().to_path_buf();
+
+    let (sender, part) = open_part(&app, &upload_id, 0);
+    sender.send(TINY_PNG[..20].to_vec()).unwrap();
+    wait_until("the first bytes never came", || file.received() == 20).await;
+
+    let (status, _) = send_json(&app, cancel_request(TOKEN, &upload_id)).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, body) = tokio::time::timeout(StdDuration::from_secs(10), part)
+        .await
+        .expect("the part outlived its upload")
+        .unwrap();
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"], "upload_not_found");
+    assert!(file.failure().is_some(), "the file was not failed");
+    wait_until("the received file was kept", || !path.exists()).await;
+    drop(sender);
+}
+
+#[tokio::test]
+async fn an_upload_cancelled_between_two_parts_fails_its_file() {
+    let dir = TempDir::new().unwrap();
+    let (app, db, state, _hub) = harness(&dir.path().join("media"), 4).await;
+    insert_client(&db, OverlaySessionMode::Normal, TOKEN).await;
+    let description = json!({"filename": "photo.png", "size": TINY_PNG.len()});
+    let upload_id = open_upload(&app, TOKEN, description).await;
+    let file = state.uploads.file(&upload_id).expect("upload file");
+
+    let (status, _) = send_json(&app, cancel_request(TOKEN, &upload_id)).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(file.failure().is_some());
+    assert!(!file.path().exists(), "the received file was kept");
+}
+
+#[tokio::test]
+async fn an_incomplete_upload_fails_its_file() {
+    let dir = TempDir::new().unwrap();
+    let (app, db, state, _hub) = harness(&dir.path().join("media"), 4).await;
+    insert_client(&db, OverlaySessionMode::Normal, TOKEN).await;
+    let description = json!({"filename": "photo.png", "size": TINY_PNG.len()});
+    let upload_id = open_upload(&app, TOKEN, description).await;
+    let file = state.uploads.file(&upload_id).expect("upload file");
+
+    let (status, _) = send_json(&app, complete_request(TOKEN, &upload_id)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(file.failure().is_some());
+    assert!(!file.path().exists(), "the received file was kept");
+}
+
+#[tokio::test]
+async fn an_idle_upload_fails_its_file() {
+    let dir = TempDir::new().unwrap();
+    let (app, db, state, _hub) = harness(&dir.path().join("media"), 4).await;
+    insert_client(&db, OverlaySessionMode::Normal, TOKEN).await;
+    let description = json!({"filename": "photo.png", "size": TINY_PNG.len()});
+    let upload_id = open_upload(&app, TOKEN, description).await;
+    let file = state.uploads.file(&upload_id).expect("upload file");
+
+    state
+        .uploads
+        .purge_idle(Instant::now() + super::media_upload::IDLE_TIMEOUT);
+    assert!(file.failure().is_some());
+    assert!(!file.path().exists(), "the received file was kept");
+}
+
 /// A second valid PNG: [`TINY_PNG`] followed by bytes ignored after `IEND`.
 fn other_png() -> Vec<u8> {
     let mut bytes = TINY_PNG.to_vec();
@@ -1450,7 +1588,7 @@ fn lookup_request(token: Option<&str>, body: Value) -> Request<Body> {
 }
 
 /// Inserts a READY upload-cache asset whose bytes exist on disk.
-async fn insert_cached_upload(db: &Db, media_dir: &Path, hex: &str) -> MediaAsset {
+pub(super) async fn insert_cached_upload(db: &Db, media_dir: &Path, hex: &str) -> MediaAsset {
     let path = media_dir.join(format!("cached-upload-{hex}.mp4"));
     tokio::fs::write(&path, b"cached-media").await.unwrap();
     let asset = MediaAsset {
@@ -1477,7 +1615,7 @@ async fn insert_cached_upload(db: &Db, media_dir: &Path, hex: &str) -> MediaAsse
     asset
 }
 
-async fn insert_board_item_for(db: &Db, guild_id: &GuildId, asset_id: MediaAssetId) {
+pub(super) async fn insert_board_item_for(db: &Db, guild_id: &GuildId, asset_id: MediaAssetId) {
     let item = MediaBoardItem {
         id: MediaBoardItemId::new_v4(),
         guild_id: guild_id.clone(),
@@ -1810,6 +1948,39 @@ async fn a_montage_source_with_a_picture_and_a_sound_is_a_video() {
     });
     let (status, body) = send_json(&app, compose_request(TOKEN, body)).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+}
+
+/// The montage reads the file later: it must outlive the upload.
+#[tokio::test]
+async fn a_montage_source_keeps_its_file_until_it_is_discarded() {
+    let dir = TempDir::new().unwrap();
+    let probe = fake_ffprobe(dir.path(), AUDIO_PROBE_JSON);
+    let (app, db, state, _hub) = harness_with_probe(&dir.path().join("media"), 4, &probe).await;
+    insert_client(&db, OverlaySessionMode::Normal, TOKEN).await;
+    let content = b"fake sound";
+    let upload_id = open_upload(
+        &app,
+        TOKEN,
+        json!({"filename": "son.mp3", "purpose": "montage", "size": content.len()}),
+    )
+    .await;
+    let file = state.uploads.file(&upload_id).expect("upload file");
+    let (status, body) = send_json(
+        &app,
+        part_request(TOKEN, &upload_id, 0, Body::from(content.to_vec())),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = send_json(&app, complete_request(TOKEN, &upload_id)).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    assert_eq!(std::fs::read(file.path()).unwrap(), content);
+    assert_eq!(file.failure(), None, "the file was received whole");
+
+    let source_id = body["sourceId"].as_str().expect("sourceId");
+    let (status, _) = send_json(&app, discard_montage_source_request(TOKEN, source_id)).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    wait_until("the montage file was kept", || !file.path().exists()).await;
 }
 
 #[tokio::test]

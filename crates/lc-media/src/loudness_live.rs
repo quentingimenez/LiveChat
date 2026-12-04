@@ -261,16 +261,7 @@ impl LoudnessMeter {
                 _ = stopped.wait_for(|stop| *stop) => None,
             };
             let input_whole = end_of_input(feeder, &input).await.is_ok();
-            progress_tx.send_modify(|state| match outcome {
-                Some(summary) if input_whole => {
-                    state.complete = true;
-                    if let Some(summary) = summary {
-                        state.integrated_lufs = Some(summary.integrated_lufs);
-                        state.sample_peak_dbfs = Some(summary.true_peak_dbtp);
-                    }
-                }
-                _ => state.failed = true,
-            });
+            progress_tx.send_modify(|state| state.end(outcome, input_whole));
         });
         Ok(Self { progress, stop })
     }
@@ -283,6 +274,26 @@ impl LoudnessMeter {
     /// Stops ffmpeg; the measurement ends as failed unless already complete.
     pub fn abort(&self) {
         self.stop.send_replace(true);
+    }
+}
+
+impl LoudnessProgress {
+    /// Records the end of ffmpeg: `None` when it failed, else the summary it
+    /// printed.
+    ///
+    /// A measurement of nothing is a failure: ffmpeg ends well, without decoding
+    /// anything, on a piped MP4 whose index comes last.
+    fn end(&mut self, outcome: Option<Option<Loudness>>, input_whole: bool) {
+        match outcome {
+            Some(summary) if input_whole && self.measured_sec > 0.0 => {
+                self.complete = true;
+                if let Some(summary) = summary {
+                    self.integrated_lufs = Some(summary.integrated_lufs);
+                    self.sample_peak_dbfs = Some(summary.true_peak_dbtp);
+                }
+            }
+            _ => self.failed = true,
+        }
     }
 }
 
@@ -609,6 +620,30 @@ mod tests {
         );
     }
 
+    /// Its volume is unknown, not silent.
+    #[test]
+    fn a_measurement_of_nothing_is_a_failure() {
+        let silence = Some(Loudness {
+            integrated_lufs: -70.0,
+            true_peak_dbtp: 0.0,
+        });
+        let ended = |measured_sec: f64, outcome: Option<Option<Loudness>>, whole: bool| {
+            let mut state = progress(measured_sec, -20.0);
+            state.end(outcome, whole);
+            assert_ne!(state.complete, state.failed);
+            state
+        };
+        assert!(ended(0.0, Some(silence), true).failed);
+        assert!(ended(0.0, Some(None), true).failed);
+        assert!(ended(30.0, None, true).failed);
+        assert!(ended(30.0, Some(silence), false).failed);
+        let measured = ended(0.1, Some(silence), true);
+        assert!(measured.complete);
+        assert_eq!(measured.integrated_lufs, Some(-70.0));
+        assert_eq!(measured.sample_peak_dbfs, Some(0.0));
+        assert_eq!(ended(0.1, Some(None), true).integrated_lufs, Some(-20.0));
+    }
+
     #[test]
     fn missing_integrated_loudness_keeps_the_level() {
         let mut done = progress(30.0, 0.0);
@@ -820,6 +855,59 @@ mod tests {
         .await
         .expect("measurement ends");
         assert!(last.failed && !last.complete, "{last:?}");
+    }
+
+    /// The whole file is here, but its index cannot be read first in a pipe.
+    #[tokio::test]
+    #[ignore = "nécessite ffmpeg/ffprobe installés"]
+    async fn an_index_at_the_end_cannot_be_measured() {
+        let config = MediaConfig::default();
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (name, flags, measured) in [("end", "0", false), ("start", "+faststart", true)] {
+            let sample = dir.path().join(format!("{name}.mp4"));
+            run_ffmpeg(
+                &config,
+                &[
+                    "-hide_banner",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=size=320x240:rate=25:duration=4",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=440:duration=4:sample_rate=48000",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-movflags",
+                    flags,
+                    sample.to_str().expect("utf-8 path"),
+                ],
+            )
+            .await;
+            let (mut writer, file) =
+                crate::growing::growing_file(dir.path().join(format!("in-{name}"))).expect("spool");
+            writer
+                .append(&std::fs::read(&sample).expect("sample"))
+                .await
+                .expect("append");
+            writer.complete();
+            let meter = LoudnessMeter::spawn(&config, file).expect("spawn");
+            let mut progress = meter.progress();
+            let ended = tokio::time::timeout(
+                Duration::from_secs(30),
+                progress.wait_for(|state| state.complete || state.failed),
+            )
+            .await
+            .expect("measurement ends")
+            .expect("published end")
+            .to_owned();
+            assert_eq!(
+                (ended.complete, ended.failed),
+                (measured, !measured),
+                "{name}"
+            );
+        }
     }
 
     /// Aborting or dropping a meter stops its ffmpeg, which would otherwise

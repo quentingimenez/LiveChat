@@ -109,6 +109,7 @@ pub(crate) mod media_edit;
 mod media_import;
 mod media_ingestion;
 mod media_upload;
+mod media_upload_stream;
 pub use media_upload::{spawn_upload_cleanup, UploadSessions, MAX_PART_BYTES};
 mod pair;
 mod personal_devices;
@@ -275,6 +276,10 @@ mod media_edit_tests;
 mod media_import_tests;
 #[cfg(test)]
 mod media_progressive_tests;
+#[cfg(test)]
+mod media_upload_ffmpeg_tests;
+#[cfg(test)]
+mod media_upload_stream_tests;
 #[cfg(test)]
 mod media_upload_tests;
 #[cfg(test)]

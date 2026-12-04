@@ -7,11 +7,13 @@
 //! can consume before the download ends. Handing those files to ffmpeg is a
 //! later step; nothing here transcodes or probes.
 
+use std::any::Any;
 use std::collections::VecDeque;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use lc_domain::MediaKind;
@@ -69,8 +71,31 @@ pub enum AcquirePlan {
         /// URL canonique de la source.
         url: String,
     },
-    /// Fichier en croissance déjà fourni par l'appelant.
-    Growing(GrowingFile),
+    /// A growing file of the caller, such as an upload.
+    Borrowed(BorrowedFile),
+}
+
+/// What keeps a borrowed file readable, dropped with its last reader.
+pub type FileOwner = Arc<dyn Any + Send + Sync>;
+
+/// A growing file that belongs to the caller: it is read, but never stopped nor
+/// removed.
+#[derive(Clone)]
+pub struct BorrowedFile {
+    /// File to read.
+    pub file: GrowingFile,
+    /// Kept as long as something may still read the file.
+    pub owner: FileOwner,
+}
+
+impl BorrowedFile {
+    /// The file, once received whole: a conversion that failed can start again
+    /// from it. `None` while it grows, or after it failed.
+    #[must_use]
+    pub fn whole(&self) -> Option<BorrowedFile> {
+        let received = self.file.is_finished() && self.file.failure().is_none();
+        received.then(|| self.clone())
+    }
 }
 
 /// Construit les arguments de `yt-dlp` qui écrivent le média sur la sortie
@@ -225,11 +250,41 @@ pub async fn plan_acquisition(
 }
 
 /// Fichiers en croissance produits par une acquisition.
+#[derive(Clone)]
 pub struct Acquired {
     /// Piste principale : vidéo, ou seul flux de la source.
     pub main: GrowingFile,
     /// Piste audio séparée d'une acquisition YouTube.
     pub audio: Option<GrowingFile>,
+    /// Owner of a borrowed main file; `None` when the acquisition owns its files.
+    pub owner: Option<FileOwner>,
+}
+
+impl Acquired {
+    /// Stops the acquisition and removes its files.
+    ///
+    /// A borrowed file is left as it is: its caller still needs it.
+    pub fn abort(&self) {
+        if self.owner.is_some() {
+            return;
+        }
+        self.main.abort();
+        if let Some(audio) = &self.audio {
+            audio.abort();
+        }
+    }
+
+    /// The borrowed main file, once received whole (see [`BorrowedFile::whole`]).
+    /// `None` for files the acquisition owns: they go with it.
+    #[must_use]
+    pub fn whole_borrowed(&self) -> Option<BorrowedFile> {
+        let owner = Arc::clone(self.owner.as_ref()?);
+        BorrowedFile {
+            file: self.main.clone(),
+            owner,
+        }
+        .whole()
+    }
 }
 
 /// Démarre l'acquisition décrite par `plan`.
@@ -250,9 +305,10 @@ pub async fn start_acquisition(
         )
     })?;
     match plan {
-        AcquirePlan::Growing(file) => Ok(Acquired {
+        AcquirePlan::Borrowed(BorrowedFile { file, owner }) => Ok(Acquired {
             main: file,
             audio: None,
+            owner: Some(owner),
         }),
         AcquirePlan::Http { url, headers } => {
             let header_pairs = header_pairs(&headers);
@@ -265,7 +321,11 @@ pub async fn start_acquisition(
             )
             .await?;
             let main = spool_response(response, &url, config.download.max_size_bytes, dir)?;
-            Ok(Acquired { main, audio: None })
+            Ok(Acquired {
+                main,
+                audio: None,
+                owner: None,
+            })
         }
         AcquirePlan::YtdlpSingle { url } => {
             // `b` asks for one best file. A site that only exposes split
@@ -273,7 +333,11 @@ pub async fn start_acquisition(
             // then falls back to the regular yt-dlp download.
             let sequence = next_sequence();
             let main = spawn_ytdlp_stream(config, &url, "b", dir, sequence, "main")?;
-            Ok(Acquired { main, audio: None })
+            Ok(Acquired {
+                main,
+                audio: None,
+                owner: None,
+            })
         }
         AcquirePlan::Split { url } => {
             let (video_format, audio_format) = split_formats(config);
@@ -290,6 +354,7 @@ pub async fn start_acquisition(
             Ok(Acquired {
                 main,
                 audio: Some(audio),
+                owner: None,
             })
         }
     }
@@ -965,6 +1030,52 @@ mod tests {
         }
     }
 
+    fn borrowed(dir: &TempDir, name: &str) -> (GrowingWriter, BorrowedFile) {
+        let (writer, file) = growing_file(dir.path().join(name)).unwrap();
+        let owner: FileOwner = Arc::new(());
+        (writer, BorrowedFile { file, owner })
+    }
+
+    #[tokio::test]
+    async fn a_borrowed_file_is_whole_once_received_without_failure() {
+        let dir = TempDir::new().unwrap();
+        let (mut writer, growing) = borrowed(&dir, "growing");
+        writer.append(b"bytes").await.unwrap();
+        assert!(growing.whole().is_none(), "still growing");
+        writer.complete();
+        let whole = growing.whole().expect("received whole");
+        assert_eq!(whole.file.path(), growing.file.path());
+        assert_eq!(
+            Arc::strong_count(&growing.owner),
+            2,
+            "the copy keeps the file"
+        );
+
+        let (failed_writer, failed) = borrowed(&dir, "failed");
+        failed_writer.fail(MediaError::new(MediaErrorCode::DownloadFailed, "cancelled"));
+        assert!(failed.whole().is_none(), "a failed upload is not whole");
+    }
+
+    #[tokio::test]
+    async fn only_a_borrowed_acquisition_gives_its_file_back() {
+        let dir = TempDir::new().unwrap();
+        let (writer, upload) = borrowed(&dir, "upload");
+        writer.complete();
+        let mut acquired = Acquired {
+            main: upload.file.clone(),
+            audio: None,
+            owner: Some(Arc::clone(&upload.owner)),
+        };
+        let whole = acquired.whole_borrowed().expect("the upload");
+        assert_eq!(whole.file.path(), upload.file.path());
+
+        acquired.owner = None;
+        assert!(
+            acquired.whole_borrowed().is_none(),
+            "an own file goes with it"
+        );
+    }
+
     #[tokio::test]
     async fn youtube_is_acquired_as_two_tracks() {
         let config = MediaConfig::default();
@@ -1471,19 +1582,46 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_existing_growing_file_is_returned_as_is() {
+    async fn a_borrowed_file_is_returned_as_is_with_its_owner() {
         let dir = TempDir::new().expect("dossier temporaire");
         let (writer, file) = growing_file(dir.path().join("already.bin")).expect("fichier");
+        let owner = std::sync::Arc::new(());
         let acquired = start_acquisition(
-            AcquirePlan::Growing(file.clone()),
+            AcquirePlan::Borrowed(BorrowedFile {
+                file: file.clone(),
+                owner: owner.clone(),
+            }),
             &MediaConfig::default(),
             dir.path(),
         )
         .await
-        .expect("plan Growing");
+        .expect("plan Borrowed");
         assert_eq!(acquired.main.path(), file.path());
         assert!(acquired.audio.is_none());
+        assert_eq!(std::sync::Arc::strong_count(&owner), 2);
+        drop(acquired);
+        assert_eq!(std::sync::Arc::strong_count(&owner), 1);
         writer.complete();
+    }
+
+    #[tokio::test]
+    async fn only_the_files_of_the_acquisition_are_aborted() {
+        let dir = TempDir::new().expect("dossier temporaire");
+        let (_main_writer, main) = growing_file(dir.path().join("main.bin")).expect("fichier");
+        let (_audio_writer, audio) = growing_file(dir.path().join("audio.bin")).expect("fichier");
+        let mut acquired = Acquired {
+            main: main.clone(),
+            audio: Some(audio.clone()),
+            owner: Some(std::sync::Arc::new(())),
+        };
+        acquired.abort();
+        assert!(!main.is_finished() && main.path().exists());
+        assert!(!audio.is_finished() && audio.path().exists());
+
+        acquired.owner = None;
+        acquired.abort();
+        assert!(main.is_finished() && !main.path().exists());
+        assert!(audio.is_finished() && !audio.path().exists());
     }
 
     #[tokio::test]

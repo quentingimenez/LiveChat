@@ -56,6 +56,24 @@
                       "category":  "local"
                   },
                   {
+                      "file":  "apps/lc-server/src/http/overlay/media_upload_ffmpeg_tests.rs",
+                      "function":  "an_audio_upload_plays_before_its_end",
+                      "filter":  "http::overlay::media_upload_ffmpeg_tests::an_audio_upload_plays_before_its_end",
+                      "category":  "local"
+                  },
+                  {
+                      "file":  "apps/lc-server/src/http/overlay/media_upload_ffmpeg_tests.rs",
+                      "function":  "an_upload_plays_before_its_end_at_the_right_level",
+                      "filter":  "http::overlay::media_upload_ffmpeg_tests::an_upload_plays_before_its_end_at_the_right_level",
+                      "category":  "local"
+                  },
+                  {
+                      "file":  "apps/lc-server/src/http/overlay/media_upload_ffmpeg_tests.rs",
+                      "function":  "an_upload_with_its_index_at_the_end_takes_the_ordinary_path",
+                      "filter":  "http::overlay::media_upload_ffmpeg_tests::an_upload_with_its_index_at_the_end_takes_the_ordinary_path",
+                      "category":  "local"
+                  },
+                  {
                       "file":  "apps/lc-server/src/media/normalizing_tests.rs",
                       "function":  "a_long_enough_start_is_probed_at_once",
                       "filter":  "media::normalizing_tests::a_long_enough_start_is_probed_at_once",
@@ -132,6 +150,12 @@
                       "function":  "real_live_plays_through_the_relay_until_stopped",
                       "filter":  "ws::tests::real_live_plays_through_the_relay_until_stopped",
                       "category":  "network"
+                  },
+                  {
+                      "file":  "crates/lc-media/src/loudness_live.rs",
+                      "function":  "an_index_at_the_end_cannot_be_measured",
+                      "filter":  "loudness_live::tests::an_index_at_the_end_cannot_be_measured",
+                      "category":  "local"
                   },
                   {
                       "file":  "crates/lc-media/src/loudness_live.rs",

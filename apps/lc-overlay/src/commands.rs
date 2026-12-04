@@ -1828,7 +1828,7 @@ pub fn media_upload_start(
         server_url: membership.server_url,
         allow_insecure: insecure,
         token: membership.client_token,
-        part_target: upload::PART_TARGET_BYTES,
+        part_sizes: upload::PartSizes::DEFAULT,
     };
     let (sender, receiver) = mpsc::channel::<upload::UploadChunk>(4);
     let task = tauri::async_runtime::spawn(upload::run_upload(target, description, receiver));

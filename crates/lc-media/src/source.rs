@@ -122,6 +122,16 @@ impl MediaSource {
         }
     }
 
+    /// Builds the source of a file that is still being uploaded.
+    ///
+    /// Its content digest is unknown until the last byte: `id` (unique) holds
+    /// its place, until the row takes the key of [`Self::from_upload`].
+    pub fn from_pending_upload(original_filename: impl Into<String>, id: &str) -> Self {
+        let mut source = Self::from_upload(original_filename, "");
+        source.source_hash = format!("upload:pending:{id}");
+        source
+    }
+
     /// Construit une source depuis une URL brute (sans résolution réseau).
     pub fn from_raw(raw: &str) -> Option<Self> {
         let trimmed = raw.trim();
@@ -363,6 +373,12 @@ pub fn normalize_tweet_status_url(raw: &str) -> Option<String> {
 /// Identifiant de statut d'un tweet, si l'URL en est une.
 pub fn tweet_status_id(raw: &str) -> Option<String> {
     tweet_path_parts(raw).map(|(_, status_id)| status_id)
+}
+
+/// Whether a stored `source_url` names an uploaded file: there is no platform
+/// behind it.
+pub fn is_upload_url(source_url: &str) -> bool {
+    source_url.starts_with("upload:")
 }
 
 /// `true` si l'URL est une vidéo YouTube.
@@ -855,6 +871,21 @@ mod tests {
             source_hash(""),
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         );
+    }
+
+    #[test]
+    fn an_upload_has_its_content_as_key_or_its_place_while_it_arrives() {
+        let known = MediaSource::from_upload("clip.mp4", "cafe");
+        let pending = MediaSource::from_pending_upload("clip.mp4", "42");
+
+        assert_eq!(known.source_hash, "upload:sha256:cafe");
+        assert_eq!(pending.source_hash, "upload:pending:42");
+        for source in [known, pending] {
+            assert_eq!(source.canonical_url, "upload:clip.mp4");
+            assert_eq!(source.source_kind, SourceKind::LocalFile);
+            assert!(is_upload_url(&source.canonical_url));
+        }
+        assert!(!is_upload_url("https://example.test/upload:clip.mp4"));
     }
 
     #[test]

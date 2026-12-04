@@ -883,8 +883,12 @@ Rust. `ApiResponse` a la même forme que `guild_api` :
 
 Le shell envoie le fichier en plusieurs requêtes (`docs/rust/server-ingest.md`,
 `/overlay/media-board/uploads`) : il ouvre l'envoi, transmet les morceaux de la
-board en parties brutes qui se terminent avec le morceau atteignant 64 Mio
-(72 Mio au plus, sous les 100 Mo de Cloudflare), puis le termine.
+board en parties brutes, puis le termine. Une partie se termine avec le morceau
+qui atteint sa taille visée : 4 Mio pour la première, puis ce que la précédente
+dit pouvoir envoyer en 2 s (au plus 4 fois la précédente, entre 4 et 64 Mio ;
+72 Mio au plus en tout, sous les 100 Mo de Cloudflare). Un proxy peut garder une
+partie entière avant de la transmettre, et le serveur joue le média dès qu'il en
+a reçu assez.
 
 1. `invoke('media_upload_start', { payload: { guildId?, filename, size, title?, message?, contentType?, replaceItemId?, sha256?, forceRefresh? } })`
    → `{ "uploadId": "uuid-v4" }` (identifiant local du shell).

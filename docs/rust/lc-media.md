@@ -317,6 +317,12 @@ fait écrire par ffmpeg une sortie fragmentée lisible avant la fin
 niveau estimé. `ProgressiveHead` (`progressive_head.rs`) porte les métadonnées
 lues à l'ouverture (content-type, taille annoncée, durée, dimensions).
 
+Un tweet et un commentaire TikTok partagé (`share_comment_id`) ne sont pas
+planifiés : ils se jouent sous forme de carte (texte, auteur, vidéo dans sa
+zone), que seul le téléchargement complet sait rendre. Lire leur vidéo en flux
+montrerait la vidéo seule ; `plan_acquisition` les refuse donc, et l'ingestion
+complète reprend.
+
 Chaque processus `yt-dlp` travaille dans son propre dossier
 `acquire-*-work` (fragments, cookies), supprimé à la fin de sa supervision et au
 démarrage suivant. `declared_duration.rs` dit si l'en-tête d'un fichier encore

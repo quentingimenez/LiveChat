@@ -16,10 +16,11 @@
 //! source that exposes no finalize inputs.
 //!
 //! Every link whose acquisition is plannable is supported (YouTube with two
-//! tracks, TikTok, X, direct files, known `yt-dlp` pages). A source that
+//! tracks, TikTok, direct files, known `yt-dlp` pages). A source that
 //! [`lc_media::acquire::plan_acquisition`] refuses (TikTok music, photo
-//! carousel, HLS manifest, unknown source) makes `start` fail: the classic
-//! ingestion resumes.
+//! carousel or shared comment, tweet, HLS manifest, unknown source) makes
+//! `start` fail: the classic ingestion resumes. Tweets and shared TikTok
+//! comments are played as cards, which only the classic ingestion renders.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -240,7 +241,7 @@ impl ProgressiveOpener for NormalizingOpener {
         resolved: Option<&ResolvedMedia>,
         spool_dir: &Path,
     ) -> MediaResult<Arc<dyn ProgressiveSource>> {
-        let plan = plan_acquisition(source, resolved, config).await?;
+        let plan = plan_acquisition(source, config).await?;
         let source: Arc<NormalizingSource> = NormalizingSource::open(
             Arc::clone(&self.processes),
             config,

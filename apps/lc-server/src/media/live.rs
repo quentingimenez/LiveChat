@@ -197,6 +197,12 @@ impl LiveRelays {
         lock(&self.relays).contains_key(&job_id)
     }
 
+    /// The relay playing this job, if any.
+    #[cfg(test)]
+    pub(crate) fn relay(&self, job_id: PlaybackJobId) -> Option<Arc<Relay>> {
+        lock(&self.relays).get(&job_id).cloned()
+    }
+
     /// Starts the relay of a job unless it already runs.
     pub fn ensure(self: &Arc<Self>, target: LiveTarget) -> Arc<Relay> {
         let mut relays = lock(&self.relays);
@@ -733,6 +739,10 @@ pub(crate) mod fake_tools {
             }
             let stream = [INIT, FRAGMENT_1, FRAGMENT_2].concat();
             std::fs::write(dir.path().join("stream.mp4"), stream).unwrap();
+            // The Linux script copies its standard input with `cat`.
+            if cfg!(windows) {
+                install_copier();
+            }
             let tools = Self { dir };
             tools.set_stream_url(STREAM_URL);
             tools
@@ -819,6 +829,31 @@ pub(crate) mod fake_tools {
             self.set("hold", false);
         }
     }
+
+    /// Command the Windows fake ffmpeg runs to copy its standard input:
+    /// this test binary on `tests::copy_stdin_for_the_fake_ffmpeg`.
+    const COPIER_ENV: &str = "LC_FAKE_FFMPEG_COPIER";
+    /// Set by the fake ffmpeg for the copy it runs, and only there.
+    pub(crate) const COPY_ENV: &str = "LC_FAKE_FFMPEG_COPY";
+    /// Full name of the ignored test that copies (classified `local` in
+    /// `scripts/release/ignored-nightly-tests.json`).
+    const COPIER_TEST: &str = "media::live::tests::copy_stdin_for_the_fake_ffmpeg";
+
+    /// Names the copier in the environment the relay's ffmpeg inherits.
+    /// Stock Windows has no command that copies binary input as it comes, and
+    /// PowerShell, used before, took seconds to start on a loaded machine:
+    /// the relays fed on standard input waited that long for their first image.
+    fn install_copier() {
+        static INSTALLED: std::sync::Once = std::sync::Once::new();
+        INSTALLED.call_once(|| {
+            let mut command = std::ffi::OsString::from("\"");
+            command.push(std::env::current_exe().unwrap());
+            command.push(format!("\" --exact {COPIER_TEST} --ignored"));
+            // Sound on Windows whatever the other threads do (documentation
+            // of `set_var`); the Linux script needs no copier.
+            std::env::set_var(COPIER_ENV, command);
+        });
+    }
 }
 
 #[cfg(test)]
@@ -829,10 +864,28 @@ mod tests {
 
     use lc_domain::{MediaAsset, MediaKind, MediaStatus};
 
-    use super::fake_tools::{FakeLiveTools, FRAGMENT_1, FRAGMENT_2, INIT, STREAM_URL};
+    use super::fake_tools::{FakeLiveTools, COPY_ENV, FRAGMENT_1, FRAGMENT_2, INIT, STREAM_URL};
 
     /// Longest wait of a relay test for what it expects.
     const WAIT: Duration = Duration::from_secs(20);
+
+    /// Not a test: the copy of the Windows fake ffmpeg, as `cat` makes it on
+    /// Linux. Only that script runs it with [`COPY_ENV`] set; a runner that
+    /// takes the ignored tests finds nothing to copy and returns. The copy goes
+    /// to standard error because libtest prints its own lines on standard
+    /// output.
+    #[ignore = "copy of the Windows fake ffmpeg, run by that script only"]
+    #[test]
+    fn copy_stdin_for_the_fake_ffmpeg() {
+        if std::env::var_os(COPY_ENV).is_none() {
+            return;
+        }
+        // The relay may stop reading first: a refused write ends the copy.
+        drop(std::io::copy(
+            &mut std::io::stdin().lock(),
+            &mut std::io::stderr().lock(),
+        ));
+    }
 
     #[derive(Default)]
     struct RecordingEnder {
@@ -962,6 +1015,19 @@ mod tests {
             .expect("le lecteur reçoit quelque chose")
     }
 
+    /// A player that joins as soon as the relay starts, as an overlay does
+    /// when its job plays: it waits for the first image, then reads, so the
+    /// relay is never idle while ffmpeg starts, however long a loaded machine
+    /// takes. A test that only watched the relay's state raced its idle stop
+    /// ([`RELAY_IDLE_STOP`]): with ffmpeg slower than that, the relay stopped
+    /// for want of readers before the second fragment.
+    async fn first_player(relay: &Arc<Relay>) -> LiveReader {
+        tokio::time::timeout(WAIT, relay.subscribe())
+            .await
+            .expect("la première image arrive")
+            .expect("un lecteur dès le départ")
+    }
+
     fn fragment_2_published(relay: &Relay) -> bool {
         lock(&relay.state).recent.back().map(|bytes| bytes.as_ref()) == Some(FRAGMENT_2)
     }
@@ -981,7 +1047,9 @@ mod tests {
         assert!(!bench.relays.is_running(PlaybackJobId::new_v4()));
         assert!(format!("{:?}", bench.relays).contains("relays: 1"));
 
+        let _watching = first_player(&relay).await;
         eventually("le second fragment", || fragment_2_published(&relay)).await;
+        // A player that joins late starts with the init and recent fragments.
         let mut reader = relay.subscribe().await.expect("lecteur");
         assert_eq!(
             next(&mut reader).await.unwrap(),
@@ -1087,6 +1155,7 @@ mod tests {
         remember_probe(bench.target.asset_id, live_stream(&url));
 
         let relay = bench.relays.ensure(bench.target.clone());
+        let _watching = first_player(&relay).await;
         eventually("le second fragment", || fragment_2_published(&relay)).await;
         let mut reader = relay.subscribe().await.expect("lecteur");
         assert_eq!(
@@ -1118,6 +1187,7 @@ mod tests {
         launch_probe(&bench.target);
 
         let relay = bench.relays.ensure(bench.target.clone());
+        let _watching = first_player(&relay).await;
         eventually("le second fragment", || fragment_2_published(&relay)).await;
 
         let runs = bench.tools.ffmpeg_args();
@@ -1215,6 +1285,12 @@ mod tests {
         launch_probe(&bench.target);
 
         let relay = bench.relays.ensure(bench.target.clone());
+        // A player waits from the start (see `first_player`), but the relay
+        // may end before it reads: its wait may end without a reader.
+        let _watching = tokio::spawn({
+            let relay = Arc::clone(&relay);
+            async move { relay.subscribe().await }
+        });
         eventually("la fin du direct", || !bench.ended().is_empty()).await;
         assert_eq!(
             bench.ended(),
@@ -1289,6 +1365,7 @@ mod tests {
         let bench = Bench::new(tools).await;
         launch_probe(&bench.target);
         let relay = bench.relays.ensure(bench.target.clone());
+        let _watching = first_player(&relay).await;
         eventually("le second fragment", || fragment_2_published(&relay)).await;
         let mut reader = relay.subscribe().await.expect("lecteur");
         assert!(next(&mut reader).await.is_some());
@@ -1311,10 +1388,10 @@ mod tests {
         let bench = Bench::new(tools).await;
         launch_probe(&bench.target);
         let relay = bench.relays.ensure(bench.target.clone());
+        let first = first_player(&relay).await;
         eventually("le flux", || fragment_2_published(&relay)).await;
 
         // Two readers, one leaves: the relay keeps running.
-        let first = relay.subscribe().await.expect("lecteur");
         let second = relay.subscribe().await.expect("lecteur");
         drop(first);
         tokio::time::sleep(RELAY_IDLE_STOP * 2).await;

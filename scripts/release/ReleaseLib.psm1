@@ -1,6 +1,6 @@
 # Release tooling for LiveChat: version model of each released component
 # (server, overlay, extension, android), consistency check, bump, change listing and
-# Unraid deployment. Compatible with Windows PowerShell 5.1 and pwsh 7.
+# host deployment. Compatible with Windows PowerShell 5.1 and pwsh 7.
 
 Set-StrictMode -Version 2.0
 
@@ -393,7 +393,7 @@ function Get-PendingReleaseTags {
     return $pending
 }
 
-# ---------------------------------------------------------------- Unraid deploy
+# ---------------------------------------------------------------- host deploy
 #
 # Le depot est public : l'hote SSH et l'URL publique ne sont pas versionnes.
 # `deploy-server` les lit dans l'environnement (LIVECHAT_SSH_HOST,
@@ -450,7 +450,7 @@ function Assert-DeploySettings {
     }
 }
 
-# Bash run on the Unraid host (stdin of `ssh ... bash -s`): backup, template
+# Bash run on the host (stdin of `ssh ... bash -s`): backup, template
 # update, container recreate. On any error the container is started again
 # and the rollback commands are printed.
 function Get-ServerDeployScript {
@@ -708,7 +708,7 @@ function Wait-ServerHealth {
     throw "/health did not report $Version with db and discord ok within $TimeoutSec s (last: $last)"
 }
 
-# Deploys server image Version on the Unraid host, then checks /health, the
+# Deploys server image Version on the host, then checks /health, the
 # Discord login and the /admin/ restriction. Throws on the first failure.
 function Invoke-ServerDeploy {
     param([string]$Version, [switch]$Canary)

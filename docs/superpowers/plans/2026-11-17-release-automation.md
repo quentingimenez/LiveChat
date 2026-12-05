@@ -4,9 +4,9 @@
 
 **Goal:** Let Claude ship server, overlay and extension releases from one "go": a local PowerShell tool (`plan`, `bump`, `check`, `pending-tags`, `deploy-server`), a `/release` project skill, and GitHub workflows that check version consistency on PRs and tag + build on the merge of a `release/*` PR.
 
-**Architecture:** All version logic lives in one PowerShell module `scripts/release/ReleaseLib.psm1` (Windows PowerShell 5.1 and `pwsh` 7 compatible), driven by the CLI `scripts/release.ps1`. CI runs the same module under `pwsh` on `ubuntu-latest`: `release-check.yml` runs `check` + the module's tests on PRs, `release.yml` runs `pending-tags` on push to `main`, pushes the tags and starts the existing build workflows with `gh workflow run --ref <tag>` (the only way a `GITHUB_TOKEN` action can trigger them). Deploying to Unraid stays local (SSH).
+**Architecture:** All version logic lives in one PowerShell module `scripts/release/ReleaseLib.psm1` (Windows PowerShell 5.1 and `pwsh` 7 compatible), driven by the CLI `scripts/release.ps1`. CI runs the same module under `pwsh` on `ubuntu-latest`: `release-check.yml` runs `check` + the module's tests on PRs, `release.yml` runs `pending-tags` on push to `main`, pushes the tags and starts the existing build workflows with `gh workflow run --ref <tag>` (the only way a `GITHUB_TOKEN` action can trigger them). Deploying to the host stays local (SSH).
 
-**Tech Stack:** PowerShell 5.1 / 7, git, GitHub Actions, `gh` CLI, bash on the Unraid host.
+**Tech Stack:** PowerShell 5.1 / 7, git, GitHub Actions, `gh` CLI, bash on the host.
 
 **Spec:** `docs/superpowers/specs/2026-11-17-release-automation-design.md`
 
@@ -23,7 +23,7 @@
   - overlay: `apps/lc-overlay/tauri.conf.json` top-level `"version"`, `apps/lc-overlay/Cargo.toml` `[package] version`, `Cargo.lock` entry `lc-overlay`. `tauri.beta.conf.json` is never touched.
   - extension: `extension/public/manifest.json` and `extension/package.json` top-level `"version"`, `extension/package-lock.json` top-level `"version"` and `packages[""].version`.
 - Change paths (for `plan`): server = `crates/`, `apps/lc-server/`, `apps/lc-admin-web/`, `xtask/`, `deploy/`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`; overlay = `apps/lc-overlay/`, `crates/lc-protocol/`, `crates/lc-domain/`; extension = `extension/`. Shared crates = `crates/lc-protocol/`, `crates/lc-domain/`.
-- Unraid: SSH `"C:/Windows/System32/OpenSSH/ssh.exe" -o BatchMode=yes root@192.0.2.59`; container `LiveChat`; template `/boot/config/plugins/dockerMan/templates-user/my-LiveChat.xml`; data `/mnt/user/appdata/livechat`; backups `/mnt/user/appdata/livechat-backups/before-<X.Y.Z>-<yyyyMMdd-HHmmss>/`; image `ghcr.io/quentingimenez/livechat-server:<X.Y.Z>`; update `/usr/local/emhttp/plugins/dynamix.docker.manager/scripts/update_container LiveChat` then **`docker start LiveChat`**. Never print container env/secrets.
+- Host: SSH `"C:/Windows/System32/OpenSSH/ssh.exe" -o BatchMode=yes root@192.0.2.59`; container `LiveChat`; template `/boot/config/plugins/dockerMan/templates-user/my-LiveChat.xml`; data `/mnt/user/appdata/livechat`; backups `/mnt/user/appdata/livechat-backups/before-<X.Y.Z>-<yyyyMMdd-HHmmss>/`; image `ghcr.io/quentingimenez/livechat-server:<X.Y.Z>`; update `/usr/local/emhttp/plugins/dynamix.docker.manager/scripts/update_container LiveChat` then **`docker start LiveChat`**. Never print container env/secrets.
 - `/health` (`https://livechat.example.com/health`) JSON: `version`, `protocolVersion`, `db`, `discord` (`"ok"` lowercase), `status`.
 - Extension: no Chrome Web Store publishing (job removed).
 
@@ -133,7 +133,7 @@
 - [ ] **Step 2: Run** the harness — new tests fail.
 - [ ] **Step 3: Implement** both functions and the CLI command.
 - [ ] **Step 4: Run** the harness — all `PASS`. Then a read-only smoke on the host: `"C:/Windows/System32/OpenSSH/ssh.exe" -o BatchMode=yes root@192.0.2.59 "grep '<Repository>' /boot/config/plugins/dockerMan/templates-user/my-LiveChat.xml"` matches the `sed` pattern the script uses, and the `--resolve` curl above returns `403`. Do **not** run a real deploy in this task.
-- [ ] **Step 5: Commit** `Add Unraid server deploy to the release tool`.
+- [ ] **Step 5: Commit** `Add server deploy to the release tool`.
 
 ### Task 5: GitHub workflows
 

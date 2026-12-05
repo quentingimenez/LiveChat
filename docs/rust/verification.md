@@ -28,7 +28,7 @@
 |---|---|
 | Formal verification | invariants en **property tests** + protocole v2 **gelé** ([`protocol-v2.md`](protocol-v2.md), 38 fixtures intouchables) ; pas de Kani (coût > bénéfice ici) |
 | Shadowing / traffic mirroring | harnais de charge + canary sur une **copie** de la base réelle (homelab : pas de trafic prod à mirorer) |
-| Monitoring | `/health` + console admin existantes + **sonde externe** côté utilisateur (p. ex. Uptime Kuma sur Unraid) ; `/metrics` abandonné (pas de Prometheus) |
+| Monitoring | `/health` + console admin existantes + **sonde externe** côté utilisateur (p. ex. Uptime Kuma sur l'hôte) ; `/metrics` abandonné (pas de Prometheus) |
 | Feature flagging | réglages runtime existants (`/admin/api/runtime-settings`, journalisés) ; pas de système de flags env |
 | Real user monitoring | déjà stocké au HELLO : `appVersion` + `platform` de chaque overlay |
 | Logs JSON / OTLP / benches criterion | hors périmètre (pas d'agrégateur de logs ; microseconde de décodage, pas de comparaison CI) |

@@ -1,6 +1,6 @@
 ---
 name: release
-description: Use when the user asks to release, ship or publish a new version of the LiveChat server, overlay, extension or Android app ("fais une release", "sors le serveur", "nouvelle version de l'overlay"). Picks the version numbers, prepares the release PR, then tags, builds, deploys to Unraid and publishes after one "go".
+description: Use when the user asks to release, ship or publish a new version of the LiveChat server, overlay, extension or Android app ("fais une release", "sors le serveur", "nouvelle version de l'overlay"). Picks the version numbers, prepares the release PR, then tags, builds, deploys to the host and publishes after one "go".
 ---
 
 # Release LiveChat (serveur, overlay, extension, app Android)
@@ -26,7 +26,7 @@ valeurs du code sont des placeholders `192.0.2.59` / `livechat.example.com`).
 
 | Variable | Rôle |
 | --- | --- |
-| `LIVECHAT_SSH_HOST` | hôte SSH du serveur Unraid, ex. `root@unraid.lan` (requis) |
+| `LIVECHAT_SSH_HOST` | hôte SSH du serveur, ex. `root@server.lan` (requis) |
 | `LIVECHAT_PUBLIC_URL` | URL publique vérifiée après déploiement, ex. `https://livechat.example.com` (requis) |
 | `LIVECHAT_SSH_EXE` | chemin de `ssh.exe` (facultatif) |
 | `LIVECHAT_IMAGE_NAME` | image serveur (facultatif, pour un fork) |
@@ -35,7 +35,7 @@ Les définir une fois dans un fichier `.env` à la racine du dépôt (ignoré pa
 git, jamais versionné, voir `.env.example`) :
 
 ```
-LIVECHAT_SSH_HOST=root@unraid.lan
+LIVECHAT_SSH_HOST=root@server.lan
 LIVECHAT_PUBLIC_URL=https://livechat.example.com
 ```
 
@@ -45,7 +45,7 @@ exporter. Une variable déjà présente dans l'environnement garde la priorité,
 pour une surcharge ponctuelle :
 
 ```powershell
-$env:LIVECHAT_SSH_HOST = 'root@unraid.lan'
+$env:LIVECHAT_SSH_HOST = 'root@server.lan'
 $env:LIVECHAT_PUBLIC_URL = 'https://livechat.example.com'
 powershell -NoProfile -File scripts/release.ps1 deploy-server 3.6.0
 ```
@@ -236,7 +236,7 @@ l'erreur.
 
 1. Créer un **bot de TEST** dans le portail développeur Discord (jamais le bot de production) et noter son `DISCORD_CLIENT_ID`.
 2. Inviter ce bot de test dans un **guild de TEST**.
-3. Sur l'hôte Unraid, créer **une seule fois** le fichier `/mnt/user/appdata/livechat-canary.env` (en root, `chmod 600`) contenant le `DISCORD_TOKEN` et le `DISCORD_CLIENT_ID` du bot de test, plus un `ADMIN_UI_TOKEN` et un `MEDIA_URL_SECRET` réservés au canary. **Ce skill n'affiche ni ne crée jamais ce fichier** : il est créé manuellement, une seule fois, par l'utilisateur sur l'hôte.
+3. Sur l'hôte, créer **une seule fois** le fichier `/mnt/user/appdata/livechat-canary.env` (en root, `chmod 600`) contenant le `DISCORD_TOKEN` et le `DISCORD_CLIENT_ID` du bot de test, plus un `ADMIN_UI_TOKEN` et un `MEDIA_URL_SECRET` réservés au canary. **Ce skill n'affiche ni ne crée jamais ce fichier** : il est créé manuellement, une seule fois, par l'utilisateur sur l'hôte.
 4. Vérifier que le port 3001 est libre sur l'hôte : `ss -ltn | grep ':3001 '`.
 
 **Utilisation** :

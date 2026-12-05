@@ -21,14 +21,14 @@ et de **choisir lui-même le chiffre à incrémenter** de chaque composant.
 - Le passage de version touche tous les fichiers d'un composant d'un coup ; la CI
   refuse une PR où ils divergent.
 - Au merge sur `main`, les tags et les builds partent tout seuls.
-- Claude finit : déploiement Unraid du serveur (sauvegarde DB incluse), vérifications,
+- Claude finit : déploiement sur l'hôte du serveur (sauvegarde DB incluse), vérifications,
   puis publication de l'overlay en *Latest*.
 
 ## Non-objectifs
 
 - Pas de publication sur le Chrome Web Store : l'extension n'y est plus pour
   l'instant. Une release d'extension = une release GitHub avec le zip.
-- Pas de déploiement Unraid depuis GitHub (pas de runner auto-hébergé : le serveur
+- Pas de déploiement sur l'hôte depuis GitHub (pas de runner auto-hébergé : le serveur
   n'est joignable que depuis le réseau local de l'utilisateur).
 - Pas de changelog versionné dans le dépôt : les notes vivent dans la PR et les
   releases GitHub.
@@ -65,7 +65,7 @@ et de **choisir lui-même le chiffre à incrémenter** de chaque composant.
 - Règles du dépôt : branche dédiée depuis `main` (worktree si l'arbre a des
   modifications), messages de commit en anglais à l'impératif, pas de
   `Co-Authored-By`, pas de mention Claude dans les PR.
-- Déploiement Unraid : procédure de la mémoire `unraid-deployment-livechat`
+- Déploiement sur l'hôte : procédure des notes de déploiement, gardées hors du dépôt
   (hôte SSH lu dans `LIVECHAT_SSH_HOST` et URL publique dans `LIVECHAT_PUBLIC_URL`
   — le dépôt public ne versionne pas l'infrastructure ; sauvegarde avant,
   `update_container LiveChat` puis `docker start LiveChat`, secrets jamais
@@ -76,12 +76,12 @@ et de **choisir lui-même le chiffre à incrémenter** de chaque composant.
 1. **Skill `/release` + script local** — Claude fait tout depuis la machine de
    l'utilisateur, y compris tags et déploiement.
 2. **Tout en GitHub Actions** — workflow « Release » qui change les versions, ouvre
-   la PR, tague au merge et publie ; le déploiement Unraid demanderait un runner
+   la PR, tague au merge et publie ; le déploiement sur l'hôte demanderait un runner
    auto-hébergé.
 3. **Skill seul, sans script** — procédure écrite, commandes à la main.
 
 **Choix de l'utilisateur : 1 + 2 combinés.** Le local fait ce que seul le local peut
-faire (décider la version, préparer la PR, déployer sur Unraid) ; GitHub fait ce
+faire (décider la version, préparer la PR, déployer sur l'hôte) ; GitHub fait ce
 qui doit être garanti à chaque fois (contrôle de cohérence, tags sur le bon commit,
 lancement des builds). L'approche 3 est écartée : elle laisse les modifications de
 version et le déploiement à la main, là où naissent les oublis.

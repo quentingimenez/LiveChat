@@ -1,4 +1,4 @@
-# deploy-server -Canary: the bash script sent to the Unraid host with a canary
+# deploy-server -Canary: the bash script sent to the host with a canary
 # container gate (test bot, copy of the backup, health check on 127.0.0.1:3001).
 
 # Same helper as Deploy.Tests.ps1: files are dot-sourced in name order

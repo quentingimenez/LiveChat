@@ -99,7 +99,7 @@ settings already exist at `/admin/api/runtime-settings`).
   of the root `Cargo.toml`. Never rewrite a whole file to change a few lines.
 - PowerShell code runs under Windows PowerShell 5.1 and pwsh 7 (no `&&`, `||`, `??`, `?:`,
   no `-AsHashtable`; `Join-Path` with two arguments; remote bash scripts ASCII only, LF).
-- No live Unraid action of any kind. No secret in any file, brief or log.
+- No live host action of any kind. No secret in any file, brief or log.
 - CI: only `.github/workflows/verification-nightly.yml` is new. `rust.yml`,
   `server-image.yml`, `overlay-tauri.yml`, `extension.yml`, `release.yml` and
   `release-check.yml` stay untouched. Actions are pinned by the SHAs already used in
@@ -630,7 +630,7 @@ by `run-tests.ps1`, which loads every `*.Tests.ps1`).
 - [ ] **Step 4:** Release skill: add a "Canary" section (one-time setup: test bot in the
   Discord developer portal, invite it to a test guild, create the env file, check that
   port 3001 is free with `ss -ltn | grep ':3001 '`; usage; what it proves; extra downtime;
-  failure output). No live run: a rehearsal on Unraid waits for the user's explicit go.
+  failure output). No live run: a rehearsal on the host waits for the user's explicit go.
 - [ ] **Step 5:** Definition of done (`cargo xtask verify --offline` too, unaffected).
   Commit `feat(release): add a canary deployment mode with a test discord bot`.
 

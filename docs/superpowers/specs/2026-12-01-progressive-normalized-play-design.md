@@ -69,7 +69,7 @@ still running", not a number.
 
 ## 3. Approaches considered
 
-Measured on the production Unraid container (56 cores, ffmpeg 5.1, yt-dlp 2026.10.26), with
+Measured on the production container (56 cores, ffmpeg 5.1, yt-dlp 2026.10.26), with
 throwaway scripts; nothing here is product code yet.
 
 | | Approach | Trade-off | Decision |
@@ -215,9 +215,9 @@ at `complete`.
 - When the video is not H.264 (HEVC TikTok without an H.264 variant, VP9/AV1 from other sites,
   uploads), it is re-encoded into the fragmented output (NVENC when available, as today). The
   first fragment then waits for the first encoded fragment. **Not measured**: the builder measures
-  it on Unraid before relying on it.
+  it on the host before relying on it.
 
-- Measured after the builder check (RTX 3070 in the Unraid server, HEVC 1080×1920 TikToks,
+- Measured after the builder check (RTX 3070 in the server, HEVC 1080×1920 TikToks,
   0.5 s fragments): `h264_nvenc` gives the first fragment 0.93–0.97 s after the encode starts
   (copy: about 0.5 s), so about 1.7–2.8 s from the click. `libx264` (`veryfast` or `ultrafast`)
   takes 3.5–4.5 s: NVENC is required for this path.
@@ -240,7 +240,7 @@ direct MP4 links: the board's seek controls, the overlay's remote seek (`positio
 - The mechanism (a new output generation addressed by the overlay, a position in the media URL,
   or another way) is **left to the builder**, under these constraints; the overlay may change.
 
-**A far seek must not decode the source from its start** (found by the Unraid canary of
+**A far seek must not decode the source from its start** (found by the host canary of
 2026-12-03: a seek to 317 s took 33 s, because ffmpeg cannot seek in a pipe and decoded everything
 before the position). While the source still arrives, a window that starts at a position takes the
 first of these ways that works:
@@ -281,7 +281,7 @@ A source that is whole on disk is opened as a file, as before. A window never en
 a third simultaneous request miss the targets. The limit counts heavy processes (yt-dlp,
 measurement, encode), with a lower sub-limit for NVENC sessions (consumer NVIDIA cards cap
 concurrent sessions). When no slot is free, the request falls back to the full ingestion, as a
-refused progressive start does today. Values are set by the builder after measuring on Unraid.
+refused progressive start does today. Values are set by the builder after measuring on the host.
 
 ## 5. Constraints
 
@@ -305,5 +305,5 @@ refused progressive start does today. Values are set by the builder after measur
 - The seek mechanism (section 4.6) and the upload start rule's margin (section 4.4).
 - The upload's temporary registry key, getting the duration from a probe before dispatch, and
   whether the "keep the level" case (which used true peak) survives.
-- Re-measuring the latency targets on Unraid with the real implementation (TikTok resolver
+- Re-measuring the latency targets on the host with the real implementation (TikTok resolver
   included), including an H.264 TikTok and a non-cached YouTube video.

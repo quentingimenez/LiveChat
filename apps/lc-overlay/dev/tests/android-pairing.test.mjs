@@ -357,6 +357,5 @@ test('the Android card reuses the extension pairing code and draws both QR codes
   // A server the app would refuse gets an explanation, not a dead QR code.
   assert.match(card, /if \(!link\)/);
   // Shown to members who may send media, like the extension and iOS cards.
-  assert.equal(PROFILE.match(/can\('play'\)\s*\?\s*h\(/g).length, 3);
-  assert.match(PROFILE, /h\('p', \{ class: 'profile-device-title' \}, 'Android'\)/);
+  assert.match(PROFILE, /if \(can\('play'\)\) \{[^}]*methodCard\('Android', 'Configurer', makeAndroidCode, androidPanel\)/);
 });

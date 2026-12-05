@@ -361,9 +361,9 @@ fn log_processed(ingestion_id: &str, target: &'static str, started: std::time::I
 }
 
 /// A media to put where it goes, and its stream if it is still running.
-pub(super) struct Ingested {
-    pub(super) asset: MediaAsset,
-    pub(super) stream: Option<RunningStream>,
+pub(crate) struct Ingested {
+    pub(crate) asset: MediaAsset,
+    pub(crate) stream: Option<RunningStream>,
 }
 
 impl Ingested {
@@ -396,7 +396,7 @@ impl From<ProgressiveStart> for Ingested {
 
 /// A stream that an ingestion started or joined.
 #[derive(Clone, Copy)]
-pub(super) struct RunningStream {
+pub(crate) struct RunningStream {
     pub(super) asset_id: MediaAssetId,
     /// Seul le `start` qui a ouvert le flux doit lancer sa tâche de fin : un
     /// second ajout rejoint le même flux et se contente d'y accrocher son item.
@@ -410,7 +410,7 @@ pub(super) struct RunningStream {
 /// normalisation complète suit et mettra l'asset `READY`. Chaque item créé (y
 /// compris sur un flux déjà ouvert par un autre ajout) rejoint les waiters avant
 /// le lancement de la fin.
-pub(super) async fn follow_stream(
+pub(crate) async fn follow_stream(
     state: &AppState,
     guild_id: &GuildId,
     stream: RunningStream,
@@ -431,7 +431,7 @@ pub(super) async fn follow_stream(
 
 /// Nothing was created by this ingestion. Others may have joined its stream:
 /// the download is fine, their cards live.
-async fn leave_stream(state: &AppState, stream: RunningStream) {
+pub(crate) async fn leave_stream(state: &AppState, stream: RunningStream) {
     if !stream.owned {
         return;
     }

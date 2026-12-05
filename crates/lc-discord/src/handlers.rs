@@ -13,8 +13,8 @@ use time::Duration as TimeDuration;
 
 use crate::catalog::{registered_command_names, CommandKey};
 use crate::context::{
-    load_guild, Author, BotConfig, BotContext, MediaAddRequest, MediaRequest, PlaybackJobRequest,
-    PAIRING_CODE_MAX_ATTEMPTS,
+    load_guild, Author, BotConfig, BotContext, IngestedMedia, MediaAddRequest, MediaRequest,
+    PlaybackJobRequest, PAIRING_CODE_MAX_ATTEMPTS,
 };
 use crate::error::{BotError, MediaError, MediaErrorCode, MediaLimits};
 use crate::i18n::{interpolate, strings, Lang};
@@ -338,16 +338,18 @@ fn handle_info(ctx: &dyn BotContext, _lang: Lang) -> Reply {
 async fn ingest_asset(
     ctx: &dyn BotContext,
     lang: Lang,
+    guild_id: &GuildId,
     submission: &MediaSubmission,
     ephemeral: bool,
-) -> Result<MediaAsset, Reply> {
+) -> Result<IngestedMedia, Reply> {
     let request = MediaRequest::new(
+        guild_id.clone(),
         submission.url.clone(),
         submission.media.clone(),
         submission.force_refresh,
     );
     match ctx.media().ingest_from_source(request).await {
-        Ok(Some(asset)) => Ok(asset),
+        Ok(Some(ingested)) => Ok(ingested),
         Ok(None) => Err(media_error_reply(
             lang,
             &MediaError::new(MediaErrorCode::MediaNotFound),
@@ -410,13 +412,13 @@ async fn handle_media_command(
         }
     };
 
-    let asset = if submission.has_source() {
-        match ingest_asset(ctx, lang, &submission, ephemeral).await {
-            Ok(asset) => Some(asset),
+    let (asset, stream) = if submission.has_source() {
+        match ingest_asset(ctx, lang, guild_id, &submission, ephemeral).await {
+            Ok(ingested) => (Some(ingested.asset), ingested.stream),
             Err(reply) => return Ok(reply),
         }
     } else {
-        None
+        (None, None)
     };
 
     let base_duration = effective_duration(
@@ -445,8 +447,16 @@ async fn handle_media_command(
     };
 
     match ctx.playback().enqueue(request).await {
-        Ok(()) => Ok(success_reply(lang, success_answer, ephemeral)),
+        Ok(()) => {
+            // The job exists: the end of a running stream may start.
+            if let Some(stream) = stream {
+                stream.placed(None).await;
+            }
+            Ok(success_reply(lang, success_answer, ephemeral))
+        }
         Err(error) => {
+            // No job: the dropped stream is abandoned.
+            drop(stream);
             tracing::warn!(?error, "échec de création du job de lecture");
             Ok(failure_reply(
                 lang,
@@ -476,10 +486,11 @@ async fn handle_media_add(
     if !duration_in_bounds(submission.duration_sec) {
         return Ok(error_reply(lang, dict.send_invalid_duration, true));
     }
-    let asset = match ingest_asset(ctx, lang, &submission, true).await {
-        Ok(asset) => asset,
-        Err(reply) => return Ok(reply),
-    };
+    let IngestedMedia { asset, stream } =
+        match ingest_asset(ctx, lang, guild_id, &submission, true).await {
+            Ok(ingested) => ingested,
+            Err(reply) => return Ok(reply),
+        };
 
     let title = to_optional_text(submission.text.as_deref(), 240);
     let request = MediaAddRequest {
@@ -497,8 +508,12 @@ async fn handle_media_add(
         ),
     };
     match ctx.media_board().add_to_board(request).await {
-        Ok(created) => {
-            let answer = if created {
+        Ok(card) => {
+            // The card exists: it waits for the end of a running stream.
+            if let Some(stream) = stream {
+                stream.placed(Some(card)).await;
+            }
+            let answer = if card.created {
                 dict.media_add_answer_created
             } else {
                 dict.media_add_answer_exists
@@ -506,6 +521,8 @@ async fn handle_media_add(
             Ok(success_reply(lang, answer, true))
         }
         Err(error) => {
+            // No card: the dropped stream is abandoned.
+            drop(stream);
             tracing::warn!(?error, "échec d'ajout au board média");
             Ok(failure_reply(
                 lang,

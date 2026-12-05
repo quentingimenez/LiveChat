@@ -333,7 +333,7 @@ pub(super) enum Completed {
         /// A new board item was created.
         created: bool,
         /// Board item holding the media.
-        item_id: String,
+        item_id: lc_domain::MediaBoardItemId,
     },
     /// A playback job was created.
     Job {
@@ -391,7 +391,7 @@ pub(super) async fn complete_ingest(
         }
         return Ok(Completed::Board {
             created: result.created,
-            item_id: result.item.id.to_canonical(),
+            item_id: result.item.id,
         });
     }
 

@@ -169,8 +169,20 @@ une autre guilde n'est jamais repris automatiquement.
 
 Adaptateurs livrés :
 
+- `ServerMediaBackend` : `ingest_from_source` joue un lien pendant sa
+  conversion, comme le board de l'overlay. Sans `force_refresh`, il ouvre un
+  flux progressif (`state.progressive.start`) pour la guilde de la requête ;
+  l'asset revient `PROCESSING` avec un `ServerMediaStream`. Un flux refusé
+  retombe sur l'ingestion complète (`MediaService::ingest`), comme
+  `force_refresh` toujours. `ServerMediaStream::placed(card)` appelle
+  `http::overlay::follow_stream` (la carte attend la fin du flux : gardée et
+  épinglée au succès, retirée à l'échec si l'ajout l'a créée) ; lâché sans
+  `placed`, il lance `http::overlay::leave_stream` sur le runtime courant
+  (abandon : asset `FAILED`, source coupée, sauf si un autre ajout l'a
+  rejoint).
 - `DbMediaBoardBackend` : `MediaBoardBackend` sur `lc-db` (`media_board`). `add_to_board`
-  renvoie `false` si l'association existe déjà, `true` sinon ; une violation
+  renvoie la carte (`BoardCard { item_id, created }`) ; `created` vaut
+  `false` si l'association existe déjà, `true` sinon ; une violation
   d'unicité concurrente est convertie en `false` (elle est mappée par `lc-db`
   en `DbError::Domain(DomainError::Conflict)`). TODO Phase 9 : la capacité
   (`MEDIA_BOARD_MAX_TOTAL_MB`) et le « pinning » de l'expiration sont dans le

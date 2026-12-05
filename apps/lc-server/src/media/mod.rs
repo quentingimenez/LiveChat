@@ -45,6 +45,8 @@ pub mod normalizing;
 mod normalizing_tests;
 pub mod progressive;
 #[cfg(test)]
+pub(crate) mod progressive_fake;
+#[cfg(test)]
 mod progressive_tests;
 pub mod purge;
 pub mod quotas;

@@ -108,6 +108,7 @@ pub(crate) mod media_cover;
 pub(crate) mod media_edit;
 mod media_import;
 mod media_ingestion;
+pub(crate) use media_ingestion::{follow_stream, leave_stream, Ingested, RunningStream};
 mod media_upload;
 mod media_upload_stream;
 pub use media_upload::{spawn_upload_cleanup, UploadSessions, MAX_PART_BYTES};

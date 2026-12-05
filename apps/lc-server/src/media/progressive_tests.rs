@@ -15,7 +15,9 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use lc_db::{Db, DbConfig};
-use lc_domain::{GuildId, MediaAssetId, MediaBoardItemId, SystemClock};
+use lc_domain::{
+    GuildId, MediaAsset, MediaAssetId, MediaBoardItemId, MediaKind, MediaStatus, SystemClock,
+};
 use lc_media::acquire::BorrowedFile;
 use lc_media::config::MediaConfig;
 use lc_media::error::{MediaError, MediaErrorCode, MediaResult};
@@ -1364,6 +1366,104 @@ async fn a_known_upload_is_served_from_the_cache() {
     };
     assert_eq!(asset.id, known.id);
     assert_eq!(plan.opens(), 0);
+}
+
+/// A `READY` video of `source` in the cache, with its file. It already has a
+/// cover, so the cover task a cache hit starts finds nothing to do (no
+/// network, no ffmpeg).
+async fn insert_cached_video(service: &MediaService, source: &MediaSource) -> MediaAsset {
+    let root = service.storage().root();
+    let video_path = root.join(format!("cached-{}.mp4", MediaAssetId::new_v4()));
+    std::fs::write(&video_path, b"video").unwrap();
+    let video = MediaAsset {
+        id: MediaAssetId::new_v4(),
+        source_hash: source.source_hash.clone(),
+        source_url: source.canonical_url.clone(),
+        source_title: None,
+        kind: MediaKind::Video,
+        mime: "video/mp4".to_owned(),
+        duration_sec: Some(10),
+        duration_cs: Some(1_000),
+        width: None,
+        height: None,
+        is_vertical: false,
+        storage_path: video_path.to_string_lossy().into_owned(),
+        size_bytes: 5,
+        status: MediaStatus::Ready,
+        error: None,
+        last_accessed_at: test_now(),
+        expires_at: test_now() + time::Duration::days(1),
+        created_at: test_now(),
+    };
+    let cover_path = root.join(format!("cover-{}.jpg", video.id));
+    std::fs::write(&cover_path, b"jpeg").unwrap();
+    let cover = MediaAsset {
+        id: MediaAssetId::new_v4(),
+        source_hash: format!("{}#cover", source.source_hash),
+        kind: MediaKind::Image,
+        mime: "image/jpeg".to_owned(),
+        duration_sec: None,
+        duration_cs: None,
+        storage_path: cover_path.to_string_lossy().into_owned(),
+        size_bytes: 4,
+        ..video.clone()
+    };
+    let assets = service.db().media_assets();
+    assets.insert(&video).await.unwrap();
+    assets.insert(&cover).await.unwrap();
+    assets.set_cover(video.id, Some(cover.id)).await.unwrap();
+    video
+}
+
+/// A cached video found by a link asks for its cover, as the full ingestion
+/// does: a video cached before covers existed, or whose cover failed, gets one.
+#[tokio::test]
+async fn a_cached_video_link_asks_for_its_cover() {
+    let plan = Arc::new(OpenerPlan::new(TINY_PNG));
+    let (_dir, service, registry) = fixture(plan.clone()).await;
+    let url = "https://example.test/progressive-cached-cover.mp4";
+    let source = MediaSource::from_raw(url).unwrap();
+    let cached = insert_cached_video(&service, &source).await;
+
+    let started = registry
+        .start(&service, url, &guild(), test_now())
+        .await
+        .expect("cached");
+
+    let ProgressiveStart::Cached(asset) = started else {
+        panic!("the cached video was expected");
+    };
+    assert_eq!(asset.id, cached.id);
+    assert_eq!(plan.opens(), 0);
+    assert!(
+        super::thumbnails::cover_attempted(&source.source_hash),
+        "the cached video never asked for its cover"
+    );
+}
+
+/// The same for a file the server already has: its cover comes from its frames.
+#[tokio::test]
+async fn a_cached_video_upload_asks_for_its_cover() {
+    let plan = Arc::new(OpenerPlan::new(TINY_PNG));
+    let (dir, service, registry) = fixture(plan.clone()).await;
+    let source = MediaSource::from_upload("clip.mp4", "c0ffee");
+    let cached = insert_cached_video(&service, &source).await;
+    let (_writer, input) = upload_input(&dir, "upload.bin");
+
+    let started = registry
+        .start_upload(&service, source.clone(), input, &guild(), test_now())
+        .await
+        .expect("cached");
+
+    let ProgressiveStart::Cached(asset) = started else {
+        panic!("the cached video was expected");
+    };
+    assert_eq!(asset.id, cached.id);
+    assert_eq!(plan.opens(), 0);
+    assert!(
+        super::thumbnails::cover_attempted(&source.source_hash),
+        "the cached video never asked for its cover"
+    );
 }
 
 /// A refused upload keeps its file: it is ingested the ordinary way.

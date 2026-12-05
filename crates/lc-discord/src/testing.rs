@@ -9,12 +9,15 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use lc_db::{Db, DbConfig};
 use lc_domain::rights::RightsTable;
-use lc_domain::{Clock, FixedClock, GuildId, MediaAsset, MediaAssetId, MediaKind, MediaStatus};
+use lc_domain::{
+    Clock, FixedClock, GuildId, MediaAsset, MediaAssetId, MediaBoardItemId, MediaKind, MediaStatus,
+};
 use time::{Duration as TimeDuration, UtcDateTime};
 
 use crate::context::{
-    Author, BotConfig, BotConfigSource, BotContext, ConnectedOverlay, MediaAddRequest,
-    MediaBackend, MediaRequest, OverlayDirectory, PlaybackBackend, PlaybackJobRequest,
+    Author, BoardCard, BotConfig, BotConfigSource, BotContext, ConnectedOverlay, IngestedMedia,
+    MediaAddRequest, MediaBackend, MediaRequest, MediaStream, OverlayDirectory, PlaybackBackend,
+    PlaybackJobRequest,
 };
 use crate::error::{BotError, MediaError, MediaErrorCode, SpeechFailure};
 use crate::i18n::Lang;
@@ -66,6 +69,50 @@ pub fn sample_asset(kind: MediaKind) -> MediaAsset {
     }
 }
 
+/// What happened to a stream returned by [`FakeMediaBackend`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamReport {
+    /// [`MediaStream::placed`] was called with this card.
+    Placed(Option<BoardCard>),
+    /// The stream was dropped without `placed` (abandoned).
+    Dropped,
+    /// A playback job was queued (only with [`FakeBotContext::track_placement_order`]).
+    JobQueued,
+    /// A board card was returned (only with [`FakeBotContext::track_placement_order`]).
+    CardAdded,
+}
+
+type StreamLog = Arc<Mutex<Vec<StreamReport>>>;
+
+fn push_report(log: &StreamLog, report: StreamReport) {
+    match log.lock() {
+        Ok(mut guard) => guard.push(report),
+        Err(poisoned) => poisoned.into_inner().push(report),
+    }
+}
+
+/// Stream that records how it ends in the backend's log.
+struct RecordingStream {
+    log: StreamLog,
+    placed: bool,
+}
+
+#[async_trait]
+impl MediaStream for RecordingStream {
+    async fn placed(mut self: Box<Self>, card: Option<BoardCard>) {
+        self.placed = true;
+        push_report(&self.log, StreamReport::Placed(card));
+    }
+}
+
+impl Drop for RecordingStream {
+    fn drop(&mut self) {
+        if !self.placed {
+            push_report(&self.log, StreamReport::Dropped);
+        }
+    }
+}
+
 /// Backend média factice.
 #[derive(Default)]
 pub struct FakeMediaBackend {
@@ -73,6 +120,8 @@ pub struct FakeMediaBackend {
     speech_requests: Mutex<Vec<(Lang, String)>>,
     source_response: Mutex<Option<Result<Option<MediaAsset>, MediaError>>>,
     speech_response: Mutex<Option<Result<MediaAsset, SpeechFailure>>>,
+    streaming: Mutex<bool>,
+    stream_reports: StreamLog,
 }
 
 impl FakeMediaBackend {
@@ -118,6 +167,22 @@ impl FakeMediaBackend {
             Err(_) => Vec::new(),
         }
     }
+
+    /// When `true`, an ingested asset comes back with a recording stream, as
+    /// a link that still converts.
+    pub fn set_streaming(&self, streaming: bool) {
+        if let Ok(mut guard) = self.streaming.lock() {
+            *guard = streaming;
+        }
+    }
+
+    /// How the returned streams ended, in order.
+    pub fn stream_reports(&self) -> Vec<StreamReport> {
+        match self.stream_reports.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
 }
 
 #[async_trait]
@@ -125,17 +190,30 @@ impl MediaBackend for FakeMediaBackend {
     async fn ingest_from_source(
         &self,
         request: MediaRequest,
-    ) -> Result<Option<MediaAsset>, MediaError> {
+    ) -> Result<Option<IngestedMedia>, MediaError> {
         if let Ok(mut guard) = self.requests.lock() {
             guard.push(request);
         }
-        match self.source_response.lock() {
+        let result = match self.source_response.lock() {
             Ok(guard) => match guard.as_ref() {
                 Some(result) => result.clone(),
                 None => Ok(None),
             },
             Err(_) => Err(MediaError::new(MediaErrorCode::DownloadFailed)),
-        }
+        };
+        let streaming = match self.streaming.lock() {
+            Ok(guard) => *guard,
+            Err(_) => false,
+        };
+        Ok(result?.map(|asset| IngestedMedia {
+            asset,
+            stream: streaming.then(|| {
+                Box::new(RecordingStream {
+                    log: Arc::clone(&self.stream_reports),
+                    placed: false,
+                }) as Box<dyn MediaStream>
+            }),
+        }))
     }
 
     async fn ingest_speech(&self, lang: Lang, text: &str) -> Result<MediaAsset, SpeechFailure> {
@@ -160,6 +238,7 @@ pub struct FakePlaybackBackend {
     enqueue_fails: Mutex<bool>,
     stop_fails: Mutex<bool>,
     released: Mutex<u64>,
+    order: Mutex<Option<StreamLog>>,
 }
 
 impl FakePlaybackBackend {
@@ -219,6 +298,11 @@ impl PlaybackBackend for FakePlaybackBackend {
         if let Ok(mut guard) = self.requests.lock() {
             guard.push(request);
         }
+        if let Ok(guard) = self.order.lock() {
+            if let Some(log) = guard.as_ref() {
+                push_report(log, StreamReport::JobQueued);
+            }
+        }
         Ok(())
     }
 
@@ -246,6 +330,8 @@ pub struct FakeMediaBoardBackend {
     requests: Mutex<Vec<MediaAddRequest>>,
     created: Mutex<bool>,
     failure: Mutex<Option<MediaErrorCode>>,
+    cards: Mutex<Vec<BoardCard>>,
+    order: Mutex<Option<StreamLog>>,
 }
 
 impl FakeMediaBoardBackend {
@@ -275,11 +361,19 @@ impl FakeMediaBoardBackend {
             Err(_) => Vec::new(),
         }
     }
+
+    /// Cards returned by successful adds, in order.
+    pub fn cards(&self) -> Vec<BoardCard> {
+        match self.cards.lock() {
+            Ok(guard) => guard.clone(),
+            Err(_) => Vec::new(),
+        }
+    }
 }
 
 #[async_trait]
 impl crate::context::MediaBoardBackend for FakeMediaBoardBackend {
-    async fn add_to_board(&self, request: MediaAddRequest) -> Result<bool, BotError> {
+    async fn add_to_board(&self, request: MediaAddRequest) -> Result<BoardCard, BotError> {
         if let Ok(mut guard) = self.requests.lock() {
             guard.push(request);
         }
@@ -290,10 +384,22 @@ impl crate::context::MediaBoardBackend for FakeMediaBoardBackend {
         if let Some(code) = failure {
             return Err(BotError::Media(MediaError::new(code)));
         }
-        Ok(match self.created.lock() {
-            Ok(guard) => *guard,
-            Err(_) => false,
-        })
+        let card = BoardCard {
+            item_id: MediaBoardItemId::new_v4(),
+            created: match self.created.lock() {
+                Ok(guard) => *guard,
+                Err(_) => false,
+            },
+        };
+        if let Ok(mut guard) = self.cards.lock() {
+            guard.push(card);
+        }
+        if let Ok(guard) = self.order.lock() {
+            if let Some(log) = guard.as_ref() {
+                push_report(log, StreamReport::CardAdded);
+            }
+        }
+        Ok(card)
     }
 }
 
@@ -471,6 +577,18 @@ impl FakeBotContext {
     /// Replaces the live configuration source.
     pub fn set_config_source(&mut self, source: Arc<dyn BotConfigSource>) {
         self.config = source;
+    }
+
+    /// Queued jobs and returned board cards also go into the stream reports,
+    /// so that a test sees whether a stream was placed after its job or card.
+    pub fn track_placement_order(&mut self) {
+        let log = Arc::clone(&self.media.stream_reports);
+        if let Ok(mut guard) = self.playback.order.lock() {
+            *guard = Some(Arc::clone(&log));
+        }
+        if let Ok(mut guard) = self.media_board.order.lock() {
+            *guard = Some(log);
+        }
     }
 
     /// Accès mutable au backend média.

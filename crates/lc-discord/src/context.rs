@@ -16,7 +16,9 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use lc_db::Db;
-use lc_domain::{Clock, Guild, GuildId, MediaAsset, MediaAssetId, PairingCode, SystemClock};
+use lc_domain::{
+    Clock, Guild, GuildId, MediaAsset, MediaAssetId, MediaBoardItemId, PairingCode, SystemClock,
+};
 use time::UtcDateTime;
 
 use crate::error::{BotError, MediaError, MediaLimits, SpeechFailure};
@@ -126,8 +128,10 @@ pub struct ConnectedOverlay {
 }
 
 /// Demande d'ingestion média (`ingestMediaFromSource` legacy).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MediaRequest {
+    /// Guild of the command: a progressive stream is opened for it.
+    pub guild_id: GuildId,
     /// URL fournie via l'option `url`.
     pub url: Option<String>,
     /// URL de la pièce jointe (`attachment.url || attachment.proxyURL`).
@@ -138,8 +142,14 @@ pub struct MediaRequest {
 
 impl MediaRequest {
     /// Construit une demande depuis les options de commande.
-    pub fn new(url: Option<String>, media: Option<String>, force_refresh: bool) -> Self {
+    pub fn new(
+        guild_id: GuildId,
+        url: Option<String>,
+        media: Option<String>,
+        force_refresh: bool,
+    ) -> Self {
         Self {
+            guild_id,
             url,
             media,
             force_refresh,
@@ -206,15 +216,57 @@ pub struct MediaAddRequest {
     pub start_offset_cs: Option<i64>,
 }
 
+/// A board card a media was placed on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BoardCard {
+    /// The card holding the media.
+    pub item_id: MediaBoardItemId,
+    /// `true` when this add created the card (`false`: it was already there).
+    pub created: bool,
+}
+
+/// A media that already plays while it is still converted.
+///
+/// The end of the stream (full conversion, then `READY`) starts only once the
+/// media is placed: [`MediaStream::placed`] with `None` for a playback job,
+/// `Some(card)` for a board card. A stream dropped without `placed` is
+/// abandoned, unless another add joined it.
+#[async_trait]
+pub trait MediaStream: Send {
+    /// The media is where it goes: the end of the stream may start.
+    async fn placed(self: Box<Self>, card: Option<BoardCard>);
+}
+
+/// An ingested media, and its stream while it still runs.
+pub struct IngestedMedia {
+    /// The media row (`PROCESSING` while its stream runs).
+    pub asset: MediaAsset,
+    /// The running stream, to report once the media is placed.
+    pub stream: Option<Box<dyn MediaStream>>,
+}
+
+impl IngestedMedia {
+    /// A media completely ingested.
+    pub fn ready(asset: MediaAsset) -> Self {
+        Self {
+            asset,
+            stream: None,
+        }
+    }
+}
+
 /// Backend d'ingestion média (adaptateur `lc-media` en Phase 6b).
 #[async_trait]
 pub trait MediaBackend: Send + Sync {
     /// Ingère une source distante. `None` si aucun média n'a été produit
     /// (le handler répond alors `missing_media`, comme le legacy).
+    ///
+    /// A link may come back while it is still converted, with its stream:
+    /// see [`MediaStream`].
     async fn ingest_from_source(
         &self,
         request: MediaRequest,
-    ) -> Result<Option<MediaAsset>, MediaError>;
+    ) -> Result<Option<IngestedMedia>, MediaError>;
 
     /// Synthétise un texte en MP3 et l'ingère (équivalent `gtts` +
     /// `ingestMediaFromLocalFile` du legacy).
@@ -238,10 +290,10 @@ pub trait PlaybackBackend: Send + Sync {
 pub trait MediaBoardBackend: Send + Sync {
     /// Ajoute (ou retrouve) un média sur le board média.
     ///
-    /// Retourne `true` si un nouvel élément a été créé. Une erreur de capacité
-    /// doit être signalée via
+    /// Retourne la carte ; `created` vaut `true` si un nouvel élément a été
+    /// créé. Une erreur de capacité doit être signalée via
     /// [`BotError::Media`] avec [`crate::MediaErrorCode::BoardStorageLimitReached`].
-    async fn add_to_board(&self, request: MediaAddRequest) -> Result<bool, BotError>;
+    async fn add_to_board(&self, request: MediaAddRequest) -> Result<BoardCard, BotError>;
 }
 
 /// Annuaire des overlays connectés (socket.io `overlay-guild-*` en Phase 6b).
@@ -486,10 +538,19 @@ mod tests {
 
     #[test]
     fn detection_de_source() {
-        assert!(!MediaRequest::default().has_source());
-        assert!(!MediaRequest::new(Some("  ".to_owned()), None, false).has_source());
-        assert!(MediaRequest::new(Some("https://x".to_owned()), None, false).has_source());
-        assert!(MediaRequest::new(None, Some("https://y".to_owned()), true).has_source());
+        let guild = lc_domain::GuildId::parse("123456789012345678").unwrap();
+        let request = |url: Option<&str>, media: Option<&str>, force_refresh: bool| {
+            MediaRequest::new(
+                guild.clone(),
+                url.map(str::to_owned),
+                media.map(str::to_owned),
+                force_refresh,
+            )
+        };
+        assert!(!request(None, None, false).has_source());
+        assert!(!request(Some("  "), None, false).has_source());
+        assert!(request(Some("https://x"), None, false).has_source());
+        assert!(request(None, Some("https://y"), true).has_source());
     }
 
     #[test]

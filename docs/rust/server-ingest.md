@@ -66,6 +66,10 @@ POST /ingest
   → média : MediaService::for_state, IngestionRegistry::start
       → 202 {accepted, ingestionId, guildId}
       → tâche de fond (task.rs), détachée de la connexion :
+          → lien sans forceRefresh : ProgressiveRegistry::start (flux progressif)
+              → job ou carte créé tout de suite sur l'asset PROCESSING
+              → follow_stream : la fin du flux met l'asset READY (ou le retire)
+          → sinon, ou flux impossible (ingestion complète) :
           → assets::find_reusable (cache hit par source_hash, touch TTL)
           → assets::begin_processing (ligne PROCESSING)
           → MediaPipeline::ingest_url (resolve → download → probe → transcode)
@@ -81,6 +85,18 @@ ou une longue vidéo prend souvent plus d'une minute, au-delà du délai d'un
 Raccourci iOS. Quand le traitement restait dans la requête, la connexion
 fermée par le client annulait le handler (ffmpeg compris), et rien n'était
 joué.
+
+Un lien (`url` ou `media`, `media` prioritaire) est joué pendant sa
+conversion, comme un lien ajouté depuis la board de l'overlay : quand le flux
+progressif peut démarrer, le job (ou la carte `saveToBoard`) est créé dès
+l'en-tête du flux lu, sur l'asset `PROCESSING` qui porte déjà le type, la durée
+et la taille. La fin du flux se poursuit hors de la tâche : elle met l'asset
+`READY`, épingle la carte et vérifie alors le quota du board ; un flux en échec
+passe l'asset `FAILED` et retire la carte qu'il avait créée. Un job qui ne peut
+pas être écrit abandonne son flux (sauf si un autre ajout l'a rejoint). Une
+source qui ne peut pas diffuser (pas de pipeline libre, direct, opener qui
+refuse) retombe sur l'ingestion complète ; `forceRefresh` et `POST /ingest/file`
+passent toujours par l'ingestion complète.
 
 ## 3. Contrats HTTP (parité legacy)
 

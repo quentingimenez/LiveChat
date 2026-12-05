@@ -33,6 +33,8 @@ pub mod auth;
 pub mod body;
 pub mod file;
 pub mod pair;
+#[cfg(test)]
+mod progressive_tests;
 pub mod status;
 pub mod submit;
 mod task;

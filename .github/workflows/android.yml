@@ -1,0 +1,286 @@
+name: Android Build and Release
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "android/**"
+      - ".github/workflows/android.yml"
+  push:
+    branches: [main]
+    paths:
+      - "android/**"
+      - ".github/workflows/android.yml"
+    tags:
+      - "android-v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # sha256 of android/gradle/wrapper/gradle-wrapper.jar, as published by Gradle
+  # for the version of gradle-wrapper.properties. The jar runs before Gradle can
+  # check anything else, so it is checked here.
+  GRADLE_WRAPPER_JAR_SHA256: 621008afc4f5d59357fcf06ffa644dd5aade5e091bdc363742710445f73cdaf8
+
+jobs:
+  # The single verification command (ktlint, Android Lint, unit tests of both
+  # modules, debug build), then mutation testing of the pure Kotlin module.
+  # Every dependency is checked against android/gradle/verification-metadata.xml.
+  verify:
+    name: android
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: android
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Use the JDK 21 of the runner
+        run: |
+          [ -n "${JAVA_HOME_21_X64:-}" ] || { echo "::error::the runner has no JDK 21"; exit 1; }
+          echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"
+
+      - name: Check the Gradle wrapper jar
+        run: echo "$GRADLE_WRAPPER_JAR_SHA256  gradle/wrapper/gradle-wrapper.jar" | sha256sum -c -
+
+      - name: Cache Gradle downloads
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/wrapper
+          key: android-gradle-${{ hashFiles('android/gradle/wrapper/gradle-wrapper.properties', 'android/gradle/verification-metadata.xml') }}
+
+      - name: Verify
+        run: ./gradlew --console=plain verify
+
+      - name: Mutation testing (kill or justify)
+        run: |
+          ./gradlew --console=plain :core:pitest
+          cd ..
+          python3 android/scripts/pitest-report.py
+
+      - name: Upload reports
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: android-reports
+          path: |
+            android/*/build/reports/
+            android/build/reports/
+          if-no-files-found: ignore
+
+  # The promise of the app, on a real Android: a share reaches the server and
+  # no LiveChat screen comes to the front. Oldest supported version and a
+  # recent one.
+  emulator:
+    name: android (émulateur API ${{ matrix.api-level }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - api-level: 26
+            target: default
+          - api-level: 35
+            target: google_apis
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Use the JDK 21 of the runner
+        run: |
+          [ -n "${JAVA_HOME_21_X64:-}" ] || { echo "::error::the runner has no JDK 21"; exit 1; }
+          echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"
+
+      - name: Check the Gradle wrapper jar
+        working-directory: android
+        run: echo "$GRADLE_WRAPPER_JAR_SHA256  gradle/wrapper/gradle-wrapper.jar" | sha256sum -c -
+
+      - name: Let the emulator use hardware virtualization
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Cache Gradle downloads
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/wrapper
+          key: android-gradle-${{ hashFiles('android/gradle/wrapper/gradle-wrapper.properties', 'android/gradle/verification-metadata.xml') }}
+
+      - name: End-to-end tests on the emulator
+        uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        with:
+          api-level: ${{ matrix.api-level }}
+          target: ${{ matrix.target }}
+          arch: x86_64
+          disable-animations: true
+          working-directory: android
+          script: ./gradlew --console=plain :app:connectedDebugAndroidTest
+
+      - name: Upload reports
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: android-emulator-reports-api-${{ matrix.api-level }}
+          path: |
+            android/app/build/reports/androidTests/
+            android/app/build/outputs/androidTest-results/
+          if-no-files-found: ignore
+
+  # Known vulnerabilities in what ships in the APK: android/app/gradle.lockfile
+  # is the locked runtime classpath of the release build. The build tools
+  # (Android Gradle Plugin, ktlint, PIT and their own dependencies) never reach
+  # a phone and are not audited here; their downloads are checksum-verified.
+  audit:
+    name: android (audit)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      OSV_SCANNER_VERSION: v2.7.1
+      OSV_SCANNER_SHA256: fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned OSV-Scanner
+        run: |
+          set -euo pipefail
+          curl -sSfL -o "$RUNNER_TEMP/osv-scanner" \
+            "https://github.com/google/osv-scanner/releases/download/${OSV_SCANNER_VERSION}/osv-scanner_linux_amd64"
+          echo "$OSV_SCANNER_SHA256  $RUNNER_TEMP/osv-scanner" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/osv-scanner"
+
+      - name: Audit the dependencies
+        run: |
+          "$RUNNER_TEMP/osv-scanner" scan source \
+            --config android/osv-scanner.toml \
+            --lockfile android/app/gradle.lockfile
+
+  # Signed APK. A tag publishes it; a manual run only keeps it as an artifact,
+  # to try a build on a phone before a release.
+  # Android releases never take the repository "Latest" flag: it belongs to the
+  # overlay stable releases, whose latest.json the Tauri updater reads. The
+  # rolling `android-latest` release carries the APK of the install QR code and
+  # the version.json the installed apps read to find an update.
+  release:
+    name: android (release)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    if: >-
+      github.event_name != 'pull_request' &&
+      (startsWith(github.ref, 'refs/tags/android-v') || github.event_name == 'workflow_dispatch')
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Read the version
+        id: version
+        run: |
+          set -euo pipefail
+          version="$(jq -r .version android/version.json)"
+          if [ "${GITHUB_REF#refs/tags/android-v}" != "$GITHUB_REF" ] && [ "${GITHUB_REF_NAME#android-v}" != "$version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match android/version.json version $version"
+            exit 1
+          fi
+          echo "value=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Use the JDK 21 of the runner
+        run: |
+          [ -n "${JAVA_HOME_21_X64:-}" ] || { echo "::error::the runner has no JDK 21"; exit 1; }
+          echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"
+
+      - name: Check the Gradle wrapper jar
+        working-directory: android
+        run: echo "$GRADLE_WRAPPER_JAR_SHA256  gradle/wrapper/gradle-wrapper.jar" | sha256sum -c -
+
+      # No cache here: a release is built from verified downloads only.
+      - name: Verify and build the unsigned APK
+        working-directory: android
+        run: ./gradlew --console=plain verify :app:assembleRelease
+
+      # The secrets are scoped to this step only: the checkout and the Gradle
+      # build above never see them. apksigner reads the password from the
+      # environment, so it does not appear in argv.
+      - name: Sign the APK
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: >-
+          sh android/scripts/sign-release.sh
+          android/app/build/outputs/apk/release/app-release-unsigned.apk
+          "dist/livechat-android-${{ steps.version.outputs.value }}.apk"
+
+      - name: Prepare the rolling release files
+        run: |
+          set -euo pipefail
+          version="${{ steps.version.outputs.value }}"
+          mkdir -p dist/latest
+          cp "dist/livechat-android-$version.apk" dist/latest/livechat-android.apk
+          jq -n --arg version "$version" \
+            --arg apkUrl "https://github.com/${GITHUB_REPOSITORY}/releases/download/android-v$version/livechat-android-$version.apk" \
+            '{version: $version, apkUrl: $apkUrl}' > dist/latest/version.json
+          cat dist/latest/version.json
+
+      - name: Upload the signed APK
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: livechat-android-apk
+          path: dist/livechat-android-*.apk
+          if-no-files-found: error
+
+      - name: Create GitHub Release (version tag)
+        if: startsWith(github.ref, 'refs/tags/android-v')
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          name: LiveChat Android ${{ steps.version.outputs.value }}
+          make_latest: false
+          files: dist/livechat-android-*.apk
+          # The French "Changements depuis X.Y.Z" section is added by the
+          # release process (.claude/skills/release).
+          body: |
+            App Android « Partager vers LiveChat » (Android 8 ou plus récent).
+
+            - Installation : télécharger `livechat-android-${{ steps.version.outputs.value }}.apk` sur le téléphone, l'ouvrir, puis autoriser l'installation depuis cette source.
+            - Configuration : sur le PC, board LiveChat → Mon profil → Appareils → Android → « Configurer », puis scanner le QR code d'appairage dans l'app.
+            - Utilisation : dans TikTok, YouTube ou la galerie, Partager → « LiveChat · Jouer » ou « LiveChat · Board ».
+            - Mise à jour : l'app prévient quand une nouvelle version est disponible.
+
+      # Published after the version release: version.json points at its APK.
+      - name: Update GitHub Release (android-latest)
+        if: startsWith(github.ref, 'refs/tags/android-v')
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          tag_name: android-latest
+          name: LiveChat Android (latest)
+          prerelease: true
+          make_latest: false
+          files: |
+            dist/latest/livechat-android.apk
+            dist/latest/version.json
+          generate_release_notes: false
+          append_body: false
+          body: |
+            Dernière version publiée de l'app Android (${{ steps.version.outputs.value }}). `livechat-android.apk` est le fichier du QR code d'installation de la board ; `version.json` est lu par les apps installées pour proposer la mise à jour.

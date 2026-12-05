@@ -8,3 +8,11 @@ crates/lc-db/migrations/*.sql text eol=lf
 docs/rust/schema-v3.sql text eol=lf
 # Coder runs the scripts of these files on Linux, pushed from a Windows checkout too
 deploy/coder/* text eol=lf
+# The Gradle wrapper of the Android app: the shell script runs on Linux in CI
+android/gradlew text eol=lf
+android/gradlew.bat text eol=crlf
+android/gradle/wrapper/gradle-wrapper.jar binary
+android/scripts/*.sh text eol=lf
+android/scripts/*.py text eol=lf
+android/gradle/verification-metadata.xml text eol=lf
+android/app/gradle.lockfile text eol=lf

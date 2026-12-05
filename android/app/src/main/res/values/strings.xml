@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources xmlns:tools="http://schemas.android.com/tools" tools:locale="fr">
+    <string name="app_name">LiveChat</string>
+    <string name="share_play">LiveChat · Jouer</string>
+    <string name="share_board">LiveChat · Board</string>
+
+    <!-- Share -->
+    <string name="toast_sending">Envoi à LiveChat…</string>
+    <string name="toast_sent_play">Envoyé à LiveChat</string>
+    <string name="toast_sent_board">Envoyé à la board LiveChat</string>
+    <string name="toast_not_paired">LiveChat n’est pas appairé. Ouvrez l’app LiveChat pour le configurer.</string>
+    <string name="toast_no_link">Aucun lien à envoyer dans ce partage.</string>
+    <string name="toast_nothing">Rien à envoyer dans ce partage.</string>
+    <string name="error_unreadable_file">Impossible de lire le fichier partagé.</string>
+    <string name="error_send_not_started">L’envoi n’a pas pu démarrer en arrière-plan. Touchez Réessayer pour l’envoyer.</string>
+    <string name="error_no_space">Pas assez de place sur le téléphone pour préparer l’envoi.</string>
+
+    <!-- Notifications -->
+    <string name="channel_progress">Envois en cours</string>
+    <string name="channel_result">Échecs d’envoi</string>
+    <string name="channel_updates">Mises à jour</string>
+    <string name="notification_preparing">Préparation de l’envoi…</string>
+    <string name="notification_sending_file">Envoi de %1$s</string>
+    <string name="notification_tracking">Le serveur prépare le média…</string>
+    <string name="notification_failed_title">Envoi à LiveChat impossible</string>
+    <string name="notification_retry">Réessayer</string>
+    <string name="notification_update_title">Mise à jour de LiveChat disponible</string>
+    <string name="notification_update_text">Version %1$s. Touchez pour la télécharger.</string>
+
+    <!-- Main screen -->
+    <string name="main_title">Partager vers LiveChat</string>
+    <string name="status_not_paired">Ce téléphone n’est pas encore appairé.</string>
+    <string name="status_paired">Appairé à %1$s</string>
+    <string name="status_paired_as">Appairé à %1$s en tant que %2$s</string>
+    <string name="help_not_paired">Sur le PC, ouvrez la board LiveChat : Mon profil → Appareils → Android → Configurer, puis scannez le QR code d’appairage.</string>
+    <string name="help_paired">Dans TikTok, YouTube ou la galerie : Partager, puis « LiveChat · Jouer » pour diffuser tout de suite ou « LiveChat · Board » pour ajouter à la board.</string>
+    <string name="action_scan">Scanner le QR code</string>
+    <string name="manual_title">Ou saisir à la main</string>
+    <string name="hint_server">Adresse du serveur (https://…)</string>
+    <string name="hint_code">Code d’appairage</string>
+    <string name="action_pair">Appairer</string>
+    <string name="action_unpair">Dissocier ce téléphone</string>
+    <string name="action_update">Télécharger la version %1$s</string>
+    <string name="pairing_in_progress">Appairage en cours…</string>
+    <string name="pairing_done">Téléphone appairé.</string>
+    <string name="error_bad_server">Adresse du serveur invalide : elle doit commencer par https://</string>
+    <string name="error_bad_code">Code invalide : lettres et chiffres seulement.</string>
+    <string name="error_bad_qr">Ce QR code n’est pas un QR code d’appairage LiveChat.</string>
+    <string name="error_scanner_unavailable">Scanner indisponible sur ce téléphone. Saisissez l’adresse et le code à la main.</string>
+    <string name="version_label">Version %1$s</string>
+</resources>

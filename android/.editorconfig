@@ -1,0 +1,13 @@
+root = true
+
+[*.{kt,kts}]
+ktlint_code_style = ktlint_official
+max_line_length = 140
+insert_final_newline = true
+# Test names are sentences between backticks.
+ktlint_standard_function-naming = disabled
+
+# Tests carry long literals (JSON bodies, expected sentences).
+[**/src/{test,androidTest}/**/*.kt]
+max_line_length = off
+ktlint_standard_max-line-length = disabled

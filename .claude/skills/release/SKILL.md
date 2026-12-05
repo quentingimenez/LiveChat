@@ -50,6 +50,34 @@ $env:LIVECHAT_PUBLIC_URL = 'https://livechat.example.com'
 powershell -NoProfile -File scripts/release.ps1 deploy-server 3.6.0
 ```
 
+### Chemins de l'hôte (variables GitHub)
+
+Où l'hôte range les fichiers du serveur n'est pas versionné non plus. Quatre
+chemins, tous requis par `deploy-server` :
+
+| Variable | Rôle |
+| --- | --- |
+| `LIVECHAT_HOST_TEMPLATE` | fichier qui décrit le conteneur, avec son image dans `<Repository>` |
+| `LIVECHAT_HOST_DATA` | dossier de la base de données |
+| `LIVECHAT_HOST_BACKUPS` | dossier qui reçoit une sauvegarde par déploiement |
+| `LIVECHAT_HOST_UPDATE` | commande qui recrée un conteneur depuis son fichier |
+
+Ils sont rangés dans les **variables GitHub du dépôt** (Settings → Secrets and
+variables → Actions → Variables), que seuls ses collaborateurs peuvent lire.
+`deploy-server` lit avec `gh variable get` ceux que l'environnement n'a pas ;
+une valeur de `.env` ou du shell garde la priorité. Les créer ou les changer :
+
+```powershell
+gh variable set LIVECHAT_HOST_DATA --body "<chemin>"
+```
+
+Un chemin manquant, ou qui n'est pas un chemin absolu simple (lettres,
+chiffres, `.`, `_`, `-`, `/`), arrête le déploiement avant tout contact avec
+l'hôte : ces valeurs sont écrites dans un script lancé en root. Ce ne sont pas
+des secrets GitHub : un secret ne peut être relu que par un workflow, pas par
+`deploy-server` qui tourne sur le PC. Ne jamais les écrire dans un fichier
+versionné, une PR ou des notes de version, ni les afficher dans un log de CI.
+
 Ne jamais committer ces valeurs ni les afficher (hôte = information
 d'infrastructure, et le template du conteneur contient des secrets).
 
@@ -176,8 +204,8 @@ l'erreur.
 1. **Serveur** (si publié) : définir `LIVECHAT_SSH_HOST` et `LIVECHAT_PUBLIC_URL`
    dans l'environnement (section 0), puis `release.ps1 deploy-server X.Y.Z`. Le script
    télécharge l'image, arrête proprement le conteneur, sauvegarde la base et le
-   template dans `/mnt/user/appdata/livechat-backups/before-X.Y.Z-<date>/` (vérifiés
-   avec `cmp`), change l'image du template, lance `update_container` puis
+   template dans `$LIVECHAT_HOST_BACKUPS/before-X.Y.Z-<date>/` (vérifiés
+   avec `cmp`), change l'image du template, lance `$LIVECHAT_HOST_UPDATE` puis
    `docker start`, attend que `/health` annonce X.Y.Z avec db et discord `ok`,
    vérifie « Discord prêt » dans les logs et le 403 de `/admin/` depuis une adresse
    non autorisée. **Une fois ces vérifications passées seulement**, il supprime
@@ -236,7 +264,7 @@ l'erreur.
 
 1. Créer un **bot de TEST** dans le portail développeur Discord (jamais le bot de production) et noter son `DISCORD_CLIENT_ID`.
 2. Inviter ce bot de test dans un **guild de TEST**.
-3. Sur l'hôte, créer **une seule fois** le fichier `/mnt/user/appdata/livechat-canary.env` (en root, `chmod 600`) contenant le `DISCORD_TOKEN` et le `DISCORD_CLIENT_ID` du bot de test, plus un `ADMIN_UI_TOKEN` et un `MEDIA_URL_SECRET` réservés au canary. **Ce skill n'affiche ni ne crée jamais ce fichier** : il est créé manuellement, une seule fois, par l'utilisateur sur l'hôte.
+3. Sur l'hôte, créer **une seule fois** le fichier `$LIVECHAT_HOST_DATA-canary.env` (en root, `chmod 600`) contenant le `DISCORD_TOKEN` et le `DISCORD_CLIENT_ID` du bot de test, plus un `ADMIN_UI_TOKEN` et un `MEDIA_URL_SECRET` réservés au canary. **Ce skill n'affiche ni ne crée jamais ce fichier** : il est créé manuellement, une seule fois, par l'utilisateur sur l'hôte.
 4. Vérifier que le port 3001 est libre sur l'hôte : `ss -ltn | grep ':3001 '`.
 
 **Utilisation** :

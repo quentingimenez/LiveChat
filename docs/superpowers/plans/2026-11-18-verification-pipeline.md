@@ -568,8 +568,8 @@ by `run-tests.ps1`, which loads every `*.Tests.ps1`).
 **Interfaces:**
 - `Get-ServerDeployScript -Version <X.Y.Z> -Stamp <yyyyMMdd-HHmmss> [-Canary]`: without
   `-Canary` the script is byte-identical to today's. With `-Canary`:
-  - new variables at the top: `CANARY_DIR='/mnt/user/appdata/livechat-canary'`,
-    `CANARY_ENV='/mnt/user/appdata/livechat-canary.env'`, `CANARY=0`;
+  - new variables at the top: `CANARY_DIR='$LIVECHAT_HOST_DATA-canary'`,
+    `CANARY_ENV='$LIVECHAT_HOST_DATA-canary.env'`, `CANARY=0`;
   - right after `[ -n "$PREV_IMAGE" ]`: `[ -f "$CANARY_ENV" ]` (fails before anything is
     stopped);
   - right after the `cmp` loop (backup verified, main container stopped), these lines:
@@ -637,7 +637,7 @@ by `run-tests.ps1`, which loads every `*.Tests.ps1`).
 ### Review B (after Task 9)
 
 Same brief as Review A, on the commits of Tasks 6 to 9, plus: (6) the canary script can
-never mount `/mnt/user/appdata/livechat`, read or print a secret, or leave the main
+never mount `$LIVECHAT_HOST_DATA`, read or print a secret, or leave the main
 container stopped on any failure path; (7) the load harness and the kill test always kill
 their server process.
 

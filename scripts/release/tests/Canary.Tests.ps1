@@ -48,7 +48,7 @@ Test-Case 'Canary never stops or recreates the main container' {
     $window = $s.Substring($start, $end - $start)
     Assert-True ($window.Contains('docker run -d --name LiveChat-canary')) 'canary runs inside the window'
     Assert-True ($window -cnotlike '*docker stop*') 'no docker stop in the canary window'
-    Assert-True ($window -cnotlike '*"$UPDATE"*') 'no update_container in the canary window'
+    Assert-True ($window -cnotlike '*"$UPDATE"*') 'no update command in the canary window'
     foreach ($line in @($window -split "`n" | Where-Object { $_ -cmatch 'docker' })) {
         Assert-True ($line -cmatch 'LiveChat-canary') "docker command without the canary name: $line"
     }
@@ -62,7 +62,7 @@ Test-Case 'Canary failure removes the canary and restarts the main container' {
     Assert-True ($body.Contains('CANARY FAILED')) 'trap announces the canary failure'
     Assert-True ($body.Contains('docker rm -f LiveChat-canary')) 'trap removes the canary'
     Assert-True ($body.Contains('docker start LiveChat')) 'trap restarts the main container'
-    Assert-True ($body.Contains('UPDATING')) 'trap knows whether update_container ran'
+    Assert-True ($body.Contains('UPDATING')) 'trap knows whether the update command ran'
     Assert-True ($body.IndexOf('CANARY FAILED') -lt $body.IndexOf('UPDATING')) 'canary cleanup runs first'
 }
 

@@ -7,7 +7,7 @@ Date : 2026-11-17
 C'est Claude qui sort les versions de LiveChat. L'utilisateur ne fait qu'une chose :
 donner son feu vert. Le système doit permettre à Claude de sortir une release
 vite et sans oubli (version d'un fichier pas mise à jour, `docker start` oublié
-après `update_container`, overlay marqué *Latest* avant le déploiement du serveur),
+après `$LIVECHAT_HOST_UPDATE`, overlay marqué *Latest* avant le déploiement du serveur),
 et de **choisir lui-même le chiffre à incrémenter** de chaque composant.
 
 ## Objectifs
@@ -68,7 +68,7 @@ et de **choisir lui-même le chiffre à incrémenter** de chaque composant.
 - Déploiement sur l'hôte : procédure des notes de déploiement, gardées hors du dépôt
   (hôte SSH lu dans `LIVECHAT_SSH_HOST` et URL publique dans `LIVECHAT_PUBLIC_URL`
   — le dépôt public ne versionne pas l'infrastructure ; sauvegarde avant,
-  `update_container LiveChat` puis `docker start LiveChat`, secrets jamais
+  `$LIVECHAT_HOST_UPDATE LiveChat` puis `docker start LiveChat`, secrets jamais
   affichés).
 
 ## Approches envisagées
@@ -139,7 +139,7 @@ Sous-commandes :
   fichiers ; code de sortie ≠ 0 sinon. Utilisé aussi par la CI.
 - `deploy-server <X.Y.Z>` — via SSH : pull de l'image, arrêt propre, sauvegarde
   `livechat.sqlite*` + template dans `livechat-backups/before-X.Y.Z-<date>/` avec
-  `cmp`, édition de `<Repository>`, `update_container LiveChat`, `docker start
+  `cmp`, édition de `<Repository>`, `$LIVECHAT_HOST_UPDATE LiveChat`, `docker start
   LiveChat`, puis attente de `/health` (version = X.Y.Z, db ok, discord ok),
   `/admin/` public = 403, logs « Discord prêt ». S'arrête à la première erreur et
   affiche la commande de retour arrière (ancien tag dans le template + restauration

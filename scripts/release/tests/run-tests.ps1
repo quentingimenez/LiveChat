@@ -87,6 +87,13 @@ function Add-TestCommit {
     Invoke-TestGit $Dir commit -q -m $Message | Out-Null
 }
 
+# Example layout of a host, for every test: the real one is never in the
+# repository (HostPaths.Tests.ps1).
+$env:LIVECHAT_HOST_TEMPLATE = '/srv/containers/livechat.xml'
+$env:LIVECHAT_HOST_DATA = '/srv/data/livechat'
+$env:LIVECHAT_HOST_BACKUPS = '/srv/backups/livechat'
+$env:LIVECHAT_HOST_UPDATE = '/usr/local/bin/recreate-container'
+
 Import-Module $script:ModulePath -Force
 
 foreach ($testFile in Get-ChildItem -Path $PSScriptRoot -Filter '*.Tests.ps1' | Sort-Object Name) {

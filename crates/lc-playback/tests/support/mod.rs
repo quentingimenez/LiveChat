@@ -69,6 +69,7 @@ pub fn sample_media_asset(now: UtcDateTime) -> MediaAsset {
         width: Some(1920),
         height: Some(1080),
         is_vertical: false,
+        crop: None,
         storage_path: format!("media/{}.mp4", id.to_canonical()),
         size_bytes: 1_024,
         status: MediaStatus::Ready,

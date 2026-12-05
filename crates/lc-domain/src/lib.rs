@@ -26,7 +26,7 @@ pub mod time;
 pub use clock::{Clock, FixedClock, SystemClock};
 pub use entities::{
     DiscordLinkCode, Guild, GuildAccess, GuildBan, GuildInvite, GuildMember, IngestClient,
-    MediaAsset, MediaBoardItem, OverlayClient, PairingCodeEntry, PlaybackJob,
+    MediaAsset, MediaBoardItem, OverlayClient, PairingCodeEntry, PlaybackJob, VideoCrop,
 };
 pub use enums::{
     GuildRole, JobSource, JobStatus, LiveStatus, MediaKind, MediaStatus, OverlaySessionMode,

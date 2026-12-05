@@ -75,6 +75,42 @@ mod ms_optional {
     }
 }
 
+/// Black borders hidden when a video is shown, in ten-thousandths of each
+/// side of its picture: `top` and `bottom` of its height, `left` and `right`
+/// of its width.
+///
+/// The file is never cropped: the players cut these borders off at display,
+/// so a copied stream stays copied. Fractions, not pixels, so the same crop
+/// fits a copy of the picture scaled to another height.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VideoCrop {
+    /// Hidden at the top, ten-thousandths of the height.
+    pub top: u16,
+    /// Hidden on the right, ten-thousandths of the width.
+    pub right: u16,
+    /// Hidden at the bottom, ten-thousandths of the height.
+    pub bottom: u16,
+    /// Hidden on the left, ten-thousandths of the width.
+    pub left: u16,
+}
+
+impl VideoCrop {
+    /// A whole side, in the unit of the crop.
+    pub const WHOLE: u16 = 10_000;
+
+    /// A crop that leaves some picture on both axes, else `None`.
+    pub fn new(top: u16, right: u16, bottom: u16, left: u16) -> Option<Self> {
+        let leaves_picture =
+            |first: u16, second: u16| u32::from(first) + u32::from(second) < u32::from(Self::WHOLE);
+        (leaves_picture(top, bottom) && leaves_picture(left, right)).then_some(Self {
+            top,
+            right,
+            bottom,
+            left,
+        })
+    }
+}
+
 /// Média ingéré (vidéo/image/audio) et son cache local.
 ///
 /// Le pipeline média (Phase 3, `lc-media`) crée la ligne en `PROCESSING`, puis
@@ -109,6 +145,9 @@ pub struct MediaAsset {
     pub height: Option<i64>,
     /// Orientation verticale (portrait), utilisée par l'overlay.
     pub is_vertical: bool,
+    /// Black borders the players hide (`None`: the whole picture is shown).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crop: Option<VideoCrop>,
     /// Chemin local du fichier dans le cache média.
     pub storage_path: String,
     /// Taille du fichier en octets.
@@ -653,7 +692,7 @@ impl PairingCodeEntry {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::INGEST_CLIENT_IDLE_EXPIRY_MS;
-    use super::{IngestClient, MediaAsset, OverlayClient, PairingCodeEntry};
+    use super::{IngestClient, MediaAsset, OverlayClient, PairingCodeEntry, VideoCrop};
     use crate::enums::{MediaKind, MediaStatus, OverlaySessionMode, PairingMode};
     use crate::ids::{
         GuildId, IngestClientId, MediaAssetId, OverlayClientId, PairingCode as PairingCodeId,
@@ -677,6 +716,7 @@ mod tests {
             width: Some(1920),
             height: Some(1080),
             is_vertical: false,
+            crop: None,
             storage_path: "media/abc123.mp4".to_owned(),
             size_bytes: 4_096,
             status: MediaStatus::Ready,
@@ -829,5 +869,41 @@ mod tests {
         };
         assert!(code.is_usable_at(date(999)));
         assert!(!code.is_usable_at(date(1_000)));
+    }
+
+    #[test]
+    fn a_crop_must_leave_some_picture_on_each_axis() {
+        assert_eq!(
+            VideoCrop::new(3_400, 0, 3_400, 0),
+            Some(VideoCrop {
+                top: 3_400,
+                right: 0,
+                bottom: 3_400,
+                left: 0
+            })
+        );
+        // One ten-thousandth left is still a picture.
+        assert!(VideoCrop::new(5_000, 0, 4_999, 0).is_some());
+        assert!(VideoCrop::new(0, 4_999, 0, 5_000).is_some());
+        // Nothing left on an axis is no picture at all.
+        assert_eq!(VideoCrop::new(5_000, 0, 5_000, 0), None);
+        assert_eq!(VideoCrop::new(0, 5_000, 0, 5_000), None);
+        assert_eq!(VideoCrop::new(u16::MAX, 0, u16::MAX, 0), None);
+    }
+
+    #[test]
+    fn an_asset_without_crop_serializes_without_the_field() {
+        let mut asset = sample_asset();
+        asset.crop = None;
+        let json = serde_json::to_value(&asset).unwrap();
+        assert!(json.get("crop").is_none(), "{json}");
+        asset.crop = VideoCrop::new(3_400, 0, 3_400, 0);
+        let json = serde_json::to_value(&asset).unwrap();
+        assert_eq!(
+            json["crop"],
+            serde_json::json!({"top": 3400, "right": 0, "bottom": 3400, "left": 0})
+        );
+        let back: MediaAsset = serde_json::from_value(json).unwrap();
+        assert_eq!(back, asset);
     }
 }

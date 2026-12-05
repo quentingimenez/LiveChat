@@ -296,6 +296,7 @@ fn media_payload() -> impl Strategy<Value = MediaPayload> {
                     kind,
                     duration_sec,
                     is_vertical,
+                    crop: None,
                     start_offset_sec,
                     start_offset_cs,
                     progressive_start_cs,

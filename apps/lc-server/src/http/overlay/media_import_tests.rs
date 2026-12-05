@@ -84,6 +84,7 @@ async fn asset(harness: &Harness, name: &str, kind: MediaKind, size_bytes: i64) 
         width: Some(480),
         height: Some(360),
         is_vertical: false,
+        crop: None,
         storage_path: path.to_string_lossy().into_owned(),
         size_bytes,
         status: MediaStatus::Ready,

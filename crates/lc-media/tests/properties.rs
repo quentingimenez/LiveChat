@@ -1133,3 +1133,85 @@ mod fragment_cut {
         }
     }
 }
+
+// Black borders (`lc_media::crop`): whatever the frames say, a hidden band
+// leaves alone at least 80 % of the frames with a picture (all of them up to
+// four frames), two bands of an axis are hidden only when they are about as
+// thick, and the crop leaves a real picture or hides nothing.
+
+/// A frame box anywhere around a `width` × `height` picture, inverted or out
+/// of the frame included (an all-black frame, a frame of another size).
+fn crop_box(width: i64, height: i64) -> impl Strategy<Value = lc_media::crop::FrameBox> {
+    (-2..width + 2, -2..width + 2, -2..height + 2, -2..height + 2)
+        .prop_map(|(x1, x2, y1, y2)| lc_media::crop::FrameBox { x1, x2, y1, y2 })
+}
+
+fn crop_case() -> impl Strategy<Value = (u32, u32, Vec<lc_media::crop::FrameBox>)> {
+    (2u32..2_000, 2u32..2_000).prop_flat_map(|(width, height)| {
+        (
+            Just(width),
+            Just(height),
+            prop::collection::vec(crop_box(i64::from(width), i64::from(height)), 0..12),
+        )
+    })
+}
+
+proptest! {
+    #[test]
+    fn a_crop_hides_only_what_a_fifth_of_the_frames_show((width, height, boxes) in crop_case()) {
+        use lc_media::crop::{decide_crop, CropVerdict, BAND_SLACK, MIN_BORDER, MIN_KEPT};
+        let verdict = decide_crop(width, height, &boxes);
+        let (w, h) = (i64::from(width), i64::from(height));
+        let pictured: Vec<_> = boxes
+            .iter()
+            .filter(|b| 0 <= b.x1 && b.x1 <= b.x2 && b.x2 < w && 0 <= b.y1 && b.y1 <= b.y2 && b.y2 < h)
+            .collect();
+        if pictured.len() < lc_media::crop::MIN_FRAMES {
+            prop_assert_eq!(verdict, CropVerdict::Undecided);
+            return Ok(());
+        }
+        let CropVerdict::Cropped(crop) = verdict else {
+            prop_assert_eq!(verdict, CropVerdict::Uncropped);
+            return Ok(());
+        };
+        prop_assert!(crop.top > 0 || crop.left > 0);
+        for (first, second) in [(crop.top, crop.bottom), (crop.left, crop.right)] {
+            prop_assert!(first.abs_diff(second) <= BAND_SLACK, "{crop:?}");
+            prop_assert_eq!(first == 0, second == 0, "{:?}", crop);
+            if first > 0 {
+                prop_assert!(first.min(second) >= MIN_BORDER, "{crop:?}");
+                prop_assert!(
+                    10_000 - i64::from(first) - i64::from(second) >= i64::from(MIN_KEPT),
+                    "{crop:?}"
+                );
+            }
+        }
+        // Frames a hidden band may touch: a fifth of them, rounded down.
+        let spared = pictured.len() - (pictured.len() * 4).div_ceil(5);
+        // Hidden rows and columns, exactly (fractions of the side).
+        let hidden = |part: u16, side: i64| i64::from(part) * side;
+        let touched = |enters: &dyn Fn(&lc_media::crop::FrameBox) -> bool| {
+            pictured.iter().filter(|b| enters(b)).count()
+        };
+        let top = touched(&|b| hidden(crop.top, h) > b.y1 * 10_000);
+        let bottom = touched(&|b| hidden(crop.bottom, h) > (h - 1 - b.y2) * 10_000);
+        let left = touched(&|b| hidden(crop.left, w) > b.x1 * 10_000);
+        let right = touched(&|b| hidden(crop.right, w) > (w - 1 - b.x2) * 10_000);
+        for (side, count) in [("top", top), ("bottom", bottom), ("left", left), ("right", right)] {
+            prop_assert!(count <= spared, "{crop:?}: the {side} band touches {count} of {} frames", pictured.len());
+        }
+    }
+
+    #[test]
+    fn a_cropdetect_log_never_panics(
+        log in prop_oneof![
+            r"\PC{0,400}",
+            r"(Video: wrapped_avframe, [0-9x]{0,12}\n|cropdetect (x1|x2|y1|y2):-?[0-9]{0,20} ){0,30}",
+        ]
+    ) {
+        let _ = lc_media::crop::verdict_from_log(&log);
+        for line in log.lines() {
+            let _ = lc_media::crop::parse_frame_box(line);
+        }
+    }
+}

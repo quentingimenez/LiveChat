@@ -31,9 +31,12 @@ use lc_media::transcode::{AudioLevel, AUDIO_MIME, NVENC_ENCODER};
 use tempfile::TempDir;
 use tokio::sync::{watch, Semaphore};
 
+use lc_domain::VideoCrop;
+use lc_media::crop::CropVerdict;
+
 use super::normalizing::{
-    FfmpegProcesses, LiveMeter, LiveOutput, MediaProcesses, NormalizedOutcome, NormalizingSource,
-    PermitProcesses,
+    FfmpegProcesses, LiveCrop, LiveMeter, LiveOutput, MediaProcesses, NormalizedOutcome,
+    NormalizingSource, PermitProcesses, CROP_GRACE,
 };
 use super::progressive::{NormalizingOpener, ProgressiveOpener, ProgressiveSource};
 
@@ -100,6 +103,10 @@ struct FakeProcesses {
     /// Later outputs never produce their first fragment.
     first_fragment_hangs: AtomicBool,
     sequence: AtomicUsize,
+    /// What the crop reading concludes, and after how long (`None`: no reading).
+    crop: Option<(CropVerdict, Duration)>,
+    /// Files the crop readings were given.
+    crop_inputs: Mutex<Vec<PathBuf>>,
 }
 
 impl FakeProcesses {
@@ -125,7 +132,18 @@ impl FakeProcesses {
             audio_start_sec: Some(0.0),
             first_fragment_hangs: AtomicBool::new(false),
             sequence: AtomicUsize::new(0),
+            crop: None,
+            crop_inputs: Mutex::new(Vec::new()),
         }
+    }
+
+    fn with_crop(mut self, verdict: CropVerdict, after: Duration) -> Self {
+        self.crop = Some((verdict, after));
+        self
+    }
+
+    fn crop_inputs(&self) -> Vec<PathBuf> {
+        self.crop_inputs.lock().unwrap().clone()
     }
 
     fn with_nvenc(self, available: bool) -> Self {
@@ -419,6 +437,33 @@ impl MediaProcesses for FakeProcesses {
 
     fn encode_slot_available(&self) -> bool {
         self.encode_slot.load(Ordering::SeqCst)
+    }
+
+    fn spawn_crop_detector(
+        &self,
+        _config: &MediaConfig,
+        input: GrowingFile,
+    ) -> Option<Box<dyn LiveCrop>> {
+        let (verdict, after) = self.crop?;
+        self.crop_inputs
+            .lock()
+            .unwrap()
+            .push(input.path().to_path_buf());
+        Some(Box::new(FakeCrop { verdict, after }))
+    }
+}
+
+/// Fake crop reading that concludes after a scripted delay.
+struct FakeCrop {
+    verdict: CropVerdict,
+    after: Duration,
+}
+
+#[async_trait]
+impl LiveCrop for FakeCrop {
+    async fn verdict(&self) -> CropVerdict {
+        tokio::time::sleep(self.after).await;
+        self.verdict
     }
 }
 
@@ -867,6 +912,112 @@ async fn a_video_without_audio_starts_without_measuring() {
     assert_eq!(source.head().content_type, "video/mp4");
 }
 
+/// A 720×1280 letterbox: a 16:9 film in a vertical frame.
+fn letterbox() -> VideoCrop {
+    VideoCrop::new(3_406, 0, 3_406, 0).expect("crop")
+}
+
+/// A silent vertical video: it opens without waiting for a level.
+fn silent_vertical() -> ProbeInfo {
+    let mut probe = probe_video();
+    probe.has_audio = false;
+    probe.audio_codec = None;
+    probe.width = Some(720);
+    probe.height = Some(1_280);
+    probe
+}
+
+/// The crop read on the first seconds of the source, by the first fragment,
+/// goes with the first play, and a window of the same source keeps it.
+#[tokio::test(start_paused = true)]
+async fn a_crop_read_by_the_first_fragment_goes_in_the_head() {
+    let dir = TempDir::new().expect("temp dir");
+    let processes = Arc::new(
+        FakeProcesses::new(silent_vertical())
+            .with_crop(CropVerdict::Cropped(letterbox()), Duration::from_millis(50)),
+    );
+    let source = open_direct(
+        &processes,
+        &MediaConfig::default(),
+        single_plan(),
+        dir.path(),
+    )
+    .await
+    .expect("open");
+
+    assert_eq!(source.head().crop, Some(letterbox()));
+    // The reading reads the source, not the normalized output.
+    assert_eq!(
+        processes.crop_inputs(),
+        vec![processes.main_file().path().to_path_buf()]
+    );
+    let window = source.window(1).await.expect("window");
+    assert_eq!(window.head().crop, Some(letterbox()));
+}
+
+/// A reading that has not concluded shortly after the first fragment never
+/// holds the play back: the media starts with its whole picture.
+#[tokio::test(start_paused = true)]
+async fn a_late_crop_reading_never_holds_the_play_back() {
+    let dir = TempDir::new().expect("temp dir");
+    let processes = Arc::new(
+        FakeProcesses::new(silent_vertical())
+            .with_crop(CropVerdict::Cropped(letterbox()), Duration::from_secs(30)),
+    );
+    let started = tokio::time::Instant::now();
+    let source = open_direct(
+        &processes,
+        &MediaConfig::default(),
+        single_plan(),
+        dir.path(),
+    )
+    .await
+    .expect("open");
+
+    assert_eq!(source.head().crop, None);
+    assert!(started.elapsed() <= CROP_GRACE, "{:?}", started.elapsed());
+}
+
+/// Nothing hidden, nothing known or no picture at all: no crop.
+#[tokio::test(start_paused = true)]
+async fn an_uncropped_or_undecided_video_and_a_sound_have_no_crop() {
+    for verdict in [CropVerdict::Uncropped, CropVerdict::Undecided] {
+        let dir = TempDir::new().expect("temp dir");
+        let processes =
+            Arc::new(FakeProcesses::new(silent_vertical()).with_crop(verdict, Duration::ZERO));
+        let source = open_direct(
+            &processes,
+            &MediaConfig::default(),
+            single_plan(),
+            dir.path(),
+        )
+        .await
+        .expect("open");
+        assert_eq!(source.head().crop, None, "{verdict:?}");
+    }
+
+    let dir = TempDir::new().expect("temp dir");
+    let mut sound = probe_video();
+    sound.has_video = false;
+    sound.video_codec = None;
+    sound.width = None;
+    sound.height = None;
+    let processes = Arc::new(
+        FakeProcesses::new(sound).with_crop(CropVerdict::Cropped(letterbox()), Duration::ZERO),
+    );
+    let task = open_task(
+        Arc::clone(&processes),
+        MediaConfig::default(),
+        single_plan(),
+        dir.path().to_path_buf(),
+    );
+    let sender = wait_for_meter(&processes).await;
+    sender.send_modify(|progress| progress.complete = true);
+    let source = task.await.expect("task").expect("open");
+    assert_eq!(source.head().content_type, AUDIO_MIME);
+    assert_eq!(source.head().crop, None);
+}
+
 /// Nothing measures a silent video: the failure of its download is still seen
 /// before it plays.
 #[tokio::test(start_paused = true)]
@@ -1089,6 +1240,57 @@ async fn a_long_enough_start_is_probed_at_once() {
         .expect("probe");
     assert!(probed.has_audio);
     assert_eq!(probed.duration_sec, None);
+}
+
+/// The real crop reading, behind the NVENC permits, judges the first seconds
+/// of a letterbox still arriving.
+#[tokio::test]
+#[ignore = "needs ffmpeg"]
+async fn a_real_crop_reading_judges_a_letterbox() {
+    let dir = TempDir::new().expect("temp dir");
+    let config = MediaConfig::default();
+    let letterbox = dir.path().join("letterbox.mp4");
+    let status = std::process::Command::new(&config.tools.ffmpeg)
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=duration=4:size=720x405:rate=30",
+        ])
+        .args([
+            "-vf",
+            "pad=720:1280:0:437:black",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            // Read from a pipe: the index must come first.
+            "-movflags",
+            "+faststart",
+        ])
+        .arg(&letterbox)
+        .status()
+        .expect("ffmpeg");
+    assert!(status.success());
+    let (mut writer, file) = growing_file(dir.path().join("spool")).expect("spool");
+    writer
+        .append(&std::fs::read(&letterbox).expect("letterbox"))
+        .await
+        .expect("append");
+    let processes: Arc<dyn MediaProcesses> = Arc::new(FfmpegProcesses::default());
+    let limited = PermitProcesses::new(processes, Arc::new(Semaphore::new(1)));
+    let reading = limited
+        .spawn_crop_detector(&config, file)
+        .expect("a crop reading");
+    let verdict = tokio::time::timeout(Duration::from_secs(20), reading.verdict())
+        .await
+        .expect("a verdict");
+    let crop = verdict.crop().expect("the bands are found");
+    assert_eq!((crop.left, crop.right), (0, 0), "{crop:?}");
+    assert!((3_380..=3_440).contains(&crop.top), "{crop:?}");
+    drop(writer);
 }
 
 /// Stopping the measurement of a source that never ends.
@@ -3162,6 +3364,40 @@ fn card_dirs(dir: &Path) -> usize {
             })
         })
         .count()
+}
+
+/// A video shown in a card is not cropped: the card is what plays, so the
+/// black bands of the video inside it are never read.
+#[tokio::test(start_paused = true)]
+async fn a_carded_source_reads_no_crop() {
+    let dir = TempDir::new().expect("temp dir");
+    let config = MediaConfig::default();
+    let mut probe = probe_video();
+    probe.has_audio = false;
+    probe.audio_codec = None;
+    let processes = Arc::new(
+        FakeProcesses::new(probe)
+            .with_nvenc(true)
+            .with_crop(CropVerdict::Cropped(letterbox()), Duration::ZERO),
+    );
+    let processes_dyn = Arc::clone(&processes) as Arc<dyn MediaProcesses>;
+    let source = NormalizingSource::open(
+        processes_dyn,
+        &config,
+        card_plan(),
+        dir.path(),
+        GainPolicy::DEFAULT,
+        Some(600.0),
+    )
+    .await
+    .expect("open");
+
+    assert_eq!(source.head().crop, None);
+    assert!(
+        processes.crop_inputs().is_empty(),
+        "{:?}",
+        processes.crop_inputs()
+    );
 }
 
 /// A video shown in a card is encoded even when it could be copied, plays at

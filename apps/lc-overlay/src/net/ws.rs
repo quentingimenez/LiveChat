@@ -1925,6 +1925,7 @@ mod tests {
                 kind: lc_protocol::MediaKind::Video,
                 duration_sec: Some(10),
                 is_vertical: false,
+                crop: None,
                 start_offset_sec: None,
                 start_offset_cs: None,
                 progressive_start_cs: None,

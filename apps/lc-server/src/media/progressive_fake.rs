@@ -194,6 +194,7 @@ impl ProgressiveOpener for TestProgressiveOpener {
                 duration_cs: Some(4_200),
                 width: Some(1_280),
                 height: Some(720),
+                crop: None,
             },
             spool,
             plan: Arc::clone(&self.plan),

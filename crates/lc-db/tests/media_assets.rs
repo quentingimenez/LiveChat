@@ -559,3 +559,65 @@ async fn statut_live_enregistre_et_relu_pour_un_live_seulement() {
         .await
         .unwrap());
 }
+
+#[tokio::test]
+async fn a_crop_round_trips_and_its_absence_stays_absent() {
+    let (db, _dir) = common::temp_db().await;
+    let repo = db.media_assets();
+    let now = common::now();
+    let mut cropped = common::sample_asset("hash-cropped", now);
+    cropped.crop = lc_domain::VideoCrop::new(3_406, 12, 3_398, 0);
+    repo.insert(&cropped).await.unwrap();
+    let plain = common::sample_asset("hash-plain", now);
+    repo.insert(&plain).await.unwrap();
+
+    let fetched = repo.get(cropped.id).await.unwrap().unwrap();
+    assert_eq!(fetched.crop, cropped.crop);
+    assert_eq!(fetched, cropped);
+    assert_eq!(repo.get(plain.id).await.unwrap().unwrap().crop, None);
+}
+
+#[tokio::test]
+async fn a_partial_or_impossible_crop_reads_as_no_crop() {
+    let (db, _dir) = common::temp_db().await;
+    let repo = db.media_assets();
+    let now = common::now();
+    let partial = common::sample_asset("hash-partial", now);
+    let whole = common::sample_asset("hash-whole", now);
+    repo.insert(&partial).await.unwrap();
+    repo.insert(&whole).await.unwrap();
+    sqlx::query("UPDATE media_assets SET crop_top = 3000, crop_bottom = 3000 WHERE id = ?")
+        .bind(partial.id.to_canonical())
+        .execute(db.pool())
+        .await
+        .unwrap();
+    // Every column is in range, but nothing of the height is left.
+    sqlx::query(
+        "UPDATE media_assets SET crop_top = 5000, crop_right = 0, crop_bottom = 5000, \
+         crop_left = 0 WHERE id = ?",
+    )
+    .bind(whole.id.to_canonical())
+    .execute(db.pool())
+    .await
+    .unwrap();
+
+    assert_eq!(repo.get(partial.id).await.unwrap().unwrap().crop, None);
+    assert_eq!(repo.get(whole.id).await.unwrap().unwrap().crop, None);
+}
+
+#[tokio::test]
+async fn a_crop_column_beyond_a_whole_side_is_refused() {
+    let (db, _dir) = common::temp_db().await;
+    let asset = common::sample_asset("hash-beyond", common::now());
+    db.media_assets().insert(&asset).await.unwrap();
+    for column in ["crop_top", "crop_right", "crop_bottom", "crop_left"] {
+        let error = sqlx::query(&format!(
+            "UPDATE media_assets SET {column} = 10001 WHERE id = ?"
+        ))
+        .bind(asset.id.to_canonical())
+        .execute(db.pool())
+        .await
+        .expect_err(column);
+        assert!(DbError::from(error).is_check_violation(), "{column}");
+    }
+}

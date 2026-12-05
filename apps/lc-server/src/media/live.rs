@@ -950,6 +950,7 @@ mod tests {
                     width: None,
                     height: None,
                     is_vertical: false,
+                    crop: None,
                     storage_path: String::new(),
                     size_bytes: 0,
                     status: MediaStatus::Ready,

@@ -59,6 +59,7 @@ pub fn sample_asset(kind: MediaKind) -> MediaAsset {
         width: Some(1_920),
         height: Some(1_080),
         is_vertical: false,
+        crop: None,
         storage_path: "data/media/fake.mp4".to_owned(),
         size_bytes: 1_024,
         status: MediaStatus::Ready,

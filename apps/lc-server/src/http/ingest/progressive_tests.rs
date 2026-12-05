@@ -254,6 +254,7 @@ impl Harness {
                 width: None,
                 height: None,
                 is_vertical: false,
+                crop: None,
                 storage_path: "media/older.mp4".to_owned(),
                 size_bytes: 10,
                 status: MediaStatus::Failed,

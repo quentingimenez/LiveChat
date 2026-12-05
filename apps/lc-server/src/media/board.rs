@@ -263,6 +263,7 @@ mod tests {
             width: None,
             height: None,
             is_vertical: false,
+            crop: None,
             storage_path: format!("/tmp/{hash}.mp4"),
             size_bytes,
             status: lc_domain::enums::MediaStatus::Ready,

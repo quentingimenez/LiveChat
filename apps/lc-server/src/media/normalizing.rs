@@ -24,6 +24,7 @@ use lc_media::acquire::{
 };
 use lc_media::card_overlay::{CardOverlay, ProgressiveCard};
 use lc_media::config::{MediaConfig, VideoEncoder};
+use lc_media::crop::{CropDetector, CropVerdict};
 use lc_media::declared_duration::declares_duration;
 use lc_media::error::{MediaError, MediaErrorCode, MediaResult};
 use lc_media::fragment_cut::{CutSearch, CutState, FragmentCut};
@@ -54,6 +55,10 @@ const CUT_POLL: Duration = Duration::from_millis(100);
 /// Furthest from zero that a sound in its own file starts, next to a source that
 /// is entered, microseconds.
 const MAX_AUDIO_START_US: u64 = 30_000;
+/// Longest wait for the crop reading once the first fragment exists: the play
+/// starts with the whole picture rather than wait longer. The reading runs from
+/// the first byte, next to the meter, and is mostly done by then.
+pub const CROP_GRACE: Duration = Duration::from_millis(250);
 /// Sequence of normalized output files, unique for the life of the process.
 static NORMALIZED_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -111,6 +116,22 @@ pub trait MediaProcesses: Send + Sync {
     fn encode_slot_available(&self) -> bool {
         true
     }
+    /// Starts reading the black borders of the first seconds of `input`;
+    /// `None` when no reading starts (the media then shows its whole picture).
+    fn spawn_crop_detector(
+        &self,
+        _config: &MediaConfig,
+        _input: GrowingFile,
+    ) -> Option<Box<dyn LiveCrop>> {
+        None
+    }
+}
+
+/// A running reading of the black borders of a source.
+#[async_trait]
+pub trait LiveCrop: Send + Sync {
+    /// Waits for the reading to end.
+    async fn verdict(&self) -> CropVerdict;
 }
 
 /// A running loudness measurement.
@@ -165,6 +186,16 @@ impl LiveMeter for MeterHandle {
 
     fn abort(&self) {
         self.0.abort();
+    }
+}
+
+/// [`CropDetector`] seen through the test seam.
+struct CropHandle(CropDetector);
+
+#[async_trait]
+impl LiveCrop for CropHandle {
+    async fn verdict(&self) -> CropVerdict {
+        self.0.verdict().await
     }
 }
 
@@ -231,6 +262,20 @@ impl MediaProcesses for FfmpegProcesses {
     async fn nvenc_available(&self, config: &MediaConfig) -> bool {
         let available = self.nvenc.get_or_init(|| nvenc_is_available(config)).await;
         *available
+    }
+
+    fn spawn_crop_detector(
+        &self,
+        config: &MediaConfig,
+        input: GrowingFile,
+    ) -> Option<Box<dyn LiveCrop>> {
+        match CropDetector::spawn(config, input) {
+            Ok(detector) => Some(Box::new(CropHandle(detector))),
+            Err(error) => {
+                tracing::warn!(error = %error.summary(), "progressive: no crop reading");
+                None
+            }
+        }
     }
 }
 
@@ -317,6 +362,14 @@ impl MediaProcesses for PermitProcesses {
 
     fn encode_slot_available(&self) -> bool {
         self.nvenc.available_permits() > 0
+    }
+
+    fn spawn_crop_detector(
+        &self,
+        config: &MediaConfig,
+        input: GrowingFile,
+    ) -> Option<Box<dyn LiveCrop>> {
+        self.inner.spawn_crop_detector(config, input)
     }
 }
 
@@ -583,6 +636,15 @@ impl NormalizingSource {
             None
         };
         guard.meter = meter.as_ref().map(Arc::clone);
+        // The black borders are read on the source from its first byte too,
+        // so that the first fragment rarely waits for them. Dropped with the
+        // opening, the reading stops. A card is what plays: the borders of the
+        // video inside it are not read.
+        let crop_reading = if carded {
+            None
+        } else {
+            processes.spawn_crop_detector(config, acquired.main.clone())
+        };
         let decision_started = tokio::time::Instant::now();
         let (track_sec_tx, track_sec) = watch::channel(track_sec_hint);
 
@@ -765,6 +827,13 @@ impl NormalizingSource {
         let live: Arc<dyn LiveOutput> = Arc::from(processes.spawn_fragmented(config, job, writer)?);
         guard.live = Some(Arc::clone(&live));
         live.first_fragment().await?;
+        let crop = match crop_reading {
+            Some(reading) if !no_video => tokio::time::timeout(CROP_GRACE, reading.verdict())
+                .await
+                .ok()
+                .and_then(CropVerdict::crop),
+            _ => None,
+        };
 
         tracing::info!(
             source_kind,
@@ -773,6 +842,7 @@ impl NormalizingSource {
             gain_db = level_gain_db(&level),
             video = treatment_name(&treatment),
             card = card.is_some(),
+            cropped = crop.is_some(),
             "progressive: first fragment"
         );
 
@@ -783,6 +853,7 @@ impl NormalizingSource {
             duration_cs: probed.duration_cs(),
             width,
             height,
+            crop,
         };
 
         let source = Arc::new(NormalizingSource {
@@ -928,6 +999,7 @@ impl NormalizingSource {
             duration_cs: self.head.duration_cs,
             width,
             height,
+            crop: self.head.crop,
         };
         Ok(Arc::new(NormalizingSource {
             shared: Arc::clone(shared),

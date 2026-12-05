@@ -278,6 +278,7 @@ mod tests {
             width: None,
             height: None,
             is_vertical: false,
+            crop: None,
             storage_path: "/tmp/media.mp4".into(),
             size_bytes: 10,
             status: MediaStatus::Ready,

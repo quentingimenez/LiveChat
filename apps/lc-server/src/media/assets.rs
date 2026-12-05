@@ -13,7 +13,7 @@
 //! `docs/rust/server-ingest.md`.
 
 use lc_db::Db;
-use lc_domain::entities::MediaAsset;
+use lc_domain::entities::{MediaAsset, VideoCrop};
 use lc_domain::enums::{MediaKind, MediaStatus};
 use lc_domain::ids::MediaAssetId;
 use lc_domain::time::datetime_to_ms;
@@ -66,6 +66,9 @@ pub struct ReadyAsset {
     pub height: Option<i64>,
     /// Orientation verticale (vidéo portrait).
     pub is_vertical: bool,
+    /// Black borders the players hide, read on the stored file by the caller
+    /// (`None`: the whole picture is shown, or it is not a video).
+    pub crop: Option<VideoCrop>,
     /// Chemin absolu du fichier normalisé.
     pub storage_path: String,
     /// Taille du fichier en octets.
@@ -105,6 +108,7 @@ impl ReadyAsset {
             width: normalized.width.map(i64::from),
             height: normalized.height.map(i64::from),
             is_vertical: normalized.is_vertical,
+            crop: None,
             storage_path: normalized.storage_path.to_string_lossy().into_owned(),
             size_bytes: i64::try_from(normalized.size_bytes).unwrap_or(i64::MAX),
         }
@@ -236,6 +240,7 @@ pub async fn begin_processing(
         width: None,
         height: None,
         is_vertical: false,
+        crop: None,
         storage_path: String::new(),
         size_bytes: 0,
         status: MediaStatus::Processing,
@@ -311,10 +316,12 @@ pub async fn mark_ready(
     now: UtcDateTime,
     ttl: TimeDuration,
 ) -> MediaServiceResult<MediaAsset> {
+    let [crop_top, crop_right, crop_bottom, crop_left] = lc_db::crop_columns(ready.crop);
     sqlx::query(
         "UPDATE media_assets \
             SET source_url = ?, source_title = COALESCE(?, source_title), kind = ?, mime = ?, \
                 duration_sec = ?, duration_cs = ?, width = ?, height = ?, is_vertical = ?, \
+                crop_top = ?, crop_right = ?, crop_bottom = ?, crop_left = ?, \
                 storage_path = ?, \
                 size_bytes = ?, status = 'READY', error = NULL, last_accessed_at = ?, \
                 expires_at = MAX(expires_at, ?) \
@@ -329,6 +336,10 @@ pub async fn mark_ready(
     .bind(ready.width)
     .bind(ready.height)
     .bind(i64::from(ready.is_vertical))
+    .bind(crop_top)
+    .bind(crop_right)
+    .bind(crop_bottom)
+    .bind(crop_left)
     .bind(ready.storage_path.as_str())
     .bind(ready.size_bytes)
     .bind(datetime_to_ms(now))
@@ -434,11 +445,15 @@ pub async fn update_progressive_metadata(
     } else {
         MediaKind::Video
     };
+    // A sound has no picture to crop.
+    let crop = head.crop.filter(|_| kind == MediaKind::Video);
+    let [crop_top, crop_right, crop_bottom, crop_left] = lc_db::crop_columns(crop);
 
     sqlx::query(
         "UPDATE media_assets \
             SET kind = ?, mime = ?, duration_cs = ?, duration_sec = ?, width = ?, height = ?, \
-                is_vertical = ?, size_bytes = ?, last_accessed_at = ? \
+                is_vertical = ?, crop_top = ?, crop_right = ?, crop_bottom = ?, crop_left = ?, \
+                size_bytes = ?, last_accessed_at = ? \
           WHERE id = ?",
     )
     .bind(kind.as_db_str())
@@ -448,6 +463,10 @@ pub async fn update_progressive_metadata(
     .bind(head.width)
     .bind(head.height)
     .bind(is_vertical)
+    .bind(crop_top)
+    .bind(crop_right)
+    .bind(crop_bottom)
+    .bind(crop_left)
     .bind(size_bytes)
     .bind(datetime_to_ms(now))
     .bind(asset_id.to_canonical())
@@ -688,6 +707,7 @@ pub async fn attach_cover(
             width,
             height,
             is_vertical,
+            crop: None,
             storage_path,
             size_bytes,
             status: MediaStatus::Ready,
@@ -945,6 +965,69 @@ mod tests {
 
         assert_eq!(asset.duration_cs, Some(601));
         assert_eq!(asset.duration_sec, Some(7));
+    }
+
+    /// The crop read on the stored file replaces the one read on the first
+    /// seconds of the stream, a whole picture included.
+    #[tokio::test]
+    async fn the_stream_crop_then_the_stored_file_crop_are_written() {
+        let (_dir, db) = database().await;
+        let source = source("https://example.com/video.mp4");
+        let now = test_now();
+        let processing = begin_processing(&db, &source, now, cache_ttl(&config()))
+            .await
+            .expect("ligne PROCESSING");
+        let letterbox = VideoCrop::new(3_406, 0, 3_406, 0);
+        let head = lc_media::progressive_head::ProgressiveHead {
+            content_type: "video/mp4".to_owned(),
+            duration_cs: Some(601),
+            width: Some(720),
+            height: Some(1280),
+            crop: letterbox,
+            ..Default::default()
+        };
+        update_progressive_metadata(&db, processing.id, &head, now)
+            .await
+            .expect("en-tête");
+        let streamed = db.media_assets().get(processing.id).await.unwrap().unwrap();
+        assert_eq!(streamed.crop, letterbox);
+
+        let input = ingested("https://example.com/video.mp4", PathBuf::from("/tmp/v.mp4"));
+        let mut ready = ReadyAsset::from_ingested(&input);
+        ready.crop = VideoCrop::new(3_398, 0, 3_398, 0);
+        let asset = mark_ready(&db, processing.id, &ready, now, cache_ttl(&config()))
+            .await
+            .expect("ligne READY");
+        assert_eq!(asset.crop, ready.crop);
+
+        ready.crop = None;
+        let asset = mark_ready(&db, processing.id, &ready, now, cache_ttl(&config()))
+            .await
+            .expect("ligne READY");
+        assert_eq!(asset.crop, None);
+    }
+
+    /// A sound never takes a crop, even if its header carried one.
+    #[tokio::test]
+    async fn a_sound_stream_writes_no_crop() {
+        let (_dir, db) = database().await;
+        let source = source("https://example.com/song.mp3");
+        let now = test_now();
+        let processing = begin_processing(&db, &source, now, cache_ttl(&config()))
+            .await
+            .expect("ligne PROCESSING");
+        let head = lc_media::progressive_head::ProgressiveHead {
+            content_type: "audio/mpeg".to_owned(),
+            duration_cs: Some(601),
+            crop: VideoCrop::new(3_406, 0, 3_406, 0),
+            ..Default::default()
+        };
+        update_progressive_metadata(&db, processing.id, &head, now)
+            .await
+            .expect("en-tête");
+        let streamed = db.media_assets().get(processing.id).await.unwrap().unwrap();
+        assert_eq!(streamed.kind, MediaKind::Audio);
+        assert_eq!(streamed.crop, None);
     }
 
     #[tokio::test]
@@ -1206,6 +1289,7 @@ mod tests {
             width: Some(320),
             height: Some(240),
             is_vertical: false,
+            crop: None,
             storage_path: "/tmp/board.cover.jpg".to_owned(),
             size_bytes: 12,
             status: MediaStatus::Ready,
@@ -1326,6 +1410,7 @@ mod tests {
             width: None,
             height: None,
             is_vertical: false,
+            crop: None,
             storage_path: path.to_string_lossy().into_owned(),
             size_bytes: 5,
         };
@@ -1380,6 +1465,7 @@ mod tests {
             width: None,
             height: None,
             is_vertical: false,
+            crop: None,
             storage_path: path.to_string_lossy().into_owned(),
             size_bytes: 5,
         };
@@ -1463,6 +1549,7 @@ mod tests {
             width: None,
             height: None,
             is_vertical: false,
+            crop: None,
             storage_path: path.to_string_lossy().into_owned(),
             size_bytes: 5,
         };
@@ -1517,6 +1604,7 @@ mod tests {
             width: None,
             height: None,
             is_vertical: false,
+            crop: None,
             storage_path: String::new(),
             size_bytes: 512,
             status: MediaStatus::Ready,

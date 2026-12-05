@@ -162,6 +162,7 @@ impl Fixture {
             width: None,
             height: None,
             is_vertical: false,
+            crop: None,
             storage_path: stored.to_string_lossy().into_owned(),
             size_bytes: i64::try_from(bytes.len()).unwrap(),
             status: MediaStatus::Ready,

@@ -1059,6 +1059,7 @@ mod tests {
                 duration_cs: Some(1_000),
                 width: Some(1_280),
                 height: Some(720),
+                crop: None,
             },
         })
     }
@@ -1077,6 +1078,7 @@ mod tests {
             width: Some(1_280),
             height: Some(720),
             is_vertical: false,
+            crop: None,
             storage_path: String::new(),
             size_bytes: 10,
             status: MediaStatus::Processing,

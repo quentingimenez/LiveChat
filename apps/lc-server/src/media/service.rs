@@ -19,6 +19,7 @@ use lc_domain::entities::MediaAsset;
 use lc_domain::{Clock, MediaKind};
 use lc_media::compose::{ComposeClip, ComposeRecipe, ComposeTrack};
 use lc_media::config::MediaConfig;
+use lc_media::crop::CropVerdict;
 use lc_media::edit::{project_clip_onto_render, EditRecipe};
 use lc_media::error::{MediaError, MediaErrorCode};
 use lc_media::finalize;
@@ -351,6 +352,8 @@ impl MediaService {
         // The pipeline stored the stream like an upload: the row keeps the link
         // it was created for (`mark_ready` keeps its title).
         ready.source_url = current.source_url.clone();
+        // The whole file says more than its first seconds did.
+        ready.crop = stored_crop(&self.config, &ingested.normalized, current.crop).await;
         let source = MediaSource::from_canonical(&current.source_url, current.source_url.clone());
 
         // Same budget as the classic ingestion: a stream does not bypass the
@@ -817,7 +820,8 @@ impl MediaService {
                 return Err(MediaServiceError::Media(error));
             }
         };
-        let ready = ReadyAsset::from_ingested(&ingested);
+        let mut ready = ReadyAsset::from_ingested(&ingested);
+        ready.crop = stored_crop(&self.config, &ingested.normalized, None).await;
         let asset = assets::mark_ready(&self.db, asset_id, &ready, now, ttl).await?;
         ingested.remove_replaced_variants();
         Ok((asset, ingested))
@@ -1015,6 +1019,38 @@ fn check_rendered_track(
     }
 }
 
+/// Black borders of a stored video, read on its keyframes (see
+/// `lc_media::crop`). A reading that fails or cannot decide keeps `known`, the
+/// crop read before (on the first seconds of a stream); anything but a video
+/// has none.
+async fn stored_crop(
+    config: &MediaConfig,
+    stored: &lc_media::transcode::NormalizedMedia,
+    known: Option<lc_domain::VideoCrop>,
+) -> Option<lc_domain::VideoCrop> {
+    if stored.kind != MediaKind::Video {
+        return None;
+    }
+    let reading = lc_media::crop::detect_in_file(config, &stored.storage_path).await;
+    if let Err(error) = &reading {
+        tracing::warn!(error = %error.summary(), "lecture des bandes noires impossible");
+    }
+    crop_after_reading(reading.ok(), known)
+}
+
+/// The crop a stored file keeps after its reading (`None`: the reading
+/// failed): a verdict replaces the crop read before, a doubt keeps it.
+fn crop_after_reading(
+    verdict: Option<CropVerdict>,
+    known: Option<lc_domain::VideoCrop>,
+) -> Option<lc_domain::VideoCrop> {
+    match verdict {
+        Some(CropVerdict::Cropped(crop)) => Some(crop),
+        Some(CropVerdict::Uncropped) => None,
+        Some(CropVerdict::Undecided) | None => known,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -1034,6 +1070,58 @@ mod tests {
         _dir: tempfile::TempDir,
         db: Db,
         config: MediaConfig,
+    }
+
+    #[tokio::test]
+    async fn a_stored_sound_has_no_crop_and_an_unread_video_keeps_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let stream = lc_domain::VideoCrop::new(3_406, 0, 3_437, 0);
+        let stored = |kind| lc_media::transcode::NormalizedMedia {
+            kind,
+            mime: "video/mp4".into(),
+            duration_sec: Some(6),
+            duration_cs: Some(600),
+            width: Some(720),
+            height: Some(1280),
+            is_vertical: true,
+            // Nothing there: the reading fails.
+            storage_path: dir.path().join("missing.mp4"),
+            size_bytes: 0,
+            cover: None,
+        };
+        let config = MediaConfig::default();
+        assert_eq!(
+            stored_crop(&config, &stored(MediaKind::Audio), stream).await,
+            None
+        );
+        assert_eq!(
+            stored_crop(&config, &stored(MediaKind::Image), stream).await,
+            None
+        );
+        assert_eq!(
+            stored_crop(&config, &stored(MediaKind::Video), stream).await,
+            stream
+        );
+    }
+
+    #[test]
+    fn a_stored_file_verdict_replaces_the_stream_crop_and_a_doubt_keeps_it() {
+        let stream = lc_domain::VideoCrop::new(3_406, 0, 3_437, 0);
+        let stored = lc_domain::VideoCrop::new(1_000, 500, 1_000, 500).unwrap();
+        assert_eq!(
+            crop_after_reading(Some(CropVerdict::Cropped(stored)), stream),
+            Some(stored)
+        );
+        assert_eq!(
+            crop_after_reading(Some(CropVerdict::Uncropped), stream),
+            None
+        );
+        assert_eq!(
+            crop_after_reading(Some(CropVerdict::Undecided), stream),
+            stream
+        );
+        assert_eq!(crop_after_reading(None, stream), stream);
+        assert_eq!(crop_after_reading(Some(CropVerdict::Undecided), None), None);
     }
 
     async fn fixture() -> Fixture {
@@ -1068,6 +1156,7 @@ mod tests {
             width: None,
             height: None,
             is_vertical: false,
+            crop: None,
             storage_path: storage_path.to_string_lossy().into_owned(),
             size_bytes: 4,
             status: MediaStatus::Ready,

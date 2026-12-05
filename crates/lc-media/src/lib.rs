@@ -34,6 +34,7 @@ pub mod card_overlay;
 pub mod compose;
 pub mod config;
 pub mod cookie;
+pub mod crop;
 pub mod declared_duration;
 pub mod download;
 pub mod edit;

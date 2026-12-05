@@ -73,6 +73,7 @@ pub fn sample_asset(source_hash: &str, now: UtcDateTime) -> MediaAsset {
         width: Some(1920),
         height: Some(1080),
         is_vertical: false,
+        crop: None,
         storage_path: format!("media/{source_hash}.mp4"),
         size_bytes: 1_024,
         status: MediaStatus::Ready,

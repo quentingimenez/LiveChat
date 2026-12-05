@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import {
   isIngestTargetAllowedForSource,
   normalizeApiUrl,
+  normalizeTikTokLiveUrl,
+  normalizeTikTokTargetUrl,
   normalizeTikTokVideoUrl,
   normalizeTwitterStatusUrl,
   normalizeYoutubeUrl,
@@ -112,6 +114,56 @@ describe('url helpers', () => {
 
   it('rejette une URL TikTok avec un id trop court', () => {
     expect(normalizeTikTokVideoUrl('https://www.tiktok.com/video/12345')).toBeNull();
+  });
+
+  it('normalise la page d’un LIVE TikTok', () => {
+    expect(
+      normalizeTikTokLiveUrl('https://www.tiktok.com/@Some.User_1/live?enter_from_merge=homepage_hot&session_position=1#x'),
+    ).toBe('https://www.tiktok.com/@some.user_1/live');
+    expect(normalizeTikTokLiveUrl('/@deadunstable/live/', 'https://www.tiktok.com/')).toBe(
+      'https://www.tiktok.com/@deadunstable/live',
+    );
+    expect(normalizeTikTokLiveUrl('https://m.tiktok.com/@a/live')).toBe('https://www.tiktok.com/@a/live');
+  });
+
+  it('refuse ce qui n’est pas la page d’un LIVE TikTok', () => {
+    for (const url of [
+      'https://www.tiktok.com/live',
+      'https://www.tiktok.com/tag/live',
+      'https://www.tiktok.com/@user',
+      'https://www.tiktok.com/@user/live/extra',
+      'https://www.tiktok.com/share/@user/live',
+      'https://www.tiktok.com/@/live',
+      'https://www.tiktok.com/@bad!name/live',
+      'https://www.tiktok.com/@abcdefghijklmnopqrstuvwxy/live',
+      'https://eviltiktok.com/@user/live',
+      'https://www.tiktok.com/@user/video/7591173294007651598',
+    ]) {
+      expect(normalizeTikTokLiveUrl(url), url).toBeNull();
+    }
+  });
+
+  it('accepte un nom de compte TikTok de 24 caractères, la limite du serveur', () => {
+    expect(normalizeTikTokLiveUrl('https://www.tiktok.com/@abcdefghijklmnopqrstuvwx/live')).toBe(
+      'https://www.tiktok.com/@abcdefghijklmnopqrstuvwx/live',
+    );
+  });
+
+  it('résout une cible TikTok : vidéo, photo ou LIVE', () => {
+    expect(normalizeTikTokTargetUrl('https://www.tiktok.com/@livechat/video/7591173294007651598?foo=bar')).toBe(
+      'https://www.tiktok.com/@livechat/video/7591173294007651598',
+    );
+    expect(normalizeTikTokTargetUrl('https://www.tiktok.com/@livechat/live?foo=bar')).toBe(
+      'https://www.tiktok.com/@livechat/live',
+    );
+    expect(normalizeTikTokTargetUrl('https://www.tiktok.com/@livechat')).toBeNull();
+  });
+
+  it('envoie l’adresse canonique d’un LIVE TikTok, sans ses paramètres de suivi', () => {
+    expect(isIngestTargetAllowedForSource('tiktok', 'https://www.tiktok.com/@livechat/live?request_id=abc')).toBe(true);
+    expect(resolveIngestTargetUrl('https://www.tiktok.com/@LiveChat/live?request_id=abc')).toBe(
+      'https://www.tiktok.com/@livechat/live',
+    );
   });
 
   it('rejette un faux domaine TikTok', () => {

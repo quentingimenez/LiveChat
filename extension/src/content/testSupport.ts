@@ -61,11 +61,15 @@ interface LooseDocument {
 
 /**
  * Importe un script de site, capture le bouton injecté et les écouteurs runtime.
+ * `page` remplace l'adresse ou le HTML de départ du site.
  * Les timers du Window délèguent aux timers globaux (donc à ceux de vi.useFakeTimers).
  */
-export const loadSite = async (site: Site): Promise<SiteFixture> => {
+export const loadSite = async (
+  site: Site,
+  page: { url?: string; html?: string } = {},
+): Promise<SiteFixture> => {
   vi.resetModules();
-  const setup = SITE_SETUP[site];
+  const setup = { ...SITE_SETUP[site], ...page };
   const win = new Window({ url: setup.url });
   const w = win as unknown as LooseWindow;
   const doc = win.document as unknown as LooseDocument;

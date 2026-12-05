@@ -7,7 +7,7 @@ import {
   type ToastLevel,
 } from '../lib/messages';
 import {
-  normalizeTikTokVideoUrl,
+  normalizeTikTokTargetUrl,
   normalizeTwitterStatusUrl,
   normalizeYoutubeUrl,
   resolveIngestTargetUrl,
@@ -55,7 +55,7 @@ export const resolveAllowedActionTarget = (
     case 'twitter':
       return normalizeTwitterStatusUrl(candidate, base);
     case 'tiktok':
-      return normalizeTikTokVideoUrl(candidate, base);
+      return normalizeTikTokTargetUrl(candidate, base);
   }
 };
 

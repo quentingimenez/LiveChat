@@ -9,6 +9,8 @@ import { TIKTOK_BUTTON_LOGO_SIZE_PX, tiktokInpageStyles } from './inpage-styles'
 import { onTrustedPageEvent, resolveAllowedActionTarget } from './shared';
 import { startObservedScanner } from './scan-scheduler';
 import { getOwnAnchors, isElementInViewport, pickActionContainer } from './tiktok-action-container';
+import { findLiveUrlInCard, findTikTokCard } from './tiktok-live';
+import { normalizeTikTokLiveUrl } from '../lib/url';
 
 // Blocs partagés importés du noyau commun.
 import {
@@ -477,6 +479,23 @@ const resolveDomTikTokTarget = (preferredContainer: HTMLElement | null, deepSear
   };
 };
 
+// Un LIVE n'a pas d'identifiant de vidéo : sans ce passage, la résolution
+// retombait sur la dernière capture du service worker, donc sur le TikTok
+// regardé juste avant. La carte qui porte le bouton décide ; sans bouton, celle
+// de la vidéo la plus visible.
+const resolveActiveTikTokLiveUrl = (preferredContainer: HTMLElement | null): string | null => {
+  const fromLocation = normalizeTikTokLiveUrl(window.location.href);
+
+  if (fromLocation) {
+    return fromLocation;
+  }
+
+  const anchor = preferredContainer ?? resolveMostVisibleVideoElement();
+  const card = anchor ? findTikTokCard(anchor) : null;
+
+  return card ? findLiveUrlInCard(card, window.location.href) : null;
+};
+
 const syncActiveTikTokTarget = (target: TikTokActiveTarget): void => {
   const runtime = readRuntime();
 
@@ -544,6 +563,12 @@ const requestCapturedTikTokUrl = async (domUrlCandidate: string | null): Promise
 
 const resolveCurrentTikTokMediaUrl = async (): Promise<string | null> => {
   const preferredContainer = getPreferredActionContainer();
+  const liveUrl = resolveActiveTikTokLiveUrl(preferredContainer);
+
+  if (liveUrl) {
+    return liveUrl;
+  }
+
   const domTarget = resolveDomTikTokTarget(preferredContainer, false);
 
   if (domTarget.url) {

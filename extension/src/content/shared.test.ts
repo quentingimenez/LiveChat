@@ -122,6 +122,12 @@ describe('allowlist des URL cibles', () => {
     );
   });
 
+  it('accepte la page d’un LIVE TikTok, lien relatif du fil compris', () => {
+    expect(
+      resolveAllowedActionTarget('tiktok', '/@user/live?enter_method=live_cell', 'https://www.tiktok.com/'),
+    ).toBe('https://www.tiktok.com/@user/live');
+  });
+
   it('refuse un hôte TikTok inconnu', () => {
     expect(resolveAllowedActionTarget('tiktok', 'https://evil.example/@user/video/123456789012345')).toBeNull();
   });

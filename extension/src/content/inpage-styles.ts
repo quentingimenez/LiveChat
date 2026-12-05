@@ -22,6 +22,11 @@ export const TWITTER_BUTTON_LOGO_SIZE_PX = 19;
 export const TIKTOK_BUTTON_SIZE_PX = 48;
 export const TIKTOK_BUTTON_LOGO_SIZE_PX = 21;
 
+// Twitch : boutons-icônes ronds de 32 × 32 dans la rangée sous le lecteur
+// (Partager, « Plus d'options »), fond transparent, icônes de 20 px.
+export const TWITCH_BUTTON_SIZE_PX = 32;
+export const TWITCH_BUTTON_LOGO_SIZE_PX = 20;
+
 export const youtubeInpageStyles = `
 :root {
   --lce-youtube-tonal-wash: rgba(0, 0, 0, 0.05);
@@ -264,6 +269,30 @@ export const tiktokInpageStyles = `
   margin-top: 0;
   margin-bottom: 0;
 }
+.lce-tiktok-slot.is-live-header {
+  /* Page d'un LIVE : l'en-tête posé sur le lecteur est une rangée ; le bouton
+     s'y range après le cercle Partager, à 8 px comme lui du bloc voisin. */
+  flex-direction: row;
+  flex: 0 0 auto;
+  margin-left: 8px;
+}
+.lce-tiktok-slot.is-live-header .lce-button-tiktok {
+  /* Gabarit du bouton Partager de l'en-tête : cercle de 36 px au fond noir à
+     25 %. */
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  background: rgba(0, 0, 0, 0.25);
+}
+.lce-tiktok-slot.is-live-card {
+  /* Découverte des LIVE : la carte est le repère de positionnement. Son lien la
+     recouvre entièrement, dans une couche au z-index 6 : le bouton passe
+     au-dessus, en haut à droite, sinon le clic ouvre le LIVE. */
+  position: absolute;
+  top: 16px;
+  right: 16px;
+  z-index: 7;
+}
 .lce-tiktok-slot.is-horizontal .lce-button-tiktok {
   /* L'en-tête du tiktok ouvert depuis un profil aligne des cercles de 32 px
      (rgba(255, 255, 255, 0.12) sur SpanIconWrapper) : la pastille de 48 px y
@@ -273,5 +302,33 @@ export const tiktokInpageStyles = `
   padding: 0;
   font-size: 10px;
   background: rgba(255, 255, 255, 0.12);
+}
+`;
+
+export const twitchInpageStyles = `
+.lce-button-twitch {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: ${TWITCH_BUTTON_SIZE_PX}px;
+  height: ${TWITCH_BUTTON_SIZE_PX}px;
+  border: none;
+  border-radius: 999px;
+  padding: 0;
+  cursor: pointer;
+  background: transparent;
+  color: inherit;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+.lce-button-twitch:hover { background: rgba(83, 83, 95, 0.48); }
+.lce-button-twitch:disabled { opacity: 1; }
+.lce-button-twitch.is-loading { background: rgba(83, 83, 95, 0.48); }
+.lce-button-twitch.is-success { background: #00c853; color: #0e0e10; }
+.lce-button-twitch.is-error { background: #eb0400; color: #fff; }
+.lce-twitch-slot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
 }
 `;

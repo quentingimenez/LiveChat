@@ -1,6 +1,7 @@
 const HTTP_PROTOCOLS = new Set(['http:', 'https:']);
 const YOUTUBE_HOSTS = new Set(['www.youtube.com', 'youtube.com', 'm.youtube.com', 'youtu.be']);
 const TWITTER_HOSTS = new Set(['x.com', 'www.x.com', 'twitter.com', 'www.twitter.com']);
+const TWITCH_HOSTS = new Set(['twitch.tv', 'www.twitch.tv', 'm.twitch.tv']);
 const isTikTokHost = (hostname: string): boolean => hostname === 'tiktok.com' || hostname.endsWith('.tiktok.com');
 
 const toUrl = (raw: string, base?: string): URL | null => {
@@ -72,6 +73,13 @@ export const normalizeGenericHttpUrl = (rawUrl: string, base?: string): string |
   return parsed.toString();
 };
 
+// Page du direct d'une chaîne, telle que le serveur la reconnaît (`live_page`
+// dans crates/lc-media/src/live.rs) : YouTube y affiche la page de lecture sans
+// changer d'adresse, donc sans `v=`.
+const YOUTUBE_LIVE_PAGE_PATH = /^\/(@[\w.%-]+\/live|(?:channel|c|user)\/[\w.%-]+\/live)\/?$/;
+// `/live/<id>` : autre adresse de la page de lecture d'un direct.
+const YOUTUBE_LIVE_VIDEO_PATH = /^\/live\/([\w-]+)\/?$/;
+
 export const normalizeYoutubeUrl = (rawUrl: string, base?: string): string | null => {
   const parsed = toUrl(rawUrl.trim(), base);
 
@@ -110,7 +118,13 @@ export const normalizeYoutubeUrl = (rawUrl: string, base?: string): string | nul
     return shortsUrl.toString();
   }
 
-  const videoId = parsed.searchParams.get('v');
+  const livePage = parsed.pathname.match(YOUTUBE_LIVE_PAGE_PATH);
+
+  if (livePage) {
+    return `https://www.youtube.com/${livePage[1]}`;
+  }
+
+  const videoId = parsed.searchParams.get('v') || parsed.pathname.match(YOUTUBE_LIVE_VIDEO_PATH)?.[1];
 
   if (!videoId) {
     return null;
@@ -166,6 +180,55 @@ export const normalizeTikTokLiveUrl = (rawUrl: string, base?: string): string | 
 export const normalizeTikTokTargetUrl = (rawUrl: string, base?: string): string | null =>
   normalizeTikTokVideoUrl(rawUrl, base) ?? normalizeTikTokLiveUrl(rawUrl, base);
 
+// Premiers segments de twitch.tv qui sont des pages du site, pas des chaînes.
+// Même liste que `TWITCH_RESERVED_PATHS` du serveur (crates/lc-media/src/live.rs),
+// sauf `p` : trop court pour un nom de chaîne, il est déjà refusé.
+const TWITCH_RESERVED_PATHS = new Set([
+  'bits',
+  'broadcast',
+  'collections',
+  'creatorcamp',
+  'directory',
+  'downloads',
+  'drops',
+  'embed',
+  'event',
+  'friends',
+  'following',
+  'inventory',
+  'jobs',
+  'login',
+  'messages',
+  'moderator',
+  'popout',
+  'prime',
+  'privacy',
+  'products',
+  'search',
+  'settings',
+  'signup',
+  'store',
+  'subscriptions',
+  'team',
+  'turbo',
+  'videos',
+  'wallet',
+]);
+// Identifiant Twitch : 3 à 25 lettres, chiffres ou `_`.
+const TWITCH_CHANNEL_PATH = /^\/([a-z0-9_]{3,25})\/?$/i;
+
+/** Page d'une chaîne Twitch (`twitch.tv/<chaîne>`), là où se regarde son direct. */
+export const normalizeTwitchChannelUrl = (rawUrl: string, base?: string): string | null => {
+  const parsed = toUrl(rawUrl, base);
+
+  if (!parsed || parsed.protocol !== 'https:' || !TWITCH_HOSTS.has(parsed.hostname.toLowerCase())) {
+    return null;
+  }
+
+  const channel = parsed.pathname.match(TWITCH_CHANNEL_PATH)?.[1].toLowerCase();
+  return channel && !TWITCH_RESERVED_PATHS.has(channel) ? `https://www.twitch.tv/${channel}` : null;
+};
+
 export const normalizeTwitterStatusUrl = (rawUrl: string, base?: string): string | null => {
   const parsed = toUrl(rawUrl.trim(), base);
 
@@ -201,6 +264,8 @@ export const isIngestTargetAllowedForSource = (source: string | undefined, rawUr
       return normalizeTikTokTargetUrl(rawUrl) !== null;
     case 'twitter':
       return normalizeTwitterStatusUrl(rawUrl) !== null;
+    case 'twitch':
+      return normalizeTwitchChannelUrl(rawUrl) !== null;
     default:
       // Menu contextuel et popup : l'URL saisie reste générique.
       return true;
@@ -233,7 +298,7 @@ export const resolveIngestTargetUrl = (rawUrl: string, base?: string): string | 
     return normalizeTwitterStatusUrl(parsed.toString(), base);
   }
 
-  return normalizeGenericHttpUrl(parsed.toString());
+  return normalizeTwitchChannelUrl(parsed.toString(), base) || normalizeGenericHttpUrl(parsed.toString());
 };
 
 interface ContextUrlCandidates {

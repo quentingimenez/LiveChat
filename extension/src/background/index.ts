@@ -558,23 +558,6 @@ browser.contextMenus.onClicked.addListener((info, tab) => {
 browser.runtime.onMessage.addListener((message: unknown, sender, sendResponse) => {
   void (async () => {
     if (isSendQuickRequest(message)) {
-      if (message.source === 'tiktok') {
-        const normalizedTikTokPageUrl = normalizeTikTokPageUrl(message.url);
-
-        if (normalizedTikTokPageUrl) {
-          sendResponse(await sendQuickAction(normalizedTikTokPageUrl, message.source));
-          return;
-        }
-
-        sendResponse({
-          ok: false,
-          jobId: null,
-          message: 'URL TikTok invalide. Ouvre directement une URL /video ou /photo puis réessaie.',
-          errorCode: 'INVALID_PAYLOAD',
-        } satisfies ActionResponse);
-        return;
-      }
-
       sendResponse(await sendQuickAction(message.url, message.source));
       return;
     }

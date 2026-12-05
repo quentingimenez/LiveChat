@@ -138,7 +138,7 @@ describe.each(sites)('maintien pour composer — %s', (site) => {
 // L'URL de la vidéo active est résolue différemment sur TikTok (message runtime
 // dédié) : le submit réussi n'est caractérisé que là où l'URL vient du DOM/URL
 // de la page. Le nettoyage de la bulle après annulation est couvert partout.
-describe.each(['twitter', 'youtube'] as const)('envoi depuis la bulle — %s', (site) => {
+describe.each(['twitter', 'youtube', 'twitch'] as const)('envoi depuis la bulle — %s', (site) => {
   it('ferme la bulle et envoie le texte avec un clic trusted', async () => {
     vi.useFakeTimers();
     const { win, doc, buttons, runtimeSend } = await load(site);

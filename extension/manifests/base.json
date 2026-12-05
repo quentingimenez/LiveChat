@@ -46,6 +46,11 @@
       "matches": ["https://x.com/*", "https://*.x.com/*", "https://twitter.com/*", "https://*.twitter.com/*"],
       "js": ["assets/twitter-content.js"],
       "run_at": "document_idle"
+    },
+    {
+      "matches": ["https://twitch.tv/*", "https://www.twitch.tv/*"],
+      "js": ["assets/twitch-content.js"],
+      "run_at": "document_idle"
     }
   ]
 }

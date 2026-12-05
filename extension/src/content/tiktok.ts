@@ -9,7 +9,14 @@ import { TIKTOK_BUTTON_LOGO_SIZE_PX, tiktokInpageStyles } from './inpage-styles'
 import { onTrustedPageEvent, resolveAllowedActionTarget } from './shared';
 import { startObservedScanner } from './scan-scheduler';
 import { getOwnAnchors, isElementInViewport, pickActionContainer } from './tiktok-action-container';
-import { findLiveUrlInCard, findTikTokCard } from './tiktok-live';
+import {
+  findDiscoverLiveCard,
+  findLivePagePlacement,
+  findLiveUrlInCard,
+  findLiveUrlInDiscoverCard,
+  findTikTokCard,
+  type LivePagePlacement,
+} from './tiktok-live';
 import { normalizeTikTokLiveUrl } from '../lib/url';
 
 // Blocs partagés importés du noyau commun.
@@ -491,8 +498,18 @@ const resolveActiveTikTokLiveUrl = (preferredContainer: HTMLElement | null): str
   }
 
   const anchor = preferredContainer ?? resolveMostVisibleVideoElement();
-  const card = anchor ? findTikTokCard(anchor) : null;
 
+  if (!anchor) {
+    return null;
+  }
+
+  const discoverCard = findDiscoverLiveCard(anchor);
+
+  if (discoverCard) {
+    return findLiveUrlInDiscoverCard(discoverCard, window.location.href);
+  }
+
+  const card = findTikTokCard(anchor);
   return card ? findLiveUrlInCard(card, window.location.href) : null;
 };
 
@@ -1013,25 +1030,7 @@ const detectActionLayout = (container: HTMLElement): ActionLayout => {
 };
 
 const upsertInlineButton = (container: HTMLElement): void => {
-  ensureStyles();
-  let slot = document.getElementById(INLINE_SLOT_ID) as HTMLDivElement | null;
-  let button = document.getElementById(INLINE_BUTTON_ID) as HTMLButtonElement | null;
-
-  if (!slot) {
-    slot = document.createElement('div');
-    slot.id = INLINE_SLOT_ID;
-    slot.className = 'lce-tiktok-slot';
-  }
-
-  if (!button) {
-    button = createActionButton();
-    button.id = INLINE_BUTTON_ID;
-    slot.prepend(button);
-  }
-
-  if (!slot.contains(button)) {
-    slot.prepend(button);
-  }
+  const { slot, button } = ensureInlineSlot();
 
   const legacyLabel = slot.querySelector<HTMLElement>('.lce-tiktok-slot-label');
   if (legacyLabel) {
@@ -1042,8 +1041,7 @@ const upsertInlineButton = (container: HTMLElement): void => {
   const horizontalHost =
     firstChild instanceof HTMLDivElement && firstChild !== slot ? firstChild : container;
   const actionLayout = detectActionLayout(container);
-  slot.classList.remove('is-vertical', 'is-horizontal');
-  slot.classList.add(actionLayout === 'vertical' ? 'is-vertical' : 'is-horizontal');
+  setSlotLayout(slot, actionLayout === 'vertical' ? 'is-vertical' : 'is-horizontal');
 
   if (actionLayout === 'horizontal') {
     if (slot.parentElement !== horizontalHost || horizontalHost.firstElementChild !== slot) {
@@ -1069,6 +1067,58 @@ const upsertInlineButton = (container: HTMLElement): void => {
   setButtonLabel(button, DEFAULT_BUTTON_TITLE);
 };
 
+const SLOT_LAYOUT_CLASSES = ['is-vertical', 'is-horizontal', 'is-live-header', 'is-live-card'] as const;
+
+const setSlotLayout = (slot: HTMLElement, layout: (typeof SLOT_LAYOUT_CLASSES)[number]): void => {
+  slot.classList.remove(...SLOT_LAYOUT_CLASSES);
+  slot.classList.add(layout);
+};
+
+const ensureInlineSlot = (): { slot: HTMLDivElement; button: HTMLButtonElement } => {
+  ensureStyles();
+  let slot = document.getElementById(INLINE_SLOT_ID) as HTMLDivElement | null;
+  let button = document.getElementById(INLINE_BUTTON_ID) as HTMLButtonElement | null;
+
+  if (!slot) {
+    slot = document.createElement('div');
+    slot.id = INLINE_SLOT_ID;
+    slot.className = 'lce-tiktok-slot';
+  }
+
+  if (!button) {
+    button = createActionButton();
+    button.id = INLINE_BUTTON_ID;
+  }
+
+  if (!slot.contains(button)) {
+    slot.prepend(button);
+  }
+
+  return { slot, button };
+};
+
+// Page d'un LIVE ou découverte des LIVE : pas de colonne d'actions, le bouton
+// se pose à l'endroit que tiktok-live a trouvé.
+const upsertLivePageButton = (placement: LivePagePlacement): void => {
+  const { slot, button } = ensureInlineSlot();
+
+  if (placement.after) {
+    setSlotLayout(slot, 'is-live-header');
+
+    if (slot.previousElementSibling !== placement.after) {
+      placement.after.after(slot);
+    }
+  } else {
+    setSlotLayout(slot, 'is-live-card');
+
+    if (slot.parentElement !== placement.host) {
+      placement.host.appendChild(slot);
+    }
+  }
+
+  setButtonLabel(button, DEFAULT_BUTTON_TITLE);
+};
+
 const scanTikTokPage = async (): Promise<void> => {
   removeLegacyFloatingButton();
 
@@ -1085,12 +1135,22 @@ const scanTikTokPage = async (): Promise<void> => {
   const domTarget = resolveDomTikTokTarget(actionContainer, false);
   syncActiveTikTokTarget(domTarget);
 
-  if (!actionContainer) {
-    removeInlineButton();
+  if (actionContainer) {
+    upsertInlineButton(actionContainer);
     return;
   }
 
-  upsertInlineButton(actionContainer);
+  // Sans LIVE à envoyer, pas de bouton : l'en-tête ou la carte seuls ne suffisent pas.
+  const livePlacement = resolveActiveTikTokLiveUrl(null)
+    ? findLivePagePlacement(document, resolveMostVisibleVideoElement())
+    : null;
+
+  if (livePlacement) {
+    upsertLivePageButton(livePlacement);
+    return;
+  }
+
+  removeInlineButton();
 };
 
 const isGetActiveMediaUrlMessage = (value: unknown): value is { type: string } => {

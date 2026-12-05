@@ -23,6 +23,15 @@ describe('message guards', () => {
     ).toBe(true);
   });
 
+  it('accepte chaque site à bouton injecté comme source d’un message quick', () => {
+    for (const source of ['youtube', 'tiktok', 'twitter', 'twitch']) {
+      expect(
+        isSendQuickRequest({ type: MESSAGE_TYPES.SEND_QUICK, url: 'https://www.twitch.tv/somechannel', source }),
+        source,
+      ).toBe(true);
+    }
+  });
+
   it('rejette un message quick sans source ou avec une source inconnue', () => {
     expect(
       isSendQuickRequest({

@@ -8,6 +8,7 @@ import {
 } from '../lib/messages';
 import {
   normalizeTikTokTargetUrl,
+  normalizeTwitchChannelUrl,
   normalizeTwitterStatusUrl,
   normalizeYoutubeUrl,
   resolveIngestTargetUrl,
@@ -31,7 +32,7 @@ export const rememberActionTarget = (button: HTMLButtonElement, targetUrl: strin
 export const readActionTarget = (button: HTMLButtonElement): string | null =>
   actionTargets.get(button) ?? null;
 
-export type ActionTargetPlatform = 'youtube' | 'twitter' | 'tiktok';
+export type ActionTargetPlatform = 'youtube' | 'twitter' | 'tiktok' | 'twitch';
 
 /**
  * Normalise une URL cible vers l'hôte de la plateforme. Une URL d'une autre
@@ -56,6 +57,8 @@ export const resolveAllowedActionTarget = (
       return normalizeTwitterStatusUrl(candidate, base);
     case 'tiktok':
       return normalizeTikTokTargetUrl(candidate, base);
+    case 'twitch':
+      return normalizeTwitchChannelUrl(candidate, base);
   }
 };
 

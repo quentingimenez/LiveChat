@@ -15,8 +15,9 @@ Documentation projet: [`../README.md`](../README.md)
 ## Fonctionnalités V1
 
 - Bouton in-page d’envoi rapide:
-  - YouTube (`watch`, `shorts`)
-  - TikTok (page + feed)
+  - YouTube (`watch`, `shorts`, directs : `watch`, `/live/<id>`, `/@chaîne/live`)
+  - TikTok (page + feed, LIVE : carte du fil, page `/@compte/live`, découverte `/live`)
+  - Twitch (page d'une chaîne, pour son direct)
   - X/Twitter (bouton sur chaque tweet détecté)
 - Menu contextuel du navigateur:
   - `Envoyer rapidement vers LiveChat`
@@ -154,6 +155,16 @@ d'appairage (`/pair-code`) depuis la board, puis récupère la configuration dan
 les options de l'extension pour obtenir un nouveau jeton. Le jeton reste stocké
 en clair dans le profil comme décrit ci-dessus ; cette limite d'inactivité
 s'applique côté serveur et ne modifie pas ce mode de stockage.
+
+### Twitch : content script sans permission d'hôte
+
+Le bouton Twitch est injecté par un content script déclaré sur les deux hôtes
+exacts `https://twitch.tv/*` et `https://www.twitch.tv/*` (pas de joker : les
+autres sous-domaines restent hors de portée). Twitch n'est **pas** ajouté aux
+`host_permissions` : le bouton lit seulement l'adresse de la page, et le service
+worker n'a besoin ni de `webRequest` ni de messages vers l'onglet pour ce site.
+La liste des hôtes injectés est épinglée par `src/manifests.test.ts`, comme les
+permissions d'hôte.
 
 ### Permissions d'hôte optionnelles — décision C-05
 

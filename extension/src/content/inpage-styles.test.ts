@@ -1,9 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
   TIKTOK_BUTTON_LOGO_SIZE_PX,
+  TWITCH_BUTTON_LOGO_SIZE_PX,
   TWITTER_BUTTON_LOGO_SIZE_PX,
   YOUTUBE_BUTTON_LOGO_SIZE_PX,
   tiktokInpageStyles,
+  twitchInpageStyles,
   twitterInpageStyles,
   youtubeInpageStyles,
 } from './inpage-styles';
@@ -194,9 +196,50 @@ describe('feuille de styles TikTok', () => {
     expect(horizontal.padding).toBe('0');
   });
 
+  it('prend le gabarit du bouton Partager dans l’en-tête de la page d’un LIVE', () => {
+    const slot = declarationsFor(tiktokInpageStyles, '.lce-tiktok-slot.is-live-header');
+    const button = declarationsFor(tiktokInpageStyles, '.lce-tiktok-slot.is-live-header .lce-button-tiktok');
+
+    // Relevé sur la page d'un LIVE (décembre 2026) : Partager est un cercle de
+    // 36 px au fond rgba(0, 0, 0, 0.25), à 8 px du bloc voisin dans une rangée.
+    expect(button.width).toBe('36px');
+    expect(button.height).toBe('36px');
+    expect(button.background).toBe('rgba(0, 0, 0, 0.25)');
+    expect(slot['flex-direction']).toBe('row');
+    expect(slot['margin-left']).toBe('8px');
+  });
+
+  it('passe au-dessus du lien qui recouvre la carte de la découverte des LIVE', () => {
+    const slot = declarationsFor(tiktokInpageStyles, '.lce-tiktok-slot.is-live-card');
+
+    // Relevé : le lien de la carte vit dans une couche au z-index 6. En dessous,
+    // le clic sur le bouton ouvre le LIVE au lieu de l'envoyer.
+    expect(slot.position).toBe('absolute');
+    expect(Number(slot['z-index'])).toBeGreaterThan(6);
+    expect(slot.top).toBe('16px');
+    expect(slot.right).toBe('16px');
+  });
+
   it('garde un logo à l’échelle de l’icône native (21 px dans 48)', () => {
     expect(TIKTOK_BUTTON_LOGO_SIZE_PX).toBe(21);
     expect(TIKTOK_BUTTON_LOGO_SIZE_PX / 48).toBeGreaterThan(0.4);
     expect(TIKTOK_BUTTON_LOGO_SIZE_PX / 48).toBeLessThan(0.5);
+  });
+});
+
+describe('feuille de styles Twitch', () => {
+  it('prend la taille, la forme et le fond des boutons-icônes de Twitch', () => {
+    const button = declarationsFor(twitchInpageStyles, '.lce-button-twitch');
+
+    // Relevé sous le lecteur (décembre 2026) : Partager et « Plus d'options »
+    // sont des ronds de 32 px au fond transparent.
+    expect(button.width).toBe('32px');
+    expect(button.height).toBe('32px');
+    expect(button['border-radius']).toBe('999px');
+    expect(button.background).toBe('transparent');
+  });
+
+  it('garde un logo de la taille des icônes Twitch (20 px)', () => {
+    expect(TWITCH_BUTTON_LOGO_SIZE_PX).toBe(20);
   });
 });

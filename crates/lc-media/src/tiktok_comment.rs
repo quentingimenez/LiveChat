@@ -184,17 +184,17 @@ fn render_tiktok_comment_card_with_slots(
     render_at(comment, now)
 }
 
-/// Télécharge le commentaire partagé et rend sa carte comme média.
+/// Retrouve le commentaire partagé et prépare sa carte, sans le média TikTok :
+/// auteur, texte, avatar et images.
 ///
-/// Échoue si le commentaire est introuvable dans les premières pages de la
-/// vidéo ; l'appelant (`download_tiktok`) retombe alors sur la vidéo, pour ne
-/// jamais casser un lien que TikTok ouvre lui-même.
-pub async fn download_tiktok_comment(
+/// Partagé par le téléchargement complet et le flux progressif. Échoue si le
+/// commentaire est introuvable dans les premières pages de la vidéo.
+pub(crate) async fn prepare_comment_card(
     media_source: &source::MediaSource,
     comment_id: &str,
     config: &MediaConfig,
     temp_dir: &Path,
-) -> MediaResult<DownloadResult> {
+) -> MediaResult<TikTokCommentCard> {
     let item = fetch_shared_comment(config, &media_source.canonical_url, comment_id)
         .await?
         .ok_or_else(|| {
@@ -233,6 +233,33 @@ pub async fn download_tiktok_comment(
             card.images_png.push(png);
         }
     }
+    Ok(card)
+}
+
+/// Rend la carte d'un commentaire dont le média TikTok mesure `width` × `height`,
+/// avec la zone où l'incruster.
+pub(crate) fn render_comment_card_over_video(
+    card: &TikTokCommentCard,
+    width: u32,
+    height: u32,
+) -> MediaResult<RenderedCard> {
+    let mut card = card.clone();
+    card.video = Some(CommentVideo { width, height });
+    render_tiktok_comment_card_with_slots(&card, unix_now())
+}
+
+/// Télécharge le commentaire partagé et rend sa carte comme média.
+///
+/// Échoue si le commentaire est introuvable dans les premières pages de la
+/// vidéo ; l'appelant (`download_tiktok`) retombe alors sur la vidéo, pour ne
+/// jamais casser un lien que TikTok ouvre lui-même.
+pub async fn download_tiktok_comment(
+    media_source: &source::MediaSource,
+    comment_id: &str,
+    config: &MediaConfig,
+    temp_dir: &Path,
+) -> MediaResult<DownloadResult> {
+    let mut card = prepare_comment_card(media_source, comment_id, config, temp_dir).await?;
 
     // Le média de la vidéo est incrusté dans la carte. S'il échoue, le
     // commentaire reste lisible en carte PNG plutôt que de disparaître.

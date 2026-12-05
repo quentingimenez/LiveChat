@@ -28,7 +28,7 @@ use crate::storage::MediaStorage;
 use crate::tiktok_comment;
 use crate::transcode;
 use crate::translate;
-use crate::tweet_card::{self, CardVideoTarget};
+use crate::tweet_card::{self, CardVideoTarget, TweetCardContent};
 use crate::tweet_card_video;
 use crate::web;
 
@@ -357,22 +357,19 @@ async fn download_tweet_photo(
     download_http(config, url, temp_dir, &[]).await
 }
 
-/// Rend la carte d'un tweet (texte, photos, vidéo, tweet cité) et l'écrit dans
-/// le dossier temporaire : PNG seul, ou MP4 quand une vidéo est incrustée.
-async fn download_tweet_card(
+/// Contenu d'une carte tweet prêt à rendre, sans ses vidéos : texte traduit,
+/// avatar, photos, images du tweet cité et du tweet parent d'une réponse.
+///
+/// Partagé par le téléchargement complet et le flux progressif, qui rendent la
+/// même carte.
+pub(crate) async fn prepare_tweet_card_content(
     value: &serde_json::Value,
     config: &MediaConfig,
     temp_dir: &Path,
-    canonical_url: &str,
-    parent_video: Option<&DownloadResult>,
-) -> MediaResult<DownloadResult> {
+) -> TweetCardContent {
     let mut content = twitter::tweet_card_content(value);
     translate::localize_tweet_card(config, &mut content).await;
     content.avatar = download_tweet_avatar(config, value, temp_dir).await;
-    if parent_video.is_none() {
-        // Aucune vidéo téléchargée : pas de zone noire dans la carte.
-        content.video = None;
-    }
     for (index, photo) in content.photos.iter_mut().enumerate() {
         photo.data = download_tweet_photo_png(
             config,
@@ -382,7 +379,6 @@ async fn download_tweet_card(
         )
         .await;
     }
-    let mut quoted_video: Option<PathBuf> = None;
     if let Some(quoted) = content.quoted.as_mut() {
         for (index, image) in quoted.images.iter_mut().enumerate() {
             image.data = download_tweet_photo_png(
@@ -392,14 +388,6 @@ async fn download_tweet_card(
                 &format!("tweet-quote-{index}"),
             )
             .await;
-        }
-        if quoted.video.is_some() {
-            quoted_video = download_tweet_quoted_video(value, config, temp_dir).await;
-            if quoted_video.is_none() {
-                // Vidéo citée inaccessible : le bloc garde ses photos ou son
-                // poster, sans zone noire.
-                quoted.video = None;
-            }
         }
     }
     if let Some(parent) = content.reply_parent.as_mut() {
@@ -412,6 +400,34 @@ async fn download_tweet_card(
                 &format!("tweet-reply-{index}"),
             )
             .await;
+        }
+    }
+    content
+}
+
+/// Rend la carte d'un tweet (texte, photos, vidéo, tweet cité) et l'écrit dans
+/// le dossier temporaire : PNG seul, ou MP4 quand une vidéo est incrustée.
+async fn download_tweet_card(
+    value: &serde_json::Value,
+    config: &MediaConfig,
+    temp_dir: &Path,
+    canonical_url: &str,
+    parent_video: Option<&DownloadResult>,
+) -> MediaResult<DownloadResult> {
+    let mut content = prepare_tweet_card_content(value, config, temp_dir).await;
+    if parent_video.is_none() {
+        // Aucune vidéo téléchargée : pas de zone noire dans la carte.
+        content.video = None;
+    }
+    let mut quoted_video: Option<PathBuf> = None;
+    if let Some(quoted) = content.quoted.as_mut() {
+        if quoted.video.is_some() {
+            quoted_video = download_tweet_quoted_video(value, config, temp_dir).await;
+            if quoted_video.is_none() {
+                // Vidéo citée inaccessible : le bloc garde ses photos ou son
+                // poster, sans zone noire.
+                quoted.video = None;
+            }
         }
     }
     let card = tweet_card::render_tweet_card_with_slots(&content)?;

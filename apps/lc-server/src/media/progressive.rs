@@ -30,6 +30,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use lc_domain::{GuildId, MediaAsset, MediaAssetId, MediaBoardItemId, MediaKind, MediaStatus};
 use lc_media::acquire::{plan_acquisition, AcquirePlan, BorrowedFile};
+use lc_media::card_overlay::CARD_DIR_PREFIX;
 use lc_media::config::MediaConfig;
 use lc_media::error::{MediaError, MediaErrorCode, MediaResult};
 use lc_media::growing::GrowingFile;
@@ -263,7 +264,7 @@ impl ProgressiveOpener for NormalizingOpener {
         let source: Arc<NormalizingSource> = NormalizingSource::open(
             Arc::clone(&self.processes),
             config,
-            AcquirePlan::Borrowed(input),
+            AcquirePlan::Borrowed(input).into(),
             spool_dir,
             GainPolicy::DEFAULT,
             None,
@@ -1079,9 +1080,11 @@ async fn cleanup_stale_spools(spool_dir: &Path) {
             || STALE_SPOOL_PREFIXES
                 .iter()
                 .any(|prefix| name.starts_with(prefix));
-        // Only a `yt-dlp` process leaves a directory (see `lc_media::acquire`).
+        // A `yt-dlp` process (see `lc_media::acquire`) and a card (see
+        // `lc_media::card_overlay`) leave a directory.
         let work = name.starts_with(ACQUIRE_PREFIX) && name.ends_with(WORK_SUFFIX);
-        let removed = if kind.is_dir() && work {
+        let card = name.starts_with(CARD_DIR_PREFIX);
+        let removed = if kind.is_dir() && (work || card) {
             tokio::fs::remove_dir_all(entry.path()).await
         } else if kind.is_file() && stale {
             tokio::fs::remove_file(entry.path()).await

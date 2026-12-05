@@ -19,6 +19,7 @@ use lc_domain::{
     GuildId, MediaAsset, MediaAssetId, MediaBoardItemId, MediaKind, MediaStatus, SystemClock,
 };
 use lc_media::acquire::BorrowedFile;
+use lc_media::card_overlay::CARD_DIR_PREFIX;
 use lc_media::config::MediaConfig;
 use lc_media::error::{MediaError, MediaErrorCode, MediaResult};
 use lc_media::growing::{growing_file, GrowingWriter};
@@ -1042,6 +1043,16 @@ async fn stale_progressive_spools_are_removed_on_the_first_start() {
     let work = spool_dir.join("acquire-3-main-work");
     let other_work = spool_dir.join("other-work");
     tokio::fs::create_dir(&other_work).await.unwrap();
+    // The pictures of a card a previous process was showing.
+    let card = spool_dir.join(format!("{CARD_DIR_PREFIX}a1b2c3"));
+    tokio::fs::create_dir(&card).await.unwrap();
+    tokio::fs::write(card.join("card.png"), b"png")
+        .await
+        .unwrap();
+    let card_file = spool_dir.join(format!("{CARD_DIR_PREFIX}file.png"));
+    tokio::fs::write(&card_file, b"not a card directory")
+        .await
+        .unwrap();
     tokio::fs::write(&stale, b"residu").await.unwrap();
     tokio::fs::write(&keep, b"garde").await.unwrap();
     tokio::fs::create_dir(&work).await.unwrap();
@@ -1065,6 +1076,8 @@ async fn stale_progressive_spools_are_removed_on_the_first_start() {
     assert!(directory.exists(), "un dossier ne doit pas être touché");
     assert!(!work.exists(), "a yt-dlp directory holds cookies");
     assert!(other_work.exists(), "a foreign directory must stay");
+    assert!(!card.exists(), "a card directory is left by a stream");
+    assert!(card_file.exists(), "only a card directory is removed");
 }
 
 /// B7 bis : les spools du nouveau pipeline (`acquire-*`, `normalized-*`) et le

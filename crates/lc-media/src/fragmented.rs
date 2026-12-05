@@ -8,12 +8,14 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 use tokio::process::{Child, ChildStderr, ChildStdout, Command};
 use tokio::sync::watch;
 
+use crate::card_overlay::{CardOverlay, CARD_VIDEO_LABEL};
 use crate::config::MediaConfig;
 use crate::error::{MediaError, MediaErrorCode, MediaResult};
 use crate::fragment_cut::FragmentCut;
@@ -150,6 +152,11 @@ pub struct FragmentedJob {
     pub video: VideoTreatment,
     /// Gain applied to the audio.
     pub level: AudioLevel,
+    /// Card laid over the video of the source (see [`crate::card_overlay`]).
+    ///
+    /// Applied only to an encoded video read from the source: a normalized
+    /// output already shows it.
+    pub card: Option<Arc<CardOverlay>>,
 }
 
 /// Chooses between copying, encoding and dropping the video stream.
@@ -171,6 +178,31 @@ pub fn plan_video_treatment(
             source_codec: probed.video_codec.clone(),
         }
     }
+}
+
+/// Video treatment of a source shown inside a card.
+///
+/// The card is laid over every frame, so the video is always encoded; the
+/// card's own size replaces the height cap. A source without video cannot be
+/// shown in a card.
+pub fn card_video_treatment(
+    probed: &ProbeInfo,
+    config: &MediaConfig,
+    nvenc_available: bool,
+) -> MediaResult<VideoTreatment> {
+    if !probed.has_video {
+        return Err(MediaError::new(
+            MediaErrorCode::UnsupportedSource,
+            "une carte vidéo exige une source vidéo",
+        ));
+    }
+    let (encoder, preset) = resolve_video_encoder(&config.video, nvenc_available);
+    Ok(VideoTreatment::Encode {
+        encoder,
+        preset,
+        scale: None,
+        source_codec: probed.video_codec.clone(),
+    })
 }
 
 /// Video treatment of a window that starts inside the source.
@@ -274,21 +306,30 @@ pub fn build_fragmented_args(job: &FragmentedJob) -> Vec<String> {
         InputFeed::File(path) => Some(path.clone()),
         _ => None,
     };
-    let audio_map = match &job.inputs {
+    let (audio_map, card_input) = match &job.inputs {
         OutputInputs::Single { from } => {
             input(&mut args, file(from).as_ref(), &decode);
-            "0:a:0?"
+            ("0:a:0?", 1)
         }
         OutputInputs::Split { video, audio } => {
             input(&mut args, file(video).as_ref(), &decode);
             input(&mut args, Some(audio), &[]);
-            "1:a:0"
+            ("1:a:0", 2)
         }
         OutputInputs::Normalized { .. } => {
             input(&mut args, None, &decode);
-            "0:a:0?"
+            ("0:a:0?", 1)
         }
     };
+    let card = job.card.as_deref().filter(|_| {
+        matches!(job.video, VideoTreatment::Encode { .. })
+            && !matches!(job.inputs, OutputInputs::Normalized { .. })
+    });
+    // The card inputs come before the output seek, which would otherwise
+    // apply to them.
+    if let Some(card) = card {
+        args.extend(card.input_args());
+    }
     if from_start || cut.is_some() {
         if let Some(seek) = seek {
             args.extend(["-ss".to_string(), seek]);
@@ -300,9 +341,14 @@ pub fn build_fragmented_args(job: &FragmentedJob) -> Vec<String> {
     match &job.video {
         VideoTreatment::NoVideo => to_args(&mut args, &["-vn", "-map", audio_map]),
         VideoTreatment::Copy => to_args(&mut args, &["-map", "0:v:0", "-map", audio_map]),
-        VideoTreatment::Encode { .. } => {
-            to_args(&mut args, &["-map", "0:v:0", "-map", audio_map]);
-        }
+        VideoTreatment::Encode { .. } => match card {
+            Some(card) => {
+                let graph = card.filter_graph(0, card_input);
+                to_args(&mut args, &["-filter_complex", &graph]);
+                to_args(&mut args, &["-map", CARD_VIDEO_LABEL, "-map", audio_map]);
+            }
+            None => to_args(&mut args, &["-map", "0:v:0", "-map", audio_map]),
+        },
     }
     match &job.video {
         VideoTreatment::Copy => to_args(&mut args, &["-c:v", "copy"]),
@@ -317,7 +363,8 @@ pub fn build_fragmented_args(job: &FragmentedJob) -> Vec<String> {
                 args.extend(nvenc_quality_args());
             }
             to_args(&mut args, &["-pix_fmt", "yuv420p"]);
-            if let Some(scale) = scale {
+            // The card graph sizes the video itself.
+            if let (Some(scale), None) = (scale, card) {
                 to_args(&mut args, &["-vf", scale]);
             }
         }
@@ -497,7 +544,11 @@ impl FragmentedOutput {
         };
         let (fragment_tx, fragment) = watch::channel(None);
         let (stop, mut stopped) = watch::channel(false);
+        // ffmpeg opens the card pictures when it starts: they must outlive the
+        // job, whatever else holds the card.
+        let card = job.card.clone();
         tokio::spawn(async move {
+            let _card = card;
             let mut out = out;
             let feeder = match (input, stdin) {
                 (Some((input, bytes)), Some(stdin)) => {
@@ -688,6 +739,7 @@ mod tests {
             start_cs,
             video,
             level: gain(),
+            card: None,
         }
     }
 
@@ -1564,6 +1616,7 @@ mod tests {
                 source_codec: Some("h264".to_string()),
             },
             level: AudioLevel::Keep,
+            card: None,
         };
         let output = FragmentedOutput::spawn(config, job, window_writer).expect("spawn");
         tokio::time::timeout(Duration::from_secs(30), output.first_fragment())
@@ -1629,6 +1682,7 @@ mod tests {
                 start_cs: 0,
                 video: VideoTreatment::Copy,
                 level: AudioLevel::Keep,
+                card: None,
             };
             let _first = FragmentedOutput::spawn(&config, first, out_writer).expect("spawn");
             whole.wait_finished().await.expect("first output");
@@ -1800,6 +1854,7 @@ mod tests {
             start_cs: 0,
             video: VideoTreatment::Copy,
             level,
+            card: None,
         }
     }
 
@@ -2063,5 +2118,278 @@ mod tests {
         assert!(window(&nvenc, &quality), "{nvenc:?}");
         let cpu = encode_args(&probed(720, "hevc"), false, file_input());
         assert!(!window(&cpu, &quality), "{cpu:?}");
+    }
+
+    /// A card of 400 × 600 whose parent slot shows the video at (40, 100),
+    /// 320 × 240; written under `dir`.
+    fn card(dir: &std::path::Path) -> Arc<CardOverlay> {
+        let mut pixmap = tiny_skia::Pixmap::new(400, 600).expect("pixmap");
+        pixmap.fill(tiny_skia::Color::from_rgba8(0, 0, 255, 255));
+        let rendered = crate::tweet_card::RenderedCard {
+            png: pixmap.encode_png().expect("png"),
+            video_slots: vec![crate::tweet_card::CardVideoSlot {
+                x: 40,
+                y: 100,
+                width: 320,
+                height: 240,
+                radius: 0,
+                target: crate::tweet_card::CardVideoTarget::Parent,
+            }],
+        };
+        Arc::new(
+            CardOverlay::write(
+                &rendered,
+                crate::tweet_card::CardVideoTarget::Parent,
+                1080,
+                dir,
+            )
+            .expect("card"),
+        )
+    }
+
+    fn nvenc_encode() -> VideoTreatment {
+        VideoTreatment::Encode {
+            encoder: NVENC_ENCODER.to_string(),
+            preset: "p4".to_string(),
+            scale: Some("scale=trunc(iw/2)*2:trunc(ih/2)*2".to_string()),
+            source_codec: Some("h264".to_string()),
+        }
+    }
+
+    /// The card is laid over the source: its two pictures are inputs, the
+    /// graph replaces the height cap, and the composed video is mapped.
+    #[test]
+    fn a_card_is_laid_over_an_encoded_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_writer, growing) =
+            crate::growing::growing_file(dir.path().join("spool.mp4")).unwrap();
+        let card = card(dir.path());
+        let mut job = job(
+            OutputInputs::Single {
+                from: InputFeed::Stdin(growing),
+            },
+            1250,
+            nvenc_encode(),
+        );
+        job.card = Some(Arc::clone(&card));
+
+        let args = build_fragmented_args(&job);
+
+        let inputs = card.input_args();
+        let pair: Vec<&str> = inputs.iter().map(String::as_str).collect();
+        assert!(window(&args, &pair), "{args:?}");
+        // The pictures follow the source, and the output seek follows them:
+        // placed before them, it would seek inside the card picture.
+        assert!(position(&args, &inputs[1]) > position(&args, "pipe:0"));
+        assert!(
+            position(&args, "-ss") > position(&args, &inputs[3]),
+            "{args:?}"
+        );
+        // Only the source is decoded on the GPU.
+        assert_eq!(args.iter().filter(|arg| *arg == "-hwaccel").count(), 1);
+        assert!(position(&args, "-hwaccel") < position(&args, "pipe:0"));
+        let graph = &args[position(&args, "-filter_complex") + 1];
+        assert_eq!(*graph, card.filter_graph(0, 1));
+        assert!(window(&args, &["-map", CARD_VIDEO_LABEL, "-map", "0:a:0?"]));
+        assert!(!args.iter().any(|arg| arg == "-vf"), "{args:?}");
+        assert!(!args.iter().any(|arg| arg == "0:v:0"), "{args:?}");
+    }
+
+    /// A split source has its audio as input 1: the card pictures come next.
+    #[test]
+    fn a_card_over_a_split_source_follows_its_audio() {
+        let dir = tempfile::tempdir().unwrap();
+        let card = card(dir.path());
+        let mut job = job(
+            OutputInputs::Split {
+                video: InputFeed::File(PathBuf::from("v.mp4")),
+                audio: PathBuf::from("a.m4a"),
+            },
+            0,
+            nvenc_encode(),
+        );
+        job.card = Some(Arc::clone(&card));
+
+        let args = build_fragmented_args(&job);
+
+        assert!(position(&args, &card.input_args()[1]) > position(&args, "a.m4a"));
+        let graph = &args[position(&args, "-filter_complex") + 1];
+        assert_eq!(*graph, card.filter_graph(0, 2));
+        assert!(window(&args, &["-map", CARD_VIDEO_LABEL, "-map", "1:a:0"]));
+    }
+
+    /// A normalized output already shows the card, and a copied video cannot
+    /// be drawn on: neither takes it.
+    #[test]
+    fn a_card_is_left_out_of_a_normalized_or_copied_video() {
+        let dir = tempfile::tempdir().unwrap();
+        let card = card(dir.path());
+        let (_writer, output) = crate::growing::growing_file(dir.path().join("out.mp4")).unwrap();
+        let cut = FragmentCut {
+            header_len: 100,
+            offset: 200,
+            start_us: 0,
+        };
+        let mut normalized = job(
+            OutputInputs::Normalized { output, cut },
+            1250,
+            cut_video_treatment(nvenc_encode()),
+        );
+        normalized.card = Some(Arc::clone(&card));
+        let mut copied = file_job(0);
+        copied.card = Some(Arc::clone(&card));
+
+        for job in [normalized, copied] {
+            let args = build_fragmented_args(&job);
+            assert!(!args.iter().any(|arg| arg == "-filter_complex"), "{args:?}");
+            let inputs = card.input_args();
+            let pair: Vec<&str> = inputs.iter().map(String::as_str).collect();
+            assert!(!window(&args, &pair), "{args:?}");
+            assert!(window(&args, &["-map", "0:v:0"]), "{args:?}");
+        }
+    }
+
+    /// A card is always encoded, without the height cap; a source without
+    /// video cannot be shown in one.
+    #[test]
+    fn a_card_source_is_always_encoded() {
+        let config = MediaConfig::default();
+        let mut normalized = probed(720, "h264");
+        assert!(video_stream_is_normalized(&normalized, &config.video));
+        assert_eq!(
+            plan_video_treatment(&normalized, &config, true),
+            VideoTreatment::Copy
+        );
+        let treatment = card_video_treatment(&normalized, &config, true).unwrap();
+        assert_eq!(
+            treatment,
+            VideoTreatment::Encode {
+                encoder: NVENC_ENCODER.to_string(),
+                preset: resolve_video_encoder(&config.video, true).1,
+                scale: None,
+                source_codec: Some("h264".to_string()),
+            }
+        );
+        let cpu = card_video_treatment(&normalized, &config, false).unwrap();
+        assert!(
+            matches!(&cpu, VideoTreatment::Encode { encoder, .. } if encoder != NVENC_ENCODER),
+            "{cpu:?}"
+        );
+        normalized.has_video = false;
+        let error = card_video_treatment(&normalized, &config, true).expect_err("no video");
+        assert!(error.is(MediaErrorCode::UnsupportedSource));
+    }
+
+    /// The composed video has the size of the card, shows the source in its
+    /// slot and the card around it, and keeps the length of the source.
+    #[tokio::test]
+    #[ignore = "nécessite ffmpeg/ffprobe installés"]
+    async fn a_card_is_drawn_around_the_growing_source() {
+        let config = MediaConfig::default();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = dir.path().join("source.mp4");
+        // A red source, so the slot is told from the blue card.
+        ffmpeg(
+            &config,
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=red:size=640x480:rate=25:duration=4",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=4",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-shortest",
+                "-movflags",
+                "+faststart",
+                source.to_str().expect("utf-8 path"),
+            ],
+        )
+        .await;
+        let bytes = std::fs::read(&source).expect("read source");
+        let (mut source_writer, source_file) =
+            crate::growing::growing_file(dir.path().join("spool.mp4")).expect("source spool");
+        let (out_writer, out_file) =
+            crate::growing::growing_file(dir.path().join("out.mp4")).expect("output spool");
+        let mut job = job(
+            OutputInputs::Single {
+                from: InputFeed::Stdin(source_file),
+            },
+            0,
+            VideoTreatment::Encode {
+                encoder: "libx264".to_string(),
+                preset: "ultrafast".to_string(),
+                scale: None,
+                source_codec: Some("h264".to_string()),
+            },
+        );
+        job.level = AudioLevel::Keep;
+        job.card = Some(card(dir.path()));
+        let output = FragmentedOutput::spawn(&config, job, out_writer).expect("spawn");
+        let half = bytes.len() / 2;
+        source_writer.append(&bytes[..half]).await.expect("append");
+        source_writer.append(&bytes[half..]).await.expect("append");
+        source_writer.complete();
+        tokio::time::timeout(Duration::from_secs(30), output.first_fragment())
+            .await
+            .expect("a fragment")
+            .expect("first fragment");
+        tokio::time::timeout(Duration::from_secs(60), out_file.wait_finished())
+            .await
+            .expect("the output ends")
+            .expect("output");
+
+        let limit = Duration::from_secs(30);
+        let probed = crate::probe::probe(&config.tools.ffprobe, out_file.path(), limit)
+            .await
+            .expect("probe output");
+        assert_eq!((probed.width, probed.height), (Some(400), Some(600)));
+        assert!(probed.has_audio, "the sound of the source is kept");
+        let duration = probed.duration_sec.expect("duration");
+        assert!((duration - 4.0).abs() <= 0.2, "duration {duration}");
+
+        // One RGB pixel of the frame at 2 s, at (x, y) of the 400 × 600 card.
+        let path = out_file.path().to_str().expect("utf-8 path").to_string();
+        let frame = ffmpeg(
+            &config,
+            &[
+                "-i",
+                &path,
+                "-ss",
+                "2",
+                "-frames:v",
+                "1",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgb24",
+                "pipe:1",
+            ],
+        )
+        .await;
+        assert_eq!(frame.len(), 400 * 600 * 3);
+        let pixel = |x: usize, y: usize| {
+            let at = (y * 400 + x) * 3;
+            (frame[at], frame[at + 1], frame[at + 2])
+        };
+        let red = |(r, g, b): (u8, u8, u8)| r > 180 && g < 80 && b < 80;
+        let blue = |(r, g, b): (u8, u8, u8)| b > 180 && r < 80 && g < 80;
+        // Inside the slot (40..360, 100..340): the source.
+        for (x, y) in [(200, 220), (45, 105), (355, 335)] {
+            assert!(red(pixel(x, y)), "slot ({x}, {y}): {:?}", pixel(x, y));
+        }
+        // Around it: the card.
+        for (x, y) in [(10, 10), (200, 50), (200, 400), (20, 220), (380, 220)] {
+            assert!(blue(pixel(x, y)), "card ({x}, {y}): {:?}", pixel(x, y));
+        }
     }
 }

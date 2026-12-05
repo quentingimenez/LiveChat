@@ -49,11 +49,11 @@
   --all-features --locked --run-ignored only --no-fail-fast -E "$NEXTEST_FILTER"`
   (FFmpeg et yt-dlp installés par apt). `NEXTEST_FILTER` est posé par le step `Select`
   depuis [`scripts/release/ignored-nightly-tests.json`](../../scripts/release/ignored-nightly-tests.json),
-  qui inventorie et classe les 102 tests ignorés : 80 déterministes exécutés chaque nuit,
-  22 qui exigent un service externe ou des credentials (tikwm/TikTok, CDN TikTok, X,
+  qui inventorie et classe les 105 tests ignorés : 81 déterministes exécutés chaque nuit,
+  24 qui exigent un service externe ou des credentials (tikwm/TikTok, CDN TikTok, X,
   Tenor, Giphy, Imgur, YouTube, Dailymotion, images Brave, test-videos.co.uk,
   gateway Discord, directs réels (relais d'un live TikTok, YouTube ou Twitch)). Le run
-  automatique applique `not (...)` construit depuis `network_filter` ; les 22 tests
+  automatique applique `not (...)` construit depuis `network_filter` ; les 24 tests
   réseau ne s'exécutent qu'à la demande, par `workflow_dispatch` avec
   `network_tests = true`, ou localement (voir §4). Le test Discord, seul test à
   credentials, échoue explicitement sans `DISCORD_TOKEN`/`DISCORD_CLIENT_ID` et

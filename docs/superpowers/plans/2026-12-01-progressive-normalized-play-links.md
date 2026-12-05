@@ -524,7 +524,7 @@ Superseded on 2026-12-03: the limit applies to the short side for H.264 (see spe
   `cargo mutants --in-diff <diff> --test-tool nextest -j 3 --timeout 300`); kill or justify each
   survivor.
 - [ ] **Step 4:** After a canary deploy (release skill), read the `progressive: first fragment`
-  logs on Unraid for: a TikTok with an H.264 variant, a HEVC-only TikTok, YouTube `aqz-KE-bpKQ`
+  logs on the host for: a TikTok with an H.264 variant, a HEVC-only TikTok, YouTube `aqz-KE-bpKQ`
   and a non-popular 10-minute YouTube video, an X video. Expected: TikTok < 2 s (HEVC: a few
   tenths over accepted), YouTube ≤ 20 s. Report the numbers to the user; tune
   `MEDIA_PROGRESSIVE_MAX_PIPELINES` / `_NVENC` from the observed CPU/GPU load.

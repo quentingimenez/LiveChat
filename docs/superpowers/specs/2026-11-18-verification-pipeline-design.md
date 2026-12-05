@@ -72,7 +72,7 @@ authoritative scope, not the uncertain labels.
 |---|---|---|
 | Feature flagging | runtime settings exist (`/admin/api/runtime-settings`, console, journaled) | **adapted**: kept; no env-flag system (its only consumer, overlay telemetry, was dropped) |
 | Logs / events | text tracing (`EnvFilter`, `RUST_LOG`), admin journal | kept; JSON output out of scope (no log aggregator) |
-| Monitoring | `/health` {status, version, protocolVersion, db, discord, uptimeSec, activeJobs} + admin console | **adapted**: kept, plus an external uptime probe on `/health` on the user's side (e.g. Uptime Kuma on Unraid); `/metrics` dropped (no Prometheus) |
+| Monitoring | `/health` {status, version, protocolVersion, db, discord, uptimeSec, activeJobs} + admin console | **adapted**: kept, plus an external uptime probe on `/health` on the user's side (e.g. Uptime Kuma on the host); `/metrics` dropped (no Prometheus) |
 | Traces | tracing spans | kept; OTLP out of scope |
 | Real user monitoring | HELLO already stores each overlay's `appVersion` and `platform` | **adapted**: kept; opt-in overlay telemetry dropped |
 
@@ -97,7 +97,7 @@ authoritative scope, not the uncertain labels.
    never receives the production Discord token or TikTok cookie, never stops or recreates the
    main container itself; every failure path removes it, restarts the main container on its
    previous image and prints the rollback line. Cost: the main container stays stopped while the
-   canary is checked (≤ 90 s). Live rehearsal on Unraid only on the user's go.
+   canary is checked (≤ 90 s). Live rehearsal on the host only on the user's go.
 7. **Mutation testing guards agent work.** `cargo xtask verify --mutants` mutates the lines a
    change touched and fails on any missed mutant: an agent must kill it with a test or justify it
    as equivalent. This is the cheapest direct answer to "do this change's tests catch anything?".
@@ -129,5 +129,5 @@ authoritative scope, not the uncertain labels.
 - `cargo metadata` of the workspace never lists `livechat-fuzz`.
 - Load harness budgets pass locally (20 clients, 20 s) and in the nightly job (50 clients, 60 s).
 - Canary unit tests green under Windows PowerShell 5.1 locally and pwsh 7 in `release-check.yml`;
-  no live Unraid action taken.
+  no live host action taken.
 - Docs + skill committed; PR opened only after the user's final go.

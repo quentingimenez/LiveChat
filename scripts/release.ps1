@@ -4,7 +4,7 @@
 #   release.ps1 plan [-Json]                  changes per component since its last release tag
 #   release.ps1 bump <component> <X.Y.Z>      write a new version in every file of a component
 #   release.ps1 pending-tags <baseRef> [-Json] tags to create for versions bumped since baseRef
-#   release.ps1 deploy-server <X.Y.Z> [-Canary] deploy the server image on Unraid (SSH)
+#   release.ps1 deploy-server <X.Y.Z> [-Canary] deploy the server image on the host (SSH)
 param(
     [Parameter(Position = 0)][string]$Command,
     [Parameter(Position = 1, ValueFromRemainingArguments = $true)][string[]]$Rest,

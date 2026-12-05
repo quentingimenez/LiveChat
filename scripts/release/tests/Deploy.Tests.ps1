@@ -1,4 +1,4 @@
-# deploy-server: the bash script sent to the Unraid host.
+# deploy-server: the bash script sent to the host.
 
 function Get-StepIndex {
     param([string]$Script, [string]$Needle)
@@ -117,9 +117,9 @@ Test-Case 'Deploy result is parsed from the host output' {
 
 Test-Case 'Deploy refuses to run without the deployment settings' {
     Assert-Throws { Assert-DeploySettings -SshHost '' -PublicUrl '' } 'LIVECHAT_SSH_HOST'
-    Assert-Throws { Assert-DeploySettings -SshHost 'root@unraid' -PublicUrl '' } 'LIVECHAT_PUBLIC_URL'
+    Assert-Throws { Assert-DeploySettings -SshHost 'root@server' -PublicUrl '' } 'LIVECHAT_PUBLIC_URL'
     Assert-Throws { Assert-DeploySettings -SshHost '' -PublicUrl 'https://livechat.example.com' } 'LIVECHAT_SSH_HOST'
-    Assert-True ($null -eq (Assert-DeploySettings -SshHost 'root@unraid' -PublicUrl 'https://livechat.example.com')) 'accepts a complete configuration'
+    Assert-True ($null -eq (Assert-DeploySettings -SshHost 'root@server' -PublicUrl 'https://livechat.example.com')) 'accepts a complete configuration'
 }
 
 Test-Case 'Admin check uses the public host' {
@@ -147,7 +147,7 @@ Test-Case 'DotEnv loads the deployment settings' {
     $dir = New-DotEnvDir
     [IO.File]::WriteAllText((Join-Path $dir '.env'), @"
 # deployment settings
-export LIVECHAT_SSH_HOST="root@unraid"
+export LIVECHAT_SSH_HOST="root@server"
 LIVECHAT_PUBLIC_URL = https://livechat.example.com
 "@)
     $savedHost = $env:LIVECHAT_SSH_HOST
@@ -156,7 +156,7 @@ LIVECHAT_PUBLIC_URL = https://livechat.example.com
         Remove-Item Env:LIVECHAT_SSH_HOST -ErrorAction SilentlyContinue
         Remove-Item Env:LIVECHAT_PUBLIC_URL -ErrorAction SilentlyContinue
         Import-DotEnv -Root $dir
-        Assert-Equal 'root@unraid' $env:LIVECHAT_SSH_HOST 'host from the file'
+        Assert-Equal 'root@server' $env:LIVECHAT_SSH_HOST 'host from the file'
         Assert-Equal 'https://livechat.example.com' $env:LIVECHAT_PUBLIC_URL 'url from the file'
     } finally {
         $env:LIVECHAT_SSH_HOST = $savedHost

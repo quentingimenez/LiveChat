@@ -236,7 +236,7 @@ d'administration.
 ### `GET /ingest/whoami`
 
 Vérifie un token seul, sans rien ingérer : c'est le contrôle à utiliser quand un
-client (Raccourci iOS, extension) n'affiche pas le statut de `POST /ingest`.
+client (Raccourci iOS, app Android, extension) n'affiche pas le statut de `POST /ingest`.
 
 | Cas | Statut | Corps |
 | --- | --- | --- |

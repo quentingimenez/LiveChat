@@ -15,6 +15,7 @@ flowchart LR
   discord[Discord<br/>commandes slash] --> server
   extension[Extension navigateur] -->|POST /ingest| server
   shortcut[Raccourci iOS] -->|POST /ingest/file| server
+  android[App Android] -->|POST /ingest, /ingest/file| server
   board[Board de l'overlay<br/>médias, file, upload] -->|API REST| server
   server[lc-server<br/>Rust, bot Discord + API] -->|WebSocket v2| overlay[lc-overlay<br/>Tauri 2, Windows]
 ```
@@ -57,6 +58,9 @@ auteur, légende et compte à rebours ; tout le reste de l'écran reste transpar
 - **Raccourci iOS** : envoi depuis le menu Partage de l'iPhone, pour jouer un
   média ou l'ajouter à la board (voir
   [`docs/ios-share-shortcut.md`](docs/ios-share-shortcut.md)).
+- **App Android** : « Partager → LiveChat » depuis TikTok, YouTube ou la galerie,
+  sans quitter l'app, pour jouer un média ou l'ajouter à la board ; appairage par
+  QR code (voir [`docs/android-share.md`](docs/android-share.md)).
 
 ## Installation
 
@@ -96,6 +100,14 @@ app native ni compte Apple Developer : configuration depuis la board, import des
 raccourcis signés, limites et révocation dans
 [`docs/ios-share-shortcut.md`](docs/ios-share-shortcut.md).
 
+### App Android
+
+APK attaché aux [releases](https://github.com/quentingimenez/LiveChat/releases)
+(`android-latest`), hors Play Store. La board affiche un QR code d'installation
+et un QR code d'appairage (Mon profil → Ajouter un appareil → Android) ;
+installation, mise à jour, limites et révocation dans
+[`docs/android-share.md`](docs/android-share.md).
+
 ## Contenu du dépôt
 
 | Dossier | Rôle |
@@ -105,6 +117,7 @@ raccourcis signés, limites et révocation dans
 | [`apps/lc-admin-web`](apps/lc-admin-web) | Console d'administration (Preact + TypeScript), compilée par Vite et embarquée dans le serveur, servie sur `/admin/` |
 | [`crates/`](crates) | Bibliothèques partagées : protocole (`lc-protocol`), domaine, base SQLite (`lc-db`), pipeline média yt-dlp + ffmpeg (`lc-media`), lecture (`lc-playback`), Discord (`lc-discord`) |
 | [`extension/`](extension) | Extension navigateur MV3 (Chromium + Firefox) qui envoie des liens (YouTube, TikTok, X) vers `/ingest` |
+| [`android/`](android) | App Android (Kotlin) : cibles du menu Partager qui envoient liens et fichiers vers `/ingest` |
 | [`deploy/`](deploy) | Dockerfile de production et Docker Compose du serveur |
 | [`docs/`](docs) | Documentation technique (`docs/rust/`) et charte graphique (`docs/brand/`) |
 | [`xtask/`](xtask) | Outillage du workspace (harnais de parité, etc.) |
@@ -121,6 +134,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo run -p lc-server
 node --test apps/lc-overlay/dev/tests/*.mjs       # tests JS de l'overlay
 npm --prefix extension run ci:check               # extension : typecheck, lint, tests, build
+(cd android && ./gradlew verify)                  # app Android : ktlint, Lint, tests, build (JDK 21 + SDK Android)
 ```
 
 Sous Windows, `LISTEN_ADDRESS=127.0.0.1` évite la question du pare-feu au lancement du
@@ -170,13 +184,14 @@ composant n'a pas la même version dans tous ses fichiers.
 | Serveur | `server-v*` | Image versionnée correspondante et `:latest` sur GHCR, publiée après un smoke test du conteneur ([`server-image.yml`](.github/workflows/server-image.yml)) |
 | Overlay | `overlay-v*` (= `version` de [`apps/lc-overlay/tauri.conf.json`](apps/lc-overlay/tauri.conf.json)) | Brouillon de release avec l'installeur signé et `latest.json` ([`overlay-tauri.yml`](.github/workflows/overlay-tauri.yml)) |
 | Extension | `extension-v*` (= `version` de `extension/package.json`) | Release GitHub avec les deux zips, publication Chrome Web Store et addons.mozilla.org ([`extension.yml`](.github/workflows/extension.yml)) |
+| App Android | `android-v*` (= `version` de `android/version.json`) | Release GitHub avec l'APK signé, et release glissante `android-latest` (APK du QR code d'installation, `version.json` lu par les apps installées) ([`android.yml`](.github/workflows/android.yml)) |
 
 L'overlay se met à jour tout seul à partir de la release marquée **Latest** : il
 vérifie à chaque ouverture de la board, télécharge la nouvelle version en arrière-plan
 et l'installe au clic de l'utilisateur. Publier le brouillon d'une release overlay et
 le marquer *Latest* déclenche donc la mise à jour de tous les overlays installés ;
 seules les releases stables de l'overlay doivent être *Latest* (les releases de
-l'extension ne le sont jamais). Détails :
+l'extension et de l'app Android ne le sont jamais). Détails :
 [`docs/rust/overlay-release.md`](docs/rust/overlay-release.md).
 
 La CI Rust ([`rust.yml`](.github/workflows/rust.yml)) vérifie le formatage, clippy

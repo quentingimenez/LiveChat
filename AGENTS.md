@@ -140,6 +140,8 @@ d'abord**, il échoue sur l'ancien code, il passe avec le changement.
 | Overlay (JS) | `apps/lc-overlay/dev/tests/<feature>.test.mjs` : `node:test` + `node:assert/strict`, en-tête disant ce que le fichier protège, invariants plutôt que valeurs recopiées |
 | Extension | `extension/src/**/<module>.test.ts` à côté du module, vitest (`describe`/`it` en français) |
 | Console admin | `apps/lc-admin-web/src/**/<module>.test.ts(x)`, vitest + `@testing-library/preact` |
+| App Android, logique pure | `android/core/src/test/kotlin/**/<Sujet>Test.kt`, JUnit 5 + kotest-property, faux serveur `FakeServer` (testFixtures) |
+| App Android, composants | `android/app/src/test/kotlin/**/<Sujet>Test.kt`, Robolectric ; bout en bout sur émulateur dans `android/app/src/androidTest` |
 | Outils et release | `scripts/release/tests/*.Tests.ps1`, exécutés par `run-tests.ps1` |
 
 Pour un changement Rust de fond, la batterie complète reste le gate :
@@ -155,7 +157,8 @@ Pour un changement Rust de fond, la batterie complète reste le gate :
 - Un test ajouté que la CI ne lance pas sans le dire. Les jobs de
   `.github/workflows/` : overlay JS = `tests JS de l'overlay`
   (`overlay-tauri.yml`), console admin = `admin-web` (`rust.yml`), extension =
-  workflow `extension` (`extension.yml`). Un test hors de ces jobs se lance à la
+  workflow `extension` (`extension.yml`), app Android = jobs `android` et
+  `android (émulateur API …)` (`android.yml`). Un test hors de ces jobs se lance à la
   main et se mentionne comme tel dans la PR.
 
 ### Dans la PR
@@ -194,6 +197,7 @@ Lancer ce qui couvre le changement et le dire dans `## Tests` :
 | Overlay (JS) | `node --test apps/lc-overlay/dev/tests/*.test.mjs` (la commande du job `tests JS de l'overlay`) |
 | Extension | `npm --prefix extension run ci:check` |
 | Console admin | `npm test` dans `apps/lc-admin-web` |
+| App Android | `./gradlew verify` dans `android` (dans Coder : `sh android/scripts/coder-gradle.sh verify`), puis `:core:pitest` et, depuis la racine, `python3 android/scripts/pitest-report.py` |
 
 Une suite se lance **une fois** : sortie complète redirigée
 (`cargo test … > .tmp\tests.log 2>&1`), puis lecture du vrai code de sortie. Un
@@ -205,6 +209,9 @@ parallèle, laisser les commandes globales au Lead quand plusieurs agents tourne
 
 ## Cas particuliers
 
+- **App Android** : pas d'émulateur dans Coder (pas de virtualisation) ; les
+  tests `androidTest` tournent dans la CI de la PR. Détails :
+  [`docs/android-share.md`](docs/android-share.md).
 - **Release** : suivre `.claude/skills/release/SKILL.md` ; la PR `release/*` suit
   quand même ce flux, et le « go » de release reste celui de l'utilisateur.
 - **Instruction contraire explicite** (« commit sur cette branche », « ouvre la

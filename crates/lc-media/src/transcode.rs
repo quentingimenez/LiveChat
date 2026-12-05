@@ -224,7 +224,7 @@ async fn normalize_downloaded_media_with_min_image_size(
     let kind = detect_kind(content_type, probed.as_ref()).ok_or_else(|| {
         MediaError::new(MediaErrorCode::InvalidMedia, "format de média non reconnu")
     })?;
-    tracing::info!(?kind, probe_ms, "normalisation : média analysé");
+    log_analyzed_media(kind, probed.as_ref(), probe_ms);
     if let Some(parent) = output_base.parent() {
         fs::create_dir_all(parent).map_err(|error| {
             MediaError::from_io(
@@ -546,6 +546,26 @@ pub fn build_cover_args(input: &Path, output: &Path, codec: &str) -> Vec<String>
         codec.to_string(),
         output.display().to_string(),
     ]
+}
+
+/// Logs what the probe found in the source file.
+///
+/// The source codec, pixel format and size are what decides between a copy
+/// and a full transcode (see [`plan_video`]): the line lets the share of each
+/// source codec be counted from the server log.
+fn log_analyzed_media(kind: MediaKind, probed: Option<&ProbeInfo>, probe_ms: u64) {
+    // An absent `Option` field is not written at all.
+    tracing::info!(
+        ?kind,
+        probe_ms,
+        video_codec = probed.and_then(|probed| probed.video_codec.as_deref()),
+        pixel_format = probed.and_then(|probed| probed.pixel_format.as_deref()),
+        width = probed.and_then(|probed| probed.width),
+        height = probed.and_then(|probed| probed.height),
+        audio_codec = probed.and_then(|probed| probed.audio_codec.as_deref()),
+        container = probed.and_then(|probed| probed.format_name.as_deref()),
+        "normalisation : média analysé"
+    );
 }
 
 /// How a video becomes the normalized MP4.
@@ -2465,5 +2485,51 @@ mod tests {
         assert!(log.contains("probe_ms="), "{log}");
         assert!(log.contains("encode_ms="), "{log}");
         assert!(log.contains("total_ms="), "{log}");
+    }
+
+    // What this test protects: the "média analysé" line names the source
+    // codecs, pixel format, size and container. Without them, the share of
+    // sources that need a full transcode cannot be counted by codec.
+    #[test]
+    fn analyzed_media_log_names_the_source_format() {
+        let captured = CapturedLog::default();
+        let _guard = install_captured_subscriber(&captured);
+        let mut probed = probed_video();
+        probed.video_codec = Some("hevc".to_string());
+        probed.pixel_format = Some("yuv420p10le".to_string());
+        probed.width = Some(1080);
+        probed.height = Some(1920);
+        probed.audio_codec = Some("opus".to_string());
+        probed.format_name = Some("matroska,webm".to_string());
+
+        // Warm-up, then rebuild: see `install_captured_subscriber`.
+        log_analyzed_media(MediaKind::Video, Some(&probed), 12);
+        tracing::callsite::rebuild_interest_cache();
+        captured.clear();
+
+        log_analyzed_media(MediaKind::Video, Some(&probed), 12);
+        let log = captured.text();
+        assert!(log.contains("normalisation : média analysé"), "{log}");
+        for field in [
+            "kind=Video",
+            "probe_ms=12",
+            "video_codec=\"hevc\"",
+            "pixel_format=\"yuv420p10le\"",
+            "width=1080",
+            "height=1920",
+            "audio_codec=\"opus\"",
+            "container=\"matroska,webm\"",
+        ] {
+            assert!(log.contains(field), "{field} missing: {log}");
+        }
+
+        // A file the probe could not read still gets its line, without the
+        // source fields.
+        captured.clear();
+        log_analyzed_media(MediaKind::Image, None, 3);
+        let log = captured.text();
+        assert!(log.contains("kind=Image"), "{log}");
+        assert!(!log.contains("video_codec"), "{log}");
+        assert!(!log.contains("width"), "{log}");
     }
 }

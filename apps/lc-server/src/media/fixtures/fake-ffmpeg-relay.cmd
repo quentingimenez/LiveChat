@@ -13,4 +13,10 @@ if not exist "%~dp0hold" exit /b 0
 ping -n 2 127.0.0.1 > nul
 goto hold
 :pipe
-powershell -NoProfile -NonInteractive -Command "[Console]::OpenStandardInput().CopyTo([Console]::OpenStandardOutput())"
+rem The copy, as it comes, is made by the test binary that set
+rem LC_FAKE_FFMPEG_COPIER (fake_tools in live.rs): no stock command copies
+rem binary input as it comes, and PowerShell took seconds to start on a loaded
+rem machine. Its copy comes out on standard error, sent here to standard
+rem output; libtest's own lines go to nul.
+set LC_FAKE_FFMPEG_COPY=1
+%LC_FAKE_FFMPEG_COPIER% 2>&1 1>nul

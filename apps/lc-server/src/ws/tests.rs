@@ -197,6 +197,26 @@ async fn recv_until_type(socket: &mut WsClient, kind: &str) -> Value {
     panic!("aucune trame de type {kind} reçue");
 }
 
+/// Waits up to `budget` for a frame of type `kind`, letting pings and other
+/// frames go by: a frame that waits for the live tools (ffmpeg, then the
+/// probe) can take longer than one frame's 5 s on a loaded machine.
+async fn recv_type_within(socket: &mut WsClient, kind: &str, budget: Duration) -> Value {
+    let deadline = tokio::time::Instant::now() + budget;
+    loop {
+        let message = tokio::time::timeout_at(deadline, socket.next())
+            .await
+            .unwrap_or_else(|_| panic!("aucune trame de type {kind} en {budget:?}"))
+            .expect("flux WebSocket terminé")
+            .expect("trame WebSocket invalide");
+        if let Message::Text(text) = message {
+            let value: Value = serde_json::from_str(text.as_str()).expect("JSON serveur");
+            if value.get("type").and_then(Value::as_str) == Some(kind) {
+                return value;
+            }
+        }
+    }
+}
+
 /// Résultat du handshake de test.
 struct Handshake {
     welcome: Value,
@@ -4710,8 +4730,19 @@ async fn a_live_over_on_its_platform_stops_everywhere() {
     // The board's check says the live runs; once ffmpeg's stream ends the
     // platform says it is over.
     let job_id = launch_live(&server, &mut socket).await;
+    // An overlay reads the live as soon as it plays: the relay does not stop
+    // for want of readers before ffmpeg's stream ends, however slow ffmpeg is
+    // to start. Its wait may end without a reader (the relay can end first).
+    let relay = server
+        .state
+        .live
+        .relay(job_id)
+        .expect("relais démarré avec le job");
+    let _watching = tokio::spawn(async move { relay.subscribe().await });
     tools.set("offline", true);
-    let stop = recv_until_type(&mut socket, "stop").await;
+    // The stop waits for ffmpeg's run, the pause before a restart and the
+    // probe: the relay tests' budget, not one frame's.
+    let stop = recv_type_within(&mut socket, "stop", Duration::from_secs(20)).await;
     assert_eq!(stop["payload"]["reason"], "live_ended", "{stop}");
     assert_eq!(stop["payload"]["jobId"], job_id.to_canonical(), "{stop}");
     assert_eq!(server.state.live.running(), 0);

@@ -292,6 +292,8 @@ mod profile_discord_tests;
 #[cfg(test)]
 mod profile_tests;
 #[cfg(test)]
+mod queue_history_thumbnail_tests;
+#[cfg(test)]
 mod say_tests;
 #[cfg(test)]
 mod tests;

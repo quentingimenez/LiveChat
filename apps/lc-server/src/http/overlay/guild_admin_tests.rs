@@ -86,7 +86,7 @@ pub(super) async fn seed_item(
     item
 }
 
-fn playback_job(
+pub(super) fn playback_job(
     guild_id: &GuildId,
     status: JobStatus,
     asset_id: Option<MediaAssetId>,
@@ -115,7 +115,7 @@ fn playback_job(
     }
 }
 
-async fn seed_job(harness: &Harness, job: &PlaybackJob) {
+pub(super) async fn seed_job(harness: &Harness, job: &PlaybackJob) {
     harness.db.playback_jobs().create(job).await.unwrap();
 }
 

@@ -22,6 +22,15 @@
 //! payload porte `sourceTitle` et un objet `media` (format, dimensions,
 //! taille, source) pour que l'historique reste lisible.
 //!
+//! A history row also carries `thumbnail`: the picture of the media it played
+//! (`{url, width, height, version}`, or `null`). It is the cover of a video or
+//! of an audio, or the image itself. The URL is a board-namespace signed URL
+//! (see [`super::media_board::get_media`]): that route serves it to a member
+//! who may read the queue, because a job of the guild played the media (see
+//! [`history_picture_exists`]) — the media need not be on the board. The queue
+//! itself carries no `thumbnail`: its payload is shared with the admin
+//! console, which has no overlay client to sign a URL for.
+//!
 //! Retirer un job en attente le passe `FAILED` : c'est la seule transition
 //! `PENDING → terminal` admise par la machine d'état
 //! (`JobStatus::can_transition_to`). Le retrait est en plus marqué par
@@ -48,7 +57,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse as _, Response};
 use axum::Json;
 use lc_db::Db;
-use lc_domain::{GuildId, MediaStatus, Permission, PlaybackJobId};
+use lc_domain::{GuildId, MediaAssetId, MediaKind, MediaStatus, Permission, PlaybackJobId};
 use lc_protocol::{BoardChange, BoardChangedPayload, ServerMessage};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -95,9 +104,12 @@ const JOB_SELECT: &str = "SELECT j.id, j.status, j.text, j.author_name, \
         a.kind AS media_kind, a.status AS media_status, a.source_title, a.mime, \
         a.duration_sec AS media_duration_sec, a.duration_cs AS media_duration_cs, \
         a.width, a.height, \
-        a.is_vertical, a.size_bytes, a.source_url \
+        a.is_vertical, a.size_bytes, a.source_url, \
+        c.id AS cover_id, c.status AS cover_status, c.width AS cover_width, \
+        c.height AS cover_height, c.size_bytes AS cover_size_bytes \
    FROM playback_jobs j \
    LEFT JOIN media_assets a ON a.id = j.media_asset_id \
+   LEFT JOIN media_assets c ON c.id = a.cover_asset_id \
    LEFT JOIN media_board_items b ON b.guild_id = j.guild_id \
                                AND b.media_asset_id = j.media_asset_id";
 
@@ -396,10 +408,120 @@ impl HistoryQuery {
     }
 }
 
+/// What signs the picture URLs of one history read: the caller's client and
+/// the expiry shared with the board, so the URLs stay the same between two
+/// reads and the overlay keeps its cached pictures.
+struct PictureSigner<'a> {
+    secret: &'a str,
+    api_origin: &'a str,
+    client_id: &'a str,
+    expires_at_sec: u64,
+}
+
+/// `true` when the status column of a joined asset says `READY`.
+fn is_ready(status: Option<String>) -> bool {
+    status.is_some_and(|status| status == MediaStatus::Ready.as_db_str())
+}
+
+/// Picture asset shown for a played media.
+struct JobPicture {
+    asset_id: String,
+    width: Option<i64>,
+    height: Option<i64>,
+    size_bytes: Option<i64>,
+}
+
+/// Picture of the media a job played: the ready cover of the media (video,
+/// audio), else the media itself when it is a ready image, else nothing.
+fn job_picture(row: &SqliteRow) -> Result<Option<JobPicture>, sqlx::Error> {
+    if let Some(cover_id) = row.try_get::<Option<String>, _>("cover_id")? {
+        if is_ready(row.try_get("cover_status")?) {
+            return Ok(Some(JobPicture {
+                asset_id: cover_id,
+                width: row.try_get("cover_width")?,
+                height: row.try_get("cover_height")?,
+                size_bytes: row.try_get("cover_size_bytes")?,
+            }));
+        }
+    }
+    let is_image = row
+        .try_get::<Option<String>, _>("media_kind")?
+        .is_some_and(|kind| kind == MediaKind::Image.as_db_str());
+    if is_image && is_ready(row.try_get("media_status")?) {
+        if let Some(asset_id) = row.try_get::<Option<String>, _>("media_asset_id")? {
+            return Ok(Some(JobPicture {
+                asset_id,
+                width: row.try_get("width")?,
+                height: row.try_get("height")?,
+                size_bytes: row.try_get("size_bytes")?,
+            }));
+        }
+    }
+    Ok(None)
+}
+
+/// `thumbnail` of a history row: the signed picture of its media, or `null`.
+///
+/// The size of the picture is its `version`: a cover keeps its URL when it is
+/// rewritten (see [`super::media_board`]).
+fn thumbnail_payload(row: &SqliteRow, signer: &PictureSigner<'_>) -> Result<Value, sqlx::Error> {
+    let Some(picture) = job_picture(row)? else {
+        return Ok(Value::Null);
+    };
+    match crate::media_url::sign_board_url(
+        signer.secret.as_bytes(),
+        signer.api_origin,
+        &picture.asset_id,
+        signer.client_id,
+        signer.expires_at_sec,
+    ) {
+        Ok(url) => Ok(json!({
+            "url": url,
+            "width": picture.width,
+            "height": picture.height,
+            "version": picture.size_bytes,
+        })),
+        Err(error) => {
+            tracing::warn!(%error, "signature de la miniature d'une lecture impossible");
+            Ok(Value::Null)
+        }
+    }
+}
+
+/// `true` when `asset_id` is the picture of a media a job of the guild played:
+/// the cover of that media, or that media itself when it is an image.
+///
+/// This is what lets the board media route serve a history thumbnail whose
+/// media is not on the board, and nothing more: the played video or audio
+/// itself is never reachable this way.
+pub(super) async fn history_picture_exists(
+    db: &Db,
+    guild_id: &GuildId,
+    asset_id: MediaAssetId,
+) -> Result<bool, sqlx::Error> {
+    let asset_key = asset_id.to_canonical();
+    sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM playback_jobs j \
+                         JOIN media_assets a ON a.id = j.media_asset_id \
+                        WHERE j.guild_id = ? \
+                          AND (a.cover_asset_id = ? OR (a.id = ? AND a.kind = 'IMAGE')))",
+    )
+    .bind(guild_id.as_str())
+    .bind(&asset_key)
+    .bind(&asset_key)
+    .fetch_one(db.pool())
+    .await
+}
+
 /// Dernières lectures terminées ou échouées de la guilde, de la plus récente
 /// à la plus ancienne : `{count, items: [job_payload]}`, chaque item portant
-/// son `origin`, son `sourceTitle` et son `media`.
-async fn history_payload(db: &Db, guild_id: &GuildId, limit: i64) -> Result<Value, sqlx::Error> {
+/// son `origin`, son `sourceTitle`, son `media` et sa `thumbnail`.
+async fn history_payload(
+    db: &Db,
+    guild_id: &GuildId,
+    limit: i64,
+    signer: &PictureSigner<'_>,
+) -> Result<Value, sqlx::Error> {
     let rows = sqlx::query(&format!(
         "{JOB_SELECT} \
           WHERE j.guild_id = ? AND j.status IN ('DONE', 'FAILED') \
@@ -412,10 +534,12 @@ async fn history_payload(db: &Db, guild_id: &GuildId, limit: i64) -> Result<Valu
     .fetch_all(db.pool())
     .await?;
 
-    let items: Vec<Value> = rows
-        .iter()
-        .map(job_payload)
-        .collect::<Result<Vec<Value>, sqlx::Error>>()?;
+    let mut items = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let mut item = job_payload(row)?;
+        item["thumbnail"] = thumbnail_payload(row, signer)?;
+        items.push(item);
+    }
 
     Ok(json!({"count": items.len(), "items": items}))
 }
@@ -436,7 +560,14 @@ pub async fn get_history(
         Ok(db) => db,
         Err(response) => return response,
     };
-    match history_payload(db, auth.guild_id(), limit).await {
+    let now_sec = u64::try_from(now(&state).unix_timestamp()).unwrap_or(0);
+    let signer = PictureSigner {
+        secret: state.config.media_url_secret.expose_secret(),
+        api_origin: &state.config.api_origin(),
+        client_id: &auth.client.id.to_canonical(),
+        expires_at_sec: crate::media_url::board_url_expiry(now_sec),
+    };
+    match history_payload(db, auth.guild_id(), limit, &signer).await {
         Ok(payload) => json_response(StatusCode::OK, payload),
         Err(sqlx_error) => db_failure("overlay_queue.history", &lc_db::DbError::from(sqlx_error)),
     }

@@ -12,6 +12,7 @@ import {
   iosShortcutUrl,
 } from '../core/ios-shortcuts.js';
 import { invoke } from '../core/ipc.js';
+import { openMethod, showAllMethods } from '../core/method-focus.js';
 import {
   canRevokePersonalDevice,
   personalDeviceCountLabel,
@@ -170,7 +171,9 @@ export function openGuildDialog(guild) {
         deviceText = formatCode(body.invite.code);
         deviceValue.textContent = deviceText;
         devicePanel.hidden = false;
+        return true;
       }
+      return false;
     };
     // --- browser extension ---
     let extensionUrlText = '';
@@ -207,7 +210,7 @@ export function openGuildDialog(guild) {
     const makeExtensionCode = async () => {
       const body = await run(() => api('POST', '/overlay/ingest-code'));
       if (!body || !body.code) {
-        return;
+        return false;
       }
       extensionUrlText = body.apiBaseUrl;
       extensionCodeText = body.code;
@@ -215,6 +218,7 @@ export function openGuildDialog(guild) {
       extensionValue.textContent = body.code;
       extensionPanel.hidden = false;
       copyText(body.code, 'Code de l’extension copié.');
+      return true;
     };
     // --- iOS shortcuts ---
     // A Shortcut cannot store a secret, so the board mints an ingest token and
@@ -270,7 +274,7 @@ export function openGuildDialog(guild) {
     const makeIosToken = async () => {
       const body = await run(() => api('POST', '/overlay/ingest-client'));
       if (!body || !body.ingestApiToken) {
-        return;
+        return false;
       }
       iosUrlText = body.apiBaseUrl;
       iosTokenText = body.ingestApiToken;
@@ -279,6 +283,7 @@ export function openGuildDialog(guild) {
       iosPanel.hidden = false;
       copyText(iosTokenText, 'Jeton iOS copié.');
       loadPersonalDevices();
+      return true;
     };
     // --- Android app ---
     // The app pairs like the extension, with a one-time code; the board shows
@@ -355,7 +360,7 @@ export function openGuildDialog(guild) {
     const makeAndroidCode = async () => {
       const body = await run(() => api('POST', '/overlay/ingest-code'));
       if (!body || !body.code) {
-        return;
+        return false;
       }
       const link = androidPairingLink(body.apiBaseUrl, body.code);
       androidPanel.hidden = false;
@@ -364,13 +369,14 @@ export function openGuildDialog(guild) {
         androidSteps.hidden = true;
         androidManual.hidden = true;
         androidNote.hidden = true;
-        return;
+        return true;
       }
       androidUrlText = body.apiBaseUrl;
       androidCodeText = body.code;
       androidUrl.textContent = androidUrlText;
       androidCode.textContent = androidCodeText;
       androidPairQr.replaceChildren(qrNode(link, 'QR code d’appairage de l’app Android'));
+      return true;
     };
     // --- personal devices ---
     // The same dialog administers the member's own devices: overlays, paired
@@ -612,6 +618,41 @@ export function openGuildDialog(guild) {
       },
       personalDevices,
     );
+    // A method that has produced its code is shown alone: the other methods
+    // hide until « Toutes les méthodes » brings the list back. The code stays
+    // under its method on the way back, since a token is only shown once.
+    const methodCards = [];
+    const methodsBack = h(
+      'button',
+      {
+        class: 'btn is-quiet profile-small profile-methods-back',
+        type: 'button',
+        hidden: true,
+        onClick: () => showAllMethods(methodCards, methodsBack),
+      },
+      '←\u00a0Toutes les méthodes',
+    );
+    const methodCard = (title, action, make, panel) => {
+      const card = h(
+        'div',
+        { class: 'profile-device' },
+        h(
+          'div',
+          { class: 'profile-device-row' },
+          h('div', { class: 'profile-device-text' }, h('p', { class: 'profile-device-title' }, title)),
+          h('button', { class: 'btn', type: 'button', onClick: () => openMethod(methodCards, methodsBack, card, make) }, action),
+        ),
+        panel,
+      );
+      methodCards.push(card);
+      return card;
+    };
+    methodCard('Autre appareil', 'Créer un code', makeDeviceCode, devicePanel);
+    if (can('play')) {
+      methodCard('Extension navigateur', 'Créer un code', makeExtensionCode, extensionPanel);
+      methodCard('Raccourci iOS', 'Configurer', makeIosToken, iosPanel);
+      methodCard('Android', 'Configurer', makeAndroidCode, androidPanel);
+    }
     const addPanel = h(
       'div',
       {
@@ -621,76 +662,7 @@ export function openGuildDialog(guild) {
         'aria-labelledby': `${tabSetId}-add-tab`,
         hidden: true,
       },
-      h(
-        'div',
-        { class: 'profile-devices' },
-        h(
-          'div',
-          { class: 'profile-device' },
-          h(
-            'div',
-            { class: 'profile-device-row' },
-            h(
-              'div',
-              { class: 'profile-device-text' },
-              h('p', { class: 'profile-device-title' }, 'Autre appareil'),
-            ),
-            h('button', { class: 'btn', type: 'button', onClick: makeDeviceCode }, 'Créer un code'),
-          ),
-          devicePanel,
-        ),
-        can('play')
-          ? h(
-              'div',
-              { class: 'profile-device' },
-              h(
-                'div',
-                { class: 'profile-device-row' },
-                h(
-                  'div',
-                  { class: 'profile-device-text' },
-                  h('p', { class: 'profile-device-title' }, 'Extension navigateur'),
-                ),
-                h('button', { class: 'btn', type: 'button', onClick: makeExtensionCode }, 'Créer un code'),
-              ),
-              extensionPanel,
-            )
-          : null,
-        can('play')
-          ? h(
-              'div',
-              { class: 'profile-device' },
-              h(
-                'div',
-                { class: 'profile-device-row' },
-                h(
-                  'div',
-                  { class: 'profile-device-text' },
-                  h('p', { class: 'profile-device-title' }, 'Raccourci iOS'),
-                ),
-                h('button', { class: 'btn', type: 'button', onClick: makeIosToken }, 'Configurer'),
-              ),
-              iosPanel,
-            )
-          : null,
-        can('play')
-          ? h(
-              'div',
-              { class: 'profile-device' },
-              h(
-                'div',
-                { class: 'profile-device-row' },
-                h(
-                  'div',
-                  { class: 'profile-device-text' },
-                  h('p', { class: 'profile-device-title' }, 'Android'),
-                ),
-                h('button', { class: 'btn', type: 'button', onClick: makeAndroidCode }, 'Configurer'),
-              ),
-              androidPanel,
-            )
-          : null,
-      ),
+      h('div', { class: 'profile-devices' }, methodsBack, ...methodCards),
     );
     const tabPanels = [devicesPanel, addPanel];
     const selectDeviceTab = (index) => selectTab(tabButtons, tabPanels, index);

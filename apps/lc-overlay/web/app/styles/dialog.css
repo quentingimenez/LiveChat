@@ -417,6 +417,11 @@
   gap: 12px;
 }
 
+/* Back to the list of methods, shown while one method is open alone. */
+.profile-dialog .profile-methods-back {
+  justify-self: start;
+}
+
 .profile-dialog .profile-device {
   display: grid;
   gap: 12px;

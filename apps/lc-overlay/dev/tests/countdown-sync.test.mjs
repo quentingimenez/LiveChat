@@ -23,6 +23,7 @@ import test from 'node:test';
 import { createOverlayLegacyCountdownUtils } from '../../web/dist/renderer/overlay/legacy-countdown-utils.js';
 import { createOverlayLegacyPlayFlowUtils } from '../../web/dist/renderer/overlay/legacy-play-flow-utils.js';
 import { createOverlayLegacyPlaybackUtils } from '../../web/dist/renderer/overlay/legacy-playback-utils.js';
+import { createOverlayLegacyRuntimePlaybackCountdownHandlersUtils } from '../../web/dist/renderer/overlay/legacy-runtime-playback-countdown-handlers-utils.js';
 import { createOverlayLegacyUtils } from '../../web/dist/renderer/overlay/legacy-utils.js';
 
 // Minimal DOM stand-ins for the renderer's `instanceof` checks.
@@ -55,7 +56,7 @@ const playFlowUtils = createOverlayLegacyPlayFlowUtils();
 // The real countdown utilities, driven by a media whose clock advances with
 // the wall clock, the way the browser runs them. The overlay's `ended`
 // listener ends the playback when the element reaches its end.
-function harness({ jobDurationSec, mediaDurationSec = null, startedAtSec = 0, playing = true }) {
+function harness({ jobDurationSec, mediaDurationSec = null, startedAtSec = 0, playing = true, progressive = null }) {
   const clock = { now: 0 };
   const media =
     mediaDurationSec === null
@@ -66,6 +67,7 @@ function harness({ jobDurationSec, mediaDurationSec = null, startedAtSec = 0, pl
         });
   const state = {
     activePlayableElement: media,
+    progressive,
     countdownState: { timer: null, remainingMs: null, lastTickAtMs: null, paused: false, autoClear: false },
   };
   const layer = new FakeElement();
@@ -80,7 +82,7 @@ function harness({ jobDurationSec, mediaDurationSec = null, startedAtSec = 0, pl
       formatRemainingTime: utils.formatRemainingTime,
       scheduleMediaHeaderLayout: () => {},
     });
-  const getMediaRemainingMs = () => playbackUtils.getMediaRemainingMs(state.activePlayableElement);
+  const getMediaRemainingMs = () => playbackUtils.getMediaRemainingMs(state.activePlayableElement, state.progressive);
 
   function update() {
     countdownUtils.updateCountdown({
@@ -440,4 +442,83 @@ test('a shared seek moves the countdown and preserves the pause', () => {
   h.tick(1000);
   assert.equal(h.text(), '00:05', 'le compteur reste figé pendant la pause');
   assert.equal(h.paused(), true);
+});
+
+// A media still being received plays from a growing stream: its element only
+// knows the part received so far, so `duration` is the end of that part, not
+// the end of the media.
+const PROGRESSIVE = { url: 'https://example.test/media/stream', baseSec: 0, attempt: 0, targetSec: 0 };
+
+test('a media still being received counts down its whole duration, not the part received', () => {
+  // 90 s job; the element has received 2 s and stays 2 s ahead of the player.
+  const h = harness({ jobDurationSec: 90, mediaDurationSec: 2, progressive: PROGRESSIVE });
+  h.start();
+  assert.equal(h.text(), '01:30', 'le compteur part de la durée du média, pas des 2 s reçues');
+  const media = h.media();
+  for (let second = 1; second <= 14; second += 1) {
+    media.duration = media.currentTime + 3;
+    h.tick(1000);
+  }
+  assert.equal(h.text(), '01:16', 'après 14 s de lecture il reste 76 s');
+  assert.equal(h.clears().length, 0);
+});
+
+test('a received part that ends does not bring the countdown of a progressive media to zero', () => {
+  // The stream stalls: the player reaches the end of what it received.
+  const h = harness({ jobDurationSec: 90, mediaDurationSec: 2, progressive: PROGRESSIVE });
+  h.start();
+  h.tick(1000);
+  h.tick(900);
+  assert.equal(h.text(), '01:29', 'le compteur ne suit pas la fin de la partie reçue');
+});
+
+// The real runtime handlers, with the real countdown utilities: what the page
+// runs when a `play` starts its countdown.
+function runtimeCountdown({ progressive, mediaDurationSec }) {
+  const layer = new FakeElement();
+  const media = Object.assign(new FakeMediaElement(mediaDurationSec), { paused: false });
+  const state = {
+    resetTimer: null,
+    countdownState: { timer: null, remainingMs: null, lastTickAtMs: null, paused: false, autoClear: false },
+    playbackSyncTimer: null,
+    activePlayableElement: media,
+    activePlayback: null,
+    activeObjectUrl: null,
+    progressive,
+  };
+  const created = createOverlayLegacyRuntimePlaybackCountdownHandlersUtils().createRuntimePlaybackCountdownHandlers({
+    nodes: { countdownLayer: layer },
+    state,
+    utils,
+    countdownUtils,
+    playbackUtils,
+    playbackSessionUtils: { emitPlaybackState: () => {}, getDerivedPlaybackState: () => 'playing' },
+    overlayResetUtils: { releaseObjectUrl: () => null, resetOverlayLayers: () => {} },
+    clearMediaHeaderLayoutRaf: () => {},
+    resetMediaFrameState: () => {},
+    scheduleMediaHeaderLayout: () => {},
+    reportPlaybackState: () => {},
+    reportPlaybackStop: () => {},
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    setInterval: () => 1,
+    clearInterval: () => {},
+    nowMs: () => 0,
+    logDebug: () => {},
+  });
+  return { ...created, state, layer };
+}
+
+test('the page starts the countdown of a progressive media on the job duration', () => {
+  const page = runtimeCountdown({ progressive: PROGRESSIVE, mediaDurationSec: 2 });
+  page.startCountdown(90);
+  assert.equal(page.state.countdownState.remainingMs, 90_000);
+  assert.equal(page.layer.textContent, '01:30');
+});
+
+test('the page still ends the countdown of a complete media with its element', () => {
+  const page = runtimeCountdown({ progressive: null, mediaDurationSec: 6 });
+  page.startCountdown(9);
+  assert.equal(page.state.countdownState.remainingMs, 6000);
+  assert.equal(page.layer.textContent, '00:06');
 });

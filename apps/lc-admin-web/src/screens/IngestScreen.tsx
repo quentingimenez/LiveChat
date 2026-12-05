@@ -185,7 +185,8 @@ export function IngestScreen() {
         )}
         <p class="table-foot">
           Le jeton d’un client n’est affiché qu’une fois, à sa création. Depuis l’overlay, un membre
-          peut aussi appairer son extension avec un code (<span class="mono">POST /overlay/ingest-code</span>).
+          peut aussi appairer son extension ou l’app Android avec un code (
+          <span class="mono">POST /overlay/ingest-code</span>) : Mon profil → Ajouter un appareil.
           Pour un raccourci iOS, importe un{' '}
           <a
             href="https://github.com/quentingimenez/LiveChat/tree/main/ios"
@@ -216,7 +217,7 @@ export function IngestScreen() {
         title="Clients d’ingestion"
         sub={
           <>
-            Extensions de navigateur et scripts autorisés à envoyer des médias à une guilde (
+            Extensions de navigateur, téléphones et scripts autorisés à envoyer des médias à une guilde (
             <span class="mono">POST /ingest</span>).
           </>
         }

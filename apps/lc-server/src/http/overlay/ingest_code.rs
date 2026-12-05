@@ -137,16 +137,23 @@ pub async fn create_ingest_code(
 /// Libellé du client d'ingestion créé pour un raccourci iOS.
 const IOS_SHORTCUT_LABEL: &str = "Raccourci iOS";
 
+/// Préfixe du nom d'appareil que l'app Android envoie à l'appairage
+/// (`android/core`, `DeviceNames.PREFIX`).
+const ANDROID_APP_LABEL_PREFIX: &str = "Android - ";
+
 /// Type d'un client d'ingestion, pour la liste personnelle des appareils.
 ///
-/// La table `ingest_clients` n'a pas de colonne de type : le préfixe du libellé,
-/// écrit uniquement par [`create_ingest_client`], distingue un raccourci iOS
-/// d'une extension. Une extension dont le libellé commencerait par le même
-/// préfixe serait affichée comme un raccourci iOS ; ce n'est qu'une étiquette,
-/// sans effet sur la révocation.
+/// La table `ingest_clients` n'a pas de colonne de type : le préfixe du libellé
+/// distingue un raccourci iOS (libellé écrit par [`create_ingest_client`]) et
+/// l'app Android (nom d'appareil qu'elle envoie à `POST /ingest/pair/consume`)
+/// d'une extension. Une extension dont le libellé commencerait par l'un de ces
+/// préfixes serait affichée sous ce type ; ce n'est qu'une étiquette, sans effet
+/// sur la révocation.
 pub(super) fn ingest_client_kind(label: &str) -> &'static str {
     if label.starts_with(IOS_SHORTCUT_LABEL) {
         "ios"
+    } else if label.starts_with(ANDROID_APP_LABEL_PREFIX) {
+        "android"
     } else {
         "extension"
     }
@@ -434,6 +441,61 @@ mod tests {
         assert_eq!(body["guildId"], harness.guild_id.as_str());
         assert_eq!(body["authorName"], "Alice");
         assert_eq!(body["deviceName"], "Chrome");
+    }
+
+    #[test]
+    fn le_type_d_un_client_vient_du_prefixe_de_son_libelle() {
+        use super::ingest_client_kind;
+
+        assert_eq!(ingest_client_kind("Android - Pixel 8 - a1b2c3"), "android");
+        assert_eq!(ingest_client_kind("Android - "), "android");
+        assert_eq!(ingest_client_kind("Raccourci iOS - Alice"), "ios");
+        assert_eq!(ingest_client_kind("Chrome"), "extension");
+        assert_eq!(ingest_client_kind(""), "extension");
+        // Seul le préfixe exact de l'app compte : pas un navigateur sur Android.
+        assert_eq!(ingest_client_kind("Android"), "extension");
+        assert_eq!(ingest_client_kind("Android-Pixel"), "extension");
+        assert_eq!(ingest_client_kind("android - pixel"), "extension");
+        assert_eq!(ingest_client_kind("Chrome - Android - Pixel"), "extension");
+    }
+
+    /// L'app Android s'appaire avec le code de l'overlay, comme l'extension, et
+    /// apparaît ensuite comme un téléphone Android dans « Mon profil ».
+    #[tokio::test]
+    async fn app_android_appairee_listee_comme_android() {
+        let harness = Harness::new().await;
+        let admin = harness
+            .join(&harness.server_invite(GuildRole::Admin).await, "Alice")
+            .await;
+        let issued = issue_code(&harness, &token(&admin)).await;
+
+        let (status, body) = harness
+            .call(
+                Method::POST,
+                "/ingest/pair/consume",
+                None,
+                Some(json!({
+                    "code": issued["code"].as_str().unwrap(),
+                    "deviceName": "Android - Pixel 8 - a1b2c3",
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["deviceName"], "Android - Pixel 8 - a1b2c3");
+        let client_id = body["ingestClientId"].as_str().unwrap().to_owned();
+
+        let (status, devices) = harness
+            .call(Method::GET, "/overlay/devices", Some(&token(&admin)), None)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{devices}");
+        let phone = devices["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == client_id.as_str())
+            .unwrap_or_else(|| panic!("le téléphone manque dans {devices}"));
+        assert_eq!(phone["kind"], "android");
+        assert_eq!(phone["label"], "Android - Pixel 8 - a1b2c3");
     }
 
     #[tokio::test]

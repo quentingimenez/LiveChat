@@ -626,6 +626,46 @@
   gap: 8px;
 }
 
+/* Android pairing: the install and pairing QR codes side by side. */
+.profile-dialog .profile-qr-steps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+}
+
+.profile-dialog .profile-qr {
+  display: grid;
+  justify-items: start;
+  gap: 6px;
+}
+
+/* White whatever the theme, with the light margin a phone camera needs. */
+.profile-dialog .profile-qr-code {
+  width: 168px;
+  height: 168px;
+  border-radius: var(--radius-s);
+  background: #fff;
+  overflow: hidden;
+}
+
+.profile-dialog .profile-qr-code > svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.profile-dialog .profile-qr-title {
+  margin: 0;
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.profile-dialog .profile-qr-manual {
+  display: grid;
+  gap: 10px;
+}
+
 /* `.dialog .actions` adds its own top margin; the grid gap already spaces it. */
 .profile-dialog .actions {
   margin-top: 0;

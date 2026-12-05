@@ -366,6 +366,7 @@
     { id: 'd-perso-2', kind: 'overlay', label: 'Portable', connected: false, lastSeenAt: new Date(now - 4 * 86400000).toISOString(), createdAt: new Date(now - 45 * 86400000).toISOString(), sessionMode: 'normal', overlayVersion: '3.6.4', platform: 'macos', isSelf: false },
     { id: 'i-ext', kind: 'extension', label: 'Extension — Brave', connected: false, lastSeenAt: new Date(now - 2 * 3600000).toISOString(), createdAt: new Date(now - 6 * 86400000).toISOString(), isSelf: false },
     { id: 'i-ios', kind: 'ios', label: 'Raccourci iOS - Quentin', connected: false, lastSeenAt: new Date(now - 20 * 60000).toISOString(), createdAt: new Date(now - 3 * 86400000).toISOString(), isSelf: false },
+    { id: 'i-android', kind: 'android', label: 'Android - Pixel 8 - a1b2c3', connected: false, lastSeenAt: new Date(now - 8 * 60000).toISOString(), createdAt: new Date(now - 86400000).toISOString(), isSelf: false },
   ];
   // Guild profile edited by « Mon profil »: the mock keeps it between dialogs.
   // It starts linked to the Discord account, as after a personal /pair-code.
@@ -1193,6 +1194,16 @@
     }
     if (path === '/overlay/device-code') {
       return ok({ created: true, invite: { code: 'D3V1C3AB' } });
+    }
+    // Pairing code of the browser extension and of the Android app.
+    // `?http-server` answers with a plain http address, which the Android app refuses.
+    if (path === '/overlay/ingest-code' && method === 'POST') {
+      const plain = new URLSearchParams(location.search).has('http-server');
+      return ok({
+        code: 'K7QXM2PD',
+        expiresAt: new Date(Date.now() + 10 * 60000).toISOString(),
+        apiBaseUrl: plain ? 'http://127.0.0.1:8099' : 'https://livechat.example.org',
+      });
     }
     if (path === '/overlay/admin/pairing-codes' && method === 'GET') {
       const items = pairingCodes.map(pairingCodePayload);

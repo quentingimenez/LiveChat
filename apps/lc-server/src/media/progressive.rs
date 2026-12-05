@@ -1177,6 +1177,7 @@ mod tests {
                     duration_cs: Some(4_200),
                     width: Some(1_280),
                     height: Some(720),
+                    crop: None,
                 },
             }))
         }

@@ -12,8 +12,8 @@
 
 use lc_domain::{Guild, MediaAsset, MediaKind as DomainMediaKind, PlaybackJob};
 use lc_protocol::{
-    format_offset_seconds, AuthorPayload, MediaKind as ProtocolMediaKind, MediaPayload,
-    PlayPayload, TextPayload,
+    format_offset_seconds, AuthorPayload, CropPayload, MediaKind as ProtocolMediaKind,
+    MediaPayload, PlayPayload, TextPayload,
 };
 
 use crate::config::PlaybackConfig;
@@ -189,6 +189,17 @@ pub(crate) fn build_play_payload(
                 .and_then(|duration| u64::try_from(duration).ok())
                 .filter(|duration| *duration > 0),
             is_vertical: asset.is_vertical,
+            // Only a video picture is cropped: an image is shown as chosen
+            // and a sound has no picture of its own.
+            crop: asset
+                .crop
+                .filter(|_| asset.kind == DomainMediaKind::Video)
+                .map(|crop| CropPayload {
+                    top: crop.top,
+                    right: crop.right,
+                    bottom: crop.bottom,
+                    left: crop.left,
+                }),
             start_offset_sec: if seekable && legacy_offset_sec > 0 {
                 u64::try_from(legacy_offset_sec).ok()
             } else {
@@ -312,6 +323,7 @@ mod tests {
             width: Some(1280),
             height: Some(720),
             is_vertical: false,
+            crop: None,
             storage_path: format!("media/{}", id.to_canonical()),
             size_bytes: 1_024,
             status: MediaStatus::Ready,
@@ -630,6 +642,49 @@ mod tests {
         assert_eq!(payload.author.name, "Auteur");
         assert_eq!(payload.duration_sec, 10);
         assert_eq!(payload.duration_cs, Some(1_000));
+    }
+
+    #[test]
+    fn build_play_payload_carries_the_crop_of_a_video_only() {
+        let config = PlaybackConfig::default();
+        let job = playback_job(10, 0);
+        let crop = lc_domain::VideoCrop::new(3_406, 0, 3_406, 0);
+        let payload_of = |kind| {
+            let mut asset = media_asset(kind, Some(10));
+            asset.crop = crop;
+            build_play_payload(
+                &job,
+                Some(&asset),
+                None,
+                None,
+                playback_timing(1_000, 0, 1_000),
+                &config,
+            )
+            .media
+            .unwrap()
+        };
+        assert_eq!(
+            payload_of(DomainMediaKind::Video).crop,
+            Some(CropPayload {
+                top: 3_406,
+                right: 0,
+                bottom: 3_406,
+                left: 0
+            })
+        );
+        assert_eq!(payload_of(DomainMediaKind::Image).crop, None);
+        assert_eq!(payload_of(DomainMediaKind::Audio).crop, None);
+        // A video without borders carries no field at all.
+        let plain = build_play_payload(
+            &job,
+            Some(&media_asset(DomainMediaKind::Video, Some(10))),
+            None,
+            None,
+            playback_timing(1_000, 0, 1_000),
+            &config,
+        );
+        let json = serde_json::to_value(plain.media.unwrap()).unwrap();
+        assert!(json.get("crop").is_none(), "{json}");
     }
 
     #[test]

@@ -366,6 +366,7 @@ mod tests {
             width: None,
             height: None,
             is_vertical: false,
+            crop: None,
             storage_path: path.to_string_lossy().into_owned(),
             size_bytes: size,
             status: MediaStatus::Ready,

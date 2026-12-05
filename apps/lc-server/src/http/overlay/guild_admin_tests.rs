@@ -49,6 +49,7 @@ pub(super) async fn seed_asset(
         width: Some(1280),
         height: Some(720),
         is_vertical: false,
+        crop: None,
         storage_path: path.to_string_lossy().into_owned(),
         size_bytes,
         status: MediaStatus::Ready,

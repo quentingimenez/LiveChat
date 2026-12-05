@@ -30,6 +30,7 @@ fn asset_row(harness: &Harness, name: &str, kind: MediaKind, mime: &str) -> Medi
         width: Some(480),
         height: Some(360),
         is_vertical: false,
+        crop: None,
         storage_path: harness
             .state
             .config

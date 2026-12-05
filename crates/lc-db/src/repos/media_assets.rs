@@ -1,6 +1,6 @@
 //! Repository `media_assets` (cache média et cycle de vie du pipeline).
 
-use lc_domain::entities::MediaAsset;
+use lc_domain::entities::{MediaAsset, VideoCrop};
 use lc_domain::enums::{LiveStatus, MediaKind, MediaStatus};
 use lc_domain::ids::MediaAssetId;
 use sqlx::SqlitePool;
@@ -138,6 +138,10 @@ struct MediaAssetRow {
     last_accessed_at: i64,
     expires_at: i64,
     created_at: i64,
+    crop_top: Option<i64>,
+    crop_right: Option<i64>,
+    crop_bottom: Option<i64>,
+    crop_left: Option<i64>,
 }
 
 impl MediaAssetRow {
@@ -154,6 +158,12 @@ impl MediaAssetRow {
             width: self.width,
             height: self.height,
             is_vertical: from_bool(self.is_vertical),
+            crop: crop_from_columns([
+                self.crop_top,
+                self.crop_right,
+                self.crop_bottom,
+                self.crop_left,
+            ]),
             storage_path: self.storage_path,
             size_bytes: self.size_bytes,
             status: decode(TABLE, "status", &self.status, MediaStatus::from_db_str)?,
@@ -162,6 +172,24 @@ impl MediaAssetRow {
             expires_at: from_ms(TABLE, "expires_at", self.expires_at)?,
             created_at: from_ms(TABLE, "created_at", self.created_at)?,
         })
+    }
+}
+
+/// Crop of the four columns `crop_top`, `crop_right`, `crop_bottom`,
+/// `crop_left`: `None` unless all four are set and leave some picture.
+fn crop_from_columns(columns: [Option<i64>; 4]) -> Option<VideoCrop> {
+    let [top, right, bottom, left] =
+        columns.map(|column| column.and_then(|value| u16::try_from(value).ok()));
+    VideoCrop::new(top?, right?, bottom?, left?)
+}
+
+/// The four crop columns of `crop`, in the order of [`crop_from_columns`].
+pub fn crop_columns(crop: Option<VideoCrop>) -> [Option<i64>; 4] {
+    match crop {
+        Some(crop) => {
+            [crop.top, crop.right, crop.bottom, crop.left].map(|value| Some(i64::from(value)))
+        }
+        None => [None; 4],
     }
 }
 
@@ -216,12 +244,13 @@ impl MediaAssetsRepository {
 
     /// Insère un média (échec `UNIQUE` si `source_hash` est déjà présent).
     pub async fn insert(&self, asset: &MediaAsset) -> DbResult<()> {
-        sqlx::query(
+        let query = sqlx::query(
             "INSERT INTO media_assets ( \
                 id, source_hash, source_url, source_title, kind, mime, duration_sec, duration_cs, \
                 width, height, is_vertical, storage_path, size_bytes, status, error, \
-                last_accessed_at, expires_at, created_at \
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                last_accessed_at, expires_at, created_at, \
+                crop_top, crop_right, crop_bottom, crop_left \
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(asset.id.to_canonical())
         .bind(asset.source_hash.as_str())
@@ -240,9 +269,11 @@ impl MediaAssetsRepository {
         .bind(asset.error.as_deref())
         .bind(to_ms(asset.last_accessed_at))
         .bind(to_ms(asset.expires_at))
-        .bind(to_ms(asset.created_at))
-        .execute(&self.pool)
-        .await?;
+        .bind(to_ms(asset.created_at));
+        let query = crop_columns(asset.crop)
+            .into_iter()
+            .fold(query, |query, column| query.bind(column));
+        query.execute(&self.pool).await?;
         Ok(())
     }
 
@@ -1052,6 +1083,7 @@ mod tests {
             width: None,
             height: None,
             is_vertical: false,
+            crop: None,
             storage_path: "/tmp/clip.mp4".to_owned(),
             size_bytes: 4_096,
             status: MediaStatus::Ready,

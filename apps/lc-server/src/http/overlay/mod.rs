@@ -810,6 +810,7 @@ mod session_mode_tests {
             width: Some(1280),
             height: Some(720),
             is_vertical: false,
+            crop: None,
             storage_path: file_path.to_string_lossy().into_owned(),
             size_bytes: 15,
             status: MediaStatus::Ready,

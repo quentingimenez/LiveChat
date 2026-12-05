@@ -623,6 +623,7 @@ mod tests {
             width: Some(320),
             height: Some(240),
             is_vertical: false,
+            crop: None,
             storage_path: storage_path.to_string_lossy().into_owned(),
             size_bytes: 4,
             status: MediaStatus::Ready,

@@ -251,6 +251,7 @@ mod tests {
             width: None,
             height: None,
             is_vertical: false,
+            crop: None,
             storage_path: file.to_owned(),
             size_bytes: 5,
             status: MediaStatus::Ready,

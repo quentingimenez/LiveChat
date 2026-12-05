@@ -27,7 +27,7 @@ pub use guild_members::{GuildMembersRepository, MemberChange};
 pub use guild_upload_cache::GuildUploadCacheRepository;
 pub use guilds::GuildsRepository;
 pub use ingest_clients::IngestClientsRepository;
-pub use media_assets::MediaAssetsRepository;
+pub use media_assets::{crop_columns, MediaAssetsRepository};
 pub use media_board::{BoardItemEdit, MediaBoardRepository};
 pub use metadata::MetadataRepository;
 pub use overlay_clients::OverlayClientsRepository;

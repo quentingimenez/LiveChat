@@ -942,6 +942,25 @@ pub struct MediaPayload {
     /// natural size). Other kinds never carry it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_scale_percent: Option<i64>,
+    /// Black borders the player hides around a video's picture (`None`: the
+    /// whole picture is shown). Only a video carries it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crop: Option<CropPayload>,
+}
+
+/// Black borders of a video, in ten-thousandths of each side of its picture:
+/// `top` and `bottom` of its height, `left` and `right` of its width. The
+/// player cuts them off at display; the file keeps them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CropPayload {
+    /// Hidden at the top, ten-thousandths of the height.
+    pub top: u16,
+    /// Hidden on the right, ten-thousandths of the width.
+    pub right: u16,
+    /// Hidden at the bottom, ten-thousandths of the height.
+    pub bottom: u16,
+    /// Hidden on the left, ten-thousandths of the width.
+    pub left: u16,
 }
 
 /// Formate un offset en secondes avec au plus deux décimales, sans zéros

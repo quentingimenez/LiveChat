@@ -4,6 +4,8 @@
 //! create the `PROCESSING` asset and send the first `play` frame without waiting
 //! for the download to finish.
 
+use lc_domain::VideoCrop;
+
 /// Header of a progressive MP4 stream.
 #[derive(Debug, Clone, Default)]
 pub struct ProgressiveHead {
@@ -17,4 +19,7 @@ pub struct ProgressiveHead {
     pub width: Option<i64>,
     /// Height of the first video track, in pixels.
     pub height: Option<i64>,
+    /// Black borders read on the first seconds of the source, when known by
+    /// the first fragment (see [`crate::crop`]).
+    pub crop: Option<VideoCrop>,
 }

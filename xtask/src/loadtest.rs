@@ -1405,6 +1405,7 @@ async fn seed_probe_board(
             width: Some(64),
             height: Some(64),
             is_vertical: false,
+            crop: None,
             storage_path: storage_path.clone(),
             size_bytes: PROBE_MEDIA_BYTES as i64,
             status: MediaStatus::Ready,

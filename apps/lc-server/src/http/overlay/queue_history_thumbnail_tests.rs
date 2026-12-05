@@ -43,6 +43,7 @@ async fn asset(
         width: Some(if kind == MediaKind::Image { 480 } else { 1280 }),
         height: Some(if kind == MediaKind::Image { 270 } else { 720 }),
         is_vertical: false,
+        crop: None,
         storage_path: path.to_string_lossy().into_owned(),
         size_bytes,
         status: MediaStatus::Ready,

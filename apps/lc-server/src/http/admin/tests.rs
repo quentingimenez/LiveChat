@@ -681,6 +681,7 @@ pub(super) fn media_asset(size_bytes: i64, storage_path: &Path) -> MediaAsset {
         width: Some(640),
         height: Some(360),
         is_vertical: false,
+        crop: None,
         storage_path: storage_path.to_string_lossy().into_owned(),
         size_bytes,
         status: MediaStatus::Ready,

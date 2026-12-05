@@ -93,6 +93,12 @@
                   },
                   {
                       "file":  "apps/lc-server/src/media/normalizing_tests.rs",
+                      "function":  "a_real_crop_reading_judges_a_letterbox",
+                      "filter":  "media::normalizing_tests::a_real_crop_reading_judges_a_letterbox",
+                      "category":  "local"
+                  },
+                  {
+                      "file":  "apps/lc-server/src/media/normalizing_tests.rs",
                       "function":  "a_real_meter_stops_when_asked",
                       "filter":  "media::normalizing_tests::a_real_meter_stops_when_asked",
                       "category":  "local"
@@ -383,6 +389,36 @@
                       "file":  "crates/lc-media/tests/compose_ffmpeg.rs",
                       "function":  "the_lower_layer_shows_after_the_upper_stream_ends",
                       "filter":  "the_lower_layer_shows_after_the_upper_stream_ends",
+                      "category":  "local"
+                  },
+                  {
+                      "file":  "crates/lc-media/tests/crop_ffmpeg.rs",
+                      "function":  "a_letterboxed_file_hides_its_bands_and_a_full_one_hides_nothing",
+                      "filter":  "a_letterboxed_file_hides_its_bands_and_a_full_one_hides_nothing",
+                      "category":  "local"
+                  },
+                  {
+                      "file":  "crates/lc-media/tests/crop_ffmpeg.rs",
+                      "function":  "a_scene_dark_at_first_does_not_hide_what_comes_later",
+                      "filter":  "a_scene_dark_at_first_does_not_hide_what_comes_later",
+                      "category":  "local"
+                  },
+                  {
+                      "file":  "crates/lc-media/tests/crop_ffmpeg.rs",
+                      "function":  "a_source_still_arriving_is_judged_on_its_first_seconds",
+                      "filter":  "a_source_still_arriving_is_judged_on_its_first_seconds",
+                      "category":  "local"
+                  },
+                  {
+                      "file":  "crates/lc-media/tests/crop_ffmpeg.rs",
+                      "function":  "a_stopped_reading_decides_nothing",
+                      "filter":  "a_stopped_reading_decides_nothing",
+                      "category":  "local"
+                  },
+                  {
+                      "file":  "crates/lc-media/tests/crop_ffmpeg.rs",
+                      "function":  "a_video_turned_by_its_metadata_is_judged_as_it_is_shown",
+                      "filter":  "a_video_turned_by_its_metadata_is_judged_as_it_is_shown",
                       "category":  "local"
                   },
                   {

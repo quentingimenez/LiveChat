@@ -24,6 +24,52 @@ export function computeDisplayedImageSize({ naturalWidth, naturalHeight, scalePe
         capped: fit < 1
     };
 }
+/** A whole side of a picture, in the unit of `media.crop`. */
+const CROP_WHOLE = 10000;
+/**
+ * The four sides of a crop (`media.crop`: ten-thousandths of the height for
+ * `top`/`bottom`, of the width for `left`/`right`), or `null` when it is
+ * missing, malformed, hides nothing, or would leave no picture.
+ */
+function cropSides(crop) {
+    if (!crop || typeof crop !== 'object') {
+        return null;
+    }
+    const sides = [crop.top, crop.right, crop.bottom, crop.left];
+    if (!sides.every((side) => Number.isInteger(side) && side >= 0)) {
+        return null;
+    }
+    const [top, right, bottom, left] = sides;
+    if (top + bottom >= CROP_WHOLE || left + right >= CROP_WHOLE || sides.every((side) => side === 0)) {
+        return null;
+    }
+    return { top, right, bottom, left };
+}
+/**
+ * CSS `object-view-box` showing only the picture of a video whose black
+ * borders the server found, or `null` to show it whole. The view box also
+ * becomes the natural size of the element: the frame takes the proportions of
+ * the picture left, not of the black bands.
+ */
+export function cropViewBox(crop) {
+    const sides = cropSides(crop);
+    if (!sides) {
+        return null;
+    }
+    const percent = (side) => `${side / 100}%`;
+    return `inset(${percent(sides.top)} ${percent(sides.right)} ${percent(sides.bottom)} ${percent(sides.left)})`;
+}
+/** Size of the picture a crop leaves of a `width` × `height` frame. */
+export function croppedSize(width, height, crop) {
+    const sides = cropSides(crop);
+    if (!sides) {
+        return { width, height };
+    }
+    return {
+        width: (width * (CROP_WHOLE - sides.left - sides.right)) / CROP_WHOLE,
+        height: (height * (CROP_WHOLE - sides.top - sides.bottom)) / CROP_WHOLE,
+    };
+}
 function resolveJobId(jobId) {
     if (typeof jobId !== 'string' || jobId.trim() === '') {
         return 'unknown-job';
@@ -76,13 +122,14 @@ export function createOverlayLegacyMediaRenderUtils() {
     //
     // Every kind takes a scale: a still, the picture of a video, and the
     // artwork of a sound. An `audio` element has no size of its own, so its
-    // artwork is the element to size.
-    function naturalSizeOf(element) {
+    // artwork is the element to size. A cropped video counts the picture its
+    // crop leaves: the black bands are not shown.
+    function naturalSizeOf(element, crop) {
         if (element instanceof HTMLImageElement) {
             return { width: element.naturalWidth, height: element.naturalHeight };
         }
         if (element instanceof HTMLVideoElement) {
-            return { width: element.videoWidth, height: element.videoHeight };
+            return croppedSize(element.videoWidth, element.videoHeight, crop);
         }
         return null;
     }
@@ -95,15 +142,16 @@ export function createOverlayLegacyMediaRenderUtils() {
         if (!Number.isFinite(percent) || percent <= 0) {
             return null;
         }
+        const crop = mediaPayload.kind === 'video' ? mediaPayload.crop : null;
         const sized = () => {
-            const natural = naturalSizeOf(element);
+            const natural = naturalSizeOf(element, crop);
             return Boolean(natural && natural.width > 0 && natural.height > 0);
         };
         const apply = () => {
             if (!element.isConnected) {
                 return;
             }
-            const natural = naturalSizeOf(element);
+            const natural = naturalSizeOf(element, crop);
             if (!natural || !(natural.width > 0) || !(natural.height > 0)) {
                 return;
             }
@@ -156,6 +204,13 @@ export function createOverlayLegacyMediaRenderUtils() {
             jobId: resolveJobId(params.payload?.jobId),
         });
         element.src = mediaUrl;
+        // A video with black bands shows only its picture; the file keeps them.
+        if (mediaPayload.kind === 'video') {
+            const viewBox = cropViewBox(mediaPayload.crop);
+            if (viewBox !== null) {
+                element.style.objectViewBox = viewBox;
+            }
+        }
         const targetContainer = params.ensureMediaFrame() || params.mediaLayer;
         if (!(targetContainer instanceof HTMLElement)) {
             return null;

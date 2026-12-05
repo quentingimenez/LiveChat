@@ -2636,10 +2636,12 @@ fn coerce_flag(value: Option<&serde_json::Value>) -> bool {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+    use std::collections::HashMap;
     use std::sync::{
-        atomic::{self, AtomicBool},
+        atomic::{AtomicUsize, Ordering},
         Arc, Mutex, OnceLock,
     };
+    use std::thread::ThreadId;
 
     use lc_domain::rights::{Action, RightsRole, RightsTable, Surface};
     use lc_domain::{
@@ -2651,82 +2653,166 @@ mod tests {
     use tempfile::TempDir;
     use time::{Duration as TimeDuration, UtcDateTime};
     use tracing::dispatcher::Dispatch;
-    use tracing::Level;
     use tracing_subscriber::layer::{Context, SubscriberExt};
     use tracing_subscriber::Layer;
 
-    /// sqlx-sqlite émet ses événements SQL sur les threads de ses connexions.
-    /// On compte les événements dont le champ `db.statement` est précisément
-    /// `SELECT * FROM media_assets WHERE id = ?` : c'est la requête du N+1
-    /// legacy (2 fois par item), absente de la liste paginée. Le filtrage par
-    /// requête rend le test insensible au SQL des autres tests parallèles.
-    struct AssetGetCounter {
-        count: Arc<Mutex<usize>>,
-        total: Arc<Mutex<usize>>,
-        active: Arc<AtomicBool>,
+    /// Compteurs SQL d'une seule connexion (celle du test qui les a attachés).
+    #[derive(Default)]
+    struct SqlCounts {
+        asset_lookups: AtomicUsize,
+        statements: AtomicUsize,
     }
 
-    impl<S: tracing::Subscriber> Layer<S> for AssetGetCounter {
+    /// Répartition des événements `sqlx::query` par connexion.
+    ///
+    /// sqlx-sqlite journalise chaque requête depuis le thread dédié de sa
+    /// connexion. `cargo test` lance tous les tests dans un seul processus :
+    /// un compteur global additionne donc le SQL des tests voisins (observé :
+    /// 55 « lookups » sur une page qui n'en fait aucun). Chaque test marque sa
+    /// connexion avec une requête jeton ; le thread qui la journalise est
+    /// alors rattaché aux compteurs de ce test, et lui seul.
+    #[derive(Default)]
+    struct SqlProbeRegistry {
+        pending: Mutex<HashMap<String, Arc<SqlCounts>>>,
+        by_thread: Mutex<HashMap<ThreadId, Arc<SqlCounts>>>,
+    }
+
+    const SQL_PROBE_MARKER: &str = "lc_sql_probe_";
+    /// La requête du N+1 legacy (~2 fois par item), absente de la liste paginée.
+    const ASSET_LOOKUP_SQL: &str = "FROM media_assets WHERE id = ?";
+
+    struct SqlProbeLayer(Arc<SqlProbeRegistry>);
+
+    impl<S: tracing::Subscriber> Layer<S> for SqlProbeLayer {
         fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
-            if !self.active.load(atomic::Ordering::Acquire)
-                || event.metadata().target() != "sqlx::query"
-                || *event.metadata().level() != Level::DEBUG
-            {
+            // Pas de filtre de niveau : une requête lente (≥ 1 s sous charge)
+            // est journalisée en WARN par sqlx et doit compter aussi.
+            if event.metadata().target() != "sqlx::query" {
                 return;
             }
-            // Total brut : prouve que l'instrumentation capte bien le SQL
-            // pendant la fenêtre armée (un compteur à zéro est suspect).
-            *self.total.lock().expect("compteur SQL total") += 1;
-            struct StatementVisitor(bool);
+            /// `db.statement` porte le SQL complet, `summary` ses premiers mots
+            /// (et tout le SQL quand il est court) : on lit les deux.
+            #[derive(Default)]
+            struct StatementVisitor(String);
+            impl StatementVisitor {
+                fn push(&mut self, field: &tracing::field::Field, text: &str) {
+                    if matches!(field.name(), "db.statement" | "summary") {
+                        self.0.push_str(text);
+                        self.0.push('\n');
+                    }
+                }
+            }
             impl tracing::field::Visit for StatementVisitor {
                 fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
-                    if field.name() == "db.statement" {
-                        self.0 = value.trim().contains("FROM media_assets WHERE id = ?");
-                    }
+                    self.push(field, value);
                 }
                 fn record_debug(
                     &mut self,
                     field: &tracing::field::Field,
                     value: &dyn std::fmt::Debug,
                 ) {
-                    if field.name() == "db.statement" {
-                        let text = format!("{value:?}");
-                        self.0 = text.contains("FROM media_assets WHERE id = ?");
-                    }
+                    self.push(field, &format!("{value:?}"));
                 }
             }
-            let mut visitor = StatementVisitor(false);
+            let mut visitor = StatementVisitor::default();
             event.record(&mut visitor);
-            if visitor.0 {
-                *self.count.lock().expect("compteur SQL") += 1;
+            let statement = visitor.0;
+            let thread = std::thread::current().id();
+
+            if let Some(position) = statement.find(SQL_PROBE_MARKER) {
+                let token: String = statement[position..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                let counts = self.0.pending.lock().expect("jetons SQL").remove(&token);
+                if let Some(counts) = counts {
+                    self.0
+                        .by_thread
+                        .lock()
+                        .expect("threads SQL")
+                        .insert(thread, counts);
+                }
+                return;
+            }
+            let counts = self
+                .0
+                .by_thread
+                .lock()
+                .expect("threads SQL")
+                .get(&thread)
+                .cloned();
+            if let Some(counts) = counts {
+                counts.statements.fetch_add(1, Ordering::SeqCst);
+                if statement.contains(ASSET_LOOKUP_SQL) {
+                    counts.asset_lookups.fetch_add(1, Ordering::SeqCst);
+                }
             }
         }
     }
 
-    /// Compteur global ciblé : (lookups asset, total SQL, fenêtre armée).
-    type AssetCounter = (Arc<Mutex<usize>>, Arc<Mutex<usize>>, Arc<AtomicBool>);
-
     /// Installé une seule fois avec un filtre DEBUG pour rendre les événements
     /// sqlx visibles.
-    fn asset_get_counter() -> AssetCounter {
-        static COUNTER: OnceLock<AssetCounter> = OnceLock::new();
-        COUNTER
+    fn sql_probe_registry() -> Arc<SqlProbeRegistry> {
+        static REGISTRY: OnceLock<Arc<SqlProbeRegistry>> = OnceLock::new();
+        REGISTRY
             .get_or_init(|| {
-                let count = Arc::new(Mutex::new(0usize));
-                let total = Arc::new(Mutex::new(0usize));
-                let active = Arc::new(AtomicBool::new(false));
+                let registry = Arc::new(SqlProbeRegistry::default());
                 let subscriber = tracing_subscriber::registry()
-                    .with(AssetGetCounter {
-                        count: count.clone(),
-                        total: total.clone(),
-                        active: active.clone(),
-                    })
+                    .with(SqlProbeLayer(registry.clone()))
                     .with(tracing_subscriber::filter::LevelFilter::DEBUG);
                 tracing::dispatcher::set_global_default(Dispatch::new(subscriber))
                     .expect("subscriber SQL global");
-                (count, total, active)
+                registry
             })
             .clone()
+    }
+
+    /// Compte le SQL de l'unique connexion d'une base en mémoire
+    /// (`Db::open_in_memory` force une connexion, donc un seul thread).
+    struct SqlProbe(Arc<SqlCounts>);
+
+    impl SqlProbe {
+        async fn attach(db: &lc_db::Db) -> Self {
+            assert_eq!(
+                db.pool().options().get_max_connections(),
+                1,
+                "la sonde SQL suit une seule connexion"
+            );
+            let registry = sql_probe_registry();
+            let counts = Arc::new(SqlCounts::default());
+            let token = format!("{SQL_PROBE_MARKER}{}", uuid::Uuid::new_v4().simple());
+            registry
+                .pending
+                .lock()
+                .expect("jetons SQL")
+                .insert(token.clone(), counts.clone());
+            sqlx::query(&format!("SELECT 1 AS {token} WHERE 1 = 1"))
+                .execute(db.pool())
+                .await
+                .expect("requête jeton");
+            assert!(
+                !registry
+                    .pending
+                    .lock()
+                    .expect("jetons SQL")
+                    .contains_key(&token),
+                "la requête jeton n'a pas été journalisée (instrumentation cassée)"
+            );
+            Self(counts)
+        }
+
+        fn reset(&self) {
+            self.0.asset_lookups.store(0, Ordering::SeqCst);
+            self.0.statements.store(0, Ordering::SeqCst);
+        }
+
+        fn asset_lookups(&self) -> usize {
+            self.0.asset_lookups.load(Ordering::SeqCst)
+        }
+
+        fn statements(&self) -> usize {
+            self.0.statements.load(Ordering::SeqCst)
+        }
     }
 
     use super::super::auth::{hash_token, AuthedOverlayClient};
@@ -3944,61 +4030,89 @@ mod tests {
     /// d'asset par item (le N+1 du code legacy : ~2 `get(asset_id)`/item).
     #[tokio::test]
     async fn board_list_page_of_200_uses_a_constant_number_of_queries() {
-        // Le compteur est global (sqlx émet sur les threads de ses connexions)
-        // et d'autres tests du binaire résolvent aussi un asset par id dans la
-        // même fenêtre. Un DELTA entre deux pages est donc asymétrique : la
-        // fenêtre de la page 200 dure plus longtemps, un bruit tardif n'y
-        // apparaît que dans le second comptage et fait rougir le test au
-        // hasard (observé sous exécution parallèle). On assère une borne
-        // absolue par ordre de grandeur : le legacy faisait ~2 lookups par
-        // item (~400 pour 200 items), la pagination en fait zéro.
         const ITEMS: usize = 200;
-        const MAX_LOOKUPS_PER_PAGE: usize = ITEMS / 4;
-        let (counter, total, active) = asset_get_counter();
 
         let dir = TempDir::new().expect("tempdir");
         let (state, db, client) = harness(dir.path()).await;
         seed_200(&db, dir.path()).await;
+        // La sonde ne voit que la connexion de cette base : le SQL des tests
+        // voisins ne compte pas, la borne peut donc être exacte.
+        let probe = SqlProbe::attach(&db).await;
 
-        *counter.lock().expect("compteur SQL") = 0;
-        *total.lock().expect("compteur SQL total") = 0;
-        active.store(true, atomic::Ordering::Release);
+        probe.reset();
         let small = list(&state, &client, None, query(None, Some("2"), None)).await;
-        active.store(false, atomic::Ordering::Release);
-        let small_lookups = *counter.lock().expect("compteur SQL");
+        let (small_lookups, small_statements) = (probe.asset_lookups(), probe.statements());
 
-        *counter.lock().expect("compteur SQL") = 0;
-        active.store(true, atomic::Ordering::Release);
+        probe.reset();
         let big = list(&state, &client, None, query(None, Some("200"), None)).await;
-        active.store(false, atomic::Ordering::Release);
-        let big_lookups = *counter.lock().expect("compteur SQL");
-        let total_events = *total.lock().expect("compteur SQL total");
-        let extra = big_lookups.saturating_sub(small_lookups);
+        let (big_lookups, big_statements) = (probe.asset_lookups(), probe.statements());
         eprintln!(
-            "board asset lookups: 2 items = {small_lookups}, 200 items = {big_lookups}, extra = {extra} (SQL events = {total_events})"
+            "board SQL: 2 items = {small_statements} statements ({small_lookups} asset lookups), 200 items = {big_statements} statements ({big_lookups} asset lookups)"
         );
         assert!(
-            total_events > 0,
-            "le compteur SQL n'a rien compté (instrumentation cassée)"
+            small_statements > 0 && big_statements > 0,
+            "la sonde SQL n'a rien compté (instrumentation cassée)"
         );
         assert_eq!(small["total"], ITEMS);
         assert_eq!(small["items"].as_array().expect("items").len(), 2);
         assert_eq!(big["total"], ITEMS);
         assert_eq!(big["items"].as_array().expect("items").len(), ITEMS);
-        assert!(
-            small_lookups <= MAX_LOOKUPS_PER_PAGE,
-            "board page2 issued {small_lookups} per-item asset lookups (borne {MAX_LOOKUPS_PER_PAGE})"
+        assert_eq!(
+            (small_lookups, big_lookups),
+            (0, 0),
+            "per-item asset lookups on the board page (legacy N+1 ~2 par item)"
         );
-        assert!(
-            big_lookups <= MAX_LOOKUPS_PER_PAGE,
-            "board page200 issued {big_lookups} per-item asset lookups (legacy N+1 ~2 par item, borne {MAX_LOOKUPS_PER_PAGE})"
+        assert_eq!(
+            big_statements, small_statements,
+            "board page200 issued {big_statements} SQL statements, page2 {small_statements} : le nombre de requêtes dépend de la taille de la page"
         );
     }
 
+    /// Posé par le test de budget quand il se relance lui-même dans un
+    /// processus à part (voir `board_list_page_of_200_stays_under_250ms_p95`).
+    const BOARD_P95_ISOLATED_ENV: &str = "LC_BOARD_P95_ISOLATED";
+    const BOARD_P95_TEST: &str =
+        "http::overlay::media_board::tests::board_list_page_of_200_stays_under_250ms_p95";
+    const BOARD_P95_REPORT: &str = "board page200 p95 =";
+
     /// Budget B-03 : p95 ≤ 250 ms sur une page de 200 items. Le test échoue
     /// dès que le budget est dépassé (assert explicite, pas un simple log).
+    ///
+    /// La mesure tourne dans un processus à part. `cargo test` lance tous les
+    /// tests dans un seul processus, où des dizaines de bases SQLite en mémoire
+    /// se disputent les verrous globaux de SQLite : la même page y prend
+    /// ~1 s au lieu de ~50 ms, alors que le calcul pur n'est pas ralenti
+    /// (mesuré : SQL ×50, CPU ×1). Le serveur réel n'a qu'une base par
+    /// processus ; c'est ce cas que le budget protège.
     #[tokio::test]
     async fn board_list_page_of_200_stays_under_250ms_p95() {
+        if std::env::var_os(BOARD_P95_ISOLATED_ENV).is_none() {
+            let exe = std::env::current_exe().expect("binaire de test");
+            let output = std::process::Command::new(exe)
+                .args(["--exact", BOARD_P95_TEST, "--nocapture", "--test-threads=1"])
+                .env(BOARD_P95_ISOLATED_ENV, "1")
+                .output()
+                .expect("lancement de la mesure isolée");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            eprintln!("{stderr}");
+            assert!(
+                output.status.success(),
+                "mesure isolée en échec ({}):
+{stdout}
+{stderr}",
+                output.status
+            );
+            // Un filtre qui ne trouve plus le test sortirait 0 sans rien mesurer.
+            assert!(
+                stderr.contains(BOARD_P95_REPORT),
+                "la mesure isolée n'a pas tourné:
+{stdout}
+{stderr}"
+            );
+            return;
+        }
+
         const ITEMS: usize = 200;
         const RUNS: usize = 20;
         const BUDGET_MS: u128 = 250;
@@ -4022,7 +4136,7 @@ mod tests {
         // nearest-rank, même convention que `xtask/src/loadtest.rs:percentile`.
         let rank = (samples.len() * 95).div_ceil(100);
         let p95 = samples[rank - 1];
-        eprintln!("board page200 p95 = {p95} ms (samples: {samples:?})");
+        eprintln!("{BOARD_P95_REPORT} {p95} ms (samples: {samples:?})");
         assert!(
             p95 <= BUDGET_MS,
             "board p95 {p95} ms > {BUDGET_MS} ms (samples: {samples:?})"

@@ -454,6 +454,14 @@ async fn wait_for_cover(db: &lc_db::Db, asset_id: &str) {
     panic!("aucune image pour le média {asset_id}");
 }
 
+/// Waits for `count` updates of the board, and no more: an image is saved
+/// before its card is announced.
+async fn wait_for_updates(hub: &upload::RecordingHub, count: usize) {
+    let updated = || hub.updated_count(&upload::guild());
+    upload::wait_until("the board was not updated", || updated() >= count).await;
+    assert_eq!(updated(), count);
+}
+
 #[tokio::test]
 #[ignore = "nécessite ffmpeg/ffprobe installés"]
 async fn a_video_is_edited_as_a_copy_then_replaced_with_real_ffmpeg() {
@@ -619,7 +627,7 @@ async fn a_video_is_edited_as_a_copy_then_replaced_with_real_ffmpeg() {
     // jour : deux vidéos, deux mises à jour — aucune pour le son ni le GIF.
     wait_for_cover(&db, &original_asset).await;
     wait_for_cover(&db, copied["mediaAssetId"].as_str().unwrap()).await;
-    assert_eq!(hub.updated_count(&upload::guild()), 2);
+    wait_for_updates(&hub, 2).await;
 
     // --- replacing the original: twice as fast, muted.
     let (status, body) = post_edit(
@@ -642,7 +650,7 @@ async fn a_video_is_edited_as_a_copy_then_replaced_with_real_ffmpeg() {
     // Le remplacement met l'élément à jour, et la nouvelle vidéo annonce la
     // sienne quand son image arrive : deux événements de plus.
     wait_for_cover(&db, entry["mediaAssetId"].as_str().unwrap()).await;
-    assert_eq!(hub.updated_count(&upload::guild()), 4);
+    wait_for_updates(&hub, 4).await;
     assert_eq!(entry["title"], "Chat");
     assert_eq!(entry["message"], "miaou");
     assert_ne!(entry["mediaAssetId"], original_asset.as_str());

@@ -773,7 +773,65 @@ mod fragment_cut {
             .collect()
     }
 
-    fn track(id: u32, handler: [u8; 4], timescale: u32) -> Vec<u8> {
+    /// The edit list of a track.
+    #[derive(Clone, Copy, Debug, Default)]
+    struct Edits {
+        /// An empty edit first, milliseconds.
+        empty_ms: Option<u32>,
+        /// Where the media starts, milliseconds: below zero, it is not a start.
+        media_ms: i32,
+        /// Whether it is written on 64 bits.
+        wide: bool,
+    }
+
+    impl Edits {
+        /// Milliseconds that ffmpeg takes off the dates of the track.
+        fn shift_ms(self) -> i64 {
+            i64::from(self.media_ms.max(0)) - i64::from(self.empty_ms.unwrap_or(0))
+        }
+
+        /// Its `edts` box, in a track of `timescale` and a file of `file_clock`.
+        fn boxed(self, timescale: u32, file_clock: u32) -> Vec<u8> {
+            let mut edits = Vec::new();
+            if let Some(empty) = self.empty_ms {
+                edits.push((u64::from(empty * file_clock / 1_000), -1));
+            }
+            let media = i64::from(self.media_ms) * i64::from(timescale / 1_000);
+            edits.push((9_000, media));
+            let version = if self.wide { 0x0100_0000 } else { 0 };
+            let count = u32::try_from(edits.len()).expect("two edits");
+            let mut list = words(&[version, count]);
+            for (duration, time) in edits {
+                if self.wide {
+                    list.extend(duration.to_be_bytes());
+                    list.extend(time.to_be_bytes());
+                } else {
+                    let duration = u32::try_from(duration).expect("small");
+                    let time = i32::try_from(time).expect("small").cast_unsigned();
+                    list.extend(words(&[duration, time]));
+                }
+                list.extend(words(&[0x0001_0000]));
+            }
+            boxed(*b"edts", &boxed(*b"elst", &list))
+        }
+    }
+
+    fn edits() -> impl Strategy<Value = Edits> {
+        let edits = (
+            proptest::option::of(0_u32..200),
+            -300_i32..500,
+            any::<bool>(),
+        );
+        edits.prop_map(|(empty, media, wide)| Edits {
+            // Exact in a clock of 600 or 1 000 ticks per second.
+            empty_ms: empty.map(|steps| steps * 5),
+            // -1 first is an empty edit.
+            media_ms: if media == -1 { -2 } else { media },
+            wide,
+        })
+    }
+
+    fn track(id: u32, handler: [u8; 4], timescale: u32, edits: &[u8]) -> Vec<u8> {
         let media = [
             boxed(*b"mdhd", &words(&[0, 0, 0, timescale, 0, 0])),
             boxed(*b"hdlr", &[&words(&[0, 0])[..], &handler].concat()),
@@ -781,6 +839,7 @@ mod fragment_cut {
         .concat();
         let track = [
             boxed(*b"tkhd", &words(&[0, 0, 0, id, 0])),
+            edits.to_vec(),
             boxed(*b"mdia", &media),
         ]
         .concat();
@@ -788,11 +847,26 @@ mod fragment_cut {
     }
 
     fn header(sound: bool) -> Vec<u8> {
+        edited_header(sound, [Edits::default(); 2], TIMESCALE)
+    }
+
+    /// A header with the edit lists of its picture and its sound, in a file of
+    /// `file_clock` ticks per second.
+    fn edited_header(sound: bool, [picture, audio]: [Edits; 2], file_clock: u32) -> Vec<u8> {
+        let mvhd = boxed(*b"mvhd", &words(&[0, 0, 0, file_clock, 0]));
+        let picture = picture.boxed(TIMESCALE, file_clock);
+        let audio = audio.boxed(SOUND_TIMESCALE, file_clock);
+        raw_header(sound, &mvhd, &picture, &audio)
+    }
+
+    /// A header made of these `mvhd` and `edts` boxes.
+    fn raw_header(sound: bool, mvhd: &[u8], picture: &[u8], audio: &[u8]) -> Vec<u8> {
         let defaults = |id| boxed(*b"trex", &words(&[0, id, 1, 0, 0, 0]));
-        let mut tracks = track(1, *b"vide", TIMESCALE);
+        let mut tracks = mvhd.to_vec();
+        tracks.extend(track(1, *b"vide", TIMESCALE, picture));
         let mut extends = defaults(1);
         if sound {
-            tracks.extend(track(2, *b"soun", SOUND_TIMESCALE));
+            tracks.extend(track(2, *b"soun", SOUND_TIMESCALE, audio));
             extends.extend(defaults(2));
         }
         tracks.extend(boxed(*b"mvex", &extends));
@@ -842,7 +916,26 @@ mod fragment_cut {
 
     /// A file made of `fragments`, with the offset and the date of each.
     fn file(fragments: &[Fragment], sound: bool) -> (Vec<u8>, Vec<(u64, u32, Fragment)>) {
-        let mut bytes = header(sound);
+        edited_file(fragments, sound, [Edits::default(); 2], TIMESCALE)
+    }
+
+    /// [`file`] with these edit lists, in a file of `file_clock` ticks per
+    /// second.
+    fn edited_file(
+        fragments: &[Fragment],
+        sound: bool,
+        edits: [Edits; 2],
+        file_clock: u32,
+    ) -> (Vec<u8>, Vec<(u64, u32, Fragment)>) {
+        with_fragments(edited_header(sound, edits, file_clock), fragments, sound)
+    }
+
+    /// `head` followed by `fragments`, with the offset and the date of each.
+    fn with_fragments(
+        mut bytes: Vec<u8>,
+        fragments: &[Fragment],
+        sound: bool,
+    ) -> (Vec<u8>, Vec<(u64, u32, Fragment)>) {
         let mut time = 1_000;
         let mut index = Vec::new();
         for fragment in fragments {
@@ -854,6 +947,7 @@ mod fragment_cut {
             let run = [0x0100_0804, 1, flags, shown_after];
             let mut trafs = traf(1, decoded, fragment.wide, &run);
             if sound && fragment.sound {
+                // Its sound starts at the whole second.
                 let sound_time = time / TIMESCALE * SOUND_TIMESCALE;
                 trafs.extend(traf(2, sound_time, fragment.wide, &[0, 1]));
             }
@@ -885,24 +979,33 @@ mod fragment_cut {
             sound in any::<bool>(),
             target_cs in 0_u64..6_000,
             late_ms in 0_u32..1_000,
+            edits in [edits(), edits()],
+            file_clock in prop::sample::select(vec![600_u32, 1_000]),
         ) {
-            let (bytes, index) = file(&fragments, sound);
-            let start = index.first().map_or(0, |(_, time, _)| *time - late_ms);
-            let target = start + u32::try_from(target_cs * 10).expect("small");
-            let before: Vec<_> = index.iter().take_while(|(_, time, _)| *time <= target).collect();
+            let (bytes, index) = edited_file(&fragments, sound, edits, file_clock);
+            // Dates as ffmpeg reads them, moved by the edit list of each track.
+            let [picture, audio] = edits;
+            let shown = |time: u32| i64::from(time) - picture.shift_ms();
+            let heard = |time: u32| i64::from(time / 1_000 * 1_000) - audio.shift_ms();
+            // The file starts `late_ms` before its first picture.
+            let start = index.first().map_or(0, |(_, time, _)| shown(*time) - i64::from(late_ms));
+            let target = start + i64::try_from(target_cs * 10).expect("small");
+            let reached = |(_, time, fragment): &&(u64, u32, Fragment)| {
+                shown(*time) <= target && !(sound && fragment.sound && heard(*time) > target)
+            };
+            let before: Vec<_> = index.iter().take_while(reached).collect();
             let entry = before.iter().rev().find(|(_, _, fragment)| {
                 fragment.keyframe && (fragment.sound || !sound)
             });
             let expected = entry.map_or(CutState::Unusable, |(offset, _, _)| {
                 CutState::Found(FragmentCut {
-                    header_len: header(sound).len() as u64,
+                    header_len: edited_header(sound, edits, file_clock).len() as u64,
                     offset: *offset,
-                    start_us: i64::from(start) * 1_000,
+                    start_us: start * 1_000,
                 })
             });
-            let late_us = i64::from(late_ms) * 1_000;
             let search = |finished| {
-                CutSearch::new(target_cs, late_us).advance(
+                CutSearch::new(target_cs, start * 1_000).advance(
                     &mut Cursor::new(&bytes),
                     bytes.len() as u64,
                     finished,
@@ -911,6 +1014,45 @@ mod fragment_cut {
             prop_assert_eq!(search(true), expected);
             let passed = before.len() < index.len();
             prop_assert_eq!(search(false), if passed { expected } else { CutState::Waiting });
+        }
+
+        /// Edit lists of any length and any value, in a file of any clock: a list
+        /// with an edit that lasts less than zero is refused by ffmpeg.
+        #[test]
+        fn any_edit_list_is_searched_without_a_panic(
+            wide in any::<bool>(),
+            edits in proptest::collection::vec(
+                (any::<u64>(), prop_oneof![Just(-1_i64), any::<i64>()]),
+                0..4,
+            ),
+            file_clock in any::<u32>(),
+            fragments in fragments(),
+            target_cs in any::<u64>(),
+            finished in any::<bool>(),
+        ) {
+            let version = if wide { 0x0100_0000 } else { 0 };
+            let count = u32::try_from(edits.len()).expect("few edits");
+            let mut list = words(&[version, count]);
+            for (duration, time) in &edits {
+                let (duration, time) = (duration.to_be_bytes(), time.to_be_bytes());
+                // The last 32 bits of each, in a list of version 0.
+                let from = if wide { 0 } else { 4 };
+                list.extend([&duration[from..], &time[from..], &words(&[0x0001_0000])].concat());
+            }
+            let picture = boxed(*b"edts", &boxed(*b"elst", &list));
+            let mvhd = boxed(*b"mvhd", &words(&[0, 0, 0, file_clock, 0]));
+            let (bytes, _) = with_fragments(raw_header(false, &mvhd, &picture, &[]), &fragments, false);
+            let state = CutSearch::new(target_cs, 0).advance(
+                &mut Cursor::new(&bytes),
+                bytes.len() as u64,
+                finished,
+            );
+            if let CutState::Found(cut) = state {
+                prop_assert!(cut.header_len <= cut.offset && cut.offset < bytes.len() as u64);
+            }
+            if wide && edits.iter().any(|(duration, _)| duration.leading_zeros() == 0) {
+                prop_assert_eq!(state, CutState::Unusable);
+            }
         }
 
         /// The answer does not depend on how the file arrived, even a damaged one.
@@ -938,7 +1080,7 @@ mod fragment_cut {
         #[test]
         fn any_bytes_are_searched_without_a_panic(
             bytes in proptest::collection::vec(any::<u8>(), 0..64),
-            place in 0_usize..8,
+            place in 0_usize..10,
             target_cs in any::<u64>(),
             received in any::<u64>(),
             finished in any::<bool>(),
@@ -956,6 +1098,22 @@ mod fragment_cut {
                 6 => {
                     let traf = [boxed(*b"tfhd", &words(&[0x0002_0000, 1])), boxed(*b"tfdt", &bytes)];
                     [header(true), boxed(*b"moof", &boxed(*b"traf", &traf.concat()))].concat()
+                }
+                // In an edit list, or in the clock of the file.
+                8 | 9 => {
+                    let edits = Edits { empty_ms: Some(500), media_ms: 40, wide: true };
+                    let (mvhd, picture) = if place == 8 {
+                        let list = boxed(*b"edts", &boxed(*b"elst", &bytes));
+                        (boxed(*b"mvhd", &words(&[0, 0, 0, 600, 0])), list)
+                    } else {
+                        (boxed(*b"mvhd", &bytes), edits.boxed(TIMESCALE, 600))
+                    };
+                    let head = raw_header(true, &mvhd, &picture, &edits.boxed(SOUND_TIMESCALE, 600));
+                    let fragment = [
+                        traf(1, 5_000, true, &[0x0100_0804, 1, 0, 40]),
+                        traf(2, 240_000, false, &[0, 1]),
+                    ];
+                    [head, boxed(*b"moof", &fragment.concat())].concat()
                 }
                 _ => {
                     let traf = [

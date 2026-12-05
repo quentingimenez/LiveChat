@@ -51,9 +51,6 @@ const CUT_POLL: Duration = Duration::from_millis(100);
 /// Furthest from zero that a sound in its own file starts, next to a source that
 /// is entered, microseconds.
 const MAX_AUDIO_START_US: u64 = 30_000;
-/// Longest delay between the first picture and the start of a source whose output
-/// is entered, microseconds.
-const MAX_LATE_US: u64 = 100_000;
 /// Sequence of normalized output files, unique for the life of the process.
 static NORMALIZED_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -918,18 +915,14 @@ impl NormalizingSource {
     /// output follows the download, so it is waited for. An encoded one is
     /// slower than that decoding: it is only entered where it already is.
     async fn enter_output(&self, start_cs: u64) -> Option<(Arc<Generation>, FragmentCut)> {
-        // The dates of a window are its own.
+        // The dates of a window start at zero, not at its position.
         if !self.first_generation {
             return None;
         }
-        // An output starts its sound and its picture together, whatever the
-        // source does.
-        let (_, late_us) = source_dates(&self.shared.probed)?;
-        if late_us.unsigned_abs() > MAX_LATE_US {
-            return None;
-        }
         let entered = Arc::clone(&self.generation);
-        let mut search = CutSearch::new(start_cs, late_us);
+        // The first output keeps the dates of its source, from zero: they are
+        // its positions.
+        let mut search = CutSearch::new(start_cs, 0);
         while !is_whole(&self.shared.acquired.main) && entered.output.failure().is_none() {
             match advance(&mut search, &entered.output).await {
                 CutState::Found(cut) => return Some((entered, cut)),
@@ -1093,17 +1086,15 @@ fn feed(file: &GrowingFile) -> InputFeed {
 /// Input feed of a growing source for a window at `start_cs`.
 ///
 /// ffmpeg would decode a piped source from its start: an MP4 is entered at the
-/// position instead, once it was downloaded up to there.
+/// position instead, once it was downloaded up to there. Positions count from
+/// the start of the source, as when ffmpeg reads it whole.
 async fn enter_source(shared: &Shared, start_cs: u64) -> Option<InputFeed> {
     let source = &shared.acquired.main;
-    let (start_us, late_us) = source_dates(&shared.probed)?;
-    let mut search = CutSearch::new(start_cs, late_us);
+    let mut search = CutSearch::new(start_cs, micros(shared.probed.start_sec?));
     while !source.is_finished() {
         match advance(&mut search, source).await {
             CutState::Found(cut) => {
                 let file = source.clone();
-                // The header may move the dates.
-                let cut = FragmentCut { start_us, ..cut };
                 let usable = audio_starts_with_the_source(shared).await;
                 return usable.then_some(InputFeed::Cut { file, cut });
             }
@@ -1117,18 +1108,6 @@ async fn enter_source(shared: &Shared, start_cs: u64) -> Option<InputFeed> {
         }
     }
     None
-}
-
-/// When a source starts, and how long after its first picture comes,
-/// microseconds.
-fn source_dates(probed: &ProbeInfo) -> Option<(i64, i64)> {
-    let start = micros(probed.start_sec?);
-    let late = if probed.has_video {
-        micros(probed.video_start_sec?).saturating_sub(start)
-    } else {
-        0
-    };
-    Some((start, late))
 }
 
 /// Whether a sound in its own file starts at zero: it keeps its dates next to a

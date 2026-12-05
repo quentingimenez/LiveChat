@@ -34,8 +34,6 @@ pub struct ProbeInfo {
     pub pixel_format: Option<String>,
     /// Date of the first sample of the file, in seconds: it may be negative.
     pub start_sec: Option<f64>,
-    /// Date of the first picture of the first video stream, in seconds.
-    pub video_start_sec: Option<f64>,
     /// `true` si au moins un flux vidéo (ou image) existe.
     pub has_video: bool,
     /// `true` si au moins un flux audio existe.
@@ -111,7 +109,6 @@ struct RawStream {
     width: Option<u32>,
     height: Option<u32>,
     pix_fmt: Option<String>,
-    start_time: Option<String>,
     duration: Option<String>,
     #[serde(default)]
     disposition: RawDisposition,
@@ -146,7 +143,7 @@ pub fn probe_args(path: &Path) -> Vec<String> {
         "-v".to_string(),
         "error".to_string(),
         "-show_entries".to_string(),
-        "stream=codec_type,codec_name,width,height,pix_fmt,start_time,duration:stream_disposition=attached_pic:format=start_time,duration,format_name"
+        "stream=codec_type,codec_name,width,height,pix_fmt,duration:stream_disposition=attached_pic:format=start_time,duration,format_name"
             .to_string(),
         "-of".to_string(),
         "json".to_string(),
@@ -209,7 +206,6 @@ pub fn parse_probe_json(json: &str) -> MediaResult<ProbeInfo> {
         info.width = stream.width.filter(|width| *width > 0);
         info.height = stream.height.filter(|height| *height > 0);
         info.pixel_format = stream.pix_fmt.clone();
-        info.video_start_sec = stream.start_time.as_deref().and_then(parse_date);
         if info.duration_sec.is_none() {
             info.duration_sec = stream.duration.as_deref().and_then(parse_seconds);
         }
@@ -285,37 +281,25 @@ mod tests {
     }
 
     #[test]
-    fn reads_when_the_file_and_its_pictures_start() {
-        let dates = |file: &str, video: &str| {
+    fn reads_when_the_file_starts() {
+        let start = |file: &str| {
             let info = parse_probe_json(&format!(
                 r#"{{"streams": [
                     {{"codec_type": "audio", "start_time": "7.0"}},
-                    {{"codec_type": "video", "start_time": "8.0",
-                      "disposition": {{"attached_pic": 1}}}},
-                    {{"codec_type": "video"{video}}}
+                    {{"codec_type": "video", "start_time": "8.0"}}
                 ], "format": {{{file}}}}}"#
             ))
             .unwrap();
-            (info.start_sec, info.video_start_sec)
+            info.start_sec
         };
-        assert_eq!(
-            dates(
-                r#""start_time": "-0.021333""#,
-                r#", "start_time": "0.080000""#
-            ),
-            (Some(-0.021_333), Some(0.08))
-        );
-        let zero = (
-            r#""start_time": "0.000000""#,
-            r#", "start_time": "0.000000""#,
-        );
-        assert_eq!(dates(zero.0, zero.1), (Some(0.0), Some(0.0)));
-        let unknown = (r#""start_time": "N/A""#, r#", "start_time": "inf""#);
-        assert_eq!(dates(unknown.0, unknown.1), (None, None));
-        assert_eq!(dates("", ""), (None, None));
+        assert_eq!(start(r#""start_time": "-0.021333""#), Some(-0.021_333));
+        assert_eq!(start(r#""start_time": "0.000000""#), Some(0.0));
+        assert_eq!(start(r#""start_time": "N/A""#), None);
+        assert_eq!(start(r#""start_time": "inf""#), None);
+        assert_eq!(start(""), None);
         let args = probe_args(Path::new("a.mp4"));
         let entries = args.iter().find(|arg| arg.starts_with("stream=")).unwrap();
-        assert_eq!(entries.matches("start_time").count(), 2, "{entries}");
+        assert_eq!(entries.matches("start_time").count(), 1, "{entries}");
     }
 
     // Ce que protège ce test : la durée exacte garde les centièmes de

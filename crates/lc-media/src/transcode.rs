@@ -1472,7 +1472,6 @@ mod tests {
             has_audio: true,
             cover: None,
             start_sec: None,
-            video_start_sec: None,
         }
     }
 

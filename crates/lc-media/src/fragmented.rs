@@ -242,7 +242,7 @@ pub fn build_fragmented_args(job: &FragmentedJob) -> Vec<String> {
         .to_vec();
     let seek = (job.start_cs > 0).then(|| format!("{:.2}", job.start_cs as f64 / 100.0));
     // The seek of a cut input counts from the start of its file, which is not
-    // fed: the dates are kept, moved so that the first picture is at zero.
+    // fed: the dates are kept, moved so that this start is at zero.
     let cut = job.inputs.piped().and_then(|(_, cut)| cut);
     if cut.is_some() {
         args.push("-copyts".to_string());
@@ -343,7 +343,9 @@ pub fn build_fragmented_args(job: &FragmentedJob) -> Vec<String> {
             &[
                 "-movflags",
                 // A window can only enter a fragment that starts with a keyframe.
-                "frag_keyframe+empty_moov+default_base_moof",
+                // The header waits for the first fragment, to tell when each
+                // track starts: a picture or a sound that starts late stays late.
+                "frag_keyframe+empty_moov+delay_moov+default_base_moof",
                 "-frag_duration",
                 "500000",
                 "-f",
@@ -660,6 +662,7 @@ async fn read_log_tail<R: tokio::io::AsyncBufRead + Unpin>(mut log: R) -> String
 mod tests {
     use super::*;
     use crate::fragment_cut::{CutSearch, CutState};
+    use crate::sync_check;
 
     fn gain() -> AudioLevel {
         AudioLevel::Gain {
@@ -926,17 +929,36 @@ mod tests {
         assert!(window(&args, &["-c:v", NVENC_ENCODER, "-preset", "p1"]));
     }
 
-    /// Only a fragment that starts with a keyframe can be entered.
+    /// Only a fragment that starts with a keyframe can be entered, and only one
+    /// that finds its data from itself.
     #[test]
     fn every_keyframe_starts_a_fragment() {
         let args = build_fragmented_args(&file_job(0));
-        assert!(
-            window(
-                &args,
-                &["-movflags", "frag_keyframe+empty_moov+default_base_moof"]
-            ),
-            "{args:?}"
-        );
+        let flags = &args[position(&args, "-movflags") + 1];
+        for needed in ["frag_keyframe", "default_base_moof"] {
+            assert!(
+                flags.split('+').any(|flag| flag == needed),
+                "{needed}: {args:?}"
+            );
+        }
+    }
+
+    /// The header comes before any fragment, but only once the first one is
+    /// known: it tells when each track starts, so that a picture or a sound that
+    /// starts late stays late. Without it, ffmpeg moves the first sample of each
+    /// track to zero.
+    #[test]
+    fn the_header_waits_to_tell_when_each_track_starts() {
+        for job in [file_job(0), file_job(1_234)] {
+            let args = build_fragmented_args(&job);
+            let flags = &args[position(&args, "-movflags") + 1];
+            for needed in ["empty_moov", "delay_moov"] {
+                assert!(
+                    flags.split('+').any(|flag| flag == needed),
+                    "{needed}: {args:?}"
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -1048,7 +1070,6 @@ mod tests {
             has_audio: true,
             cover: None,
             start_sec: None,
-            video_start_sec: None,
         };
         assert_eq!(
             plan_video_treatment(&probed, &config, false),
@@ -1462,19 +1483,31 @@ mod tests {
         clicks
     }
 
-    fn entry(path: &std::path::Path, received: usize) -> CutState {
+    /// Searches 17.43 s from `start_us`, where the file starts.
+    fn entry(path: &std::path::Path, received: usize, start_us: i64) -> CutState {
         let mut file = std::fs::File::open(path).expect("open");
-        CutSearch::new(1_743, 0).advance(&mut file, received as u64, false)
+        CutSearch::new(1_743, start_us).advance(&mut file, received as u64, false)
     }
 
-    /// A video with a keyframe every 4.5 s and a click at each whole second.
-    async fn make_clicks(config: &MediaConfig, path: &std::path::Path) {
+    /// A video with a keyframe every 4.5 s and a click at each whole second, 40 s
+    /// long. Its picture starts `picture_late` seconds after its sound.
+    async fn make_clicks(config: &MediaConfig, path: &std::path::Path, picture_late: f64) {
         let click = "aevalsrc=if(lt(mod(t\\,1)\\,0.02)\\,sin(2*PI*1000*t)\\,0):s=48000:d=40";
-        let args = [
+        let mut picture = "testsrc2=size=320x180:rate=30:duration=40".to_string();
+        let mut args = vec![];
+        if picture_late > 0.0 {
+            picture = format!(
+                "testsrc2=size=320x180:rate=30:duration={},setpts=PTS+{picture_late}/TB",
+                40.0 - picture_late
+            );
+            // Keeps the late start of the picture.
+            args.push("-copyts");
+        }
+        args.extend([
             "-f",
             "lavfi",
             "-i",
-            "testsrc2=size=320x180:rate=30:duration=40",
+            &picture,
             "-f",
             "lavfi",
             "-i",
@@ -1498,15 +1531,17 @@ mod tests {
             "-movflags",
             "+faststart",
             path.to_str().expect("utf-8 path"),
-        ];
+        ]);
         ffmpeg(config, &args).await;
     }
 
-    /// Opens the window at 17.43 s of `bytes` while a third of them still
-    /// arrives, and checks its pictures and its sound against the whole `source`.
+    /// Opens the window at 17.43 s of `bytes`, a file that starts at `start_us`,
+    /// while a third of them still arrives, and checks its pictures and its
+    /// sound against the whole `source`.
     async fn check_window(
         config: &MediaConfig,
         bytes: &[u8],
+        start_us: i64,
         inputs: impl FnOnce(GrowingFile, CutState) -> OutputInputs,
         source: &std::path::Path,
     ) {
@@ -1515,7 +1550,7 @@ mod tests {
         let (mut writer, growing) =
             crate::growing::growing_file(dir.path().join("growing.mp4")).expect("growing");
         writer.append(&bytes[..received]).await.expect("append");
-        let state = entry(growing.path(), received);
+        let state = entry(growing.path(), received, start_us);
         let (window_writer, window) =
             crate::growing::growing_file(dir.path().join("window.mp4")).expect("window");
         let job = FragmentedJob {
@@ -1574,32 +1609,68 @@ mod tests {
     }
 
     /// A growing output is entered at the keyframe before the position, and the
-    /// window starts exactly there, with its sound still in time.
+    /// window starts exactly there, with its sound still in time. The dates of
+    /// the output are its positions, even when the picture of its source starts
+    /// late.
     #[tokio::test]
     #[ignore = "nécessite ffmpeg/ffprobe installés"]
     async fn a_fragmented_output_is_entered_while_it_grows() {
         let config = MediaConfig::default();
         let dir = tempfile::tempdir().expect("tempdir");
-        let source = dir.path().join("source.mp4");
-        make_clicks(&config, &source).await;
-        let (out_writer, whole) =
-            crate::growing::growing_file(dir.path().join("whole.mp4")).expect("output");
-        let first = FragmentedJob {
-            inputs: OutputInputs::Single {
-                from: InputFeed::File(source.clone()),
-            },
-            start_cs: 0,
-            video: VideoTreatment::Copy,
-            level: AudioLevel::Keep,
-        };
-        let _first = FragmentedOutput::spawn(&config, first, out_writer).expect("spawn");
-        whole.wait_finished().await.expect("first output");
-        let bytes = std::fs::read(whole.path()).expect("read output");
-        let inputs = |output, state| match state {
-            CutState::Found(cut) => OutputInputs::Normalized { output, cut },
-            other => panic!("{other:?}"),
-        };
-        check_window(&config, &bytes, inputs, &source).await;
+        for picture_late in [0.0, 0.5] {
+            let source = dir.path().join(format!("source-{picture_late}.mp4"));
+            make_clicks(&config, &source, picture_late).await;
+            let whole = dir.path().join(format!("whole-{picture_late}.mp4"));
+            let (out_writer, whole) = crate::growing::growing_file(whole).expect("output");
+            let first = FragmentedJob {
+                inputs: OutputInputs::Single {
+                    from: InputFeed::File(source.clone()),
+                },
+                start_cs: 0,
+                video: VideoTreatment::Copy,
+                level: AudioLevel::Keep,
+            };
+            let _first = FragmentedOutput::spawn(&config, first, out_writer).expect("spawn");
+            whole.wait_finished().await.expect("first output");
+            let bytes = std::fs::read(whole.path()).expect("read output");
+            let inputs = |output, state| match state {
+                CutState::Found(cut) => OutputInputs::Normalized { output, cut },
+                other => panic!("{other:?}"),
+            };
+            println!("picture {picture_late} s late");
+            // The dates of an output are its positions.
+            check_window(&config, &bytes, 0, inputs, &source).await;
+        }
+    }
+
+    /// A browser shows each picture at its date and plays the sound from its
+    /// first date on: a picture or a sound that starts late stays late.
+    #[tokio::test]
+    #[ignore = "nécessite ffmpeg/ffprobe installés"]
+    async fn an_output_keeps_its_sound_in_time_with_its_picture() {
+        let config = MediaConfig::default();
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (picture_late, sound_late) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)] {
+            let name = |kind: &str| {
+                dir.path()
+                    .join(format!("{picture_late}-{sound_late}-{kind}"))
+            };
+            let source = name("source.mp4");
+            sync_check::make_signal_source(&config, &source, picture_late, sound_late).await;
+            let lag = sync_check::picture_lag(&config, &source).await;
+            assert!(lag.abs() <= 0.005, "the source is in time: {lag} s");
+            let treatments = [VideoTreatment::Copy, sync_check::software_encode()];
+            for (index, video) in treatments.into_iter().enumerate() {
+                let output = name(&format!("output-{index}.mp4"));
+                sync_check::write_output(&config, &source, &output, video.clone()).await;
+                let lag = sync_check::picture_lag(&config, &output).await;
+                let late = format!("picture {picture_late} s and sound {sound_late} s late");
+                assert!(
+                    lag.abs() <= 0.02,
+                    "{late}, {video:?}: the picture comes {lag} s after the sound"
+                );
+            }
+        }
     }
 
     /// The same inside a source, plain or fragmented as YouTube's, with its
@@ -1610,7 +1681,7 @@ mod tests {
         let config = MediaConfig::default();
         let dir = tempfile::tempdir().expect("tempdir");
         let both = dir.path().join("both.mp4");
-        make_clicks(&config, &both).await;
+        make_clicks(&config, &both, 0.0).await;
         let path = |name: &str| dir.path().join(name);
         let copy = |streams: &'static str, movflags: &'static str, name: &'static str| {
             let (config, from, to) = (&config, both.clone(), path(name));
@@ -1630,17 +1701,30 @@ mod tests {
                 ffmpeg(config, &args).await;
             }
         };
+        // ffmpeg's own DASH muxer keeps the edit lists of the tracks. Without
+        // them, the picture of dash.mp4 starts two frames late, and so does the
+        // file.
         let fragmented = "dash+frag_keyframe+empty_moov+default_base_moof+global_sidx";
+        let edited = "dash+frag_keyframe+empty_moov+delay_moov+default_base_moof+global_sidx";
         copy("0:a", "+faststart", "audio.m4a").await;
         copy("0:v", "+faststart", "plain.mp4").await;
         copy("0:v", fragmented, "dash.mp4").await;
-        copy("0", fragmented, "both-dash.mp4").await;
+        copy("0", edited, "both-dash.mp4").await;
         for (name, apart) in [
             ("both.mp4", false),
             ("plain.mp4", true),
             ("both-dash.mp4", false),
             ("dash.mp4", true),
         ] {
+            // As the server, the position counts from the start of the file.
+            let limit = Duration::from_secs(30);
+            let probed = crate::probe::probe(&config.tools.ffprobe, &path(name), limit)
+                .await
+                .expect("probe source");
+            let start = probed.start_sec.expect("start of the file");
+            let late = name == "dash.mp4";
+            assert_eq!(start > 0.05, late, "{name} starts at {start} s");
+            let start_us = (start * 1_000_000.0).round() as i64;
             let audio = path("audio.m4a");
             let bytes = std::fs::read(path(name)).expect("source");
             let inputs = |file, state| {
@@ -1656,7 +1740,7 @@ mod tests {
                 }
             };
             println!("{name}");
-            check_window(&config, &bytes, inputs, &both).await;
+            check_window(&config, &bytes, start_us, inputs, &both).await;
         }
     }
 
@@ -1909,7 +1993,6 @@ mod tests {
             has_audio: true,
             cover: None,
             start_sec: None,
-            video_start_sec: None,
         }
     }
 

@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- docs/brand/logo/livechat-app-icon-light.svg, placed in the safe zone of an adaptive icon. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <group
+        android:scaleX="0.21875"
+        android:scaleY="0.21875"
+        android:translateX="26"
+        android:translateY="26">
+        <path
+            android:pathData="M36,108V64H80M36,180V224H80M152,224H196V180"
+            android:strokeColor="#171B25"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round"
+            android:strokeWidth="18" />
+        <path
+            android:fillColor="#F2B544"
+            android:pathData="M152,16h60a28,28 0,0 1,28 28v40a28,28 0,0 1,-28 28h-60a28,28 0,0 1,-28 -28v-40a28,28 0,0 1,28 -28z" />
+        <path
+            android:fillColor="#F2B544"
+            android:pathData="M152,100L118,148L190,108Z"
+            android:strokeColor="#F2B544"
+            android:strokeLineJoin="round"
+            android:strokeWidth="6" />
+        <path
+            android:fillColor="#2A1D02"
+            android:pathData="M170,46L200,64L170,82Z"
+            android:strokeColor="#2A1D02"
+            android:strokeLineJoin="round"
+            android:strokeWidth="7" />
+    </group>
+</vector>

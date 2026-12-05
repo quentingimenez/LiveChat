@@ -70,7 +70,7 @@ Conventions appliquées dans tout le module :
 | `http/overlay/media_upload_stream.rs` | lecture d'un upload avant sa fin : règle de départ, flux, vraie clé à la complétion | `spawn_upload_play`, `ingest_upload`, `settle_sent_play` |
 | `http/overlay/media_ingestion.rs` | tâche `tokio::spawn` : pipeline, item, registre, WS | `spawn_ingestion`, `run_ingestion` |
 | `http/overlay/say.rs` | `POST /overlay/say` : synthèse vocale depuis le board (équivalent de `/dire` et `/cdire`) | `say`, `parse_request` ; tests `say_tests.rs` (Piper remplacé par `fixtures/fake-piper.*`) |
-| `http/overlay/ingest_code.rs` | codes d'appairage de l'extension et jeton du raccourci iOS | `create_ingest_code`, `create_ingest_client`, `ingest_client_kind` |
+| `http/overlay/ingest_code.rs` | codes d'appairage de l'extension et de l'app Android, jeton du raccourci iOS | `create_ingest_code`, `create_ingest_client`, `ingest_client_kind` |
 | `http/overlay/personal_devices.rs` | appareils personnels de « Mon profil » : liste et révocation | `list_personal_devices`, `revoke_personal_overlay`, `revoke_personal_ingest` ; tests `personal_devices_tests.rs` |
 | `http/overlay/tests.rs` | 15 tests in-process + 1 test unitaire | liste §11 |
 

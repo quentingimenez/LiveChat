@@ -1,6 +1,6 @@
 // Pure wording helpers of the personal device list in « Mon profil ».
-// The server returns overlays, browser extensions and iOS ingest clients in
-// one list; these helpers keep the labels testable outside the DOM.
+// The server returns overlays, browser extensions, iOS shortcuts and Android
+// phones in one list; these helpers keep the labels testable outside the DOM.
 
 import { lastSeenLabel, platformLabel, presenceLabel } from './device-helpers.js';
 
@@ -8,6 +8,7 @@ export const PERSONAL_DEVICE_KIND_LABELS = {
   overlay: 'PC',
   extension: 'Extension',
   ios: 'Raccourci iOS',
+  android: 'Android',
 };
 
 export function personalDeviceKindLabel(kind) {

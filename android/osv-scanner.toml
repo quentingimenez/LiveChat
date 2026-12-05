@@ -1,0 +1,2 @@
+# OSV-Scanner configuration for the Android app (job `android (audit)`).
+# Every ignored advisory needs its reason and is reviewed when a version is raised.

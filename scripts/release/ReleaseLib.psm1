@@ -1,20 +1,20 @@
 # Release tooling for LiveChat: version model of each released component
-# (server, overlay, extension), consistency check, bump, change listing and
+# (server, overlay, extension, android), consistency check, bump, change listing and
 # Unraid deployment. Compatible with Windows PowerShell 5.1 and pwsh 7.
 
 Set-StrictMode -Version 2.0
 
 $script:Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-$script:TagPrefixes = @{ server = 'server-v'; overlay = 'overlay-v'; extension = 'extension-v' }
+$script:TagPrefixes = @{ server = 'server-v'; overlay = 'overlay-v'; extension = 'extension-v'; android = 'android-v' }
 
 function Get-ReleaseComponents {
-    return @('server', 'overlay', 'extension')
+    return @('server', 'overlay', 'extension', 'android')
 }
 
 function Assert-Component {
     param([string]$Component)
     if (-not $script:TagPrefixes.ContainsKey($Component)) {
-        throw "unknown component '$Component' (expected server, overlay or extension)"
+        throw "unknown component '$Component' (expected server, overlay, extension or android)"
     }
 }
 
@@ -180,6 +180,13 @@ function Get-ComponentFiles {
                 }
             )
         }
+        'android' {
+            # Gradle reads the version name from this file and derives the
+            # version code from it (android/app/build.gradle.kts).
+            return @(
+                @{ File = 'android/version.json'; Locate = { param($t) Find-JsonTopVersion $t 'android/version.json' } }
+            )
+        }
     }
 }
 
@@ -305,6 +312,7 @@ $script:ChangePaths = @{
     server    = @('crates/', 'apps/lc-server/', 'apps/lc-admin-web/', 'xtask/', 'deploy/', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml')
     overlay   = @('apps/lc-overlay/', 'crates/lc-protocol/', 'crates/lc-domain/')
     extension = @('extension/')
+    android   = @('android/')
 }
 $script:SharedCratePaths = @('crates/lc-protocol/', 'crates/lc-domain/')
 

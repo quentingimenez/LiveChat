@@ -1,6 +1,7 @@
 // "Mon profil" dialog of a guild: display name, Discord account, personal
-// devices (overlays, browser extension, iOS) and leaving the guild.
+// devices (overlays, browser extension, iOS, Android) and leaving the guild.
 
+import { ANDROID_APK_URL, androidPairingLink } from '../core/android-pairing.js';
 import { api, run } from '../core/api.js';
 import { resizeAvatar } from '../core/avatar.js';
 import { avatarNode, h, icon } from '../core/dom.js';
@@ -18,6 +19,7 @@ import {
   personalDeviceSummary,
 } from '../core/personal-devices.js';
 import { syncProfileFromDiscord } from '../core/profile-sync.js';
+import { encodeQr, qrSvgPath, qrViewSize } from '../core/qr.js';
 import { can, describeError, guildLabel, ROLE_LABELS, state } from '../core/state.js';
 import { selectTab, tabIndexForKey } from '../core/tabs.js';
 import { notify } from '../core/toast.js';
@@ -35,6 +37,32 @@ export function confirmLeaveGuild(guild) {
     }
     applyGuilds(result.guilds);
   });
+}
+
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+// A QR code as an SVG node. Always dark on white, whatever the theme: that is
+// what a phone camera reads best.
+function qrNode(text, label) {
+  const qr = encodeQr(text);
+  if (!qr) {
+    return h('p', { class: 'error-text' }, 'Ce lien est trop long pour un QR code.');
+  }
+  const size = qrViewSize(qr);
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('viewBox', `0 0 ${size} ${size}`);
+  svg.setAttribute('role', 'img');
+  svg.setAttribute('aria-label', label);
+  svg.setAttribute('shape-rendering', 'crispEdges');
+  const background = document.createElementNS(SVG_NS, 'rect');
+  background.setAttribute('width', String(size));
+  background.setAttribute('height', String(size));
+  background.setAttribute('fill', '#fff');
+  const modules = document.createElementNS(SVG_NS, 'path');
+  modules.setAttribute('d', qrSvgPath(qr));
+  modules.setAttribute('fill', '#000');
+  svg.append(background, modules);
+  return svg;
 }
 
 let profileDialogCount = 0;
@@ -251,6 +279,98 @@ export function openGuildDialog(guild) {
       iosPanel.hidden = false;
       copyText(iosTokenText, 'Jeton iOS copié.');
       loadPersonalDevices();
+    };
+    // --- Android app ---
+    // The app pairs like the extension, with a one-time code; the board shows
+    // it as a QR code so that nothing has to be typed on the phone.
+    let androidUrlText = '';
+    let androidCodeText = '';
+    const androidUrl = h('span', { class: 'profile-value' });
+    const androidCode = h('span', { class: 'profile-code' });
+    const androidPairQr = h('div', { class: 'profile-qr-code' });
+    const androidRefused = h(
+      'p',
+      { class: 'error-text', hidden: true },
+      'L’app Android n’accepte qu’un serveur en https:// : celui-ci ne peut pas être appairé à un téléphone.',
+    );
+    const androidSteps = h(
+      'div',
+      { class: 'profile-qr-steps' },
+      h(
+        'div',
+        { class: 'profile-qr' },
+        h('div', { class: 'profile-qr-code' }, qrNode(ANDROID_APK_URL, 'QR code d’installation de l’app Android')),
+        h('p', { class: 'profile-qr-title' }, '1. Installer l’app'),
+        h(
+          'button',
+          {
+            class: 'btn is-quiet profile-small',
+            type: 'button',
+            onClick: () => copyText(ANDROID_APK_URL, 'Lien de l’app Android copié.'),
+          },
+          icon('copy'),
+          'Copier le lien',
+        ),
+      ),
+      h(
+        'div',
+        { class: 'profile-qr' },
+        androidPairQr,
+        h('p', { class: 'profile-qr-title' }, '2. Appairer'),
+        h('span', { class: 'profile-code-expiry' }, 'Expire dans 10 min'),
+      ),
+    );
+    const androidManual = h(
+      'div',
+      { class: 'profile-qr-manual' },
+      h(
+        'div',
+        { class: 'profile-field' },
+        h('span', { class: 'profile-field-label' }, 'Adresse du serveur'),
+        h(
+          'div',
+          { class: 'profile-field-value' },
+          androidUrl,
+          copyButton('Copier l’adresse du serveur', 'Adresse du serveur copiée.', () => androidUrlText),
+        ),
+      ),
+      h(
+        'div',
+        { class: 'profile-field' },
+        h('span', { class: 'profile-field-label' }, 'Code'),
+        h(
+          'div',
+          { class: 'profile-field-value' },
+          androidCode,
+          copyButton('Copier le code', 'Code de l’app Android copié.', () => androidCodeText),
+        ),
+      ),
+    );
+    const androidNote = h(
+      'p',
+      { class: 'profile-code-note' },
+      'Scanne le premier QR code avec l’appareil photo du téléphone pour installer l’app, puis le second depuis l’app LiveChat. Sans scanner, saisis l’adresse et le code dans l’app.',
+    );
+    const androidPanel = h('div', { class: 'profile-code-panel', hidden: true }, androidRefused, androidSteps, androidManual, androidNote);
+    const makeAndroidCode = async () => {
+      const body = await run(() => api('POST', '/overlay/ingest-code'));
+      if (!body || !body.code) {
+        return;
+      }
+      const link = androidPairingLink(body.apiBaseUrl, body.code);
+      androidPanel.hidden = false;
+      if (!link) {
+        androidRefused.hidden = false;
+        androidSteps.hidden = true;
+        androidManual.hidden = true;
+        androidNote.hidden = true;
+        return;
+      }
+      androidUrlText = body.apiBaseUrl;
+      androidCodeText = body.code;
+      androidUrl.textContent = androidUrlText;
+      androidCode.textContent = androidCodeText;
+      androidPairQr.replaceChildren(qrNode(link, 'QR code d’appairage de l’app Android'));
     };
     // --- personal devices ---
     // The same dialog administers the member's own devices: overlays, paired
@@ -551,6 +671,23 @@ export function openGuildDialog(guild) {
                 h('button', { class: 'btn', type: 'button', onClick: makeIosToken }, 'Configurer'),
               ),
               iosPanel,
+            )
+          : null,
+        can('play')
+          ? h(
+              'div',
+              { class: 'profile-device' },
+              h(
+                'div',
+                { class: 'profile-device-row' },
+                h(
+                  'div',
+                  { class: 'profile-device-text' },
+                  h('p', { class: 'profile-device-title' }, 'Android'),
+                ),
+                h('button', { class: 'btn', type: 'button', onClick: makeAndroidCode }, 'Configurer'),
+              ),
+              androidPanel,
             )
           : null,
       ),

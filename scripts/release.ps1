@@ -46,7 +46,7 @@ switch ($Command) {
         if (-not (Invoke-Check)) { exit 1 }
     }
     'bump' {
-        if ($Rest.Count -ne 2) { throw (Format-UsageError -Usage 'usage: release.ps1 bump <server|overlay|extension> <X.Y.Z>' -Arguments $Rest) }
+        if ($Rest.Count -ne 2) { throw (Format-UsageError -Usage 'usage: release.ps1 bump <server|overlay|extension|android> <X.Y.Z>' -Arguments $Rest) }
         $files = @(Set-ComponentVersion -Root $root -Component $Rest[0] -Version $Rest[1])
         Write-Host "$($Rest[0]) -> $($Rest[1]): $($files -join ', ')"
         if (-not (Invoke-Check)) { exit 1 }

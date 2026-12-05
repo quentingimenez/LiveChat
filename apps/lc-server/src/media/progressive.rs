@@ -534,6 +534,10 @@ impl ProgressiveRegistry {
         if let Some(cached) =
             assets::find_reusable(service.db(), config, &source.source_hash, now).await?
         {
+            // As on the full ingestion: a cached video still without a cover
+            // gets one, from its platform for a link, from its frames for a file.
+            let platform = matches!(input, StreamInput::Link).then_some(source);
+            service.fetch_missing_cover(&cached, platform);
             return Ok(ProgressiveStart::Cached(cached));
         }
 

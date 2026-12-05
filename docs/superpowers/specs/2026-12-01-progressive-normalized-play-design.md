@@ -42,6 +42,11 @@ still running", not a number.
   today, whatever the first playback used.
 - Play-once and board add (new item) both use it. Board replace and edits keep the current full
   ingestion.
+- Every entry point that takes a link uses it: the overlay board, `POST /ingest` (browser
+  extension, iOS Shortcut) and the Discord commands `/send`, `/hidesend` and `/media-add`. A
+  forced refresh, and a file sent to `POST /ingest/file`, keep the full ingestion.
+- A link or file found in the cache needs no stream; like the full ingestion, it asks for the cover
+  a cached video may still lack.
 
 **Non-goals**
 

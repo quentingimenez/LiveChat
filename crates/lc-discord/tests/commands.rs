@@ -15,8 +15,10 @@ use lc_discord::inputs::{CommandInput, Invocation, MediaSubmission, PairCodeInpu
 use lc_discord::reply::{
     CommandOutcome, Deferral, COLOR_ERROR, COLOR_INFO, COLOR_SUCCESS, COLOR_WARNING,
 };
-use lc_discord::testing::{admin_author, member_author, sample_asset, sample_now, FakeBotContext};
-use lc_domain::{GuildId, MediaKind, PairingMode};
+use lc_discord::testing::{
+    admin_author, member_author, sample_asset, sample_now, FakeBotContext, StreamReport,
+};
+use lc_domain::{GuildId, MediaAsset, MediaKind, MediaStatus, PairingMode};
 use time::Duration as TimeDuration;
 
 const ADMIN_ID: &str = "424242424242424242";
@@ -544,6 +546,215 @@ async fn send_erreur_de_lecture_est_localisee() {
         description(&outcome),
         MediaErrorCode::DownloadFailed.message(Lang::Fr, ctx.config().media)
     );
+}
+
+// ---------------------------------------------------------------------------
+// Links played while they are converted (progressive stream)
+// ---------------------------------------------------------------------------
+
+/// A link still converted: `PROCESSING`, 42 s known from the stream head.
+fn processing_video() -> MediaAsset {
+    MediaAsset {
+        status: MediaStatus::Processing,
+        duration_sec: Some(42),
+        duration_cs: Some(4_200),
+        ..sample_asset(MediaKind::Video)
+    }
+}
+
+/// Context whose ingestion returns `asset` with a recording stream, the
+/// command author being a linked member of [`guild`].
+async fn streaming_context(asset: MediaAsset) -> FakeBotContext {
+    let mut ctx = FakeBotContext::with_media_asset(asset)
+        .await
+        .expect("contexte");
+    ctx.link_author(&guild(), &member_author(), lc_domain::GuildRole::Member)
+        .await
+        .expect("membre lié");
+    ctx.media_mut().set_streaming(true);
+    ctx
+}
+
+fn link_submission() -> MediaSubmission {
+    MediaSubmission {
+        url: Some("https://example.com/video.mp4".to_owned()),
+        ..MediaSubmission::default()
+    }
+}
+
+#[tokio::test]
+async fn send_with_a_stream_places_it_as_a_job_after_the_job_request() {
+    let mut ctx = streaming_context(sample_asset(MediaKind::Video)).await;
+    ctx.track_placement_order();
+    let outcome = dispatch(
+        &ctx,
+        invocation(
+            CommandInput::Send(link_submission()),
+            member_author(),
+            Some(guild()),
+            Lang::Fr,
+        ),
+    )
+    .await;
+
+    assert_eq!(outcome.reply.embed.color, Some(COLOR_SUCCESS));
+    assert_eq!(ctx.playback_mut().requests().len(), 1);
+    assert_eq!(
+        ctx.media_mut().stream_reports(),
+        vec![StreamReport::JobQueued, StreamReport::Placed(None)]
+    );
+}
+
+#[tokio::test]
+async fn media_add_with_a_stream_places_it_on_the_returned_card() {
+    let mut ctx = streaming_context(processing_video()).await;
+    ctx.media_board_mut().set_created(true);
+    ctx.track_placement_order();
+    let outcome = dispatch(
+        &ctx,
+        invocation(
+            CommandInput::MediaAdd(link_submission()),
+            member_author(),
+            Some(guild()),
+            Lang::Fr,
+        ),
+    )
+    .await;
+
+    assert_eq!(
+        description(&outcome),
+        strings(Lang::Fr).media_add_answer_created
+    );
+    let cards = ctx.media_board_mut().cards();
+    assert_eq!(cards.len(), 1);
+    assert!(cards[0].created);
+    assert_eq!(
+        ctx.media_mut().stream_reports(),
+        vec![
+            StreamReport::CardAdded,
+            StreamReport::Placed(Some(cards[0]))
+        ]
+    );
+}
+
+/// A card that was already there is reported as such: a failed stream must
+/// not take it away.
+#[tokio::test]
+async fn media_add_with_a_stream_reports_a_card_that_was_already_there() {
+    let mut ctx = streaming_context(processing_video()).await;
+    ctx.media_board_mut().set_created(false);
+    let outcome = dispatch(
+        &ctx,
+        invocation(
+            CommandInput::MediaAdd(link_submission()),
+            member_author(),
+            Some(guild()),
+            Lang::Fr,
+        ),
+    )
+    .await;
+
+    assert_eq!(
+        description(&outcome),
+        strings(Lang::Fr).media_add_answer_exists
+    );
+    let cards = ctx.media_board_mut().cards();
+    assert_eq!(cards.len(), 1);
+    assert!(!cards[0].created);
+    assert_eq!(
+        ctx.media_mut().stream_reports(),
+        vec![StreamReport::Placed(Some(cards[0]))]
+    );
+}
+
+#[tokio::test]
+async fn send_whose_job_fails_abandons_the_stream() {
+    let mut ctx = streaming_context(sample_asset(MediaKind::Video)).await;
+    ctx.playback_mut().set_enqueue_failure(true);
+    let outcome = dispatch(
+        &ctx,
+        invocation(
+            CommandInput::Send(link_submission()),
+            member_author(),
+            Some(guild()),
+            Lang::Fr,
+        ),
+    )
+    .await;
+
+    assert_eq!(outcome.reply.embed.color, Some(COLOR_ERROR));
+    assert_eq!(
+        ctx.media_mut().stream_reports(),
+        vec![StreamReport::Dropped]
+    );
+}
+
+#[tokio::test]
+async fn media_add_whose_board_add_fails_abandons_the_stream() {
+    let mut ctx = streaming_context(processing_video()).await;
+    ctx.media_board_mut()
+        .set_failure(MediaErrorCode::BoardStorageLimitReached);
+    let outcome = dispatch(
+        &ctx,
+        invocation(
+            CommandInput::MediaAdd(link_submission()),
+            member_author(),
+            Some(guild()),
+            Lang::Fr,
+        ),
+    )
+    .await;
+
+    assert_eq!(outcome.reply.embed.color, Some(COLOR_ERROR));
+    assert!(ctx.media_board_mut().cards().is_empty());
+    assert_eq!(
+        ctx.media_mut().stream_reports(),
+        vec![StreamReport::Dropped]
+    );
+}
+
+#[tokio::test]
+async fn the_media_request_carries_the_guild_of_the_command() {
+    for command in [CommandKey::Send, CommandKey::MediaAdd] {
+        let mut ctx = streaming_context(sample_asset(MediaKind::Video)).await;
+        let input = match command {
+            CommandKey::Send => CommandInput::Send(link_submission()),
+            _ => CommandInput::MediaAdd(link_submission()),
+        };
+        dispatch(
+            &ctx,
+            invocation(input, member_author(), Some(guild()), Lang::Fr),
+        )
+        .await;
+
+        let requests = ctx.media_mut().requests();
+        assert_eq!(requests.len(), 1, "{command:?}");
+        assert_eq!(requests[0].guild_id, guild(), "{command:?}");
+        assert_eq!(
+            requests[0].url.as_deref(),
+            Some("https://example.com/video.mp4")
+        );
+    }
+}
+
+#[tokio::test]
+async fn send_with_a_processing_asset_keeps_its_stream_duration() {
+    let mut ctx = streaming_context(processing_video()).await;
+    dispatch(
+        &ctx,
+        invocation(
+            CommandInput::Send(link_submission()),
+            member_author(),
+            Some(guild()),
+            Lang::Fr,
+        ),
+    )
+    .await;
+
+    let requests = ctx.playback_mut().requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].duration_sec, 42);
+    assert_eq!(requests[0].duration_cs, Some(4_200));
 }
 
 // ---------------------------------------------------------------------------

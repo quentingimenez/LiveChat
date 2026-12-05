@@ -83,6 +83,15 @@ fn claim_attempt(source_hash: &str, force: bool) -> bool {
     set.insert(source_hash.to_owned())
 }
 
+/// `true` when this process already claimed the cover attempt of `source_hash`.
+#[cfg(test)]
+pub(crate) fn cover_attempted(source_hash: &str) -> bool {
+    match attempted().lock() {
+        Ok(set) => set.contains(source_hash),
+        Err(poisoned) => poisoned.into_inner().contains(source_hash),
+    }
+}
+
 /// `true` when an asset gets a cover: every video, from its platform when it
 /// has one, else from its own frames.
 pub fn wants_cover(asset: &MediaAsset) -> bool {

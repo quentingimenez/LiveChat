@@ -18,10 +18,14 @@ use axum::Json;
 use serde_json::json;
 
 use lc_domain::entities::IngestClient;
+use lc_domain::GuildId;
 
 use crate::app::AppState;
+use crate::http::overlay::{follow_stream, leave_stream, Ingested};
 use crate::ingestions::{IngestionErrorInfo, IngestionSource, StartIngestionError};
 use crate::media::errors::MediaServiceError;
+use crate::media::progressive::WaitingItem;
+use crate::media::service::ingest_source;
 use crate::media::MediaService;
 
 use super::file::TempUploadDir;
@@ -141,7 +145,7 @@ async fn run(state: AppState, service: MediaService, ingestion_id: String, task:
         Ok(Completed::Board { created, item_id }) => {
             state
                 .ingestions
-                .complete_success(&ingestion_id, created, item_id, now);
+                .complete_success(&ingestion_id, created, item_id.to_canonical(), now);
         }
         Ok(Completed::Job { job_id, .. }) => {
             state.ingestions.complete_job(&ingestion_id, job_id, now);
@@ -165,33 +169,44 @@ async fn process(
             "ingestion sans base de données",
         ));
     };
-    let asset = match &task.source {
+    let guild_id = &task.client.guild_id;
+    // A link starts playing while it is converted (progressive stream): the
+    // job or the card is created at once and waits for the end of the stream.
+    // A source that cannot stream falls back to the full ingestion.
+    let Ingested { asset, stream } = match &task.source {
         IngestSource::Link {
             url,
             media,
             force_refresh,
         } => {
-            service
-                .ingest(url.as_deref(), media.as_deref(), *force_refresh)
-                .await?
+            ingest_link(
+                state,
+                service,
+                guild_id,
+                url.as_deref(),
+                media.as_deref(),
+                *force_refresh,
+            )
+            .await?
         }
         IngestSource::File {
             temp,
             filename,
             content_type,
             content_hash,
-        } => {
-            service
+        } => Ingested {
+            asset: service
                 .ingest_file(
                     &temp.file_path(),
                     filename,
                     content_type.as_deref(),
                     content_hash,
                 )
-                .await?
-        }
+                .await?,
+            stream: None,
+        },
     };
-    // The item and the job are dated when the media is ready, not when it
+    // The item and the job are dated when the media can play, not when it
     // was requested.
     let outcome = IngestOutcome {
         asset: Some(&asset),
@@ -205,7 +220,59 @@ async fn process(
         offset_cs: task.offset_cs,
         save_to_board: task.save_to_board,
     };
-    complete_ingest(state, db, &task.client, outcome, state.clock.now()).await
+    let completed = complete_ingest(state, db, &task.client, outcome, state.clock.now()).await;
+    if let Some(stream) = stream {
+        match &completed {
+            Ok(Completed::Board { created, item_id }) => {
+                let item = WaitingItem {
+                    id: *item_id,
+                    created: *created,
+                };
+                follow_stream(state, guild_id, stream, Some(item)).await;
+            }
+            Ok(Completed::Job { .. }) => follow_stream(state, guild_id, stream, None).await,
+            // Nothing waits for this stream: it stops unless another add
+            // joined it.
+            Err(_) => leave_stream(state, stream).await,
+        }
+    }
+    completed
+}
+
+/// Opens a progressive stream for a link, or ingests it in full when it
+/// cannot stream or when the cache must be bypassed.
+async fn ingest_link(
+    state: &AppState,
+    service: &MediaService,
+    guild_id: &GuildId,
+    url: Option<&str>,
+    media: Option<&str>,
+    force_refresh: bool,
+) -> Result<Ingested, MediaServiceError> {
+    let streamable = (!force_refresh)
+        .then(|| ingest_source(url, media))
+        .flatten();
+    if let Some(raw) = streamable {
+        match state
+            .progressive
+            .start(service, raw, guild_id, state.clock.now())
+            .await
+        {
+            Ok(start) => return Ok(Ingested::from(start)),
+            Err(error) => {
+                tracing::debug!(
+                    error = %error,
+                    url = %raw,
+                    "flux progressif indisponible : ingestion classique"
+                );
+            }
+        }
+    }
+    let asset = service.ingest(url, media, force_refresh).await?;
+    Ok(Ingested {
+        asset,
+        stream: None,
+    })
 }
 
 /// Failure recorded for a media-service error.

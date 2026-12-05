@@ -42,6 +42,15 @@ use crate::media::thumbnails::{spawn_cover_fetch, spawn_cover_refresh, Thumbnail
 /// par processus. La configuration serveur est immuable après le démarrage.
 static PIPELINE: OnceLock<Arc<MediaPipeline>> = OnceLock::new();
 
+/// The source an ingestion reads: `media` wins over `url` (legacy meaning),
+/// blank values are ignored.
+pub fn ingest_source<'a>(url: Option<&'a str>, media: Option<&'a str>) -> Option<&'a str> {
+    media
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .or_else(|| url.map(str::trim).filter(|value| !value.is_empty()))
+}
+
 /// Service d'ingestion persistée.
 pub struct MediaService {
     config: Arc<MediaConfig>,
@@ -120,16 +129,12 @@ impl MediaService {
         media: Option<&str>,
         force_refresh: bool,
     ) -> MediaServiceResult<MediaAsset> {
-        let raw = media
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .or_else(|| url.map(str::trim).filter(|value| !value.is_empty()))
-            .ok_or_else(|| {
-                MediaServiceError::Media(MediaError::new(
-                    MediaErrorCode::UnsupportedSource,
-                    "aucune URL ou média fourni à l'ingestion",
-                ))
-            })?;
+        let raw = ingest_source(url, media).ok_or_else(|| {
+            MediaServiceError::Media(MediaError::new(
+                MediaErrorCode::UnsupportedSource,
+                "aucune URL ou média fourni à l'ingestion",
+            ))
+        })?;
 
         // A live page is never downloaded: it is checked and relayed.
         if let Some(page) = live_page(raw) {
@@ -159,8 +164,7 @@ impl MediaService {
                     total_ms = elapsed_ms(started),
                     "ingestion : asset média servi depuis le cache"
                 );
-                // A video cached before covers existed gets one now.
-                spawn_cover_fetch(&self.thumbnail_context(), &cached, Some(source), None);
+                self.fetch_missing_cover(&cached, Some(source));
                 return Ok(cached);
             }
         }
@@ -479,6 +483,13 @@ impl MediaService {
         }
     }
 
+    /// Gives a cached video the cover it still lacks: one cached before covers
+    /// existed, or whose cover failed. From its platform when `source` is a
+    /// link; `None` for an upload, whose cover comes from the video itself.
+    pub(crate) fn fetch_missing_cover(&self, cached: &MediaAsset, source: Option<MediaSource>) {
+        spawn_cover_fetch(&self.thumbnail_context(), cached, source, None);
+    }
+
     /// What the background thumbnail tasks need.
     fn thumbnail_context(&self) -> ThumbnailContext {
         ThumbnailContext {
@@ -689,9 +700,7 @@ impl MediaService {
                     source_hash = %cached.source_hash,
                     "asset média téléversé réutilisé depuis le cache"
                 );
-                // An upload cached before covers existed gets one now: there is
-                // no platform to ask, so the cover comes from the video itself.
-                spawn_cover_fetch(&self.thumbnail_context(), &cached, None, None);
+                self.fetch_missing_cover(&cached, None);
                 return Ok(cached);
             }
         }

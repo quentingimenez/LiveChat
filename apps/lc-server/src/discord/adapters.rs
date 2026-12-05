@@ -2,7 +2,7 @@
 //!
 //! | trait | adaptateur |
 //! |---|---|
-//! | [`lc_discord::MediaBackend`] | [`ServerMediaBackend`] : [`MediaService`] (ingestion) and [`crate::media::tts`] (speech) |
+//! | [`lc_discord::MediaBackend`] | [`ServerMediaBackend`] : progressive stream ([`ServerMediaStream`]) or [`MediaService`] (ingestion), and [`crate::media::tts`] (speech) |
 //! | [`lc_discord::PlaybackBackend`] | [`ServerPlaybackBackend`] : `playback_jobs` + engine notification, admin stop |
 //! | [`lc_discord::MediaBoardBackend`] | [`DbMediaBoardBackend`] : [`crate::media::board::add_to_board`] (quota, pin) |
 //! | [`lc_discord::OverlayDirectory`] | [`DbOverlayDirectory`] : active `overlay_clients` with a live socket |
@@ -12,8 +12,9 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use lc_db::Db;
 use lc_discord::context::{
-    BotConfigSource, ConnectedOverlay, MediaAddRequest, MediaBackend, MediaBoardBackend,
-    MediaRequest, OverlayDirectory, PlaybackBackend, PlaybackJobRequest,
+    BoardCard, BotConfigSource, ConnectedOverlay, IngestedMedia, MediaAddRequest, MediaBackend,
+    MediaBoardBackend, MediaRequest, MediaStream, OverlayDirectory, PlaybackBackend,
+    PlaybackJobRequest,
 };
 use lc_discord::error::MediaLimits;
 use lc_discord::{BotConfig, BotError, Lang, MediaError, MediaErrorCode, SpeechFailure};
@@ -27,7 +28,9 @@ use lc_protocol::{BoardChange, BoardChangedPayload, ServerMessage};
 
 use crate::app::AppState;
 use crate::http::admin::hub::{AdminHub, NoopAdminHub};
+use crate::http::overlay::{follow_stream, leave_stream, Ingested, RunningStream};
 use crate::media::errors::MediaServiceError;
+use crate::media::progressive::WaitingItem;
 use crate::media::service::MediaService;
 use crate::runtime::Runtime;
 use crate::Config;
@@ -172,12 +175,44 @@ impl MediaBackend for ServerMediaBackend {
     async fn ingest_from_source(
         &self,
         request: MediaRequest,
-    ) -> Result<Option<MediaAsset>, MediaError> {
+    ) -> Result<Option<IngestedMedia>, MediaError> {
         if !request.has_source() {
             return Ok(None);
         }
         let service =
             MediaService::for_state(&self.state).map_err(|error| bot_media_error(&error))?;
+        // A link plays while it is converted, as on the overlay board; a
+        // refresh always goes through the full ingestion.
+        let raw =
+            crate::media::service::ingest_source(request.url.as_deref(), request.media.as_deref())
+                .filter(|_| !request.force_refresh);
+        if let Some(raw) = raw {
+            match self
+                .state
+                .progressive
+                .start(&service, raw, &request.guild_id, self.state.clock.now())
+                .await
+            {
+                Ok(start) => {
+                    let Ingested { asset, stream } = Ingested::from(start);
+                    let stream = stream.map(|stream| {
+                        Box::new(ServerMediaStream {
+                            state: self.state.clone(),
+                            guild_id: request.guild_id.clone(),
+                            stream: Some(stream),
+                        }) as Box<dyn MediaStream>
+                    });
+                    return Ok(Some(IngestedMedia { asset, stream }));
+                }
+                Err(error) => {
+                    tracing::debug!(
+                        error = %error,
+                        url = %raw,
+                        "flux progressif indisponible : ingestion classique"
+                    );
+                }
+            }
+        }
         match service
             .ingest(
                 request.url.as_deref(),
@@ -186,7 +221,7 @@ impl MediaBackend for ServerMediaBackend {
             )
             .await
         {
-            Ok(asset) => Ok(Some(asset)),
+            Ok(asset) => Ok(Some(IngestedMedia::ready(asset))),
             Err(error) => {
                 tracing::warn!(%error, "ingestion d'un média Discord échouée");
                 Err(bot_media_error(&error))
@@ -196,6 +231,50 @@ impl MediaBackend for ServerMediaBackend {
 
     async fn ingest_speech(&self, lang: Lang, text: &str) -> Result<MediaAsset, SpeechFailure> {
         crate::media::tts::ingest_speech(&self.state, lang, text).await
+    }
+}
+
+/// A progressive stream opened (or joined) by a Discord command.
+pub struct ServerMediaStream {
+    state: AppState,
+    guild_id: GuildId,
+    /// Taken by `placed`; still there on drop means nothing was placed.
+    stream: Option<RunningStream>,
+}
+
+#[async_trait]
+impl MediaStream for ServerMediaStream {
+    async fn placed(mut self: Box<Self>, card: Option<BoardCard>) {
+        let Some(stream) = self.stream.take() else {
+            return;
+        };
+        let item = card.map(|card| WaitingItem {
+            id: card.item_id,
+            created: card.created,
+        });
+        follow_stream(&self.state, &self.guild_id, stream, item).await;
+    }
+}
+
+impl Drop for ServerMediaStream {
+    fn drop(&mut self) {
+        let Some(stream) = self.stream.take() else {
+            return;
+        };
+        // Nothing was placed: give the stream up unless another add joined it.
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                let state = self.state.clone();
+                drop(handle.spawn(async move { leave_stream(&state, stream).await }));
+            }
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    guild_id = self.guild_id.as_str(),
+                    "flux progressif Discord lâché hors runtime : abandon impossible"
+                );
+            }
+        }
     }
 }
 
@@ -320,7 +399,7 @@ impl DbMediaBoardBackend {
 
 #[async_trait]
 impl MediaBoardBackend for DbMediaBoardBackend {
-    async fn add_to_board(&self, request: MediaAddRequest) -> Result<bool, BotError> {
+    async fn add_to_board(&self, request: MediaAddRequest) -> Result<BoardCard, BotError> {
         let Some(asset) = self.db.media_assets().get(request.media_asset_id).await? else {
             return Err(BotError::Media(MediaError::new(
                 MediaErrorCode::MediaNotFound,
@@ -353,7 +432,10 @@ impl MediaBoardBackend for DbMediaBoardBackend {
                 }),
             );
         }
-        Ok(result.created)
+        Ok(BoardCard {
+            item_id: result.item.id,
+            created: result.created,
+        })
     }
 }
 
@@ -405,17 +487,26 @@ impl OverlayDirectory for DbOverlayDirectory {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+    use std::future::Future;
+    use std::sync::atomic::Ordering;
     use std::sync::Arc;
+    use std::time::{Duration as StdDuration, Instant};
 
     use lc_db::{Db, DbConfig};
-    use lc_discord::context::{MediaAddRequest, MediaBoardBackend, OverlayDirectory};
+    use lc_discord::context::{
+        BoardCard, IngestedMedia, MediaAddRequest, MediaBackend, MediaBoardBackend, MediaRequest,
+        OverlayDirectory,
+    };
     use lc_discord::{BotConfigSource, BotContext, BotError, DbBotContext, MediaErrorCode};
     use lc_domain::{
-        FixedClock, Guild, GuildId, MediaAsset, MediaAssetId, MediaKind, MediaStatus,
-        OverlayClient, OverlayClientId, OverlaySessionMode,
+        FixedClock, Guild, GuildId, MediaAsset, MediaAssetId, MediaBoardItem, MediaBoardItemId,
+        MediaKind, MediaStatus, OverlayClient, OverlayClientId, OverlaySessionMode,
     };
+    use tempfile::TempDir;
     use time::UtcDateTime;
+    use tokio::sync::Semaphore;
 
+    use crate::media::progressive_fake::{ProgressivePlan, TestProgressiveOpener};
     use crate::runtime::{Runtime, RuntimeOverrides};
     use crate::Config;
 
@@ -597,10 +688,14 @@ mod tests {
             display_duration_sec: None,
             start_offset_cs: None,
         };
-        assert!(backend.add_to_board(request.clone()).await.unwrap());
-        assert!(!backend.add_to_board(request).await.unwrap());
+        let first = backend.add_to_board(request.clone()).await.unwrap();
+        let second = backend.add_to_board(request).await.unwrap();
+        assert!(first.created);
+        assert!(!second.created);
+        assert_eq!(second.item_id, first.item_id);
         let items = db.media_board().list_by_guild(&guild_id()).await.unwrap();
         assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, first.item_id);
         assert_eq!(items[0].title.as_deref(), Some("Titre"));
         assert_eq!(items[0].created_by_name.as_deref(), Some("Alice"));
         assert_eq!(items[0].created_at, sample_now());
@@ -749,6 +844,336 @@ mod tests {
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].duration_cs, Some(640));
         assert_eq!(pending[0].duration_sec, 7);
+    }
+
+    // -----------------------------------------------------------------------
+    // Links played while they are converted (progressive stream)
+    // -----------------------------------------------------------------------
+
+    /// State with a temp media storage and a network-free stream opener.
+    async fn stream_state(plan: &Arc<ProgressivePlan>) -> (crate::app::AppState, Db, TempDir) {
+        let media = TempDir::new().unwrap();
+        let media_dir = media.path().join("media");
+        std::fs::create_dir_all(&media_dir).unwrap();
+        let db = Db::open_in_memory(&DbConfig::default()).await.unwrap();
+        insert_guild(&db).await;
+        let config = config_with(&[
+            ("MEDIA_URL_SECRET", "secret-test-discord"),
+            ("MEDIA_STORAGE_DIR", &media_dir.to_string_lossy()),
+        ]);
+        let state = crate::app::AppState::new(
+            Arc::new(config),
+            Some(db.clone()),
+            crate::shutdown::Shutdown::detached(),
+        )
+        .with_clock(Arc::new(FixedClock::new(sample_now())))
+        .with_progressive_opener(Arc::new(TestProgressiveOpener {
+            plan: Arc::clone(plan),
+        }));
+        (state, db, media)
+    }
+
+    fn link_request(url: &str, force_refresh: bool) -> MediaRequest {
+        MediaRequest::new(guild_id(), Some(url.to_owned()), None, force_refresh)
+    }
+
+    async fn ingest_link(state: &crate::app::AppState, url: &str) -> IngestedMedia {
+        super::ServerMediaBackend::new(state.clone())
+            .ingest_from_source(link_request(url, false))
+            .await
+            .unwrap()
+            .expect("an ingested media")
+    }
+
+    /// Bounded wait for `check` to become true.
+    async fn wait_for<F, Fut>(what: &str, mut check: F)
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = bool>,
+    {
+        let deadline = Instant::now() + StdDuration::from_secs(10);
+        while !check().await {
+            assert!(Instant::now() < deadline, "timed out waiting for: {what}");
+            tokio::time::sleep(StdDuration::from_millis(5)).await;
+        }
+    }
+
+    async fn asset_status(db: &Db, id: MediaAssetId) -> MediaStatus {
+        db.media_assets().get(id).await.unwrap().unwrap().status
+    }
+
+    async fn add_card(db: &Db, asset: MediaAssetId) -> BoardCard {
+        let backend = DbMediaBoardBackend::new(db.clone(), Arc::new(FixedClock::new(sample_now())));
+        backend
+            .add_to_board(MediaAddRequest {
+                guild_id: guild_id(),
+                media_asset_id: asset,
+                title: None,
+                created_by_discord_user_id: None,
+                created_by_name: Some("Alice".to_owned()),
+                display_duration_sec: None,
+                start_offset_cs: None,
+            })
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_link_streams_and_its_end_starts_once_placed_as_a_job() {
+        let gate = Arc::new(Semaphore::new(0));
+        let plan = Arc::new(ProgressivePlan::success().with_finish_gate(Arc::clone(&gate)));
+        let (state, db, _media) = stream_state(&plan).await;
+
+        let ingested = ingest_link(&state, "https://example.test/job.mp4").await;
+        assert_eq!(ingested.asset.status, MediaStatus::Processing);
+        assert_eq!(ingested.asset.kind, MediaKind::Video);
+        assert_eq!(ingested.asset.duration_cs, Some(4_200));
+        assert_eq!(ingested.asset.duration_sec, Some(42));
+        let asset_id = ingested.asset.id;
+        let stream = ingested.stream.expect("a running stream");
+        assert!(!plan.finish_started(), "the end waits for the placement");
+
+        stream.placed(None).await;
+        wait_for("the end of the stream", || async { plan.finish_started() }).await;
+        gate.add_permits(1);
+        wait_for("a ready asset", || async {
+            asset_status(&db, asset_id).await == MediaStatus::Ready
+        })
+        .await;
+        assert_eq!(plan.opens(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_card_placed_on_a_stream_is_kept_and_its_media_pinned() {
+        let plan = Arc::new(ProgressivePlan::success());
+        let (state, db, _media) = stream_state(&plan).await;
+
+        let ingested = ingest_link(&state, "https://example.test/card.mp4").await;
+        let asset_id = ingested.asset.id;
+        let card = add_card(&db, asset_id).await;
+        assert!(card.created);
+        ingested
+            .stream
+            .expect("a running stream")
+            .placed(Some(card))
+            .await;
+
+        wait_for("a ready asset", || async {
+            asset_status(&db, asset_id).await == MediaStatus::Ready
+        })
+        .await;
+        // The pin comes right after the status, at the end of the stream.
+        wait_for("a pinned asset", || async {
+            let asset = db.media_assets().get(asset_id).await.unwrap().unwrap();
+            asset.expires_at == crate::media::assets::pinned_expiry(sample_now())
+        })
+        .await;
+        let item = db.media_board().get(card.item_id).await.unwrap();
+        assert!(item.is_some(), "the card stays on the board");
+    }
+
+    /// Row left by an earlier failed ingestion of `url`, and its card.
+    async fn insert_failed_asset_with_card(db: &Db, url: &str) -> (MediaAssetId, MediaBoardItemId) {
+        let asset_id = MediaAssetId::new_v4();
+        let source = lc_media::source::MediaSource::from_raw(url).unwrap();
+        db.media_assets()
+            .insert(&MediaAsset {
+                id: asset_id,
+                source_hash: source.source_hash,
+                source_url: url.to_owned(),
+                source_title: None,
+                kind: MediaKind::Video,
+                mime: "video/mp4".to_owned(),
+                duration_sec: Some(10),
+                duration_cs: Some(1_000),
+                width: None,
+                height: None,
+                is_vertical: false,
+                storage_path: "media/older.mp4".to_owned(),
+                size_bytes: 10,
+                status: MediaStatus::Failed,
+                error: None,
+                last_accessed_at: sample_now(),
+                expires_at: sample_now() + time::Duration::days(1),
+                created_at: sample_now(),
+            })
+            .await
+            .unwrap();
+        let item_id = MediaBoardItemId::new_v4();
+        db.media_board()
+            .create(&MediaBoardItem {
+                id: item_id,
+                guild_id: guild_id(),
+                media_asset_id: asset_id,
+                title: Some("older".to_owned()),
+                message: None,
+                created_by_discord_user_id: None,
+                created_by_name: Some("Alice".to_owned()),
+                created_at: sample_now(),
+                artwork_asset_id: None,
+                artwork_on_overlay: false,
+                display_duration_sec: None,
+                display_scale_percent: None,
+                start_offset_cs: None,
+            })
+            .await
+            .unwrap();
+        (asset_id, item_id)
+    }
+
+    /// Sending again a link whose card is already on the board: a failed
+    /// stream leaves that card, as a failed download would.
+    #[tokio::test]
+    async fn an_older_card_survives_a_failed_stream() {
+        let plan = Arc::new(ProgressivePlan::failing_finish("stream cut"));
+        let (state, db, _media) = stream_state(&plan).await;
+        let url = "https://example.test/older-card.mp4";
+        let (older, item_id) = insert_failed_asset_with_card(&db, url).await;
+
+        let ingested = ingest_link(&state, url).await;
+        assert_eq!(ingested.asset.id, older, "the stream reuses the row");
+        let card = add_card(&db, older).await;
+        assert_eq!(
+            card,
+            BoardCard {
+                item_id,
+                created: false
+            }
+        );
+        ingested
+            .stream
+            .expect("a running stream")
+            .placed(Some(card))
+            .await;
+
+        // The registry lets the stream go once its cards are settled.
+        wait_for("the end of the failed stream", || async {
+            !state.progressive.is_active(&older).await
+        })
+        .await;
+        assert_eq!(asset_status(&db, older).await, MediaStatus::Failed);
+        let item = db.media_board().get(item_id).await.unwrap();
+        assert!(item.is_some(), "the older card is gone");
+    }
+
+    /// A second command joins the running stream of the first; dropping it
+    /// leaves the first one running.
+    #[tokio::test]
+    async fn a_dropped_joined_stream_leaves_the_first_one_running() {
+        let gate = Arc::new(Semaphore::new(0));
+        let plan = Arc::new(ProgressivePlan::success().with_finish_gate(Arc::clone(&gate)));
+        let (state, db, _media) = stream_state(&plan).await;
+        let url = "https://example.test/joined.mp4";
+
+        let first = ingest_link(&state, url).await;
+        let second = ingest_link(&state, url).await;
+        assert_eq!(second.asset.id, first.asset.id);
+        assert!(
+            second.stream.is_some(),
+            "the second command joins the stream"
+        );
+        drop(second);
+        let asset_id = first.asset.id;
+        first.stream.expect("a running stream").placed(None).await;
+
+        wait_for("the end of the stream", || async { plan.finish_started() }).await;
+        gate.add_permits(1);
+        wait_for("a ready asset", || async {
+            asset_status(&db, asset_id).await == MediaStatus::Ready
+        })
+        .await;
+        assert_eq!(plan.opens(), 1);
+        assert!(!plan.aborted_flags()[0].load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn a_card_placed_on_a_failing_stream_is_removed() {
+        let plan = Arc::new(ProgressivePlan::failing_finish("stream cut"));
+        let (state, db, _media) = stream_state(&plan).await;
+
+        let ingested = ingest_link(&state, "https://example.test/failing.mp4").await;
+        let asset_id = ingested.asset.id;
+        let card = add_card(&db, asset_id).await;
+        ingested
+            .stream
+            .expect("a running stream")
+            .placed(Some(card))
+            .await;
+
+        wait_for("a failed asset", || async {
+            asset_status(&db, asset_id).await == MediaStatus::Failed
+        })
+        .await;
+        wait_for("the card removal", || async {
+            db.media_board().get(card.item_id).await.unwrap().is_none()
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_stream_dropped_without_placement_is_abandoned() {
+        let plan = Arc::new(ProgressivePlan::success());
+        let (state, db, _media) = stream_state(&plan).await;
+
+        let ingested = ingest_link(&state, "https://example.test/dropped.mp4").await;
+        let asset_id = ingested.asset.id;
+        assert!(ingested.stream.is_some());
+        drop(ingested);
+
+        wait_for("the stream to leave the registry", || async {
+            !state.progressive.is_active(&asset_id).await
+        })
+        .await;
+        assert_eq!(asset_status(&db, asset_id).await, MediaStatus::Failed);
+        assert!(
+            plan.aborted_flags()
+                .first()
+                .expect("an opened source")
+                .load(Ordering::SeqCst),
+            "the source of the abandoned stream is still open"
+        );
+        assert!(!plan.finish_started());
+    }
+
+    #[tokio::test]
+    async fn force_refresh_never_opens_a_stream() {
+        let plan = Arc::new(ProgressivePlan::success());
+        let (state, db, _media) = stream_state(&plan).await;
+        let url = "https://example.invalid/refresh.mp4";
+
+        let result = super::ServerMediaBackend::new(state)
+            .ingest_from_source(link_request(url, true))
+            .await;
+        assert!(result.is_err(), "the full ingestion's error comes back");
+        assert_eq!(plan.opens(), 0);
+        assert_failed_full_ingestion(&db, url).await;
+    }
+
+    #[tokio::test]
+    async fn a_refused_stream_falls_back_to_the_full_ingestion() {
+        let plan = Arc::new(ProgressivePlan::failing_open());
+        let (state, db, _media) = stream_state(&plan).await;
+        let url = "https://example.invalid/refused.mp4";
+
+        let result = super::ServerMediaBackend::new(state)
+            .ingest_from_source(link_request(url, false))
+            .await;
+        assert!(result.is_err(), "the full ingestion's error comes back");
+        assert_eq!(plan.opens(), 1);
+        assert_failed_full_ingestion(&db, url).await;
+    }
+
+    /// The full ingestion ran: it wrote the row of the source, then failed it
+    /// (a refused stream writes no row).
+    async fn assert_failed_full_ingestion(db: &Db, url: &str) {
+        let source = lc_media::source::MediaSource::from_raw(url).unwrap();
+        let asset = db
+            .media_assets()
+            .get_by_source_hash(&source.source_hash)
+            .await
+            .unwrap()
+            .expect("the full ingestion wrote the row");
+        assert_eq!(asset.status, MediaStatus::Failed);
     }
 
     #[tokio::test]

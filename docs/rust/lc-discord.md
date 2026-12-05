@@ -123,13 +123,23 @@ pub fn plan_deferral(invocation: &Invocation) -> Deferral;
   max_size_mb, max_cache_total_mb, max_board_total_mb }` (défauts legacy
   2048/5120/15360).
 - Traits backends (à implémenter en Phase 6b) :
-  - `MediaBackend::ingest_from_source(MediaRequest) -> Result<Option<MediaAsset>, MediaError>`
+  - `MediaBackend::ingest_from_source(MediaRequest) -> Result<Option<IngestedMedia>, MediaError>`
     (`None` = source non résolue, comme le legacy) et
-    `ingest_speech(lang, text) -> Result<MediaAsset, SpeechFailure>` ;
+    `ingest_speech(lang, text) -> Result<MediaAsset, SpeechFailure>`.
+    `MediaRequest::new(guild_id, url, media, force_refresh)` porte la guilde de
+    la commande (un flux progressif est ouvert pour elle).
+    `IngestedMedia { asset, stream: Option<Box<dyn MediaStream>> }` :
+    un lien peut revenir encore `PROCESSING` alors qu'il joue déjà, avec son
+    flux (`IngestedMedia::ready(asset)` = média complet, sans flux) ;
+  - `MediaStream::placed(self: Box<Self>, card: Option<BoardCard>)` : la fin du
+    flux (conversion complète, puis `READY`) ne démarre qu'une fois le média
+    placé (`None` = job de lecture, `Some(card)` = carte du board). Un flux
+    lâché sans `placed` est abandonné, sauf si un autre ajout l'a rejoint ;
   - `PlaybackBackend::enqueue(PlaybackJobRequest)` et
     `stop_guild(&GuildId) -> Result<u64, BotError>` (nombre de jobs libérés) ;
-  - `MediaBoardBackend::add_to_board(MediaAddRequest) -> Result<bool, BotError>`
-    (`true` = créé, `false` = déjà présent) ;
+  - `MediaBoardBackend::add_to_board(MediaAddRequest) -> Result<BoardCard, BotError>`
+    (`BoardCard { item_id, created }`, `created` = `true` si créé, `false` si
+    déjà présent) ;
   - `OverlayDirectory::list_connected(&GuildId) -> Result<Vec<ConnectedOverlay>, BotError>`.
 
 ## 5. Comportement métier fidèle au legacy
@@ -224,7 +234,15 @@ jointe prime : `media || url`). Sans source : erreur éphémère
 éphémère, ingestion par `MediaBackend` (le backend gère le cache et
 `forceRefresh`), puis `MediaBoardBackend::add_to_board` avec `title` tronqué à
 240 caractères et l'auteur résolu. Réponse verte `media_add_answer_created` ou
-`...exists`. Les erreurs d'ingestion sont localisées via `MediaErrorCode`.
+`...exists` (selon `BoardCard::created`). Les erreurs d'ingestion sont
+localisées via `MediaErrorCode`.
+
+Un lien encore converti (flux progressif) est ajouté sans attendre : après le
+succès de `add_to_board`, le handler appelle `stream.placed(Some(card))` ;
+si l'ajout échoue, le flux est lâché (abandon). `/send` et `/hidesend` font de
+même avec `stream.placed(None)` après le succès de `enqueue`. Les durées du
+job restent calculées depuis l'asset : un asset `PROCESSING` issu d'un flux
+porte déjà son type, `duration_sec` et `duration_cs`.
 
 ### `/overlays`
 Guilde obligatoire. `OverlayDirectory` renvoie les clients connectés ; 0

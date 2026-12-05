@@ -831,12 +831,13 @@ pub(crate) mod fake_tools {
     }
 
     /// Command the Windows fake ffmpeg runs to copy its standard input:
-    /// this test binary on [`copy_stdin_for_the_fake_ffmpeg`].
+    /// this test binary on `tests::copy_stdin_for_the_fake_ffmpeg`.
     const COPIER_ENV: &str = "LC_FAKE_FFMPEG_COPIER";
     /// Set by the fake ffmpeg for the copy it runs, and only there.
-    const COPY_ENV: &str = "LC_FAKE_FFMPEG_COPY";
-    /// Full name of the ignored test that copies.
-    const COPIER_TEST: &str = "media::live::fake_tools::copy_stdin_for_the_fake_ffmpeg";
+    pub(crate) const COPY_ENV: &str = "LC_FAKE_FFMPEG_COPY";
+    /// Full name of the ignored test that copies (classified `local` in
+    /// `scripts/release/ignored-nightly-tests.json`).
+    const COPIER_TEST: &str = "media::live::tests::copy_stdin_for_the_fake_ffmpeg";
 
     /// Names the copier in the environment the relay's ffmpeg inherits.
     /// Stock Windows has no command that copies binary input as it comes, and
@@ -853,11 +854,26 @@ pub(crate) mod fake_tools {
             std::env::set_var(COPIER_ENV, command);
         });
     }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use super::*;
+
+    use lc_domain::{MediaAsset, MediaKind, MediaStatus};
+
+    use super::fake_tools::{FakeLiveTools, COPY_ENV, FRAGMENT_1, FRAGMENT_2, INIT, STREAM_URL};
+
+    /// Longest wait of a relay test for what it expects.
+    const WAIT: Duration = Duration::from_secs(20);
 
     /// Not a test: the copy of the Windows fake ffmpeg, as `cat` makes it on
-    /// Linux. Every runner leaves it out; only the fake ffmpeg runs it, with
-    /// [`COPY_ENV`] set. The copy goes to standard error because libtest
-    /// prints its own lines on standard output.
+    /// Linux. Only that script runs it with [`COPY_ENV`] set; a runner that
+    /// takes the ignored tests finds nothing to copy and returns. The copy goes
+    /// to standard error because libtest prints its own lines on standard
+    /// output.
     #[ignore = "copy of the Windows fake ffmpeg, run by that script only"]
     #[test]
     fn copy_stdin_for_the_fake_ffmpeg() {
@@ -870,20 +886,6 @@ pub(crate) mod fake_tools {
             &mut std::io::stderr().lock(),
         ));
     }
-}
-
-#[cfg(test)]
-mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
-    use super::*;
-
-    use lc_domain::{MediaAsset, MediaKind, MediaStatus};
-
-    use super::fake_tools::{FakeLiveTools, FRAGMENT_1, FRAGMENT_2, INIT, STREAM_URL};
-
-    /// Longest wait of a relay test for what it expects.
-    const WAIT: Duration = Duration::from_secs(20);
 
     #[derive(Default)]
     struct RecordingEnder {

@@ -74,6 +74,12 @@
                       "category":  "local"
                   },
                   {
+                      "file":  "apps/lc-server/src/media/live.rs",
+                      "function":  "copy_stdin_for_the_fake_ffmpeg",
+                      "filter":  "media::live::tests::copy_stdin_for_the_fake_ffmpeg",
+                      "category":  "local"
+                  },
+                  {
                       "file":  "apps/lc-server/src/media/normalizing_tests.rs",
                       "function":  "a_long_enough_start_is_probed_at_once",
                       "filter":  "media::normalizing_tests::a_long_enough_start_is_probed_at_once",

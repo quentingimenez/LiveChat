@@ -84,6 +84,7 @@ jobs:
               server) gh workflow run server-image.yml --ref "$tag" -f version="$version" -f update_latest=true ;;
               overlay) gh workflow run overlay-tauri.yml --ref "$tag" ;;
               extension) gh workflow run extension.yml --ref "$tag" ;;
+              android) gh workflow run android.yml --ref "$tag" ;;
               *) echo "::error::unknown component $component"; exit 1 ;;
             esac
             echo "::notice::$tag pushed, build started"

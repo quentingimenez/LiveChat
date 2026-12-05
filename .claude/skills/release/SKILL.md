@@ -1,9 +1,9 @@
 ---
 name: release
-description: Use when the user asks to release, ship or publish a new version of the LiveChat server, overlay or extension ("fais une release", "sors le serveur", "nouvelle version de l'overlay"). Picks the version numbers, prepares the release PR, then tags, builds, deploys to Unraid and publishes after one "go".
+description: Use when the user asks to release, ship or publish a new version of the LiveChat server, overlay, extension or Android app ("fais une release", "sors le serveur", "nouvelle version de l'overlay"). Picks the version numbers, prepares the release PR, then tags, builds, deploys to Unraid and publishes after one "go".
 ---
 
-# Release LiveChat (serveur, overlay, extension)
+# Release LiveChat (serveur, overlay, extension, app Android)
 
 Claude sort les versions ; l'utilisateur ne donne qu'**un seul feu vert**. Conception :
 `docs/superpowers/specs/2026-11-17-release-automation-design.md`.
@@ -109,6 +109,8 @@ plus haut l'emporte :
   fonction utilisée, ou refonte.
 - Extension : reste en 0.x (première release : 0.2.0) ; en 0.x un changement
   cassant donne un minor.
+- App Android (`android`) : reste en 0.x (première release : 0.1.0) ; mineur et
+  correctif restent sous 100 (le `versionCode` Android en est calculé).
 - `plan` signale « shared crates changed since the last server release » : les
   crates `lc-protocol` / `lc-domain` ont changé, proposer **aussi** une release
   serveur.
@@ -141,7 +143,8 @@ puis le résumé des changements. **Attendre « go »** (ou un numéro corrigé)
    `verification-nightly` le teste en `--locked`. Committer ce fichier avec le
    bump, sinon la nightly casse (le `check` de la PR le signale).
 3. Tests : `cargo test --workspace --offline` si serveur ou overlay ; dans
-   `extension/`, `npm ci` puis `npm run ci:check` si extension.
+   `extension/`, `npm ci` puis `npm run ci:check` si extension ; `./gradlew verify`
+   dans `android/` si app Android (dans Coder).
 4. Commit `Release server 3.6.0 and overlay 3.6.0` (anglais, impératif, sans
    `Co-Authored-By`), push, PR vers `main` avec les notes de version (par
    composant : numéro, niveau, raison, changements), sans mention de Claude.
@@ -156,7 +159,8 @@ puis le résumé des changements. **Attendre « go »** (ou un numéro corrigé)
 ## 5. Tags et builds (GitHub)
 
 Au merge, `release.yml` pose les tags `<composant>-vX.Y.Z` sur le commit de merge
-et lance `server-image.yml`, `overlay-tauri.yml`, `extension.yml` sur ces tags.
+et lance `server-image.yml`, `overlay-tauri.yml`, `extension.yml`, `android.yml` sur
+ces tags.
 Suivre : `gh run list --workflow release.yml -L 1`, puis vérifier dans son log
 (`gh run view <id> --log`) une ligne `<tag> pushed, build started` par composant :
 un run vert qui dit « not a release merge » ou « nothing tagged » n'a rien fait.
@@ -191,7 +195,7 @@ l'erreur.
    sauvegarde et la commande `ROLLBACK` (template + base) à lancer sur l'hôte. La
    rapporter telle quelle à l'utilisateur, ne pas la lancer sans son accord (elle
    remet une base plus ancienne), et **ne pas publier l'overlay**.
-2. **Notes de version** (overlay et extension publiés) : la CI ne met qu'un texte
+2. **Notes de version** (overlay, extension et app Android publiés) : la CI ne met qu'un texte
    fixe (installation). Ajouter **devant**, en français, un bloc
    `Changements depuis <version précédente> :` puis des sections (`Board`,
    `Overlay`, `Serveur` pour l'overlay ; `Extension`, et `Serveur` si utile, pour
@@ -213,7 +217,17 @@ l'erreur.
    fiche (logo, captures, description) : rappeler à l'utilisateur ce qui reste à
    modifier dans la console, textes prêts dans `docs/store/`. Ne jamais la marquer
    *Latest*.
-5. Compte rendu : versions sorties, liens des releases, image déployée, dossier de
+5. **App Android** : le run `android.yml` du tag signe l'APK et crée la release
+   `android-vX.Y.Z`, puis met à jour la release glissante `android-latest`
+   (`livechat-android.apk` du QR code de la board, `version.json` lu par les apps
+   installées : c'est ce qui leur annonce la mise à jour). Vérifier dans le log la
+   ligne `Signed … with certificate …`, puis que
+   `gh release view android-latest --json assets` liste les deux fichiers. Ajouter
+   les notes comme au point 2 (section `App Android`). Première release : la clé de
+   signature doit exister (`android/scripts/new-signing-key.ps1`, lancé par
+   l'utilisateur, voir `docs/android-share.md`) ; sans elle le run échoue en
+   nommant le secret manquant. Ne jamais la marquer *Latest*.
+6. Compte rendu : versions sorties, liens des releases, image déployée, dossier de
    sauvegarde, ce qui n'a pas pu être vérifié.
 
 ## Canary (optionnel)
@@ -243,5 +257,5 @@ powershell -NoProfile -File scripts/release.ps1 deploy-server X.Y.Z -Canary
 
 - Rien ne part sans le « go » de l'utilisateur pour cette release.
 - Jamais d'overlay *Latest* avant la vérification du serveur.
-- Jamais de bêta ni d'extension marquée *Latest*.
+- Jamais de bêta, d'extension ni d'app Android marquée *Latest*.
 - Jamais afficher les variables d'environnement du conteneur (secrets).

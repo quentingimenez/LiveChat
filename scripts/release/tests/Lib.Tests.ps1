@@ -17,6 +17,10 @@ Test-Case 'Reads versions of the real repo' {
 
     Assert-Equal 3 @(Get-ComponentVersionSources -Root $script:RepoRoot -Component overlay).Count 'overlay sources'
     Assert-Equal 3 @(Get-ComponentVersionSources -Root $script:RepoRoot -Component extension).Count 'extension sources'
+    $android = @(Get-ComponentVersionSources -Root $script:RepoRoot -Component android)
+    Assert-Equal 1 $android.Count 'android sources'
+    Assert-Equal 'android/version.json' $android[0].File 'android version file'
+    Assert-True (Test-ReleaseVersion $android[0].Version) "android version: $($android[0].Version)"
 }
 
 Test-Case 'Consistent repo has no errors' {

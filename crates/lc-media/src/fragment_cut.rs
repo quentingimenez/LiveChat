@@ -1691,8 +1691,9 @@ mod tests {
 
     /// Files as ffmpeg writes them: the entry is the fragment of the last
     /// keyframe that ffmpeg itself dates at or before the position, counted from
-    /// where the file starts. The positions are 10 ms before a keyframe and 30 ms
-    /// after it: less than the 80 ms of B-frames taken off by an edit list.
+    /// where the file starts. The positions are 10 to 20 ms before a keyframe and
+    /// 20 to 30 ms after it: less than the 80 ms of B-frames taken off by an edit
+    /// list.
     /// Without sound, the file of the late picture starts 4 s after zero, with
     /// an empty edit: no sound stops the search. Its header is also changed in
     /// ways that ffmpeg reads all the same.
@@ -1737,10 +1738,11 @@ mod tests {
                 assert_eq!(keyframes.len(), 6, "{name}: {keyframes:?}");
                 let (header_len, fragments) = layout(&bytes);
                 for index in 1..keyframes.len() {
+                    // ffmpeg 5.1 starts a file at the priming of its sound: a
+                    // keyframe is not always on a whole centisecond.
                     let at = (keyframes[index].0 - start) * 100.0;
-                    assert!((at - at.round()).abs() < 0.01, "{name}: {keyframes:?}");
-                    let at = at.round() as u64;
-                    for (target_cs, keyframe) in [(at + 3, index), (at - 1, index - 1)] {
+                    let (after, before) = ((at + 3.0).floor() as u64, (at - 1.0).floor() as u64);
+                    for (target_cs, keyframe) in [(after, index), (before, index - 1)] {
                         // The first one is left out: no sound comes with it when
                         // the sound starts late.
                         if keyframe == 0 {

@@ -144,7 +144,11 @@ For each progressive ingestion:
    for bytes), and dispatch the play (job or board item) as soon as the first fragment exists.
 7. **Finish** in the background: when the gain was exact, the output is remuxed into the final
    cached file (`+faststart`, copy only); when it was estimated, the audio is re-rendered with the
-   exact gain measured on the whole track (video still copied). Then the asset becomes `READY`
+   exact gain measured on the whole track (video still copied). Both files keep their dates
+   (`-copyts`) and the sound of the source is moved back by the start `ffprobe` gives it, as the
+   output was: left to ffmpeg, each file would count from the start it reads in it, and ffmpeg 5.1
+   (production) starts the output at the priming of its sound, 21 ms before its picture, where
+   ffmpeg 6.1 starts it at zero. Then the asset becomes `READY`
    exactly as `finish_progressive` does today: new requests read the final file at once, and the
    spool stays until the bodies already open are done and the existing drain is over.
 

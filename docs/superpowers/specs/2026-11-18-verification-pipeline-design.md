@@ -92,7 +92,7 @@ authoritative scope, not the uncertain labels.
 5. **The only production change** is a hardening found by the review: `build_ytdlp_args` puts
    `--` before the URL, so a URL can never be read as a yt-dlp option.
 6. **Canary isolation.** The canary runs after the existing stop + verified backup, on a copy of
-   that backup, with a test bot token from `/mnt/user/appdata/livechat-canary.env` (host-only,
+   that backup, with a test bot token from `$LIVECHAT_HOST_DATA-canary.env` (host-only,
    `chmod 600`, never read or printed by a script). It never mounts the production data dir,
    never receives the production Discord token or TikTok cookie, never stops or recreates the
    main container itself; every failure path removes it, restarts the main container on its

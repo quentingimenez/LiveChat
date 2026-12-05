@@ -23,7 +23,7 @@
   - overlay: `apps/lc-overlay/tauri.conf.json` top-level `"version"`, `apps/lc-overlay/Cargo.toml` `[package] version`, `Cargo.lock` entry `lc-overlay`. `tauri.beta.conf.json` is never touched.
   - extension: `extension/public/manifest.json` and `extension/package.json` top-level `"version"`, `extension/package-lock.json` top-level `"version"` and `packages[""].version`.
 - Change paths (for `plan`): server = `crates/`, `apps/lc-server/`, `apps/lc-admin-web/`, `xtask/`, `deploy/`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`; overlay = `apps/lc-overlay/`, `crates/lc-protocol/`, `crates/lc-domain/`; extension = `extension/`. Shared crates = `crates/lc-protocol/`, `crates/lc-domain/`.
-- Host: SSH `"C:/Windows/System32/OpenSSH/ssh.exe" -o BatchMode=yes root@192.0.2.59`; container `LiveChat`; template `/boot/config/plugins/dockerMan/templates-user/my-LiveChat.xml`; data `/mnt/user/appdata/livechat`; backups `/mnt/user/appdata/livechat-backups/before-<X.Y.Z>-<yyyyMMdd-HHmmss>/`; image `ghcr.io/quentingimenez/livechat-server:<X.Y.Z>`; update `/usr/local/emhttp/plugins/dynamix.docker.manager/scripts/update_container LiveChat` then **`docker start LiveChat`**. Never print container env/secrets.
+- Host: SSH `"C:/Windows/System32/OpenSSH/ssh.exe" -o BatchMode=yes root@192.0.2.59`; container `LiveChat`; template `$LIVECHAT_HOST_TEMPLATE`; data `$LIVECHAT_HOST_DATA`; backups `$LIVECHAT_HOST_BACKUPS/before-<X.Y.Z>-<yyyyMMdd-HHmmss>/`; image `ghcr.io/quentingimenez/livechat-server:<X.Y.Z>`; update `$LIVECHAT_HOST_UPDATE LiveChat` then **`docker start LiveChat`**. Never print container env/secrets.
 - `/health` (`https://livechat.example.com/health`) JSON: `version`, `protocolVersion`, `db`, `discord` (`"ok"` lowercase), `status`.
 - Extension: no Chrome Web Store publishing (job removed).
 
@@ -33,7 +33,7 @@
 2. Tags list contains prereleases and foreign prefixes (`server-v3.1.0-beta.3`, `legacy-ts-2.0.2`, `extension-latest`): last release must be the highest final semver, compared numerically (`3.10.0` > `3.9.0`). → Task 1 tests `Last tag ignores prereleases` and `Semver compares numerically`.
 3. Extension has no `extension-v*` tag: `plan` must list its whole history and `bump`/`pending-tags` must not crash. → Task 3 test `Plan without tag lists whole history`.
 4. Push to `main` that is not a `release/*` merge, or a re-run on a merge whose tag already exists: nothing is tagged twice, nothing is tagged without the go. → Task 3 test `Pending tags skips existing tag` + Task 5 gate on the PR head branch.
-5. Deploy fails after the container was stopped (pull ok, `update_container` fails, or `/health` never reports the new version): the container must be running again and the rollback command printed. → Task 4 test `Deploy script restarts container on error`.
+5. Deploy fails after the container was stopped (pull ok, `$LIVECHAT_HOST_UPDATE` fails, or `/health` never reports the new version): the container must be running again and the rollback command printed. → Task 4 test `Deploy script restarts container on error`.
 
 ---
 
@@ -122,17 +122,17 @@
   - `Get-ServerDeployScript -Version <string> -Stamp <string> -> string` (bash, LF line endings, starts with `set -euo pipefail`).
   - `Invoke-ServerDeploy -Version <string> [-SkipBackup]` : pipes the script to `ssh ... bash -s` (stdin, not argument), then polls `https://livechat.example.com/health` every 5 s up to 120 s until `version -eq $Version`, `db -eq 'ok'`, `discord -eq 'ok'`; then runs the remote checks (below). Throws on any failure after printing the rollback line.
   - CLI: `release.ps1 deploy-server <X.Y.Z>`.
-- Remote script steps, in this order: `docker pull <image>:<v>`; `docker stop -t 20 LiveChat`; set `STOPPED=1`; `trap` on ERR that runs `docker start LiveChat` when `STOPPED=1` and prints the rollback command; `mkdir` backup dir; `cp -a livechat.sqlite*` and the template into it; `cmp` each copy; `sed -i` the `<Repository>` line of the template to `ghcr.io/quentingimenez/livechat-server:<v>`; `update_container LiveChat`; `docker start LiveChat`; print `DEPLOYED <v> BACKUP <dir>`. Rollback line printed = `sed` back to the previous image tag (read from the template before editing, kept in `PREV_IMAGE`) + `update_container` + `docker start` + `cp` of the backup.
+- Remote script steps, in this order: `docker pull <image>:<v>`; `docker stop -t 20 LiveChat`; set `STOPPED=1`; `trap` on ERR that runs `docker start LiveChat` when `STOPPED=1` and prints the rollback command; `mkdir` backup dir; `cp -a livechat.sqlite*` and the template into it; `cmp` each copy; `sed -i` the `<Repository>` line of the template to `ghcr.io/quentingimenez/livechat-server:<v>`; `$LIVECHAT_HOST_UPDATE LiveChat`; `docker start LiveChat`; print `DEPLOYED <v> BACKUP <dir>`. Rollback line printed = `sed` back to the previous image tag (read from the template before editing, kept in `PREV_IMAGE`) + `$LIVECHAT_HOST_UPDATE` + `docker start` + `cp` of the backup.
 - Remote checks after health: `docker logs --since 5m LiveChat 2>&1 | grep -c 'Discord prêt'` ≥ 1; `/admin/` refused from outside: `curl -sk -o /dev/null -w '%{http_code}' --resolve livechat.example.com:4433:127.0.0.1 https://livechat.example.com:4433/admin/` = `403` (source 172.17.0.1 is not an allowed IP).
 
 - [ ] **Step 1: Write the failing tests** on `Get-ServerDeployScript -Version 3.6.0 -Stamp 20261117-120000`:
-  - `Deploy script order`: indices of `docker pull`, `docker stop`, `cmp`, `<Repository>`, `update_container`, `docker start LiveChat` are strictly increasing; contains `livechat-backups/before-3.6.0-20261117-120000`.
+  - `Deploy script order`: indices of `docker pull`, `docker stop`, `cmp`, `<Repository>`, `$LIVECHAT_HOST_UPDATE`, `docker start LiveChat` are strictly increasing; contains `livechat-backups/before-3.6.0-20261117-120000`.
   - `Deploy script restarts container on error`: contains a `trap` whose handler contains `docker start LiveChat` and `PREV_IMAGE`.
   - `Deploy script has no CR and no secrets`: no `\r`; does not contain `docker inspect` or `Config.Env`.
   - `Deploy refuses invalid version`: `Get-ServerDeployScript -Version 'latest'` throws.
 - [ ] **Step 2: Run** the harness — new tests fail.
 - [ ] **Step 3: Implement** both functions and the CLI command.
-- [ ] **Step 4: Run** the harness — all `PASS`. Then a read-only smoke on the host: `"C:/Windows/System32/OpenSSH/ssh.exe" -o BatchMode=yes root@192.0.2.59 "grep '<Repository>' /boot/config/plugins/dockerMan/templates-user/my-LiveChat.xml"` matches the `sed` pattern the script uses, and the `--resolve` curl above returns `403`. Do **not** run a real deploy in this task.
+- [ ] **Step 4: Run** the harness — all `PASS`. Then a read-only smoke on the host: `"C:/Windows/System32/OpenSSH/ssh.exe" -o BatchMode=yes root@192.0.2.59 "grep '<Repository>' $LIVECHAT_HOST_TEMPLATE"` matches the `sed` pattern the script uses, and the `--resolve` curl above returns `403`. Do **not** run a real deploy in this task.
 - [ ] **Step 5: Commit** `Add server deploy to the release tool`.
 
 ### Task 5: GitHub workflows

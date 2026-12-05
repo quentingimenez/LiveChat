@@ -78,6 +78,8 @@ switch ($Command) {
     }
     'deploy-server' {
         if ($Rest.Count -ne 1) { throw (Format-UsageError -Usage 'usage: release.ps1 deploy-server <X.Y.Z> [-Canary]' -Arguments $Rest) }
+        # The host paths missing from .env come from the GitHub variables of the repository.
+        Import-GitHubVariables -Root $root
         Invoke-ServerDeploy -Version $Rest[0] -Canary:$Canary
     }
     default {

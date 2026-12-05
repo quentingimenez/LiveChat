@@ -450,6 +450,82 @@ function Assert-DeploySettings {
     }
 }
 
+# Where the host keeps the files of the server. The repository is public and
+# never holds these paths: each one comes from an environment variable, set in
+# `.env` or read from the GitHub variables of the repository
+# (Import-GitHubVariables), which only its collaborators can read.
+$script:HostPathVariables = [ordered]@{
+    Template = 'LIVECHAT_HOST_TEMPLATE'   # file that describes the container, with its <Repository> image
+    Data     = 'LIVECHAT_HOST_DATA'       # directory of the database
+    Backups  = 'LIVECHAT_HOST_BACKUPS'    # directory that receives one backup per deploy
+    Update   = 'LIVECHAT_HOST_UPDATE'     # command that recreates a container from its template
+}
+
+function Get-HostPathVariableNames {
+    return [string[]]@($script:HostPathVariables.Values)
+}
+
+# The host paths, read from the environment at each call. Throws when one is
+# missing, or is not a plain absolute path: the values are written into a bash
+# script that runs as root on the host. An invalid value is never repeated.
+function Get-HostPaths {
+    $paths = @{}
+    $missing = @()
+    $invalid = @()
+    foreach ($key in $script:HostPathVariables.Keys) {
+        $name = $script:HostPathVariables[$key]
+        $value = [Environment]::GetEnvironmentVariable($name, 'Process')
+        if (-not $value) {
+            $missing += $name
+        } elseif ($value -cnotmatch '\A(/[A-Za-z0-9._-]+)+\z' -or $value -match '(^|/)\.\.?(/|$)') {
+            $invalid += $name
+        } else {
+            $paths[$key] = $value
+        }
+    }
+    if ($missing.Count -gt 0) {
+        throw "missing host path(s) for deploy-server: $($missing -join ', ') (set them in .env or in the GitHub variables of the repository)"
+    }
+    if ($invalid.Count -gt 0) {
+        throw "invalid host path(s): $($invalid -join ', ') (expected an absolute path made of letters, digits, '.', '_', '-' and '/')"
+    }
+    return $paths
+}
+
+# Reads from the GitHub variables of the repository the host paths the
+# environment does not have yet (`.env` and the shell win). A variable GitHub
+# does not have, or a `gh` that cannot answer, leaves the path missing:
+# Get-HostPaths then names it.
+function Import-GitHubVariables {
+    param([string]$Root, [scriptblock]$Fetch)
+    if (-not $Fetch) {
+        $Fetch = {
+            param($name)
+            $out = & gh variable get $name 2>$null
+            if ($LASTEXITCODE -ne 0) { throw "gh variable get $name failed" }
+            return "$out"
+        }
+    }
+    $names = @(Get-HostPathVariableNames | Where-Object { -not [Environment]::GetEnvironmentVariable($_, 'Process') })
+    if ($names.Count -eq 0) { return }
+    if ($Root) { Push-Location -LiteralPath $Root }
+    $savedPreference = $ErrorActionPreference
+    try {
+        # Windows PowerShell 5.1 turns the stderr of a native command into an
+        # error when the preference is Stop.
+        $ErrorActionPreference = 'Continue'
+        foreach ($name in $names) {
+            $value = $null
+            try { $value = & $Fetch $name } catch { $value = $null }
+            $value = "$value".Trim()
+            if ($value) { [Environment]::SetEnvironmentVariable($name, $value, 'Process') }
+        }
+    } finally {
+        $ErrorActionPreference = $savedPreference
+        if ($Root) { Pop-Location }
+    }
+}
+
 # Bash run on the host (stdin of `ssh ... bash -s`): backup, template
 # update, container recreate. On any error the container is started again
 # and the rollback commands are printed.
@@ -457,27 +533,29 @@ function Get-ServerDeployScript {
     param([string]$Version, [string]$Stamp, [switch]$Canary)
     if (-not (Test-ReleaseVersion $Version)) { throw "invalid version '$Version' (expected X.Y.Z)" }
     if ($Stamp -notmatch '^\d{8}-\d{6}$') { throw "invalid stamp '$Stamp' (expected yyyyMMdd-HHmmss)" }
+    $paths = Get-HostPaths
     $lines = @(
         '#!/bin/bash',
         'set -euo pipefail',
         "VERSION='$Version'",
         "IMAGE='$($script:ImageName):$Version'",
-        "TEMPLATE='/boot/config/plugins/dockerMan/templates-user/my-LiveChat.xml'",
-        "DATA='/mnt/user/appdata/livechat'",
-        "BACKUP='/mnt/user/appdata/livechat-backups/before-$Version-$Stamp'",
-        "UPDATE='/usr/local/emhttp/plugins/dynamix.docker.manager/scripts/update_container'",
+        "TEMPLATE='$($paths.Template)'",
+        "TEMPLATE_NAME='$(($paths.Template -split '/')[-1])'",
+        "DATA='$($paths.Data)'",
+        "BACKUP='$($paths.Backups)/before-$Version-$Stamp'",
+        "UPDATE='$($paths.Update)'",
         'STOPPED=0',
         'UPDATING=0',
         'PREV_IMAGE="$(sed -n ''s:.*<Repository>\(.*\)</Repository>.*:\1:p'' "$TEMPLATE" | head -n 1)"',
         'on_error() {',
         '  echo "DEPLOY FAILED (line $1)" >&2',
-        '  if [ "$UPDATING" = 1 ] && [ -f "$BACKUP/my-LiveChat.xml" ]; then',
-        '    cp "$BACKUP/my-LiveChat.xml" "$TEMPLATE"',
+        '  if [ "$UPDATING" = 1 ] && [ -f "$BACKUP/$TEMPLATE_NAME" ]; then',
+        '    cp "$BACKUP/$TEMPLATE_NAME" "$TEMPLATE"',
         '    "$UPDATE" LiveChat >/dev/null 2>&1 || true',
         '  fi',
         '  if [ "$STOPPED" = 1 ]; then docker start LiveChat >/dev/null 2>&1 || true; fi',
         '  echo "previous image: $PREV_IMAGE; container: $(docker ps -a --filter name=^LiveChat$ --format ''{{.Status}}'' 2>/dev/null)" >&2',
-        '  echo "ROLLBACK (if needed): cp $BACKUP/my-LiveChat.xml $TEMPLATE; $UPDATE LiveChat; docker start LiveChat  (database backup in $BACKUP)" >&2',
+        '  echo "ROLLBACK (if needed): cp $BACKUP/$TEMPLATE_NAME $TEMPLATE; $UPDATE LiveChat; docker start LiveChat  (database backup in $BACKUP)" >&2',
         '}',
         'trap ''on_error $LINENO'' ERR',
         '[ -n "$PREV_IMAGE" ]',
@@ -506,8 +584,8 @@ function Get-ServerDeployScript {
         # created once by the user on the host, never by this script
         # (.claude/skills/release/SKILL.md).
         $canaryVars = [string[]]@(
-            "CANARY_DIR='/mnt/user/appdata/livechat-canary'",
-            "CANARY_ENV='/mnt/user/appdata/livechat-canary.env'",
+            "CANARY_DIR='$($paths.Data)-canary'",
+            "CANARY_ENV='$($paths.Data)-canary.env'",
             'CANARY=0'
         )
         $envGate = [string[]]@(
@@ -652,10 +730,10 @@ function Get-ServerPruneScript {
 # deploy fails after the host script succeeded (new image unhealthy).
 function Get-ServerRollbackCommand {
     param([string]$Backup)
-    $template = '/boot/config/plugins/dockerMan/templates-user/my-LiveChat.xml'
-    $update = '/usr/local/emhttp/plugins/dynamix.docker.manager/scripts/update_container'
-    return "docker stop -t 20 LiveChat; cp $Backup/my-LiveChat.xml $template; " +
-        "cp -a $Backup/livechat.sqlite* /mnt/user/appdata/livechat/; $update LiveChat; docker start LiveChat"
+    $paths = Get-HostPaths
+    $name = ($paths.Template -split '/')[-1]
+    return "docker stop -t 20 LiveChat; cp $Backup/$name $($paths.Template); " +
+        "cp -a $Backup/livechat.sqlite* $($paths.Data)/; $($paths.Update) LiveChat; docker start LiveChat"
 }
 
 # Backup dir and previous image from the host script's `DEPLOYED ...` line.
@@ -718,7 +796,9 @@ function Invoke-ServerDeploy {
     if ($env:LIVECHAT_PUBLIC_URL) { $script:PublicUrl = $env:LIVECHAT_PUBLIC_URL }
     if ($env:LIVECHAT_IMAGE_NAME) { $script:ImageName = $env:LIVECHAT_IMAGE_NAME }
     Assert-DeploySettings
-    $stamp = (Get-Date).ToString('yyyyMMdd-HHmmss')
+    # Before anything reaches the host: a missing or unsafe path stops here.
+    [void](Get-HostPaths)
+    $stamp =(Get-Date).ToString('yyyyMMdd-HHmmss')
     $script = Get-ServerDeployScript -Version $Version -Stamp $stamp -Canary:$Canary
     Write-Host "Deploying $($script:ImageName):$Version on $($script:SshHost)"
     $result = Get-DeployResult -Lines (Invoke-RemoteBash $script)
@@ -765,4 +845,5 @@ Export-ModuleMember -Function Get-ReleaseComponents, Get-ComponentVersionSources
     Compare-SemVer, Get-LastReleaseTag, Get-TagPrefix, Set-ComponentVersion,
     Get-ComponentChanges, Get-PendingReleaseTags, Get-ServerDeployScript, Get-ServerCheckScript,
     Get-ServerRollbackCommand, Get-ServerPruneScript, Select-ImageToPrune, Get-DeployResult,
-    Assert-DeploySettings, Import-DotEnv, Invoke-ServerDeploy
+    Assert-DeploySettings, Import-DotEnv, Invoke-ServerDeploy, Get-HostPaths, Get-HostPathVariableNames,
+    Import-GitHubVariables

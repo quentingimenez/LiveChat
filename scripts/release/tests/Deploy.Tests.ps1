@@ -19,7 +19,7 @@ Test-Case 'Deploy script order' {
         Assert-True ($i -gt $previous) "step '$step' is not after the previous one"
         $previous = $i
     }
-    Assert-True ($s.Contains('/mnt/user/appdata/livechat-backups/before-3.6.0-20261117-120000')) 'backup dir'
+    Assert-True ($s.Contains('/srv/backups/livechat/before-3.6.0-20261117-120000')) 'backup dir'
     Assert-True ($s.StartsWith("#!/bin/bash`nset -euo pipefail")) 'strict bash'
 }
 
@@ -92,25 +92,25 @@ Test-Case 'Deploy keeps the previous image until the checks pass' {
 Test-Case 'Deploy error after update restores the template and recreates' {
     $s = Get-ServerDeployScript -Version '3.6.0' -Stamp '20261117-120000'
     $trap = [regex]::Match($s, "(?s)on_error\(\) \{(.*?)\n\}").Groups[1].Value
-    Assert-True ($trap.Contains('UPDATING')) 'trap knows whether update_container ran'
-    Assert-True ($trap.Contains('cp "$BACKUP/my-LiveChat.xml" "$TEMPLATE"')) 'trap restores the template'
+    Assert-True ($trap.Contains('UPDATING')) 'trap knows whether the update command ran'
+    Assert-True ($trap.Contains('cp "$BACKUP/$TEMPLATE_NAME" "$TEMPLATE"')) 'trap restores the template'
     Assert-True ($trap.Contains('"$UPDATE" LiveChat')) 'trap recreates the container'
-    Assert-True ((Get-StepIndex $s 'UPDATING=1') -lt $s.IndexOf('"$UPDATE" LiveChat', (Get-StepIndex $s 'UPDATING=1'))) 'flag set before update_container'
+    Assert-True ((Get-StepIndex $s 'UPDATING=1') -lt $s.IndexOf('"$UPDATE" LiveChat', (Get-StepIndex $s 'UPDATING=1'))) 'flag set before the update command'
 }
 
 Test-Case 'Rollback command restores template and database' {
-    $r = Get-ServerRollbackCommand -Backup '/mnt/user/appdata/livechat-backups/before-3.6.0-20261117-120000'
-    Assert-True ($r.Contains('cp /mnt/user/appdata/livechat-backups/before-3.6.0-20261117-120000/my-LiveChat.xml /boot/config/plugins/dockerMan/templates-user/my-LiveChat.xml')) "template restore: $r"
+    $r = Get-ServerRollbackCommand -Backup '/srv/backups/livechat/before-3.6.0-20261117-120000'
+    Assert-True ($r.Contains('cp /srv/backups/livechat/before-3.6.0-20261117-120000/livechat.xml /srv/containers/livechat.xml')) "template restore: $r"
     Assert-True ($r.Contains('docker stop -t 20 LiveChat')) 'stop before restoring the database'
     Assert-True ($r.Contains('livechat.sqlite')) 'database restore'
-    Assert-True ($r.Contains('update_container LiveChat')) 'recreate'
+    Assert-True ($r.Contains('/usr/local/bin/recreate-container LiveChat')) 'recreate'
     Assert-True ($r.Contains('docker start LiveChat')) 'start'
 }
 
 Test-Case 'Deploy result is parsed from the host output' {
-    $lines = @('  previous image: x', 'DEPLOYED 3.6.0 BACKUP /mnt/user/appdata/livechat-backups/before-3.6.0-20261117-120000 PREVIOUS ghcr.io/quentingimenez/livechat-server:3.5.1')
+    $lines = @('  previous image: x', 'DEPLOYED 3.6.0 BACKUP /srv/backups/livechat/before-3.6.0-20261117-120000 PREVIOUS ghcr.io/quentingimenez/livechat-server:3.5.1')
     $r = Get-DeployResult -Lines $lines
-    Assert-Equal '/mnt/user/appdata/livechat-backups/before-3.6.0-20261117-120000' $r.Backup 'backup'
+    Assert-Equal '/srv/backups/livechat/before-3.6.0-20261117-120000' $r.Backup 'backup'
     Assert-Equal 'ghcr.io/quentingimenez/livechat-server:3.5.1' $r.Previous 'previous'
     Assert-Throws { Get-DeployResult -Lines @('nothing') } 'DEPLOYED'
 }

@@ -12,6 +12,12 @@ ARG PLAYWRIGHT_VERSION=1.65.1
 # Keep in sync with .github/workflows/verification-nightly.yml.
 ARG NEXTEST_VERSION=0.9.151
 ARG MUTANTS_VERSION=27.1.0
+# Keep in sync with android/build-logic versions (compileSdk, buildToolsVersion)
+# and with the JDK of .github/workflows/android.yml.
+ARG ANDROID_CMDLINE_TOOLS_BUILD=17093898
+ARG ANDROID_CMDLINE_TOOLS_SHA256=c71a5ad028f8cd0ed744b0876beb0007f93d082a7ba3e215685bb2b6420da9d3
+ARG ANDROID_PLATFORM=android-36
+ARG ANDROID_BUILD_TOOLS=36.1.0
 
 # The Tauri part of the list mirrors scripts/ci/install-linux-tauri-deps.sh.
 RUN apt-get update \
@@ -21,6 +27,7 @@ RUN apt-get update \
         librsvg2-dev libssl-dev pkg-config patchelf \
         ffmpeg fonts-noto-color-emoji fonts-noto-core \
         gh git jq less openssh-client procps ripgrep sqlite3 tmux unzip util-linux xz-utils \
+        openjdk-21-jdk-headless \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=node /usr/local/bin/node /usr/local/bin/node
@@ -41,7 +48,28 @@ RUN set -eu; \
 # The base image ships an `ubuntu` user on uid 1000: replace it.
 RUN userdel --remove ubuntu \
     && useradd --uid 1000 --create-home --shell /bin/bash coder \
-    && install -d -o coder -g coder /opt/rustup /opt/cargo
+    && install -d -o coder -g coder /opt/rustup /opt/cargo /opt/android-sdk
+
+# Android SDK for android/ (the share app). Owned by coder so that the Android
+# Gradle plugin can add a component it asks for; the pinned ones are enough for
+# the versions named above.
+ENV JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64
+ENV ANDROID_HOME=/opt/android-sdk
+USER coder
+RUN set -eu; \
+    curl --fail --silent --show-error --location --retry 3 \
+        --output /tmp/cmdline-tools.zip \
+        "https://dl.google.com/android/repository/commandlinetools-linux-${ANDROID_CMDLINE_TOOLS_BUILD}_latest.zip"; \
+    echo "${ANDROID_CMDLINE_TOOLS_SHA256}  /tmp/cmdline-tools.zip" | sha256sum --check --status; \
+    mkdir -p "${ANDROID_HOME}/cmdline-tools"; \
+    unzip -q /tmp/cmdline-tools.zip -d "${ANDROID_HOME}/cmdline-tools"; \
+    mv "${ANDROID_HOME}/cmdline-tools/cmdline-tools" "${ANDROID_HOME}/cmdline-tools/latest"; \
+    rm /tmp/cmdline-tools.zip; \
+    yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null; \
+    "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" \
+        "platform-tools" "platforms;${ANDROID_PLATFORM}" "build-tools;${ANDROID_BUILD_TOOLS}" > /dev/null; \
+    rm -rf /home/coder/.android
+USER root
 
 # gh uses the GitHub access that Coder gives to git. /usr/local/bin comes first.
 RUN printf '%s\n' '#!/bin/sh' \
@@ -68,4 +96,4 @@ RUN set -eu; \
         cargo-deny cargo-audit
 USER root
 
-ENV PATH=/home/coder/.cargo/bin:/home/coder/.local/bin:/opt/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ENV PATH=/home/coder/.cargo/bin:/home/coder/.local/bin:/opt/cargo/bin:/opt/android-sdk/cmdline-tools/latest/bin:/opt/android-sdk/platform-tools:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin

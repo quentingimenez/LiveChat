@@ -46,7 +46,8 @@ const outputNames = {
 const CONTENT_SCRIPTS = {
   'youtube-content': 'src/content/youtube.ts',
   'tiktok-content': 'src/content/tiktok.ts',
-  'twitter-content': 'src/content/twitter.ts'
+  'twitter-content': 'src/content/twitter.ts',
+  'twitch-content': 'src/content/twitch.ts'
 };
 
 const readJson = async (path) => JSON.parse(await readFile(path, 'utf8'));

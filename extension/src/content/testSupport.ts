@@ -3,7 +3,7 @@
 import { Window } from 'happy-dom';
 import { vi } from 'vitest';
 
-export type Site = 'twitter' | 'youtube' | 'tiktok';
+export type Site = 'twitter' | 'youtube' | 'tiktok' | 'twitch';
 
 export interface SiteFixture {
   win: Window;
@@ -40,6 +40,13 @@ const SITE_SETUP: Record<Site, { url: string; html: string; marker: string }> = 
     html: '<div class="action-col" data-item-id="123456"><div data-e2e="browse-share-icon"></div><div data-e2e="browse-comment-icon"></div><div data-e2e="browse-like-icon"></div></div>',
     marker: '#lce-tiktok-inline-button',
   },
+  twitch: {
+    url: 'https://www.twitch.tv/somechannel',
+    // Rangée d'icônes sous le lecteur (relevé de décembre 2026) : Partager puis
+    // « Plus d'options ».
+    html: '<div class="channel-actions"><button data-a-target="share-button"></button><button data-a-target="report-button-more-button"></button></div>',
+    marker: 'button[data-lce-twitch-button]',
+  },
 };
 
 /** Vue assouplie sur le Window happy-dom (types DOM incompatibles avec TS lib.dom). */
@@ -61,12 +68,14 @@ interface LooseDocument {
 
 /**
  * Importe un script de site, capture le bouton injecté et les écouteurs runtime.
- * `page` remplace l'adresse ou le HTML de départ du site.
+ * `page` remplace l'adresse ou le HTML de départ du site, ou simule une
+ * extension pas encore configurée (`hasSettings: false`) ou une réponse
+ * d'autorisation quelconque du service worker (`authState`).
  * Les timers du Window délèguent aux timers globaux (donc à ceux de vi.useFakeTimers).
  */
 export const loadSite = async (
   site: Site,
-  page: { url?: string; html?: string } = {},
+  page: { url?: string; html?: string; hasSettings?: boolean; authState?: unknown } = {},
 ): Promise<SiteFixture> => {
   vi.resetModules();
   const setup = { ...SITE_SETUP[site], ...page };
@@ -105,7 +114,10 @@ export const loadSite = async (
     return intervals.length;
   };
   w.setTimeout = (fn: () => void, ms?: number) => {
-    const id = (globalThis.setTimeout as (f: () => void, t: number) => number)(fn, ms ?? 0) as unknown as number;
+    // Un navigateur rend un nombre, Node un objet : le code de production teste
+    // `typeof id === 'number'` avant d'annuler une minuterie, donc le harnais
+    // rend l'identifiant numérique, que `clearTimeout` de Node accepte aussi.
+    const id = Number((globalThis.setTimeout as (f: () => void, t: number) => unknown)(fn, ms ?? 0));
     timeouts.add(id);
     return id;
   };
@@ -126,7 +138,7 @@ export const loadSite = async (
   const onMessage = vi.fn();
   const runtimeSend = vi.fn(async (message: { type: string }) => {
     if (message.type === 'lce/get-auth-state') {
-      return { ok: true, hasSettings: true };
+      return 'authState' in page ? page.authState : { ok: true, hasSettings: page.hasSettings ?? true };
     }
     if (message.type === 'lce/theme:get') {
       return { ok: true, preference: 'dark' };
@@ -153,6 +165,7 @@ export const loadSite = async (
     twitter: () => import('./twitter'),
     youtube: () => import('./youtube'),
     tiktok: () => import('./tiktok'),
+    twitch: () => import('./twitch'),
   };
   await loaders[site]();
   // Le scan initial passe par requestAnimationFrame puis par la vérification
@@ -221,7 +234,7 @@ export const pointer = (
   return trusted(event);
 };
 
-export const sites: Site[] = ['twitter', 'youtube', 'tiktok'];
+export const sites: Site[] = ['twitter', 'youtube', 'tiktok', 'twitch'];
 
 export interface Box {
   left: number;

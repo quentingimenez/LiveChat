@@ -1,7 +1,7 @@
 import { isRecord, toNonEmptyString } from './utils';
 
 export type ToastLevel = 'success' | 'error' | 'info';
-export type SendSource = 'youtube' | 'tiktok' | 'twitter' | 'context-menu' | 'popup';
+export type SendSource = 'youtube' | 'tiktok' | 'twitter' | 'twitch' | 'context-menu' | 'popup';
 
 export const MESSAGE_TYPES = {
   SEND_QUICK: 'lce/send-quick',
@@ -117,6 +117,7 @@ const isValidSendSource = (value: unknown): value is SendSource => {
     value === 'youtube' ||
     value === 'tiktok' ||
     value === 'twitter' ||
+    value === 'twitch' ||
     value === 'context-menu' ||
     value === 'popup'
   );

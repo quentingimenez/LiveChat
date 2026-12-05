@@ -52,6 +52,28 @@ describe('invariants des manifestes (décision C-05)', () => {
     expect(base.host_permissions, SECURITY_REVIEW).toEqual(MEDIA_HOSTS);
   });
 
+  it('n’injecte de content script que sur les hôtes média et les deux hôtes de Twitch', async () => {
+    const base = await readJson('base.json');
+    const scripts = base.content_scripts as Array<{ matches: string[]; js: string[] }>;
+
+    // Twitch n'a pas de permission d'hôte statique : son bouton lit l'adresse de
+    // la page et n'a besoin ni de webRequest ni de messages vers l'onglet. Hôtes
+    // exacts, sans joker : clips., dashboard. et les autres sous-domaines restent
+    // hors de portée.
+    expect(
+      scripts.map(({ js, matches }) => ({ js, matches })),
+      SECURITY_REVIEW,
+    ).toEqual([
+      { js: ['assets/youtube-content.js'], matches: ['https://youtube.com/*', 'https://*.youtube.com/*', 'https://youtu.be/*'] },
+      { js: ['assets/tiktok-content.js'], matches: ['https://tiktok.com/*', 'https://*.tiktok.com/*'] },
+      {
+        js: ['assets/twitter-content.js'],
+        matches: ['https://x.com/*', 'https://*.x.com/*', 'https://twitter.com/*', 'https://*.twitter.com/*'],
+      },
+      { js: ['assets/twitch-content.js'], matches: ['https://twitch.tv/*', 'https://www.twitch.tv/*'] },
+    ]);
+  });
+
   it('ne déclare que les 4 permissions API nécessaires', async () => {
     const base = await readJson('base.json');
 

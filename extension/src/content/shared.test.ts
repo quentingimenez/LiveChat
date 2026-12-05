@@ -128,6 +128,12 @@ describe('allowlist des URL cibles', () => {
     ).toBe('https://www.tiktok.com/@user/live');
   });
 
+  it('accepte une chaîne Twitch et refuse une autre page du site', () => {
+    expect(resolveAllowedActionTarget('twitch', 'https://www.twitch.tv/Idreau_')).toBe('https://www.twitch.tv/idreau_');
+    expect(resolveAllowedActionTarget('twitch', 'https://www.twitch.tv/directory')).toBeNull();
+    expect(resolveAllowedActionTarget('twitch', 'https://evil.example/idreau_')).toBeNull();
+  });
+
   it('refuse un hôte TikTok inconnu', () => {
     expect(resolveAllowedActionTarget('tiktok', 'https://evil.example/@user/video/123456789012345')).toBeNull();
   });

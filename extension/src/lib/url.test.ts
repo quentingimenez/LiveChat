@@ -1,3 +1,6 @@
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import {
   isIngestTargetAllowedForSource,
@@ -5,6 +8,7 @@ import {
   normalizeTikTokLiveUrl,
   normalizeTikTokTargetUrl,
   normalizeTikTokVideoUrl,
+  normalizeTwitchChannelUrl,
   normalizeTwitterStatusUrl,
   normalizeYoutubeUrl,
   resolveIngestTargetUrl,
@@ -92,6 +96,111 @@ describe('url helpers', () => {
     expect(normalizeYoutubeUrl('https://www.youtube.com/shorts/XYZ987?feature=share')).toBe(
       'https://www.youtube.com/shorts/XYZ987',
     );
+  });
+
+  it('ramène la page /live/<id> d’un direct YouTube à sa vidéo', () => {
+    expect(normalizeYoutubeUrl('https://www.youtube.com/live/4t4AQ15yj1M?si=abc')).toBe(
+      'https://www.youtube.com/watch?v=4t4AQ15yj1M',
+    );
+    expect(normalizeYoutubeUrl('https://www.youtube.com/live/4t4AQ15yj1M?t=90')).toBe(
+      'https://www.youtube.com/watch?v=4t4AQ15yj1M&t=90',
+    );
+    expect(normalizeYoutubeUrl('https://www.youtube.com/live')).toBeNull();
+    expect(normalizeYoutubeUrl('https://www.youtube.com/live/')).toBeNull();
+    expect(normalizeYoutubeUrl('https://www.youtube.com/live/4t4AQ15yj1M/chat')).toBeNull();
+    expect(normalizeYoutubeUrl('https://www.youtube.com/feed/live/4t4AQ15yj1M')).toBeNull();
+  });
+
+  it('garde la page du direct d’une chaîne YouTube, sous la forme que le serveur reconnaît', () => {
+    expect(normalizeYoutubeUrl('https://youtube.com/@LofiGirl/live?si=abc#x')).toBe(
+      'https://www.youtube.com/@LofiGirl/live',
+    );
+    expect(normalizeYoutubeUrl('https://m.youtube.com/@LofiGirl/live/')).toBe(
+      'https://www.youtube.com/@LofiGirl/live',
+    );
+    expect(normalizeYoutubeUrl('https://www.youtube.com/channel/UCSJ4gkVC6NrvII8umztf0Ow/live')).toBe(
+      'https://www.youtube.com/channel/UCSJ4gkVC6NrvII8umztf0Ow/live',
+    );
+    expect(normalizeYoutubeUrl('https://www.youtube.com/c/LofiGirl/live')).toBe('https://www.youtube.com/c/LofiGirl/live');
+    expect(normalizeYoutubeUrl('https://www.youtube.com/user/lofi_girl/live')).toBe(
+      'https://www.youtube.com/user/lofi_girl/live',
+    );
+  });
+
+  it('refuse une page de chaîne YouTube qui n’est pas celle de son direct', () => {
+    for (const url of [
+      'https://www.youtube.com/@LofiGirl',
+      'https://www.youtube.com/@LofiGirl/videos',
+      'https://www.youtube.com/@LofiGirl/live/extra',
+      'https://www.youtube.com/feed/@LofiGirl/live',
+      'https://www.youtube.com/feed/channel/UCSJ4gkVC6NrvII8umztf0Ow/live',
+      'https://www.youtube.com/@/live',
+      'https://www.youtube.com/channel//live',
+      'https://www.youtube.com/playlist/abc/live',
+      'https://www.youtube.com/@bad!handle/live',
+      'https://www.youtube.com/c/a+b/live',
+    ]) {
+      expect(normalizeYoutubeUrl(url), url).toBeNull();
+    }
+  });
+
+  it('normalise la page d’une chaîne Twitch', () => {
+    expect(normalizeTwitchChannelUrl('https://www.twitch.tv/Idreau_?referrer=raid#x')).toBe(
+      'https://www.twitch.tv/idreau_',
+    );
+    expect(normalizeTwitchChannelUrl('https://twitch.tv/abc/')).toBe('https://www.twitch.tv/abc');
+    expect(normalizeTwitchChannelUrl('https://m.twitch.tv/abcdefghijklmnopqrstuvwxy')).toBe(
+      'https://www.twitch.tv/abcdefghijklmnopqrstuvwxy',
+    );
+    expect(normalizeTwitchChannelUrl('/idreau_', 'https://www.twitch.tv/directory')).toBe(
+      'https://www.twitch.tv/idreau_',
+    );
+  });
+
+  it('refuse ce qui n’est pas la page d’une chaîne Twitch', () => {
+    for (const url of [
+      'https://www.twitch.tv/',
+      'https://www.twitch.tv/directory',
+      'https://www.twitch.tv/videos',
+      'https://www.twitch.tv/Settings',
+      'https://www.twitch.tv/idreau_/videos',
+      'https://www.twitch.tv/idreau_/clip/Abc',
+      'https://www.twitch.tv/ab',
+      'https://www.twitch.tv/abcdefghijklmnopqrstuvwxyz',
+      'https://www.twitch.tv/bad-name',
+      'https://clips.twitch.tv/idreau_',
+      'https://eviltwitch.tv/idreau_',
+      'http://www.twitch.tv/idreau_',
+    ]) {
+      expect(normalizeTwitchChannelUrl(url), url).toBeNull();
+    }
+  });
+
+  it('refuse chaque page du site que le serveur ne prend pas pour une chaîne Twitch', () => {
+    // Contrat avec le serveur : la liste est lue dans son code, pas recopiée ici.
+    const serverSource = readFileSync(
+      resolve(dirname(fileURLToPath(import.meta.url)), '../../../crates/lc-media/src/live.rs'),
+      'utf8',
+    );
+    const list = /const TWITCH_RESERVED_PATHS: &\[&str\] = &\[([^\]]*)\]/.exec(serverSource);
+    const reserved = [...(list?.[1] ?? '').matchAll(/"([a-z0-9_]+)"/g)].map((match) => match[1]);
+
+    expect(reserved.length, 'liste TWITCH_RESERVED_PATHS introuvable dans live.rs').toBeGreaterThan(20);
+    for (const path of reserved) {
+      expect(normalizeTwitchChannelUrl(`https://www.twitch.tv/${path}`), path).toBeNull();
+    }
+  });
+
+  it('applique à Twitch la règle des cibles par plateforme', () => {
+    expect(isIngestTargetAllowedForSource('twitch', 'https://www.twitch.tv/idreau_')).toBe(true);
+    expect(isIngestTargetAllowedForSource('twitch', 'https://www.twitch.tv/directory')).toBe(false);
+    expect(isIngestTargetAllowedForSource('twitch', 'https://www.youtube.com/watch?v=abc123')).toBe(false);
+    expect(isIngestTargetAllowedForSource('youtube', 'https://www.youtube.com/@LofiGirl/live')).toBe(true);
+  });
+
+  it('envoie la forme canonique d’une chaîne Twitch et laisse passer ses autres pages', () => {
+    expect(resolveIngestTargetUrl('https://twitch.tv/Idreau_?referrer=raid')).toBe('https://www.twitch.tv/idreau_');
+    expect(resolveIngestTargetUrl('https://www.twitch.tv/videos/123456')).toBe('https://www.twitch.tv/videos/123456');
   });
 
   it('normalise une URL TikTok vidéo', () => {

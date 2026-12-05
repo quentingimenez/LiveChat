@@ -7,6 +7,7 @@ import { h, icon } from '../core/dom.js';
 import { seekStepSeconds } from '../core/device-settings.js';
 import { formatDuration, relativeTime } from '../core/format.js';
 import { canAddHistoryToBoard, historyStatus } from '../core/history-status.js';
+import { historyTile } from '../core/history-thumbnail.js';
 import { invoke } from '../core/ipc.js';
 import { jobMeta, jobOriginLabel, jobOriginTitle, jobTitle } from '../core/job-format.js';
 import { queueClock, resumedPlaying } from '../core/queue-clock.js';
@@ -774,6 +775,30 @@ export function renderQueue() {
   return h('div', null, blocks, renderHistory());
 }
 
+// Picture of the media a history row played, so two plays are told apart at a
+// glance. The glyph of the media kind is always there: it shows while the
+// picture loads, and stays when there is none or when it fails to load (signed
+// URL expired, file gone from the server's cache).
+function historyThumb(job) {
+  const tile = historyTile(job);
+  return h(
+    'span',
+    { class: 'history-thumb', 'aria-hidden': 'true' },
+    icon(tile.icon),
+    tile.url
+      ? h('img', {
+          src: tile.url,
+          alt: '',
+          loading: 'lazy',
+          decoding: 'async',
+          draggable: 'false',
+          onLoad: (event) => event.currentTarget.parentElement?.classList.add('has-picture'),
+          onError: (event) => event.currentTarget.remove(),
+        })
+      : null,
+  );
+}
+
 // Last finished/failed plays of the guild, collapsed by default. A job a
 // moderator removed from the queue is `FAILED` in the database but carries
 // `removedAt`: `historyStatus` keeps it apart from a real playback failure.
@@ -792,6 +817,7 @@ function renderHistory() {
       'div',
       { class: 'line is-history' },
       h('span', { class: `history-status ${status.className}`, title: status.title, 'aria-label': status.title }, icon(status.icon)),
+      historyThumb(job),
       jobWhat(job, null),
       h('span', { class: 'sub ellipsis' }, job.authorName ? `par ${job.authorName}` : '—'),
       h('span', { class: 'sub', title: job.finishedAt || '' }, relativeTime(job.finishedAt)),

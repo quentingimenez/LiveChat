@@ -301,6 +301,17 @@
     { id: 'h3', status: 'done', title: 'Vine boom', sourceTitle: null, text: null, authorName: 'Quentin', durationSec: 3, kind: 'audio', origin: 'board', media: items[2].media, finishedAt: new Date(now - 3 * 3600000).toISOString() },
   ];
 
+  // `thumbnail` of a history row, as the server signs it: the cover of a video
+  // or of an audio, the image itself. The text rows, the failed media and one
+  // audio have none; `h2b` points at a picture that does not load, so its tile
+  // falls back to the glyph.
+  const HISTORY_PICTURES = { h0: placeholder(3), h1: placeholder(1), h2b: './fixtures/missing-history-picture.jpg', h3: placeholder(7) };
+  for (const entry of queueHistory) {
+    const url = HISTORY_PICTURES[entry.id];
+    // No `version`: the marker appended to a `data:` URL would corrupt it.
+    entry.thumbnail = url ? { url, width: 320, height: 180 } : null;
+  }
+
   // Guild settings edited from « Réglages » (`PATCH /overlay/admin/settings`).
   let guildName = 'Les Sardines';
   let guestsCanViewBoard = true;

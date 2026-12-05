@@ -1255,6 +1255,10 @@ fn internal_failure() -> IngestionFailure {
 /// ni Bearer ni `?token=`, qui ne sont plus acceptés sur cette route. La
 /// signature couvre `board:{assetId}`, donc une URL de lecture ne peut pas être
 /// rejouée ici (et inversement).
+///
+/// The asset is served when it is on the board of the client's guild (right
+/// `ViewBoard`), or when it is the picture of a media that guild played (right
+/// `ViewQueue`, see [`super::queue::history_picture_exists`]).
 pub async fn get_media(
     State(state): State<AppState>,
     Path(asset_id_raw): Path<String>,
@@ -1373,25 +1377,46 @@ pub async fn get_media(
         },
         Err(db_error) => return db_failure("overlay_media_board.media_member", &db_error),
     };
-    if let Err(response) = ensure_board_visible_for(&state, db, &client.guild_id, role).await {
-        return response;
-    }
-
-    match db
-        .media_board()
-        .guild_references_asset(&client.guild_id, asset_id)
-        .await
-    {
-        Ok(true) => {}
-        Ok(false) => {
+    // Two ways in: a media of the guild's board, for who may see the board;
+    // or the picture of a media the guild played, for who may read the queue
+    // (the history shows it, and that media need not be on the board).
+    let board_visible = ensure_board_visible_for(&state, db, &client.guild_id, role).await;
+    let on_board = match &board_visible {
+        Ok(()) => match db
+            .media_board()
+            .guild_references_asset(&client.guild_id, asset_id)
+            .await
+        {
+            Ok(on_board) => on_board,
+            Err(db_error) => return db_failure("overlay_media_board.media_binding", &db_error),
+        },
+        Err(_) => false,
+    };
+    if !on_board {
+        let can_view_queue = state
+            .rights
+            .allowed(Surface::Overlay, Action::ViewQueue, role.into());
+        let in_history = can_view_queue
+            && match super::queue::history_picture_exists(db, &client.guild_id, asset_id).await {
+                Ok(in_history) => in_history,
+                Err(sqlx_error) => {
+                    return db_failure(
+                        "overlay_media_board.media_history",
+                        &lc_db::DbError::from(sqlx_error),
+                    )
+                }
+            };
+        if !in_history {
+            if let Err(response) = board_visible {
+                return response;
+            }
             tracing::warn!(
                 asset_id = %asset_key,
                 guild_id = client.guild_id.as_str(),
-                "média absent du board de la guilde : refus"
+                "média absent du board et de l'historique de la guilde : refus"
             );
             return super::media::media_not_found();
         }
-        Err(db_error) => return db_failure("overlay_media_board.media_binding", &db_error),
     }
     let asset = match db.media_assets().get(asset_id).await {
         Ok(Some(asset)) => asset,

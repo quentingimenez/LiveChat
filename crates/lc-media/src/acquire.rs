@@ -23,16 +23,22 @@ use tokio::process::{Child, ChildStderr, ChildStdout, Command};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
+use crate::card_overlay::ProgressiveCard;
 use crate::config::MediaConfig;
-use crate::download::{add_source_cookie_args_named, ytdlp_common_args, YtdlpOptions};
+use crate::download::{
+    add_source_cookie_args_named, prepare_tweet_card_content, ytdlp_common_args, YtdlpOptions,
+};
 use crate::error::{MediaError, MediaErrorCode, MediaResult};
 use crate::growing::{growing_file, GrowingFile, GrowingWriter};
 use crate::http;
 use crate::resolve::tiktok::{self, TikTokPage};
+use crate::resolve::twitter::{self, VideoVariant};
 use crate::source::{
-    is_tiktok_music_url, kind_from_url, tiktok_comment_id, tiktok_post_kind, MediaSource,
-    SourceKind, TikTokPostKind,
+    is_tiktok_music_url, kind_from_url, tiktok_comment_id, tiktok_post_kind, tweet_status_id,
+    MediaSource, SourceKind, TikTokPostKind,
 };
+use crate::tiktok_comment::prepare_comment_card;
+use crate::tweet_card::CardVideoTarget;
 use crate::web;
 
 /// Taille d'un bloc lu dans la sortie d'un processus `yt-dlp`.
@@ -71,6 +77,23 @@ pub enum AcquirePlan {
     },
     /// A growing file of the caller, such as an upload.
     Borrowed(BorrowedFile),
+}
+
+/// What a progressive stream acquires, and the card it shows the video in.
+pub struct SourcePlan {
+    /// How the media is acquired.
+    pub acquire: AcquirePlan,
+    /// Card laid over the video: a tweet, or a shared TikTok comment.
+    pub card: Option<ProgressiveCard>,
+}
+
+impl From<AcquirePlan> for SourcePlan {
+    fn from(acquire: AcquirePlan) -> Self {
+        Self {
+            acquire,
+            card: None,
+        }
+    }
 }
 
 /// What keeps a borrowed file readable, dropped with its last reader.
@@ -149,12 +172,8 @@ pub(crate) fn plan_tiktok_page(
     })
 }
 
-/// Refuses, before its page is read, a TikTok link that is not streamed.
-///
-/// A music page has no video stream and a photo post is a carousel. A shared
-/// comment (`share_comment_id`) is played as the comment card over its video,
-/// which only the full download renders: streaming the video would show it
-/// bare.
+/// Refuses, before its page is read, a TikTok link that is not streamed: a
+/// music page has no video stream and a photo post is a carousel.
 pub(crate) fn refuse_tiktok_before_fetch(url: &str) -> MediaResult<()> {
     if is_tiktok_music_url(url) {
         return Err(unsupported(
@@ -166,66 +185,163 @@ pub(crate) fn refuse_tiktok_before_fetch(url: &str) -> MediaResult<()> {
             "les publications photo TikTok ne sont pas lues en flux progressif",
         ));
     }
-    if tiktok_comment_id(url).is_some() {
-        return Err(unsupported(
-            "un commentaire TikTok partagé est rendu en carte, hors du flux progressif",
-        ));
-    }
     Ok(())
+}
+
+/// The video a stream can show in a tweet card, and the slot it fills.
+///
+/// A tweet without video is a still card, and a tweet whose quoted tweet has a
+/// video of its own needs both videos at once: the full download renders them.
+pub(crate) fn tweet_card_video(
+    payload: &serde_json::Value,
+) -> MediaResult<(CardVideoTarget, String)> {
+    let own = twitter::tweet_video_variants(payload);
+    let quoted = twitter::quoted_tweet_video_variants(payload);
+    match (own.is_empty(), quoted.is_empty()) {
+        (false, true) => best_mp4(&own).map(|url| (CardVideoTarget::Parent, url)),
+        (true, false) => best_mp4(&quoted).map(|url| (CardVideoTarget::Quoted, url)),
+        (true, true) => Err(unsupported(
+            "un tweet sans vidéo est une carte fixe, rendue par le téléchargement complet",
+        )),
+        (false, false) => Err(unsupported(
+            "un tweet et sa citation portant chacun une vidéo sont assemblés par le \
+             téléchargement complet",
+        )),
+    }
+}
+
+/// URL of the best MP4 variant: an HLS playlist cannot be spooled as a file.
+fn best_mp4(variants: &[VideoVariant]) -> MediaResult<String> {
+    let mp4: Vec<VideoVariant> = variants
+        .iter()
+        .filter(|variant| variant.content_type.contains("mp4"))
+        .cloned()
+        .collect();
+    twitter::pick_variant(&mp4)
+        .map(|best| best.url.clone())
+        .ok_or_else(|| unsupported("cette vidéo de tweet n'a aucune variante MP4"))
+}
+
+/// Plans a tweet from its syndication payload: its video, shown in its card.
+pub(crate) async fn plan_tweet(
+    payload: &serde_json::Value,
+    config: &MediaConfig,
+) -> MediaResult<SourcePlan> {
+    let (target, url) = tweet_card_video(payload)?;
+    let scratch = scratch_dir()?;
+    let content = prepare_tweet_card_content(payload, config, scratch.path()).await;
+    Ok(SourcePlan {
+        acquire: AcquirePlan::Http {
+            url,
+            headers: Vec::new(),
+        },
+        card: Some(ProgressiveCard::Tweet {
+            content: Box::new(content),
+            target,
+        }),
+    })
+}
+
+/// Card of a shared TikTok comment; `None` when the comment cannot be found,
+/// and the video then plays alone, as the full download does.
+async fn tiktok_comment_card(
+    source: &MediaSource,
+    comment_id: &str,
+    config: &MediaConfig,
+) -> Option<ProgressiveCard> {
+    let prepared = match scratch_dir() {
+        Ok(scratch) => prepare_comment_card(source, comment_id, config, scratch.path()).await,
+        Err(error) => Err(error),
+    };
+    match prepared {
+        Ok(card) => Some(ProgressiveCard::TikTokComment { card }),
+        Err(error) => {
+            tracing::warn!(
+                %comment_id,
+                "carte du commentaire TikTok indisponible, repli sur la vidéo : {error}"
+            );
+            None
+        }
+    }
+}
+
+/// Directory where the pictures of a card are converted, removed when dropped.
+fn scratch_dir() -> MediaResult<tempfile::TempDir> {
+    tempfile::TempDir::new().map_err(|error| {
+        MediaError::from_io(
+            MediaErrorCode::DownloadFailed,
+            "dossier des images de la carte",
+            &error,
+        )
+    })
 }
 
 /// Décide comment acquérir une source, sans télécharger son média.
 ///
-/// YouTube part en deux pistes ; TikTok et un fichier direct passent par
-/// HTTP ; une source inconnue connue de `yt-dlp` passe par un seul processus.
-/// A tweet is refused: it is played as its card (text, author, photos, video
-/// in its slot), which only the full download renders.
+/// YouTube part en deux pistes ; TikTok, la vidéo d'un tweet et un fichier
+/// direct passent par HTTP ; une source inconnue connue de `yt-dlp` passe par
+/// un seul processus. A tweet and a shared TikTok comment are shown in their
+/// card, prepared here (text, author, pictures) and laid over the video by the
+/// stream.
 pub async fn plan_acquisition(
     source: &MediaSource,
     config: &MediaConfig,
-) -> MediaResult<AcquirePlan> {
-    match source.source_kind {
-        SourceKind::YouTube => Ok(AcquirePlan::Split {
+) -> MediaResult<SourcePlan> {
+    let acquire = match source.source_kind {
+        SourceKind::YouTube => AcquirePlan::Split {
             url: source.canonical_url.clone(),
-        }),
+        },
         SourceKind::TikTok => {
             // Decided from the URL alone: the page fetch would run for nothing.
             refuse_tiktok_before_fetch(&source.canonical_url)?;
             let page = tiktok::fetch_tiktok_page(config, &source.canonical_url).await?;
-            plan_tiktok_page(source, &page, config)
+            let acquire = plan_tiktok_page(source, &page, config)?;
+            let card = match tiktok_comment_id(&source.canonical_url) {
+                Some(comment_id) => tiktok_comment_card(source, &comment_id, config).await,
+                None => None,
+            };
+            return Ok(SourcePlan { acquire, card });
         }
-        SourceKind::Twitter => Err(unsupported(
-            "un tweet est rendu en carte, hors du flux progressif",
-        )),
+        SourceKind::Twitter => {
+            let Some(status_id) = tweet_status_id(&source.canonical_url) else {
+                return Err(unsupported("ce lien X ne désigne aucun tweet"));
+            };
+            let Some(payload) = twitter::fetch_syndication_payload(config, &status_id).await else {
+                return Err(unsupported(
+                    "ce tweet est illisible avant son téléchargement",
+                ));
+            };
+            return plan_tweet(&payload, config).await;
+        }
         SourceKind::DirectMedia => {
             // A page host known to yt-dlp is a page, not a media URL: spooling
             // its HTML as if it were the video would poison the file.
             if web::allows_ytdlp_fallback(&source.canonical_url) {
-                return Ok(AcquirePlan::YtdlpSingle {
+                AcquirePlan::YtdlpSingle {
                     url: source.canonical_url.clone(),
-                });
-            }
-            let kind = kind_from_url(&source.canonical_url);
-            if matches!(kind, Some(MediaKind::Video | MediaKind::Audio))
-                && !url_path_ends_with_m3u8(&source.canonical_url)
+                }
+            } else if matches!(
+                kind_from_url(&source.canonical_url),
+                Some(MediaKind::Video | MediaKind::Audio)
+            ) && !url_path_ends_with_m3u8(&source.canonical_url)
             {
-                Ok(AcquirePlan::Http {
+                AcquirePlan::Http {
                     url: source.canonical_url.clone(),
                     headers: Vec::new(),
-                })
+                }
             } else {
-                Err(unsupported(
+                return Err(unsupported(
                     "cette source n'est pas un fichier lisible en flux progressif",
-                ))
+                ));
             }
         }
-        SourceKind::Unknown => Err(unsupported(
-            "cette source n'est pas prise en charge en flux progressif",
-        )),
-        SourceKind::Tenor | SourceKind::LocalFile | SourceKind::Gtts => Err(unsupported(
-            "cette source n'est pas prise en charge en flux progressif",
-        )),
-    }
+        SourceKind::Unknown | SourceKind::Tenor | SourceKind::LocalFile | SourceKind::Gtts => {
+            return Err(unsupported(
+                "cette source n'est pas prise en charge en flux progressif",
+            ));
+        }
+    };
+    Ok(acquire.into())
 }
 
 /// Fichiers en croissance produits par une acquisition.
@@ -1064,6 +1180,7 @@ mod tests {
         match plan_acquisition(&source, &config)
             .await
             .expect("plan YouTube")
+            .acquire
         {
             AcquirePlan::Split { url: planned } => assert_eq!(planned, url),
             _ => panic!("une vidéo YouTube doit être acquise en deux pistes"),
@@ -1100,6 +1217,7 @@ mod tests {
         match plan_acquisition(&source, &config)
             .await
             .expect("plan média direct")
+            .acquire
         {
             AcquirePlan::Http {
                 url: planned,
@@ -1134,6 +1252,7 @@ mod tests {
         match plan_acquisition(&source, &config)
             .await
             .expect("repli yt-dlp")
+            .acquire
         {
             AcquirePlan::YtdlpSingle { url: planned } => assert_eq!(planned, url),
             _ => panic!("une page générique connue de yt-dlp passe par un processus"),
@@ -1212,44 +1331,146 @@ mod tests {
         }
     }
 
-    /// A video tweet is played inside its card (text, author, video in its
-    /// slot), which only the full download renders: streaming its raw MP4
-    /// would show the bare video instead of the card.
-    #[tokio::test]
-    async fn a_tweet_is_left_to_its_card() {
-        let config = MediaConfig::default();
-        let url = "https://x.com/someone/status/1890000000000000000";
-        let source = MediaSource::from_canonical("x", url);
-        assert_eq!(source.source_kind, SourceKind::Twitter);
+    fn variant(url: &str, content_type: &str, bitrate: Option<u64>) -> serde_json::Value {
+        let mut variant = serde_json::json!({ "url": url, "content_type": content_type });
+        if let Some(bitrate) = bitrate {
+            variant["bitrate"] = serde_json::json!(bitrate);
+        }
+        variant
+    }
 
-        match plan_acquisition(&source, &config).await {
-            Err(error) => assert!(error.is(MediaErrorCode::UnsupportedSource)),
-            Ok(_) => panic!("a tweet must be rendered as a card, not streamed raw"),
+    fn video_media(variants: Vec<serde_json::Value>) -> serde_json::Value {
+        serde_json::json!([{
+            "type": "video",
+            "video_info": { "aspect_ratio": [16, 9], "variants": variants }
+        }])
+    }
+
+    /// A tweet whose own video has an MP4 variant, and an HLS playlist.
+    fn video_tweet() -> serde_json::Value {
+        serde_json::json!({
+            "text": "a tweet with a video",
+            "user": { "name": "Someone", "screen_name": "someone" },
+            "mediaDetails": video_media(vec![
+                variant("https://video.twimg.com/low.mp4", "video/mp4", Some(100)),
+                variant("https://video.twimg.com/high.mp4", "video/mp4", Some(900)),
+                variant("https://video.twimg.com/master.m3u8", "application/x-mpegURL", None),
+            ]),
+        })
+    }
+
+    /// A video tweet streams its best MP4 variant into the slot of its own
+    /// video; a quoted video alone fills the quoted slot.
+    #[test]
+    fn a_tweet_streams_the_video_of_its_card() {
+        assert_eq!(
+            tweet_card_video(&video_tweet()).expect("own video"),
+            (
+                CardVideoTarget::Parent,
+                "https://video.twimg.com/high.mp4".to_string()
+            )
+        );
+
+        let quoting = serde_json::json!({
+            "text": "look at this",
+            "quoted_tweet": {
+                "text": "the quoted video",
+                "mediaDetails": video_media(vec![
+                    variant("https://video.twimg.com/quoted.mp4", "video/mp4", Some(500)),
+                ]),
+            },
+        });
+        assert_eq!(
+            tweet_card_video(&quoting).expect("quoted video"),
+            (
+                CardVideoTarget::Quoted,
+                "https://video.twimg.com/quoted.mp4".to_string()
+            )
+        );
+    }
+
+    /// A still card, two videos at once or an HLS-only video are left to the
+    /// full download.
+    #[test]
+    fn a_tweet_card_the_stream_cannot_show_is_refused() {
+        let photo = serde_json::json!({
+            "text": "a photo",
+            "mediaDetails": [{
+                "type": "photo",
+                "media_url_https": "https://pbs.twimg.com/media/photo.jpg"
+            }],
+        });
+        let mut both = video_tweet();
+        both["quoted_tweet"] = serde_json::json!({
+            "text": "another video",
+            "mediaDetails": video_media(vec![
+                variant("https://video.twimg.com/quoted.mp4", "video/mp4", Some(500)),
+            ]),
+        });
+        let hls = serde_json::json!({
+            "text": "hls only",
+            "mediaDetails": video_media(vec![
+                variant("https://video.twimg.com/master.m3u8", "application/x-mpegURL", None),
+            ]),
+        });
+        for (name, payload) in [("photo", photo), ("two videos", both), ("hls", hls)] {
+            match tweet_card_video(&payload) {
+                Err(error) => assert!(error.is(MediaErrorCode::UnsupportedSource), "{name}"),
+                Ok(found) => panic!("{name}: {found:?}"),
+            }
         }
     }
 
-    /// A shared TikTok comment is played as the comment card over its video,
-    /// which only the full download renders; a plain video still streams.
+    /// The plan of a video tweet downloads its MP4 and carries its card, its
+    /// video in the tweet's own slot.
+    #[tokio::test]
+    async fn a_video_tweet_is_planned_with_its_card() {
+        let mut config = MediaConfig::default();
+        config.translate.enabled = false;
+
+        let plan = plan_tweet(&video_tweet(), &config).await.expect("plan");
+
+        match plan.acquire {
+            AcquirePlan::Http { url, headers } => {
+                assert_eq!(url, "https://video.twimg.com/high.mp4");
+                assert!(headers.is_empty());
+            }
+            _ => panic!("a tweet video is fetched over HTTP"),
+        }
+        match plan.card {
+            Some(ProgressiveCard::Tweet { content, target }) => {
+                assert_eq!(target, CardVideoTarget::Parent);
+                assert_eq!(content.text, "a tweet with a video");
+                assert!(content.video.is_some(), "the card keeps its video slot");
+            }
+            other => panic!("a tweet card is expected: {other:?}"),
+        }
+    }
+
+    /// A shared comment streams like its video (its card is added when the
+    /// comment is found); music and photo posts are refused before the page.
     #[test]
-    fn a_shared_tiktok_comment_is_left_to_its_card() {
+    fn only_music_and_photo_posts_are_refused_before_the_page() {
         let comment = "https://www.tiktok.com/@_/video/7311111111111111111?share_comment_id=7322222222222222222";
         assert_eq!(classify_source(comment), SourceKind::TikTok);
-        match refuse_tiktok_before_fetch(comment) {
-            Err(error) => assert!(error.is(MediaErrorCode::UnsupportedSource)),
-            Ok(()) => panic!("a shared comment must be rendered as a card, not streamed raw"),
-        }
-
-        let photo = "https://www.tiktok.com/@_/photo/7311111111111111111";
-        match refuse_tiktok_before_fetch(photo) {
-            Err(error) => assert!(error.is(MediaErrorCode::UnsupportedSource)),
-            Ok(()) => panic!("a photo post is a carousel"),
-        }
-
+        assert!(
+            refuse_tiktok_before_fetch(comment).is_ok(),
+            "a shared comment streams"
+        );
         let video = "https://www.tiktok.com/@_/video/7311111111111111111";
         assert!(
             refuse_tiktok_before_fetch(video).is_ok(),
             "a plain video streams"
         );
+
+        let photo = "https://www.tiktok.com/@_/photo/7311111111111111111";
+        let music = "https://www.tiktok.com/music/original-sound-7711501626669845279";
+        for refused in [photo, music] {
+            match refuse_tiktok_before_fetch(refused) {
+                Err(error) => assert!(error.is(MediaErrorCode::UnsupportedSource)),
+                Ok(()) => panic!("{refused} must be refused"),
+            }
+        }
     }
 
     #[test]

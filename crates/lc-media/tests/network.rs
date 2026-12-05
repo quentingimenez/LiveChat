@@ -444,3 +444,131 @@ async fn downloads_a_multi_segment_file_when_the_server_supports_ranges() {
         "{log}"
     );
 }
+
+/// Streams `url` as the server does, its card laid over the video while it
+/// downloads; returns the card, the probed source and the probed output, and
+/// keeps a frame at 2 s in `target/progressive-card-gallery/<name>.png`.
+async fn stream_with_its_card(
+    url: &str,
+    name: &str,
+) -> (
+    lc_media::card_overlay::ProgressiveCard,
+    (u32, u32),
+    lc_media::probe::ProbeInfo,
+    lc_media::probe::ProbeInfo,
+) {
+    use std::sync::Arc;
+
+    use lc_media::acquire::{plan_acquisition, start_acquisition};
+    use lc_media::card_overlay::CardOverlay;
+    use lc_media::fragmented::{
+        card_video_treatment, FragmentedJob, FragmentedOutput, InputFeed, OutputInputs,
+    };
+    use lc_media::growing::growing_file;
+    use lc_media::source::MediaSource;
+    use lc_media::transcode::AudioLevel;
+
+    let config = MediaConfig::default();
+    let limit = std::time::Duration::from_secs(60);
+    let dir = tempfile::TempDir::new().unwrap();
+    let source = MediaSource::from_raw(url).expect("source");
+    let plan = plan_acquisition(&source, &config).await.expect("plan");
+    let card = plan.card.clone().expect("a card for this link");
+    let acquired = start_acquisition(plan.acquire, &config, dir.path())
+        .await
+        .expect("acquisition");
+    acquired.main.wait_finished().await.expect("download");
+    let source_probe = lc_media::probe::probe(&config.tools.ffprobe, acquired.main.path(), limit)
+        .await
+        .expect("probe source");
+
+    let rendered = card
+        .render(source_probe.width, source_probe.height)
+        .expect("render");
+    let overlay = Arc::new(
+        CardOverlay::write(
+            &rendered,
+            card.target(),
+            config.video.max_height,
+            dir.path(),
+        )
+        .expect("overlay"),
+    );
+    let (writer, output) = growing_file(dir.path().join("out.mp4")).expect("output");
+    let job = FragmentedJob {
+        inputs: OutputInputs::Single {
+            from: InputFeed::Stdin(acquired.main.clone()),
+        },
+        start_cs: 0,
+        video: card_video_treatment(&source_probe, &config, false).expect("treatment"),
+        level: AudioLevel::Keep,
+        card: Some(Arc::clone(&overlay)),
+    };
+    let _live = FragmentedOutput::spawn(&config, job, writer).expect("spawn");
+    output.wait_finished().await.expect("output");
+    let output_probe = lc_media::probe::probe(&config.tools.ffprobe, output.path(), limit)
+        .await
+        .expect("probe output");
+
+    let gallery = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/progressive-card-gallery");
+    std::fs::create_dir_all(&gallery).unwrap();
+    let frame = gallery.join(format!("{name}.png"));
+    let status = std::process::Command::new(&config.tools.ffmpeg)
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-ss", "2", "-i"])
+        .arg(output.path())
+        .args(["-frames:v", "1"])
+        .arg(&frame)
+        .status()
+        .expect("ffmpeg");
+    assert!(status.success(), "frame of the output");
+    (
+        card,
+        (overlay.width(), overlay.height()),
+        source_probe,
+        output_probe,
+    )
+}
+
+#[tokio::test]
+#[ignore = "nécessite un accès réseau + ffmpeg"]
+async fn streams_a_video_tweet_inside_its_card() {
+    let (card, size, source, output) =
+        stream_with_its_card("https://x.com/elonmusk/status/1585341984679469056", "tweet").await;
+    // The same card as the full download (1080 wide), the video inside it.
+    assert!(matches!(
+        card,
+        lc_media::card_overlay::ProgressiveCard::Tweet { .. }
+    ));
+    assert_eq!(size.0, 1080);
+    assert_eq!((output.width, output.height), (Some(size.0), Some(size.1)));
+    assert_ne!((output.width, output.height), (source.width, source.height));
+    assert_eq!(output.has_audio, source.has_audio);
+    let (played, downloaded) = (output.duration_sec.unwrap(), source.duration_sec.unwrap());
+    assert!(
+        (played - downloaded).abs() < 0.5,
+        "{played} s for {downloaded} s"
+    );
+}
+
+#[tokio::test]
+#[ignore = "nécessite un accès réseau + ffmpeg"]
+async fn streams_a_shared_tiktok_comment_inside_its_card() {
+    let (card, size, source, output) = stream_with_its_card(
+        "https://www.tiktok.com/@_/video/7707202086697487646?share_comment_id=7707256588990661390",
+        "tiktok-comment",
+    )
+    .await;
+    assert!(matches!(
+        card,
+        lc_media::card_overlay::ProgressiveCard::TikTokComment { .. }
+    ));
+    assert_eq!((output.width, output.height), (Some(size.0), Some(size.1)));
+    assert!(size.1 > size.0, "a comment card is tall");
+    assert_eq!(output.has_audio, source.has_audio);
+    let (played, downloaded) = (output.duration_sec.unwrap(), source.duration_sec.unwrap());
+    assert!(
+        (played - downloaded).abs() < 0.5,
+        "{played} s for {downloaded} s"
+    );
+}

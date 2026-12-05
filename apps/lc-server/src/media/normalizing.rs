@@ -19,14 +19,17 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use lc_domain::MediaKind;
-use lc_media::acquire::{start_acquisition as start_acquire, AcquirePlan, Acquired, BorrowedFile};
+use lc_media::acquire::{
+    start_acquisition as start_acquire, AcquirePlan, Acquired, BorrowedFile, SourcePlan,
+};
+use lc_media::card_overlay::{CardOverlay, ProgressiveCard};
 use lc_media::config::{MediaConfig, VideoEncoder};
 use lc_media::declared_duration::declares_duration;
 use lc_media::error::{MediaError, MediaErrorCode, MediaResult};
 use lc_media::fragment_cut::{CutSearch, CutState, FragmentCut};
 use lc_media::fragmented::{
-    cut_video_treatment, plan_video_treatment, window_video_treatment, FragmentedJob,
-    FragmentedOutput, InputFeed, OutputInputs, VideoTreatment,
+    card_video_treatment, cut_video_treatment, plan_video_treatment, window_video_treatment,
+    FragmentedJob, FragmentedOutput, InputFeed, OutputInputs, VideoTreatment,
 };
 use lc_media::growing::{growing_file, GrowingFile, GrowingWriter};
 use lc_media::ingest::enforce_video_duration_limit;
@@ -410,6 +413,8 @@ struct Shared {
     treatment: VideoTreatment,
     probed: ProbeInfo,
     outcome: NormalizedOutcome,
+    /// Card the video is shown in, laid over every output read from the source.
+    card: Option<Arc<CardOverlay>>,
     spool_dir: PathBuf,
     /// The first generation was aborted: the acquisition goes with the last
     /// output that may still read it.
@@ -539,6 +544,9 @@ impl Drop for OpenGuard {
 impl NormalizingSource {
     /// Acquires `plan`, decides its level and starts the normalized output.
     ///
+    /// A card in `plan` is rendered once the video is probed and laid over the
+    /// video of every output read from the source.
+    ///
     /// `track_sec_hint` is the duration found by the resolver; it is used when
     /// the probe has none. The returned source holds the first output; its
     /// [`ProgressiveSource::window`] opens later outputs without measuring
@@ -548,12 +556,17 @@ impl NormalizingSource {
     pub async fn open(
         processes: Arc<dyn MediaProcesses>,
         config: &MediaConfig,
-        plan: AcquirePlan,
+        plan: SourcePlan,
         spool_dir: &Path,
         policy: GainPolicy,
         track_sec_hint: Option<f64>,
     ) -> MediaResult<Arc<NormalizingSource>> {
         let log_started = std::time::Instant::now();
+        let SourcePlan {
+            acquire: plan,
+            card,
+        } = plan;
+        let carded = card.is_some();
         let source_kind = source_kind(&plan);
         let split = matches!(&plan, AcquirePlan::Split { .. });
         let mut guard = OpenGuard::default();
@@ -581,9 +594,10 @@ impl NormalizingSource {
                 let mut probed = processes.probe_growing(config, &acquired.main).await?;
                 probed.duration_sec = probed.duration_sec.or(track_sec_hint);
                 let _sent = track_sec_tx.send(probed.duration_sec);
-                let planned = plan_video_treatment(&probed, config, false);
+                let planned = video_treatment(carded, &probed, config, false)?;
                 let treatment = if matches!(planned, VideoTreatment::Encode { .. }) {
-                    plan_video_treatment(&probed, config, processes.nvenc_available(config).await)
+                    let nvenc = processes.nvenc_available(config).await;
+                    video_treatment(carded, &probed, config, nvenc)?
                 } else {
                     planned
                 };
@@ -731,6 +745,13 @@ impl NormalizingSource {
             },
         };
 
+        let card = match card {
+            Some(card) => Some(Arc::new(
+                write_card(card, &probed, config.video.max_height, spool_dir).await?,
+            )),
+            None => None,
+        };
+
         let no_video = treatment == VideoTreatment::NoVideo;
         let (writer, output) = growing_file(normalized_path(spool_dir, no_video))?;
         guard.output = Some(output.clone());
@@ -739,6 +760,7 @@ impl NormalizingSource {
             start_cs: 0,
             video: treatment.clone(),
             level: level.clone(),
+            card: card.clone(),
         };
         let live: Arc<dyn LiveOutput> = Arc::from(processes.spawn_fragmented(config, job, writer)?);
         guard.live = Some(Arc::clone(&live));
@@ -750,15 +772,17 @@ impl NormalizingSource {
             decision = outcome_name(&outcome),
             gain_db = level_gain_db(&level),
             video = treatment_name(&treatment),
+            card = card.is_some(),
             "progressive: first fragment"
         );
 
+        let (width, height) = played_size(&probed, card.as_deref());
         let head = ProgressiveHead {
             content_type: if no_video { AUDIO_MIME } else { VIDEO_MIME }.to_string(),
             total_bytes: None,
             duration_cs: probed.duration_cs(),
-            width: probed.width.map(i64::from),
-            height: probed.height.map(i64::from),
+            width,
+            height,
         };
 
         let source = Arc::new(NormalizingSource {
@@ -771,6 +795,7 @@ impl NormalizingSource {
                 treatment,
                 probed,
                 outcome,
+                card,
                 spool_dir: spool_dir.to_path_buf(),
                 retired: AtomicBool::new(false),
             }),
@@ -839,6 +864,8 @@ impl NormalizingSource {
             start_cs,
             video: cut_video_treatment(video.clone()),
             level: AudioLevel::Keep,
+            // The output already shows the card.
+            card: None,
         };
         Some((job, Some(entered)))
     }
@@ -857,6 +884,7 @@ impl NormalizingSource {
             start_cs,
             video,
             level: shared.level.clone(),
+            card: shared.card.clone(),
         }
     }
 
@@ -893,12 +921,13 @@ impl NormalizingSource {
             origin,
             "progressive: window"
         );
+        let (width, height) = played_size(&shared.probed, shared.card.as_deref());
         let head = ProgressiveHead {
             content_type: if no_video { AUDIO_MIME } else { VIDEO_MIME }.to_string(),
             total_bytes: None,
             duration_cs: self.head.duration_cs,
-            width: shared.probed.width.map(i64::from),
-            height: shared.probed.height.map(i64::from),
+            width,
+            height,
         };
         Ok(Arc::new(NormalizingSource {
             shared: Arc::clone(shared),
@@ -1011,6 +1040,54 @@ impl ProgressiveSource for NormalizingSource {
 
     fn whole_upload(&self) -> Option<BorrowedFile> {
         self.shared.acquired.whole_borrowed()
+    }
+}
+
+/// Video treatment of the source: always encoded when it is shown in a card.
+fn video_treatment(
+    carded: bool,
+    probed: &ProbeInfo,
+    config: &MediaConfig,
+    nvenc_available: bool,
+) -> MediaResult<VideoTreatment> {
+    if carded {
+        card_video_treatment(probed, config, nvenc_available)
+    } else {
+        Ok(plan_video_treatment(probed, config, nvenc_available))
+    }
+}
+
+/// Renders `card` for the probed video and writes its pictures under `dir`.
+async fn write_card(
+    card: ProgressiveCard,
+    probed: &ProbeInfo,
+    max_height: u32,
+    dir: &Path,
+) -> MediaResult<CardOverlay> {
+    let (width, height) = (probed.width, probed.height);
+    let dir = dir.to_path_buf();
+    // Laying out the text and drawing the card is CPU work.
+    tokio::task::spawn_blocking(move || {
+        let rendered = card.render(width, height)?;
+        CardOverlay::write(&rendered, card.target(), max_height, &dir)
+    })
+    .await
+    .map_err(|error| {
+        MediaError::new(
+            MediaErrorCode::TranscodeFailed,
+            format!("rendu de la carte interrompu : {error}"),
+        )
+    })?
+}
+
+/// Size of the played video: the card's when the video is shown in one.
+fn played_size(probed: &ProbeInfo, card: Option<&CardOverlay>) -> (Option<i64>, Option<i64>) {
+    match card {
+        Some(card) => (
+            Some(i64::from(card.width())),
+            Some(i64::from(card.height())),
+        ),
+        None => (probed.width.map(i64::from), probed.height.map(i64::from)),
     }
 }
 

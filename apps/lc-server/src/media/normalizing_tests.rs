@@ -18,7 +18,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use lc_media::acquire::{AcquirePlan, Acquired, BorrowedFile};
+use lc_media::acquire::{AcquirePlan, Acquired, BorrowedFile, SourcePlan};
+use lc_media::card_overlay::{CardOverlay, ProgressiveCard, CARD_DIR_PREFIX};
 use lc_media::config::MediaConfig;
 use lc_media::error::{MediaError, MediaErrorCode, MediaResult};
 use lc_media::fragment_cut::FragmentCut;
@@ -59,6 +60,8 @@ struct RecordedJob {
     /// File entered by the job, and where.
     cut: Option<(PathBuf, FragmentCut)>,
     video: VideoTreatment,
+    /// Size of the card laid over the video, if any.
+    card: Option<(u32, u32)>,
 }
 
 /// Growing files of one fake acquisition.
@@ -393,6 +396,7 @@ impl MediaProcesses for FakeProcesses {
             inputs,
             cut,
             video: job.video,
+            card: job.card.as_ref().map(|card| (card.width(), card.height())),
         });
         let writer = Arc::new(tokio::sync::Mutex::new(Some(out)));
         self.output_writers
@@ -574,7 +578,15 @@ fn open_task_with_hint(
     hint: Option<f64>,
 ) -> tokio::task::JoinHandle<MediaResult<Arc<NormalizingSource>>> {
     tokio::spawn(async move {
-        NormalizingSource::open(processes, &config, plan, &dir, GainPolicy::DEFAULT, hint).await
+        NormalizingSource::open(
+            processes,
+            &config,
+            plan.into(),
+            &dir,
+            GainPolicy::DEFAULT,
+            hint,
+        )
+        .await
     })
 }
 
@@ -595,7 +607,15 @@ async fn open_direct_with_hint(
     hint: Option<f64>,
 ) -> MediaResult<Arc<NormalizingSource>> {
     let processes = Arc::clone(processes) as Arc<dyn MediaProcesses>;
-    NormalizingSource::open(processes, config, plan, dir, GainPolicy::DEFAULT, hint).await
+    NormalizingSource::open(
+        processes,
+        config,
+        plan.into(),
+        dir,
+        GainPolicy::DEFAULT,
+        hint,
+    )
+    .await
 }
 
 async fn open_direct(
@@ -2051,7 +2071,7 @@ async fn real_window(
     let source = NormalizingSource::open(
         Arc::clone(&processes) as Arc<dyn MediaProcesses>,
         &config,
-        single_plan(),
+        single_plan().into(),
         dir.path(),
         GainPolicy::DEFAULT,
         Some(40.0),
@@ -2971,6 +2991,7 @@ fn nvenc_job() -> FragmentedJob {
             source_codec: Some("hevc".to_string()),
         },
         level: AudioLevel::Keep,
+        card: None,
     }
 }
 
@@ -2983,6 +3004,7 @@ fn copy_job() -> FragmentedJob {
         start_cs: 0,
         video: VideoTreatment::Copy,
         level: AudioLevel::Keep,
+        card: None,
     }
 }
 
@@ -3090,4 +3112,167 @@ async fn an_ended_encode_releases_its_permit_while_it_is_played() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     panic!("the permit of an ended encode was never released");
+}
+
+/// A tweet card whose own video is 16:9.
+fn tweet_card() -> ProgressiveCard {
+    ProgressiveCard::Tweet {
+        content: Box::new(lc_media::tweet_card::TweetCardContent {
+            author_name: "Someone".to_string(),
+            author_handle: "someone".to_string(),
+            text: "a tweet with a video".to_string(),
+            video: Some(lc_media::tweet_card::TweetVideo { aspect: 16.0 / 9.0 }),
+            ..Default::default()
+        }),
+        target: lc_media::tweet_card::CardVideoTarget::Parent,
+    }
+}
+
+fn card_plan() -> SourcePlan {
+    SourcePlan {
+        acquire: single_plan(),
+        card: Some(tweet_card()),
+    }
+}
+
+/// Size of `card` laid over the probed video, as the source renders it.
+fn card_size(card: &ProgressiveCard, probe: &ProbeInfo, config: &MediaConfig) -> (u32, u32) {
+    let dir = TempDir::new().expect("temp dir");
+    let rendered = card.render(probe.width, probe.height).expect("render");
+    let overlay = CardOverlay::write(
+        &rendered,
+        card.target(),
+        config.video.max_height,
+        dir.path(),
+    )
+    .expect("overlay");
+    (overlay.width(), overlay.height())
+}
+
+/// Card directories left in the spool directory.
+fn card_dirs(dir: &Path) -> usize {
+    std::fs::read_dir(dir)
+        .expect("spool dir")
+        .filter(|entry| {
+            entry.as_ref().is_ok_and(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(CARD_DIR_PREFIX)
+            })
+        })
+        .count()
+}
+
+/// A video shown in a card is encoded even when it could be copied, plays at
+/// the size of the card, and every window read from the source shows it too.
+#[tokio::test(start_paused = true)]
+async fn a_carded_source_is_encoded_at_the_size_of_its_card() {
+    let dir = TempDir::new().expect("temp dir");
+    let config = MediaConfig::default();
+    let mut probe = probe_video();
+    probe.has_audio = false;
+    probe.audio_codec = None;
+    let expected = card_size(&tweet_card(), &probe, &config);
+    let processes = Arc::new(FakeProcesses::new(probe.clone()).with_nvenc(true));
+
+    let processes_dyn = Arc::clone(&processes) as Arc<dyn MediaProcesses>;
+    let source = NormalizingSource::open(
+        processes_dyn,
+        &config,
+        card_plan(),
+        dir.path(),
+        GainPolicy::DEFAULT,
+        Some(600.0),
+    )
+    .await
+    .expect("open");
+
+    let jobs = processes.jobs();
+    assert_eq!(jobs.len(), 1);
+    assert!(
+        matches!(&jobs[0].video, VideoTreatment::Encode { encoder, .. } if encoder == NVENC_ENCODER),
+        "{:?}",
+        jobs[0].video
+    );
+    assert_eq!(jobs[0].card, Some(expected));
+    assert_ne!(expected, (1_280, 720), "the card is not the video");
+    let head = source.head();
+    assert_eq!(
+        (head.width, head.height),
+        (Some(i64::from(expected.0)), Some(i64::from(expected.1)))
+    );
+    assert_eq!(card_dirs(dir.path()), 1);
+
+    let window = source.window(1_000).await.expect("window");
+    let jobs = processes.jobs();
+    let last = jobs.last().expect("window job");
+    assert_eq!(last.inputs, InputsKind::SingleStdin, "read from the source");
+    assert_eq!(last.card, Some(expected));
+    assert_eq!(
+        (window.head().width, window.head().height),
+        (head.width, head.height)
+    );
+
+    // The card goes with the last output that may read it.
+    source.abort();
+    drop(source);
+    assert_eq!(card_dirs(dir.path()), 1, "the window still reads it");
+    window.abort();
+    drop(window);
+    assert_eq!(card_dirs(dir.path()), 0);
+}
+
+/// Without NVENC a card would be drawn by the processor, which cannot follow
+/// the play: the full ingestion renders it instead, and nothing is left.
+#[tokio::test(start_paused = true)]
+async fn a_carded_source_without_nvenc_falls_back() {
+    let dir = TempDir::new().expect("temp dir");
+    let mut probe = probe_video();
+    probe.has_audio = false;
+    probe.audio_codec = None;
+    let processes = Arc::new(FakeProcesses::new(probe).with_nvenc(false));
+
+    let processes_dyn = Arc::clone(&processes) as Arc<dyn MediaProcesses>;
+    let opened = NormalizingSource::open(
+        processes_dyn,
+        &MediaConfig::default(),
+        card_plan(),
+        dir.path(),
+        GainPolicy::DEFAULT,
+        Some(600.0),
+    )
+    .await;
+
+    let error = open_error(opened);
+    assert!(error.is(MediaErrorCode::UnsupportedSource), "{error:?}");
+    assert!(processes.jobs().is_empty());
+    assert_eq!(card_dirs(dir.path()), 0);
+}
+
+/// A source without video cannot be shown in a card.
+#[tokio::test(start_paused = true)]
+async fn a_carded_source_without_video_falls_back() {
+    let dir = TempDir::new().expect("temp dir");
+    let mut probe = probe_video();
+    probe.has_video = false;
+    probe.video_codec = None;
+    probe.has_audio = false;
+    probe.audio_codec = None;
+    let processes = Arc::new(FakeProcesses::new(probe).with_nvenc(true));
+
+    let processes_dyn = Arc::clone(&processes) as Arc<dyn MediaProcesses>;
+    let opened = NormalizingSource::open(
+        processes_dyn,
+        &MediaConfig::default(),
+        card_plan(),
+        dir.path(),
+        GainPolicy::DEFAULT,
+        Some(600.0),
+    )
+    .await;
+
+    let error = open_error(opened);
+    assert!(error.is(MediaErrorCode::UnsupportedSource), "{error:?}");
+    assert!(processes.jobs().is_empty());
 }

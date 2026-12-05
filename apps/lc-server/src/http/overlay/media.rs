@@ -805,6 +805,7 @@ async fn serve_ready_window(
         start_cs,
         video: treatment,
         level: AudioLevel::Keep,
+        card: None,
     };
     let mut command = tokio::process::Command::new(&config.tools.ffmpeg);
     command

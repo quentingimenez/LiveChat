@@ -317,11 +317,14 @@ fait écrire par ffmpeg une sortie fragmentée lisible avant la fin
 niveau estimé. `ProgressiveHead` (`progressive_head.rs`) porte les métadonnées
 lues à l'ouverture (content-type, taille annoncée, durée, dimensions).
 
-Un tweet et un commentaire TikTok partagé (`share_comment_id`) ne sont pas
-planifiés : ils se jouent sous forme de carte (texte, auteur, vidéo dans sa
-zone), que seul le téléchargement complet sait rendre. Lire leur vidéo en flux
-montrerait la vidéo seule ; `plan_acquisition` les refuse donc, et l'ingestion
-complète reprend.
+Un tweet vidéo et un commentaire TikTok partagé (`share_comment_id`) sont lus
+dans leur carte (`card_overlay.rs`) : `plan_acquisition` prépare la carte (texte,
+auteur, images) et le flux la pose sur la vidéo dans le même processus ffmpeg.
+La vidéo reste l'entrée principale du filtre, agrandie à la taille de la carte,
+et la carte, percée à l'emplacement de la vidéo, est posée par-dessus : les
+horodatages, les reprises et les fenêtres restent ceux de la vidéo. Un tweet
+sans vidéo (carte fixe) ou dont la citation porte une seconde vidéo passe par le
+téléchargement complet.
 
 Chaque processus `yt-dlp` travaille dans son propre dossier
 `acquire-*-work` (fragments, cookies), supprimé à la fin de sa supervision et au

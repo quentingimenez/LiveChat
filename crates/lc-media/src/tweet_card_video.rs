@@ -79,15 +79,15 @@ impl CompositeAudio {
 
 /// Taille de la sortie et facteur appliqué à la carte.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct CompositeLayout {
+pub(crate) struct CompositeLayout {
     /// Largeur de la carte PNG.
-    card_width: u32,
+    pub(crate) card_width: u32,
     /// Hauteur de la carte PNG.
-    card_height: u32,
+    pub(crate) card_height: u32,
     /// Largeur du fichier produit (paire).
-    width: u32,
+    pub(crate) width: u32,
     /// Hauteur du fichier produit (paire, au plus la hauteur maximale).
-    height: u32,
+    pub(crate) height: u32,
     /// Facteur de réduction (1 si la carte tient déjà dans la hauteur).
     scale: f64,
 }
@@ -95,7 +95,7 @@ struct CompositeLayout {
 impl CompositeLayout {
     /// Réduit une carte plus haute que `max_height` à cette hauteur, en
     /// gardant ses proportions ; une carte plus basse garde sa taille.
-    fn new(card_width: u32, card_height: u32, max_height: u32) -> Self {
+    pub(crate) fn new(card_width: u32, card_height: u32, max_height: u32) -> Self {
         let scale = if max_height >= 2 && card_height > max_height {
             f64::from(max_height) / f64::from(card_height)
         } else {
@@ -112,12 +112,12 @@ impl CompositeLayout {
 
     /// `true` quand la carte doit être redimensionnée (réduction, ou taille
     /// impaire que H.264 4:2:0 refuse).
-    fn resizes_card(&self) -> bool {
+    pub(crate) fn resizes_card(&self) -> bool {
         self.width != self.card_width || self.height != self.card_height
     }
 
     /// Zone vidéo à l'échelle de la sortie.
-    fn scale_slot(&self, slot: &CardVideoSlot) -> CardVideoSlot {
+    pub(crate) fn scale_slot(&self, slot: &CardVideoSlot) -> CardVideoSlot {
         CardVideoSlot {
             x: scaled(slot.x, self.scale),
             y: scaled(slot.y, self.scale),
@@ -144,7 +144,7 @@ fn scaled_even(value: u32, scale: f64) -> u32 {
 }
 
 /// Dimensions d'un PNG, lues dans son en-tête `IHDR`.
-fn png_dimensions(png: &[u8]) -> Option<(u32, u32)> {
+pub(crate) fn png_dimensions(png: &[u8]) -> Option<(u32, u32)> {
     const SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
     if png.len() < 24 || !png.starts_with(SIGNATURE) || &png[12..16] != b"IHDR" {
         return None;

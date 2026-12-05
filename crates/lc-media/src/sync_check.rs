@@ -106,6 +106,7 @@ pub(crate) async fn write_output(
         start_cs: 0,
         video,
         level: AudioLevel::Keep,
+        card: None,
     };
     let _running = FragmentedOutput::spawn(config, job, writer).expect("spawn");
     tokio::time::timeout(Duration::from_secs(60), output.wait_finished())

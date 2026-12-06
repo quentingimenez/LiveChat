@@ -20,8 +20,8 @@ function roundMs(value) {
 }
 
 // --- molette -------------------------------------------------------------
-// Ctrl + molette zoome ; sans Ctrl, ni la frise ni l'aperçu ne changent de
-// zoom (la molette garde son rôle de défilement).
+// Ctrl + molette zoome ; sans Ctrl, l'aperçu ne change pas de zoom (la
+// molette garde son rôle de défilement).
 export const MIN_STAGE_ZOOM = 1;
 export const MAX_STAGE_ZOOM = 8;
 
@@ -202,122 +202,6 @@ export function keptDuration(segments) {
 
 export function isWhole(segments, duration) {
   return segments.length === 1 && segments[0][0] <= 0.001 && segments[0][1] >= duration - 0.001;
-}
-
-// Ranges removed from the media, for the timeline.
-export function removedRanges(segments, duration) {
-  const removed = [];
-  let cursor = 0;
-  for (const [start, end] of segments) {
-    if (start - cursor > 0.001) {
-      removed.push([cursor, start]);
-    }
-    cursor = end;
-  }
-  if (duration - cursor > 0.001) {
-    removed.push([cursor, duration]);
-  }
-  return removed;
-}
-
-// --- fenêtre visible de la frise ---------------------------------------
-// La frise montre toujours une fenêtre [start, end] du média ; au repos elle
-// couvre tout. Le zoom est borné : 0,2 s minimum, et cent fois au plus.
-export const MIN_TIMELINE_SPAN_SEC = 0.2;
-export const MAX_TIMELINE_ZOOM = 100;
-
-export function defaultTimelineView(duration) {
-  const total = Number.isFinite(duration) && duration > 0 ? duration : 0;
-  return { start: 0, end: roundMs(total) };
-}
-
-export function minTimelineSpan(duration) {
-  const total = Number.isFinite(duration) && duration > 0 ? duration : 0;
-  return roundMs(Math.min(total, Math.max(MIN_TIMELINE_SPAN_SEC, total / MAX_TIMELINE_ZOOM)));
-}
-
-export function clampTimelineView(view, duration) {
-  const total = Number.isFinite(duration) && duration > 0 ? duration : 0;
-  if (!(total > 0)) {
-    return { start: 0, end: 0 };
-  }
-  const min = minTimelineSpan(total);
-  const startValue = Number.isFinite(view && view.start) ? view.start : 0;
-  const endValue = Number.isFinite(view && view.end) ? view.end : total;
-  const width = clamp(endValue - startValue, min, total);
-  const start = roundMs(clamp(startValue, 0, total - width));
-  return { start, end: roundMs(start + width) };
-}
-
-// Zoome d'un facteur `factor` (> 1 rapproche) en gardant `anchorTime` sous le
-// pointeur ; la fenêtre reste dans le média.
-export function zoomTimelineView(view, duration, anchorTime, factor) {
-  const current = clampTimelineView(view, duration);
-  const total = current.end - current.start > 0 ? current.end - current.start : 0;
-  const full = Number.isFinite(duration) && duration > 0 ? duration : 0;
-  if (!(total > 0) || !(full > 0)) {
-    return current;
-  }
-  const rate = Number.isFinite(factor) && factor > 0 ? factor : 1;
-  const width = clamp(total / rate, minTimelineSpan(full), full);
-  const anchor = Number.isFinite(anchorTime) ? clamp(anchorTime, current.start, current.end) : current.start + total / 2;
-  const ratio = clamp((anchor - current.start) / total, 0, 1);
-  const start = clamp(anchor - ratio * width, 0, full - width);
-  return { start: roundMs(start), end: roundMs(start + width) };
-}
-
-// Déplace la fenêtre de `seconds` (positif = vers la fin) sans sortir du média.
-export function panTimelineView(view, duration, seconds) {
-  const current = clampTimelineView(view, duration);
-  const total = Number.isFinite(duration) && duration > 0 ? duration : 0;
-  const width = current.end - current.start;
-  if (!(total > 0) || width >= total - 0.001) {
-    return current;
-  }
-  const delta = Number.isFinite(seconds) ? seconds : 0;
-  const start = clamp(current.start + delta, 0, total - width);
-  return { start: roundMs(start), end: roundMs(start + width) };
-}
-
-// Déplacement de la frise à la souris : le contenu suit le pointeur, donc un
-// glissement vers la droite (dx > 0) remonte le temps. `width` est la largeur
-// écran de la frise.
-export function panTimelineByDrag(view, duration, dx, width) {
-  const current = clampTimelineView(view, duration);
-  const span = current.end - current.start;
-  const pixels = Number.isFinite(width) && width > 0 ? width : 1;
-  const move = Number.isFinite(dx) ? dx : 0;
-  return panTimelineView(current, duration, -(move / pixels) * span);
-}
-
-// Ramène la fenêtre sur `time` quand la tête de lecture en sort. En avançant
-// elle réapparaît à `lead` de la largeur (25 % par défaut), en reculant à
-// droite : la lecture ne saute donc pas à chaque image.
-export function revealTimelineTime(view, duration, time, lead = 0.25) {
-  const current = clampTimelineView(view, duration);
-  const total = Number.isFinite(duration) && duration > 0 ? duration : 0;
-  const width = current.end - current.start;
-  if (!(total > 0) || !(width > 0)) {
-    return current;
-  }
-  const at = Number.isFinite(time) ? clamp(time, 0, total) : current.start;
-  if (at >= current.start && at <= current.end) {
-    return current;
-  }
-  const fraction = at > current.end ? clamp(lead, 0, 1) : 1 - clamp(lead, 0, 1);
-  const start = clamp(at - width * fraction, 0, total - width);
-  return { start: roundMs(start), end: roundMs(start + width) };
-}
-
-export function timelineZoomFactor(view, duration) {
-  const raw = view && Number.isFinite(view.start) && Number.isFinite(view.end) ? view.end - view.start : 0;
-  if (!(raw > 0)) {
-    return 1;
-  }
-  const current = clampTimelineView(view, duration);
-  const width = current.end - current.start;
-  const total = Number.isFinite(duration) && duration > 0 ? duration : 0;
-  return width > 0 ? total / width : 1;
 }
 
 // Where playback continues from `time`: `time` itself inside a kept range,

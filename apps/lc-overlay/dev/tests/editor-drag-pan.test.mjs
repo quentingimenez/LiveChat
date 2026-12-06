@@ -182,14 +182,3 @@ test('le rognage ne fige plus la mesure de la couche au pointerdown', () => {
   assert.match(crop, /function replay\(\)/);
   assert.doesNotMatch(crop, /const shown = layer\.getBoundingClientRect\(\);\s*\n\s*box\.setPointerCapture/);
 });
-
-test('la frise relit sa vue quand elle défile ou zoome pendant un glissement', () => {
-  assert.match(av, /let timelineDrag = null;/);
-  assert.match(av, /function applyTimelineDrag\(/);
-  assert.match(av, /function replayTimelineDrag\(/);
-  assert.match(av, /timelineDrag\.clientX = \w+\.clientX/);
-  assert.match(av, /timelineDrag\.startClientX/);
-  assert.match(av, /function setTimelineView\(next\)[\s\S]{0,400}replayTimelineDrag\(\)/);
-  assert.match(av, /function applyTimelineDrag\(\)[\s\S]{0,600}track\.getBoundingClientRect\(\)/);
-  assert.doesNotMatch(av, /const x = clamp\(moveEvent\.clientX - box\.left/);
-});

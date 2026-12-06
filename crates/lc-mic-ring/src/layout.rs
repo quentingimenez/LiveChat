@@ -1,0 +1,384 @@
+//! `#[repr(C)]` layout of the shared section, version 1.
+//!
+//! The section is `HEADER_BYTES` of header, then the producer ring
+//! (`RING_SAMPLES` mono `f32`) and the clean-microphone tap ring
+//! (`TAP_SAMPLES` mono `f32`), each sample stored as the bits of an
+//! `AtomicU32`. Only atomics live here, so both processes may touch the same
+//! memory concurrently; the one `unsafe` step (turning the mapped view into
+//! references) belongs to the Windows crates.
+//!
+//! Every value read from the section is hostile: another process may write
+//! anything at any time. Readers of this layout bound every index, sanitise
+//! every sample and gain, and never trust a position.
+
+use std::fmt;
+
+use crate::sync::{AtomicU32, AtomicU64, Ordering};
+
+/// "LCMR", little endian.
+pub const MAGIC: u32 = 0x524D_434C;
+/// Bump on any change of the layout below (the APO DLL and the overlay ship
+/// separately and must refuse a layout they do not know).
+pub const LAYOUT_VERSION: u32 = 1;
+/// Reader slots: one per APO instance locked for processing (one per
+/// processing mode with an MFX; one per stream if it ever falls back to SFX).
+pub const MAX_READERS: usize = 4;
+/// Bytes reserved for the header; the rings start right after.
+pub const HEADER_BYTES: usize = 1024;
+/// Mono samples of the producer ring (2.7 s at 48 kHz).
+pub const RING_SAMPLES: usize = 1 << 17;
+/// Mono samples of the clean-microphone tap ring (5.4 s at 48 kHz).
+pub const TAP_SAMPLES: usize = 1 << 18;
+/// Byte offset of the producer ring in the section.
+pub const RING_OFFSET: usize = HEADER_BYTES;
+/// Byte offset of the tap ring in the section.
+pub const TAP_OFFSET: usize = RING_OFFSET + RING_SAMPLES * 4;
+/// Size of the whole section.
+pub const SECTION_BYTES: usize = TAP_OFFSET + TAP_SAMPLES * 4;
+
+/// The producer counts as dead after this long without a heartbeat: the
+/// voice then passes untouched (plus one ramp), within 300 ms of a crash.
+pub const PRODUCER_TIMEOUT_MS: u64 = 250;
+/// A reader slot (or the tap) is free to take over after this long without
+/// a heartbeat from its owner.
+pub const READER_TIMEOUT_MS: u64 = 1000;
+/// Length of the voice and gain ramps.
+pub const RAMP_MS: u32 = 10;
+/// Formats a reader may claim a slot with.
+pub const MIN_RATE: u32 = 8_000;
+pub const MAX_RATE: u32 = 384_000;
+pub const MAX_CHANNELS: u32 = 32;
+/// Bounds of the injection gain and of every sample written by the ring.
+pub const MAX_GAIN: f32 = 4.0;
+pub const MAX_SAMPLE: f32 = 4.0;
+
+pub(crate) const STATE_IDLE: u32 = 0;
+pub(crate) const STATE_PLAYING: u32 = 1;
+
+/// One APO instance's slot.
+#[repr(C)]
+pub struct ReaderSlot {
+    pub(crate) lease: AtomicU32,
+    pub(crate) rate: AtomicU32,
+    pub(crate) channels: AtomicU32,
+    pub(crate) peak_in_bits: AtomicU32,
+    pub(crate) read_pos: AtomicU64,
+    pub(crate) heartbeat_ms: AtomicU64,
+    pub(crate) process_calls: AtomicU64,
+    pub(crate) frames: AtomicU64,
+    pub(crate) played_frames: AtomicU64,
+    pub(crate) underrun_frames: AtomicU64,
+    pub(crate) stale_frames: AtomicU64,
+    pub(crate) mismatch_frames: AtomicU64,
+    pub(crate) peak_out_bits: AtomicU32,
+    pub(crate) pad: AtomicU32,
+}
+
+/// Header of the section.
+#[repr(C)]
+pub struct Header {
+    pub(crate) magic: AtomicU32,
+    pub(crate) version: AtomicU32,
+    pub(crate) producer_state: AtomicU32,
+    pub(crate) voice_muted: AtomicU32,
+    pub(crate) gain_bits: AtomicU32,
+    pub(crate) ring_rate: AtomicU32,
+    pub(crate) tap_owner: AtomicU32,
+    pub(crate) tap_rate: AtomicU32,
+    pub(crate) next_lease: AtomicU32,
+    pub(crate) pad: AtomicU32,
+    pub(crate) producer_heartbeat_ms: AtomicU64,
+    pub(crate) write_pos: AtomicU64,
+    pub(crate) tap_write_pos: AtomicU64,
+    pub(crate) readers: [ReaderSlot; MAX_READERS],
+}
+
+#[cfg(not(loom))]
+const _: () = assert!(std::mem::size_of::<Header>() <= HEADER_BYTES);
+
+impl ReaderSlot {
+    fn new() -> Self {
+        Self {
+            lease: AtomicU32::new(0),
+            rate: AtomicU32::new(0),
+            channels: AtomicU32::new(0),
+            peak_in_bits: AtomicU32::new(0),
+            read_pos: AtomicU64::new(0),
+            heartbeat_ms: AtomicU64::new(0),
+            process_calls: AtomicU64::new(0),
+            frames: AtomicU64::new(0),
+            played_frames: AtomicU64::new(0),
+            underrun_frames: AtomicU64::new(0),
+            stale_frames: AtomicU64::new(0),
+            mismatch_frames: AtomicU64::new(0),
+            peak_out_bits: AtomicU32::new(0),
+            pad: AtomicU32::new(0),
+        }
+    }
+
+    /// Every field in layout order, for `View::fields`.
+    fn fields(&self) -> [Field<'_>; 13] {
+        [
+            Field::U32(&self.lease),
+            Field::U32(&self.rate),
+            Field::U32(&self.channels),
+            Field::U32(&self.peak_in_bits),
+            Field::U64(&self.read_pos),
+            Field::U64(&self.heartbeat_ms),
+            Field::U64(&self.process_calls),
+            Field::U64(&self.frames),
+            Field::U64(&self.played_frames),
+            Field::U64(&self.underrun_frames),
+            Field::U64(&self.stale_frames),
+            Field::U64(&self.mismatch_frames),
+            Field::U32(&self.peak_out_bits),
+        ]
+    }
+
+    /// True when a lease holder beat within `READER_TIMEOUT_MS` of `now_ms`.
+    pub(crate) fn is_live(&self, now_ms: u64) -> bool {
+        self.lease.load(Ordering::Acquire) != 0
+            && now_ms.saturating_sub(self.heartbeat_ms.load(Ordering::Acquire)) <= READER_TIMEOUT_MS
+    }
+}
+
+impl Header {
+    /// An all-zero header, as a fresh section is (magic not set).
+    pub fn new() -> Self {
+        Self {
+            magic: AtomicU32::new(0),
+            version: AtomicU32::new(0),
+            producer_state: AtomicU32::new(0),
+            voice_muted: AtomicU32::new(0),
+            gain_bits: AtomicU32::new(0),
+            ring_rate: AtomicU32::new(0),
+            tap_owner: AtomicU32::new(0),
+            tap_rate: AtomicU32::new(0),
+            next_lease: AtomicU32::new(0),
+            pad: AtomicU32::new(0),
+            producer_heartbeat_ms: AtomicU64::new(0),
+            write_pos: AtomicU64::new(0),
+            tap_write_pos: AtomicU64::new(0),
+            readers: std::array::from_fn(|_| ReaderSlot::new()),
+        }
+    }
+}
+
+impl Default for Header {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Names and byte offsets of every header field, slots included (prefixed by
+/// nothing: slot fields repeat once per slot). Pinned by a test so that a
+/// moved field forces a `LAYOUT_VERSION` bump.
+#[cfg(not(loom))]
+pub fn header_layout() -> Vec<(&'static str, usize)> {
+    use std::mem::{offset_of, size_of};
+    let mut out = vec![
+        ("magic", offset_of!(Header, magic)),
+        ("version", offset_of!(Header, version)),
+        ("producer_state", offset_of!(Header, producer_state)),
+        ("voice_muted", offset_of!(Header, voice_muted)),
+        ("gain_bits", offset_of!(Header, gain_bits)),
+        ("ring_rate", offset_of!(Header, ring_rate)),
+        ("tap_owner", offset_of!(Header, tap_owner)),
+        ("tap_rate", offset_of!(Header, tap_rate)),
+        ("next_lease", offset_of!(Header, next_lease)),
+        (
+            "producer_heartbeat_ms",
+            offset_of!(Header, producer_heartbeat_ms),
+        ),
+        ("write_pos", offset_of!(Header, write_pos)),
+        ("tap_write_pos", offset_of!(Header, tap_write_pos)),
+    ];
+    let slot = [
+        ("lease", offset_of!(ReaderSlot, lease)),
+        ("rate", offset_of!(ReaderSlot, rate)),
+        ("channels", offset_of!(ReaderSlot, channels)),
+        ("peak_in_bits", offset_of!(ReaderSlot, peak_in_bits)),
+        ("read_pos", offset_of!(ReaderSlot, read_pos)),
+        ("heartbeat_ms", offset_of!(ReaderSlot, heartbeat_ms)),
+        ("process_calls", offset_of!(ReaderSlot, process_calls)),
+        ("frames", offset_of!(ReaderSlot, frames)),
+        ("played_frames", offset_of!(ReaderSlot, played_frames)),
+        ("underrun_frames", offset_of!(ReaderSlot, underrun_frames)),
+        ("stale_frames", offset_of!(ReaderSlot, stale_frames)),
+        ("mismatch_frames", offset_of!(ReaderSlot, mismatch_frames)),
+        ("peak_out_bits", offset_of!(ReaderSlot, peak_out_bits)),
+    ];
+    let readers = offset_of!(Header, readers);
+    for i in 0..MAX_READERS {
+        let base = readers.saturating_add(i.saturating_mul(size_of::<ReaderSlot>()));
+        out.extend(slot.map(|(name, offset)| (name, base.saturating_add(offset))));
+    }
+    out
+}
+
+/// Size in bytes of the `Header` struct (at most `HEADER_BYTES`).
+#[cfg(not(loom))]
+pub fn header_size() -> usize {
+    std::mem::size_of::<Header>()
+}
+
+/// One atomic of the header, for tests and fuzzers that scramble the section
+/// as another process could.
+#[derive(Clone, Copy)]
+pub enum Field<'a> {
+    U32(&'a AtomicU32),
+    U64(&'a AtomicU64),
+}
+
+impl Field<'_> {
+    /// Stores `value` (truncated for a 32-bit field).
+    pub fn store(&self, value: u64) {
+        match self {
+            Field::U32(a) => a.store(value as u32, Ordering::Relaxed),
+            Field::U64(a) => a.store(value, Ordering::Relaxed),
+        }
+    }
+
+    pub fn load(&self) -> u64 {
+        match self {
+            Field::U32(a) => u64::from(a.load(Ordering::Relaxed)),
+            Field::U64(a) => a.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Why a section cannot be used by this version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayoutError {
+    /// Not initialised by an APO (or not this kind of section).
+    BadMagic(u32),
+    /// Initialised by an APO of another layout version.
+    BadVersion(u32),
+}
+
+impl fmt::Display for LayoutError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            LayoutError::BadMagic(m) => write!(f, "mic ring not initialised (magic {m:#010x})"),
+            LayoutError::BadVersion(v) => {
+                write!(f, "mic ring layout {v}, this build knows {LAYOUT_VERSION}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for LayoutError {}
+
+/// Safe view over a mapped section (or an `OwnedRing`).
+#[derive(Clone, Copy)]
+pub struct View<'a> {
+    pub(crate) header: &'a Header,
+    pub(crate) ring: &'a [AtomicU32],
+    pub(crate) tap: &'a [AtomicU32],
+}
+
+impl<'a> View<'a> {
+    /// `ring` and `tap` are `RING_SAMPLES` and `TAP_SAMPLES` long in a real
+    /// section; any length works (an empty ring is never read).
+    pub fn new(header: &'a Header, ring: &'a [AtomicU32], tap: &'a [AtomicU32]) -> Self {
+        Self { header, ring, tap }
+    }
+
+    /// Initialises the section for a new APO process: every field back to
+    /// zero, gain 1, voice unmuted, producer idle, then the version and the
+    /// magic last. Only the creator of the section (the APO) calls it.
+    pub fn reset(&self) {
+        let h = self.header;
+        h.magic.store(0, Ordering::Release);
+        for field in self.fields() {
+            field.store(0);
+        }
+        h.gain_bits.store(1.0f32.to_bits(), Ordering::Relaxed);
+        h.version.store(LAYOUT_VERSION, Ordering::Relaxed);
+        h.magic.store(MAGIC, Ordering::Release);
+    }
+
+    /// Checks that an APO of this layout version initialised the section.
+    pub fn check(&self) -> Result<(), LayoutError> {
+        let magic = self.header.magic.load(Ordering::Acquire);
+        if magic != MAGIC {
+            return Err(LayoutError::BadMagic(magic));
+        }
+        match self.header.version.load(Ordering::Acquire) {
+            LAYOUT_VERSION => Ok(()),
+            other => Err(LayoutError::BadVersion(other)),
+        }
+    }
+
+    /// Every atomic of the header in layout order (the order of
+    /// `header_layout`), slots included.
+    pub fn fields(&self) -> Vec<Field<'a>> {
+        let h = self.header;
+        let mut out = vec![
+            Field::U32(&h.magic),
+            Field::U32(&h.version),
+            Field::U32(&h.producer_state),
+            Field::U32(&h.voice_muted),
+            Field::U32(&h.gain_bits),
+            Field::U32(&h.ring_rate),
+            Field::U32(&h.tap_owner),
+            Field::U32(&h.tap_rate),
+            Field::U32(&h.next_lease),
+            Field::U64(&h.producer_heartbeat_ms),
+            Field::U64(&h.write_pos),
+            Field::U64(&h.tap_write_pos),
+        ];
+        for slot in &h.readers {
+            out.extend(slot.fields());
+        }
+        out
+    }
+
+    /// The producer ring (mono samples as `f32` bits).
+    pub fn ring(&self) -> &'a [AtomicU32] {
+        self.ring
+    }
+
+    /// The tap ring (mono samples as `f32` bits).
+    pub fn tap(&self) -> &'a [AtomicU32] {
+        self.tap
+    }
+
+    pub(crate) fn slot(&self, index: usize) -> Option<&'a ReaderSlot> {
+        self.header.readers.get(index)
+    }
+}
+
+/// A section in ordinary memory: for tests, and for the overlay's own tests
+/// of its producer on any OS.
+pub struct OwnedRing {
+    header: Box<Header>,
+    ring: Box<[AtomicU32]>,
+    tap: Box<[AtomicU32]>,
+}
+
+impl OwnedRing {
+    /// A zeroed section of the real sizes (not reset: magic unset).
+    pub fn new() -> Self {
+        Self::with_sizes(RING_SAMPLES, TAP_SAMPLES)
+    }
+
+    /// A zeroed section with rings of the given lengths (not reset).
+    pub fn with_sizes(ring_samples: usize, tap_samples: usize) -> Self {
+        Self {
+            header: Box::new(Header::new()),
+            ring: (0..ring_samples).map(|_| AtomicU32::new(0)).collect(),
+            tap: (0..tap_samples).map(|_| AtomicU32::new(0)).collect(),
+        }
+    }
+
+    pub fn view(&self) -> View<'_> {
+        View::new(&self.header, &self.ring, &self.tap)
+    }
+}
+
+impl Default for OwnedRing {
+    fn default() -> Self {
+        Self::new()
+    }
+}

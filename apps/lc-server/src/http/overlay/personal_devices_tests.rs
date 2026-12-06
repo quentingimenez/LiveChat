@@ -144,6 +144,13 @@ async fn list_returns_only_the_callers_devices_with_their_kind() {
     .await;
     assert_eq!(status, StatusCode::OK, "{ios}");
     let ios_id = ios["ingestClientId"].as_str().unwrap().to_owned();
+    // The iPhone has shared once: a token never used is not listed.
+    assert!(harness
+        .db
+        .ingest_clients()
+        .touch_last_seen(ios_id.parse().unwrap(), fixed_now())
+        .await
+        .unwrap());
 
     // Extension appairée par un code, même propriétaire.
     let extension = seed_ingest(
@@ -215,7 +222,11 @@ async fn list_returns_only_the_callers_devices_with_their_kind() {
 
     let ios_item = item(&body, &ios_id);
     assert_eq!(ios_item["kind"], "ios");
-    assert_eq!(ios_item["label"], "Raccourci iOS - Alice");
+    assert_eq!(ios_item["label"], ios["deviceName"]);
+    assert!(ios["deviceName"]
+        .as_str()
+        .unwrap()
+        .starts_with("Raccourci iOS - Alice - "));
     assert_eq!(ios_item["connected"], false);
     assert_eq!(ios_item["isSelf"], false);
     assert!(ios_item.get("sessionMode").is_none());

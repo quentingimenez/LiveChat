@@ -187,6 +187,66 @@ mod tests {
         assert_eq!(body["error"], "ingest_token_expired");
     }
 
+    /// Creates an iOS shortcut token minted at `created_at` and never used.
+    async fn insert_unused_ios_token(db: &Db, created_at: UtcDateTime) -> IngestClientId {
+        let client = IngestClient {
+            id: IngestClientId::new_v4(),
+            guild_id: GuildId::parse(GUILD).expect("guilde"),
+            label: "Raccourci iOS - Alice - a1b2c3".into(),
+            token_hash: hash_ingest_token(TOKEN),
+            default_author_name: "Alice".into(),
+            default_author_image: None,
+            created_by_discord_user_id: "member:1".into(),
+            last_seen_at: None,
+            created_at,
+            revoked_at: None,
+        };
+        let id = client.id;
+        db.ingest_clients().create(&client).await.expect("client");
+        id
+    }
+
+    /// An iOS token no iPhone used within 7 days is refused like an expired
+    /// one, and the refusal does not count as a first use.
+    #[tokio::test]
+    async fn whoami_refuses_an_ios_token_never_used_in_time() {
+        let fixture = fixture().await;
+        let id = insert_unused_ios_token(&fixture.db, UtcDateTime::now() - Duration::days(8)).await;
+
+        let (status, body) = whoami(fixture.app.clone(), Some(TOKEN)).await;
+
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        assert_eq!(body["error"], "ingest_token_expired");
+        let client = fixture
+            .db
+            .ingest_clients()
+            .get(id)
+            .await
+            .expect("lecture")
+            .expect("client");
+        assert_eq!(client.last_seen_at, None);
+    }
+
+    /// Within the delay, the first request makes the token a used client.
+    #[tokio::test]
+    async fn whoami_accepts_a_recent_ios_token_and_marks_it_used() {
+        let fixture = fixture().await;
+        let id = insert_unused_ios_token(&fixture.db, UtcDateTime::now() - Duration::days(6)).await;
+
+        let (status, body) = whoami(fixture.app.clone(), Some(TOKEN)).await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let client = fixture
+            .db
+            .ingest_clients()
+            .get(id)
+            .await
+            .expect("lecture")
+            .expect("client");
+        assert!(client.last_seen_at.is_some());
+        assert!(!client.awaits_first_use());
+    }
+
     #[tokio::test]
     async fn whoami_refreshes_the_client_heartbeat() {
         let fixture = fixture().await;

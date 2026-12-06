@@ -50,11 +50,12 @@ d'ingestion** limité à l'envoi de médias (`Surface::Extension`,
 4. Si tu préfères la console d'administration : **Clients d'ingestion** →
    **Créer un client**, puis utilise l'URL du serveur et le jeton affiché.
 
-Le client s'appelle `Raccourci iOS - <pseudo>` : le reconfigurer révoque l'ancien
-jeton et en crée un nouveau. Les clients actifs apparaissent dans **Mon profil**
-→ **Mes appareils**, où chacun peut être révoqué sans passer par la console
-d'administration. Pour plusieurs téléphones, crée des clients séparés dans la
-console d'administration.
+Le client s'appelle `Raccourci iOS - <pseudo> - <suffixe>`. Chaque clic sur
+**Configurer** crée un jeton de plus et ne touche pas aux autres : un raccourci
+déjà installé continue de fonctionner, et un second iPhone se configure de la
+même façon. Un jeton apparaît dans **Mon profil** → **Mes appareils** après son
+premier partage ; il s'y révoque sans passer par la console d'administration.
+Un jeton qui n'a jamais servi expire au bout de 7 jours.
 
 La carte affiche aussi les boutons **Photo**, **Vidéo** et **Lien** : chacun
 copie l'adresse du raccourci correspondant, à ouvrir depuis l'iPhone (section 2).
@@ -255,8 +256,8 @@ jeton dans un script versionné ni dans un message.
 ### Sécurité du jeton
 
 Le jeton d'ingestion est un **secret d'écriture** créé par la board, lié à
-l'appareil et révocable depuis **Mon profil → Appareils** (reconfigurer
-l'appareil révoque l'ancien jeton). Il **expire après 180 jours sans activité**
+l'appareil et révocable depuis **Mon profil → Appareils**. Jamais utilisé, il
+expire au bout de 7 jours ; ensuite il **expire après 180 jours sans activité**
 et l'ingestion répond alors `401 ingest_token_expired` ; un envoi remet le
 compteur à zéro. Voir [`extension/README.md`](../extension/README.md) et
 [`ios/README.md`](../ios/README.md) pour le détail du stockage et de la durée
@@ -313,9 +314,10 @@ un même fichier envoyé deux fois réutilise le cache média.
 ## Révoquer l'accès
 
 Console d'administration → **Clients d'ingestion** → sélectionne le client
-`Raccourci iOS - <pseudo>` → **Révoquer**. Le Raccourci recevra alors `401
-unauthorized`. Reconfigurer depuis la board révoque aussi l'ancien client et
-crée un nouveau jeton.
+`Raccourci iOS - <pseudo> - <suffixe>` → **Révoquer**, ou **Mon profil** →
+**Mes appareils** → **Révoquer**. Le Raccourci recevra alors `401
+unauthorized`. Configurer un nouveau jeton depuis la board ne révoque pas
+l'ancien : révoque-le toi-même s'il ne doit plus servir.
 
 ## Pourquoi pas une app native ?
 

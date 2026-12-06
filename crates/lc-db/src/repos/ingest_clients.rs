@@ -164,6 +164,27 @@ impl IngestClientsRepository {
         Ok(revoked)
     }
 
+    /// Deletes the active clients whose label starts with `label_prefix`, that
+    /// never served (`last_seen_at` empty) and were created at or before
+    /// `created_at_or_before`. Returns the number of deleted clients.
+    ///
+    /// A revoked client is kept: it is the trace of a past device.
+    pub async fn delete_unused_created_at_or_before(
+        &self,
+        label_prefix: &str,
+        created_at_or_before: UtcDateTime,
+    ) -> DbResult<u64> {
+        let result = sqlx::query(
+            "DELETE FROM ingest_clients              WHERE last_seen_at IS NULL AND revoked_at IS NULL AND created_at <= ?                AND substr(label, 1, length(?)) = ?",
+        )
+        .bind(to_ms(created_at_or_before))
+        .bind(label_prefix)
+        .bind(label_prefix)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected())
+    }
+
     /// Révoque le client.
     ///
     /// Retourne `false` s'il n'existe pas ou s'il était déjà révoqué.

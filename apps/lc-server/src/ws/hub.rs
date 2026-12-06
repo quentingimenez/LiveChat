@@ -1013,6 +1013,7 @@ impl Hub {
                                     Ok(report) => debug!(
                                         playback_jobs = report.playback_jobs,
                                         pairing_codes = report.pairing_codes,
+                                        unused_ingest_tokens = report.unused_ingest_tokens,
                                         "purge de rétention effectuée"
                                     ),
                                     Err(error) => warn!(error = %error, "échec de la purge de rétention"),

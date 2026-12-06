@@ -324,10 +324,9 @@ export async function createAvEditor({ src, blob, kind, durationHint, artworkUrl
     const cropWidth = crop.width * videoWidth;
     const cropHeight = crop.height * videoHeight;
     const shown = rotatedSize(cropWidth, cropHeight, turns);
-    const area = stageZoom
-      ? stageZoom.available()
-      : { width: frame.stage.clientWidth - 48, height: frame.stage.clientHeight - 48 };
-    const scale = Math.min(area.width / shown.width, area.height / shown.height) * (stageZoom ? stageZoom.zoom() : 1);
+    // Only a sound has no stage zoom, and it returned above.
+    const area = stageZoom.available();
+    const scale = Math.min(area.width / shown.width, area.height / shown.height) * stageZoom.zoom();
     if (!(scale > 0)) {
       return;
     }
@@ -342,7 +341,7 @@ export async function createAvEditor({ src, blob, kind, durationHint, artworkUrl
     };
     layoutScale = scale;
     const full = { width: shown.width * scale, height: shown.height * scale };
-    placeVideo(stageZoom ? stageZoom.fit(full) : { x: 0, y: 0, ...full }, true);
+    placeVideo(stageZoom.fit(full), true);
   }
 
   // Shows `view`, a rectangle of the zoomed picture, in the frame. The video

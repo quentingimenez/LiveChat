@@ -5,7 +5,8 @@
 //  - the range of a clip (`in` → `out`) and the durations the editor reports
 //    for it: the kept part of the source and the length the clip lasts on the
 //    timeline (edit rendered, then the clip's own speed);
-//  - the trim fields and the cut selection bounded by that range;
+//  - the trim fields and the cut selection bounded by that range, and the I
+//    and O keys that mark it at the playhead;
 //  - how av.js applies them: the trim fields follow the clip on stage and its
 //    trims, the media summary shows the clip's durations, a
 //    save the timeline refuses is rolled back and notified, the history
@@ -374,6 +375,35 @@ test('les champs de découpe suivent le clip affiché puis ses rognages', async 
   assert.equal(field(frame, 'Fin de la sélection').value, '0:04,0');
   assert.equal(panelButton(frame, 'Garder la sélection').disabled, false);
   assert.equal(panelButton(frame, 'Supprimer la sélection').disabled, false);
+  editor.destroy();
+  timeline.destroy();
+});
+
+test('I et O placent la sélection à la tête de lecture', async () => {
+  // The hint of the Découper tool names these keys (tools.js): I marks the
+  // start of the selection where the media is, O its end.
+  const { frame, editor, timeline } = await audioEditorWith({
+    clips: [{ inSec: 0, outSec: 6 }],
+  });
+  const media = frame.stage.querySelector('audio');
+  assert.ok(media, 'the sound plays from an audio element on stage');
+  assert.equal(panelButton(frame, 'Garder la sélection').disabled, true);
+
+  media.currentTime = 1.5;
+  assert.equal(editor.onKey({ key: 'i' }, false), true);
+  media.currentTime = 4;
+  assert.equal(editor.onKey({ key: 'O' }, false), true, 'the keys ignore the case');
+  await flush();
+  assert.equal(field(frame, 'Début de la sélection').value, '0:01,5');
+  assert.equal(field(frame, 'Fin de la sélection').value, '0:04,0');
+  assert.equal(panelButton(frame, 'Garder la sélection').disabled, false);
+  assert.equal(panelButton(frame, 'Supprimer la sélection').disabled, false);
+
+  // In a text field the letters are typed, not taken as shortcuts.
+  media.currentTime = 2;
+  assert.equal(editor.onKey({ key: 'i' }, true), false);
+  await flush();
+  assert.equal(field(frame, 'Début de la sélection').value, '0:01,5');
   editor.destroy();
   timeline.destroy();
 });

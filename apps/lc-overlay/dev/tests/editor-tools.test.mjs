@@ -108,6 +108,24 @@ test('l’aide de Lumière et couleurs nomme la lumière, les couleurs et le flo
   assert.match(toolHint('crop', 'video'), /vidéo/i);
 });
 
+test('l’aide de Découper ne décrit que des gestes qui existent', () => {
+  // The canvas strip removed in PR 341 had light edges to drag, a range picked
+  // by dragging over it, a held-wheel pan and a double-click reset. The montage
+  // timeline has none of them: the hint must not send the user looking.
+  for (const media of ['audio', 'video']) {
+    const hint = toolHint('trim', media);
+    assert.doesNotMatch(hint, /bords clairs/i, `${media} : plus de bords clairs`);
+    assert.doesNotMatch(hint, /glisse sur la frise/i, `${media} : la frise ne sélectionne plus`);
+    assert.doesNotMatch(hint, /molette maintenue/i, `${media} : la frise ne se déplace pas à la molette maintenue`);
+    assert.doesNotMatch(hint, /double-clic/i, `${media} : aucun double-clic ne remet la frise entière`);
+    // What the panel and the timeline really offer (each gesture is tested in
+    // editor-montage-clip.test.mjs and montage-timeline.test.mjs).
+    assert.match(hint, /\(I et O\)/, `${media} : les touches I et O`);
+    assert.match(hint, /garde-le ou supprime-le/, `${media} : garder ou supprimer`);
+    assert.match(hint, /bord d’un clip/, `${media} : les poignées des clips`);
+  }
+});
+
 test('les trois éditeurs lisent le même modèle', () => {
   const image = read('views/editor/image.js');
   const video = read('views/editor/video-annotations.js');

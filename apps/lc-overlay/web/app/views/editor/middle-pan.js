@@ -3,8 +3,9 @@
 // défilement automatique au clique molette ; `mousedown` est annulé avant tout
 // geste, y compris quand il n'y a rien à déplacer.
 //
-// `canStart` évite d'afficher la main quand la scène tient déjà dans le cadre
-// ou que la frise est entière : le clique molette reste neutralisé.
+// `canStart` évite d'afficher la main quand le contenu tient déjà dans son
+// cadre (la scène zoomée, l'aperçu sur l'overlay) : le clique molette reste
+// neutralisé.
 
 const PAN_CURSOR = 'grabbing';
 

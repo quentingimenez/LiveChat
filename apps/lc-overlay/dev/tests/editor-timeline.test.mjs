@@ -1,26 +1,40 @@
-// Éditeur de média — champs de découpe et frise.
+// Éditeur de média — champs de découpe et timeline.
 //
-// Deux régressions que ce fichier protège :
+// Ce que ce fichier protège :
 //  - les champs début/fin de « Découper » étaient des inputs de 96 px posés
 //    dans une `.row` : ils ne prenaient pas la largeur de la section,
 //    contrairement aux boutons « Début ici » / « Fin ici » ;
-//  - la frise est un canvas peint avec des couleurs sombres recopiées dans
-//    av.js, donc la piste audio restait noire avec le thème clair.
+//  - les couleurs de la timeline de montage sont des tokens `--tl-*` que les
+//    deux thèmes déclarent (sans quoi la piste resterait sombre en thème
+//    clair), lisibles sur le fond, et aucun n'est déclaré sans être lu (la
+//    frise canvas supprimée en laissait six) ;
+//  - le pied de l'éditeur audio/vidéo est construit une seule fois, avec la
+//    timeline de montage : l'ancienne frise canvas était construite puis
+//    remplacée aussitôt, donc jamais affichée.
 //
 // Les valeurs ne sont pas recopiées : le test lit les feuilles de style et la
 // source de l'éditeur, et vérifie les invariants (grille pleine largeur,
-// couleurs en tokens, thème dans la clé de repeinture, contraste des traits).
+// tokens déclarés et lus, contraste des traits, un seul pied).
 
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import test from 'node:test';
 
 const read = (path) => readFileSync(new URL(`../../web/app/${path}`, import.meta.url), 'utf8');
+const readAll = (dir, extension) =>
+  readdirSync(new URL(`../../web/app/${dir}/`, import.meta.url))
+    .filter((name) => name.endsWith(extension))
+    .map((name) => read(`${dir}/${name}`))
+    .join('\n');
 
 const av = read('views/editor/av.js');
 const editor = read('styles/editor.css');
+const montage = read('styles/montage.css');
 const base = read('styles/base.css');
 const themeLight = read('styles/theme-light.css');
+// Every stylesheet and every editor view: where a token can be read.
+const allStyles = readAll('styles', '.css');
+const editorViews = readAll('views/editor', '.js');
 
 // Declarations of the rule whose selector is exactly `selector`.
 function ruleOf(css, selector) {
@@ -62,17 +76,13 @@ function contrast(foreground, background) {
   return (Math.max(one, two) + 0.05) / (Math.min(one, two) + 0.05);
 }
 
-const TL_TOKENS = [
-  '--tl-bg',
-  '--tl-wave',
-  '--tl-removed',
-  '--tl-removed-hatch',
-  '--tl-edge',
-  '--tl-edge-grip',
-  '--tl-selection',
-  '--tl-selection-edge',
-  '--tl-head',
-];
+const darkTokens = tokensOf(base, ':root');
+const lightOverrides = tokensOf(themeLight, ":root[data-theme='light']");
+const lightTokens = new Map([...darkTokens, ...lightOverrides]);
+
+const isTimelineToken = (token) => token.startsWith('--tl-');
+// The timeline tokens the stylesheets read through `var(...)`.
+const usedTokens = new Set([...allStyles.matchAll(/var\((--tl-[a-z0-9-]+)\)/g)].map((match) => match[1]));
 
 test('les champs de découpe occupent la largeur de la section', () => {
   const times = ruleOf(editor, '.editor-times');
@@ -99,51 +109,37 @@ test('les champs de découpe occupent la largeur de la section', () => {
   );
 });
 
-test('la frise lit ses couleurs dans les tokens du thème', () => {
-  assert.match(av, /getComputedStyle\(track\)/, 'av.js doit lire les tokens de la piste');
-  for (const token of TL_TOKENS) {
-    assert.ok(av.includes(token), `av.js doit lire ${token}`);
+test('le thème clair redéfinit toutes les couleurs lues de la timeline', () => {
+  assert.match(ruleOf(montage, '.montage-tl-body'), /background:\s*var\(--tl-bg\)/);
+  assert.ok(usedTokens.size > 0, 'les feuilles de style doivent lire des tokens --tl-*');
+  for (const token of usedTokens) {
+    assert.ok(darkTokens.has(token), `base.css doit déclarer ${token}`);
+    assert.ok(lightOverrides.has(token), `theme-light.css doit surcharger ${token}`);
+    assert.notEqual(lightOverrides.get(token), darkTokens.get(token), `${token} doit changer avec le thème`);
   }
-  assert.doesNotMatch(
-    av,
-    /#[0-9a-f]{3,8}\b|rgba?\(/i,
-    'les couleurs de la frise doivent venir des feuilles de style',
-  );
 });
 
-test('le thème clair redéfinit toutes les couleurs de la frise', () => {
-  const dark = tokensOf(base, ':root');
-  const light = tokensOf(themeLight, ":root[data-theme='light']");
-  for (const token of TL_TOKENS) {
-    assert.ok(dark.has(token), `base.css doit déclarer ${token}`);
-    assert.ok(light.has(token), `theme-light.css doit surcharger ${token}`);
-    assert.notEqual(light.get(token), dark.get(token), `${token} doit changer avec le thème`);
+test('aucun token de timeline n’est déclaré sans être lu', () => {
+  const declared = [...darkTokens.keys(), ...lightOverrides.keys()].filter(isTimelineToken);
+  assert.ok(declared.length > 0, 'base.css doit déclarer les tokens --tl-*');
+  for (const token of new Set(declared)) {
+    const readByStyles = usedTokens.has(token);
+    const readByViews = editorViews.includes(`'${token}'`);
+    assert.ok(readByStyles || readByViews, `${token} est déclaré mais rien ne le lit`);
+    assert.ok(darkTokens.has(token), `${token} est surchargé en thème clair sans valeur de base`);
   }
-  assert.match(ruleOf(editor, '.tl-track'), /background:\s*var\(--tl-bg\)/);
 });
 
-test('la frise se repeint quand le thème change', () => {
-  assert.match(av, /document\.documentElement\.dataset\.theme/);
-  assert.match(av, /const key = \[width, theme,/, 'le thème doit faire partie de la clé de repeinture');
-});
-
-const darkTokens = tokensOf(base, ':root');
-const lightTokens = new Map([...darkTokens, ...tokensOf(themeLight, ":root[data-theme='light']")]);
-
-// Traits dessinés sur le fond de la piste : 3:1 (WCAG 1.4.11).
-const TL_PAIRS = [
-  ['--tl-wave', '--tl-bg', 'forme d’onde'],
-  ['--tl-edge', '--tl-bg', 'bords clairs de la découpe'],
-  ['--tl-selection-edge', '--tl-bg', 'bords de la sélection'],
-  ['--tl-head', '--tl-bg', 'tête de lecture'],
-];
+// Traits dessinés sur le fond des pistes : 3:1 (WCAG 1.4.11).
+const TL_PAIRS = [['--tl-edge', '--tl-bg', 'contour des clips sur la piste']];
 
 for (const [name, tokens] of [
   ['sombre', darkTokens],
   ['clair', lightTokens],
 ]) {
-  test(`frise : les traits restent lisibles sur le fond (${name})`, () => {
+  test(`timeline : les traits restent lisibles sur le fond (${name})`, () => {
     for (const [foreground, background, purpose] of TL_PAIRS) {
+      assert.ok(usedTokens.has(foreground), `${foreground} doit être lu par une feuille de style`);
       const ratio = contrast(tokens.get(foreground), tokens.get(background));
       assert.ok(
         ratio >= 3,
@@ -152,3 +148,10 @@ for (const [name, tokens] of [
     }
   });
 }
+
+test('le pied de l’éditeur audio/vidéo n’est construit qu’une fois, avec la timeline de montage', () => {
+  // A second footer built before the montage timeline replaces it would be
+  // code nobody sees: the legacy canvas track was exactly that.
+  assert.equal((av.match(/frame\.timeline\.replaceChildren\(/g) || []).length, 1);
+  assert.match(av, /frame\.timeline\.replaceChildren\(montageTimeline\.element\)/);
+});

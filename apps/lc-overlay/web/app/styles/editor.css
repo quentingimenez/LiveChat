@@ -304,15 +304,13 @@
   display: none;
 }
 
-/* Molette maintenue : main fermée pendant le déplacement, sur les trois
-   surfaces défilables (scène, frise, aperçu de l'overlay). Les enfants sont
-   inclus pour que la main reste visible au-dessus de la vidéo et du canvas. */
+/* Molette maintenue : main fermée pendant le déplacement, sur les deux
+   surfaces défilables (scène, aperçu de l'overlay). Les enfants sont inclus
+   pour que la main reste visible au-dessus de la vidéo et du canvas. */
 .stage-zoom.is-panning,
 .stage-zoom.is-panning *,
 .display-preview-scroll.is-panning,
-.display-preview-scroll.is-panning *,
-.tl-track.is-panning,
-.tl-track.is-panning * {
+.display-preview-scroll.is-panning * {
   cursor: grabbing;
 }
 
@@ -968,56 +966,8 @@
   background: var(--slate-800);
 }
 
-.tl-bar {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-}
-
-.tl-play {
-  width: 40px;
-  justify-content: center;
-  padding: 0;
-}
-
 .tl-clock {
   font-variant-numeric: tabular-nums;
-}
-
-.tl-result {
-  color: var(--text-soft);
-  font-size: 13px;
-  font-variant-numeric: tabular-nums;
-}
-
-.tl-zoom {
-  height: 26px;
-  padding: 0 10px;
-  font-size: 12px;
-  font-variant-numeric: tabular-nums;
-}
-
-.tl-zoom[hidden] {
-  display: none;
-}
-
-.tl-track {
-  position: relative;
-  height: 96px;
-  overflow: hidden;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-s);
-  /* Shown before the canvas's first paint (and if it ever fails). */
-  background: var(--tl-bg);
-  cursor: text;
-  touch-action: none;
-  user-select: none;
-}
-
-.tl-canvas {
-  display: block;
-  width: 100%;
-  height: 100%;
 }
 
 .field.tl-time {

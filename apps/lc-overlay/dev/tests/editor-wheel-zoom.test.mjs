@@ -1,15 +1,12 @@
 // Éditeur de média — zoom Ctrl + molette et déplacement à la molette maintenue.
 //
 // Ce que ce fichier protège :
-//  - la frise garde une fenêtre visible `{ start, end }` : le zoom est ancré
-//    sous le pointeur, ne sort jamais du média, et se remet entière d'un
-//    double-clic ;
 //  - l'aperçu (image, vidéo et aperçu sur l'overlay) se zoome autour du
 //    pointeur sans perdre l'endroit regardé : le défilement est ajusté du
 //    déplacement du contenu ;
 //  - une molette sans Ctrl ne zoome rien (le test « cas sans changement ») ;
-//  - la molette maintenue déplace la scène et la frise dans le sens opposé au
-//    pointeur, main fermée, sans le défilement automatique de Chromium.
+//  - la molette maintenue déplace la scène dans le sens opposé au pointeur,
+//    main fermée, sans le défilement automatique de Chromium.
 //
 // Les calculs sont testés par leurs fonctions pures ; les branchements DOM
 // sont vérifiés dans la source des éditeurs, comme le fait déjà
@@ -21,18 +18,9 @@ import test from 'node:test';
 
 import {
   MAX_STAGE_ZOOM,
-  MAX_TIMELINE_ZOOM,
   MIN_STAGE_ZOOM,
   anchorScroll,
-  clampTimelineView,
-  defaultTimelineView,
-  minTimelineSpan,
-  panTimelineByDrag,
-  panTimelineView,
-  revealTimelineTime,
-  timelineZoomFactor,
   wheelZoomFactor,
-  zoomTimelineView,
   zoomedByWheel,
 } from '../../web/app/core/editor-helpers.js';
 import { createMiddlePan } from '../../web/app/views/editor/middle-pan.js';
@@ -57,10 +45,6 @@ function ruleOf(css, selector) {
     }
   }
   return null;
-}
-
-function span(view) {
-  return Math.round((view.end - view.start) * 1000) / 1000;
 }
 
 // Élément minimal pour piloter le geste sans DOM : listeners, curseur, classe.
@@ -106,78 +90,6 @@ function fakeElement() {
     setPointerCapture() {},
   };
 }
-
-// --- frise ---------------------------------------------------------------
-
-test('la frise démarre entière sur le média', () => {
-  assert.deepEqual(defaultTimelineView(6), { start: 0, end: 6 });
-  assert.deepEqual(defaultTimelineView(0), { start: 0, end: 0 });
-});
-
-test('un cran de molette zoome autour du pointeur', () => {
-  const view = zoomTimelineView({ start: 0, end: 6 }, 6, 3, 2);
-  assert.deepEqual(view, { start: 1.5, end: 4.5 });
-  assert.equal(span(view), 3);
-});
-
-test('le zoom de la frise ne sort jamais du média', () => {
-  assert.deepEqual(zoomTimelineView({ start: 0, end: 6 }, 6, 0, 2), { start: 0, end: 3 });
-  assert.deepEqual(zoomTimelineView({ start: 0, end: 6 }, 6, 6, 2), { start: 3, end: 6 });
-  assert.deepEqual(zoomTimelineView({ start: 0, end: 6 }, 6, 3, 0.5), { start: 0, end: 6 });
-});
-
-test('la frise a un zoom maximal et un zoom minimal', () => {
-  let view = { start: 0, end: 6 };
-  for (let index = 0; index < 50; index += 1) {
-    view = zoomTimelineView(view, 6, 3, 1.5);
-  }
-  assert.equal(span(view), minTimelineSpan(6));
-  assert.equal(minTimelineSpan(6), 0.2);
-  assert.equal(minTimelineSpan(600), 6);
-  assert.equal(MAX_TIMELINE_ZOOM, 100);
-  assert.ok(span(view) >= 0.2);
-});
-
-test('déplacer la frise reste borné', () => {
-  assert.deepEqual(panTimelineView({ start: 1, end: 3 }, 6, 10), { start: 4, end: 6 });
-  assert.deepEqual(panTimelineView({ start: 1, end: 3 }, 6, -10), { start: 0, end: 2 });
-  assert.deepEqual(panTimelineView({ start: 0, end: 6 }, 6, 4), { start: 0, end: 6 });
-});
-
-test('tirer la frise vers la droite remonte le temps', () => {
-  // 100 px sur 1000 : 0,2 s de fenêtre en arrière, le contenu suit la souris.
-  assert.deepEqual(panTimelineByDrag({ start: 1, end: 3 }, 6, 100, 1000), { start: 0.8, end: 2.8 });
-  assert.deepEqual(panTimelineByDrag({ start: 3, end: 5 }, 6, -100, 1000), { start: 3.2, end: 5.2 });
-  // Bords, largeur nulle et geste absent ne produisent ni saut ni NaN.
-  assert.deepEqual(panTimelineByDrag({ start: 0, end: 2 }, 6, 100, 1000), { start: 0, end: 2 });
-  assert.deepEqual(panTimelineByDrag({ start: 3, end: 5 }, 6, -1000, 0), { start: 4, end: 6 });
-  assert.deepEqual(panTimelineByDrag({ start: 1, end: 3 }, 6, 0, 1000), { start: 1, end: 3 });
-  assert.deepEqual(panTimelineByDrag({ start: 0, end: 6 }, 6, 100, 1000), { start: 0, end: 6 });
-});
-
-test('la frise suit la tête de lecture sans sauter quand elle est visible', () => {
-  const inside = { start: 2, end: 4 };
-  assert.deepEqual(revealTimelineTime(inside, 6, 3), inside);
-  const after = revealTimelineTime({ start: 0, end: 2 }, 6, 4);
-  assert.equal(span(after), 2);
-  assert.ok(after.start < 4 && after.end >= 4, 'la tête doit rester dans la fenêtre');
-  const before = revealTimelineTime({ start: 4, end: 6 }, 6, 1);
-  assert.equal(span(before), 2);
-  assert.ok(before.start <= 1 && before.end > 1, 'la tête doit rester dans la fenêtre');
-});
-
-test('le facteur de zoom de la frise se lit sur la fenêtre', () => {
-  assert.equal(timelineZoomFactor({ start: 0, end: 6 }, 6), 1);
-  assert.equal(timelineZoomFactor({ start: 1, end: 3 }, 6), 3);
-  assert.equal(timelineZoomFactor({ start: 3, end: 3 }, 6), 1);
-});
-
-test('une durée inconnue ne casse pas la fenêtre', () => {
-  assert.deepEqual(defaultTimelineView(NaN), { start: 0, end: 0 });
-  assert.deepEqual(clampTimelineView({ start: 1, end: 2 }, 0), { start: 0, end: 0 });
-  assert.deepEqual(zoomTimelineView({ start: 0, end: 0 }, 0, 0, 2), { start: 0, end: 0 });
-  assert.deepEqual(panTimelineView({ start: 0, end: 0 }, 0, 5), { start: 0, end: 0 });
-});
 
 // --- molette commune ------------------------------------------------------
 
@@ -294,22 +206,6 @@ test('relâcher le bouton en dehors termine le geste', () => {
 
 // --- branchements DOM ----------------------------------------------------
 
-test('la frise écoute Ctrl + molette sans laisser le navigateur zoomer', () => {
-  assert.match(av, /track\.addEventListener\('wheel'/);
-  assert.match(av, /event\.ctrlKey \|\| event\.metaKey/);
-  assert.match(av, /\{ passive: false \}/);
-  assert.match(av, /event\.preventDefault\(\)/);
-  assert.match(av, /zoomTimelineView\(/);
-});
-
-test('la frise peint la fenêtre visible et sait revenir à la vue entière', () => {
-  assert.match(av, /timelineView\.start/);
-  assert.match(av, /timelineView\.end/);
-  assert.match(av, /const timeToX = \(time, width\) =>[\s\S]{0,240}timelineView\.start/);
-  assert.match(av, /track\.addEventListener\('dblclick'/);
-  assert.match(av, /tl-zoom/);
-});
-
 test('l’aperçu de l’image et de la vidéo passent par le même zoom de scène', () => {
   assert.match(image, /createStageZoom\(/);
   assert.match(image, /stageZoom\.available\(\)/);
@@ -381,7 +277,7 @@ test('l’aperçu sur l’overlay se zoome aussi à la molette', () => {
   assert.match(preview, /\{ passive: false \}/);
 });
 
-test('la molette maintenue déplace la scène et la frise, sans Chromium', () => {
+test('la molette maintenue déplace la scène, sans Chromium', () => {
   // Le geste n'écoute que le bouton du milieu et coupe le défilement natif.
   assert.match(middlePan, /event\.button === 1/);
   assert.match(middlePan, /event\.button !== 1/);
@@ -392,22 +288,17 @@ test('la molette maintenue déplace la scène et la frise, sans Chromium', () =>
   assert.match(middlePan, /PAN_CURSOR = 'grabbing'/);
   assert.match(middlePan, /canStart/);
 
-  // Les trois surfaces défilables partagent le geste ; le contenu suit la
+  // Les deux surfaces défilables partagent le geste ; le contenu suit la
   // souris, le cadre défile donc à l'opposé (scrollLeft -= dx).
   assert.match(stageZoom, /createMiddlePan\(viewport/);
   assert.match(stageZoom, /scrollTo\(scroll\.left - dx, scroll\.top - dy\)/);
   assert.match(preview, /createMiddlePan\(scroll/);
   assert.match(preview, /scrollLeft -= dx/);
-  assert.match(av, /createMiddlePan\(track/);
-  assert.match(av, /panTimelineByDrag\(timelineView, duration, dx, track\.clientWidth\)/);
 
-  // La frise ne démarre le geste qu'une fois zoomée ; la scène, que si elle
-  // déborde. Sans rien à déplacer, le clique molette reste neutralisé.
-  assert.match(av, /timelineZoomFactor\(timelineView, duration\) > 1\.0001/);
+  // La scène ne démarre le geste que si elle déborde. Sans rien à
+  // déplacer, le clique molette reste neutralisé.
   assert.match(stageZoom, /canStart: \(\) => axes\.x\.overflow \|\| axes\.y\.overflow/);
   assert.match(preview, /scrollWidth > scroll\.clientWidth/);
-
-  assert.match(editor, /\.tl-track\.is-panning[\s\S]{0,200}cursor:\s*grabbing/);
 });
 
 test('la découpe annonce le zoom de la frise', () => {

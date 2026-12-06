@@ -20,11 +20,9 @@ import {
   buildRecipe,
   centeredCrop,
   clamp,
-  clampTimelineView,
   croppedPictureSize,
   cutRange,
   defaultAvEdit,
-  defaultTimelineView,
   displayScaleForStorage,
   displayZoneLimits,
   displayedImageSize,
@@ -39,19 +37,12 @@ import {
   normalizeDisplayScale,
   normalizeSegments,
   outputDuration,
-  panTimelineByDrag,
-  panTimelineView,
   parseClock,
   parseDisplayScale,
   parseSpeed,
-  removedRanges,
-  revealTimelineTime,
   rotatedSize,
   sourceToOutputTime,
-  timelineZoomFactor,
   videoViewBox,
-  wheelZoomFactor,
-  zoomTimelineView,
 } from '../../core/editor-helpers.js';
 import { DEFAULT_VOLUME_PERCENT, previewVolume } from '../../core/sound.js';
 import { state } from '../../core/state.js';
@@ -74,7 +65,6 @@ import { notifyOtherKindClip, saveClipEdit } from './clip-session.js';
 import { createCropOverlay } from './crop-overlay.js';
 import { createDisplayPreview } from './display-preview.js';
 import { choices, facts, section, slider, toggle } from './frame.js';
-import { createMiddlePan } from './middle-pan.js';
 import { createMontageMix } from './montage-mix.js';
 import { findClip, findSource } from './montage-model.js';
 import { createMontagePlayback } from './montage-playback.js';
@@ -87,12 +77,6 @@ import { createVideoAnnotations } from './video-annotations.js';
 registerIcons({
   scissors: 'M8.5 8.5L20 20M8.5 15.5L20 4M9 6.5a2.5 2.5 0 11-5 0 2.5 2.5 0 015 0zM9 17.5a2.5 2.5 0 11-5 0 2.5 2.5 0 015 0z',
 });
-
-const STRIP_HEIGHT = 40;
-const TRACK_HEIGHT = 96;
-// Pointer distance (CSS pixels) grabbing a handle or starting a selection.
-const GRAB = 7;
-const DRAG_START = 4;
 
 function loadMetadata(media) {
   return new Promise((resolve, reject) => {
@@ -133,9 +117,7 @@ export async function createAvEditor({ src, blob, kind, durationHint, artworkUrl
   let cropOverlay = null;
   let tool = isVideo ? 'select' : 'trim';
   let destroyed = false;
-  let strip = null;
   let graph = null; // { context, gain } once playback has started
-  let lastPaintKey = '';
 
   // --- display scale (board item setting, no re-encode) ---
   let displayScale = normalizeDisplayScale(displayScalePercent);
@@ -169,7 +151,8 @@ export async function createAvEditor({ src, blob, kind, durationHint, artworkUrl
   inner.append(frameLayer);
   // Ctrl + wheel zoom of the preview. The frame is a fixed window: zooming
   // and panning change what the video shows, never where it is (see
-  // `placeVideo`).
+  // `placeVideo`). It observes its own frame, which fills the stage: a new
+  // stage size lays the video out again. A sound has nothing to lay out.
   let stageZoom = null;
   if (isVideo) {
     stageZoom = createStageZoom({
@@ -441,37 +424,11 @@ export async function createAvEditor({ src, blob, kind, durationHint, artworkUrl
   });
 
   // --- timeline ---
-  const canvas = h('canvas', { class: 'tl-canvas' });
-  const track = h('div', { class: 'tl-track' }, canvas);
-  const playButton = h('button', { class: 'btn tl-play', type: 'button', title: 'Lire / pause (Espace)', 'aria-label': 'Lire ou mettre en pause', onClick: () => togglePlay() }, icon('play'));
-  const clock = h('span', { class: 'tl-clock' });
-  const result = h('span', { class: 'tl-result' });
-  const zoomButton = h('button', {
-    class: 'btn is-quiet tl-zoom',
-    type: 'button',
-    hidden: true,
-    onClick: () => setTimelineView({ start: 0, end: duration }),
-  });
-  frame.timeline.replaceChildren(
-    h(
-      'div',
-      { class: 'tl-bar' },
-      playButton,
-      clock,
-      h('span', { class: 'spacer' }),
-      result,
-      zoomButton,
-    ),
-    track,
-  );
+  // The footer holds the layered montage timeline (`montage-timeline.js`),
+  // built below. What the stage shows is decided by `montage-playback.js` from
+  // the model's playhead alone; this editor only knows how to put one clip on
+  // stage (`showClip`) and which clip its tools are editing (`editedClipId`).
   frame.timeline.hidden = false;
-
-  // The historical footer is replaced by the layered timeline. The legacy
-  // canvas and track stay detached: the cut tool still works on them.
-  //
-  // What the stage shows is decided by `montage-playback.js` from the model's
-  // playhead alone; this editor only knows how to put one clip on stage
-  // (`showClip`) and which clip its tools are editing (`editedClipId`).
   let montageTimeline = null;
   let playback = null;
   let editedClipId = null;
@@ -614,7 +571,6 @@ export async function createAvEditor({ src, blob, kind, durationHint, artworkUrl
       rememberClipHistory();
       editedClipId = null;
       syncClipRange();
-      syncResultLine();
       setStageEmpty(true);
       return true;
     }
@@ -633,7 +589,6 @@ export async function createAvEditor({ src, blob, kind, durationHint, artworkUrl
         rememberClipHistory();
         editedClipId = null;
         syncClipRange();
-        syncResultLine();
         setStageEmpty(true);
         notify('Impossible de lire ce média.', true);
       }
@@ -670,17 +625,13 @@ export async function createAvEditor({ src, blob, kind, durationHint, artworkUrl
       setCropMode(false, true);
     }
     setStageEmpty(false);
-    timelineView = defaultTimelineView(duration);
     layoutVideo();
     if (annotations) {
       annotations.sync();
     }
     renderPanel();
     updateCutControls();
-    updateClock();
-    paintTimeline(true);
     syncInfoNode();
-    syncResultLine();
     frame.refreshHistory();
     // The selected clip is the one the tools edit.
     montageTimeline.markSelected(clip.id);
@@ -739,7 +690,6 @@ export async function createAvEditor({ src, blob, kind, durationHint, artworkUrl
       // A trim changes the clip on stage without replacing it: its range, its
       // length and the trim fields follow the model.
       syncClipRange();
-      syncResultLine();
       syncInfoNode();
       refreshMix();
       if (playback) {
@@ -864,247 +814,6 @@ export async function createAvEditor({ src, blob, kind, durationHint, artworkUrl
     running: () => montageMix.running(),
   };
 
-  // The visible slice of the media. Wheel + Ctrl zooms around the pointer;
-  // without zoom it is the whole media, exactly as before.
-  let timelineView = defaultTimelineView(duration);
-  // The held gesture remembers the pointer, not the track rectangle: the view
-  // can scroll or zoom under the pointer while the edge is held.
-  let timelineDrag = null;
-  const timelineSpan = () => Math.max(1e-6, timelineView.end - timelineView.start);
-  const timeToX = (time, width) => ((time - timelineView.start) / timelineSpan()) * width;
-  const xToTime = (x, width) => clamp(timelineView.start + (x / width) * timelineSpan(), 0, duration);
-
-  function syncZoomButton() {
-    const factor = timelineZoomFactor(timelineView, duration);
-    const zoomed = factor > 1.0001;
-    zoomButton.hidden = !zoomed;
-    const label = factor < 10 ? factor.toFixed(1).replace('.', ',') : String(Math.round(factor));
-    zoomButton.textContent = `×${label}`;
-    zoomButton.title = 'Afficher toute la frise (double-clic)';
-    zoomButton.setAttribute('aria-label', `Frise zoomée ×${label}. Cliquer pour afficher toute la frise.`);
-  }
-
-  function setTimelineView(next) {
-    const clamped = clampTimelineView(next, duration);
-    if (Math.abs(clamped.start - timelineView.start) < 1e-4 && Math.abs(clamped.end - timelineView.end) < 1e-4) {
-      return;
-    }
-    timelineView = clamped;
-    syncZoomButton();
-    replayTimelineDrag();
-    paintTimeline(true);
-  }
-  syncZoomButton();
-
-  // Replays the held gesture with the last pointer position, against the
-  // track's current rectangle. Called for every frame the timeline scrolls or
-  // zooms under the pointer, and after a layout change.
-  function applyTimelineDrag() {
-    if (!timelineDrag || !timelineDrag.moved) {
-      return;
-    }
-    const box = track.getBoundingClientRect();
-    if (!(box.width > 0)) {
-      return;
-    }
-    const x = clamp(timelineDrag.clientX - box.left, 0, box.width);
-    const time = xToTime(x, box.width);
-    const target = timelineDrag.target;
-    if (target.kind === 'edge') {
-      const segments = edit.segments;
-      const segment = segments[target.index];
-      if (target.side === 0) {
-        const floor = target.index > 0 ? segments[target.index - 1][1] : 0;
-        segment[0] = clamp(time, floor, segment[1] - MIN_KEEP_SEC);
-      } else {
-        const ceiling = target.index < segments.length - 1 ? segments[target.index + 1][0] : duration;
-        segment[1] = clamp(time, segment[0] + MIN_KEEP_SEC, ceiling);
-      }
-      seek(segment[target.side]);
-    } else if (target.kind === 'selection') {
-      const other = selection[1 - target.side];
-      selection = target.side === 0 ? [Math.min(time, other - 0.02), other] : [other, Math.max(time, other + 0.02)];
-      updateCutControls();
-      seek(time);
-    } else {
-      selection = [Math.min(timelineDrag.startTime, time), Math.max(timelineDrag.startTime, time)];
-      updateCutControls();
-      seek(time);
-    }
-  }
-
-  function replayTimelineDrag() {
-    applyTimelineDrag();
-  }
-
-  // The track is a canvas: its colours are the tokens of the active theme, so
-  // the light board gets a light track instead of the dark canvas literals.
-  let palette = null;
-  let paletteTheme = null;
-  function timelinePalette(theme) {
-    if (palette && paletteTheme === theme) {
-      return palette;
-    }
-    const style = getComputedStyle(track);
-    const read = (name) => style.getPropertyValue(name).trim();
-    palette = {
-      background: read('--tl-bg'),
-      wave: read('--tl-wave'),
-      removed: read('--tl-removed'),
-      hatch: read('--tl-removed-hatch'),
-      edge: read('--tl-edge'),
-      grip: read('--tl-edge-grip'),
-      selection: read('--tl-selection'),
-      selectionEdge: read('--tl-selection-edge'),
-      head: read('--tl-head'),
-    };
-    paletteTheme = theme;
-    return palette;
-  }
-
-  function paintTimeline(force) {
-    const width = track.clientWidth;
-    if (!width) {
-      return;
-    }
-    // The theme is part of the key: a theme switch changes the tokens without
-    // re-rendering the view, so the track has to repaint itself.
-    const theme = document.documentElement.dataset.theme || 'dark';
-    const key = [width, theme, timelineView.start.toFixed(3), timelineView.end.toFixed(3), media.currentTime.toFixed(3), JSON.stringify(edit.segments), JSON.stringify(selection), strip ? strip.dataset.done : 0].join('|');
-    if (!force && key === lastPaintKey) {
-      return;
-    }
-    lastPaintKey = key;
-    const colors = timelinePalette(theme);
-    const ratio = Math.min(window.devicePixelRatio || 1, 2);
-    if (canvas.width !== Math.round(width * ratio)) {
-      canvas.width = Math.round(width * ratio);
-      canvas.height = Math.round(TRACK_HEIGHT * ratio);
-    }
-    const context = canvas.getContext('2d');
-    context.setTransform(ratio, 0, 0, ratio, 0, 0);
-    context.clearRect(0, 0, width, TRACK_HEIGHT);
-    context.fillStyle = colors.background;
-    context.fillRect(0, 0, width, TRACK_HEIGHT);
-
-    const waveTop = isVideo ? STRIP_HEIGHT : 0;
-    const waveHeight = TRACK_HEIGHT - waveTop;
-    if (isVideo && strip && duration > 0) {
-      // Only the visible slice of the thumbnails, stretched over the track.
-      const from = (timelineView.start / duration) * strip.width;
-      const span = ((timelineView.end - timelineView.start) / duration) * strip.width;
-      context.drawImage(strip, from, 0, span, strip.height, 0, 0, width, STRIP_HEIGHT);
-    }
-    const middle = waveTop + waveHeight / 2;
-    context.fillStyle = colors.wave;
-    context.fillRect(0, middle - 0.5, width, 1);
-
-    // What was removed is darkened and hatched.
-    for (const [start, end] of removedRanges(edit.segments, duration)) {
-      const left = Math.max(0, timeToX(start, width));
-      const right = Math.min(width, timeToX(end, width));
-      if (!(right > left)) {
-        continue;
-      }
-      context.fillStyle = colors.removed;
-      context.fillRect(left, 0, right - left, TRACK_HEIGHT);
-      context.save();
-      context.beginPath();
-      context.rect(left, 0, right - left, TRACK_HEIGHT);
-      context.clip();
-      context.strokeStyle = colors.hatch;
-      context.lineWidth = 1;
-      for (let x = left - TRACK_HEIGHT; x < right; x += 9) {
-        context.beginPath();
-        context.moveTo(x, TRACK_HEIGHT);
-        context.lineTo(x + TRACK_HEIGHT, 0);
-        context.stroke();
-      }
-      context.restore();
-    }
-
-    // Edges of what is kept: the trim handles. A handle outside the window is
-    // not drawn at the border: it would look grabable where it is not.
-    for (const [start, end] of edit.segments) {
-      for (const time of [start, end]) {
-        const raw = timeToX(time, width);
-        if (raw < -GRAB || raw > width + GRAB) {
-          continue;
-        }
-        const x = clamp(raw, 2, width - 2);
-        context.fillStyle = colors.edge;
-        context.fillRect(x - 2, 0, 4, TRACK_HEIGHT);
-        context.fillStyle = colors.grip;
-        context.fillRect(x - 0.5, TRACK_HEIGHT / 2 - 9, 1, 18);
-      }
-    }
-
-    if (selection) {
-      const leftRaw = timeToX(selection[0], width);
-      const rightRaw = timeToX(selection[1], width);
-      const left = Math.max(0, leftRaw);
-      const right = Math.min(width, rightRaw);
-      if (right > left) {
-        context.fillStyle = colors.selection;
-        context.fillRect(left, 0, right - left, TRACK_HEIGHT);
-      }
-      context.fillStyle = colors.selectionEdge;
-      if (leftRaw >= 0 && leftRaw <= width) {
-        context.fillRect(leftRaw - 1, 0, 2, TRACK_HEIGHT);
-      }
-      if (rightRaw >= 0 && rightRaw <= width) {
-        context.fillRect(rightRaw - 1, 0, 2, TRACK_HEIGHT);
-      }
-    }
-
-    const head = timeToX(media.currentTime, width);
-    if (head >= -6 && head <= width + 6) {
-      context.fillStyle = colors.head;
-      context.fillRect(head - 1, 0, 2, TRACK_HEIGHT);
-      context.beginPath();
-      context.moveTo(head - 6, 0);
-      context.lineTo(head + 6, 0);
-      context.lineTo(head, 8);
-      context.closePath();
-      context.fill();
-    }
-  }
-
-  // Thumbnails along the timeline, read from a second, hidden video.
-  async function buildStrip() {
-    const probe = h('video', { src, muted: true, preload: 'auto', playsinline: true });
-    await loadMetadata(probe);
-    const width = Math.max(320, track.clientWidth);
-    const tileHeight = STRIP_HEIGHT * 2;
-    const tileWidth = Math.max(8, Math.round((tileHeight * (probe.videoWidth || 16)) / (probe.videoHeight || 9)));
-    const count = clamp(Math.ceil((width * 2) / tileWidth), 4, 40);
-    const tiles = document.createElement('canvas');
-    tiles.width = count * tileWidth;
-    tiles.height = tileHeight;
-    tiles.dataset.done = '0';
-    const context = tiles.getContext('2d');
-    strip = tiles;
-    for (let index = 0; index < count; index += 1) {
-      if (destroyed) {
-        break;
-      }
-      await new Promise((resolve) => {
-        const timer = setTimeout(resolve, 2000);
-        probe.addEventListener('seeked', () => { clearTimeout(timer); resolve(); }, { once: true });
-        probe.currentTime = Math.min(duration - 0.05, ((index + 0.5) / count) * duration);
-      });
-      try {
-        context.drawImage(probe, index * tileWidth, 0, tileWidth, tileHeight);
-      } catch {
-        break;
-      }
-      tiles.dataset.done = String(index + 1);
-      paintTimeline();
-    }
-    probe.removeAttribute('src');
-    probe.load();
-  }
-
   // --- playback preview ---
   function applyGain() {
     const outTime = sourceToOutputTime(edit.segments, edit.speed, media.currentTime);
@@ -1144,21 +853,16 @@ export async function createAvEditor({ src, blob, kind, durationHint, artworkUrl
   function seek(time) {
     const at = clamp(time, 0, Math.max(0, duration - 0.01));
     media.currentTime = at;
-    // A seek outside the zoomed window brings the window back on the playhead,
-    // so the head never disappears from the track.
-    if (timelineZoomFactor(timelineView, duration) > 1.0001) {
-      setTimelineView(revealTimelineTime(timelineView, duration, at));
-    }
   }
 
-  // Runs on every playback update: the icons only change with the state.
+  // Runs on every playback update: the timeline's play icon only changes with
+  // the state.
   let shownPlaying = null;
   function setPlayIcon(playing) {
     if (playing === shownPlaying) {
       return;
     }
     shownPlaying = playing;
-    playButton.replaceChildren(icon(playing ? 'pause' : 'play'));
     montageTimeline.setPlaying(playing);
   }
 
@@ -1172,10 +876,6 @@ export async function createAvEditor({ src, blob, kind, durationHint, artworkUrl
       playback.pause();
     }
   });
-
-  function updateClock() {
-    clock.textContent = `${formatClock(media.currentTime)} / ${formatClock(duration)}`;
-  }
 
   function tick() {
     if (destroyed) {
@@ -1192,20 +892,13 @@ export async function createAvEditor({ src, blob, kind, durationHint, artworkUrl
       annotations.paintMasks();
     }
     applyGain();
-    updateClock();
-    // While playing in a zoomed window, the playhead stays visible instead of
-    // sliding out of the slice.
-    if (!media.paused && timelineZoomFactor(timelineView, duration) > 1.0001) {
-      setTimelineView(revealTimelineTime(timelineView, duration, media.currentTime));
-    }
-    paintTimeline();
     requestAnimationFrame(tick);
   }
 
   // --- history ---
-  // What the media summary and the result line report: the source range the
-  // clip on stage keeps and the length its edit leaves, or the whole source
-  // when no clip is shown (the editor's behaviour before the montage).
+  // What the media summary reports: the source range the clip on stage keeps
+  // and the length its edit leaves, or the whole source when no clip is shown
+  // (the editor's behaviour before the montage).
   function displayedDurations() {
     const clip = displayedClip();
     if (!clip) {
@@ -1214,27 +907,13 @@ export async function createAvEditor({ src, blob, kind, durationHint, artworkUrl
     return { source: clipKeptDuration(clip), result: clipResultDuration(clip) };
   }
 
-  // "Durée : 0:02,6", or the rendered length when the edit changes it. With a
-  // clip, the comparison uses the range it keeps, never the source's length.
-  function syncResultLine() {
-    const summary = displayedDurations();
-    const sourceClock = formatClock(summary.source);
-    const resultClock = formatClock(summary.result);
-    result.textContent =
-      sourceClock === resultClock
-        ? `Durée\u00A0: ${sourceClock}`
-        : `Résultat\u00A0: ${resultClock} (au lieu de ${sourceClock})`;
-  }
-
   function afterChange() {
     // The tools edit the clip on stage: keep its recipe in sync so the
     // layered timeline exports the per-clip state.
     saveEditedClip();
     media.playbackRate = edit.speed;
-    syncResultLine();
     layoutVideo();
     updateCutControls();
-    paintTimeline(true);
     // A crop or a rotation changes the size the overlay will size, and the
     // chosen scale follows it.
     if (preview) {
@@ -1313,7 +992,6 @@ export async function createAvEditor({ src, blob, kind, durationHint, artworkUrl
       selection = null;
     }
     updateCutControls();
-    paintTimeline(true);
   }
 
   function updateCutControls() {
@@ -1377,135 +1055,6 @@ export async function createAvEditor({ src, blob, kind, durationHint, artworkUrl
       setSelection([selection && selection[0] < time ? selection[0] : 0, time]);
     }
   }
-
-  // --- timeline pointer: trim handles, selection, seek ---
-  // The screen x of a handle, but only when it is (nearly) in the window.
-  function visibleHandle(time, width) {
-    const x = timeToX(time, width);
-    return x >= -GRAB && x <= width + GRAB ? clamp(x, 2, width - 2) : null;
-  }
-
-  function grabTarget(x, width) {
-    if (selection) {
-      const left = visibleHandle(selection[0], width);
-      const right = visibleHandle(selection[1], width);
-      if (left !== null && Math.abs(x - left) <= GRAB) {
-        return { kind: 'selection', side: 0 };
-      }
-      if (right !== null && Math.abs(x - right) <= GRAB) {
-        return { kind: 'selection', side: 1 };
-      }
-    }
-    let best = null;
-    edit.segments.forEach(([start, end], index) => {
-      for (const [side, time] of [[0, start], [1, end]]) {
-        const handle = visibleHandle(time, width);
-        if (handle === null) {
-          continue;
-        }
-        const distance = Math.abs(x - handle);
-        if (distance <= GRAB && (!best || distance < best.distance)) {
-          best = { kind: 'edge', index, side, distance };
-        }
-      }
-    });
-    return best || { kind: 'free' };
-  }
-
-  track.addEventListener('pointerdown', (event) => {
-    if (event.button !== 0) {
-      return;
-    }
-    event.preventDefault();
-    frame.node.focus();
-    const box = track.getBoundingClientRect();
-    const startX = event.clientX - box.left;
-    timelineDrag = {
-      target: grabTarget(startX, box.width),
-      startTime: xToTime(startX, box.width),
-      startClientX: event.clientX,
-      clientX: event.clientX,
-      moved: false,
-    };
-    track.setPointerCapture(event.pointerId);
-    const move = (moveEvent) => {
-      if (!timelineDrag) {
-        return;
-      }
-      timelineDrag.clientX = moveEvent.clientX;
-      if (!timelineDrag.moved) {
-        if (Math.abs(moveEvent.clientX - timelineDrag.startClientX) < DRAG_START) {
-          return;
-        }
-        timelineDrag.moved = true;
-      }
-      applyTimelineDrag();
-      paintTimeline(true);
-    };
-    const up = () => {
-      track.removeEventListener('pointermove', move);
-      track.removeEventListener('pointerup', up);
-      track.removeEventListener('pointercancel', up);
-      const finished = timelineDrag;
-      timelineDrag = null;
-      if (!finished) {
-        return;
-      }
-      if (!finished.moved) {
-        // A plain click moves the playhead and drops the selection.
-        seek(finished.startTime);
-        setSelection(null);
-        return;
-      }
-      if (finished.target.kind === 'edge') {
-        commit();
-      } else {
-        setSelection(selection);
-      }
-    };
-    track.addEventListener('pointermove', move);
-    track.addEventListener('pointerup', up);
-    track.addEventListener('pointercancel', up);
-  });
-
-  track.addEventListener('pointermove', (event) => {
-    if (event.buttons) {
-      return;
-    }
-    const box = track.getBoundingClientRect();
-    track.style.cursor = grabTarget(event.clientX - box.left, box.width).kind === 'free' ? 'text' : 'ew-resize';
-  });
-
-  // Ctrl + molette zoome la frise autour du pointeur. Une fois zoomée, la
-  // molette sans Ctrl la fait défiler au lieu de faire défiler la page.
-  track.addEventListener('wheel', (event) => {
-    const box = track.getBoundingClientRect();
-    if (!(event.ctrlKey || event.metaKey)) {
-      if (timelineZoomFactor(timelineView, duration) <= 1.0001) {
-        return;
-      }
-      event.preventDefault();
-      const unit = event.deltaMode === 1 ? 40 : event.deltaMode === 2 ? 800 : 1;
-      const pixels = (Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.deltaY) * unit;
-      setTimelineView(panTimelineView(timelineView, duration, (pixels / Math.max(1, box.width)) * timelineSpan()));
-      return;
-    }
-    event.preventDefault();
-    const anchor = xToTime(clamp(event.clientX - box.left, 0, box.width), box.width);
-    setTimelineView(zoomTimelineView(timelineView, duration, anchor, wheelZoomFactor(event.deltaY, event.deltaMode)));
-  }, { passive: false });
-
-  // Double-clic : retour à la frise entière, le geste naturel pour dézoomer.
-  track.addEventListener('dblclick', () => setTimelineView({ start: 0, end: duration }));
-
-  // Molette maintenue : la frise suit le pointeur, la fenêtre remonte donc le
-  // temps quand on tire vers la droite. Sans zoom, il n'y a rien à déplacer ;
-  // le clique molette reste malgré tout neutralisé.
-  const timelinePan = createMiddlePan(track, (dx) => {
-    setTimelineView(panTimelineByDrag(timelineView, duration, dx, track.clientWidth));
-  }, {
-    canStart: () => timelineZoomFactor(timelineView, duration) > 1.0001,
-  });
 
   // --- video crop ---
   function cropAspect() {
@@ -2048,13 +1597,6 @@ export async function createAvEditor({ src, blob, kind, durationHint, artworkUrl
     updateCutControls();
   }
 
-  const resizeObserver = new ResizeObserver(() => {
-    layoutVideo();
-    paintTimeline(true);
-  });
-  resizeObserver.observe(frame.stage);
-  resizeObserver.observe(track);
-
   renderPanel();
   afterChange();
   playback = createMontagePlayback({
@@ -2070,9 +1612,6 @@ export async function createAvEditor({ src, blob, kind, durationHint, artworkUrl
   void playback.seek(0);
   requestAnimationFrame(tick);
   refreshMix();
-  if (isVideo) {
-    buildStrip().catch(() => {});
-  }
 
   return {
     canUndo: () => historyIndex > 0,
@@ -2174,8 +1713,6 @@ export async function createAvEditor({ src, blob, kind, durationHint, artworkUrl
         montageMix.destroy();
       }
       montageTimeline.destroy();
-      resizeObserver.disconnect();
-      timelinePan.destroy();
       if (stageZoom) {
         stageZoom.destroy();
       }

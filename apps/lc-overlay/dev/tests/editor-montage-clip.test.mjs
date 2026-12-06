@@ -7,7 +7,7 @@
 //    timeline (edit rendered, then the clip's own speed);
 //  - the trim fields and the cut selection bounded by that range;
 //  - how av.js applies them: the trim fields follow the clip on stage and its
-//    trims, the media summary and the result line show the clip's durations, a
+//    trims, the media summary shows the clip's durations, a
 //    save the timeline refuses is rolled back and notified, the history
 //    fallback, an other-kind pick that keeps the stage, the display-scale
 //    preview only when the caller allows it, and `keepSources` ownership.
@@ -118,7 +118,7 @@ test('les durées affichées sont celles du clip, pas celles du fichier', () => 
   // The right piece keeps 3.4 → 6.0 of the source: 2.6 s, not the 6 s file.
   assert.equal(clipKeptDuration(right), 2.6);
   assert.equal(clipResultDuration(right), 2.6);
-  // No edit, speed 1: both lengths read the same, so the line says "Durée".
+  // No edit, speed 1: both lengths read the same, so the summary shows one.
   assert.equal(formatClock(clipKeptDuration(right)), '0:02,6');
   assert.equal(formatClock(clipResultDuration(right)), '0:02,6');
 
@@ -331,12 +331,6 @@ function factValue(frame, label) {
   return null;
 }
 
-function resultLine() {
-  const node = dom.nodesByClass('tl-result')[0];
-  assert.ok(node, 'the result line is built by av.js');
-  return node.textContent;
-}
-
 // --- a. trim fields and bounded selection --------------------------------
 
 test('les champs de découpe suivent le clip affiché puis ses rognages', async () => {
@@ -384,23 +378,21 @@ test('les champs de découpe suivent le clip affiché puis ses rognages', async 
   timeline.destroy();
 });
 
-// --- b. media summary and result line -----------------------------------
+// --- b. media summary ---------------------------------------------------
 
-test('le média et la ligne de résultat suivent la durée gardée du clip', async () => {
+test('le résumé du média suit la durée gardée du clip', async () => {
   const { frame, editor, timeline } = await audioEditorWith({
     clips: [{ inSec: 2, outSec: 5 }],
   });
-  // The clip keeps 3 s of the file: the panel and the line say 3 s.
+  // The clip keeps 3 s of the file: the panel says 3 s.
   assert.equal(factValue(frame, 'Durée'), '0:03,0');
-  assert.equal(resultLine(), 'Durée\u00A0: 0:03,0');
 
   // At edit ×2 the clip lasts 1.5 s on the timeline: the panel compares the
-  // kept range with the result, and the result line does the same.
+  // kept range with the result.
   railButton(frame, 'Vitesse').click();
   speedChip(frame, '2×').click();
   await flush();
   assert.equal(factValue(frame, 'Durée'), '0:03,0 → 0:01,5');
-  assert.equal(resultLine(), 'Résultat\u00A0: 0:01,5 (au lieu de 0:03,0)');
   editor.destroy();
   timeline.destroy();
 });
@@ -487,11 +479,10 @@ test('un commit refusé annule le changement et prévient', async () => {
       toast.error,
   );
   assert.ok(refusal, 'the refusal is notified as an error');
-  // The edit was rolled back: no history, the original recipe and the line.
+  // The edit was rolled back: no history, the original recipe and summary.
   assert.equal(editor.canUndo(), false);
   assert.deepEqual(editor.recipe(), {});
   assert.equal(factValue(frame, 'Durée'), '0:03,0');
-  assert.equal(resultLine(), 'Durée\u00A0: 0:03,0');
   assert.equal(clip.edit, null);
   editor.destroy();
   timeline.destroy();
@@ -509,7 +500,7 @@ test('un retour d’historique refusé revient à l’index précédent', async 
   await flush();
   assert.equal(editor.canUndo(), true);
   assert.deepEqual(clip.edit, { speed: 2 });
-  assert.equal(resultLine(), 'Résultat\u00A0: 0:03,0 (au lieu de 0:06,0)');
+  assert.equal(factValue(frame, 'Durée'), '0:06,0 → 0:03,0');
 
   // From now on the timeline refuses every restored recipe: undo cannot win.
   timeline.setClipEdit = () => false;
@@ -528,7 +519,7 @@ test('un retour d’historique refusé revient à l’index précédent', async 
   assert.equal(editor.canRedo(), false);
   assert.equal(editor.recipe().speed, 2);
   assert.deepEqual(clip.edit, { speed: 2 });
-  assert.equal(resultLine(), 'Résultat\u00A0: 0:03,0 (au lieu de 0:06,0)');
+  assert.equal(factValue(frame, 'Durée'), '0:06,0 → 0:03,0');
   editor.destroy();
   timeline.destroy();
 });
@@ -568,7 +559,6 @@ test('choisir un clip de l’autre type ne change pas le clip sur scène', async
   assert.equal(field(frame, 'Début de la sélection').placeholder, '0:02,0');
   assert.equal(field(frame, 'Fin de la sélection').placeholder, '0:05,0');
   assert.equal(factValue(frame, 'Durée'), '0:03,0 → 0:01,5');
-  assert.equal(resultLine(), 'Résultat\u00A0: 0:01,5 (au lieu de 0:03,0)');
   assert.equal(editor.recipe().speed, 2);
 
   // Picking the video clip selects it on the timeline and shows the notice,
@@ -581,7 +571,6 @@ test('choisir un clip de l’autre type ne change pas le clip sur scène', async
   assert.equal(field(frame, 'Début de la sélection').placeholder, '0:02,0');
   assert.equal(field(frame, 'Fin de la sélection').placeholder, '0:05,0');
   assert.equal(factValue(frame, 'Durée'), '0:03,0 → 0:01,5');
-  assert.equal(resultLine(), 'Résultat\u00A0: 0:01,5 (au lieu de 0:03,0)');
   assert.equal(editor.recipe().speed, 2);
   assert.equal(editor.montageEdited(), true);
   assert.notEqual(timeline.model.selectedClipId, sound.id);

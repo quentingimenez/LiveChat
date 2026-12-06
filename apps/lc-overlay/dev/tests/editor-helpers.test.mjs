@@ -27,7 +27,6 @@ import {
   outputDuration,
   parseClock,
   recipeIsNoop,
-  removedRanges,
   rotatedSize,
   showsDisplaySize,
   sourceToOutputTime,
@@ -65,17 +64,11 @@ test('cutRange: removes the middle, an edge or a whole range', () => {
   assert.deepEqual(cutRange(wholeSegments(10), 0, 10), []);
 });
 
-test('keptDuration, isWhole and removedRanges describe the result', () => {
+test('keptDuration and isWhole describe the result', () => {
   const segments = [[1, 4], [6, 9]];
   assert.equal(keptDuration(segments), 6);
   assert.equal(isWhole(segments, 10), false);
   assert.equal(isWhole(wholeSegments(10), 10), true);
-  assert.deepEqual(removedRanges(segments, 10), [
-    [0, 1],
-    [4, 6],
-    [9, 10],
-  ]);
-  assert.deepEqual(removedRanges(wholeSegments(10), 10), []);
 });
 
 test('nextKeptTime: playback skips what was removed and stops after the end', () => {

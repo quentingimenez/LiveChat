@@ -427,11 +427,11 @@ impl EditPlan {
 /// Places a clip on the file rendered from its edit.
 ///
 /// The rendered file already applied the edit's kept ranges, speed, volume and
-/// fades. The clip may still have its own trim and speed on the timeline: its
-/// source range is projected through the edit's kept ranges, but its own speed
-/// stays as sent, because the rendered file is already real time. Volume is
-/// neutral (the edit applied it); placement, track and visibility are
-/// untouched.
+/// fades. The clip may still have its own trim, speed and gain on the timeline:
+/// its source range is projected through the edit's kept ranges, but its own
+/// speed stays as sent, because the rendered file is already real time, and so
+/// does its volume (its lane's volume, folded in by the board, applied over the
+/// edit's). Placement, track and visibility are untouched.
 pub fn project_clip_onto_render(clip: &mut ComposeClip, source: usize, plan: &EditPlan) {
     let start = rendered_time(plan, clip.in_sec);
     let end = rendered_time(plan, clip.out_sec);
@@ -446,7 +446,6 @@ pub fn project_clip_onto_render(clip: &mut ComposeClip, source: usize, plan: &Ed
     clip.source = source;
     clip.in_sec = in_sec.min(out_sec).max(0.0);
     clip.out_sec = in_sec.max(out_sec).min(plan.output_duration_sec);
-    clip.volume = 1.0;
 }
 
 /// Projection of a source second onto the rendered file's timeline, through the
@@ -1567,7 +1566,9 @@ mod tests {
         // The rendered range (1.5 s) at the clip's speed 2 lasts 0.75 s on the
         // timeline, half of the raw 1.5 s the clip asked for.
         assert!(((clip.out_sec - clip.in_sec) / clip.speed - 0.75).abs() < 1e-9);
-        assert_eq!(clip.volume, 1.0);
+        // The edit's volume is in the rendered file; the clip's own gain (its
+        // lane's volume included) still applies over it, once.
+        assert_eq!(clip.volume, 0.5);
         // The edit already applied speed, volume and the kept ranges; the
         // placement of the clip on the timeline stays as the board sent it.
         assert_eq!(clip.track, ComposeTrack::Audio);

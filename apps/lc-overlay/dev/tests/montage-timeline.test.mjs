@@ -22,7 +22,26 @@
 //  - retirer une composition échouée libère les sources temporaires qu'elle
 //    gardait pour un nouvel essai ;
 //  - setClipEdit refuse sans rien changer et repeint les pistes quand il
-//    accepte.
+//    accepte ;
+//  - des fichiers ouverts ensemble (un enregistrement multipiste) ont chacun
+//    leur piste son nommée dès l'ouverture, et l'éditeur compte les envois
+//    encore attendus ; un envoi échoué ou retiré de la file n'est plus
+//    attendu, un envoi encore en file l'est toujours ; chaque changement du
+//    compte est annoncé une fois, jusqu'à zéro ;
+//  - un fichier sans piste libre (plus de huit par famille) est signalé et
+//    jamais envoyé ; une entrée sans fichier est ignorée ; une vidéo sans
+//    image rejoint les pistes son ; un envoi qui ne peut pas démarrer est
+//    abandonné, signalé, et son URL locale libérée ;
+//  - le libellé d'une piste porte son nom, son compteur, ses boutons (de vrais
+//    boutons, avec texte d'aide et nom accessible) et un curseur de 0 à 300 % ;
+//    une piste muette par son volume est grisée en direct ;
+//  - le curseur de volume d'une piste et son bouton solo changent le modèle,
+//    la lecture en est prévenue tout de suite et l'historique au relâché ;
+//  - la forme d'onde d'une source est dessinée dans chacun de ses clips : une
+//    toile à la largeur du clip, à la densité de l'écran (plafonnée à 2), des
+//    barres centrées qui tiennent dans la toile et suivent les crêtes, une
+//    teinte par famille ; elle survit au redessin, n'est pas doublée, n'est
+//    redessinée que pour sa source, et une timeline détruite n'en dessine plus.
 //
 // Le DOM factice ne reproduit que ce que h() et les gestes utilisent. Le pont
 // Tauri est simulé au niveau de core/ipc.js : les vraies fonctions
@@ -839,8 +858,8 @@ function toasts() {
   }));
 }
 
-async function waitFor(predicate, label) {
-  for (let attempt = 0; attempt < 100; attempt += 1) {
+async function waitFor(predicate, label, attempts = 100) {
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
     if (predicate()) {
       return;
     }
@@ -1742,4 +1761,622 @@ test('setClipEdit accepté renvoie true et repeint les pistes', () => {
   assert.notEqual(after, before);
   assert.ok(Number.parseFloat(after.style.width) < widthBefore);
   timeline.destroy();
+});
+
+// --- 7. Multipiste : fichiers ouverts ensemble, volume et solo, forme d'onde ---
+
+function laneLabels(root) {
+  return root.querySelectorAll('.montage-lane-label.is-audio');
+}
+
+function audioLaneLabel(root, layer) {
+  const label = laneLabels(root)[layer];
+  assert.ok(label, `la piste A${layer + 1} a son libellé`);
+  return label;
+}
+
+// The upload queue announces every change on `document` (`livechat:uploads`).
+// The fake document drops events; this gives it real listeners, by type, for
+// the length of `run`, and hands `run` the listener list.
+async function withUploadEvents(run) {
+  const listeners = [];
+  const saved = {
+    add: fakeDocument.addEventListener,
+    remove: fakeDocument.removeEventListener,
+    dispatch: fakeDocument.dispatchEvent,
+  };
+  fakeDocument.addEventListener = (type, listener) => {
+    listeners.push({ type, listener });
+  };
+  fakeDocument.removeEventListener = (type, listener) => {
+    const index = listeners.findIndex((entry) => entry.type === type && entry.listener === listener);
+    if (index !== -1) {
+      listeners.splice(index, 1);
+    }
+  };
+  fakeDocument.dispatchEvent = (event) => {
+    for (const entry of listeners.filter((item) => item.type === event.type)) {
+      entry.listener(event);
+    }
+    return true;
+  };
+  try {
+    await run(listeners);
+  } finally {
+    fakeDocument.addEventListener = saved.add;
+    fakeDocument.removeEventListener = saved.remove;
+    fakeDocument.dispatchEvent = saved.dispatch;
+  }
+}
+
+function uploadListeners(listeners) {
+  return listeners.filter((entry) => entry.type === 'livechat:uploads');
+}
+
+// A timeline whose `onChange` writes down the pending imports it can see at
+// each change ('init' for the changes made while it is being built).
+function watchedTimeline(montage, options = {}) {
+  const seen = [];
+  let timeline = null;
+  timeline = timelineFor(montage, {
+    ...options,
+    onChange: () => {
+      seen.push(timeline ? timeline.pendingImports() : 'init');
+    },
+  });
+  return { timeline, seen };
+}
+
+// Records, for every canvas drawn during `run`, the context type it asked for
+// and each filled rectangle with the fill style it was painted in.
+function recordCanvases(run) {
+  const canvases = new Map();
+  const original = FakeNode.prototype.getContext;
+  FakeNode.prototype.getContext = function getContext(type) {
+    const context = original.call(this);
+    const record = { type, fills: [] };
+    canvases.set(this, record);
+    context.fillRect = (x, y, w, h) => record.fills.push({ x, y, w, h, style: context.fillStyle });
+    return context;
+  };
+  try {
+    run();
+  } finally {
+    FakeNode.prototype.getContext = original;
+  }
+  return canvases;
+}
+
+function withPixelRatio(ratio, run) {
+  const saved = fakeWindow.devicePixelRatio;
+  fakeWindow.devicePixelRatio = ratio;
+  try {
+    return run();
+  } finally {
+    fakeWindow.devicePixelRatio = saved;
+  }
+}
+
+function soundMontage(clips = [[0, 0, 2]]) {
+  const montage = createMontage();
+  const source = addSource(montage, {
+    itemId: 'upload:son',
+    title: 'Son',
+    kind: 'audio',
+    durationSec: 10,
+    mediaUrl: 'blob:son',
+  });
+  const placed = clips.map(([start, inSec, outSec]) =>
+    addClip(montage, { sourceId: source.id, track: 'audio', start, inSec, outSec }),
+  );
+  return { montage, source, clips: placed };
+}
+
+// Peaks already scaled to the loudest slice (100 a second): each half second
+// steps from silence to full scale and back to silence.
+function rampPeaks(length = 1000) {
+  return Float32Array.from({ length }, (_, index) => (Math.floor(index / 50) % 5) / 4);
+}
+
+function wave(root, clip) {
+  return clipNode(root, clip).querySelector('.montage-clip-wave');
+}
+
+test('des fichiers ouverts ensemble ont chacun leur piste nommée, dès l’ouverture', async () => {
+  resetWorld();
+  uploadSourceIds = ['micro', 'discord', 'jeu'];
+  const montage = createMontage();
+  const files = [
+    fakeFile('micro.flac', 'audio/flac', { durationSec: 30 }),
+    fakeFile('discord.flac', 'audio/flac', { durationSec: 30 }),
+    fakeFile('jeu.flac', 'audio/flac', { durationSec: 29.5 }),
+  ];
+  const timeline = timelineFor(montage, {
+    initialFiles: [
+      { file: files[0], label: 'Micro' },
+      { file: files[1], label: 'Discord' },
+      { file: files[2], label: 'Jeu' },
+    ],
+  });
+
+  // The named lanes exist before any upload has finished.
+  assert.deepEqual(
+    laneLabels(timeline.element).map((label) => label.querySelector('.montage-track-label').textContent),
+    ['Micro', 'Discord', 'Jeu'],
+  );
+  assert.equal(timeline.pendingImports(), 3);
+
+  await waitFor(() => montage.clips.length === 3, 'the three clips to be placed');
+  assert.equal(timeline.pendingImports(), 0);
+  assert.deepEqual(
+    montage.clips
+      .map((clip) => [montage.sources.find((source) => source.id === clip.source).itemId, clip.track, clip.layer, clip.start])
+      .sort((left, right) => left[2] - right[2]),
+    [
+      ['upload:micro', 'audio', 0, 0],
+      ['upload:discord', 'audio', 1, 0],
+      ['upload:jeu', 'audio', 2, 0],
+    ],
+  );
+  assert.equal(deletes().length, 0);
+  assert.deepEqual(toasts().filter((toast) => toast.error), [], 'chaque fichier a trouvé sa piste : aucun avertissement');
+  timeline.destroy();
+});
+
+test('une piste dont l’envoi échoue n’est plus attendue, et l’éditeur le sait', async () => {
+  resetWorld();
+  finishResponse = { ok: false, status: 500, body: { error: 'internal' } };
+  await withUploadEvents(async (listeners) => {
+    const montage = createMontage();
+    const { timeline, seen } = watchedTimeline(montage, {
+      initialFiles: [{ file: fakeFile('micro.flac', 'audio/flac', { durationSec: 3 }), label: 'Micro' }],
+    });
+    assert.equal(timeline.pendingImports(), 1);
+    assert.equal(uploadListeners(listeners).length, 1, 'la timeline écoute la file d’envoi');
+    await waitFor(() => timeline.pendingImports() === 0, 'the failed import to be released');
+    assert.equal(montage.clips.length, 0);
+    // The queue told the timeline about the failure, and the timeline told the
+    // editor: its last change already sees nothing pending.
+    await waitFor(() => seen.at(-1) === 0, 'the end of the wait to be announced');
+    timeline.destroy();
+    assert.equal(uploadListeners(listeners).length, 0, 'destroy retire l’écouteur de la file d’envoi');
+  });
+});
+
+test('une piste retirée de la file d’envoi n’est plus attendue, une piste encore en file l’est toujours', async () => {
+  resetWorld();
+  finishGate = deferred();
+  await withUploadEvents(async () => {
+    const montage = createMontage();
+    const { timeline, seen } = watchedTimeline(montage, {
+      initialFiles: [{ file: fakeFile('micro.flac', 'audio/flac', { durationSec: 3 }), label: 'Micro' }],
+    });
+    await waitFor(() => uploadStarts().length === 1, 'the upload to start');
+    // Starting the upload does not change the count: the editor hears nothing.
+    assert.deepEqual(seen, ['init']);
+    // Another entry of the queue changes: this upload is still there.
+    fakeDocument.dispatchEvent(new CustomEvent('livechat:uploads', { detail: null }));
+    assert.equal(timeline.pendingImports(), 1, 'un envoi encore en file reste attendu');
+    assert.deepEqual(seen, ['init']);
+
+    removeUpload(state.uploads[0].id);
+    assert.equal(timeline.pendingImports(), 0);
+    assert.deepEqual(seen, ['init', 0], 'le retrait est annoncé une fois');
+    finishGate.resolve();
+    await new Promise((resolve) => realSetTimeout(resolve, 0));
+    assert.equal(montage.clips.length, 0);
+    timeline.destroy();
+  });
+});
+
+test('chaque changement du nombre d’envois attendus est annoncé une fois, jusqu’à zéro', async () => {
+  resetWorld();
+  finishGate = deferred();
+  uploadSourceIds = ['micro'];
+  const montage = createMontage();
+  const { timeline, seen } = watchedTimeline(montage, {
+    initialFiles: [{ file: fakeFile('micro.flac', 'audio/flac', { durationSec: 3 }), label: 'Micro' }],
+  });
+  assert.deepEqual(seen, ['init'], 'le premier envoi attendu est annoncé pendant la construction');
+  await waitFor(() => uploadStarts().length === 1, 'the upload to start');
+  assert.deepEqual(seen, ['init'], 'lancer l’envoi ne change pas le compte');
+  finishGate.resolve();
+  await waitFor(() => montage.clips.length === 1, 'the clip to be placed');
+  assert.equal(seen.at(-1), 0);
+  assert.ok(!seen.slice(1).includes('init'));
+  timeline.destroy();
+});
+
+test('un fichier illisible ouvert avec d’autres n’est plus attendu, et l’éditeur le sait', async () => {
+  resetWorld();
+  const montage = createMontage();
+  const { timeline, seen } = watchedTimeline(montage, {
+    initialFiles: [{ file: fakeFile('micro.flac', 'audio/flac', { error: true }), label: 'Micro' }],
+  });
+  await waitFor(() => timeline.pendingImports() === 0, 'the unreadable file to be released');
+  assert.deepEqual(seen, ['init', 0]);
+  assert.equal(uploadStarts().length, 0);
+  timeline.destroy();
+});
+
+test('des fichiers sans piste libre sont signalés et ne sont pas envoyés', async () => {
+  resetWorld();
+  const names = Array.from({ length: 9 }, (_, index) => `piste-${index + 1}`);
+  uploadSourceIds = [...names];
+  const montage = createMontage();
+  const timeline = timelineFor(montage, {
+    initialFiles: names.map((name) => ({ file: fakeFile(`${name}.flac`, 'audio/flac', { durationSec: 2 }), label: name })),
+  });
+  assert.equal(timeline.pendingImports(), 8, 'seuls les fichiers placés sont attendus');
+  const warnings = toasts().filter((toast) => /pas trouvé de piste/.test(toast.message || ''));
+  assert.equal(warnings.length, 1);
+  assert.equal(warnings[0].error, true);
+  assert.match(warnings[0].message, /8 pistes/);
+
+  await waitFor(() => timeline.pendingImports() === 0, 'the eight uploads to finish', 1000);
+  assert.equal(montage.clips.length, 8);
+  assert.equal(uploadStarts().length, 8, 'le neuvième fichier n’est jamais envoyé');
+  timeline.destroy();
+});
+
+test('les entrées vides ou sans fichier sont ignorées à l’ouverture', async () => {
+  resetWorld();
+  uploadSourceIds = ['micro'];
+  const montage = createMontage();
+  const timeline = timelineFor(montage, {
+    initialFiles: [null, { label: 'Fantôme' }, { file: fakeFile('micro.flac', 'audio/flac', { durationSec: 2 }), label: 'Micro' }],
+  });
+  assert.deepEqual(
+    laneLabels(timeline.element).map((label) => label.querySelector('.montage-track-label')?.textContent ?? null),
+    ['Micro'],
+  );
+  assert.equal(timeline.pendingImports(), 1);
+  assert.deepEqual(toasts().filter((toast) => toast.error), []);
+  await waitFor(() => montage.clips.length === 1, 'the clip to be placed');
+  timeline.destroy();
+});
+
+test('une vidéo sans image ouverte avec d’autres fichiers rejoint les pistes son', async () => {
+  resetWorld();
+  uploadSourceIds = ['cam'];
+  const montage = createMontage();
+  const timeline = timelineFor(montage, {
+    initialFiles: [{ file: fakeFile('cam.mp4', 'video/mp4', { durationSec: 3, videoWidth: 0 }), label: 'Cam' }],
+  });
+  await waitFor(() => montage.clips.length === 1, 'the clip to be placed');
+  const source = montage.sources.find((item) => item.id === montage.clips[0].source);
+  assert.equal(source.kind, 'audio');
+  assert.equal(montage.clips[0].track, 'audio', 'un son ne reste pas sur la piste vidéo prévue pour lui');
+  timeline.destroy();
+});
+
+test('sans serveur pour l’envoi, l’import est abandonné et signalé', async () => {
+  resetWorld();
+  const montage = createMontage();
+  const timeline = timelineFor(montage, {
+    guildId: null,
+    initialFiles: [{ file: fakeFile('micro.flac', 'audio/flac', { durationSec: 2 }), label: 'Micro' }],
+  });
+  await waitFor(() => timeline.pendingImports() === 0, 'the import to give up');
+  assert.deepEqual(toasts().filter((toast) => toast.error).map((toast) => toast.message), ['L’import n’a pas pu démarrer.']);
+  assert.equal(uploadStarts().length, 0);
+  assert.equal(montage.clips.length, 0);
+  assert.equal(revokedObjectUrls.length, 1, 'l’URL locale du fichier est libérée');
+  timeline.destroy();
+});
+
+test('le curseur de volume d’une piste règle son volume, en direct puis au relâché', () => {
+  resetWorld();
+  const montage = createMontage();
+  let gainChanges = 0;
+  let changes = 0;
+  const timeline = timelineFor(montage, {
+    onGainChange: () => {
+      gainChanges += 1;
+    },
+    onChange: () => {
+      changes += 1;
+    },
+  });
+  const slider = audioLaneLabel(timeline.element, 0).querySelector('.montage-lane-volume');
+  assert.ok(slider, 'la piste son a un curseur de volume');
+  assert.equal(slider.value, '100');
+
+  slider.value = '45';
+  slider.dispatch('input');
+  assert.equal(montage.tracks.find((track) => track.kind === 'audio').volume, 0.45);
+  assert.equal(gainChanges, 1);
+  assert.equal(changes, 0, 'le glissement ne repeint pas tout');
+
+  slider.value = '400';
+  slider.dispatch('input');
+  assert.equal(montage.tracks.find((track) => track.kind === 'audio').volume, 3);
+  slider.dispatch('change');
+  assert.equal(changes, 1);
+  timeline.destroy();
+});
+
+test('le bouton solo isole une piste et l’annonce', () => {
+  resetWorld();
+  const montage = createMontage();
+  let gainChanges = 0;
+  let changes = 0;
+  const timeline = timelineFor(montage, {
+    onGainChange: () => {
+      gainChanges += 1;
+    },
+    onChange: () => {
+      changes += 1;
+    },
+  });
+  const solo = audioLaneLabel(timeline.element, 0).querySelector('.montage-track-btn.is-solo');
+  assert.ok(solo, 'la piste son a un bouton solo');
+  assert.equal(solo.getAttribute('aria-pressed'), 'false');
+  solo.dispatch('click');
+  const audio = montage.tracks.find((track) => track.kind === 'audio');
+  assert.equal(audio.solo, true);
+  assert.equal(gainChanges, 1);
+  assert.equal(changes, 1);
+  // The lanes are drawn again: the new button says it is pressed.
+  const pressed = audioLaneLabel(timeline.element, 0).querySelector('.montage-track-btn.is-solo');
+  assert.equal(pressed.getAttribute('aria-pressed'), 'true');
+  // The video lane is silenced by the solo: its label says so.
+  const video = timeline.element.querySelector('.montage-lane-label.is-video');
+  assert.ok(video.classList.contains('is-silenced'));
+  timeline.destroy();
+});
+
+test('la forme d’onde d’une source est dessinée dans chacun de ses clips', () => {
+  resetWorld();
+  const montage = createMontage();
+  const source = addSource(montage, {
+    itemId: 'upload:son',
+    title: 'Son',
+    kind: 'audio',
+    durationSec: 4,
+    mediaUrl: 'blob:son',
+  });
+  const first = addClip(montage, { sourceId: source.id, track: 'audio', start: 0, outSec: 2 });
+  const second = addClip(montage, { sourceId: source.id, track: 'audio', start: 3, inSec: 2, outSec: 4 });
+  const timeline = timelineFor(montage);
+  assert.equal(clipNode(timeline.element, first).querySelector('.montage-clip-wave'), null, 'pas de forme d’onde avant les crêtes');
+
+  const painted = [];
+  const originalGetContext = FakeNode.prototype.getContext;
+  FakeNode.prototype.getContext = function getContext() {
+    const context = originalGetContext.call(this);
+    context.fillRect = (...args) => painted.push(args);
+    return context;
+  };
+  try {
+    timeline.setSourcePeaks(source.id, Float32Array.from({ length: 400 }, (_, index) => (index % 7) / 7));
+  } finally {
+    FakeNode.prototype.getContext = originalGetContext;
+  }
+  for (const clip of [first, second]) {
+    const wave = clipNode(timeline.element, clip).querySelector('.montage-clip-wave');
+    assert.ok(wave, `le clip ${clip.id} a sa forme d’onde`);
+  }
+  assert.ok(painted.length > 0, 'des barres ont été peintes');
+  timeline.destroy();
+});
+
+test('le libellé d’une piste son porte son nom, son compteur, ses boutons et son curseur', () => {
+  resetWorld();
+  const { montage } = soundMontage([[0, 0, 2], [3, 2, 4]]);
+  montage.tracks.find((track) => track.kind === 'audio').label = 'Micro';
+  const timeline = timelineFor(montage);
+  const label = audioLaneLabel(timeline.element, 0);
+  assert.equal(label.classList.contains('is-silenced'), false, 'une piste audible n’est pas grisée');
+
+  const head = label.querySelector('.montage-lane-head');
+  assert.equal(head?.tagName, 'DIV');
+  assert.equal(head.querySelector('.dot')?.tagName, 'SPAN');
+  const name = head.querySelector('.montage-track-name');
+  assert.equal(name?.tagName, 'SPAN');
+  assert.equal(name.textContent, 'A1');
+  const named = head.querySelector('.montage-track-label');
+  assert.equal(named.tagName, 'SPAN');
+  assert.equal(named.getAttribute('title'), 'Micro');
+  const count = head.querySelector('.count');
+  assert.equal(count?.tagName, 'SPAN');
+  assert.equal(count.textContent, '2', 'le compteur dit combien de clips porte la piste');
+
+  const tools = label.querySelector('.montage-lane-tools');
+  assert.equal(tools?.tagName, 'DIV');
+  const actions = tools.querySelector('.montage-track-actions');
+  assert.equal(actions?.tagName, 'SPAN');
+  const solo = actions.querySelector('.montage-track-btn.is-solo');
+  assert.equal(solo?.tagName, 'BUTTON');
+  assert.equal(solo.getAttribute('type'), 'button', 'le bouton ne soumet aucun formulaire');
+  assert.equal(solo.textContent, 'S');
+  assert.equal(solo.getAttribute('title'), 'Écouter cette piste seule');
+  assert.equal(solo.getAttribute('aria-label'), 'Isoler A1');
+  assert.equal(solo.classList.contains('is-on'), false);
+
+  const slider = tools.querySelector('.montage-lane-volume');
+  assert.equal(slider?.tagName, 'INPUT');
+  assert.equal(slider.getAttribute('type'), 'range');
+  assert.equal(slider.getAttribute('min'), '0');
+  assert.equal(slider.getAttribute('max'), '300', 'le volume d’une piste va jusqu’à 300 %');
+  assert.equal(slider.getAttribute('step'), '1');
+  assert.equal(slider.getAttribute('aria-label'), 'Volume de A1');
+  assert.equal(slider.getAttribute('title'), 'Volume de A1 : 100 %');
+  slider.value = '45';
+  slider.dispatch('input');
+  assert.equal(slider.title, 'Volume de A1 : 45 %', 'l’infobulle suit le curseur');
+
+  solo.dispatch('click');
+  const pressed = audioLaneLabel(timeline.element, 0).querySelector('.montage-track-btn.is-solo');
+  assert.equal(pressed.classList.contains('is-on'), true, 'le bouton solo enfoncé est mis en valeur');
+  assert.equal(pressed.getAttribute('title'), 'Ne plus écouter cette piste seule');
+  assert.equal(pressed.getAttribute('aria-label'), 'Ne plus isoler A1');
+  timeline.destroy();
+});
+
+test('un curseur de volume à zéro grise la piste en direct, et la dégrise en remontant', () => {
+  resetWorld();
+  const { montage } = soundMontage();
+  const timeline = timelineFor(montage);
+  const label = audioLaneLabel(timeline.element, 0);
+  const slider = label.querySelector('.montage-lane-volume');
+  slider.value = '0';
+  slider.dispatch('input');
+  assert.equal(label.classList.contains('is-silenced'), true);
+  slider.value = '50';
+  slider.dispatch('input');
+  assert.equal(label.classList.contains('is-silenced'), false);
+  timeline.destroy();
+});
+
+test('la forme d’onde couvre le clip, à la densité de l’écran plafonnée à 2', () => {
+  resetWorld();
+  const { montage, source, clips } = soundMontage([[0, 0, 2], [3, 2, 4]]);
+  const timeline = timelineFor(montage);
+  for (const ratio of [1.5, 3]) {
+    const drawnRatio = Math.min(ratio, 2);
+    const canvases = withPixelRatio(ratio, () => recordCanvases(() => timeline.setSourcePeaks(source.id, rampPeaks())));
+    for (const clip of clips) {
+      const canvas = wave(timeline.element, clip);
+      assert.equal(canvas.tagName, 'CANVAS');
+      assert.equal(canvas.getAttribute('aria-hidden'), 'true', 'la forme d’onde est muette pour un lecteur d’écran');
+      assert.equal(canvases.get(canvas)?.type, '2d');
+      const clipWidth = parseFloat(clipNode(timeline.element, clip).style.width);
+      assert.ok(
+        Math.abs(canvas.width / drawnRatio - clipWidth) <= 1,
+        `ratio ${ratio} : la toile (${canvas.width} px) couvre le clip (${clipWidth} px)`,
+      );
+    }
+    // Same height in CSS pixels whatever the screen density.
+    assert.equal(wave(timeline.element, clips[0]).height / drawnRatio, wave(timeline.element, clips[1]).height / drawnRatio);
+  }
+  const dense = withPixelRatio(2, () => {
+    timeline.setSourcePeaks(source.id, rampPeaks());
+    return wave(timeline.element, clips[0]).height;
+  });
+  const plain = withPixelRatio(1, () => {
+    timeline.setSourcePeaks(source.id, rampPeaks());
+    return wave(timeline.element, clips[0]).height;
+  });
+  assert.equal(dense, plain * 2, 'la hauteur de la toile suit la densité de l’écran');
+  timeline.destroy();
+});
+
+test('les barres de la forme d’onde tiennent dans la toile, centrées, et suivent les crêtes', () => {
+  resetWorld();
+  const { montage, source, clips } = soundMontage([[3, 2, 6]]);
+  const timeline = timelineFor(montage);
+  const ratio = 1.5;
+  const canvases = withPixelRatio(ratio, () => recordCanvases(() => timeline.setSourcePeaks(source.id, rampPeaks())));
+  const canvas = wave(timeline.element, clips[0]);
+  const fills = canvases.get(canvas).fills;
+  const width = canvas.width / ratio;
+  const height = canvas.height / ratio;
+  assert.ok(fills.length > 10, 'des barres sont peintes');
+  for (const bar of fills) {
+    assert.ok(bar.y >= 0 && bar.y + bar.h <= height + 1e-9, `la barre ${JSON.stringify(bar)} tient dans ${height} px`);
+    assert.ok(Math.abs(bar.y + bar.h / 2 - height / 2) < 1e-9, 'chaque barre est centrée verticalement');
+    assert.ok(bar.h >= 1, 'un passage silencieux garde une barre d’un pixel');
+    assert.ok(bar.x >= 0 && bar.x < width, 'les barres restent dans la toile');
+  }
+  const tallest = Math.max(...fills.map((bar) => bar.h));
+  assert.ok(tallest >= height * 0.8, `la crête la plus forte remplit la toile (${tallest} / ${height})`);
+  assert.ok(Math.min(...fills.map((bar) => bar.h)) < tallest / 4, 'un silence est plus court qu’une crête');
+  assert.ok(Math.max(...fills.map((bar) => bar.x)) >= width * 0.8, 'les barres couvrent toute la largeur du clip');
+  timeline.destroy();
+});
+
+test('une forme d’onde vidéo est bleutée, une forme d’onde son verdâtre', () => {
+  resetWorld();
+  const montage = createMontage();
+  const sound = addSource(montage, { itemId: 'upload:son', title: 'Son', kind: 'audio', durationSec: 4, mediaUrl: 'blob:son' });
+  const picture = addSource(montage, { itemId: 'upload:vid', title: 'Vidéo', kind: 'video', durationSec: 4, mediaUrl: 'blob:vid' });
+  const soundClip = addClip(montage, { sourceId: sound.id, track: 'audio', start: 0, outSec: 2 });
+  const pictureClip = addClip(montage, { sourceId: picture.id, track: 'video', start: 0, outSec: 2 });
+  const timeline = timelineFor(montage);
+  const canvases = recordCanvases(() => {
+    timeline.setSourcePeaks(sound.id, rampPeaks());
+    timeline.setSourcePeaks(picture.id, rampPeaks());
+  });
+  const tint = (clip) => {
+    const style = canvases.get(wave(timeline.element, clip)).fills[0].style;
+    const [red, green, blue] = (style.match(/[\d.]+/g) || []).map(Number);
+    assert.ok(style.startsWith('rgba('), `teinte lisible : ${style}`);
+    return { red, green, blue };
+  };
+  const soundTint = tint(soundClip);
+  const pictureTint = tint(pictureClip);
+  assert.ok(pictureTint.blue > pictureTint.green, 'la forme d’onde vidéo tire sur le bleu');
+  assert.ok(soundTint.green > soundTint.blue, 'la forme d’onde son tire sur le vert');
+  timeline.destroy();
+});
+
+test('redessiner la frise garde la forme d’onde, et un clip sans crêtes n’a rien de plus', () => {
+  resetWorld();
+  const montage = createMontage();
+  const heard = addSource(montage, { itemId: 'upload:a', title: 'A', kind: 'audio', durationSec: 4, mediaUrl: 'blob:a' });
+  const silent = addSource(montage, { itemId: 'upload:b', title: 'B', kind: 'audio', durationSec: 4, mediaUrl: 'blob:b' });
+  const heardClip = addClip(montage, { sourceId: heard.id, track: 'audio', start: 0, outSec: 2 });
+  const silentClip = addClip(montage, { sourceId: silent.id, track: 'audio', start: 3, outSec: 2 });
+  const timeline = timelineFor(montage);
+  timeline.setSourcePeaks(heard.id, rampPeaks());
+  fakeWindow.dispatch('resize');
+  assert.ok(wave(timeline.element, heardClip), 'la forme d’onde survit au redessin des pistes');
+  const bare = clipNode(timeline.element, silentClip);
+  assert.equal(bare.querySelector('.montage-clip-wave'), null);
+  assert.ok(
+    bare.children.every((child) => child.tagName !== '#TEXT'),
+    'un clip sans forme d’onde ne reçoit aucun nœud parasite',
+  );
+  timeline.destroy();
+});
+
+test('recevoir les crêtes n’efface rien de trop et ne casse rien', () => {
+  resetWorld();
+  const montage = createMontage();
+  const first = addSource(montage, { itemId: 'upload:a', title: 'A', kind: 'audio', durationSec: 4, mediaUrl: 'blob:a' });
+  const other = addSource(montage, { itemId: 'upload:b', title: 'B', kind: 'audio', durationSec: 4, mediaUrl: 'blob:b' });
+  const firstClip = addClip(montage, { sourceId: first.id, track: 'audio', start: 0, outSec: 2 });
+  const otherClip = addClip(montage, { sourceId: other.id, track: 'audio', start: 3, outSec: 2 });
+  const timeline = timelineFor(montage);
+
+  timeline.setSourcePeaks(first.id, rampPeaks());
+  timeline.setSourcePeaks(first.id, rampPeaks());
+  assert.equal(
+    clipNode(timeline.element, firstClip).querySelectorAll('.montage-clip-wave').length,
+    1,
+    'des crêtes reçues deux fois laissent une seule forme d’onde',
+  );
+  const kept = wave(timeline.element, firstClip);
+  timeline.setSourcePeaks(other.id, rampPeaks());
+  assert.equal(wave(timeline.element, firstClip), kept, 'les crêtes d’une autre source ne redessinent pas ce clip');
+  assert.ok(wave(timeline.element, otherClip));
+
+  timeline.setSourcePeaks(first.id, null);
+  assert.equal(wave(timeline.element, firstClip), kept, 'des crêtes absentes ne retirent pas la forme d’onde');
+
+  // A clip the model gained since the last drawing has no node yet.
+  addClip(montage, { sourceId: first.id, track: 'audio', start: 6, outSec: 1 });
+  assert.doesNotThrow(() => timeline.setSourcePeaks(first.id, rampPeaks()));
+
+  // A canvas without a 2d context stays empty instead of failing.
+  const original = FakeNode.prototype.getContext;
+  FakeNode.prototype.getContext = () => null;
+  try {
+    assert.doesNotThrow(() => timeline.setSourcePeaks(other.id, rampPeaks()));
+  } finally {
+    FakeNode.prototype.getContext = original;
+  }
+  assert.equal(wave(timeline.element, otherClip)?.tagName, 'CANVAS');
+  timeline.destroy();
+});
+
+test('une timeline détruite ne dessine plus de forme d’onde', () => {
+  resetWorld();
+  const { montage, source, clips } = soundMontage();
+  const timeline = timelineFor(montage);
+  const node = clipNode(timeline.element, clips[0]);
+  timeline.destroy();
+  timeline.setSourcePeaks(source.id, rampPeaks());
+  assert.equal(node.querySelector('.montage-clip-wave'), null);
 });

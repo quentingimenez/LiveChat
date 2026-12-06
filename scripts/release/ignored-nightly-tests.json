@@ -327,6 +327,12 @@
                   },
                   {
                       "file":  "crates/lc-media/tests/compose_ffmpeg.rs",
+                      "function":  "a_normalized_recording_mix_reaches_the_target_loudness",
+                      "filter":  "a_normalized_recording_mix_reaches_the_target_loudness",
+                      "category":  "local"
+                  },
+                  {
+                      "file":  "crates/lc-media/tests/compose_ffmpeg.rs",
                       "function":  "a_render_larger_than_the_size_limit_is_refused",
                       "filter":  "a_render_larger_than_the_size_limit_is_refused",
                       "category":  "local"

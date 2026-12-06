@@ -75,6 +75,7 @@ import { createCropOverlay } from './crop-overlay.js';
 import { createDisplayPreview } from './display-preview.js';
 import { choices, facts, section, slider, toggle } from './frame.js';
 import { createMiddlePan } from './middle-pan.js';
+import { createMontageMix } from './montage-mix.js';
 import { findClip, findSource } from './montage-model.js';
 import { createMontagePlayback } from './montage-playback.js';
 import { createMontageTimeline } from './montage-timeline.js';
@@ -87,9 +88,6 @@ registerIcons({
   scissors: 'M8.5 8.5L20 20M8.5 15.5L20 4M9 6.5a2.5 2.5 0 11-5 0 2.5 2.5 0 015 0zM9 17.5a2.5 2.5 0 11-5 0 2.5 2.5 0 015 0z',
 });
 
-// Above this size the audio track is not decoded for the waveform.
-const MAX_WAVEFORM_BYTES = 80 * 1024 * 1024;
-const PEAK_COUNT = 1600;
 const STRIP_HEIGHT = 40;
 const TRACK_HEIGHT = 96;
 // Pointer distance (CSS pixels) grabbing a handle or starting a selection.
@@ -103,44 +101,13 @@ function loadMetadata(media) {
   });
 }
 
-// Loudest sample of each slice of the audio track, from 0 to 1.
-async function readPeaks(blob) {
-  const Offline = window.OfflineAudioContext || window.webkitOfflineAudioContext;
-  if (!Offline || !blob || blob.size > MAX_WAVEFORM_BYTES) {
-    return null;
-  }
-  // A low sample rate keeps the decoded track small: only its shape matters.
-  const context = new Offline(1, 2, 22050);
-  const buffer = await context.decodeAudioData(await blob.arrayBuffer());
-  const samples = buffer.getChannelData(0);
-  const slice = Math.max(1, Math.floor(samples.length / PEAK_COUNT));
-  const stride = Math.max(1, Math.floor(slice / 256));
-  const peaks = new Float32Array(Math.ceil(samples.length / slice));
-  let loudest = 0;
-  for (let index = 0; index < peaks.length; index += 1) {
-    let peak = 0;
-    const end = Math.min(samples.length, (index + 1) * slice);
-    for (let cursor = index * slice; cursor < end; cursor += stride) {
-      peak = Math.max(peak, Math.abs(samples[cursor]));
-    }
-    peaks[index] = peak;
-    loudest = Math.max(loudest, peak);
-  }
-  if (loudest > 0) {
-    for (let index = 0; index < peaks.length; index += 1) {
-      peaks[index] /= loudest;
-    }
-  }
-  return peaks;
-}
-
 // Builds the editor inside `frame`. `src` plays the media (an object URL of
 // `blob` when its bytes could be read). `onChange()` fires after every
 // committed action. `allowDisplayScale` adds the size the media takes on the
 // overlay, with a live preview of it. `onCover(atSec)` adds "use the frame on
 // screen as the video's thumbnail" (only a video edited on the board has one).
 // Rejects when the media cannot be played.
-export async function createAvEditor({ src, blob, kind, durationHint, artworkUrl, title, frame, onChange, allowDisplayScale = false, displayScalePercent = null, displayZone = null, onCover = null, boardItemId = null, createTimeline = createMontageTimeline }) {
+export async function createAvEditor({ src, blob, kind, durationHint, artworkUrl, title, frame, onChange, allowDisplayScale = false, displayScalePercent = null, displayZone = null, onCover = null, boardItemId = null, initialFiles = null, createTimeline = createMontageTimeline }) {
   const isVideo = kind === 'video';
   const media = h(isVideo ? 'video' : 'audio', { src, preload: 'auto', playsinline: true });
   await loadMetadata(media);
@@ -166,7 +133,6 @@ export async function createAvEditor({ src, blob, kind, durationHint, artworkUrl
   let cropOverlay = null;
   let tool = isVideo ? 'select' : 'trim';
   let destroyed = false;
-  let peaks = null;
   let strip = null;
   let graph = null; // { context, gain } once playback has started
   let lastPaintKey = '';
@@ -589,13 +555,22 @@ export async function createAvEditor({ src, blob, kind, durationHint, artworkUrl
     return base;
   }
 
+  // Files still on their way to the server: their tracks have no clip yet.
+  function pendingImportsText() {
+    const pending = montageTimeline.pendingImports();
+    if (pending === 0) {
+      return null;
+    }
+    return pending > 1 ? `Envoi de ${pending} pistes en cours…` : 'Envoi d’une piste en cours…';
+  }
+
   function setStageEmpty(empty) {
     stageContent.classList.toggle('is-empty', empty);
     emptyNote.hidden = !empty;
     emptyNote.textContent =
-      montageTimeline.model.clips.length === 0
-        ? 'La timeline est vide : ajoute un média (clic droit sur la timeline).'
-        : 'Aucun clip sous la tête de lecture.';
+      montageTimeline.model.clips.length > 0
+        ? 'Aucun clip sous la tête de lecture.'
+        : pendingImportsText() || 'La timeline est vide : ajoute un média (clic droit sur la timeline).';
   }
 
   function sameUrl(left, right) {
@@ -724,6 +699,8 @@ export async function createAvEditor({ src, blob, kind, durationHint, artworkUrl
         graph.context.resume().catch(() => {});
       }
       media.playbackRate = edit.speed * clip.speed;
+      // Muted at once when the mix took the sound, not one frame later.
+      applyGain();
       if (media.paused) {
         media.play().catch(() => playback.pause());
       }
@@ -739,15 +716,23 @@ export async function createAvEditor({ src, blob, kind, durationHint, artworkUrl
     keptFrom: (seconds) => nextKeptTime(edit.segments, seconds),
   };
 
+  // Built right after the timeline (see "mixed preview"): the timeline reports
+  // its first changes while it is being built, before the mix exists.
+  let montageMix = null;
+  // Files opened together start a montage of their own: no board media is
+  // placed, each file gets its named lane once uploaded.
   montageTimeline = createTimeline({
     guildId: state.activeGuildId,
-    initialSource: {
-      itemId: boardItemId || `edit:${isVideo ? 'video' : 'audio'}`,
-      title: title || (isVideo ? 'Vidéo' : 'Son'),
-      kind,
-      durationSec: duration,
-      mediaUrl: src,
-    },
+    initialSource: initialFiles
+      ? null
+      : {
+          itemId: boardItemId || `edit:${isVideo ? 'video' : 'audio'}`,
+          title: title || (isVideo ? 'Vidéo' : 'Son'),
+          kind,
+          durationSec: duration,
+          mediaUrl: src,
+        },
+    initialFiles,
     // The timeline builds its first clip before the controller exists; the
     // controller syncs once the editor is ready (end of this function).
     onChange: () => {
@@ -756,10 +741,17 @@ export async function createAvEditor({ src, blob, kind, durationHint, artworkUrl
       syncClipRange();
       syncResultLine();
       syncInfoNode();
+      refreshMix();
       if (playback) {
         void playback.refresh();
       }
       onChange();
+    },
+    // A lane volume, solo or mute is heard at once, without new pieces.
+    onGainChange: () => {
+      if (montageMix) {
+        montageMix.refreshGains();
+      }
     },
     // Selecting a clip of this editor's kind brings the playhead into it, so
     // the stage shows, and the tools edit, the clip that was picked. A clip of
@@ -786,6 +778,91 @@ export async function createAvEditor({ src, blob, kind, durationHint, artworkUrl
   });
   frame.timeline.replaceChildren(montageTimeline.element);
   frame.node.classList.add('has-layered-timeline');
+
+  // --- mixed preview ---
+  // The media element plays one clip at a time. The mix decodes the sources
+  // the clips use and plays every lane at once; it takes the playback when
+  // the sound comes from more than that one element: clips on several lanes,
+  // or on a lane of the other family (a sound under a video). A montage of
+  // sounds only is decoded anyway: its clips get their waveform.
+  const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+  montageMix = AudioContextClass
+    ? createMontageMix({
+        montage: montageTimeline.model,
+        createContext: () => new AudioContextClass(),
+        load: loadMixSource,
+        masterGain: () => previewVolume(state.activeGuildId),
+        onPeaks: (sourceId, peaks) => montageTimeline.setSourcePeaks(sourceId, peaks),
+        onUnavailable: () =>
+          notify('Ce montage est trop long pour l’aperçu mixé : seul le média affiché est entendu.', true),
+      })
+    : null;
+
+  // The board media's bytes are already here; the other sources are read from
+  // their URL (a local file's object URL, or a signed board URL).
+  async function loadMixSource(source, context) {
+    let bytes;
+    if (blob && boardItemId && source.itemId === boardItemId) {
+      bytes = await blob.arrayBuffer();
+    } else {
+      const response = await fetch(source.mediaUrl);
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status}`);
+      }
+      bytes = await response.arrayBuffer();
+    }
+    return context.decodeAudioData(bytes);
+  }
+
+  function mixWanted() {
+    const lanes = new Set();
+    for (const clip of montageTimeline.model.clips) {
+      if (clip.track !== kind) {
+        return true;
+      }
+      lanes.add(clip.layer);
+    }
+    return lanes.size > 1;
+  }
+
+  function soundsOnly() {
+    const model = montageTimeline.model;
+    return model.clips.every((clip) => {
+      const source = findSource(model, clip.source);
+      return source && source.kind === 'audio';
+    });
+  }
+
+  // Decodes what a model change added. Once the mix is ready during playback,
+  // the next sync hands the sound over to it.
+  function refreshMix() {
+    if (!montageMix || destroyed || !(mixWanted() || soundsOnly())) {
+      return;
+    }
+    const wasReady = montageMix.ready();
+    montageMix
+      .prepare()
+      .then(() => {
+        if (!wasReady && montageMix.ready() && playback && playback.isPlaying() && !destroyed) {
+          void playback.refresh();
+        }
+      })
+      .catch(() => {});
+  }
+
+  // What the playback sees of the mix: it only plays while it is wanted.
+  const playbackMix = montageMix && {
+    play(projectSec) {
+      if (!mixWanted()) {
+        montageMix.stop();
+        return false;
+      }
+      return montageMix.play(projectSec);
+    },
+    stop: () => montageMix.stop(),
+    time: () => montageMix.time(),
+    running: () => montageMix.running(),
+  };
 
   // The visible slice of the media. Wheel + Ctrl zooms around the pointer;
   // without zoom it is the whole media, exactly as before.
@@ -893,7 +970,7 @@ export async function createAvEditor({ src, blob, kind, durationHint, artworkUrl
     // The theme is part of the key: a theme switch changes the tokens without
     // re-rendering the view, so the track has to repaint itself.
     const theme = document.documentElement.dataset.theme || 'dark';
-    const key = [width, theme, timelineView.start.toFixed(3), timelineView.end.toFixed(3), media.currentTime.toFixed(3), JSON.stringify(edit.segments), JSON.stringify(selection), peaks ? 1 : 0, strip ? strip.dataset.done : 0].join('|');
+    const key = [width, theme, timelineView.start.toFixed(3), timelineView.end.toFixed(3), media.currentTime.toFixed(3), JSON.stringify(edit.segments), JSON.stringify(selection), strip ? strip.dataset.done : 0].join('|');
     if (!force && key === lastPaintKey) {
       return;
     }
@@ -920,17 +997,7 @@ export async function createAvEditor({ src, blob, kind, durationHint, artworkUrl
     }
     const middle = waveTop + waveHeight / 2;
     context.fillStyle = colors.wave;
-    if (peaks) {
-      for (let x = 0; x < width; x += 2) {
-        const time = timelineView.start + (x / width) * timelineSpan();
-        const index = duration > 0 ? Math.floor((time / duration) * peaks.length) : 0;
-        const peak = peaks[clamp(index, 0, peaks.length - 1)];
-        const bar = Math.max(1, peak * (waveHeight - 10));
-        context.fillRect(x, middle - bar / 2, 1.4, bar);
-      }
-    } else {
-      context.fillRect(0, middle - 0.5, width, 1);
-    }
+    context.fillRect(0, middle - 0.5, width, 1);
 
     // What was removed is darkened and hatched.
     for (const [start, end] of removedRanges(edit.segments, duration)) {
@@ -1042,7 +1109,8 @@ export async function createAvEditor({ src, blob, kind, durationHint, artworkUrl
   function applyGain() {
     const outTime = sourceToOutputTime(edit.segments, edit.speed, media.currentTime);
     const fades = fadeGain(outTime, outputDuration(edit.segments, edit.speed), edit.fadeIn, edit.fadeOut);
-    const silent = edit.mute || edit.output === 'gif';
+    // While the mix plays every lane, the media element only shows the picture.
+    const silent = edit.mute || edit.output === 'gif' || Boolean(montageMix && montageMix.running());
     const level = silent ? 0 : edit.volume * fades * previewVolume(state.activeGuildId);
     if (graph) {
       graph.gain.gain.value = level;
@@ -1993,6 +2061,7 @@ export async function createAvEditor({ src, blob, kind, durationHint, artworkUrl
     montage: montageTimeline.model,
     kind,
     player,
+    mix: playbackMix,
     onUpdate: ({ playing }) => {
       montageTimeline.setPlayhead();
       setPlayIcon(playing);
@@ -2000,12 +2069,7 @@ export async function createAvEditor({ src, blob, kind, durationHint, artworkUrl
   });
   void playback.seek(0);
   requestAnimationFrame(tick);
-  readPeaks(blob)
-    .then((found) => {
-      peaks = found;
-      paintTimeline(true);
-    })
-    .catch(() => {});
+  refreshMix();
   if (isVideo) {
     buildStrip().catch(() => {});
   }
@@ -2032,9 +2096,8 @@ export async function createAvEditor({ src, blob, kind, durationHint, artworkUrl
     displayScalePercent: () => displayScaleForStorage(displayScale),
     recipe: currentRecipe,
     problem: () =>
-      montageTimeline.model.clips.length === 0
-        ? 'La timeline est vide.'
-        : avEditProblem(edit, duration),
+      pendingImportsText() ||
+      (montageTimeline.model.clips.length === 0 ? 'La timeline est vide.' : avEditProblem(edit, duration)),
     output: () => edit.output,
     montageEdited: () => montageTimeline.isEdited(),
     montagePayload: (options) => montageTimeline.composePayload(options),
@@ -2107,6 +2170,9 @@ export async function createAvEditor({ src, blob, kind, durationHint, artworkUrl
     destroy() {
       destroyed = true;
       playback.pause();
+      if (montageMix) {
+        montageMix.destroy();
+      }
       montageTimeline.destroy();
       resizeObserver.disconnect();
       timelinePan.destroy();

@@ -11,7 +11,8 @@
 //!     "clips": [
 //!       { "source": 0, "track": "video", "startSec": 0, "inSec": 0, "outSec": 4 },
 //!       { "source": 1, "track": "audio", "startSec": 0, "inSec": 2, "outSec": 9 }
-//!     ]
+//!     ],
+//!     "normalize": true
 //!   }
 //! }
 //! ```
@@ -24,7 +25,9 @@
 //!   (the editor deduplicates its uploads by source id);
 //! - `recipe`: a [`lc_media::compose::ComposeRecipe`], validated once against
 //!   the stored durations here and again against the probed files by the
-//!   ingestion task;
+//!   ingestion task. Its optional `normalize` (default `false`) levels the
+//!   whole mix to the configured loudness during the render; the editor sends
+//!   it when several lanes are mixed;
 //! - `title` (≤ 240 characters): title of the new item; by default
 //!   « Montage » followed by the first source's title.
 //!
@@ -485,6 +488,9 @@ mod tests {
         /// Expected duration, only written for an accepted case.
         #[serde(default)]
         duration_sec: Option<f64>,
+        /// Normalized mix asked by the editor (default `false`).
+        #[serde(default)]
+        normalize: bool,
     }
 
     #[derive(Debug, Deserialize)]
@@ -636,6 +642,43 @@ mod tests {
         assert_eq!(request.title.as_deref(), Some("Montage"));
         assert_eq!(request.sources.len(), 1);
         assert_eq!(request.recipe.clips.len(), 1);
+        assert!(!request.recipe.normalize, "absent : pas de normalisation");
+    }
+
+    #[test]
+    fn a_recipe_may_ask_for_a_normalized_mix_that_survives_the_edit_projection() {
+        let request = parse_request(json!({
+            "sources": ["0198a0d2-0000-7000-8000-000000000000"],
+            "recipe": {
+                "clips": [{"source": 0, "track": "audio", "outSec": 2, "edit": {"speed": 2.0}}],
+                "normalize": true
+            }
+        }))
+        .unwrap();
+        assert!(request.recipe.normalize);
+        let sources = [ComposeSource {
+            path: PathBuf::from("micro.mp3"),
+            kind: MediaKind::Audio,
+            duration_sec: 10.0,
+            width: None,
+            height: None,
+            has_audio: true,
+        }];
+        let edit_sources = [EarlyEditSource {
+            source: EditSource {
+                kind: MediaKind::Audio,
+                duration_sec: 10.0,
+                has_audio: true,
+                width: None,
+                height: None,
+            },
+            known_duration: true,
+        }];
+        let (projected, planned_sources) =
+            project_edited_clips(&request.recipe, &sources, &edit_sources).expect("projection");
+        assert!(projected.normalize, "la projection garde la demande");
+        let plan = projected.plan(&planned_sources, 1080).expect("plan");
+        assert!(plan.normalize);
     }
 
     #[test]
@@ -755,6 +798,7 @@ mod tests {
                     .iter()
                     .map(MontageContractClip::to_clip)
                     .collect(),
+                normalize: case.normalize,
             };
             // The edited clips go through the projection the real route uses,
             // then the plan checks what the render will measure.
@@ -771,6 +815,9 @@ mod tests {
                         case.name,
                         plan.duration_sec
                     );
+                    // Every source has sound here: the mix is leveled exactly
+                    // when the editor asked for it.
+                    assert_eq!(plan.normalize, case.normalize, "cas « {} »", case.name);
                 }
                 (true, Err(message)) => {
                     panic!("cas « {} » refusé : {message}", case.name);

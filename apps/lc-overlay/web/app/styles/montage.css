@@ -2,24 +2,20 @@
  * Layered timeline of the audio/video editor, in the frame's footer: video
  * lanes (V1..V8) and audio lanes (A1..A8). Blue marks picture, green marks
  * sound; amber stays the selection and the playhead, the one thing « taken ».
- * The footer is bounded so the preview and the tools above it stay usable.
+ * The footer grows with its lanes, from the ruler and three lanes up to a
+ * third of the window, then scrolls: the three tracks of a recording open
+ * fully visible, and the preview and the tools above keep most of the height.
+ * Each lane label carries its id and optional name on a first row, its mute,
+ * solo (and eye) buttons and its volume slider on a second one.
  */
 .editor.has-layered-timeline .editor-timeline {
-  grid-template-rows: minmax(0, 1fr);
-  height: 232px;
   gap: 0;
   padding: 8px 12px 10px;
 }
 
-.editor.has-layered-timeline .montage-tl {
-  grid-template-rows: auto minmax(0, 1fr);
-  min-height: 0;
-  height: 100%;
-}
-
 .editor.has-layered-timeline .montage-tl-body {
-  max-height: none;
-  min-height: 0;
+  min-height: 175px;
+  max-height: max(175px, 32vh);
 }
 
 .montage-tl {
@@ -48,7 +44,7 @@
 
 .montage-tl-body {
   display: grid;
-  grid-template-columns: 118px minmax(0, 1fr);
+  grid-template-columns: 184px minmax(0, 1fr);
   min-width: 0;
   max-height: 240px;
   border: 1px solid var(--line);
@@ -108,9 +104,10 @@
 }
 
 .montage-lane-label {
-  display: flex;
-  align-items: center;
-  gap: 6px;
+  display: grid;
+  grid-template-rows: 18px 20px;
+  align-content: center;
+  gap: 2px;
   height: 44px;
   padding: 0 6px 0 10px;
   border-top: 1px solid var(--line);
@@ -118,18 +115,64 @@
   font-size: 11px;
   font-weight: 600;
   letter-spacing: 0.02em;
-  text-transform: uppercase;
+}
+
+/* A lane silenced by its mute, its volume at 0 or another lane's solo. */
+.montage-lane-label.is-silenced .montage-lane-head {
+  opacity: 0.5;
+}
+
+.montage-lane-head,
+.montage-lane-tools {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
 }
 
 .montage-track-name {
   min-width: 18px;
   font-variant-numeric: tabular-nums;
+  text-transform: uppercase;
+}
+
+.montage-track-label {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text);
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.montage-lane-head .count {
+  margin-left: auto;
 }
 
 .montage-track-actions {
   display: flex;
+  flex: none;
   gap: 2px;
-  margin-left: auto;
+}
+
+.montage-lane-volume {
+  flex: 1;
+  min-width: 0;
+  height: 14px;
+  margin: 0;
+  accent-color: currentColor;
+  cursor: pointer;
+}
+
+.montage-track-btn.is-solo {
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.montage-track-btn.is-solo.is-on {
+  border-color: var(--amber);
+  background: color-mix(in srgb, var(--amber) 22%, transparent);
+  color: var(--amber);
 }
 
 .montage-track-btn {
@@ -307,6 +350,21 @@
   outline: none;
 }
 
+.montage-clip-name,
+.montage-clip-meta {
+  position: relative;
+  z-index: 1;
+}
+
+/* The waveform of the clip's source, under its text and its handles. */
+.montage-clip-wave {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
 .montage-clip-name {
   overflow: hidden;
   font-weight: 600;
@@ -327,6 +385,7 @@
 
 .montage-clip-handle {
   position: absolute;
+  z-index: 1;
   top: 0;
   bottom: 0;
   width: 7px;

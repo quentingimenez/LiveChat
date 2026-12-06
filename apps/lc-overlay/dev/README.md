@@ -149,6 +149,7 @@ Options de l'URL :
 | `?latency=1500` | Ajoute 1,5 s à chaque appel `guild_api` (les commandes du shell restent immédiates) : le rail change tout de suite, le board et la file montrent leur squelette. |
 | `?update=ready` | L'updater démarre sur `ready` (version 3.2.0 disponible) : Paramètres → Mise à jour affiche le statut et le bouton d'installation. Sans `?autoupdate=off`, la board ne montre pas de bandeau (l'installation est automatique). |
 | `?update=downloading` | L'updater démarre sur `downloading` (version 3.2.0) : Paramètres → Mise à jour affiche « Téléchargement de la version 3.2.0… ». |
+| `?multitrack` | Ouvre l'éditeur sur trois pistes WAV synthétisées d'un même enregistrement (« Micro », « Discord », « Jeu ») avec `openMontageFromFiles` : pistes nommées à 0 s, envois, aperçu mixé, volume et solo par piste, formes d'onde. `__mock.openMultitrack()` fait la même chose depuis la console. |
 | `?autoupdate=off` | Désactive l'installation automatique (`autoUpdate: false`) : avec `?update=downloading` ou `?update=ready`, la board affiche le bandeau de mise à jour. Dans le navigateur, l'installation échoue (pas d'installeur) et l'erreur reste dans le bandeau. |
 
 Depuis la console :

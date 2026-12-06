@@ -1687,7 +1687,75 @@
     return accepted.body;
   }
 
-  window.__mock = { emit, removeGuild, finishPlaying, reconnect, restartServer, openSettings: openSettingsPage, finishPlacement, settings, previewLayouts, queue, items, guilds, ingestions, invites, pairingCodes, devices, requests, CACHED_UPLOAD_SHA, BOARDED_UPLOAD_SHA };
+  // A mono 16-bit WAV of `seconds`, its samples given by `sample(time)`.
+  function wavFile(name, seconds, sample) {
+    const rate = 22050;
+    const count = Math.round(seconds * rate);
+    const view = new DataView(new ArrayBuffer(44 + count * 2));
+    const text = (offset, value) => {
+      for (let index = 0; index < value.length; index += 1) {
+        view.setUint8(offset + index, value.charCodeAt(index));
+      }
+    };
+    text(0, 'RIFF');
+    view.setUint32(4, 36 + count * 2, true);
+    text(8, 'WAVE');
+    text(12, 'fmt ');
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true);
+    view.setUint16(22, 1, true);
+    view.setUint32(24, rate, true);
+    view.setUint32(28, rate * 2, true);
+    view.setUint16(32, 2, true);
+    view.setUint16(34, 16, true);
+    text(36, 'data');
+    view.setUint32(40, count * 2, true);
+    for (let index = 0; index < count; index += 1) {
+      const value = Math.max(-1, Math.min(1, sample(index / rate)));
+      view.setInt16(44 + index * 2, Math.round(value * 32767), true);
+    }
+    return new File([view.buffer], name, { type: 'audio/wav' });
+  }
+
+  // A voice: syllables of a buzzing tone, during the given [from, to] spans.
+  function voice(pitch, spans) {
+    return (time) => {
+      if (!spans.some(([from, to]) => time >= from && time < to)) {
+        return 0;
+      }
+      const syllable = Math.max(0, Math.sin(Math.PI * ((time * 3.2) % 1)));
+      const tone = Math.sin(2 * Math.PI * pitch * time) + 0.4 * Math.sin(4 * Math.PI * pitch * time);
+      return 0.45 * syllable * tone;
+    };
+  }
+
+  // `?multitrack` (or `__mock.openMultitrack()`): opens the editor on the three
+  // tracks of one recording, as the recorder hands them over: the streamer's
+  // microphone, the Discord call and the game.
+  async function openMultitrack() {
+    const { openMontageFromFiles } = await import('../web/app/views/editor/index.js');
+    const files = [
+      wavFile('micro.wav', 12, voice(150, [[0.4, 3.2], [5.5, 7.8], [10, 11.6]])),
+      wavFile('discord.wav', 12, voice(230, [[3.4, 5.3], [8, 9.8]])),
+      wavFile('jeu.wav', 11.5, (time) => {
+        const pulse = 0.55 + 0.45 * Math.sin(2 * Math.PI * 0.5 * time);
+        const chord = [220, 277.2, 329.6].reduce((sum, pitch) => sum + Math.sin(2 * Math.PI * pitch * time), 0) / 3;
+        return 0.22 * pulse * chord;
+      }),
+    ];
+    await openMontageFromFiles(files, { labels: ['Micro', 'Discord', 'Jeu'], title: 'Enregistrement du live' });
+  }
+  if (new URLSearchParams(location.search).has('multitrack')) {
+    window.addEventListener('load', async () => {
+      const { state } = await import('../web/app/core/state.js');
+      for (let attempt = 0; attempt < 100 && !(state.info && state.info.permissions); attempt += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      await openMultitrack();
+    });
+  }
+
+  window.__mock = { emit, removeGuild, finishPlaying, reconnect, restartServer, openSettings: openSettingsPage, finishPlacement, openMultitrack, settings, previewLayouts, queue, items, guilds, ingestions, invites, pairingCodes, devices, requests, CACHED_UPLOAD_SHA, BOARDED_UPLOAD_SHA };
 
   window.__TAURI_INTERNALS__ = {
     transformCallback(callback) {

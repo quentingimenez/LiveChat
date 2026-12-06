@@ -11,6 +11,9 @@
 //    pointerup : les écouteurs partent et le modèle ne bouge plus ;
 //  - un pointercancel termine aussi le scrub de la règle : les trois
 //    écouteurs partent et un pointermove ultérieur ne cherche plus ;
+//  - Ctrl + molette zoome la frise en gardant le temps sous le pointeur (le
+//    geste que l'aide de « Découper » annonce), la molette seule la fait
+//    défiler sans zoomer ;
 //  - un fichier est jugé sur son extension, pas sur son type MIME, et la liste
 //    du sélecteur vient du modèle ; une vidéo sans image devient un son ;
 //  - une source uploadée est supprimée sur le serveur quand l'éditeur est
@@ -1092,6 +1095,56 @@ test('pointercancel termine le scrub de la règle comme un relâchement', () => 
   window.dispatch('pointermove', { clientX: 252, clientY: 10, pointerId: 8 });
   assert.deepEqual(seeks, [2, 3, 4]);
   assert.equal(montage.playhead, 4);
+  timeline.destroy();
+});
+
+test('Ctrl + molette zoome la frise autour du pointeur, la molette seule la fait défiler', () => {
+  // The hint of the Découper tool advertises this gesture (tools.js): the
+  // timeline must really zoom on Ctrl + wheel, keep the time under the pointer,
+  // and leave a plain wheel to scrolling.
+  resetWorld();
+  const { montage, clip } = videoMontage({ durationSec: 20, start: 0, inSec: 0, outSec: 4 });
+  const timeline = timelineFor(montage);
+  const scroll = timeline.element.querySelector('.montage-scroll');
+  assert.ok(scroll, 'the scroller is rendered');
+  const slider = timeline.element.querySelector('.montage-zoom');
+  // Pixels per second, read from what is drawn: the clip lasts 4 s.
+  const pps = () => parseFloat(clipNode(timeline.element, clip).style.width) / 4;
+
+  const before = pps();
+  const sliderBefore = Number(slider.value);
+  const timeUnderPointer = 100 / before;
+  const zoomIn = { type: 'wheel', ctrlKey: true, deltaY: -100, deltaX: 0, clientX: 100, clientY: 20 };
+  scroll.dispatchEvent(zoomIn);
+  assert.equal(zoomIn.defaultPrevented, true, 'the page zoom must not take over');
+  const zoomed = pps();
+  assert.ok(zoomed > before, `Ctrl + wheel up zooms in (${before} → ${zoomed} px/s)`);
+  assert.ok(Number(slider.value) > sliderBefore, 'the zoom slider follows the wheel');
+  assert.ok(
+    Math.abs((100 + scroll.scrollLeft) / zoomed - timeUnderPointer) < 1e-9,
+    'the time under the pointer stays under it',
+  );
+
+  const zoomOut = { type: 'wheel', metaKey: true, deltaY: 100, deltaX: 0, clientX: 100, clientY: 20 };
+  scroll.dispatchEvent(zoomOut);
+  assert.equal(zoomOut.defaultPrevented, true);
+  assert.ok(pps() < zoomed, 'Cmd + wheel down zooms out');
+
+  // A plain vertical wheel scrolls the timeline sideways and keeps the zoom.
+  const kept = pps();
+  scroll.scrollLeft = 0;
+  const plain = { type: 'wheel', deltaY: 120, deltaX: 0, clientX: 100, clientY: 20 };
+  scroll.dispatchEvent(plain);
+  assert.equal(plain.defaultPrevented, true);
+  assert.equal(scroll.scrollLeft, 120);
+  assert.equal(pps(), kept, 'a wheel without Ctrl does not zoom');
+
+  // A sideways wheel (trackpad) is left to the browser.
+  const sideways = { type: 'wheel', deltaY: 2, deltaX: 40, clientX: 100, clientY: 20 };
+  scroll.dispatchEvent(sideways);
+  assert.notEqual(sideways.defaultPrevented, true);
+  assert.equal(scroll.scrollLeft, 120);
+  assert.equal(pps(), kept);
   timeline.destroy();
 });
 

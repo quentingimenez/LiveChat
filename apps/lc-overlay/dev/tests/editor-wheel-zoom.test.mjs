@@ -6,7 +6,9 @@
 //    déplacement du contenu ;
 //  - une molette sans Ctrl ne zoome rien (le test « cas sans changement ») ;
 //  - la molette maintenue déplace la scène dans le sens opposé au pointeur,
-//    main fermée, sans le défilement automatique de Chromium.
+//    main fermée, sans le défilement automatique de Chromium ;
+//  - l'aide de « Découper » annonce le zoom Ctrl + molette de la frise, que
+//    montage-timeline.test.mjs pilote pour de vrai.
 //
 // Les calculs sont testés par leurs fonctions pures ; les branchements DOM
 // sont vérifiés dans la source des éditeurs, comme le fait déjà
@@ -24,6 +26,7 @@ import {
   zoomedByWheel,
 } from '../../web/app/core/editor-helpers.js';
 import { createMiddlePan } from '../../web/app/views/editor/middle-pan.js';
+import { toolHint } from '../../web/app/views/editor/tools.js';
 
 const read = (path) => readFileSync(new URL(`../../web/app/${path}`, import.meta.url), 'utf8');
 
@@ -32,7 +35,6 @@ const image = read('views/editor/image.js');
 const preview = read('views/editor/display-preview.js');
 const stageZoom = read('views/editor/stage-zoom.js');
 const middlePan = read('views/editor/middle-pan.js');
-const tools = read('views/editor/tools.js');
 const editor = read('styles/editor.css');
 const annotationsSource = read('views/editor/video-annotations.js');
 
@@ -301,6 +303,11 @@ test('la molette maintenue déplace la scène, sans Chromium', () => {
   assert.match(preview, /scrollWidth > scroll\.clientWidth/);
 });
 
-test('la découpe annonce le zoom de la frise', () => {
-  assert.match(tools, /Ctrl \+ molette/);
+test('l’aide de Découper annonce le zoom Ctrl + molette de la frise', () => {
+  // The timeline of the audio/video editor is the montage timeline; its
+  // Ctrl + wheel zoom is driven in montage-timeline.test.mjs. The hint of the
+  // tool itself must say so, for the sound and for the video.
+  for (const media of ['audio', 'video']) {
+    assert.match(toolHint('trim', media), /Ctrl \+ molette la zoome/, media);
+  }
 });

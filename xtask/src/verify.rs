@@ -16,14 +16,16 @@
 //!    --no-fail-fast` — no fallback: a missing cargo-nextest fails the stage
 //! 4. `doctests`: `cargo test --workspace --doc --locked` (nextest does not
 //!    run doctests)
-//! 5. `deny`: `cargo deny check`
+//! 5. `loom`: `cargo test -p lc-mic-ring --test loom --release --locked` with
+//!    `RUSTFLAGS=--cfg loom` and its own `CARGO_TARGET_DIR` ([`LOOM_ENV`])
+//! 6. `deny`: `cargo deny check`
 //!
 //! `--offline` inserts `--offline` into every cargo invocation that accepts
-//! it (clippy, tests, doctests, deny — not fmt). The exact cargo arguments of
-//! the five CI stages live in [`stage_argv`], copied verbatim from
-//! `rust.yml`, so a unit test can pin them to the workflow.
+//! it (clippy, tests, doctests, loom, deny — not fmt). The exact cargo
+//! arguments of the six CI stages live in [`stage_argv`], copied verbatim
+//! from `rust.yml`, so a unit test can pin them to the workflow.
 //!
-//! `--mutants` appends a sixth stage: `cargo mutants --in-place --in-diff`
+//! `--mutants` appends a seventh stage: `cargo mutants --in-place --in-diff`
 //! over the Rust changes since `origin/main`. The run happens in place on
 //! purpose: the copy mode skips the gitignored `apps/lc-admin-web/dist` and
 //! `node_modules`, so the `lc-server` build script would call npm. Never
@@ -62,6 +64,12 @@ impl Verdict {
     }
 }
 
+/// Environment of the `loom` stage, as set by the `loom` job of `rust.yml`.
+pub(crate) const LOOM_ENV: [(&str, &str); 2] = [
+    ("RUSTFLAGS", "--cfg loom"),
+    ("CARGO_TARGET_DIR", "target/loom"),
+];
+
 /// One pipeline stage: display name and runner. The runner receives the
 /// `--offline` flag; the `mutants` stage ignores it.
 pub(crate) struct Stage {
@@ -71,7 +79,7 @@ pub(crate) struct Stage {
     run: fn(offline: bool) -> Verdict,
 }
 
-/// The five CI stages, plus the `mutants` stage when `--mutants` was
+/// The six CI stages, plus the `mutants` stage when `--mutants` was
 /// requested.
 pub(crate) fn default_stages(mutants: bool) -> Vec<Stage> {
     let mut stages = vec![
@@ -90,6 +98,10 @@ pub(crate) fn default_stages(mutants: bool) -> Vec<Stage> {
         Stage {
             name: "doctests",
             run: stage_doctests,
+        },
+        Stage {
+            name: "loom",
+            run: stage_loom,
         },
         Stage {
             name: "deny",
@@ -161,6 +173,15 @@ pub(crate) fn stage_argv(stage: &str, offline: bool) -> Vec<&'static str> {
             "--locked",
         ],
         "doctests" => vec!["test", "--workspace", "--doc", "--locked"],
+        "loom" => vec![
+            "test",
+            "-p",
+            "lc-mic-ring",
+            "--test",
+            "loom",
+            "--release",
+            "--locked",
+        ],
         "deny" => vec!["deny"],
         _ => return Vec::new(),
     };
@@ -214,6 +235,13 @@ fn stage_tests(offline: bool) -> Verdict {
 /// not run doctests.
 fn stage_doctests(offline: bool) -> Verdict {
     verdict_of(run_cargo(&stage_argv("doctests", offline)))
+}
+
+/// `loom` stage: the loom models of `lc-mic-ring`, built with
+/// `RUSTFLAGS=--cfg loom` in their own target dir ([`LOOM_ENV`]) so the
+/// flag change never rebuilds the other stages' artifacts.
+fn stage_loom(offline: bool) -> Verdict {
+    verdict_of(run_cargo_with_env(&stage_argv("loom", offline), &LOOM_ENV))
 }
 
 /// `deny` stage: `cargo deny check`. No skip: CI (`rust.yml`) enforces it,
@@ -323,7 +351,16 @@ fn verdict_line(name: &str, verdict: &Verdict) -> String {
 /// output live. Returns `true` when the command exits with status `0`; a
 /// stage whose command cannot even be spawned counts as failed.
 fn run_cargo(args: &[&str]) -> bool {
-    match Command::new("cargo").args(args).status() {
+    run_cargo_with_env(args, &[])
+}
+
+/// [`run_cargo`] with extra environment variables for the cargo process.
+fn run_cargo_with_env(args: &[&str], env: &[(&str, &str)]) -> bool {
+    match Command::new("cargo")
+        .args(args)
+        .envs(env.iter().copied())
+        .status()
+    {
         Ok(status) => status.success(),
         Err(error) => {
             eprintln!("verify: could not run `cargo {}`: {error}", args.join(" "));
@@ -368,8 +405,8 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
     use super::{
-        default_stages, drive, git_output, probe_installed, require_tool, run_cargo, stage_argv,
-        verdict_line, Stage, Verdict,
+        default_stages, drive, git_output, probe_installed, require_tool, run_cargo,
+        run_cargo_with_env, stage_argv, verdict_line, Stage, Verdict, LOOM_ENV,
     };
 
     #[test]
@@ -434,6 +471,38 @@ mod tests {
             stage_argv("doctests", true),
             ["test", "--workspace", "--doc", "--locked", "--offline"]
         );
+        assert_eq!(
+            stage_argv("loom", false),
+            [
+                "test",
+                "-p",
+                "lc-mic-ring",
+                "--test",
+                "loom",
+                "--release",
+                "--locked"
+            ]
+        );
+        assert_eq!(
+            stage_argv("loom", true),
+            [
+                "test",
+                "-p",
+                "lc-mic-ring",
+                "--test",
+                "loom",
+                "--release",
+                "--locked",
+                "--offline",
+            ]
+        );
+        assert_eq!(
+            LOOM_ENV,
+            [
+                ("RUSTFLAGS", "--cfg loom"),
+                ("CARGO_TARGET_DIR", "target/loom")
+            ]
+        );
         assert_eq!(stage_argv("deny", false), ["deny", "check"]);
         assert_eq!(stage_argv("deny", true), ["deny", "--offline", "check"]);
 
@@ -457,10 +526,46 @@ mod tests {
         assert_pinned_to_rust_yml("clippy", &stage_argv("clippy", false));
         assert_pinned_to_rust_yml("tests", &stage_argv("tests", false));
         assert_pinned_to_rust_yml("doctests", &stage_argv("doctests", false));
+        assert_pinned_to_rust_yml("loom", &stage_argv("loom", false));
+        // The loom stage only means something with the job's environment.
+        for (key, value) in LOOM_ENV {
+            assert!(
+                RUST_YML.contains(&format!("{key}: {value}")),
+                "the loom stage sets {key}={value}, which the loom job of rust.yml does not"
+            );
+        }
         // `deny` has no literal cargo line in rust.yml (CI runs the pinned
         // EmbarkStudios cargo-deny-action), so pin its step name instead:
         // the action is documented as running `cargo deny check`.
         assert!(RUST_YML.contains("cargo deny check"));
+    }
+
+    /// The server image builds its dependency layer from the members'
+    /// manifests alone (`deploy/server.Dockerfile`, step 1a): a member whose
+    /// `Cargo.toml` is not copied makes `cargo build` fail to load the
+    /// workspace. The `image` job only runs after a merge, so this pin is the
+    /// only check a pull request gets.
+    #[test]
+    fn server_dockerfile_copies_every_workspace_manifest() {
+        const CARGO_TOML: &str = include_str!("../../Cargo.toml");
+        const DOCKERFILE: &str = include_str!("../../deploy/server.Dockerfile");
+        let members: Vec<&str> = CARGO_TOML
+            .split_once("members = [")
+            .and_then(|(_, rest)| rest.split_once(']'))
+            .map(|(list, _)| list)
+            .unwrap()
+            .split('"')
+            .skip(1)
+            .step_by(2)
+            .collect();
+        assert!(members.contains(&"apps/lc-server"), "{members:?}");
+        for member in members {
+            let copy = format!("COPY {member}/Cargo.toml {member}/Cargo.toml");
+            assert!(
+                DOCKERFILE.contains(&copy),
+                "deploy/server.Dockerfile lacks `{copy}`"
+            );
+        }
     }
 
     fn always_pass(_offline: bool) -> Verdict {
@@ -487,9 +592,12 @@ mod tests {
     }
 
     #[test]
-    fn default_stages_without_mutants_are_the_five_ci_stages() {
+    fn default_stages_without_mutants_are_the_six_ci_stages() {
         let names: Vec<&'static str> = default_stages(false).iter().map(|s| s.name).collect();
-        assert_eq!(names, ["fmt", "clippy", "tests", "doctests", "deny"]);
+        assert_eq!(
+            names,
+            ["fmt", "clippy", "tests", "doctests", "loom", "deny"]
+        );
     }
 
     #[test]
@@ -497,7 +605,7 @@ mod tests {
         let names: Vec<&'static str> = default_stages(true).iter().map(|s| s.name).collect();
         assert_eq!(
             names,
-            ["fmt", "clippy", "tests", "doctests", "deny", "mutants"]
+            ["fmt", "clippy", "tests", "doctests", "loom", "deny", "mutants"]
         );
     }
 
@@ -604,6 +712,17 @@ mod tests {
     #[test]
     fn run_cargo_reports_a_missing_subcommand_as_a_failure() {
         assert!(!run_cargo(&["definitely-not-a-subcommand-xyzzy"]));
+    }
+
+    #[test]
+    fn run_cargo_with_env_hands_the_variables_to_cargo() {
+        // Cargo validates `term.color` on every command: an invalid value
+        // only fails `cargo version` if the variable really reached cargo.
+        assert!(run_cargo_with_env(&["version"], &[]));
+        assert!(!run_cargo_with_env(
+            &["version"],
+            &[("CARGO_TERM_COLOR", "not-a-color")]
+        ));
     }
 
     #[test]

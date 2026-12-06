@@ -139,13 +139,126 @@ fn fragment_cut(data: &[u8], received: u64) {
     }
 }
 
+/// Bytes read one value at a time; missing bytes read as zero.
+struct Script<'a> {
+    data: &'a [u8],
+}
+
+impl Script<'_> {
+    fn byte(&mut self) -> u8 {
+        let (first, rest) = self
+            .data
+            .split_first()
+            .map_or((0, &[][..]), |(b, r)| (*b, r));
+        self.data = rest;
+        first
+    }
+
+    fn u32(&mut self) -> u32 {
+        u32::from_le_bytes([self.byte(), self.byte(), self.byte(), self.byte()])
+    }
+
+    fn u64(&mut self) -> u64 {
+        u64::from(self.u32()) | (u64::from(self.u32()) << 32)
+    }
+}
+
+/// Runs a script of producer, reader and hostile-memory operations against a
+/// small mic ring: neither side may panic, the applications never receive a
+/// non-finite sample, and the producer and the tap stay within their rings.
+pub fn mic_ring(data: &[u8]) {
+    use lc_mic_ring::{
+        process_block, produce, read_tap, set_gain, set_voice_muted, snapshot, OwnedRing, Reader,
+        MAX_SAMPLE,
+    };
+    use std::sync::atomic::Ordering;
+
+    let mut script = Script { data };
+    let ring_len = usize::from(script.byte() % 32);
+    let tap_len = usize::from(script.byte() % 32);
+    let owned = OwnedRing::with_sizes(ring_len, tap_len);
+    let view = owned.view();
+    view.reset();
+    let mut readers: Vec<Reader> = Vec::new();
+    let mut now: u64 = 1;
+    while !script.data.is_empty() {
+        now = now.wrapping_add(u64::from(script.byte()));
+        match script.byte() % 10 {
+            0 => {
+                let fields = view.fields();
+                let index = usize::from(script.byte()) % fields.len();
+                fields[index].store(script.u64());
+            }
+            1 => {
+                let cells: Vec<_> = view.ring().iter().chain(view.tap()).collect();
+                let index = usize::from(script.byte());
+                let bits = script.u32();
+                if let Some(cell) = cells.get(index % cells.len().max(1)) {
+                    cell.store(bits, Ordering::Relaxed);
+                }
+            }
+            2 => {
+                let rate = script.u32() % 400_000;
+                let channels = u32::from(script.byte() % 40);
+                if readers.len() < 6 {
+                    readers.extend(Reader::claim(&view, now, rate, channels));
+                }
+            }
+            3 => {
+                let index = usize::from(script.byte()) % readers.len().max(1);
+                let len = usize::from(script.byte() % 48);
+                let mic: Vec<f32> = (0..len).map(|_| f32::from_bits(script.u32())).collect();
+                if let Some(reader) = readers.get_mut(index) {
+                    let mut buf = mic.clone();
+                    process_block(&view, reader, now, &mut buf);
+                    assert!(buf.iter().all(|x| x.is_finite()), "{mic:?} -> {buf:?}");
+                }
+            }
+            4 => {
+                let target = u64::from(script.byte());
+                let playing = script.byte() & 1 == 1;
+                let bits = script.u32();
+                let produced = produce(&view, now, target, playing, || f32::from_bits(bits));
+                assert!(produced.written <= (ring_len / 2) as u64);
+                assert!(playing || produced.written == 0);
+            }
+            5 => {
+                let mut out = Vec::new();
+                read_tap(&view, script.u64(), &mut out);
+                assert!(out.len() <= tap_len);
+                assert!(out.iter().all(|x| x.is_finite() && x.abs() <= MAX_SAMPLE));
+            }
+            6 => {
+                set_gain(&view, f32::from_bits(script.u32()));
+                set_voice_muted(&view, script.byte() & 1 == 1);
+            }
+            7 => {
+                let index = usize::from(script.byte());
+                if !readers.is_empty() {
+                    readers.swap_remove(index % readers.len()).release(&view);
+                }
+            }
+            8 => {
+                let snap = snapshot(&view, now);
+                assert!(snap.gain.is_finite());
+            }
+            _ => {
+                now = script.u64();
+                if script.byte() & 1 == 1 {
+                    view.reset();
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
     use lc_protocol::{ClientMessage, Envelope, ServerMessage};
 
-    use super::{html_parsers, media_header, media_url, protocol_frame};
+    use super::{html_parsers, media_header, media_url, mic_ring, protocol_frame};
 
     fn read_seed_dir(dir: &str) -> Vec<std::path::PathBuf> {
         let mut entries: Vec<_> = std::fs::read_dir(dir)
@@ -195,7 +308,30 @@ mod tests {
         ] {
             media_header(header);
         }
+
+        mic_ring(b"");
+        mic_ring(MIC_RING_SEED);
+        mic_ring(&MIC_RING_SEED[..MIC_RING_SEED.len() / 2]);
     }
+
+    /// Claims two readers (48 kHz mono, then stereo), plays, mixes, mutes,
+    /// reads the tap, scrambles the header and a ring cell, releases, jumps in
+    /// time and resets: every opcode of `mic_ring` once.
+    const MIC_RING_SEED: &[u8] = b"\x10\x10\
+        \x01\x02\x80\xbb\x00\x00\x01\
+        \x01\x02\x80\xbb\x00\x00\x02\
+        \x01\x04\x08\x01\x00\x00\x80\x3f\
+        \x01\x03\x00\x04\x00\x00\x00\x3f\x00\x00\x00\x3f\x00\x00\x00\x3f\x00\x00\x00\x3f\
+        \x01\x06\x00\x00\x00\x40\x01\
+        \x01\x03\x01\x02\x00\x00\xc0\x7f\x00\x00\x80\x7f\
+        \x01\x05\x00\x00\x00\x00\x00\x00\x00\x00\
+        \x01\x08\
+        \x01\x00\x05\xff\xff\xff\xff\xff\xff\xff\xff\
+        \x01\x01\x03\x00\x00\xc0\x7f\
+        \x01\x03\x00\x02\x00\x00\x80\x3f\x00\x00\x80\x3f\
+        \x01\x07\x00\
+        \x01\x09\xff\xff\xff\xff\xff\xff\xff\xff\x01\
+        \x01\x03\x00\x01\x00\x00\x80\x3f";
 
     /// Every protocol fixture must reserialize to exactly its committed
     /// golden value: the on-wire shape is pinned by the fixture files, not

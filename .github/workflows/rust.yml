@@ -211,6 +211,31 @@ jobs:
           LC_SERVER_BIN: ${{ github.workspace }}/target/debug/lc-server
         run: npm run e2e
 
+  # Loom models of the shared mic ring (crates/lc-mic-ring/tests/loom.rs):
+  # `--cfg loom` swaps the crate's atomics for loom's, which explores every
+  # interleaving of the APO instances and the overlay. Its own target dir
+  # keeps the RUSTFLAGS change from rebuilding the other jobs' artifacts.
+  loom:
+    name: loom (lc-mic-ring)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+      - name: Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: loom
+      - name: cargo test (loom)
+        env:
+          RUSTFLAGS: --cfg loom
+          CARGO_TARGET_DIR: target/loom
+        run: cargo test -p lc-mic-ring --test loom --release --locked
+
   # Property-based exploration with Bombadil (tools/bombadil): random clicks,
   # typing and navigation on the admin console (real lc-server) and on the
   # overlay board (Tauri shell mock), checking for JS errors, HTTP errors and

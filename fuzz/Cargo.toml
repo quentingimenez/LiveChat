@@ -25,6 +25,7 @@ default = ["libfuzzer-sys/link_libfuzzer"]
 libfuzzer-sys = { version = "0.4", default-features = false }
 lc-protocol = { path = "../crates/lc-protocol" }
 lc-media = { path = "../crates/lc-media" }
+lc-mic-ring = { path = "../crates/lc-mic-ring" }
 serde_json = "1"
 
 [[bin]]
@@ -51,6 +52,13 @@ bench = false
 [[bin]]
 name = "media_header"
 path = "fuzz_targets/media_header.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mic_ring"
+path = "fuzz_targets/mic_ring.rs"
 test = false
 doc = false
 bench = false

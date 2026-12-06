@@ -60,6 +60,7 @@ COPY crates/lc-db/Cargo.toml crates/lc-db/Cargo.toml
 COPY crates/lc-media/Cargo.toml crates/lc-media/Cargo.toml
 COPY crates/lc-playback/Cargo.toml crates/lc-playback/Cargo.toml
 COPY crates/lc-discord/Cargo.toml crates/lc-discord/Cargo.toml
+COPY crates/lc-mic-ring/Cargo.toml crates/lc-mic-ring/Cargo.toml
 COPY apps/lc-server/Cargo.toml apps/lc-server/Cargo.toml
 COPY apps/lc-overlay/Cargo.toml apps/lc-overlay/Cargo.toml
 COPY xtask/Cargo.toml xtask/Cargo.toml

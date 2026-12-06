@@ -11,9 +11,11 @@ Test-Case 'Reads versions of the real repo' {
     Assert-Equal $members.Count @($server | Where-Object { $_.File -eq 'Cargo.lock' }).Count 'Cargo.lock sources'
     Assert-True (@($server | Where-Object { $_.Label -eq 'Cargo.lock lc-server' }).Count -eq 1) 'lc-server lock label'
     # fuzz/Cargo.lock is its own workspace: it only repeats the version of the
-    # server crates the fuzz targets link.
-    Assert-Equal 3 @($server | Where-Object { $_.File -eq 'fuzz/Cargo.lock' }).Count 'fuzz lock sources'
+    # server crates the fuzz targets link: lc-domain, lc-media, lc-mic-ring and
+    # lc-protocol.
+    Assert-Equal 4 @($server | Where-Object { $_.File -eq 'fuzz/Cargo.lock' }).Count 'fuzz lock sources'
     Assert-True (@($server | Where-Object { $_.Label -eq 'fuzz/Cargo.lock lc-media' }).Count -eq 1) 'lc-media fuzz lock label'
+    Assert-True (@($server | Where-Object { $_.Label -eq 'fuzz/Cargo.lock lc-mic-ring' }).Count -eq 1) 'lc-mic-ring fuzz lock label'
 
     Assert-Equal 3 @(Get-ComponentVersionSources -Root $script:RepoRoot -Component overlay).Count 'overlay sources'
     Assert-Equal 3 @(Get-ComponentVersionSources -Root $script:RepoRoot -Component extension).Count 'extension sources'

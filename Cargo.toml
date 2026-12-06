@@ -7,6 +7,7 @@ members = [
     "crates/lc-media",
     "crates/lc-playback",
     "crates/lc-discord",
+    "crates/lc-mic-ring",
     "apps/lc-server",
     "apps/lc-overlay",
     "xtask",
@@ -70,6 +71,8 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 
 # ---- Verification tooling (property tests, WebSocket clients of tests and xtask) ----
 proptest = "1"
+# Model checker of the lock-free mic ring (lc-mic-ring, `--cfg loom` builds only).
+loom = "0.7"
 tokio-tungstenite = "0.29"
 
 # ---- RÃ©seau (outillage : capture de goldens, harnais de paritÃ© Phase 9) ----
@@ -100,6 +103,8 @@ unsafe_code = "forbid"
 rust_2018_idioms = { level = "warn", priority = -1 }
 unused_lifetimes = "warn"
 let_underscore_drop = "warn"
+# `cfg(loom)`: lc-mic-ring swaps its atomics for loom's in the loom models.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)"] }
 
 [workspace.lints.clippy]
 # RÃ¨gles du plan de migration : pas de panic silencieux hors tests.

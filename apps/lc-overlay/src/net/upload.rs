@@ -247,14 +247,10 @@ pub(crate) fn upload_description(file: &UploadFile<'_>) -> Result<Value, String>
 
 /// Builds the HTTP client used for uploads (long timeout, dev TLS override).
 pub(crate) fn build_client(insecure: bool) -> Result<reqwest::Client, String> {
-    let mut builder = reqwest::Client::builder()
+    crate::net::tls::http_client_builder(insecure)?
         .timeout(UPLOAD_TIMEOUT)
         .connect_timeout(CONNECT_TIMEOUT)
-        .user_agent(concat!("lc-overlay/", env!("CARGO_PKG_VERSION")));
-    if insecure {
-        builder = builder.danger_accept_invalid_certs(true);
-    }
-    builder
+        .user_agent(concat!("lc-overlay/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|error| format!("client HTTP impossible : {error}"))
 }
@@ -762,6 +758,18 @@ mod tests {
         registry
             .insert("after-free".to_string(), dummy_entry())
             .expect("envoi accepté après libération");
+    }
+
+    #[tokio::test]
+    async fn upload_client_follows_the_shared_tls_policy() {
+        use crate::net::test_support::get_from_untrusted_tls13_server;
+        let insecure = build_client(true).expect("client de développement");
+        let body = get_from_untrusted_tls13_server(&insecure)
+            .await
+            .expect("dérogation de développement");
+        assert_eq!(body, "ok");
+        let secure = build_client(false).expect("client");
+        assert!(get_from_untrusted_tls13_server(&secure).await.is_err());
     }
 
     #[tokio::test]

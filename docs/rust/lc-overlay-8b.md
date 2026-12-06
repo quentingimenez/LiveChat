@@ -25,8 +25,14 @@ injectée dans les pages.
 - URL : `{serverUrl}` (http/ws → `ws://`, https/wss → `wss://`) + `lc_protocol::WS_PATH` (`/ws`),
   query/fragment purgés (testé). TLS strict par défaut ; option insecure legacy
   (`rejectUnauthorized=false`) derrière `LIVECHAT_INSECURE_TLS=1|true|yes|on`
-  (via `native_tls::TlsConnector::danger_accept_invalid_certs`). Ce choix est
-  explicite et documenté : il ne s'active jamais silencieusement.
+  (vérificateur rustls qui accepte tout certificat). Ce choix est explicite et
+  documenté : il ne s'active jamais silencieusement.
+- TLS : rustls pour toutes les connexions de l'overlay (WebSocket, REST,
+  appairage, uploads), jamais le TLS de Windows. SChannel n'a pas TLS 1.3 sur
+  Windows 10 et le serveur public n'accepte que TLS 1.3. Politique commune dans
+  `src/net/tls.rs` (`client_config`) : ring, TLS 1.3 puis 1.2, certificats
+  vérifiés par le magasin de l'OS via `rustls-platform-verifier` (racines
+  d'antivirus ou de proxy d'entreprise comprises).
 - Un superviseur tokio possède la connexion et la boucle de reconnexion ; le reste
   de l'app lui parle via un canal de commandes (`NetCommand::Send`, `Reconnect`,
   `Shutdown`) exposé par `AppState::send_net_command`.

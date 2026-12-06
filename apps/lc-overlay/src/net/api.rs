@@ -82,21 +82,17 @@ pub(crate) fn build_url(server_url: &str, path: &str, allow_insecure: bool) -> R
 /// Building a client per call threw away the connection pool: every action
 /// paid a new TCP/TLS handshake before the server even saw the request, which
 /// made a slow switch look frozen. The insecure client is separate because
-/// `danger_accept_invalid_certs` cannot be changed after construction.
+/// its TLS policy cannot be changed after construction.
 fn shared_client(insecure: bool) -> Result<&'static reqwest::Client, String> {
     static SECURE: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
     static INSECURE: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
     let cached = if insecure { &INSECURE } else { &SECURE };
     let client = cached.get_or_init(|| {
-        let mut builder = reqwest::Client::builder()
+        tls::http_client_builder(insecure)?
             .connect_timeout(CONNECT_TIMEOUT)
             .pool_idle_timeout(POOL_IDLE_TIMEOUT)
             .tcp_keepalive(TCP_KEEPALIVE)
-            .user_agent(concat!("lc-overlay/", env!("CARGO_PKG_VERSION")));
-        if insecure {
-            builder = builder.danger_accept_invalid_certs(true);
-        }
-        builder
+            .user_agent(concat!("lc-overlay/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|error| format!("client HTTP impossible : {error}"))
     });
@@ -168,6 +164,18 @@ pub(crate) async fn read_response(response: reqwest::Response) -> ApiResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn api_clients_follow_the_shared_tls_policy() {
+        use crate::net::test_support::get_from_untrusted_tls13_server;
+        let insecure = shared_client(true).expect("client de développement");
+        let body = get_from_untrusted_tls13_server(insecure)
+            .await
+            .expect("dérogation de développement");
+        assert_eq!(body, "ok");
+        let secure = shared_client(false).expect("client");
+        assert!(get_from_untrusted_tls13_server(secure).await.is_err());
+    }
 
     #[test]
     fn only_overlay_routes_are_reachable() {

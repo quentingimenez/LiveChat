@@ -844,16 +844,9 @@ fn ws_url_from_server_url_with(server_url: &str, allow_insecure: bool) -> Result
     Ok(url)
 }
 
-fn build_connector(insecure_tls: bool) -> Result<Option<Connector>, String> {
-    if !insecure_tls {
-        return Ok(None);
-    }
-    let connector = native_tls::TlsConnector::builder()
-        .danger_accept_invalid_certs(true)
-        .danger_accept_invalid_hostnames(true)
-        .build()
-        .map_err(|error| format!("configuration TLS insecure impossible : {error}"))?;
-    Ok(Some(Connector::NativeTls(connector)))
+/// The TLS of `wss://`: always the shared rustls policy, never the OS default.
+fn build_connector(insecure_tls: bool) -> Result<Connector, String> {
+    Ok(Connector::Rustls(tls::client_config(insecure_tls)?))
 }
 
 fn now_ms() -> i64 {
@@ -926,7 +919,7 @@ async fn run_session<E: SessionEffects>(
         Ok(connector) => connector,
         Err(error) => return SessionOutcome::ConnectFailed(error),
     };
-    let connection = connect_async_tls_with_config(request, None, false, connector);
+    let connection = connect_async_tls_with_config(request, None, false, Some(connector));
     let (socket, _response) = match tokio::time::timeout(CONNECT_TIMEOUT, connection).await {
         Err(_) => return SessionOutcome::ConnectFailed("délai de connexion dépassé".to_string()),
         Ok(Err(error)) => return connect_failure(&error),
@@ -1785,6 +1778,23 @@ mod tests {
     };
 
     type PauseRecord = (bool, Option<String>, Option<u64>);
+
+    /// The TLS of `wss://` is never left to the OS (SChannel has no TLS 1.3 on
+    /// Windows 10): both modes hand tungstenite the shared rustls policy.
+    #[test]
+    fn websocket_tls_never_falls_back_to_the_os() {
+        for insecure in [false, true] {
+            let connector = build_connector(insecure).expect("connecteur TLS");
+            let Connector::Rustls(config) = connector else {
+                panic!("connecteur rustls attendu (insecure = {insecure})");
+            };
+            let shared = tls::client_config(insecure).expect("politique TLS");
+            assert!(
+                std::sync::Arc::ptr_eq(&config, &shared),
+                "le WebSocket doit utiliser la politique TLS partagée (insecure = {insecure})"
+            );
+        }
+    }
 
     #[derive(Default)]
     struct RecordingEffects {

@@ -500,6 +500,54 @@ async fn purge_respecte_la_retention() {
     assert!(h.db.playback_jobs().get(recent.id).await.unwrap().is_some());
 }
 
+/// The retention purge deletes an iOS shortcut token nobody used within the
+/// first-use delay, and nothing else: a younger token, a used one and a client
+/// paired with a code all stay.
+#[tokio::test]
+async fn purge_deletes_ios_tokens_never_used_in_time() {
+    use lc_domain::{IngestClient, IngestClientId, INGEST_CLIENT_FIRST_USE_EXPIRY_MS};
+
+    let h = harness(1).await;
+    let now = h.clock.now();
+    let deadline = now - TimeDuration::milliseconds(INGEST_CLIENT_FIRST_USE_EXPIRY_MS);
+    let client = |hash: &str, label: &str, created_at| IngestClient {
+        id: IngestClientId::new_v4(),
+        guild_id: h.guild_id.clone(),
+        label: label.to_owned(),
+        token_hash: hash.to_owned(),
+        default_author_name: "Alice".to_owned(),
+        default_author_image: None,
+        created_by_discord_user_id: "member:1".to_owned(),
+        last_seen_at: None,
+        created_at,
+        revoked_at: None,
+    };
+    let stale = client("stale", "Raccourci iOS - Alice - a1b2c3", deadline);
+    let young = client(
+        "young",
+        "Raccourci iOS - Alice - d4e5f6",
+        deadline + TimeDuration::milliseconds(1),
+    );
+    let used = client("used", "Raccourci iOS - Alice - 111111", deadline);
+    let phone = client("phone", "Android - Pixel 8 - a1b2c3", deadline);
+    let repo = h.db.ingest_clients();
+    for entry in [&stale, &young, &used, &phone] {
+        repo.create(entry).await.unwrap();
+    }
+    repo.touch_last_seen(used.id, deadline).await.unwrap();
+
+    let report = h.engine.purge(now).await.unwrap();
+    assert_eq!(report.unused_ingest_tokens, 1);
+    assert!(repo.get(stale.id).await.unwrap().is_none());
+    for kept in [&young, &used, &phone] {
+        assert!(
+            repo.get(kept.id).await.unwrap().is_some(),
+            "{} must be kept",
+            kept.label
+        );
+    }
+}
+
 #[tokio::test]
 async fn current_job_reprend_la_position_et_est_throttle() {
     let h = harness(1).await;

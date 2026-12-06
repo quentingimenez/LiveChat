@@ -5,7 +5,7 @@
 //!
 //! | Méthode | Chemin | Effet |
 //! |---------|--------|-------|
-//! | `GET` | `/overlay/devices` | liste ses overlays, extensions et raccourcis iOS actifs |
+//! | `GET` | `/overlay/devices` | liste ses overlays, extensions, téléphones Android et raccourcis iOS actifs (un jeton iOS jamais utilisé n'est pas listé) |
 //! | `DELETE` | `/overlay/devices/overlay/{clientId}` | révoque un de ses overlays et ferme sa socket (`4402`) |
 //! | `DELETE` | `/overlay/devices/ingest/{clientId}` | révoque un de ses clients d'ingestion |
 //!
@@ -31,7 +31,6 @@ use crate::http::admin::hub::admin_hub;
 
 use super::auth::AuthedOverlayClient;
 use super::guild::{iso, member_code_authors};
-use super::ingest_code::ingest_client_kind;
 use super::{db, db_failure, error, json_response, now};
 
 /// Appareil inconnu, déjà révoqué ou appartenant à quelqu'un d'autre.
@@ -98,7 +97,10 @@ async fn personal_devices_payload(
         .await
         .map_err(|db_error| db_failure("overlay_personal_devices.list_ingest", &db_error))?;
     for client in ingest_clients {
+        // An iOS token no iPhone has used yet is not a device: it is listed
+        // from its first request on.
         if !client.is_active()
+            || client.awaits_first_use()
             || !authors
                 .iter()
                 .any(|author| author == &client.created_by_discord_user_id)
@@ -107,7 +109,7 @@ async fn personal_devices_payload(
         }
         items.push(json!({
             "id": client.id.to_canonical(),
-            "kind": ingest_client_kind(&client.label),
+            "kind": client.kind().as_wire_str(),
             "label": client.label,
             "createdAt": iso(Some(client.created_at)),
             "lastSeenAt": iso(client.last_seen_at),

@@ -8,7 +8,9 @@
 //! 5. code réservé à l'invitation overlay (`INVITE_READ_ONLY`) → 403
 //!    `pairing_code_scope_mismatch` ;
 //! 6. consommation atomique du code (usage unique) ;
-//! 7. révocation des anciens clients de la guilde portant le même libellé ;
+//! 7. révocation des anciens clients de la guilde portant le même libellé
+//!    (un appareil qui se ré-appaire sous son propre nom se remplace ; sans
+//!    `deviceName`, le libellé par défaut est unique et rien n'est révoqué) ;
 //! 8. création du client et retour du token en clair (seul hash persisté).
 //!
 //! La réponse renvoie la configuration nécessaire à l'extension navigateur
@@ -39,6 +41,24 @@ const MAX_DEVICE_NAME_CHARS: usize = 200;
 /// une frontière UTF-8, après trim.
 fn truncate_device_name(raw: &str) -> String {
     raw.trim().chars().take(MAX_DEVICE_NAME_CHARS).collect()
+}
+
+/// Longest author name kept in a default device name, in characters.
+const DEFAULT_DEVICE_AUTHOR_CHARS: usize = 150;
+
+/// Name of a client that sent no `deviceName`:
+/// `Extension - <author> - <suffix>`.
+///
+/// The suffix is the start of the client id, so two such clients never share a
+/// name: pairing a second browser does not revoke the first.
+fn default_device_name(author_name: &str, id: IngestClientId) -> String {
+    let author: String = author_name
+        .trim()
+        .chars()
+        .take(DEFAULT_DEVICE_AUTHOR_CHARS)
+        .collect();
+    let suffix: String = id.to_canonical().chars().take(6).collect();
+    format!("{DEFAULT_INGEST_DEVICE_PREFIX} - {author} - {suffix}")
 }
 
 /// Handler de `POST /ingest/pair/consume`.
@@ -121,16 +141,17 @@ pub async fn consume(
         .clone()
         .filter(|value| !value.trim().is_empty());
 
+    let client_id = IngestClientId::new_v4();
     let device_name = body::device_name(&value)
         .map(|name| truncate_device_name(&name))
-        .unwrap_or_else(|| {
-            truncate_device_name(&format!("{DEFAULT_INGEST_DEVICE_PREFIX}-{author_name}"))
-        });
+        .unwrap_or_else(|| default_device_name(&author_name, client_id));
 
     let clients = db.ingest_clients();
     let guild_id = entry.guild_id.clone();
 
-    // Legacy : révoque les clients de même (guilde, libellé) avant de créer.
+    // A device that pairs again under its own name replaces its earlier
+    // pairing. Each device names itself with an install id, and the default
+    // name is unique, so this never revokes another device.
     match clients.list_by_guild(&guild_id).await {
         Ok(existing) => {
             for client in existing
@@ -153,7 +174,7 @@ pub async fn consume(
     let token_hash = hash_ingest_token(&raw_token);
 
     let mut client = lc_domain::entities::IngestClient {
-        id: IngestClientId::new_v4(),
+        id: client_id,
         guild_id: guild_id.clone(),
         label: device_name.clone(),
         token_hash,
@@ -354,6 +375,93 @@ mod tests {
             .expect("lecture")
             .expect("code existant");
         assert!(entry.used_at.is_some());
+    }
+
+    /// Inserts a usable code and pairs with it; returns the answer.
+    async fn pair(fixture: &Fixture, code: &str, device_name: Option<&str>) -> Value {
+        fixture
+            .db
+            .pairing_codes()
+            .create(&pairing_entry(
+                &fixture.guild_id,
+                code,
+                PairingMode::Normal,
+                None,
+            ))
+            .await
+            .expect("code inséré");
+        let mut payload = json!({ "code": code });
+        if let Some(name) = device_name {
+            payload["deviceName"] = json!(name);
+        }
+        let (status, body) = post(fixture.app.clone(), "/ingest/pair/consume", payload).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body
+    }
+
+    /// Client created by a pairing answer, revoked or not.
+    async fn client_of(fixture: &Fixture, answer: &Value) -> lc_domain::entities::IngestClient {
+        let id: IngestClientId = answer["ingestClientId"]
+            .as_str()
+            .expect("id")
+            .parse()
+            .expect("id valide");
+        fixture
+            .db
+            .ingest_clients()
+            .get(id)
+            .await
+            .expect("lecture")
+            .expect("client créé")
+    }
+
+    /// A client that names no device (the extension up to 0.5.3) used to be
+    /// called `Extension-<author>`: pairing a second browser revoked the first.
+    #[tokio::test]
+    async fn pairing_without_a_device_name_revokes_nothing() {
+        let fixture = fixture().await;
+
+        let first = pair(&fixture, "NONAM1", None).await;
+        let second = pair(&fixture, "NONAM2", None).await;
+
+        let first_id = first["ingestClientId"].as_str().expect("id");
+        assert_eq!(
+            first["deviceName"],
+            format!("Extension - Alice - {}", &first_id[..6]).as_str()
+        );
+        assert_ne!(first["deviceName"], second["deviceName"]);
+        assert!(client_of(&fixture, &first).await.is_active());
+        assert!(client_of(&fixture, &second).await.is_active());
+    }
+
+    /// A device that pairs again under its own name replaces its earlier
+    /// pairing, and leaves a device with another name alone.
+    #[tokio::test]
+    async fn pairing_again_with_the_same_device_name_replaces_it() {
+        let fixture = fixture().await;
+
+        let first = pair(&fixture, "SAME01", Some("Android - Pixel 8 - a1b2c3")).await;
+        let other = pair(&fixture, "SAME02", Some("Android - Pixel 8 - ffffff")).await;
+        let again = pair(&fixture, "SAME03", Some("Android - Pixel 8 - a1b2c3")).await;
+
+        assert!(!client_of(&fixture, &first).await.is_active());
+        assert!(client_of(&fixture, &other).await.is_active());
+        assert!(client_of(&fixture, &again).await.is_active());
+    }
+
+    #[test]
+    fn default_device_name_keeps_its_suffix_with_a_long_author() {
+        let id = IngestClientId::new_v4();
+        let suffix: String = id.to_canonical().chars().take(6).collect();
+
+        assert_eq!(
+            default_device_name(&"é".repeat(500), id),
+            format!("Extension - {} - {suffix}", "é".repeat(150))
+        );
+        assert_eq!(
+            default_device_name("  Alice ", id),
+            format!("Extension - Alice - {suffix}")
+        );
     }
 
     #[tokio::test]

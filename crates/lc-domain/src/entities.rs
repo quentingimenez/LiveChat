@@ -612,10 +612,74 @@ pub struct IngestClient {
 /// doit être ré-appairé depuis la board ; aucun heartbeat ne le ressuscite.
 pub const INGEST_CLIENT_IDLE_EXPIRY_MS: i64 = 180 * 24 * 60 * 60 * 1000;
 
+/// Label prefix of an iOS shortcut client (written by `POST /overlay/ingest-client`).
+pub const IOS_SHORTCUT_LABEL_PREFIX: &str = "Raccourci iOS";
+
+/// Label prefix the Android app sends when it pairs (`android/core`,
+/// `DeviceNames.PREFIX`).
+pub const ANDROID_APP_LABEL_PREFIX: &str = "Android - ";
+
+/// How long an iOS shortcut token may wait for its first use, in milliseconds.
+///
+/// Value: 7 days. The board mints the token before any iPhone holds it, so a
+/// token that never served is only a promise: it is hidden from the member's
+/// devices, refused once this delay has passed, and then deleted.
+pub const INGEST_CLIENT_FIRST_USE_EXPIRY_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+
+/// Kind of an ingest client.
+///
+/// `ingest_clients` has no kind column: the label prefix tells an iOS shortcut
+/// and the Android app from an extension. An extension whose label started with
+/// one of these prefixes would be taken for that kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IngestClientKind {
+    /// iOS shortcut, token minted by the board.
+    Ios,
+    /// Android share app.
+    Android,
+    /// Browser extension, or any other client paired with a code.
+    Extension,
+}
+
+impl IngestClientKind {
+    /// Kind of the client that carries `label`.
+    pub fn from_label(label: &str) -> Self {
+        if label.starts_with(IOS_SHORTCUT_LABEL_PREFIX) {
+            Self::Ios
+        } else if label.starts_with(ANDROID_APP_LABEL_PREFIX) {
+            Self::Android
+        } else {
+            Self::Extension
+        }
+    }
+
+    /// Name used by the overlay API (`kind` of a personal device).
+    pub fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::Ios => "ios",
+            Self::Android => "android",
+            Self::Extension => "extension",
+        }
+    }
+}
+
 impl IngestClient {
     /// `true` si le client n'est pas révoqué.
     pub fn is_active(&self) -> bool {
         self.revoked_at.is_none()
+    }
+
+    /// Kind of this client, read from its label.
+    pub fn kind(&self) -> IngestClientKind {
+        IngestClientKind::from_label(&self.label)
+    }
+
+    /// `true` for an active iOS shortcut token that no iPhone has used yet.
+    ///
+    /// A client paired with a code is never in this state: the device that
+    /// consumed the code already holds the token.
+    pub fn awaits_first_use(&self) -> bool {
+        self.is_active() && self.last_seen_at.is_none() && self.kind() == IngestClientKind::Ios
     }
 
     /// Dernière activité connue : le heartbeat si présent, sinon la création.
@@ -627,13 +691,21 @@ impl IngestClient {
     ///
     /// Un client révoqué est toujours inutilisable. Sinon il est utilisable
     /// jusqu'à `TTL - 1` ms inclus depuis [`Self::last_activity_at`] et expiré
-    /// à `TTL` exactement. Une horloge en arrière (`now` avant l'activité)
-    /// ne fait pas expirer le client.
+    /// à `TTL` exactement. Le TTL est [`INGEST_CLIENT_FIRST_USE_EXPIRY_MS`]
+    /// tant que le client attend son premier usage
+    /// ([`Self::awaits_first_use`]), [`INGEST_CLIENT_IDLE_EXPIRY_MS`] ensuite.
+    /// Une horloge en arrière (`now` avant l'activité) ne fait pas expirer le
+    /// client.
     pub fn is_usable_at(&self, now: UtcDateTime) -> bool {
+        let ttl = if self.awaits_first_use() {
+            INGEST_CLIENT_FIRST_USE_EXPIRY_MS
+        } else {
+            INGEST_CLIENT_IDLE_EXPIRY_MS
+        };
         self.revoked_at.is_none()
             && crate::time::datetime_to_ms(now)
                 - crate::time::datetime_to_ms(self.last_activity_at())
-                < INGEST_CLIENT_IDLE_EXPIRY_MS
+                < ttl
     }
 }
 
@@ -691,8 +763,10 @@ impl PairingCodeEntry {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use super::INGEST_CLIENT_IDLE_EXPIRY_MS;
-    use super::{IngestClient, MediaAsset, OverlayClient, PairingCodeEntry, VideoCrop};
+    use super::{
+        IngestClient, IngestClientKind, MediaAsset, OverlayClient, PairingCodeEntry, VideoCrop,
+        INGEST_CLIENT_FIRST_USE_EXPIRY_MS, INGEST_CLIENT_IDLE_EXPIRY_MS,
+    };
     use crate::enums::{MediaKind, MediaStatus, OverlaySessionMode, PairingMode};
     use crate::ids::{
         GuildId, IngestClientId, MediaAssetId, OverlayClientId, PairingCode as PairingCodeId,
@@ -820,6 +894,88 @@ mod tests {
             created_at: date(1_700_000_000_000),
             revoked_at: None,
         }
+    }
+
+    #[test]
+    fn ingest_client_kind_comes_from_the_label_prefix() {
+        use super::IngestClientKind::{Android, Extension, Ios};
+
+        assert_eq!(
+            IngestClientKind::from_label("Android - Pixel 8 - a1b2c3"),
+            Android
+        );
+        assert_eq!(IngestClientKind::from_label("Android - "), Android);
+        assert_eq!(
+            IngestClientKind::from_label("Raccourci iOS - Alice - a1b2c3"),
+            Ios
+        );
+        assert_eq!(IngestClientKind::from_label("Chrome"), Extension);
+        assert_eq!(IngestClientKind::from_label(""), Extension);
+        // Only the exact prefix of the app counts: not a browser on Android.
+        assert_eq!(IngestClientKind::from_label("Android"), Extension);
+        assert_eq!(IngestClientKind::from_label("Android-Pixel"), Extension);
+        assert_eq!(IngestClientKind::from_label("android - pixel"), Extension);
+        assert_eq!(
+            IngestClientKind::from_label("Chrome - Android - Pixel"),
+            Extension
+        );
+        assert_eq!(
+            IngestClientKind::from_label("Extension - Raccourci iOS"),
+            Extension
+        );
+
+        assert_eq!(Ios.as_wire_str(), "ios");
+        assert_eq!(Android.as_wire_str(), "android");
+        assert_eq!(Extension.as_wire_str(), "extension");
+    }
+
+    /// An iOS token nobody used yet lives 7 days, not 180.
+    #[test]
+    fn unused_ios_token_expires_after_the_first_use_delay() {
+        let mut client = sample_ingest_client();
+        client.label = "Raccourci iOS - Alice - a1b2c3".to_owned();
+        assert!(client.awaits_first_use());
+        let created = crate::time::datetime_to_ms(client.created_at);
+
+        assert!(client.is_usable_at(date(created + INGEST_CLIENT_FIRST_USE_EXPIRY_MS - 1)));
+        assert!(!client.is_usable_at(date(created + INGEST_CLIENT_FIRST_USE_EXPIRY_MS)));
+        assert_eq!(INGEST_CLIENT_FIRST_USE_EXPIRY_MS, 604_800_000);
+    }
+
+    /// Once used, the same iOS token follows the idle rule of every client.
+    #[test]
+    fn used_ios_token_follows_the_idle_expiry() {
+        let mut client = sample_ingest_client();
+        client.label = "Raccourci iOS - Alice - a1b2c3".to_owned();
+        let created = crate::time::datetime_to_ms(client.created_at);
+        client.last_seen_at = Some(date(created + 1_000));
+        assert!(!client.awaits_first_use());
+
+        let seen = created + 1_000;
+        assert!(client.is_usable_at(date(seen + INGEST_CLIENT_FIRST_USE_EXPIRY_MS)));
+        assert!(client.is_usable_at(date(seen + INGEST_CLIENT_IDLE_EXPIRY_MS - 1)));
+        assert!(!client.is_usable_at(date(seen + INGEST_CLIENT_IDLE_EXPIRY_MS)));
+    }
+
+    /// Only an active, never used iOS token waits for a first use.
+    #[test]
+    fn only_an_unused_active_ios_token_awaits_first_use() {
+        let mut ios = sample_ingest_client();
+        ios.label = "Raccourci iOS - Alice - a1b2c3".to_owned();
+        assert!(ios.awaits_first_use());
+
+        let mut revoked = ios;
+        revoked.revoked_at = Some(revoked.created_at);
+        assert!(!revoked.awaits_first_use());
+
+        // A client paired with a code already sits on a device.
+        let extension = sample_ingest_client();
+        assert!(!extension.awaits_first_use());
+        let mut android = sample_ingest_client();
+        android.label = "Android - Pixel 8 - a1b2c3".to_owned();
+        assert!(!android.awaits_first_use());
+        let created = crate::time::datetime_to_ms(android.created_at);
+        assert!(android.is_usable_at(date(created + INGEST_CLIENT_FIRST_USE_EXPIRY_MS)));
     }
 
     #[test]

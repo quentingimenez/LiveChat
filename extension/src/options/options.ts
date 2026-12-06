@@ -8,6 +8,7 @@ import {
   saveSettings,
   type ExtensionSettings,
 } from '../lib/settings';
+import { getDeviceName } from '../lib/deviceName';
 import { redactSecrets } from '../lib/redact';
 import { normalizeApiUrl } from '../lib/url';
 import {
@@ -221,6 +222,8 @@ pairingForm.addEventListener('submit', (event) => {
       }
 
       const previousSettings = await getSettings();
+      // Read after the permission request: Firefox allows no wait before it.
+      const deviceName = await getDeviceName(navigator.userAgent);
 
       const response = await fetch(endpoint, {
         method: 'POST',
@@ -229,6 +232,7 @@ pairingForm.addEventListener('submit', (event) => {
         },
         body: JSON.stringify({
           code: pairingCode,
+          deviceName,
         }),
       });
 

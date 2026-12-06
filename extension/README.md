@@ -106,6 +106,7 @@ chargement temporaire sert au développement, la version publiée passe par AMO
 - `POST ${API_URL}/ingest`
 - Header: `Authorization: Bearer <INGEST_API_TOKEN>`
 - Payload: `{ guildId, url, text?, forceRefresh?, saveToBoard?, durationSec? }`
+- Nom d’appareil : à l’appairage, l’extension envoie `Extension - <navigateur> - <identifiant d’installation>` (identifiant aléatoire gardé dans `storage.local`). Ré-appairer ce navigateur remplace son propre appairage ; un autre navigateur du même membre garde le sien.
 - Aucun champ auteur : le serveur résout pseudo et avatar à chaque envoi depuis le profil du membre propriétaire du client d’ingestion (repli sur l’instantané d’appairage côté serveur).
 
 ## Limites connues

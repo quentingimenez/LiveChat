@@ -267,7 +267,7 @@ export function openGuildDialog(guild) {
       h(
         'p',
         { class: 'profile-code-note' },
-        'Choisis le raccourci à installer : le bouton copie son adresse, à ouvrir depuis l’iPhone. Colle ensuite ces deux valeurs quand iOS les demande. Le jeton n’est affiché qu’une fois.',
+        'Choisis le raccourci à installer : le bouton copie son adresse, à ouvrir depuis l’iPhone. Colle ensuite ces deux valeurs quand iOS les demande. Le jeton n’est affiché qu’une fois. Il s’ajoute à tes autres appareils sans les déconnecter, apparaît dans « Mes appareils » après son premier partage, et expire au bout de 7 jours s’il n’a jamais servi.',
       ),
       h('div', { class: 'profile-shortcuts' }, IOS_SHORTCUTS.map(shortcutButton)),
     );

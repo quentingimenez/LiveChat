@@ -18,7 +18,7 @@ use std::time::Duration as StdDuration;
 use lc_db::Db;
 use lc_domain::{
     datetime_to_ms, Clock, GuildId, JobStatus, MediaAsset, MediaKind, MediaStatus, PlaybackJob,
-    PlaybackJobId,
+    PlaybackJobId, INGEST_CLIENT_FIRST_USE_EXPIRY_MS, IOS_SHORTCUT_LABEL_PREFIX,
 };
 use lc_protocol::{
     CurrentJobPayload, PlaybackEndedReason, PlaybackState, StopPayload, StopReason,
@@ -131,6 +131,8 @@ pub struct PurgeReport {
     pub playback_jobs: u64,
     /// Codes d'appairage expirés/consommés supprimés.
     pub pairing_codes: u64,
+    /// iOS shortcut tokens deleted because no iPhone used them in time.
+    pub unused_ingest_tokens: u64,
 }
 
 /// État du superviseur de la boucle de lecture.
@@ -1050,15 +1052,23 @@ impl<S: PlaybackSink, C: Clock> PlaybackEngine<S, C> {
         }))
     }
 
-    /// Purge la rétention : jobs terminés plus vieux que `retention` et codes
-    /// d'appairage expirés/consommés.
+    /// Purge la rétention : jobs terminés plus vieux que `retention`, codes
+    /// d'appairage expirés/consommés et jetons iOS jamais utilisés à temps.
     pub async fn purge(&self, now: UtcDateTime) -> PlaybackResult<PurgeReport> {
         let cutoff = now - self.config.retention;
         let playback_jobs = self.db.playback_jobs().purge_done_before(cutoff).await?;
         let pairing_codes = self.db.pairing_codes().delete_expired(now).await?;
+        let first_use_deadline =
+            now - TimeDuration::milliseconds(INGEST_CLIENT_FIRST_USE_EXPIRY_MS);
+        let unused_ingest_tokens = self
+            .db
+            .ingest_clients()
+            .delete_unused_created_at_or_before(IOS_SHORTCUT_LABEL_PREFIX, first_use_deadline)
+            .await?;
         Ok(PurgeReport {
             playback_jobs,
             pairing_codes,
+            unused_ingest_tokens,
         })
     }
 

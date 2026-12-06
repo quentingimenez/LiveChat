@@ -142,3 +142,50 @@ async fn ingest_crud_et_revocation() {
         "hash de token dupliqué : {error}"
     );
 }
+
+/// Only an active client of the given label prefix that never served and is
+/// old enough is deleted; the boundary instant is included.
+#[tokio::test]
+async fn delete_unused_keeps_used_revoked_recent_and_other_labels() {
+    let (db, _dir) = common::temp_db().await;
+    let repo = db.ingest_clients();
+    let guild = common::guild("704444444444444444");
+    let cutoff = common::now();
+    let prefix = "Raccourci iOS";
+
+    let make = |hash: &str, label: &str, created_at| {
+        let mut client = common::sample_ingest(&guild, hash, created_at);
+        client.label = label.to_owned();
+        client
+    };
+
+    let stale = make("h-stale", "Raccourci iOS - Alice - a1b2c3", cutoff);
+    let recent = make(
+        "h-recent",
+        "Raccourci iOS - Alice - d4e5f6",
+        cutoff + Duration::milliseconds(1),
+    );
+    let used = make("h-used", "Raccourci iOS - Alice - 111111", cutoff);
+    let revoked = make("h-revoked", "Raccourci iOS - Alice - 222222", cutoff);
+    let other = make("h-other", "Extension - Raccourci iOS", cutoff);
+    for client in [&stale, &recent, &used, &revoked, &other] {
+        repo.create(client).await.unwrap();
+    }
+    assert!(repo.touch_last_seen(used.id, cutoff).await.unwrap());
+    assert!(repo.revoke(revoked.id, cutoff).await.unwrap());
+
+    let deleted = repo
+        .delete_unused_created_at_or_before(prefix, cutoff)
+        .await
+        .unwrap();
+    assert_eq!(deleted, 1);
+
+    assert!(repo.get(stale.id).await.unwrap().is_none());
+    for kept in [&recent, &used, &revoked, &other] {
+        assert!(
+            repo.get(kept.id).await.unwrap().is_some(),
+            "{} must be kept",
+            kept.label
+        );
+    }
+}

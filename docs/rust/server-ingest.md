@@ -116,15 +116,43 @@ Corps : `{ "code": string, "deviceName"?: string }`.
 Ordre : purge des codes expirés → lookup du code utilisable → refus si mode
 `INVITE_READ_ONLY` → consommation atomique (usage unique) → révocation des
 anciens clients de la même guilde portant le même libellé → création du client.
+Cette révocation sert à un appareil qui se ré-appaire : l'app Android
+(`Android - <modèle> - <id d'installation>`) et l'extension
+(`Extension - <navigateur> - <id d'installation>`) se nomment avec un
+identifiant propre à l'installation, donc un appareil ne remplace que son
+propre appairage et jamais celui d'un autre appareil du même membre.
 Le token en clair n'est renvoyé qu'une fois ; seul son SHA-256 est persisté.
 `authorName`/`authorImage` de la réponse restent l'instantané d'appairage
 (repli d'affichage) : l'auteur d'un job est relu à chaque envoi (cf.
 « Auteur du job »).
 
 `deviceName` est trimé puis tronqué à **200 caractères** (`MAX_DEVICE_NAME_CHARS`,
-comme l'overlay depuis AUD-A2-012) ; repli `Extension-<authorName>` si absent.
+comme l'overlay depuis AUD-A2-012). Sans `deviceName`, le libellé est
+`Extension - <authorName> - <6 premiers caractères de l'id du client>` : il est
+unique, rien n'est donc révoqué.
 La collision `token_hash` (improbable) est réessayée une fois avec un token
 régénéré, puis remontée en erreur serveur — AUD-A2-010.
+
+### Jeton iOS créé depuis l'overlay
+
+`POST /overlay/ingest-client` (Bearer overlay, droit `extension.pair`) crée un
+client `Raccourci iOS - <pseudo> - <6 premiers caractères de son id>` et renvoie
+son jeton une seule fois. Chaque appel **ajoute** un client : aucun autre jeton
+n'est révoqué, un membre peut donc configurer plusieurs iPhones.
+
+La board crée le jeton avant qu'un iPhone le détienne. Tant qu'aucune requête
+authentifiée ne l'a utilisé (`last_seen_at` vide), le client attend son premier
+usage (`IngestClient::awaits_first_use`) :
+
+- il n'est pas listé par `GET /overlay/devices` ;
+- au bout de **7 jours** (`INGEST_CLIENT_FIRST_USE_EXPIRY_MS`) il est refusé
+  avec `401 ingest_token_expired`, sans que ce refus compte comme un usage ;
+- la purge de rétention du moteur de lecture le supprime alors de la base.
+
+Dès sa première requête il devient un client comme les autres (liste des
+appareils, expiration après 180 jours d'inactivité). Un client appairé par code
+n'est jamais dans cet état : l'appareil qui a consommé le code détient déjà le
+jeton.
 
 ### Code d'appairage émis depuis l'overlay
 

@@ -25,7 +25,7 @@ use axum::response::Response;
 use lc_domain::entities::IngestClient;
 use lc_domain::ids::IngestClientId;
 use lc_domain::rights::{Action, Surface};
-use lc_domain::{PairingCode, PairingCodeEntry, PairingMode};
+use lc_domain::{PairingCode, PairingCodeEntry, PairingMode, IOS_SHORTCUT_LABEL_PREFIX};
 use serde_json::json;
 use time::Duration;
 
@@ -134,37 +134,34 @@ pub async fn create_ingest_code(
     internal_error()
 }
 
-/// Libellé du client d'ingestion créé pour un raccourci iOS.
-const IOS_SHORTCUT_LABEL: &str = "Raccourci iOS";
+/// Longest pseudo kept in an iOS shortcut label, in characters.
+const IOS_LABEL_NAME_CHARS: usize = 150;
 
-/// Préfixe du nom d'appareil que l'app Android envoie à l'appairage
-/// (`android/core`, `DeviceNames.PREFIX`).
-const ANDROID_APP_LABEL_PREFIX: &str = "Android - ";
-
-/// Type d'un client d'ingestion, pour la liste personnelle des appareils.
+/// Label of a new iOS shortcut client: `Raccourci iOS - <pseudo> - <suffix>`.
 ///
-/// La table `ingest_clients` n'a pas de colonne de type : le préfixe du libellé
-/// distingue un raccourci iOS (libellé écrit par [`create_ingest_client`]) et
-/// l'app Android (nom d'appareil qu'elle envoie à `POST /ingest/pair/consume`)
-/// d'une extension. Une extension dont le libellé commencerait par l'un de ces
-/// préfixes serait affichée sous ce type ; ce n'est qu'une étiquette, sans effet
-/// sur la révocation.
-pub(super) fn ingest_client_kind(label: &str) -> &'static str {
-    if label.starts_with(IOS_SHORTCUT_LABEL) {
-        "ios"
-    } else if label.starts_with(ANDROID_APP_LABEL_PREFIX) {
-        "android"
-    } else {
-        "extension"
-    }
+/// The suffix is the start of the client id: it tells apart the shortcuts of
+/// one member (two iPhones) and those of two members with the same pseudo.
+fn ios_shortcut_label(display_name: &str, fallback_name: &str, id: IngestClientId) -> String {
+    let name = display_name.trim();
+    let name: String = if name.is_empty() { fallback_name } else { name }
+        .chars()
+        .take(IOS_LABEL_NAME_CHARS)
+        .collect();
+    let suffix: String = id.to_canonical().chars().take(6).collect();
+    format!("{IOS_SHORTCUT_LABEL_PREFIX} - {name} - {suffix}")
 }
 
 /// Handler `POST /overlay/ingest-client`.
 ///
 /// Crée directement un client d'ingestion pour le membre courant, sans code
 /// d'appairage : la board affiche le jeton une seule fois, puis le Raccourci le
-/// demande à l'import. Le libellé inclut le pseudo pour ne pas révoquer le
-/// client d'un autre membre de la guilde.
+/// demande à l'import.
+///
+/// Chaque appel ajoute un client : aucun autre jeton n'est révoqué, un membre
+/// peut donc avoir plusieurs iPhones. Tant qu'aucun iPhone ne s'en est servi,
+/// le client attend son premier usage (`IngestClient::awaits_first_use`) : il
+/// n'est pas listé dans « Mes appareils » et il est supprimé au bout de
+/// `INGEST_CLIENT_FIRST_USE_EXPIRY_MS`.
 pub async fn create_ingest_client(
     State(state): State<AppState>,
     auth: AuthedOverlayClient,
@@ -183,38 +180,13 @@ pub async fn create_ingest_client(
         Err(response) => return response,
     };
     let now = now(&state);
-    let name = member.display_name.trim();
-    let name = if name.is_empty() {
-        member.id.to_canonical()
-    } else {
-        name.to_owned()
-    };
-    let label: String = format!("{IOS_SHORTCUT_LABEL} - {name}")
-        .chars()
-        .take(200)
-        .collect();
+    let id = IngestClientId::new_v4();
+    let label = ios_shortcut_label(&member.display_name, &member.id.to_canonical(), id);
     let clients = db.ingest_clients();
-    match clients.list_by_guild(&member.guild_id).await {
-        Ok(existing) => {
-            for client in existing
-                .iter()
-                .filter(|client| client.is_active() && client.label == label)
-            {
-                if let Err(error) = clients.revoke(client.id, now).await {
-                    tracing::warn!(
-                        error = %error,
-                        client_id = %client.id.to_canonical(),
-                        "impossible de révoquer l'ancien client iOS"
-                    );
-                }
-            }
-        }
-        Err(error) => return db_failure("overlay_ingest_client.list", &error),
-    }
 
     let mut raw_token = generate_ingest_token();
     let mut client = IngestClient {
-        id: IngestClientId::new_v4(),
+        id,
         guild_id: member.guild_id.clone(),
         label: label.clone(),
         token_hash: hash_ingest_token(&raw_token),
@@ -333,6 +305,29 @@ mod tests {
         assert_eq!(entry.used_at, None);
     }
 
+    /// Mints an iOS shortcut token for `bearer`.
+    async fn configure_ios(harness: &Harness, bearer: &str) -> Value {
+        let (status, body) = harness
+            .call(Method::POST, "/overlay/ingest-client", Some(bearer), None)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body
+    }
+
+    /// Ids of the devices `bearer` sees in « Mes appareils ».
+    async fn listed_device_ids(harness: &Harness, bearer: &str) -> Vec<String> {
+        let (status, devices) = harness
+            .call(Method::GET, "/overlay/devices", Some(bearer), None)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{devices}");
+        devices["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["id"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
     #[tokio::test]
     async fn membre_cree_un_client_ios() {
         let harness = Harness::new().await;
@@ -340,18 +335,12 @@ mod tests {
             .join(&harness.server_invite(GuildRole::Admin).await, "Alice")
             .await;
 
-        let (status, body) = harness
-            .call(
-                Method::POST,
-                "/overlay/ingest-client",
-                Some(&token(&admin)),
-                None,
-            )
-            .await;
-        assert_eq!(status, StatusCode::OK, "{body}");
+        let body = configure_ios(&harness, &token(&admin)).await;
         assert_eq!(body["apiBaseUrl"], "http://127.0.0.1:8099");
-        assert_eq!(body["deviceName"], "Raccourci iOS - Alice");
         assert_eq!(body["ingestApiToken"].as_str().unwrap().len(), 64);
+        let id = body["ingestClientId"].as_str().unwrap();
+        let expected_label = format!("Raccourci iOS - Alice - {}", &id[..6]);
+        assert_eq!(body["deviceName"], expected_label.as_str());
 
         let clients = harness
             .db
@@ -360,29 +349,54 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(clients.len(), 1);
-        assert_eq!(clients[0].label, "Raccourci iOS - Alice");
+        assert_eq!(clients[0].label, expected_label);
         assert_eq!(clients[0].default_author_name, "Alice");
         assert!(clients[0].created_by_discord_user_id.starts_with("member:"));
     }
 
+    /// Regression (2026-12-05): a second « Configurer » revoked the token of
+    /// the iPhone already installed, whose shares then all got a 401.
     #[tokio::test]
-    async fn reconfigure_le_client_ios_revoque_l_ancien() {
+    async fn configurer_de_nouveau_laisse_le_premier_jeton_valide() {
         let harness = Harness::new().await;
         let admin = harness
             .join(&harness.server_invite(GuildRole::Admin).await, "Alice")
             .await;
 
-        for _ in 0..2 {
+        let first = configure_ios(&harness, &token(&admin)).await;
+        let second = configure_ios(&harness, &token(&admin)).await;
+        assert_ne!(first["deviceName"], second["deviceName"]);
+        assert_ne!(first["ingestApiToken"], second["ingestApiToken"]);
+
+        for issued in [&first, &second] {
             let (status, body) = harness
                 .call(
-                    Method::POST,
-                    "/overlay/ingest-client",
-                    Some(&token(&admin)),
+                    Method::GET,
+                    "/ingest/whoami",
+                    issued["ingestApiToken"].as_str(),
                     None,
                 )
                 .await;
             assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["clientId"], issued["ingestClientId"]);
         }
+    }
+
+    /// Two members with the same pseudo do not share a label, so neither can
+    /// replace the other's shortcut.
+    #[tokio::test]
+    async fn deux_membres_au_meme_pseudo_gardent_chacun_leur_jeton() {
+        let harness = Harness::new().await;
+        let alice = harness
+            .join(&harness.server_invite(GuildRole::Admin).await, "Alice")
+            .await;
+        let twin = harness
+            .join(&harness.server_invite(GuildRole::Admin).await, "Alice")
+            .await;
+
+        let first = configure_ios(&harness, &token(&alice)).await;
+        let second = configure_ios(&harness, &token(&twin)).await;
+        assert_ne!(first["deviceName"], second["deviceName"]);
 
         let clients = harness
             .db
@@ -390,9 +404,70 @@ mod tests {
             .list_by_guild(&harness.guild_id)
             .await
             .unwrap();
+        assert_eq!(clients.len(), 2);
+        assert!(clients.iter().all(|client| client.is_active()));
+    }
+
+    /// A minted token is not a device yet: it enters « Mes appareils » with the
+    /// first request an iPhone makes with it.
+    #[tokio::test]
+    async fn jeton_ios_liste_seulement_apres_son_premier_usage() {
+        let harness = Harness::new().await;
+        let admin = harness
+            .join(&harness.server_invite(GuildRole::Admin).await, "Alice")
+            .await;
+        let bearer = token(&admin);
+
+        let issued = configure_ios(&harness, &bearer).await;
+        let id = issued["ingestClientId"].as_str().unwrap().to_owned();
+        assert!(!listed_device_ids(&harness, &bearer).await.contains(&id));
+
+        let (status, body) = harness
+            .call(
+                Method::GET,
+                "/ingest/whoami",
+                issued["ingestApiToken"].as_str(),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let (status, devices) = harness
+            .call(Method::GET, "/overlay/devices", Some(&bearer), None)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{devices}");
+        let phone = devices["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == id.as_str())
+            .unwrap_or_else(|| panic!("le raccourci manque dans {devices}"));
+        assert_eq!(phone["kind"], "ios");
+        assert_eq!(phone["label"], issued["deviceName"]);
+    }
+
+    #[test]
+    fn libelle_ios_garde_son_suffixe_avec_un_pseudo_trop_long() {
+        use super::ios_shortcut_label;
+        use lc_domain::ids::IngestClientId;
+
+        let id = IngestClientId::new_v4();
+        let suffix: String = id.to_canonical().chars().take(6).collect();
+
+        let long = "é".repeat(500);
+        let label = ios_shortcut_label(&long, "secours", id);
         assert_eq!(
-            clients.iter().filter(|client| client.is_active()).count(),
-            1
+            label,
+            format!("Raccourci iOS - {} - {suffix}", "é".repeat(150))
+        );
+        // An empty pseudo falls back on the member id.
+        assert_eq!(
+            ios_shortcut_label("   ", "secours", id),
+            format!("Raccourci iOS - secours - {suffix}")
+        );
+        assert_eq!(
+            ios_shortcut_label("  Alice ", "secours", id),
+            format!("Raccourci iOS - Alice - {suffix}")
         );
     }
 
@@ -441,22 +516,6 @@ mod tests {
         assert_eq!(body["guildId"], harness.guild_id.as_str());
         assert_eq!(body["authorName"], "Alice");
         assert_eq!(body["deviceName"], "Chrome");
-    }
-
-    #[test]
-    fn le_type_d_un_client_vient_du_prefixe_de_son_libelle() {
-        use super::ingest_client_kind;
-
-        assert_eq!(ingest_client_kind("Android - Pixel 8 - a1b2c3"), "android");
-        assert_eq!(ingest_client_kind("Android - "), "android");
-        assert_eq!(ingest_client_kind("Raccourci iOS - Alice"), "ios");
-        assert_eq!(ingest_client_kind("Chrome"), "extension");
-        assert_eq!(ingest_client_kind(""), "extension");
-        // Seul le préfixe exact de l'app compte : pas un navigateur sur Android.
-        assert_eq!(ingest_client_kind("Android"), "extension");
-        assert_eq!(ingest_client_kind("Android-Pixel"), "extension");
-        assert_eq!(ingest_client_kind("android - pixel"), "extension");
-        assert_eq!(ingest_client_kind("Chrome - Android - Pixel"), "extension");
     }
 
     /// L'app Android s'appaire avec le code de l'overlay, comme l'extension, et

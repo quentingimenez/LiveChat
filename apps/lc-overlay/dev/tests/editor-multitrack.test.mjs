@@ -1,0 +1,999 @@
+// Audio/video editor — the multitrack glue of av.js: the mixed preview and
+// the files opened together.
+//
+// What this file protects:
+//  - a montage of several sound lanes is decoded once per source, each clip
+//    shows its source's waveform, and playing hands the sound to the mix
+//    while the media element (picture only) is muted;
+//  - a lane volume moves the mix's gain live;
+//  - a montage of one sound lane is decoded for its waveform, but plays
+//    through its media element as before (its edit's preview stays exact);
+//  - files opened together reach the timeline without a board media, and the
+//    editor refuses to save while their uploads are pending;
+//  - the mix clock drives the playhead (the picture follows it), pausing stops
+//    the mix, its master gain is the server's preview volume, a montage too
+//    heavy to mix says so once, and a mix ready after the start takes over;
+//  - what is decoded: the board media from the bytes already read, the others
+//    from their URL, never an HTTP error page; a single video lane and a sound
+//    lane carrying a video are not decoded; a sound under a video is mixed;
+//  - the stage notes (empty timeline, no clip under the playhead), the source
+//    made when there is no board item, a muted edit or a GIF output silencing
+//    the media element, and no Web Audio at all;
+//  - openMontageFromFiles end to end: the title (given, or the first file's
+//    name without its extension) and its renaming, unnamed lanes, the stage on
+//    the first video, the save sent to the compose job then the editor closed,
+//    a refused compose kept open, an unreadable first file, and closing the
+//    editor (also while it loads) releasing what it holds;
+//  - a montage made in the editor of a board media saved as a copy.
+//
+// av.js runs for real over the fake DOM of helpers/fake-editor-dom.mjs with a
+// real montage timeline; Web Audio and fetch are stand-ins that record what
+// the editor asks of them.
+
+import assert from 'node:assert/strict';
+import { after, test } from 'node:test';
+
+import { addClip, addSource, createMontage, placeFileLanes } from '../../web/app/views/editor/montage-model.js';
+import { state } from '../../web/app/core/state.js';
+import { installFakeEditorDom } from './helpers/fake-editor-dom.mjs';
+
+const dom = installFakeEditorDom();
+const { createMontageTimeline } = await import('../../web/app/views/editor/montage-timeline.js');
+const { createAvEditor } = await import('../../web/app/views/editor/av.js');
+const { previewVolume } = await import('../../web/app/core/sound.js');
+const { editedTitle } = await import('../../web/app/core/editor-helpers.js');
+
+after(() => dom.restore());
+
+const SOURCE_URL = 'https://overlay.test/micro.flac';
+const OTHER_URL = 'https://overlay.test/discord.flac';
+
+// --- Web Audio and fetch stand-ins ------------------------------------------
+
+let contexts = [];
+let fetched = [];
+// Every byte buffer handed to a decoder, in order.
+let decodedInputs = [];
+// When set, decoding waits for this promise (a slow decoder).
+let decodeHold = null;
+// Animation frames requested by the editor; `runFrames()` runs them once.
+let frames = [];
+
+function runFrames() {
+  const pending = frames;
+  frames = [];
+  for (const callback of pending) {
+    callback();
+  }
+}
+
+class FakeAudioContext {
+  constructor() {
+    this.currentTime = 0;
+    this.sampleRate = 48000;
+    this.state = 'suspended';
+    this.destination = { name: 'destination' };
+    this.sources = [];
+    contexts.push(this);
+  }
+
+  resume() {
+    this.state = 'running';
+    return Promise.resolve();
+  }
+
+  close() {
+    this.state = 'closed';
+    return Promise.resolve();
+  }
+
+  decodeAudioData(bytes) {
+    decodedInputs.push(bytes);
+    // Six seconds of a loud then quiet sound, at a low rate.
+    const sampleRate = 1000;
+    const data = new Float32Array(6 * sampleRate).map((_, index) => (index < 3000 ? 0.8 : 0.2));
+    const buffer = {
+      duration: 6,
+      sampleRate,
+      length: data.length,
+      numberOfChannels: 1,
+      getChannelData: () => data,
+    };
+    return decodeHold ? decodeHold.then(() => buffer) : Promise.resolve(buffer);
+  }
+
+  createGain() {
+    const node = {
+      gain: { value: 1, setValueAtTime() {}, linearRampToValueAtTime() {} },
+      outputs: [],
+      connect(target) {
+        node.outputs.push(target);
+      },
+      disconnect() {
+        node.outputs = [];
+      },
+    };
+    return node;
+  }
+
+  createBufferSource() {
+    const node = {
+      buffer: null,
+      playbackRate: { value: 1 },
+      started: null,
+      stopped: false,
+      outputs: [],
+      connect(target) {
+        node.outputs.push(target);
+      },
+      disconnect() {
+        node.outputs = [];
+      },
+      start(when, offset, duration) {
+        node.started = { when, offset, duration };
+      },
+      stop() {
+        node.stopped = true;
+      },
+    };
+    this.sources.push(node);
+    return node;
+  }
+}
+
+function resetWorld() {
+  dom.reset();
+  state.activeGuildId = 'guild-1';
+  state.uploads.length = 0;
+  contexts = [];
+  fetched = [];
+  decodedInputs = [];
+  decodeHold = null;
+  frames = [];
+  globalThis.requestAnimationFrame = (callback) => {
+    frames.push(callback);
+    return frames.length;
+  };
+  window.AudioContext = FakeAudioContext;
+  globalThis.fetch = async (url) => {
+    fetched.push(String(url));
+    return { ok: true, arrayBuffer: async () => new ArrayBuffer(8) };
+  };
+}
+
+async function flush() {
+  for (let round = 0; round < 20; round += 1) {
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+}
+
+function sound(montage, itemId, mediaUrl) {
+  const source = addSource(montage, { itemId, title: itemId, kind: 'audio', durationSec: 6, mediaUrl });
+  assert.ok(source, `la source ${itemId} est ajoutée`);
+  return source;
+}
+
+// Builds the real editor over a prebuilt montage. `lanes` sounds are placed
+// at 0 s, each on its own lane.
+async function editorWith({ lanes = 2, timelineOptions = {} } = {}) {
+  resetWorld();
+  const montage = createMontage();
+  const urls = [SOURCE_URL, OTHER_URL];
+  const placements = placeFileLanes(
+    montage,
+    urls.slice(0, lanes).map((url, index) => ({ name: `piste-${index}.flac`, label: index ? 'Discord' : 'Micro' })),
+  );
+  const clips = placements.map((placement, index) =>
+    addClip(montage, {
+      sourceId: sound(montage, `upload:${index}`, urls[index]).id,
+      track: placement.track,
+      layer: placement.layer,
+      start: placement.start,
+    }),
+  );
+  for (const url of urls) {
+    dom.setMediaMetadata(url, { durationSec: 6, videoWidth: 0 });
+  }
+  let timeline = null;
+  const editor = await createAvEditor({
+    src: SOURCE_URL,
+    blob: null,
+    kind: 'audio',
+    durationHint: 6,
+    title: 'Enregistrement',
+    frame: dom.createFrame(),
+    onChange: () => {},
+    createTimeline: (options) => {
+      const { initialSource, initialFiles, ...rest } = options;
+      timeline = Object.assign(createMontageTimeline({ ...rest, montage, initialSource: null }), timelineOptions);
+      return timeline;
+    },
+  });
+  await flush();
+  const media = dom.findCreated((node) => node.tagName === 'AUDIO');
+  return { montage, clips, editor, timeline, media };
+}
+
+function play(editor) {
+  assert.equal(editor.onKey({ key: ' ', target: {} }, false), true);
+}
+
+const started = (context) => context.sources.filter((node) => node.started && !node.stopped);
+
+// --- Tests --------------------------------------------------------------------
+
+test('plusieurs pistes son sont décodées une fois et montrent leur forme d’onde', async () => {
+  const { clips, editor, timeline } = await editorWith();
+  assert.deepEqual([...fetched].sort(), [OTHER_URL, SOURCE_URL].sort());
+  assert.equal(contexts.length, 1, 'un seul contexte audio pour tout le mix');
+  for (const clip of clips) {
+    const node = timeline.element.querySelector(`[data-clip-id="${clip.id}"]`);
+    assert.ok(node.querySelector('.montage-clip-wave'), `le clip ${clip.id} montre sa forme d’onde`);
+  }
+  editor.destroy();
+  assert.equal(contexts[0].state, 'closed', 'fermer l’éditeur ferme le contexte audio');
+});
+
+test('lire un montage multipiste fait jouer le mix et coupe le son de l’élément média', async () => {
+  const { clips, editor, media } = await editorWith();
+  play(editor);
+  await flush();
+  const [context] = contexts;
+  assert.deepEqual(
+    started(context).map((node) => node.clipId).sort(),
+    clips.map((clip) => clip.id).sort(),
+    'chaque piste est programmée',
+  );
+  assert.equal(media.paused, false, 'l’image suit toujours');
+  assert.equal(media.volume, 0, 'l’élément média ne double pas le son du mix');
+  editor.destroy();
+});
+
+test('le volume d’une piste change le gain du mix en direct', async () => {
+  const { clips, editor, timeline } = await editorWith();
+  play(editor);
+  await flush();
+  const slider = timeline.element.querySelectorAll('.montage-lane-label.is-audio')[1].querySelector('.montage-lane-volume');
+  slider.value = '50';
+  slider.dispatch('input');
+  const node = started(contexts[0]).find((source) => source.clipId === clips[1].id);
+  assert.equal(node.outputs[0].gain.value, 0.5);
+  assert.equal(started(contexts[0]).length, 2, 'la lecture n’est pas relancée');
+  editor.destroy();
+});
+
+test('une seule piste son est décodée pour sa forme d’onde mais joue par l’élément média', async () => {
+  const { clips, editor, timeline, media } = await editorWith({ lanes: 1 });
+  assert.deepEqual(fetched, [SOURCE_URL]);
+  const node = timeline.element.querySelector(`[data-clip-id="${clips[0].id}"]`);
+  assert.ok(node.querySelector('.montage-clip-wave'));
+  play(editor);
+  await flush();
+  assert.equal(started(contexts[0]).length, 0, 'le mix ne prend pas la lecture');
+  assert.equal(media.paused, false);
+  assert.ok(media.volume > 0, 'le son vient de l’élément média');
+  editor.destroy();
+});
+
+test('des fichiers ouverts ensemble arrivent sans média du board, et l’enregistrement attend leurs envois', async () => {
+  resetWorld();
+  const files = [{ file: { name: 'micro.flac' }, label: 'Micro' }];
+  let received = null;
+  dom.setMediaMetadata(SOURCE_URL, { durationSec: 6, videoWidth: 0 });
+  const editor = await createAvEditor({
+    src: SOURCE_URL,
+    blob: null,
+    kind: 'audio',
+    durationHint: 6,
+    title: 'Enregistrement',
+    frame: dom.createFrame(),
+    onChange: () => {},
+    initialFiles: files,
+    createTimeline: (options) => {
+      received = options;
+      const { initialFiles, ...rest } = options;
+      return Object.assign(createMontageTimeline({ ...rest, montage: createMontage() }), { pendingImports: () => 2 });
+    },
+  });
+  assert.equal(received.initialSource, null, 'aucun média du board n’est posé');
+  assert.equal(received.initialFiles, files);
+  assert.equal(editor.problem(), 'Envoi de 2 pistes en cours…');
+  editor.destroy();
+});
+
+// --- av.js over a montage built by the test -------------------------------------
+
+const VIDEO_URL = 'https://overlay.test/camera.mp4';
+
+function video(montage, itemId, mediaUrl = VIDEO_URL) {
+  const source = addSource(montage, { itemId, title: itemId, kind: 'video', durationSec: 6, mediaUrl });
+  assert.ok(source, `la source ${itemId} est ajoutée`);
+  return source;
+}
+
+// Builds the real editor over `montage` (already filled by the test), its
+// stage playing `src`. Every source URL reports its metadata.
+async function editorOver(montage, { kind = 'audio', src, blob = null, boardItemId = null } = {}) {
+  for (const source of montage.sources) {
+    dom.setMediaMetadata(
+      source.mediaUrl,
+      source.kind === 'video' ? { durationSec: 6, videoWidth: 640, videoHeight: 360 } : { durationSec: 6, videoWidth: 0 },
+    );
+  }
+  if (!dom.mediaMetadata.has(src)) {
+    dom.setMediaMetadata(src, { durationSec: 6, videoWidth: kind === 'video' ? 640 : 0, videoHeight: kind === 'video' ? 360 : 0 });
+  }
+  let timeline = null;
+  const frame = dom.createFrame();
+  const editor = await createAvEditor({
+    src,
+    blob,
+    kind,
+    durationHint: 6,
+    title: 'Enregistrement',
+    frame,
+    boardItemId,
+    onChange: () => {},
+    createTimeline: (options) => {
+      const { initialSource, initialFiles, ...rest } = options;
+      timeline = createMontageTimeline({ ...rest, montage, initialSource: null });
+      return timeline;
+    },
+  });
+  await flush();
+  const media = dom.findCreated((node) => node.tagName === (kind === 'video' ? 'VIDEO' : 'AUDIO'));
+  return { editor, timeline, media, frame };
+}
+
+// The gain node every piece of the mix ends in, connected to the speakers.
+function masterOf(context) {
+  const [piece] = started(context);
+  return piece.outputs[0].outputs[0];
+}
+
+test('l’horloge du mix fait avancer la tête de lecture et l’image la suit ; la pause coupe le mix', async () => {
+  const { montage, editor, media } = await editorWith();
+  play(editor);
+  await flush();
+  const [context] = contexts;
+  assert.equal(started(context).length, 2);
+  // The media element never moves on its own here: only the mix clock does.
+  context.currentTime = 2;
+  runFrames();
+  await flush();
+  assert.ok(montage.playhead > 1.5 && montage.playhead <= 2, `la tête suit le mix (${montage.playhead})`);
+  assert.ok(Math.abs(media.currentTime - montage.playhead) < 0.06, 'l’image est ramenée sur l’horloge du mix');
+
+  play(editor);
+  await flush();
+  assert.equal(started(context).length, 0, 'la pause arrête toutes les pistes du mix');
+  editor.destroy();
+});
+
+test('le volume général du mix est celui de l’aperçu du serveur', async () => {
+  const { editor } = await editorWith();
+  play(editor);
+  await flush();
+  const master = masterOf(contexts[0]);
+  assert.equal(master.outputs[0], contexts[0].destination);
+  assert.equal(master.gain.value, previewVolume(state.activeGuildId));
+  editor.destroy();
+});
+
+test('un montage trop long pour l’aperçu mixé le dit une fois, en erreur', async () => {
+  resetWorld();
+  const montage = createMontage();
+  const placements = placeFileLanes(montage, [{ name: 'a.flac' }, { name: 'b.flac' }]);
+  // Two twelve-minute tracks decode to more than the mix budget.
+  placements.forEach((placement, index) => {
+    const source = addSource(montage, {
+      itemId: `upload:${index}`,
+      title: `piste ${index}`,
+      kind: 'audio',
+      durationSec: 720,
+      mediaUrl: [SOURCE_URL, OTHER_URL][index],
+    });
+    addClip(montage, { sourceId: source.id, track: placement.track, layer: placement.layer, start: 0 });
+  });
+  const { editor } = await editorOver(montage, { src: SOURCE_URL });
+  const toasts = dom.toasts();
+  assert.equal(toasts.length, 1);
+  assert.equal(toasts[0].error, true);
+  assert.match(toasts[0].message, /aperçu mixé/);
+  assert.deepEqual(fetched, [], 'rien n’est décodé');
+  editor.destroy();
+});
+
+test('sans Web Audio, régler le volume d’une piste ne casse rien', async () => {
+  resetWorld();
+  const montage = createMontage();
+  const placements = placeFileLanes(montage, [{ name: 'a.flac' }, { name: 'b.flac' }]);
+  placements.forEach((placement, index) => {
+    addClip(montage, {
+      sourceId: sound(montage, `upload:${index}`, [SOURCE_URL, OTHER_URL][index]).id,
+      track: placement.track,
+      layer: placement.layer,
+      start: 0,
+    });
+  });
+  window.AudioContext = undefined;
+  const { editor, timeline } = await editorOver(montage, { src: SOURCE_URL });
+  const slider = timeline.element.querySelectorAll('.montage-lane-label.is-audio')[1].querySelector('.montage-lane-volume');
+  slider.value = '50';
+  slider.dispatch('input');
+  assert.equal(montage.tracks.find((track) => track.kind === 'audio' && track.layer === 1).volume, 0.5);
+  assert.deepEqual(fetched, []);
+  editor.destroy();
+});
+
+test('le média du board est décodé depuis ses octets déjà lus, les autres depuis leur adresse', async () => {
+  resetWorld();
+  const montage = createMontage();
+  const placements = placeFileLanes(montage, [{ name: 'a.flac' }, { name: 'b.flac' }]);
+  const board = addSource(montage, { itemId: 'item-1', title: 'Board', kind: 'audio', durationSec: 6, mediaUrl: SOURCE_URL });
+  const other = sound(montage, 'upload:9', OTHER_URL);
+  addClip(montage, { sourceId: board.id, track: 'audio', layer: placements[0].layer, start: 0 });
+  addClip(montage, { sourceId: other.id, track: 'audio', layer: placements[1].layer, start: 0 });
+  globalThis.fetch = async (url) => {
+    fetched.push(String(url));
+    return { ok: true, arrayBuffer: async () => new ArrayBuffer(16) };
+  };
+  const blob = new Blob([new Uint8Array(8)], { type: 'audio/flac' });
+  const { editor } = await editorOver(montage, { src: SOURCE_URL, blob, boardItemId: 'item-1' });
+  assert.deepEqual(fetched, [OTHER_URL], 'seule l’autre source passe par le réseau');
+  assert.deepEqual(decodedInputs.map((bytes) => bytes.byteLength).sort(), [16, 8].sort());
+  editor.destroy();
+});
+
+test('sans ses octets, le média du board est décodé depuis son adresse', async () => {
+  resetWorld();
+  const montage = createMontage();
+  const placements = placeFileLanes(montage, [{ name: 'a.flac' }, { name: 'b.flac' }]);
+  const board = addSource(montage, { itemId: 'item-1', title: 'Board', kind: 'audio', durationSec: 6, mediaUrl: SOURCE_URL });
+  const other = sound(montage, 'upload:9', OTHER_URL);
+  addClip(montage, { sourceId: board.id, track: 'audio', layer: placements[0].layer, start: 0 });
+  addClip(montage, { sourceId: other.id, track: 'audio', layer: placements[1].layer, start: 0 });
+  const { editor } = await editorOver(montage, { src: SOURCE_URL, blob: null, boardItemId: 'item-1' });
+  assert.deepEqual([...fetched].sort(), [OTHER_URL, SOURCE_URL].sort());
+  assert.equal(decodedInputs.length, 2);
+  editor.destroy();
+});
+
+test('une source que le serveur refuse n’est jamais donnée au décodeur', async () => {
+  resetWorld();
+  globalThis.fetch = async (url) => {
+    fetched.push(String(url));
+    // An error page: three bytes that are not a sound.
+    return url === OTHER_URL
+      ? { ok: false, status: 404, arrayBuffer: async () => new ArrayBuffer(3) }
+      : { ok: true, arrayBuffer: async () => new ArrayBuffer(8) };
+  };
+  const montage = createMontage();
+  const placements = placeFileLanes(montage, [{ name: 'a.flac' }, { name: 'b.flac' }]);
+  const clips = placements.map((placement, index) =>
+    addClip(montage, {
+      sourceId: sound(montage, `upload:${index}`, [SOURCE_URL, OTHER_URL][index]).id,
+      track: placement.track,
+      layer: placement.layer,
+      start: 0,
+    }),
+  );
+  const { editor, timeline } = await editorOver(montage, { src: SOURCE_URL });
+  assert.deepEqual(decodedInputs.map((bytes) => bytes.byteLength), [8]);
+  const wave = (clip) => timeline.element.querySelector(`[data-clip-id="${clip.id}"]`).querySelector('.montage-clip-wave');
+  assert.ok(wave(clips[0]), 'la source lisible a sa forme d’onde');
+  assert.equal(wave(clips[1]), null, 'la source refusée n’en a pas');
+  editor.destroy();
+});
+
+test('un son sous une vidéo fait jouer le mix des deux', async () => {
+  resetWorld();
+  const montage = createMontage();
+  const picture = addClip(montage, { sourceId: video(montage, 'item-v').id, track: 'video' });
+  const voice = addClip(montage, { sourceId: sound(montage, 'upload:1', SOURCE_URL).id, track: 'audio', start: 0 });
+  const { editor } = await editorOver(montage, { kind: 'video', src: VIDEO_URL });
+  assert.deepEqual([...fetched].sort(), [SOURCE_URL, VIDEO_URL].sort());
+  play(editor);
+  await flush();
+  assert.deepEqual(
+    started(contexts[0]).map((node) => node.clipId).sort(),
+    [picture.id, voice.id].sort(),
+    'le son de la vidéo et celui de la piste jouent ensemble',
+  );
+  editor.destroy();
+});
+
+test('une vidéo seule sur une piste n’est ni décodée ni mixée', async () => {
+  resetWorld();
+  const montage = createMontage();
+  addClip(montage, { sourceId: video(montage, 'item-v').id, track: 'video' });
+  const { editor, media } = await editorOver(montage, { kind: 'video', src: VIDEO_URL });
+  assert.deepEqual(fetched, []);
+  assert.equal(contexts.length, 0, 'aucun contexte audio n’est ouvert');
+  play(editor);
+  await flush();
+  assert.ok(media.volume > 0, 'le son vient de l’élément média');
+  editor.destroy();
+});
+
+test('une piste son qui porte aussi une vidéo n’est pas décodée pour sa forme d’onde', async () => {
+  resetWorld();
+  const montage = createMontage();
+  addClip(montage, { sourceId: sound(montage, 'upload:1', SOURCE_URL).id, track: 'audio', start: 0 });
+  addClip(montage, { sourceId: video(montage, 'item-v').id, track: 'audio', start: 6 });
+  const { editor } = await editorOver(montage, { src: SOURCE_URL });
+  assert.deepEqual(fetched, [], 'seul un montage de sons est décodé sans mix');
+  editor.destroy();
+});
+
+test('un mix prêt après le début de la lecture prend le son dès qu’il est décodé', async () => {
+  resetWorld();
+  let release = null;
+  decodeHold = new Promise((resolve) => {
+    release = resolve;
+  });
+  const montage = createMontage();
+  const placements = placeFileLanes(montage, [{ name: 'a.flac' }, { name: 'b.flac' }]);
+  const clips = placements.map((placement, index) =>
+    addClip(montage, {
+      sourceId: sound(montage, `upload:${index}`, [SOURCE_URL, OTHER_URL][index]).id,
+      track: placement.track,
+      layer: placement.layer,
+      start: 0,
+    }),
+  );
+  const { editor, media } = await editorOver(montage, { src: SOURCE_URL });
+  play(editor);
+  await flush();
+  assert.equal(started(contexts[0]).length, 0, 'le mix n’est pas encore prêt');
+  assert.ok(media.volume > 0, 'en attendant, l’élément média joue le son');
+  release();
+  await flush();
+  assert.deepEqual(started(contexts[0]).map((node) => node.clipId).sort(), clips.map((clip) => clip.id).sort());
+  assert.equal(media.volume, 0, 'le mix a pris le son');
+  editor.destroy();
+});
+
+test('un éditeur ouvert sans média du board en crée un à partir de son genre', async () => {
+  const cases = [
+    { kind: 'audio', boardItemId: null, title: '', itemId: 'edit:audio', name: 'Son' },
+    { kind: 'video', boardItemId: null, title: '', itemId: 'edit:video', name: 'Vidéo' },
+    { kind: 'audio', boardItemId: 'item-7', title: 'Concert', itemId: 'item-7', name: 'Concert' },
+  ];
+  for (const entry of cases) {
+    resetWorld();
+    const src = entry.kind === 'video' ? VIDEO_URL : SOURCE_URL;
+    dom.setMediaMetadata(src, { durationSec: 6, videoWidth: entry.kind === 'video' ? 640 : 0, videoHeight: 360 });
+    let timeline = null;
+    const editor = await createAvEditor({
+      src,
+      blob: null,
+      kind: entry.kind,
+      durationHint: 6,
+      title: entry.title,
+      boardItemId: entry.boardItemId,
+      frame: dom.createFrame(),
+      onChange: () => {},
+      createTimeline: (options) => {
+        timeline = createMontageTimeline(options);
+        return timeline;
+      },
+    });
+    const [source] = timeline.model.sources;
+    assert.equal(source.itemId, entry.itemId, `${entry.kind} : la source porte ${entry.itemId}`);
+    assert.equal(source.title, entry.name);
+    assert.equal(source.mediaUrl, src);
+    assert.equal(timeline.model.clips.length, 1);
+    editor.destroy();
+  }
+});
+
+test('la scène dit si la timeline est vide ou seulement sans clip sous la tête', async () => {
+  resetWorld();
+  const empty = createMontage();
+  const first = await editorOver(empty, { src: SOURCE_URL });
+  const note = () => dom.nodesByClass('av-empty').at(-1);
+  assert.equal(note().hidden, false);
+  assert.match(note().textContent, /La timeline est vide : ajoute un média/);
+  assert.equal(first.editor.problem(), 'La timeline est vide.');
+  first.editor.destroy();
+
+  resetWorld();
+  const gap = createMontage();
+  addClip(gap, { sourceId: sound(gap, 'upload:1', SOURCE_URL).id, track: 'audio', start: 2 });
+  const second = await editorOver(gap, { src: SOURCE_URL });
+  assert.equal(note().hidden, false);
+  assert.equal(note().textContent, 'Aucun clip sous la tête de lecture.');
+  assert.equal(second.editor.problem(), null, 'un clip suffit pour enregistrer');
+  second.editor.destroy();
+});
+
+test('un son muet ou une sortie GIF coupe le son de l’élément média', async () => {
+  resetWorld();
+  const montage = createMontage();
+  addClip(montage, { sourceId: video(montage, 'item-v').id, track: 'video' });
+  const { editor, media, frame } = await editorOver(montage, { kind: 'video', src: VIDEO_URL });
+  const toggleRun = async () => {
+    play(editor);
+    await flush();
+    const volume = media.volume;
+    play(editor);
+    await flush();
+    return volume;
+  };
+  assert.ok((await toggleRun()) > 0, 'sans réglage, le son passe');
+
+  const soundTool = frame.rail.querySelectorAll('button').find((node) => node.textContent === 'Son');
+  soundTool.click();
+  const muteSwitch = () =>
+    frame.panel.querySelectorAll('label').find((node) => node.textContent === 'Retirer le son').querySelector('input');
+  muteSwitch().checked = true;
+  muteSwitch().dispatch('change');
+  assert.equal(await toggleRun(), 0, 'le son retiré ne s’entend pas');
+
+  muteSwitch().checked = false;
+  muteSwitch().dispatch('change');
+  assert.ok((await toggleRun()) > 0);
+  const format = frame.extra.querySelector('select');
+  format.value = 'gif';
+  format.dispatch('change');
+  assert.equal(await toggleRun(), 0, 'un GIF n’a pas de son');
+  editor.destroy();
+});
+
+// --- openMontageFromFiles (editor/index.js) -----------------------------------
+
+const { openMediaEditor, openMontageFromFiles } = await import('../../web/app/views/editor/index.js');
+
+// Local files: each object URL gets the file's metadata, and the upload queue
+// never hears back, so the files stay pending.
+let objectUrls = 0;
+function localFiles(names) {
+  URL.createObjectURL = (file) => {
+    objectUrls += 1;
+    const url = `blob:file-${objectUrls}`;
+    dom.setMediaMetadata(url, { durationSec: 6, videoWidth: 0 });
+    return url;
+  };
+  URL.revokeObjectURL = () => {};
+  window.__TAURI_INTERNALS__.invoke = (command) =>
+    command.startsWith('media_upload') ? new Promise(() => {}) : Promise.resolve({ ok: true });
+  return names.map((name) => ({ name, type: '', size: 6, slice: () => new Blob([]) }));
+}
+
+function openedEditor() {
+  return dom.document.getElementById('dialog-root').querySelector('.editor');
+}
+
+test('openMontageFromFiles ouvre un montage à pistes nommées et attend les envois', async () => {
+  resetWorld();
+  state.info = { permissions: { addMedia: true } };
+  const files = localFiles(['micro.flac', 'notes.txt', 'discord.flac', 'jeu.flac']);
+  await openMontageFromFiles(files, { labels: ['Micro', 'Notes', 'Discord', 'Jeu'] });
+  await flush();
+  const editor = openedEditor();
+  assert.ok(editor, 'l’éditeur est ouvert');
+  assert.deepEqual(
+    editor.querySelectorAll('.montage-lane-label.is-audio').map((node) => node.querySelector('.montage-track-label').textContent),
+    ['Micro', 'Discord', 'Jeu'],
+    'le fichier inutilisable est écarté, les autres gardent leur nom',
+  );
+  assert.equal(editor.querySelectorAll('.montage-clip').length, 0, 'aucun média du board n’est posé');
+  assert.equal(editor.querySelector('.editor-status').textContent, 'Envoi de 3 pistes en cours…');
+  const note = editor.querySelector('.av-empty');
+  assert.equal(note.hidden, false);
+  assert.equal(note.textContent, 'Envoi de 3 pistes en cours…', 'l’aperçu dit que les pistes arrivent, pas que la timeline est vide');
+  const save = editor
+    .querySelector('.editor-actions')
+    .querySelectorAll('button')
+    .find((node) => node.textContent.includes('Enregistrer'));
+  assert.ok(save, 'le bouton d’enregistrement existe');
+  assert.equal(save.disabled, true, 'enregistrer attend la fin des envois');
+});
+
+test('openMontageFromFiles refuse sans fichier utilisable ou sans droit d’ajout', async () => {
+  resetWorld();
+  state.info = { permissions: { addMedia: true } };
+  await openMontageFromFiles(localFiles(['notes.txt']));
+  assert.equal(openedEditor(), null);
+  assert.deepEqual(dom.toasts(), [{ message: 'Choisis des fichiers vidéo ou audio.', error: true }]);
+
+  resetWorld();
+  state.info = { permissions: { addMedia: false } };
+  await openMontageFromFiles(localFiles(['micro.flac']));
+  assert.equal(openedEditor(), null);
+  assert.equal(dom.toasts().length, 1);
+  assert.equal(dom.toasts()[0].error, true);
+  assert.match(dom.toasts()[0].message, /rôle/, 'le refus dit que c’est une question de rôle');
+});
+
+// --- from the files to the board -------------------------------------------------
+
+// Local files whose uploads the stand-in server accepts, one temporary source
+// per file. `meta` overrides a file's metadata by name; `holdFirst` keeps the
+// first object URL (the stage file) loading until it settles. The server
+// records every compose request; `compose(body)` gives its answer.
+function filesWithServer(names, { meta = {}, holdFirst = null, compose = null } = {}) {
+  const server = { composes: [], revoked: [], urlNames: new Map() };
+  let urls = 0;
+  URL.createObjectURL = (file) => {
+    urls += 1;
+    const url = `blob:local-${urls}`;
+    const isVideo = /\.mp4$/.test(file.name);
+    dom.setMediaMetadata(url, {
+      durationSec: 6,
+      videoWidth: isVideo ? 640 : 0,
+      videoHeight: isVideo ? 360 : 0,
+      ...(urls === 1 && holdFirst ? { hold: holdFirst } : {}),
+      ...(meta[file.name] || {}),
+    });
+    server.urlNames.set(url, file.name);
+    return url;
+  };
+  URL.revokeObjectURL = (url) => {
+    server.revoked.push(url);
+  };
+  let uploads = 0;
+  window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+    if (command === 'media_upload_start') {
+      uploads += 1;
+      return { uploadId: `upload-${uploads}` };
+    }
+    if (command === 'media_upload_chunk') {
+      return null;
+    }
+    if (command === 'media_upload_finish') {
+      return { ok: true, status: 201, body: { sourceId: `src-${args.payload.uploadId}` } };
+    }
+    if (command === 'guild_api' && args.payload.path === '/overlay/media-board/compose') {
+      server.composes.push(args.payload.body);
+      return compose ? compose(args.payload.body) : { ok: true, status: 202, body: { ingestionId: 'ingestion-1' } };
+    }
+    return { ok: true, status: 200, body: {} };
+  };
+  const files = names.map((name) => ({ name, type: '', size: 6, slice: () => new Blob([new Uint8Array(6)]) }));
+  return { files, server };
+}
+
+function saveButton(editor) {
+  return editor
+    .querySelector('.editor-actions')
+    .querySelectorAll('button')
+    .find((node) => node.textContent.includes('Enregistrer')) || null;
+}
+
+const barTitle = (editor) => editor.querySelector('.inline-text.is-title').textContent;
+
+// Types `value` in the title field of the bar and leaves it.
+async function renameIn(editor, value) {
+  editor.querySelector('.inline-edit.is-title').click();
+  const input = editor.querySelector('.inline-input.is-title');
+  input.value = value;
+  input.dispatch('input');
+  input.dispatch('blur');
+  await flush();
+}
+
+test('les pistes envoyées, le montage part sur le board sous son titre et l’éditeur se ferme', async () => {
+  resetWorld();
+  state.info = { permissions: { addMedia: true } };
+  let answer = null;
+  const { files, server } = filesWithServer(['micro.flac', 'discord.flac'], {
+    compose: () =>
+      new Promise((resolve) => {
+        answer = resolve;
+      }),
+  });
+  await openMontageFromFiles(files, { labels: ['Micro', 'Discord'], title: 'Live du soir' });
+  await flush();
+  const editor = openedEditor();
+  assert.equal(editor.querySelectorAll('.montage-clip').length, 2, 'chaque fichier envoyé devient un clip');
+  assert.equal(editor.querySelector('.editor-status').textContent, '', 'plus rien n’attend');
+  const save = saveButton(editor);
+  assert.equal(save.disabled, false);
+  assert.ok(save.classList.contains('is-primary'), 'c’est l’action principale');
+  assert.ok(save.getAttribute('title'), 'le bouton explique ce qu’il fait');
+
+  save.click();
+  await flush();
+  assert.equal(server.composes.length, 1);
+  const [body] = server.composes;
+  assert.equal(body.title, 'Live du soir');
+  assert.equal(body.sources.length, 2);
+  assert.equal(body.recipe.normalize, true, 'plusieurs pistes mixées : le serveur égalise le volume');
+  // While the server answers, nothing can be sent twice.
+  assert.equal(editor.querySelector('.editor-actions').querySelectorAll('button').length, 0);
+  assert.equal(editor.querySelector('.editor-status').textContent, 'Envoi du montage…');
+
+  answer({ ok: true, status: 202, body: { ingestionId: 'ingestion-1' } });
+  await flush();
+  assert.equal(openedEditor(), null, 'l’éditeur se ferme une fois le montage accepté');
+  assert.deepEqual(dom.toasts().filter((toast) => toast.error), []);
+});
+
+test('un montage refusé par le serveur le dit et l’éditeur reste ouvert pour réessayer', async () => {
+  resetWorld();
+  state.info = { permissions: { addMedia: true } };
+  const { files, server } = filesWithServer(['micro.flac', 'discord.flac'], {
+    compose: () => ({ ok: false, status: 422, body: { error: 'invalid_recipe', message: 'Recette refusée.' } }),
+  });
+  await openMontageFromFiles(files, { title: 'Live' });
+  await flush();
+  const editor = openedEditor();
+  saveButton(editor).click();
+  await flush();
+  assert.equal(server.composes.length, 1);
+  assert.equal(openedEditor(), editor, 'l’éditeur reste ouvert');
+  const errors = dom.toasts().filter((toast) => toast.error);
+  assert.equal(errors.length, 1);
+  assert.ok(errors[0].message, 'le refus est expliqué');
+  assert.equal(saveButton(editor).disabled, false, 'le bouton revient pour réessayer');
+});
+
+test('le titre vient du premier fichier, sans son extension, ou du titre donné', async () => {
+  resetWorld();
+  state.info = { permissions: { addMedia: true } };
+  const first = filesWithServer(['session.micro.flac', 'discord.flac']);
+  await openMontageFromFiles(first.files);
+  assert.equal(barTitle(openedEditor()), 'session.micro');
+  assert.equal(
+    openedEditor().querySelectorAll('.montage-track-label').length,
+    0,
+    'sans libellés, aucune piste n’est nommée',
+  );
+
+  resetWorld();
+  const second = filesWithServer(['micro.flac', 'discord.flac']);
+  await openMontageFromFiles(second.files, { labels: ['Micro'], title: '  Live du soir  ' });
+  assert.equal(barTitle(openedEditor()), 'Live du soir');
+  assert.deepEqual(
+    openedEditor()
+      .querySelectorAll('.montage-track-label')
+      .map((node) => node.textContent),
+    ['Micro'],
+    'une piste sans libellé reste sans nom',
+  );
+});
+
+test('renommer le montage change le titre envoyé ; un titre effacé revient au titre de départ', async () => {
+  resetWorld();
+  state.info = { permissions: { addMedia: true } };
+  const { files, server } = filesWithServer(['micro.flac', 'discord.flac']);
+  await openMontageFromFiles(files);
+  await flush();
+  const editor = openedEditor();
+  await renameIn(editor, 'Mon live');
+  assert.equal(barTitle(editor), 'Mon live');
+  await renameIn(editor, '');
+  assert.equal(barTitle(editor), 'micro', 'le titre effacé reprend celui du fichier');
+  saveButton(editor).click();
+  await flush();
+  assert.equal(server.composes[0].title, 'micro');
+
+  resetWorld();
+  const again = filesWithServer(['micro.flac', 'discord.flac']);
+  await openMontageFromFiles(again.files);
+  await flush();
+  const other = openedEditor();
+  await renameIn(other, 'Mon live');
+  saveButton(other).click();
+  await flush();
+  assert.equal(again.server.composes[0].title, 'Mon live', 'le titre renommé est celui envoyé');
+});
+
+test('la scène part sur la première vidéo, sinon sur le premier son', async () => {
+  resetWorld();
+  state.info = { permissions: { addMedia: true } };
+  const { files, server } = filesWithServer(['micro.flac', 'camera.mp4']);
+  await openMontageFromFiles(files);
+  const stage = dom.findCreated((node) => node.tagName === 'VIDEO' || node.tagName === 'AUDIO');
+  assert.equal(stage.tagName, 'VIDEO');
+  assert.equal(server.urlNames.get(stage.src), 'camera.mp4');
+});
+
+test('une seule piste en cours d’envoi est annoncée au singulier', async () => {
+  resetWorld();
+  state.info = { permissions: { addMedia: true } };
+  const files = localFiles(['micro.flac']);
+  await openMontageFromFiles(files);
+  await flush();
+  assert.equal(openedEditor().querySelector('.editor-status').textContent, 'Envoi d’une piste en cours…');
+});
+
+test('un premier fichier illisible affiche une erreur au lieu de l’éditeur', async () => {
+  resetWorld();
+  state.info = { permissions: { addMedia: true } };
+  const { files, server } = filesWithServer(['micro.flac', 'discord.flac'], { meta: { 'micro.flac': { error: true } } });
+  await openMontageFromFiles(files);
+  const editor = openedEditor();
+  const stage = editor.querySelector('.editor-stage');
+  assert.equal(stage.querySelector('h2').textContent, 'Média illisible');
+  assert.match(stage.querySelector('p').textContent, /ne peut pas être lu/);
+  assert.equal(saveButton(editor), null);
+  assert.ok(server.revoked.includes([...server.urlNames.keys()][0]), 'l’adresse locale du fichier est libérée');
+});
+
+test('fermer l’éditeur le détruit et libère l’adresse locale du fichier de la scène', async () => {
+  resetWorld();
+  state.info = { permissions: { addMedia: true } };
+  const { files, server } = filesWithServer(['micro.flac', 'discord.flac']);
+  await openMontageFromFiles(files);
+  await flush();
+  const editor = openedEditor();
+  const stageUrl = [...server.urlNames.keys()][0];
+  assert.equal(server.revoked.includes(stageUrl), false);
+  editor.querySelectorAll('button').find((node) => node.getAttribute('aria-label') === 'Fermer l’éditeur').click();
+  // The montage counts as unsaved work: the editor asks first.
+  const confirm = editor.querySelectorAll('button').find((node) => node.textContent === 'Abandonner');
+  assert.ok(confirm, 'le montage en cours est une modification : l’éditeur demande');
+  confirm.click();
+  await flush();
+  assert.equal(openedEditor(), null);
+  assert.ok(server.revoked.includes(stageUrl), 'l’adresse de la scène est libérée');
+  assert.equal(contexts.at(-1).state, 'closed', 'le mix est fermé');
+});
+
+test('un éditeur fermé pendant le chargement est détruit dès qu’il est prêt', async () => {
+  resetWorld();
+  state.info = { permissions: { addMedia: true } };
+  let release = null;
+  const holdFirst = new Promise((resolve) => {
+    release = resolve;
+  });
+  const { files, server } = filesWithServer(['micro.flac', 'discord.flac'], { holdFirst });
+  const opening = openMontageFromFiles(files);
+  await flush();
+  const editor = openedEditor();
+  assert.ok(editor, 'le cadre est ouvert pendant le chargement');
+  editor.querySelectorAll('button').find((node) => node.getAttribute('aria-label') === 'Fermer l’éditeur').click();
+  assert.equal(openedEditor(), null);
+  release();
+  await opening;
+  await flush();
+  const stageUrl = [...server.urlNames.keys()][0];
+  assert.ok(server.revoked.includes(stageUrl), 'l’éditeur construit trop tard est détruit');
+  assert.equal(saveButton(editor), null, 'aucun bouton n’est remis dans un cadre fermé');
+});
+
+test('un montage fait dans l’éditeur d’un média du board part comme copie, sous le titre de la copie', async () => {
+  resetWorld();
+  state.info = { permissions: { addMedia: true } };
+  const { server } = filesWithServer([]);
+  globalThis.fetch = async (url) => {
+    fetched.push(String(url));
+    return {
+      ok: true,
+      blob: async () => Object.assign(new Blob([new Uint8Array(8)], { type: 'audio/flac' }), { name: 'concert.flac' }),
+      arrayBuffer: async () => new ArrayBuffer(8),
+    };
+  };
+  const item = {
+    id: 'item-1',
+    title: 'Concert',
+    mediaUrl: 'https://overlay.test/concert.flac',
+    media: { kind: 'audio', durationSec: 6, mime: 'audio/flac' },
+    canEdit: false,
+  };
+  await openMediaEditor(item, 'Concert');
+  await flush();
+  const editor = openedEditor();
+  // Two clips make a montage: the copy goes through the compose job. 40 px
+  // lands inside the 6 s clip at any zoom (8 to 320 px per second).
+  editor.querySelector('.montage-ruler').dispatch('pointerdown', { button: 0, clientX: 40, clientY: 10, pointerId: 1 });
+  window.dispatch('pointerup', { clientX: 40, clientY: 10, pointerId: 1 });
+  await flush();
+  editor.querySelectorAll('button').find((node) => node.textContent === 'Couper').click();
+  await flush();
+  assert.equal(editor.querySelectorAll('.montage-clip').length, 2, 'le clip est coupé en deux');
+  const copy = editor
+    .querySelector('.editor-actions')
+    .querySelectorAll('button')
+    .find((node) => node.textContent === 'Enregistrer une copie');
+  assert.equal(copy.disabled, false);
+  copy.click();
+  await flush();
+  assert.equal(server.composes.length, 1);
+  assert.equal(server.composes[0].title, editedTitle('Concert'));
+  assert.equal(server.composes[0].recipe.clips.length, 2);
+  assert.equal(openedEditor(), null);
+});

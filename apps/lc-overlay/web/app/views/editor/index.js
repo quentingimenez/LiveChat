@@ -1,5 +1,6 @@
 // Media editor entry points: edit a media of the board (image, audio or
-// video), or retouch a local picture before it is sent.
+// video), retouch a local picture before it is sent, or mix local files (the
+// tracks of a recording) into a new media.
 //
 // An edited picture is rendered here and sent like any file. An edited audio
 // or video is described by a recipe the server applies. Either way the result
@@ -15,6 +16,7 @@ import { currentDeviceSettings, guildLayout, loadDeviceSettings, selectedDisplay
 import { createAvEditor } from './av.js';
 import { openEditorFrame } from './frame.js';
 import { createImageEditor } from './image.js';
+import { montageFileKind } from './montage-model.js';
 
 // The editor works on the media's bytes: a canvas or an audio decoder cannot
 // read a remote URL directly.
@@ -185,6 +187,34 @@ async function editImage({ frame, item, title, blob, guildId }) {
   }
 }
 
+// Sends the montage the editor holds as a compose job. The editor only closes
+// once the server accepted it: a refused recipe stays fixable and its
+// temporary sources stay alive.
+async function submitMontage({ editor, frame, guildId, title, refresh }) {
+  const payload = editor.montagePayload({ title });
+  if (!payload) {
+    notify('Le montage contient un clip vide ou invalide.', true);
+    return;
+  }
+  frame.setActions([]);
+  frame.setStatus('Envoi du montage…');
+  const result = await submitCompose({
+    guildId,
+    title: payload.title,
+    sources: payload.sources,
+    recipe: payload.recipe,
+    mediaKind: payload.mediaKind,
+  });
+  if (!result.ok) {
+    notify(result.message, true);
+    refresh();
+    return;
+  }
+  // The queued compose job owns exactly the sources the payload sent.
+  editor.keepSources(payload.sources);
+  frame.close();
+}
+
 async function editAudioVideo({ frame, item, title, blob, guildId }) {
   const kind = item.media.kind;
   const objectUrl = blob ? URL.createObjectURL(blob) : null;
@@ -250,30 +280,7 @@ async function editAudioVideo({ frame, item, title, blob, guildId }) {
         notify('Un montage est exporté comme une nouvelle copie.', true);
         return;
       }
-      const payload = editor.montagePayload({ title: editedTitle(title) });
-      if (!payload) {
-        notify('Le montage contient un clip vide ou invalide.', true);
-        return;
-      }
-      // The editor only closes once the server accepted the montage: a refused
-      // recipe stays fixable and its temporary sources stay alive.
-      frame.setActions([]);
-      frame.setStatus('Envoi du montage…');
-      const result = await submitCompose({
-        guildId,
-        title: payload.title,
-        sources: payload.sources,
-        recipe: payload.recipe,
-        mediaKind: payload.mediaKind,
-      });
-      if (!result.ok) {
-        notify(result.message, true);
-        refresh();
-        return;
-      }
-      // The queued compose job owns exactly the sources the payload sent.
-      editor.keepSources(payload.sources);
-      frame.close();
+      await submitMontage({ editor, frame, guildId, title: editedTitle(title), refresh });
       return;
     }
     const recipe = editor.recipe();
@@ -394,6 +401,87 @@ export async function openMediaEditor(item, title) {
   // Without the bytes, the media still plays from its URL: only the waveform
   // and volumes above 100 % are missing from the preview.
   await editAudioVideo({ frame, item, title, blob, guildId });
+}
+
+// Opens the editor on local files, without any board media: each file gets
+// its own lane at 0 s (the tracks of one recording, for instance), named after
+// `labels[index]` ("Micro", "Discord"…). The files are uploaded as temporary
+// montage sources; saving sends the montage to the server, which mixes the
+// lanes, levels the loudness and adds the result to the board. A file the
+// montage cannot use is left out, the others keep their own label.
+export async function openMontageFromFiles(files, { labels = [], title = '' } = {}) {
+  const entries = Array.from(files || [], (file, index) => ({ file, label: String(labels[index] ?? '') })).filter(
+    (entry) => entry.file && montageFileKind(entry.file.name),
+  );
+  const list = entries.map((entry) => entry.file);
+  if (list.length === 0) {
+    notify('Choisis des fichiers vidéo ou audio.', true);
+    return;
+  }
+  if (!can('addMedia')) {
+    notify('Ton rôle ne permet pas d’ajouter un média au board.', true);
+    return;
+  }
+  const guildId = state.activeGuildId;
+  const fallback = String(title || '').trim() || list[0].name.replace(/\.[^.]+$/, '');
+  let montageTitle = fallback;
+  const frame = openEditorFrame({
+    title: fallback,
+    titleValue: fallback,
+    rename: (next) => {
+      montageTitle = String(next ?? '').trim() || fallback;
+      return montageTitle;
+    },
+  });
+  // The stage starts on one of the files, the first video or else the first
+  // sound; the clips take over once the files are uploaded.
+  const first = list.find((file) => montageFileKind(file.name) === 'video') || list[0];
+  const objectUrl = URL.createObjectURL(first);
+  let editor = null;
+
+  function refresh() {
+    if (!editor) {
+      return;
+    }
+    const problem = editor.problem();
+    frame.setStatus(problem || '');
+    frame.setActions([
+      {
+        label: 'Enregistrer sur le board',
+        title: 'Mixe les pistes, égalise le volume et ajoute le résultat au board',
+        primary: true,
+        disabled: Boolean(problem),
+        onClick: () => submitMontage({ editor, frame, guildId, title: montageTitle, refresh }),
+      },
+    ]);
+  }
+
+  try {
+    editor = await createAvEditor({
+      src: objectUrl,
+      blob: null,
+      kind: montageFileKind(first.name),
+      title: fallback,
+      frame,
+      onChange: refresh,
+      initialFiles: entries,
+    });
+  } catch {
+    URL.revokeObjectURL(objectUrl);
+    frame.showError('Ce fichier ne peut pas être lu dans l’éditeur.');
+    return;
+  }
+  const destroy = editor.destroy;
+  editor.destroy = () => {
+    destroy();
+    URL.revokeObjectURL(objectUrl);
+  };
+  if (frame.isClosed()) {
+    editor.destroy();
+    return;
+  }
+  frame.setEditor(editor);
+  refresh();
 }
 
 // Retouches a local picture before it is sent. `onDone(file)` receives the

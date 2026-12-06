@@ -19,6 +19,12 @@ export const MIN_PROJECT_SEC = 0.05;
 export const MAX_PROJECT_SEC = 3600;
 export const MAX_SOURCES = 50;
 export const MAX_CLIPS = 50;
+// Largest linear gain of a clip the compose server accepts (`MAX_VOLUME` in
+// `crates/lc-media/src/compose.rs`). A lane's volume is bounded the same way,
+// and the product clip × lane sent in the recipe is clamped to it.
+export const MAX_VOLUME = 3;
+// A lane name longer than this is cut: the label column is narrow.
+const MAX_LANE_LABEL = 24;
 // Two edges closer than this are the same instant: a clip butted against
 // another one is adjacent, not overlapping.
 const EPSILON_SEC = 0.001;
@@ -137,6 +143,28 @@ function clipRate(clip) {
   return editSpeed(clip) * clipOwnSpeed(clip);
 }
 
+// Source seconds played per timeline second, for the mixed preview.
+export function clipPlaybackRate(clip) {
+  return clipRate(clip);
+}
+
+// Speed the clip adds on top of its edit: rendered seconds per timeline second.
+export function clipSpeed(clip) {
+  return clipOwnSpeed(clip);
+}
+
+// Second of the file the clip's edit renders that `sourceSecond` lands on,
+// reading forward: the kept source before it, at the edit's speed.
+export function clipRenderedTime(clip, sourceSecond) {
+  return keptLength(clip, 0, Math.max(0, Number(sourceSecond) || 0)) / editSpeed(clip);
+}
+
+// The passages of the source the clip plays, in order: its [in, out] range
+// minus what its own edit removed. Each one is [start, end] in source seconds.
+export function clipSourceRanges(clip) {
+  return keptAhead(clip, clip.in, clip.out);
+}
+
 // Kept ranges at or after `from`, clipped to start there and to end at
 // `limit` when it is given.
 function keptAhead(clip, from, limit = Number.POSITIVE_INFINITY) {
@@ -207,14 +235,21 @@ function advanceSource(clip, from, amount) {
   return from;
 }
 
+// A lane: its family and layer, what it shows and sounds (`muted`, `hidden`,
+// `solo`, `volume`) and an optional name shown in the timeline ("Micro").
+function newTrack(kind, layer, label = '') {
+  return { kind, layer, muted: false, hidden: false, solo: false, volume: 1, label: laneLabel(label) };
+}
+
+function laneLabel(value) {
+  return String(value ?? '').trim().slice(0, MAX_LANE_LABEL);
+}
+
 export function createMontage() {
   return {
     sources: [],
     clips: [],
-    tracks: [
-      { kind: 'video', layer: 0, muted: false, hidden: false },
-      { kind: 'audio', layer: 0, muted: false, hidden: false },
-    ],
+    tracks: [newTrack('video', 0), newTrack('audio', 0)],
     playhead: 0,
     selectedClipId: null,
   };
@@ -235,8 +270,8 @@ export function trackForClip(montage, clip) {
 // Adds the next lane of `kind`. Each kind has its own layer range: a video can
 // never take an audio layer. The eight-layer ceiling per kind matches
 // `MAX_LAYERS` in `crates/lc-media/src/compose.rs`; the timeline scrolls, so
-// there is no display-related total limit.
-export function addTrack(montage, kind) {
+// there is no display-related total limit. `label` names the lane.
+export function addTrack(montage, kind, { label = '' } = {}) {
   if (!TRACKS.includes(kind)) {
     return null;
   }
@@ -247,9 +282,108 @@ export function addTrack(montage, kind) {
   if (layer >= MAX_LAYERS) {
     return null;
   }
-  const track = { kind, layer, muted: false, hidden: false };
+  const track = newTrack(kind, layer, label);
   montage.tracks.push(track);
   return track;
+}
+
+// Lanes for files opened together, such as the tracks of a recording: the
+// n-th file of a family takes the n-th lane of that family (A1, A2…, or V1,
+// V2… for a video), at 0 s, and names it with its `label`. Missing lanes are
+// added. Returns one placement `{track, layer, start}` per entry, in order, or
+// null for a file the montage cannot take (unknown format, or no lane left
+// in its family).
+export function placeFileLanes(montage, entries) {
+  const next = { video: 0, audio: 0 };
+  return Array.from(entries || [], (entry) => {
+    const kind = montageFileKind(entry && entry.name);
+    if (!kind || next[kind] >= MAX_LAYERS) {
+      return null;
+    }
+    const layer = next[kind];
+    next[kind] += 1;
+    while (!findTrack(montage, kind, layer)) {
+      addTrack(montage, kind);
+    }
+    findTrack(montage, kind, layer).label = laneLabel(entry.label);
+    return { track: kind, layer, start: 0 };
+  });
+}
+
+// Sets a lane's volume, clamped to [0, MAX_VOLUME] and kept to the
+// hundredth (the slider's own step). An unusable value leaves it unchanged.
+// Returns the volume the lane now has.
+export function setTrackVolume(track, volume) {
+  if (Number.isFinite(volume)) {
+    track.volume = Math.round(Math.min(MAX_VOLUME, Math.max(0, volume)) * 100) / 100;
+  }
+  return track.volume;
+}
+
+export function setTrackSolo(track, solo) {
+  track.solo = Boolean(solo);
+  return track.solo;
+}
+
+// Linear gain a lane gives its clips' sound: 0 when it is muted, or when
+// another lane is soloed and this one is not; its volume otherwise. A solo
+// applies across families: soloing a sound lane also silences the video
+// lanes' sound.
+export function laneGain(montage, track) {
+  if (!track || track.muted || soloedOut(montage, track)) {
+    return 0;
+  }
+  return laneVolume(track);
+}
+
+// A lane left out by a solo: another lane is soloed (and audible), this one
+// is not. A muted solo isolates nothing.
+function soloedOut(montage, track) {
+  return !track.solo && montage.tracks.some((other) => other.solo && !other.muted);
+}
+
+function laneVolume(track) {
+  const volume = Number(track && track.volume);
+  return Number.isFinite(volume) ? volume : 1;
+}
+
+// Whether the recipe sends this clip silenced: its own mute, its lane's mute,
+// or another lane's solo. A lane at 0 % is a volume, not a mute.
+export function clipMontageMuted(montage, clip) {
+  const lane = trackForClip(montage, clip);
+  return Boolean(clip.muted || (lane && (lane.muted || soloedOut(montage, lane))));
+}
+
+// The gain the recipe sends for a clip: its own volume times its lane's,
+// clamped to what the server accepts and kept to the thousandth.
+export function clipMontageVolume(montage, clip) {
+  const lane = trackForClip(montage, clip);
+  const own = Number(clip.volume);
+  const gain = (Number.isFinite(own) ? own : 1) * (lane ? laneVolume(lane) : 1);
+  return ms(Math.min(MAX_VOLUME, Math.max(0, gain)));
+}
+
+// Whether a clip adds sound to the mix: not silenced by itself, its lane or a
+// solo, a gain above zero, and an edit that keeps its sound.
+function clipSounds(montage, clip) {
+  const edit = clip.edit || {};
+  if (edit.mute || edit.output === 'gif') {
+    return false;
+  }
+  return !clipMontageMuted(montage, clip) && clipMontageVolume(montage, clip) > 0;
+}
+
+// True when the montage mixes the sound of more than one lane. The editor then
+// asks the server to normalize the loudness of the render: the sum of several
+// tracks has no predictable level, and may clip.
+export function mixesSeveralLanes(montage) {
+  const lanes = new Set();
+  for (const clip of montage.clips) {
+    if (clipSounds(montage, clip)) {
+      lanes.add(`${clip.track}:${clip.layer}`);
+    }
+  }
+  return lanes.size > 1;
 }
 
 // Board item -> montage source. The media URL is signed per item and lives at
@@ -340,13 +474,20 @@ export function clipSourceTime(clip, projectSecond) {
 }
 
 // Whether `clip` still places its whole source as imported: no trim, no
-// move, no speed/volume change, not muted or hidden. Its per-clip `edit` (crop,
+// move, no speed/volume change, not muted or hidden, by itself or by its lane.
+// Its per-clip `edit` (crop,
 // colours, drawing...) does not count: alone, that is the classic edit of the
 // media, which can still replace the original. Anything else is a montage the
 // editor exports through the compose job.
 export function isWholeSourceClip(montage, clip) {
   const source = findSource(montage, clip && clip.source);
   if (!source || clip.layer !== 0) {
+    return false;
+  }
+  // The lane's own settings (volume, mute, solo, hidden picture) only exist in
+  // a montage: the classic edit would drop them.
+  const lane = trackForClip(montage, clip);
+  if (!lane || lane.hidden || lane.muted || soloedOut(montage, lane) || Math.abs(laneVolume(lane) - 1) > 0.001) {
     return false;
   }
   return (
@@ -713,6 +854,8 @@ export function buildComposePayload(montage, { title = '' } = {}) {
     )
     .map((clip) => {
       const lane = trackForClip(montage, clip);
+      // The lanes' volume, mute and solo are folded into each clip: the
+      // server's recipe has no lanes, only clips.
       return {
         source: indexBySource.get(clip.source),
         track: clip.track,
@@ -721,8 +864,8 @@ export function buildComposePayload(montage, { title = '' } = {}) {
         inSec: clip.in,
         outSec: clip.out,
         speed: clip.speed,
-        volume: clip.volume,
-        muted: Boolean(clip.muted || (lane && lane.muted)),
+        volume: clipMontageVolume(montage, clip),
+        muted: clipMontageMuted(montage, clip),
         hidden: Boolean(clip.hidden || (lane && lane.hidden)),
         edit: clip.edit || null,
       };
@@ -730,7 +873,9 @@ export function buildComposePayload(montage, { title = '' } = {}) {
   return {
     title: String(title).trim(),
     sources: used.map((source) => source.itemId),
-    recipe: { clips },
+    // Several lanes mixed together: the server normalizes the loudness of the
+    // render and limits its peaks.
+    recipe: { clips, normalize: mixesSeveralLanes(montage) },
     mediaKind: clips.some((clip) => clip.track === 'video' && !clip.hidden) ? 'video' : 'audio',
   };
 }

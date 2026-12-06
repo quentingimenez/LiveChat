@@ -32,7 +32,8 @@
       {"source": 0, "track": "video", "layer": 1, "startSec": 1, "inSec": 2, "outSec": 5, "speed": 1, "edit": null}
     ],
     "accepted": true,
-    "durationSec": 4
+    "durationSec": 4,
+    "normalize": true
   },
   {
     "name": "a clip at double speed",
@@ -181,5 +182,21 @@
       {"source": 0, "track": "video", "layer": 0, "startSec": 0, "inSec": 4, "outSec": 6, "speed": 1, "edit": {"segments": [[1, 3]], "speed": 1}}
     ],
     "accepted": false
+  },
+  {
+    "name": "three sound lanes of a recording mixed from 0 s",
+    "sources": [
+      {"kind": "audio", "durationSec": 30},
+      {"kind": "audio", "durationSec": 30},
+      {"kind": "audio", "durationSec": 29.5}
+    ],
+    "clips": [
+      {"source": 0, "track": "audio", "layer": 0, "startSec": 0, "inSec": 0, "outSec": 30, "speed": 1, "edit": null},
+      {"source": 1, "track": "audio", "layer": 1, "startSec": 0, "inSec": 0, "outSec": 30, "speed": 1, "edit": null},
+      {"source": 2, "track": "audio", "layer": 2, "startSec": 0, "inSec": 0, "outSec": 29.5, "speed": 1, "edit": null}
+    ],
+    "accepted": true,
+    "durationSec": 30,
+    "normalize": true
   }
 ]

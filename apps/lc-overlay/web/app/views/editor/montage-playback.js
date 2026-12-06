@@ -13,6 +13,12 @@
 //   keptFrom(sourceSec) -> sourceSec | null   optional: the next second the
 //                                             clip's own cuts keep, null when
 //                                             none is left
+//
+// `mix` (optional, montage-mix.js) plays the sound of every lane at once.
+// When it takes the playback (`mix.play` returns true), its clock moves the
+// playhead and the media element only follows with the picture; otherwise the
+// media element stays the clock, as before.
+//   play(projectSec) -> boolean   stop()   time() -> projectSec   running()
 
 import {
   activeClips,
@@ -37,6 +43,7 @@ export function createMontagePlayback({
   montage,
   kind,
   player,
+  mix = null,
   now = () => performance.now(),
   onUpdate = () => {},
 }) {
@@ -53,6 +60,8 @@ export function createMontagePlayback({
   let ticket = 0;
   let loading = 0;
   let lastNow = now();
+  // Whether the mix took the latest start of the playback.
+  let mixing = false;
 
   function duration() {
     return projectDuration(montage);
@@ -114,6 +123,31 @@ export function createMontagePlayback({
     onUpdate({ time: time(), playing, clip: activeClip() });
   }
 
+  // Hands the sound to the mix from the playhead. The mix keeps its running
+  // pieces when nothing it plays changed, and starts again otherwise.
+  function startMix() {
+    mixing = Boolean(mix && mix.play(time()));
+  }
+
+  function stopMix() {
+    if (mix) {
+      mix.stop();
+    }
+    mixing = false;
+  }
+
+  function mixClock() {
+    return mixing && mix.running();
+  }
+
+  // Keeps the picture on the mix clock: the media element drifts on its own.
+  function followMix(clip) {
+    const wanted = clipSourceTime(clip, time());
+    if (Math.abs(player.time() - wanted) > DRIFT_SEC) {
+      player.seek(wanted);
+    }
+  }
+
   // The instant whose frame the stage shows. The playhead may rest on the very
   // end of the project, where no clip remains: the last frame stays shown.
   function shownTime() {
@@ -144,6 +178,7 @@ export function createMontagePlayback({
       if (!shown) {
         shownId = null;
         playing = false;
+        stopMix();
         emit();
         return;
       }
@@ -154,6 +189,9 @@ export function createMontagePlayback({
       player.pause();
       if (duration() <= 0) {
         playing = false;
+        stopMix();
+      } else if (playing) {
+        startMix();
       }
       emit();
       return;
@@ -163,6 +201,7 @@ export function createMontagePlayback({
       player.seek(wanted);
     }
     if (playing) {
+      startMix();
       player.play(target);
     }
     emit();
@@ -219,6 +258,7 @@ export function createMontagePlayback({
   function pause() {
     playing = false;
     player.pause();
+    stopMix();
     emit();
   }
 
@@ -230,17 +270,20 @@ export function createMontagePlayback({
     return play();
   }
 
-  // Once per animation frame: moves the playhead with the media (or with the
-  // wall clock across a gap) and hands over to the next clip.
+  // Once per animation frame: moves the playhead with the mix, or else with
+  // the media (or with the wall clock across a gap), and hands over to the
+  // next clip. The mix clock keeps running while the next clip loads.
   async function tick() {
     const current = now();
     const elapsed = Math.max(0, (current - lastNow) / 1000);
     lastNow = current;
-    if (!playing || loading > 0) {
+    if (!playing || (loading > 0 && !mixClock())) {
       return;
     }
     const clip = activeClip();
-    if (clip) {
+    if (mixClock()) {
+      setTime(mix.time());
+    } else if (clip) {
       let source = player.time();
       const kept = player.keptFrom ? player.keptFrom(source) : source;
       if (kept === null) {
@@ -260,6 +303,7 @@ export function createMontagePlayback({
       setTime(duration());
       playing = false;
       player.pause();
+      stopMix();
       emit();
       return;
     }
@@ -269,6 +313,9 @@ export function createMontagePlayback({
     if ((target ? target.id : null) !== shownId) {
       await sync();
       return;
+    }
+    if (target && loading === 0 && mixClock()) {
+      followMix(target);
     }
     emit();
   }

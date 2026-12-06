@@ -691,3 +691,200 @@ test('choisir un clip son dans l’éditeur vidéo ne touche ni la scène ni la 
   // Moving the sound elsewhere still works on the timeline model.
   assert.equal(moveClip(montage, sound.id, 2), true);
 });
+
+// --- Aperçu mixé : l'horloge Web Audio mène la lecture ------------------------
+//
+// Quand le mix de toutes les pistes est prêt, c'est lui qui joue le son et son
+// horloge qui fait avancer la tête ; l'élément média ne fait plus que suivre
+// l'image (muet). Sans mix prêt, la lecture garde son comportement d'origine.
+
+// Stand-in for montage-mix.js: the test sets the mix clock by hand.
+function fakeMix({ ready = true } = {}) {
+  const mix = {
+    isReady: ready,
+    clock: 0,
+    starts: [],
+    stops: 0,
+    on: false,
+    play(projectSec) {
+      if (!mix.isReady) {
+        return false;
+      }
+      mix.starts.push(projectSec);
+      mix.clock = projectSec;
+      mix.on = true;
+      return true;
+    },
+    stop() {
+      mix.stops += 1;
+      mix.on = false;
+    },
+    time: () => mix.clock,
+    running: () => mix.on,
+  };
+  return mix;
+}
+
+function mixedSetup(clips, { ready = true, slow = false } = {}) {
+  const montage = createMontage();
+  const created = clips.map(([itemId, durationSec, start, inSec, outSec]) =>
+    addClip(montage, { sourceId: video(montage, itemId, durationSec).id, track: 'video', start, inSec, outSec }),
+  );
+  let clock = 0;
+  const player = fakePlayer({ slow });
+  const mix = fakeMix({ ready });
+  const playback = createMontagePlayback({ montage, kind: 'video', player, mix, now: () => clock });
+  return {
+    montage,
+    clips: created,
+    player,
+    mix,
+    playback,
+    advance(ms) {
+      clock += ms;
+    },
+  };
+}
+
+test('un mix prêt part de la tête de lecture et la fait avancer', async () => {
+  const { player, mix, playback } = mixedSetup([['a', 10, 0]]);
+  await playback.seek(2);
+  await playback.play();
+  assert.deepEqual(mix.starts, [2]);
+  assert.equal(player.playing, true, 'l’image suit toujours la lecture');
+
+  // The media element lags behind: the mix clock wins.
+  player.sourceTime = 2.03;
+  mix.clock = 3.5;
+  await playback.tick();
+  assert.equal(playback.time(), 3.5);
+  // The picture is pulled back onto the mix clock.
+  assert.equal(player.sourceTime, 3.5);
+});
+
+test('une petite avance de l’image sur le mix ne provoque pas de seek', async () => {
+  const { player, mix, playback } = mixedSetup([['a', 10, 0]]);
+  await playback.play();
+  const seeks = player.seeks;
+  mix.clock = 1;
+  player.sourceTime = 1.04;
+  await playback.tick();
+  assert.equal(player.seeks, seeks);
+  assert.equal(playback.time(), 1);
+});
+
+test('une dérive de 50 ms tout juste reste tolérée', async () => {
+  const { player, mix, playback } = mixedSetup([['a', 10, 0]]);
+  await playback.play();
+  const seeks = player.seeks;
+  mix.clock = 0;
+  player.sourceTime = 0.05;
+  await playback.tick();
+  assert.equal(player.seeks, seeks);
+});
+
+test('mettre en pause arrête le mix', async () => {
+  const { mix, playback } = mixedSetup([['a', 10, 0]]);
+  await playback.play();
+  playback.pause();
+  assert.equal(mix.on, false);
+  assert.equal(mix.stops, 1);
+});
+
+test('chercher pendant la lecture relance le mix au nouvel endroit', async () => {
+  const { mix, playback } = mixedSetup([['a', 10, 0]]);
+  await playback.play();
+  await playback.seek(6);
+  assert.deepEqual(mix.starts, [0, 6]);
+  // Seeking while paused leaves the mix alone.
+  playback.pause();
+  await playback.seek(1);
+  assert.deepEqual(mix.starts, [0, 6]);
+});
+
+test('un changement de la frise pendant la lecture est rendu au mix', async () => {
+  const { montage, clips, mix, playback } = mixedSetup([['a', 10, 0]]);
+  await playback.play();
+  mix.clock = 2;
+  await playback.tick();
+  moveClip(montage, clips[0].id, 1);
+  await playback.refresh();
+  // The mix decides itself whether the change needs new pieces.
+  assert.deepEqual(mix.starts, [0, 2]);
+});
+
+test('pendant le chargement d’un clip, le mix continue de faire avancer la tête', async () => {
+  const { player, mix, playback } = mixedSetup(
+    [
+      ['a', 2, 0],
+      ['b', 4, null],
+    ],
+    { slow: true },
+  );
+  const starting = playback.play();
+  player.pendingShows.shift()();
+  await starting;
+  mix.clock = 2.5;
+  const ticking = playback.tick();
+  // The second clip is loading: the head still follows the mix.
+  assert.equal(playback.time(), 2.5);
+  mix.clock = 2.7;
+  const seeks = player.seeks;
+  await playback.tick();
+  assert.equal(playback.time(), 2.7);
+  assert.equal(player.seeks, seeks, 'un clip en chargement n’est pas recalé sur le mix');
+  player.pendingShows.shift()();
+  await ticking;
+  assert.equal(mix.stops, 0, 'le changement de clip ne coupe pas le son');
+});
+
+test('la fin du projet arrête aussi le mix', async () => {
+  const { mix, playback } = mixedSetup([['a', 3, 0]]);
+  await playback.play();
+  mix.clock = 3;
+  await playback.tick();
+  assert.equal(playback.isPlaying(), false);
+  assert.equal(mix.on, false);
+  assert.equal(playback.time(), 3);
+});
+
+test('sans mix prêt, l’élément média reste l’horloge', async () => {
+  const { player, mix, playback } = mixedSetup([['a', 10, 0]], { ready: false });
+  await playback.play();
+  assert.deepEqual(mix.starts, []);
+  player.sourceTime = 1.5;
+  mix.clock = 7;
+  await playback.tick();
+  assert.equal(playback.time(), 1.5);
+});
+
+test('un clip illisible atteint pendant la lecture coupe le son déjà lancé', async () => {
+  const { player, mix, playback } = mixedSetup([
+    ['a', 2, 0],
+    ['b', 4, null],
+  ]);
+  await playback.play();
+  assert.equal(mix.on, true);
+  // The next clip cannot be read: the playback stops, and so must its sound.
+  player.showResult = false;
+  mix.clock = 2.5;
+  await playback.tick();
+  assert.equal(playback.isPlaying(), false);
+  assert.equal(mix.on, false, 'le mix ne continue pas seul après l’arrêt');
+});
+
+test('lire depuis un trou de la frise donne le son au mix', async () => {
+  // Clip b starts at 4 s: from 2 s to 4 s no picture plays, but the other
+  // lanes may still sound, so the mix keeps the clock.
+  const { montage, mix, playback } = mixedSetup([['a', 2, 0]]);
+  addClip(montage, { sourceId: video(montage, 'b', 2).id, track: 'video', start: 4 });
+  await playback.seek(3);
+  await playback.play();
+  assert.deepEqual(mix.starts, [3]);
+  mix.clock = 3.4;
+  await playback.tick();
+  assert.equal(playback.time(), 3.4);
+  // A change of the timeline in the gap is handed to the mix too.
+  await playback.refresh();
+  assert.deepEqual(mix.starts, [3, 3.4]);
+});

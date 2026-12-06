@@ -592,9 +592,9 @@ impl MediaService {
     ///
     /// A clip carrying an [`EditRecipe`] is rendered first by
     /// [`MediaPipeline::render_edit`]: its edited file becomes an extra input of
-    /// the montage, and the clip points at it with the projected range and a
-    /// neutral volume (the edit applied its own); its own speed stays as sent,
-    /// since the rendered file is already real time. A source rendered once is
+    /// the montage, and the clip points at it with the projected range; its own
+    /// volume and speed stay as sent, since the rendered file already carries
+    /// the edit's volume and is already real time. A source rendered once is
     /// reused by every clip carrying the same edit recipe (compared by its JSON
     /// serialization), so splitting an edited clip into pieces renders the edit
     /// only once. The clip keeps its track, layer, visibility, mute and position
@@ -603,7 +603,9 @@ impl MediaService {
     /// anywhere in between drops the list and its files with it.
     ///
     /// Like [`Self::ingest_edit`], the rendered file is temporary and is
-    /// ingested without loudness normalization.
+    /// ingested without loudness normalization: a recipe asking for
+    /// `normalize` has its mix leveled during the render instead (see
+    /// [`lc_media::compose::measure_compose_level`]).
     pub async fn ingest_compose(
         &self,
         inputs: &[(std::path::PathBuf, MediaKind)],

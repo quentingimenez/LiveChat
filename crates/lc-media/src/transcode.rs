@@ -1127,12 +1127,15 @@ pub struct Loudness {
     pub true_peak_dbtp: f64,
 }
 
-/// ffmpeg arguments measuring the first audio track (summary on stderr).
+/// Filter measuring loudness and true peak (summary on stderr).
 ///
 /// `framelog=verbose` hides the per-frame lines at the default log level
 /// while the summary stays at `info`. `framelog=quiet` would do the same but
 /// does not exist before FFmpeg 6: the server's Debian FFmpeg 5.1 rejected
 /// it, so every measurement failed and fell back to `loudnorm`.
+pub(crate) const LOUDNESS_FILTER: &str = "ebur128=peak=true:framelog=verbose";
+
+/// ffmpeg arguments measuring the first audio track (see [`LOUDNESS_FILTER`]).
 pub fn loudness_args(input: &Path) -> Vec<String> {
     vec![
         "-hide_banner".to_string(),
@@ -1142,7 +1145,7 @@ pub fn loudness_args(input: &Path) -> Vec<String> {
         "-map".to_string(),
         "0:a:0".to_string(),
         "-af".to_string(),
-        "ebur128=peak=true:framelog=verbose".to_string(),
+        LOUDNESS_FILTER.to_string(),
         "-f".to_string(),
         "null".to_string(),
         "-".to_string(),
@@ -1207,18 +1210,8 @@ pub async fn measure_audio_level(
         MediaErrorCode::TranscodeFailed,
     )
     .await
-    .map(|output| parse_loudness(&output.stderr));
-    let level = match measured {
-        Ok(Some(measured)) => level_for(measured, &config.video.loudnorm),
-        Ok(None) => {
-            tracing::warn!("mesure du volume illisible, repli sur loudnorm");
-            AudioLevel::Loudnorm(config.video.loudnorm.filter())
-        }
-        Err(error) => {
-            tracing::warn!(%error, "mesure du volume impossible, repli sur loudnorm");
-            AudioLevel::Loudnorm(config.video.loudnorm.filter())
-        }
-    };
+    .map(|output| output.stderr);
+    let level = level_from_measurement(measured, &config.video.loudnorm);
     tracing::info!(
         ?level,
         measure_ms = crate::ingest::elapsed_ms(started),
@@ -1227,22 +1220,46 @@ pub async fn measure_audio_level(
     level
 }
 
+/// Treatment chosen from the stderr of an `ebur128` run: the measured level,
+/// or single-pass `loudnorm` when the run failed or printed no summary.
+pub(crate) fn level_from_measurement(
+    stderr: MediaResult<String>,
+    targets: &LoudnormTargets,
+) -> AudioLevel {
+    match stderr.map(|stderr| parse_loudness(&stderr)) {
+        Ok(Some(measured)) => level_for(measured, targets),
+        Ok(None) => {
+            tracing::warn!("mesure du volume illisible, repli sur loudnorm");
+            AudioLevel::Loudnorm(targets.filter())
+        }
+        Err(error) => {
+            tracing::warn!(%error, "mesure du volume impossible, repli sur loudnorm");
+            AudioLevel::Loudnorm(targets.filter())
+        }
+    }
+}
+
+/// Audio filter chain of a level, or `None` when the track keeps its level.
+pub(crate) fn audio_level_filter(level: &AudioLevel) -> Option<String> {
+    match level {
+        AudioLevel::Keep => None,
+        AudioLevel::Gain { gain_db, limit } => Some(format!(
+            "volume={gain_db}dB,alimiter=limit={limit}:level=false:latency=true"
+        )),
+        AudioLevel::Loudnorm(filter) => Some(filter.clone()),
+    }
+}
+
 /// Audio filter of a level (and the output rate `loudnorm` needs).
 pub(crate) fn push_audio_level(args: &mut Vec<String>, level: &AudioLevel) {
-    match level {
-        AudioLevel::Keep => {}
-        AudioLevel::Gain { gain_db, limit } => {
-            args.push("-af".to_string());
-            args.push(format!(
-                "volume={gain_db}dB,alimiter=limit={limit}:level=false:latency=true"
-            ));
-        }
-        AudioLevel::Loudnorm(filter) => {
-            args.push("-af".to_string());
-            args.push(filter.clone());
-            args.push("-ar".to_string());
-            args.push(NORMALIZED_AUDIO_RATE.to_string());
-        }
+    let Some(filter) = audio_level_filter(level) else {
+        return;
+    };
+    args.push("-af".to_string());
+    args.push(filter);
+    if matches!(level, AudioLevel::Loudnorm(_)) {
+        args.push("-ar".to_string());
+        args.push(NORMALIZED_AUDIO_RATE.to_string());
     }
 }
 
@@ -1913,6 +1930,44 @@ mod tests {
         assert_eq!(
             level_for(measured(f64::NEG_INFINITY, f64::NEG_INFINITY), &targets),
             AudioLevel::Keep
+        );
+    }
+
+    #[test]
+    fn a_measurement_that_fails_falls_back_to_loudnorm() {
+        let targets = video_config().video.loudnorm;
+        let summary = "Summary:\n    I:         -22.0 LUFS\n    Peak:       -1.8 dBFS\n";
+        assert_eq!(
+            level_from_measurement(Ok(summary.to_owned()), &targets),
+            AudioLevel::Gain {
+                gain_db: 4.0,
+                limit: 0.841,
+            }
+        );
+        let loudnorm = AudioLevel::Loudnorm(targets.filter());
+        assert_eq!(
+            level_from_measurement(Ok("no summary".to_owned()), &targets),
+            loudnorm
+        );
+        let failed = MediaError::new(MediaErrorCode::TranscodeFailed, "ffmpeg absent");
+        assert_eq!(level_from_measurement(Err(failed), &targets), loudnorm);
+    }
+
+    #[test]
+    fn a_level_is_one_audio_filter_chain() {
+        assert_eq!(audio_level_filter(&AudioLevel::Keep), None);
+        assert_eq!(
+            audio_level_filter(&AudioLevel::Gain {
+                gain_db: -3.5,
+                limit: 0.841,
+            })
+            .as_deref(),
+            Some("volume=-3.5dB,alimiter=limit=0.841:level=false:latency=true")
+        );
+        let filter = "loudnorm=I=-18:LRA=11:TP=-1.5";
+        assert_eq!(
+            audio_level_filter(&AudioLevel::Loudnorm(filter.to_owned())).as_deref(),
+            Some(filter)
         );
     }
 

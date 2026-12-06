@@ -16,6 +16,7 @@ use std::time::Duration;
 use lc_media::compose::{apply_compose, ComposeClip, ComposeRecipe, ComposeSource, ComposeTrack};
 use lc_media::edit::{CropRect, EditRecipe};
 use lc_media::probe::probe;
+use lc_media::transcode::{loudness_args, parse_loudness, Loudness};
 use lc_media::{MediaConfig, MediaKind, MediaPipeline, VideoEncoder};
 
 fn config(directory: &Path) -> MediaConfig {
@@ -289,6 +290,7 @@ async fn renders_a_two_clip_montage_with_its_sound_mix() {
             // The second source also feeds A1, one second after the picture ends.
             clip(1, ComposeTrack::Audio, 3.0, 0.0, 2.0),
         ],
+        ..ComposeRecipe::default()
     };
     let plan = recipe
         .plan(&sources, config.video.max_height)
@@ -331,6 +333,7 @@ async fn seeks_a_late_clip_on_its_input() {
             clip(0, ComposeTrack::Video, 0.0, 50.0, 52.0),
             clip(0, ComposeTrack::Video, 2.0, 0.0, 1.0),
         ],
+        ..ComposeRecipe::default()
     };
     let plan = recipe
         .plan(&sources, config.video.max_height)
@@ -376,6 +379,7 @@ async fn renders_stacked_video_layers() {
     top.layer = 1;
     let recipe = ComposeRecipe {
         clips: vec![clip(0, ComposeTrack::Video, 0.0, 0.0, 2.0), top],
+        ..ComposeRecipe::default()
     };
     let plan = recipe
         .plan(&sources, config.video.max_height)
@@ -409,6 +413,7 @@ async fn renders_an_audio_only_montage() {
     let sources = [source(&config, &sound, MediaKind::Audio).await];
     let recipe = ComposeRecipe {
         clips: vec![clip(0, ComposeTrack::Audio, 0.0, 0.0, 2.0)],
+        ..ComposeRecipe::default()
     };
     let plan = recipe
         .plan(&sources, config.video.max_height)
@@ -435,6 +440,7 @@ async fn a_render_larger_than_the_size_limit_is_refused() {
     let inputs = [(sound, MediaKind::Audio)];
     let recipe = ComposeRecipe {
         clips: vec![clip(0, ComposeTrack::Audio, 0.0, 0.0, 2.0)],
+        ..ComposeRecipe::default()
     };
     let render = |config: &MediaConfig| {
         let pipeline = MediaPipeline::new(config.clone()).expect("pipeline");
@@ -523,6 +529,7 @@ async fn renders_a_two_clip_montage_whose_second_clip_is_edited() {
     ];
     let recipe = ComposeRecipe {
         clips: vec![clip(0, ComposeTrack::Video, 0.0, 0.0, 2.0), edited],
+        ..ComposeRecipe::default()
     };
     let plan = recipe
         .plan(&sources, config.video.max_height)
@@ -570,6 +577,7 @@ async fn centres_a_smaller_clip_on_the_canvas() {
             clip(0, ComposeTrack::Video, 0.0, 0.0, 2.0),
             clip(1, ComposeTrack::Video, 2.0, 0.0, 2.0),
         ],
+        ..ComposeRecipe::default()
     };
     let plan = recipe
         .plan(&sources, config.video.max_height)
@@ -612,6 +620,7 @@ async fn a_lone_vertical_clip_keeps_its_own_canvas() {
 
     let recipe = ComposeRecipe {
         clips: vec![clip(0, ComposeTrack::Video, 0.0, 0.0, 2.0)],
+        ..ComposeRecipe::default()
     };
     let plan = recipe
         .plan(&sources, config.video.max_height)
@@ -647,6 +656,7 @@ async fn a_gap_between_video_clips_is_black() {
             clip(0, ComposeTrack::Video, 0.0, 0.0, 2.0),
             clip(1, ComposeTrack::Video, 3.0, 0.0, 2.0),
         ],
+        ..ComposeRecipe::default()
     };
     let plan = recipe
         .plan(&sources, config.video.max_height)
@@ -731,6 +741,7 @@ async fn the_lower_layer_shows_after_the_upper_stream_ends() {
     top.layer = 1;
     let recipe = ComposeRecipe {
         clips: vec![lower_clip, top],
+        ..ComposeRecipe::default()
     };
     let plan = recipe
         .plan(&sources, config.video.max_height)
@@ -789,6 +800,7 @@ async fn a_short_sound_is_padded_silent_to_the_project_end() {
             clip(0, ComposeTrack::Video, 0.0, 0.0, 3.0),
             clip(1, ComposeTrack::Audio, 0.0, 0.0, 1.0),
         ],
+        ..ComposeRecipe::default()
     };
     let plan = recipe
         .plan(&sources, config.video.max_height)
@@ -850,6 +862,7 @@ async fn a_sound_longer_than_the_video_is_cut_at_the_project_end() {
             clip(0, ComposeTrack::Video, 0.0, 0.0, 3.0),
             clip(1, ComposeTrack::Audio, 0.0, 0.0, 3.0),
         ],
+        ..ComposeRecipe::default()
     };
     let plan = recipe
         .plan(&sources, config.video.max_height)
@@ -903,6 +916,7 @@ async fn the_higher_video_layer_is_the_visible_one() {
     top.layer = 1;
     let recipe = ComposeRecipe {
         clips: vec![top, clip(0, ComposeTrack::Video, 0.0, 0.0, 2.0)],
+        ..ComposeRecipe::default()
     };
     let plan = recipe
         .plan(&sources, config.video.max_height)
@@ -941,5 +955,114 @@ async fn the_higher_video_layer_is_the_visible_one() {
     assert!(
         (50.0..=130.0).contains(&overlap),
         "le calque supérieur devrait couvrir le calque inférieur : luma {overlap}"
+    );
+}
+
+/// A tone of `duration` seconds at `amplitude` (linear), as an MP3: one sound
+/// lane of a recording.
+fn tone(
+    config: &MediaConfig,
+    directory: &Path,
+    name: &str,
+    frequency: u32,
+    amplitude: f64,
+    duration: u32,
+) -> PathBuf {
+    let path = directory.join(format!("{name}.mp3"));
+    let status = std::process::Command::new(&config.tools.ffmpeg)
+        .args([
+            "-y",
+            "-hide_banner",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("sine=frequency={frequency}:duration={duration}"),
+            "-af",
+            &format!("volume={amplitude}"),
+            "-c:a",
+            "libmp3lame",
+        ])
+        .arg(&path)
+        .status()
+        .expect("ffmpeg démarré");
+    assert!(status.success(), "génération de {name} impossible");
+    path
+}
+
+/// Integrated loudness and true peak of a rendered file, measured like the
+/// normalizer measures a source.
+fn loudness(config: &MediaConfig, path: &Path) -> Loudness {
+    let output = std::process::Command::new(&config.tools.ffmpeg)
+        .args(loudness_args(path))
+        .output()
+        .expect("ffmpeg démarré");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "mesure impossible : {stderr}");
+    parse_loudness(&stderr).unwrap_or_else(|| panic!("résumé ebur128 absent : {stderr}"))
+}
+
+#[tokio::test]
+#[ignore = "nécessite ffmpeg installé"]
+async fn a_normalized_recording_mix_reaches_the_target_loudness() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let config = config(temp.path());
+    // Three lanes of a recording, all far too quiet: voice, call and game.
+    let mut sources = Vec::new();
+    for (name, frequency, amplitude) in [
+        ("micro", 220, 0.02),
+        ("discord", 330, 0.03),
+        ("jeu", 550, 0.01),
+    ] {
+        let path = tone(&config, temp.path(), name, frequency, amplitude, 4);
+        sources.push(source(&config, &path, MediaKind::Audio).await);
+    }
+    let clips: Vec<ComposeClip> = (0..3)
+        .map(|lane| ComposeClip {
+            layer: u32::try_from(lane).unwrap(),
+            ..clip(lane, ComposeTrack::Audio, 0.0, 0.0, 4.0)
+        })
+        .collect();
+    let render = |normalize: bool, name: &'static str| {
+        let plan = ComposeRecipe {
+            clips: clips.clone(),
+            normalize,
+        }
+        .plan(&sources, config.video.max_height)
+        .expect("plan");
+        let output = temp.path().join(name);
+        let sources = &sources;
+        let config = &config;
+        async move {
+            apply_compose(sources, &output, &plan, config)
+                .await
+                .expect("rendu du mixage");
+            output
+        }
+    };
+
+    let raw = loudness(&config, &render(false, "brut.mp3").await);
+    let normalized_path = render(true, "normalise.mp3").await;
+    let normalized = loudness(&config, &normalized_path);
+    let targets = config.video.loudnorm;
+    assert!(
+        raw.integrated_lufs < targets.integrated_lufs - 6.0,
+        "sans normalize, le mixage reste à son niveau : {raw:?}"
+    );
+    assert!(
+        (normalized.integrated_lufs - targets.integrated_lufs).abs() <= 1.0,
+        "le mixage normalisé devrait être à {} LUFS : {normalized:?}",
+        targets.integrated_lufs
+    );
+    assert!(
+        normalized.true_peak_dbtp <= targets.true_peak_dbtp,
+        "le pic du mixage normalisé dépasse {} dBTP : {normalized:?}",
+        targets.true_peak_dbtp
+    );
+    let duration = audio_duration_sec(&config, &normalized_path);
+    assert!(
+        (duration - 4.0).abs() < 0.1,
+        "le mixage normalisé devrait durer 4 s : {duration}"
     );
 }

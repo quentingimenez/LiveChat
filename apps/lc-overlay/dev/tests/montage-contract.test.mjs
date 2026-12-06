@@ -4,7 +4,8 @@
 // compared with the expected acceptance and duration written in the fixture.
 //
 // The expected values were computed by hand from the placement rules; nothing
-// here runs the model to derive them.
+// here runs the model to derive them. `normalize` (default false) is what the
+// editor asks for: a loudness-normalized render when several lanes are mixed.
 
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -125,5 +126,8 @@ for (const example of cases) {
       Math.abs(projectDuration(montage) - example.durationSec) <= 1e-3,
       `durée ${projectDuration(montage)}, attendue ${example.durationSec}`,
     );
+    // A montage mixing the sound of several lanes asks the server for a
+    // normalized render; the Rust side reads the same `normalize` key.
+    assert.equal(payload.recipe.normalize, example.normalize ?? false, 'normalize');
   });
 }

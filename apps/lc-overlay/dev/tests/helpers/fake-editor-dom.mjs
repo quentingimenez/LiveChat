@@ -369,6 +369,9 @@ class FakeNode {
 
   scrollIntoView() {}
 
+  // The title field puts the caret at the end of its text.
+  setSelectionRange() {}
+
   getContext() {
     if (!this._context) {
       this._context = makeCanvasContext();
@@ -700,6 +703,7 @@ export function installFakeEditorDom() {
   setGlobal('Element', FakeNode);
   setGlobal('HTMLElement', FakeNode);
   setGlobal('HTMLButtonElement', FakeNode);
+  setGlobal('HTMLInputElement', FakeNode);
   setGlobal('CustomEvent', class FakeCustomEvent {
     constructor(type, init = {}) {
       this.type = type;

@@ -2,12 +2,20 @@
 // them. It never touches the preview or the side panel, and it never moves the
 // playhead itself: a scrub asks `onSeek`, and the playback controller
 // (`montage-playback.js`) answers with `setPlayhead`. Model changes are
-// reported through `onChange`, a clip picked by the user through `onSelect`.
+// reported through `onChange`, a clip picked by the user through `onSelect`;
+// a lane volume, solo or mute also through `onGainChange`, as soon as it moves,
+// so the mixed preview follows the slider live.
+//
+// Each lane can carry a name ("Micro", "Discord"): files opened together
+// (`initialFiles`) each get their own named lane, at 0 s. A clip shows the
+// waveform of its source once the mixed preview decoded it
+// (`setSourcePeaks`).
 //
 // The placement rules and `buildComposePayload` live in `montage-model.js`.
 
 import { apiForGuild } from '../../core/api.js';
 import { h, icon, registerIcons } from '../../core/dom.js';
+import { state } from '../../core/state.js';
 import { notify } from '../../core/toast.js';
 import { startFileUpload } from '../uploads.js';
 import {
@@ -18,20 +26,26 @@ import {
   canPlace,
   clipDuration,
   clipEnd,
+  clipMontageMuted,
   createMontage,
   findClip,
   findSource,
   findTrack,
   isWholeSourceClip,
+  laneGain,
   MAX_CLIPS,
   MAX_LAYERS,
   MAX_SOURCES,
+  MAX_VOLUME,
   MONTAGE_FILE_EXTENSIONS,
   montageFileKind,
   moveClip,
+  placeFileLanes,
   projectDuration,
   removeClip,
   setClipEdit,
+  setTrackSolo,
+  setTrackVolume,
   sourceFromItem,
   splitAt,
   swapClips,
@@ -39,6 +53,7 @@ import {
   trackId,
   trimClip,
 } from './montage-model.js';
+import { clipWaveBars } from './montage-wave.js';
 
 registerIcons({
   film: 'M4 5h16v14H4zM4 9h16M4 15h16M8 5v14M16 5v14',
@@ -54,6 +69,10 @@ const MIN_PX_PER_SEC = 8;
 const MAX_PX_PER_SEC = 320;
 const BASE_PX_PER_SEC = 42;
 const SNAP_PX = 7;
+// A waveform canvas is never wider than this: a long clip at a high zoom
+// would pass the browser's canvas limit. The canvas is stretched instead.
+const MAX_WAVE_PX = 4096;
+const WAVE_HEIGHT = 30;
 const TRACK_ORDER = ['video', 'audio'];
 const SOURCE_MIME = 'application/x-montage-source';
 // The file picker lists the server's own extensions, not the browser's MIME
@@ -97,7 +116,9 @@ export function createMontageTimeline({
   montage = createMontage(),
   guildId,
   initialSource = null,
+  initialFiles = null,
   onChange = () => {},
+  onGainChange = () => {},
   onSelect = () => {},
   onSeek = () => {},
   onExport = null,
@@ -109,6 +130,12 @@ export function createMontageTimeline({
   let contextMenu = null;
   // Object URLs read by the local probe before the file becomes a source.
   const pendingObjectUrls = new Set();
+  // Files being read or uploaded, until their clip is placed: `{ upload }`,
+  // the entry of the upload queue once it exists.
+  const imports = new Set();
+  let lastPending = 0;
+  // Waveform of each decoded source, by source id.
+  const sourcePeaks = new Map();
 
   const zoomInput = h('input', { class: 'montage-zoom', type: 'range', min: '0', max: '100', step: '1', value: '24', 'aria-label': 'Zoom de la timeline' });
   const splitButton = h('button', { class: 'btn is-quiet', type: 'button', title: 'Couper au playhead (S)', onClick: () => splitAtPlayhead() }, 'Couper');
@@ -282,6 +309,13 @@ export function createMontageTimeline({
 
   function trackLabel(track, count) {
     const id = trackId(track);
+    // A lane changed by its buttons is drawn again; the mix follows at once.
+    const toggleLane = (change) => {
+      change();
+      renderLanes();
+      onGainChange();
+      changed();
+    };
     const controls = [];
     if (track.kind === 'video') {
       controls.push(
@@ -312,23 +346,64 @@ export function createMontageTimeline({
           title: track.muted ? 'Rétablir le son de cette piste' : 'Couper le son de cette piste',
           'aria-label': track.muted ? `Rétablir ${id}` : `Couper ${id}`,
           'aria-pressed': String(!track.muted),
-          onClick: () => {
+          onClick: () => toggleLane(() => {
             track.muted = !track.muted;
-            renderLanes();
-            changed();
-          },
+          }),
         },
         icon(track.muted ? 'mute' : 'sound'),
       ),
+      h(
+        'button',
+        {
+          class: `montage-track-btn is-solo${track.solo ? ' is-on' : ''}`,
+          type: 'button',
+          title: track.solo ? 'Ne plus écouter cette piste seule' : 'Écouter cette piste seule',
+          'aria-label': track.solo ? `Ne plus isoler ${id}` : `Isoler ${id}`,
+          'aria-pressed': String(Boolean(track.solo)),
+          onClick: () => toggleLane(() => setTrackSolo(track, !track.solo)),
+        },
+        'S',
+      ),
     );
-    return h(
+    const volumeText = () => `Volume de ${id} : ${Math.round(track.volume * 100)}\u00A0%`;
+    const volume = h('input', {
+      class: 'montage-lane-volume',
+      type: 'range',
+      min: '0',
+      max: String(MAX_VOLUME * 100),
+      step: '1',
+      value: String(Math.round(track.volume * 100)),
+      title: volumeText(),
+      'aria-label': `Volume de ${id}`,
+    });
+    const node = h(
       'div',
-      { class: `montage-lane-label is-${track.kind}` },
-      h('span', { class: 'dot' }),
-      h('span', { class: 'montage-track-name' }, id),
-      h('span', { class: 'count' }, String(count)),
-      h('span', { class: 'montage-track-actions' }, ...controls),
+      { class: `montage-lane-label is-${track.kind}${laneGain(montage, track) === 0 ? ' is-silenced' : ''}` },
+      h(
+        'div',
+        { class: 'montage-lane-head' },
+        h('span', { class: 'dot' }),
+        h('span', { class: 'montage-track-name' }, id),
+        track.label ? h('span', { class: 'montage-track-label', title: track.label }, track.label) : null,
+        h('span', { class: 'count' }, String(count)),
+      ),
+      h(
+        'div',
+        { class: 'montage-lane-tools' },
+        h('span', { class: 'montage-track-actions' }, ...controls),
+        volume,
+      ),
     );
+    // Dragging the slider changes the sound live without redrawing the lanes
+    // (the slider would lose the pointer); its release is a model change.
+    volume.addEventListener('input', () => {
+      setTrackVolume(track, Number(volume.value) / 100);
+      volume.title = volumeText();
+      node.classList.toggle('is-silenced', laneGain(montage, track) === 0);
+      onGainChange();
+    });
+    volume.addEventListener('change', () => changed());
+    return node;
   }
 
   function addLane(kind) {
@@ -343,7 +418,7 @@ export function createMontageTimeline({
   function clipNode(clip) {
     const source = findSource(montage, clip.source);
     const lane = findTrack(montage, clip.track, clip.layer);
-    const silent = clip.muted || (lane && lane.muted);
+    const silent = clipMontageMuted(montage, clip);
     const hidden = clip.hidden || (lane && lane.hidden);
     const node = h(
       'div',
@@ -362,8 +437,65 @@ export function createMontageTimeline({
       h('span', { class: 'montage-clip-handle is-start', onPointerDown: (event) => beginClipDrag(event, clip, 'start') }),
       h('span', { class: 'montage-clip-handle is-end', onPointerDown: (event) => beginClipDrag(event, clip, 'end') }),
     );
+    const wave = waveCanvas(clip);
+    if (wave) {
+      node.append(wave);
+    }
     placeClipNode(node, clip);
     return node;
+  }
+
+  // --- Waveforms ------------------------------------------------------------
+  // The canvas covers the clip; it is drawn at the clip's width, or narrower
+  // and stretched for a very long clip.
+  function waveCanvas(clip) {
+    const peaks = sourcePeaks.get(clip.source);
+    if (!peaks) {
+      return null;
+    }
+    const canvas = h('canvas', { class: 'montage-clip-wave', 'aria-hidden': 'true' });
+    const width = Math.max(1, Math.round(timeToX(clipEnd(clip)) - timeToX(clip.start)));
+    const drawn = Math.min(width, MAX_WAVE_PX);
+    const ratio = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = Math.round(drawn * ratio);
+    canvas.height = Math.round(WAVE_HEIGHT * ratio);
+    const context = canvas.getContext('2d');
+    if (!context) {
+      return canvas;
+    }
+    context.setTransform(ratio, 0, 0, ratio, 0, 0);
+    context.clearRect(0, 0, drawn, WAVE_HEIGHT);
+    context.fillStyle = clip.track === 'video' ? 'rgba(190, 210, 250, 0.5)' : 'rgba(170, 235, 210, 0.55)';
+    for (const bar of clipWaveBars(clip, peaks, { pxPerSec: (pxPerSec * drawn) / width })) {
+      const size = Math.max(1, bar.peak * (WAVE_HEIGHT - 2));
+      context.fillRect(bar.x, (WAVE_HEIGHT - size) / 2, 1.2, size);
+    }
+    return canvas;
+  }
+
+  // Draws the waveform of a decoded source in each of its clips.
+  function setSourcePeaks(sourceId, peaks) {
+    if (disposed || !peaks) {
+      return;
+    }
+    sourcePeaks.set(sourceId, peaks);
+    for (const clip of montage.clips) {
+      if (clip.source !== sourceId) {
+        continue;
+      }
+      const node = inner.querySelector(`[data-clip-id="${clip.id}"]`);
+      if (!node) {
+        continue;
+      }
+      const old = node.querySelector('.montage-clip-wave');
+      if (old) {
+        old.remove();
+      }
+      const wave = waveCanvas(clip);
+      if (wave) {
+        node.append(wave);
+      }
+    }
   }
 
   function placeClipNode(node, clip) {
@@ -882,7 +1014,7 @@ export function createMontageTimeline({
     };
   }
 
-  async function onFilesPicked(files) {
+  function onFilesPicked(files) {
     const picked = Array.from(files || []);
     const list = picked.filter((file) => montageFileKind(file.name));
     fileInput.value = '';
@@ -893,11 +1025,45 @@ export function createMontageTimeline({
     if (list.length < picked.length) {
       notify('Ce format ne peut pas servir dans un montage.', true);
     }
-    if (list.length === 0) {
-      return;
+    void importBatch(list.map((file) => ({ file, placement: null })));
+  }
+
+  // Files opened together, such as the tracks of one recording: each one gets
+  // its own lane, named after its `label`, at 0 s. The lanes are drawn before
+  // any byte is sent, so the user sees the layout while the files upload.
+  function openFiles(entries) {
+    const list = Array.from(entries || []).filter((entry) => entry && entry.file);
+    const placements = placeFileLanes(
+      montage,
+      list.map((entry) => ({ name: entry.file.name, label: entry.label })),
+    );
+    render();
+    const batch = [];
+    list.forEach((entry, index) => {
+      if (placements[index]) {
+        batch.push({ file: entry.file, placement: placements[index] });
+      }
+    });
+    if (batch.length < list.length) {
+      notify(
+        `Certains fichiers n’ont pas trouvé de piste : formats vidéo ou audio, ${MAX_LAYERS} pistes de chaque au plus.`,
+        true,
+      );
     }
-    for (const file of list) {
-      const prepared = await prepareLocalSource(file);
+    void importBatch(batch);
+  }
+
+  // Reads then uploads each file, one after the other. Every file counts as a
+  // pending import from the start, until its clip is placed or it gives up.
+  async function importBatch(batch) {
+    const records = batch.map((item) => ({ ...item, upload: null }));
+    for (const record of records) {
+      imports.add(record);
+    }
+    announcePending();
+    for (let index = 0; index < records.length; index += 1) {
+      const record = records[index];
+      const prepared = await prepareLocalSource(record.file);
       // Closed while the metadata was being read: no upload was started, so
       // only the object URL has to go away.
       if (disposed) {
@@ -907,48 +1073,118 @@ export function createMontageTimeline({
         return;
       }
       if (!prepared) {
+        settleImport(record);
         continue;
       }
-      let settled = false;
-      const entry = startFileUpload({
-        guildId,
-        file,
-        purpose: 'montage',
-        onResult: (result) => {
-          const sourceId = result && result.sourceId;
-          if (settled) {
-            return;
-          }
-          // The editor is gone: this file has no clip left to feed.
-          if (disposed) {
-            releasePreparedMedia(prepared.mediaUrl);
-            deleteMontageSource(sourceId);
-            return;
-          }
-          settled = true;
-          if (!sourceId) {
-            releasePreparedMedia(prepared.mediaUrl);
-            notify('L’import n’a pas pu être préparé.', true);
-            return;
-          }
-          const source = { ...prepared, itemId: `upload:${sourceId}` };
-          const stored = addSource(montage, source);
-          if (!stored) {
-            releasePreparedMedia(source.mediaUrl);
-            deleteMontageSource(sourceId);
-            return;
-          }
-          // The source owns the URL now: destroy() revokes it from the model.
-          pendingObjectUrls.delete(source.mediaUrl);
-          addSourceToTrack(stored, stored.kind === 'video' ? 'video' : 'audio');
-        },
-      });
-      if (!entry) {
-        releasePreparedMedia(prepared.mediaUrl);
-        notify('L’import n’a pas pu démarrer.', true);
-      }
+      uploadPrepared(record, prepared);
     }
   }
+
+  function uploadPrepared(record, prepared) {
+    let settled = false;
+    const entry = startFileUpload({
+      guildId,
+      file: record.file,
+      purpose: 'montage',
+      onResult: (result) => {
+        const sourceId = result && result.sourceId;
+        if (settled) {
+          return;
+        }
+        // The editor is gone: this file has no clip left to feed.
+        if (disposed) {
+          releasePreparedMedia(prepared.mediaUrl);
+          deleteMontageSource(sourceId);
+          return;
+        }
+        settled = true;
+        try {
+          placeUploaded(prepared, sourceId, record.placement);
+        } finally {
+          settleImport(record);
+        }
+      },
+    });
+    if (!entry) {
+      settleImport(record);
+      releasePreparedMedia(prepared.mediaUrl);
+      notify('L’import n’a pas pu démarrer.', true);
+      return;
+    }
+    record.upload = entry;
+    announcePending();
+  }
+
+  // Turns an uploaded file into a source and its clip.
+  function placeUploaded(prepared, sourceId, placement) {
+    if (!sourceId) {
+      releasePreparedMedia(prepared.mediaUrl);
+      notify('L’import n’a pas pu être préparé.', true);
+      return;
+    }
+    const source = { ...prepared, itemId: `upload:${sourceId}` };
+    const stored = addSource(montage, source);
+    if (!stored) {
+      releasePreparedMedia(source.mediaUrl);
+      deleteMontageSource(sourceId);
+      return;
+    }
+    // The source owns the URL now: destroy() revokes it from the model.
+    pendingObjectUrls.delete(source.mediaUrl);
+    placeImported(stored, placement);
+  }
+
+  // On its own lane when it was opened with others; a video without picture
+  // became a sound and goes to the sound lanes instead.
+  function placeImported(stored, placement) {
+    const family = stored.kind === 'video' ? 'video' : 'audio';
+    if (placement && placement.track === family) {
+      addSourceToLane(stored, placement.track, placement.layer, placement.start);
+      return;
+    }
+    addSourceToTrack(stored, family);
+  }
+
+  // Imports still waiting for their clip. A failed upload waits for the user
+  // (retry or remove), not for the server: it no longer counts.
+  function pendingImports() {
+    let count = 0;
+    for (const record of imports) {
+      const upload = record.upload;
+      if (!upload || upload.status !== 'failed') {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  function settleImport(record) {
+    if (imports.delete(record)) {
+      announcePending();
+    }
+  }
+
+  // Tells the editor when the number of pending imports changes: saving waits
+  // for them.
+  function announcePending() {
+    const pending = pendingImports();
+    if (pending !== lastPending && !disposed) {
+      lastPending = pending;
+      changed();
+    }
+  }
+
+  // The upload queue announces every change of an entry. An upload removed
+  // from the queue gives up its import.
+  function onUploadsChanged() {
+    for (const record of [...imports]) {
+      if (record.upload && !state.uploads.includes(record.upload)) {
+        imports.delete(record);
+      }
+    }
+    announcePending();
+  }
+  document.addEventListener('livechat:uploads', onUploadsChanged);
 
   // Picks an existing board item: unlike a local import it does not upload
   // anything, it only references the item in the compose payload.
@@ -1054,6 +1290,9 @@ export function createMontageTimeline({
     disposed = true;
     closeContextMenu();
     window.removeEventListener('resize', onResize);
+    document.removeEventListener('livechat:uploads', onUploadsChanged);
+    imports.clear();
+    sourcePeaks.clear();
     for (const mediaUrl of pendingObjectUrls) {
       URL.revokeObjectURL(mediaUrl);
     }
@@ -1088,6 +1327,9 @@ export function createMontageTimeline({
       markSelected(initialClipId);
     }
   }
+  if (initialFiles) {
+    openFiles(initialFiles);
+  }
 
   // The editor starts on exactly one untouched clip; anything else is a
   // montage the caller must export through the compose job.
@@ -1120,5 +1362,7 @@ export function createMontageTimeline({
     isEdited,
     keepSources,
     composePayload,
+    pendingImports,
+    setSourcePeaks,
   };
 }

@@ -218,8 +218,9 @@ test('la recette ne référence que les médias utilisés et remappe les indices
     [0, 1],
   );
   // The server picks the canvas from the first video clip: the recipe has no
-  // size of its own.
-  assert.deepEqual(Object.keys(payload.recipe), ['clips']);
+  // size of its own, only the clips and whether to level the mixed sound.
+  assert.deepEqual(Object.keys(payload.recipe), ['clips', 'normalize']);
+  assert.equal(payload.recipe.normalize, true, 'le son de la vidéo et la musique sont mixés');
   assert.equal(payload.mediaKind, 'video');
   // The model keeps times on the millisecond: the recipe carries that exact,
   // readable number, the one the model checked.
@@ -553,13 +554,13 @@ test('le clip le plus haut sous la tête est celui que la lecture suit', () => {
 // Placement and recipe rules, one test per rule, down to the edge cases that
 // the mutation run showed untested.
 
-test('un montage neuf a une piste vidéo et une piste son, visibles et audibles', () => {
+test('un montage neuf a une piste vidéo et une piste son, visibles, audibles, à 100 % et sans nom', () => {
   assert.deepEqual(createMontage(), {
     sources: [],
     clips: [],
     tracks: [
-      { kind: 'video', layer: 0, muted: false, hidden: false },
-      { kind: 'audio', layer: 0, muted: false, hidden: false },
+      { kind: 'video', layer: 0, muted: false, hidden: false, solo: false, volume: 1, label: '' },
+      { kind: 'audio', layer: 0, muted: false, hidden: false, solo: false, volume: 1, label: '' },
     ],
     playhead: 0,
     selectedClipId: null,

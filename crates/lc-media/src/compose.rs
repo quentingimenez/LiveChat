@@ -20,6 +20,13 @@
 //! then padded to the exact montage length. A montage with no audible clip is
 //! rendered without an audio stream, like a video edit without sound.
 //!
+//! A recipe asking for `normalize` (the editor does when several lanes are
+//! mixed, such as the tracks of a recording) has its mix measured first with
+//! `ebur128` ([`build_measure_args`]); the render then moves the whole mix to
+//! the configured loudness with one gain and a limiter, like the normalizer
+//! does for a single file (see [`AudioLevel`]). The rendered file is ingested
+//! as an edit and never normalized again: this is the only leveling it gets.
+//!
 //! Speed is applied to both picture (`setpts`) and sound (`atempo`), so a clip
 //! keeps its synchronization.
 
@@ -32,7 +39,10 @@ use crate::config::{MediaConfig, VideoEncoder};
 use crate::edit::EditRecipe;
 use crate::error::{MediaError, MediaErrorCode, MediaResult};
 use crate::process;
-use crate::transcode::{has_nvenc, resolve_video_encoder, AUDIO_BITRATE};
+use crate::transcode::{
+    audio_level_filter, has_nvenc, level_from_measurement, resolve_video_encoder, AudioLevel,
+    AUDIO_BITRATE, LOUDNESS_FILTER,
+};
 
 /// Most clips accepted in one montage.
 pub const MAX_CLIPS: usize = 50;
@@ -104,9 +114,11 @@ pub struct ComposeClip {
     ///
     /// The caller renders the edited file first, then points the clip at it:
     /// `in_sec` and `out_sec` (source seconds) are projected through the
-    /// edit's kept ranges, `volume` becomes neutral since the edit applied its
-    /// own, and `speed` stays as sent because the rendered file is already real
-    /// time (see `project_clip_onto_render` in [`crate::edit`]).
+    /// edit's kept ranges, while `volume` and `speed` stay as sent: they are
+    /// the clip's own gain (its lane's volume included) and speed on the
+    /// timeline, applied over the rendered file, which already carries the
+    /// edit's volume and speed (see `project_clip_onto_render` in
+    /// [`crate::edit`]).
     #[serde(default)]
     pub edit: Option<EditRecipe>,
 }
@@ -136,6 +148,9 @@ impl Default for ComposeClip {
 pub struct ComposeRecipe {
     /// Clips of both tracks.
     pub clips: Vec<ComposeClip>,
+    /// Moves the mixed sound to the configured loudness (see the module
+    /// documentation). Absent: the mix keeps the level of its clips.
+    pub normalize: bool,
 }
 
 /// A stored media used by a montage. Built by the caller after probing the
@@ -207,6 +222,8 @@ pub struct ComposePlan {
     pub has_video: bool,
     /// `true` when at least one clip is audible.
     pub has_audio: bool,
+    /// `true` when the recipe asked for a normalized mix and there is one.
+    pub normalize: bool,
 }
 
 impl ComposePlan {
@@ -402,6 +419,7 @@ impl ComposeRecipe {
             clips,
             has_video,
             has_audio,
+            normalize: self.normalize && has_audio,
         })
     }
 }
@@ -447,12 +465,19 @@ fn even(value: u32) -> u32 {
 }
 
 /// The `-filter_complex` graph of a montage. Its outputs are `[v]` when the
-/// plan has a picture and `[a]` when it has sound.
-pub fn build_filter_graph(plan: &ComposePlan) -> String {
+/// plan has a picture and `[a]` when it has sound; `level` is applied to the
+/// whole mix (see [`measure_compose_level`]).
+pub fn build_filter_graph(plan: &ComposePlan, level: &AudioLevel) -> String {
+    let mut graph = video_graph(plan);
+    graph.extend(audio_graph(plan, audio_level_filter(level), None));
+    graph.join(";")
+}
+
+/// Statements drawing the picture, ending at `[v]`; none without a picture.
+fn video_graph(plan: &ComposePlan) -> Vec<String> {
     let mut graph: Vec<String> = Vec::new();
     let duration = num(plan.duration_sec);
     let mut video_base: Option<String> = None;
-    let mut audio_inputs: Vec<String> = Vec::new();
 
     if plan.has_video {
         graph.push(format!(
@@ -499,10 +524,20 @@ pub fn build_filter_graph(plan: &ComposePlan) -> String {
         video_base = Some(format!("vo{input}"));
     }
 
-    for clip in &plan.clips {
-        if !clip.contributes_audio {
-            continue;
-        }
+    if let Some(video) = video_base {
+        graph.push(format!("[{video}]format=yuv420p[v]"));
+    }
+    graph
+}
+
+/// Statements mixing the sound, ending at `[a]`; none without sound.
+///
+/// `level` is placed right after the mix, before the padding; `meter` after
+/// the last format, so it reads the whole mix as the render receives it.
+fn audio_graph(plan: &ComposePlan, level: Option<String>, meter: Option<&str>) -> Vec<String> {
+    let mut graph: Vec<String> = Vec::new();
+    let mut inputs: Vec<String> = Vec::new();
+    for clip in plan.clips.iter().filter(|clip| clip.contributes_audio) {
         let input = clip.input;
         let mut filters = vec![
             format!("atrim=duration={}", num(clip.out_sec - clip.in_sec)),
@@ -520,33 +555,28 @@ pub fn build_filter_graph(plan: &ComposePlan) -> String {
             (clip.start_sec * 1000.0).round() as u64
         ));
         graph.push(format!("[{input}:a:0]{}[ac{input}]", filters.join(",")));
-        audio_inputs.push(format!("ac{input}"));
+        inputs.push(format!("[ac{input}]"));
     }
-
-    if let Some(video) = video_base {
-        graph.push(format!("[{video}]format=yuv420p[v]"));
+    if inputs.is_empty() {
+        return graph;
     }
-    if !audio_inputs.is_empty() {
-        let (head, separator) = if audio_inputs.len() == 1 {
-            (format!("[{}]", audio_inputs[0]), "")
-        } else {
-            let inputs: String = audio_inputs
-                .iter()
-                .map(|name| format!("[{name}]"))
-                .collect();
-            (
-                format!(
-                    "{inputs}amix=inputs={}:duration=longest:dropout_transition=0:normalize=0",
-                    audio_inputs.len()
-                ),
-                ",",
-            )
-        };
-        graph.push(format!(
-            "{head}{separator}apad=whole_dur={duration},atrim=0:{duration},aformat=sample_rates={SAMPLE_RATE}:channel_layouts=stereo[a]"
+    let duration = num(plan.duration_sec);
+    let mut chain: Vec<String> = Vec::new();
+    if inputs.len() > 1 {
+        chain.push(format!(
+            "amix=inputs={}:duration=longest:dropout_transition=0:normalize=0",
+            inputs.len()
         ));
     }
-    graph.join(";")
+    chain.extend(level);
+    chain.push(format!("apad=whole_dur={duration}"));
+    chain.push(format!("atrim=0:{duration}"));
+    chain.push(format!(
+        "aformat=sample_rates={SAMPLE_RATE}:channel_layouts=stereo"
+    ));
+    chain.extend(meter.map(str::to_owned));
+    graph.push(format!("{}{}[a]", inputs.concat(), chain.join(",")));
+    graph
 }
 
 /// `atempo` factors multiplying to `speed` (each one in ffmpeg's usual range).
@@ -571,12 +601,14 @@ fn atempo_factors(speed: f64) -> Vec<f64> {
 /// `-i`), so ffmpeg jumps to the clip instead of decoding the source from its
 /// start. The graph then trims that already-seeked input from zero.
 ///
+/// `level` is the treatment of the mix (see [`measure_compose_level`]).
 /// `encoder` and `preset` are only used by a video montage (see
 /// [`resolve_video_encoder`]).
 pub fn build_compose_args(
     sources: &[ComposeSource],
     output: &Path,
     plan: &ComposePlan,
+    level: &AudioLevel,
     encoder: &str,
     preset: &str,
 ) -> Vec<String> {
@@ -584,20 +616,10 @@ pub fn build_compose_args(
         .iter()
         .map(|arg| (*arg).to_string())
         .collect();
-    for clip in &plan.clips {
-        let source = &sources[clip.source];
-        args.extend([
-            "-ss".to_string(),
-            num(clip.in_sec),
-            "-t".to_string(),
-            num(clip.out_sec - clip.in_sec),
-            "-i".to_string(),
-            source.path.display().to_string(),
-        ]);
-    }
+    push_clip_inputs(&mut args, sources, plan);
     args.extend([
         "-filter_complex".to_string(),
-        build_filter_graph(plan),
+        build_filter_graph(plan, level),
         "-t".to_string(),
         num(plan.duration_sec),
     ]);
@@ -630,8 +652,72 @@ pub fn build_compose_args(
     args
 }
 
+/// One seeked input per clip, in plan order (see [`build_compose_args`]).
+fn push_clip_inputs(args: &mut Vec<String>, sources: &[ComposeSource], plan: &ComposePlan) {
+    for clip in &plan.clips {
+        let source = &sources[clip.source];
+        args.extend([
+            "-ss".to_string(),
+            num(clip.in_sec),
+            "-t".to_string(),
+            num(clip.out_sec - clip.in_sec),
+            "-i".to_string(),
+            source.path.display().to_string(),
+        ]);
+    }
+}
+
+/// ffmpeg arguments measuring the montage's mix: the same inputs and sound
+/// statements as the render, without the picture, metered by `ebur128` (its
+/// summary goes to stderr, read by [`crate::transcode::parse_loudness`]).
+pub fn build_measure_args(sources: &[ComposeSource], plan: &ComposePlan) -> Vec<String> {
+    let mut args = vec!["-hide_banner".to_string(), "-nostats".to_string()];
+    push_clip_inputs(&mut args, sources, plan);
+    args.extend([
+        "-filter_complex".to_string(),
+        audio_graph(plan, None, Some(LOUDNESS_FILTER)).join(";"),
+        "-map".to_string(),
+        "[a]".to_string(),
+        "-f".to_string(),
+        "null".to_string(),
+        "-".to_string(),
+    ]);
+    args
+}
+
+/// Treatment of the montage's mix: measured when the plan asks for a
+/// normalized mix and normalization is enabled, kept otherwise. A failed
+/// measurement falls back to single-pass `loudnorm` rather than failing the
+/// render.
+pub async fn measure_compose_level(
+    sources: &[ComposeSource],
+    plan: &ComposePlan,
+    config: &MediaConfig,
+) -> AudioLevel {
+    if !plan.normalize || !config.video.audio_normalize {
+        return AudioLevel::Keep;
+    }
+    let started = std::time::Instant::now();
+    let measured = process::run_command(
+        &config.tools.ffmpeg,
+        &build_measure_args(sources, plan),
+        config.download.timeout,
+        MediaErrorCode::TranscodeFailed,
+    )
+    .await
+    .map(|output| output.stderr);
+    let level = level_from_measurement(measured, &config.video.loudnorm);
+    tracing::info!(
+        ?level,
+        measure_ms = crate::ingest::elapsed_ms(started),
+        "montage : volume du mixage mesuré"
+    );
+    level
+}
+
 /// Renders the montage into `output`, retrying a failed NVENC encode with
-/// libx264 like the normalizer and the editor.
+/// libx264 like the normalizer and the editor. A normalized montage has its
+/// mix measured first (see [`measure_compose_level`]).
 pub async fn apply_compose(
     sources: &[ComposeSource],
     output: &Path,
@@ -646,8 +732,9 @@ pub async fn apply_compose(
                 has_nvenc(&config.tools.ffmpeg, timeout).await
             }
         };
+    let level = measure_compose_level(sources, plan, config).await;
     let (encoder, preset) = resolve_video_encoder(&config.video, nvenc_available);
-    let args = build_compose_args(sources, output, plan, &encoder, &preset);
+    let args = build_compose_args(sources, output, plan, &level, &encoder, &preset);
     let first = process::run_command(
         &config.tools.ffmpeg,
         &args,
@@ -663,7 +750,7 @@ pub async fn apply_compose(
     }
     tracing::warn!(%error, "échec NVENC pendant un montage, nouvelle tentative en libx264");
     let (encoder, preset) = resolve_video_encoder(&config.video, false);
-    let args = build_compose_args(sources, output, plan, &encoder, &preset);
+    let args = build_compose_args(sources, output, plan, &level, &encoder, &preset);
     process::run_command(
         &config.tools.ffmpeg,
         &args,
@@ -725,7 +812,11 @@ mod tests {
     }
 
     fn plan(clips: Vec<ComposeClip>, sources: &[ComposeSource]) -> Result<ComposePlan, String> {
-        ComposeRecipe { clips }.plan(sources, 1080)
+        ComposeRecipe {
+            clips,
+            ..ComposeRecipe::default()
+        }
+        .plan(sources, 1080)
     }
 
     fn source_sized(width: u32, height: u32) -> ComposeSource {
@@ -799,7 +890,14 @@ mod tests {
             plan(vec![clip(0, ComposeTrack::Video, 0.0, 0.0, 3.0)], &sources).expect("plan");
         let quality = crate::transcode::nvenc_quality_args();
         let args_for = |encoder: &str| {
-            build_compose_args(&sources, Path::new("sortie.mp4"), &planned, encoder, "p4")
+            build_compose_args(
+                &sources,
+                Path::new("sortie.mp4"),
+                &planned,
+                &AudioLevel::Keep,
+                encoder,
+                "p4",
+            )
         };
         let has_quality =
             |args: &[String]| args.windows(quality.len()).any(|window| window == quality);
@@ -918,6 +1016,7 @@ mod tests {
         source.height = Some(2160);
         let plan = ComposeRecipe {
             clips: vec![clip(0, ComposeTrack::Video, 0.0, 0.0, 2.0)],
+            ..ComposeRecipe::default()
         }
         .plan(&[source], 1080)
         .expect("plan");
@@ -965,6 +1064,7 @@ mod tests {
         // The default 1280x720 is clamped by the configured maximum height.
         let recipe = ComposeRecipe {
             clips: vec![clip(0, ComposeTrack::Audio, 0.0, 0.0, 2.0)],
+            ..ComposeRecipe::default()
         };
         let clamped = recipe.plan(&sources, 480).expect("plan");
         assert_eq!((clamped.width, clamped.height), (852, 480));
@@ -1024,7 +1124,7 @@ mod tests {
             &sources,
         )
         .expect("plan");
-        let graph = build_filter_graph(&planned);
+        let graph = build_filter_graph(&planned, &AudioLevel::Keep);
         assert!(graph.contains("color=c=black:s=1920x1080"));
         assert!(graph.contains("setpts=(PTS-STARTPTS)/1+0/TB"));
         assert!(
@@ -1050,7 +1150,7 @@ mod tests {
             &sources,
         )
         .expect("plan");
-        let graph = build_filter_graph(&planned);
+        let graph = build_filter_graph(&planned, &AudioLevel::Keep);
         assert_eq!(
             graph.matches("overlay=x=(W-w)/2:y=(H-h)/2").count(),
             2,
@@ -1066,7 +1166,7 @@ mod tests {
         silent.muted = true;
         let planned = plan(vec![silent], &sources).expect("plan");
         assert!(!planned.has_audio);
-        let graph = build_filter_graph(&planned);
+        let graph = build_filter_graph(&planned, &AudioLevel::Keep);
         assert!(!graph.contains("[a]"));
         assert!(!graph.contains("amix"));
     }
@@ -1080,6 +1180,7 @@ mod tests {
             &sources,
             Path::new("sortie.mp4"),
             &planned,
+            &AudioLevel::Keep,
             "libx264",
             "ultrafast",
         );
@@ -1105,6 +1206,7 @@ mod tests {
             &sources,
             Path::new("sortie.mp4"),
             &planned,
+            &AudioLevel::Keep,
             "libx264",
             "ultrafast",
         );
@@ -1142,7 +1244,7 @@ mod tests {
             &sources,
         )
         .expect("plan");
-        let graph = build_filter_graph(&planned);
+        let graph = build_filter_graph(&planned, &AudioLevel::Keep);
         assert!(!graph.contains("trim=start="), "{graph}");
         assert!(!graph.contains("atrim=start="), "{graph}");
         assert!(graph.contains("trim=duration=3,"), "{graph}");
@@ -1184,7 +1286,7 @@ mod tests {
         let lower = clip(0, ComposeTrack::Video, 0.0, 2.0, 5.0);
         // Input order puts V2 first: the graph must still paint V1, then V2.
         let planned = plan(vec![upper, lower], &sources).expect("plan");
-        let graph = build_filter_graph(&planned);
+        let graph = build_filter_graph(&planned, &AudioLevel::Keep);
         let first = graph.find("[bg][vc1]").expect("V1 overlay");
         let second = graph.find("[vo1][vc0]").expect("V2 overlay");
         assert!(first < second, "graph paints V2 before V1: {graph}");
@@ -1201,7 +1303,7 @@ mod tests {
         assert_eq!(planned.output_kind(), MediaKind::Audio);
         assert!(!planned.clips[0].contributes_video);
         assert!(planned.clips[0].contributes_audio);
-        let graph = build_filter_graph(&planned);
+        let graph = build_filter_graph(&planned, &AudioLevel::Keep);
         assert!(!graph.contains("[v]"));
         assert!(graph.contains("[a]"));
     }
@@ -1266,6 +1368,229 @@ mod tests {
         assert_eq!(
             value["clips"][0]["edit"]["crop"]["width"].as_f64(),
             Some(0.5)
+        );
+    }
+
+    /// A measured mix 4.5 dB under the target, limited at -1.5 dBTP.
+    fn raised() -> AudioLevel {
+        AudioLevel::Gain {
+            gain_db: 4.5,
+            limit: 0.841,
+        }
+    }
+
+    /// Two sound lanes playing together for 3 s.
+    fn two_lanes() -> ([ComposeSource; 2], ComposePlan) {
+        let sources = [
+            source(MediaKind::Audio, 10.0, true),
+            source(MediaKind::Audio, 10.0, true),
+        ];
+        let mut second = clip(1, ComposeTrack::Audio, 0.0, 0.0, 3.0);
+        second.layer = 1;
+        let planned = plan(
+            vec![clip(0, ComposeTrack::Audio, 0.0, 0.0, 3.0), second],
+            &sources,
+        )
+        .expect("plan");
+        (sources, planned)
+    }
+
+    fn filter_complex(args: &[String]) -> String {
+        args.windows(2)
+            .find(|pair| pair[0] == "-filter_complex")
+            .map(|pair| pair[1].clone())
+            .expect("-filter_complex")
+    }
+
+    #[test]
+    fn a_recipe_asks_for_a_normalized_mix_only_when_told() {
+        let told: ComposeRecipe = serde_json::from_value(serde_json::json!({
+            "clips": [{"source": 0, "outSec": 2}],
+            "normalize": true
+        }))
+        .expect("recette");
+        assert!(told.normalize);
+        let untold: ComposeRecipe = serde_json::from_value(serde_json::json!({
+            "clips": [{"source": 0, "outSec": 2}]
+        }))
+        .expect("recette");
+        assert!(!untold.normalize, "champ absent : pas de normalisation");
+    }
+
+    #[test]
+    fn only_an_audible_montage_is_normalized() {
+        let sources = [source(MediaKind::Video, 10.0, true)];
+        let sound = clip(0, ComposeTrack::Video, 0.0, 0.0, 3.0);
+        let planned = |clip: &ComposeClip, normalize: bool| {
+            ComposeRecipe {
+                clips: vec![clip.clone()],
+                normalize,
+            }
+            .plan(&sources, 1080)
+            .expect("plan")
+        };
+        assert!(planned(&sound, true).normalize);
+        assert!(!planned(&sound, false).normalize);
+        let mut muted = sound;
+        muted.muted = true;
+        assert!(
+            !planned(&muted, true).normalize,
+            "a silent montage has no mix to level"
+        );
+    }
+
+    #[test]
+    fn the_measured_level_is_applied_once_to_the_whole_mix() {
+        let (_, planned) = two_lanes();
+        let graph = build_filter_graph(&planned, &raised());
+        // After the mix and before the padding: every lane moves together, and
+        // the padded silence is not part of what the limiter holds.
+        assert!(
+            graph.contains(
+                "normalize=0,volume=4.5dB,alimiter=limit=0.841:level=false:latency=true,apad=whole_dur=3"
+            ),
+            "{graph}"
+        );
+        assert_eq!(graph.matches("alimiter").count(), 1, "{graph}");
+
+        let loudnorm = AudioLevel::Loudnorm("loudnorm=I=-18:LRA=11:TP=-1.5".to_owned());
+        let graph = build_filter_graph(&planned, &loudnorm);
+        assert!(
+            graph.contains("normalize=0,loudnorm=I=-18:LRA=11:TP=-1.5,apad=whole_dur=3"),
+            "{graph}"
+        );
+        // The last format brings loudnorm's 192 kHz back to the mix rate.
+        assert!(
+            graph.ends_with("aformat=sample_rates=48000:channel_layouts=stereo[a]"),
+            "{graph}"
+        );
+
+        let kept = build_filter_graph(&planned, &AudioLevel::Keep);
+        assert!(kept.contains("normalize=0,apad=whole_dur=3"), "{kept}");
+        assert!(!kept.contains("alimiter"), "{kept}");
+        assert!(!kept.contains("loudnorm"), "{kept}");
+    }
+
+    #[test]
+    fn a_single_audible_clip_is_leveled_too() {
+        let sources = [source(MediaKind::Video, 10.0, true)];
+        let planned =
+            plan(vec![clip(0, ComposeTrack::Video, 0.0, 0.0, 3.0)], &sources).expect("plan");
+        let graph = build_filter_graph(&planned, &raised());
+        assert!(
+            graph.contains(
+                "[ac0]volume=4.5dB,alimiter=limit=0.841:level=false:latency=true,apad=whole_dur=3"
+            ),
+            "{graph}"
+        );
+    }
+
+    #[test]
+    fn render_args_carry_the_measured_level() {
+        let (sources, planned) = two_lanes();
+        let args = build_compose_args(
+            &sources,
+            Path::new("sortie.mp3"),
+            &planned,
+            &raised(),
+            "libx264",
+            "ultrafast",
+        );
+        let graph = filter_complex(&args);
+        assert_eq!(graph, build_filter_graph(&planned, &raised()));
+    }
+
+    #[test]
+    fn the_mix_is_measured_without_its_picture() {
+        let sources = [
+            source(MediaKind::Video, 10.0, true),
+            source(MediaKind::Audio, 10.0, true),
+        ];
+        let planned = plan(
+            vec![
+                clip(0, ComposeTrack::Video, 0.0, 2.0, 5.0),
+                clip(1, ComposeTrack::Audio, 1.0, 0.0, 2.0),
+            ],
+            &sources,
+        )
+        .expect("plan");
+        let args = build_measure_args(&sources, &planned);
+        let render = build_compose_args(
+            &sources,
+            Path::new("sortie.mp4"),
+            &planned,
+            &AudioLevel::Keep,
+            "libx264",
+            "ultrafast",
+        );
+        // The same seeked inputs as the render: the measured mix is the
+        // rendered one.
+        let inputs = |args: &[String]| -> Vec<Vec<String>> {
+            args.windows(6)
+                .filter(|window| window[0] == "-ss" && window[4] == "-i")
+                .map(<[String]>::to_vec)
+                .collect()
+        };
+        assert_eq!(inputs(&args).len(), 2, "{args:?}");
+        assert_eq!(inputs(&args), inputs(&render));
+
+        // The sound statements of the render, metered at the end, and nothing
+        // of the picture.
+        let graph = filter_complex(&args);
+        let rendered = build_filter_graph(&planned, &AudioLevel::Keep);
+        let sound: Vec<&str> = rendered
+            .split(';')
+            .filter(|statement| statement.contains(":a:0]") || statement.starts_with("[ac"))
+            .collect();
+        assert_eq!(sound.len(), 3, "two clips and the mix");
+        assert_eq!(
+            graph,
+            sound
+                .join(";")
+                .replace("[a]", ",ebur128=peak=true:framelog=verbose[a]")
+        );
+        assert!(
+            !graph.contains("[v]") && !graph.contains("color="),
+            "{graph}"
+        );
+
+        assert!(args.windows(2).any(|pair| pair == ["-map", "[a]"]));
+        assert!(args.ends_with(&["-f".to_owned(), "null".to_owned(), "-".to_owned()]));
+        assert!(args.contains(&"-nostats".to_owned()));
+        // The summary is printed at the `info` level: `-v error` would hide it.
+        assert!(!args.contains(&"error".to_owned()), "{args:?}");
+        assert!(!args.contains(&"-c:v".to_owned()), "{args:?}");
+    }
+
+    #[tokio::test]
+    async fn the_mix_is_measured_only_when_asked_and_allowed() {
+        let sources = [source(MediaKind::Audio, 10.0, true)];
+        let clips = vec![clip(0, ComposeTrack::Audio, 0.0, 0.0, 3.0)];
+        let planned = |normalize: bool| {
+            ComposeRecipe {
+                clips: clips.clone(),
+                normalize,
+            }
+            .plan(&sources, 1080)
+            .expect("plan")
+        };
+        let mut config = MediaConfig::default();
+        // No such program: a measurement that runs fails, and falls back to
+        // single-pass loudnorm instead of failing the render.
+        config.tools.ffmpeg = PathBuf::from("lc-media-test-no-ffmpeg");
+        assert_eq!(
+            measure_compose_level(&sources, &planned(false), &config).await,
+            AudioLevel::Keep
+        );
+        assert_eq!(
+            measure_compose_level(&sources, &planned(true), &config).await,
+            AudioLevel::Loudnorm(config.video.loudnorm.filter())
+        );
+        // Normalization turned off on the server wins over the recipe.
+        config.video.audio_normalize = false;
+        assert_eq!(
+            measure_compose_level(&sources, &planned(true), &config).await,
+            AudioLevel::Keep
         );
     }
 }

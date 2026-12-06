@@ -10,7 +10,7 @@
 //!   TypeScript et la cible Rust (goldens, normalisation, rapport). Voir
 //!   `docs/rust/parity-harness.md`.
 //! - `verify [--offline] [--mutants]` : local verification pipeline (fmt,
-//!   clippy, tests, doctests, deny, plus mutants with `--mutants`) with one
+//!   clippy, tests, doctests, loom, deny, plus mutants with `--mutants`) with one
 //!   verdict line per stage; the exit code is the number of failed stages.
 //!
 //! `--help` affiche l'aide. La CLI est analysée à la main, volontairement :
@@ -41,7 +41,7 @@ USAGE :
 COMMANDES :
     migrate-legacy    Migre une base SQLite legacy (serveur Prisma 5.22) vers le schéma 3.0.
     parity            Harnais de parité HTTP legacy TS ↔ cible Rust (`parity help` pour l'aide).
-    verify            Local verification pipeline (fmt, clippy, tests, doctests, deny).
+    verify            Local verification pipeline (fmt, clippy, tests, doctests, loom, deny).
     loadtest          WebSocket load harness: boots a real lc-server, drives
                       overlay clients plus an ingest poster, checks budgets.
 

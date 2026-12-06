@@ -21,7 +21,7 @@ Le protocole v2 est **gelé** ([`docs/rust/protocol-v2.md`](../../../docs/rust/p
    ```powershell
    cargo xtask verify --offline
    ```
-   (fmt, clippy, nextest, doctests, cargo deny ; exit 0 exigé, `--locked --offline`
+   (fmt, clippy, nextest, doctests, loom, cargo deny ; exit 0 exigé, `--locked --offline`
    partout.)
 4. **Mutation — le test attrape-t-il quoi que ce soit ?**
    ```powershell

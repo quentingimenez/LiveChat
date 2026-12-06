@@ -14,7 +14,8 @@
 |---|---|---|---|
 | Pré-prod | Unité / intégration / doctests | `cargo xtask verify --offline` | exit 0 exigé ; CI `rust.yml` bloquante |
 | Pré-prod | Contrats HTTP + WS | idem — `apps/lc-server/tests/contracts.rs` (clés `/health` exactes, 401 admin anonyme), matrice HELLO des versions dans `apps/lc-server/src/ws/tests.rs` | incluse dans la batterie |
-| Pré-prod | Propriétés (proptest) | idem — `crates/{lc-protocol,lc-media,lc-db}/tests/properties.rs` | incluse dans la batterie |
+| Pré-prod | Propriétés (proptest) | idem — `crates/{lc-protocol,lc-media,lc-db,lc-mic-ring}/tests/properties.rs` | incluse dans la batterie |
+| Pré-prod | Concurrence (loom) | idem, stage `loom` — `crates/lc-mic-ring/tests/loom.rs` avec `RUSTFLAGS=--cfg loom` et `CARGO_TARGET_DIR=target/loom` (job `loom` de `rust.yml`) | incluse dans la batterie ; CI bloquante |
 | Pré-prod | Fuzz | `cargo test --manifest-path fuzz/Cargo.toml --no-default-features --lib --locked --offline` (seeds + golden sur stable) ; nightly : `cargo fuzz run` 45 s par cible | seeds + golden verts ; nightly advisory |
 | Pré-prod | Mutation | `cargo xtask verify --offline --mutants` (lignes du diff, kill-or-justify) ; nightly : 6 scopes mesurés notés contre [`scripts/mutants-baseline.json`](../../scripts/mutants-baseline.json) | local : 0 manqué **non justifié** en `crates/` et `apps/` (le manqué justifié du scope nightly `lc-db-queue`, `playback_jobs.rs:211`, est hors diff local) ; nightly : score ≥ baseline et total ≥ `min_mutants` ; un scope encore provisoire échoue explicitement au lieu de passer sans mesure (garde-fou inutilisé aujourd'hui) |
 | Test | Charge | `cargo xtask loadtest --clients 20 --duration-secs 20` (budgets : p95 HELLO ≤ 250 ms, 0 erreur WS/ingest, 0 déconnexion, accueils = clients, pas de fuite fd sous Linux, p95 board signé ≤ 250 ms à 200 items, p95 média signé ≤ 250 ms, p95 ack `media.trigger` ≤ 250 ms à 10/s) ; nightly : 50 clients / 60 s avec les mêmes budgets | exit 0 local ; nightly advisory |
@@ -67,7 +68,7 @@
 ## 4. Usage local
 
 ```powershell
-cargo xtask verify --offline                                              # fmt, clippy, nextest, doctests, cargo deny
+cargo xtask verify --offline                                              # fmt, clippy, nextest, doctests, loom, cargo deny
 cargo xtask verify --offline --mutants                                    # + mutation du diff (kill-or-justify, §5)
 cargo xtask loadtest --clients 20 --duration-secs 20                      # harnais de charge + budgets
 powershell -NoProfile -File scripts/release/tests/run-tests.ps1            # harnais PowerShell de release (Canary inclus)

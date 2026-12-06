@@ -72,6 +72,7 @@ Conventions appliquées dans tout le module :
 | `http/overlay/say.rs` | `POST /overlay/say` : synthèse vocale depuis le board (équivalent de `/dire` et `/cdire`) | `say`, `parse_request` ; tests `say_tests.rs` (Piper remplacé par `fixtures/fake-piper.*`) |
 | `http/overlay/ingest_code.rs` | codes d'appairage de l'extension et de l'app Android, jeton du raccourci iOS | `create_ingest_code`, `create_ingest_client`, `ingest_client_kind` |
 | `http/overlay/personal_devices.rs` | appareils personnels de « Mon profil » : liste et révocation | `list_personal_devices`, `revoke_personal_overlay`, `revoke_personal_ingest` ; tests `personal_devices_tests.rs` |
+| `http/overlay/soundboard.rs` | soundboard personnelle du membre : lecture, sons, catégories, ordre, push `soundboard.changed` | `get_soundboard`, `put_entry`, `create_category`, `put_order`, `push_changed` ; tests `soundboard_tests.rs` |
 | `http/overlay/tests.rs` | 15 tests in-process + 1 test unitaire | liste §11 |
 
 ## 3. Table des routes
@@ -98,6 +99,13 @@ Conventions appliquées dans tout le module :
 | `GET` | `/overlay/media-board/media/{assetId}` | URL signée (`clientId`, `exp`, `sig`) | `media_board.rs:get_media` | `200`/`206`, binaire |
 | `PATCH` | `/overlay/media-board/items/{itemId}` | `Authorization: Bearer` | `media_board.rs:update_item` | `200 {updated:true,item}` |
 | `DELETE` | `/overlay/media-board/items/{itemId}` | `Authorization: Bearer` | `media_board.rs:delete_item` | `200 {deleted}` |
+| `GET` | `/overlay/soundboard` | `Authorization: Bearer` (membre, `ViewBoard`) | `soundboard.rs:get_soundboard` | `200 {guildId,categories,entries,limits}` (§7.7) |
+| `PUT` | `/overlay/soundboard/entries/{itemId}` | `Authorization: Bearer` (membre, `ViewBoard`, refusé en lecture seule) | `soundboard.rs:put_entry` | `200 {entry}` |
+| `DELETE` | `/overlay/soundboard/entries/{itemId}` | idem | `soundboard.rs:delete_entry` | `200 {itemId,deleted}` |
+| `POST` | `/overlay/soundboard/categories` | idem | `soundboard.rs:create_category` | `201 {category}` |
+| `PATCH` | `/overlay/soundboard/categories/{categoryId}` | idem | `soundboard.rs:update_category` | `200 {category}` |
+| `DELETE` | `/overlay/soundboard/categories/{categoryId}` | idem | `soundboard.rs:delete_category` | `200 {categoryId,deleted:true}` |
+| `PUT` | `/overlay/soundboard/order` | idem | `soundboard.rs:put_order` | `200 {updated:true}` |
 | — | `/overlay/config` | — | **absent** | `404 {"error":"request_error"}` (fallback global) |
 
 Les routes protégées portent l'authentification via l'extracteur
@@ -907,6 +915,60 @@ Les échecs d'ingestion (`media_ingestion_failed`, `unsupported_media`,
 `media.ingestion`, avec un code REST/WS commun produit par
 `media_service_error_payload` / `upload_service_failure`.
 
+### 7.7 Soundboard personnelle (`/overlay/soundboard/*`, `soundboard.rs`)
+
+Chaque membre a sa soundboard, une par guilde : des sons choisis parmi les
+items audio et vidéo du board de sa guilde, rangés en catégories, chacun avec
+son volume (`0..=200` %, 100 par défaut) et un raccourci global facultatif ;
+chaque catégorie peut avoir un raccourci « son aléatoire ». L'overlay les joue
+en local (micro et casque), jamais par la file de la guilde : aucune nouvelle
+`Action`, `ViewBoard` suffit. Comme les favoris, elle est stockée ici et suit
+le membre sur tous ses appareils (tables `soundboard_*`, migration 0031).
+
+- `GET /overlay/soundboard` →
+  `{guildId, categories:[{id,name,position,randomAccelerator}],
+  entries:[{itemId,categoryId,position,volume,accelerator,item}],
+  limits:{entries:500,categories:50}}`, dans l'ordre du membre. `item` résume
+  l'item du board : `{title, kind, assetId, durationSec, processing, mediaUrl,
+  mediaUrlExpiresAt, artwork:{url,width,height}|null, favorite}` ; `mediaUrl`
+  est signé pour l'appareil appelant exactement comme la liste du board
+  (`null` pour un live), l'overlay met le fichier en cache par `assetId`.
+- `PUT /overlay/soundboard/entries/{itemId}` `{categoryId?, volume?,
+  accelerator?}` écrit **tous** les réglages du son : un champ absent prend sa
+  valeur par défaut. Un nouveau son va à la fin, un son modifié garde sa
+  place ; seul `PUT …/order` le déplace.
+- `POST …/categories` `{name, randomAccelerator?}` ; `PATCH
+  …/categories/{id}` `{name?, randomAccelerator?}` (absent = conservé,
+  `randomAccelerator: null` efface) ; `DELETE …/categories/{id}` laisse ses
+  sons sans catégorie.
+- `PUT /overlay/soundboard/order` `{categories:[id], entries:[itemId]}` : les
+  deux listes doivent nommer exactement les catégories et les sons du membre,
+  chacun une fois.
+- Un nom de catégorie fait 1 à 64 caractères après `trim`, un raccourci aussi ;
+  aucun caractère de contrôle. Un raccourci est comparé sans la casse ASCII et
+  unique par membre sur les sons et les catégories.
+
+Erreurs, dans l'ordre des contrôles :
+
+| Statut | Code | Cas |
+|--------|------|-----|
+| `401` | `unauthorized` | Bearer absent ou invalide |
+| `403` | `read_only_session` | écriture d'une session invitée, avant tout autre contrôle |
+| `403` | `member_required` | appareil sans membre, ou invité qui lit |
+| `403` | `forbidden` | `ViewBoard` refusé au rôle (ou invités sans board) |
+| `404` | `item_not_found` / `category_not_found` | item hors du board de la guilde, catégorie d'un autre membre ou inconnue |
+| `400` | `invalid_payload` | JSON illisible, volume hors `0..=200`, nom ou raccourci vide, trop long ou avec contrôle, identifiant malformé dans le corps |
+| `422` | `not_audible` | l'item est une image ou un live |
+| `409` | `accelerator_taken` / `category_name_taken` | raccourci ou nom déjà pris chez ce membre |
+| `409` | `order_mismatch` | l'ordre ne nomme pas exactement les catégories et sons du membre |
+| `409` | `soundboard_full` / `soundboard_categories_full` | 500 sons / 50 catégories |
+
+Chaque écriture acceptée envoie `soundboard.changed {guildId}` aux appareils
+actifs du membre, et à personne d'autre (`AdminHub::send_to_overlay_clients`,
+appareils lus au moment de l'envoi) ; une suppression sans effet n'envoie rien. Un
+item retiré du board quitte les soundboards par cascade : le `board.changed`
+habituel suffit à l'overlay pour recharger.
+
 ## 8. Configuration utilisée
 
 Les variables sont validées par `crate::config::Config` (aucune copie locale,
@@ -1011,6 +1073,18 @@ routeur **complet** via `crate::app::router` (middlewares réels) et
 | `upload_png_is_ingested_asynchronously_and_reuses_asset` (`media_upload_tests.rs`) | 202, registre `ready`, `media.ingestion`, `board.changed added`, doublon `created:false` sans seconde diffusion |
 | `failed_upload_reports_a_code_and_a_readable_message` (`media_upload_tests.rs`) | `unsupported_media` puis `media_ingestion_failed` + message |
 | `upload_over_size_limit_returns_413` / `read_only_session_is_rejected_before_body_read` | validations synchrones conservées |
+
+Soundboard personnelle (`soundboard_tests.rs`, routeur réel avec un hub qui enregistre les envois) :
+
+| Test | Couverture |
+|------|------------|
+| `a_member_builds_their_soundboard_and_reads_it_back` | catégorie, sons, réglages par défaut, ordre, URL signée lisible par l'appareil, item retiré du board → son retiré |
+| `categories_are_renamed_reordered_and_deleted` | `PATCH` (nom, raccourci effacé), ordre exact, suppression qui laisse les sons sans catégorie |
+| `members_never_see_or_touch_each_others_soundboard` | lecture et écritures isolées par membre, catégorie d'un autre → 404 |
+| `shortcut_conflicts_and_caps_are_refused` | `409 accelerator_taken` entre sons et catégories, sans la casse ; plafonds 500 / 50 à la frontière |
+| `unusable_items_and_payloads_are_refused_before_any_write` | `404`, `422 not_audible`, `400` (volume, nom, raccourci, identifiants), `409 order_mismatch` ; aucune ligne écrite, aucun push |
+| `guests_devices_without_member_and_hidden_boards_are_refused` | `401`, `403 read_only_session`, `403 member_required`, `403 forbidden` (`ViewBoard`) |
+| `every_change_is_pushed_to_the_members_devices_only` | `soundboard.changed` aux appareils actifs du membre seulement, jamais diffusé à la guilde |
 
 Commandes :
 

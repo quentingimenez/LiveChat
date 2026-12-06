@@ -117,6 +117,7 @@ mod personal_devices;
 mod profile_discord;
 pub(crate) mod queue;
 mod say;
+mod soundboard;
 
 pub(crate) use audit::record_playback_stop;
 pub(crate) use auth::AuthedOverlayClient;
@@ -296,6 +297,8 @@ mod queue_history_thumbnail_tests;
 #[cfg(test)]
 mod say_tests;
 #[cfg(test)]
+mod soundboard_tests;
+#[cfg(test)]
 mod tests;
 
 /// Sous-routeur monté par `crate::http::mod` puis `crate::app::router`.
@@ -427,7 +430,24 @@ pub fn router() -> Router<AppState> {
             "/overlay/queue/{job_id}/board",
             post(queue::add_job_to_board),
         )
-        .route("/overlay/say", post(say::say));
+        .route("/overlay/say", post(say::say))
+        .route("/overlay/soundboard", get(soundboard::get_soundboard))
+        .route(
+            "/overlay/soundboard/entries/{item_id}",
+            axum::routing::put(soundboard::put_entry).delete(soundboard::delete_entry),
+        )
+        .route(
+            "/overlay/soundboard/categories",
+            post(soundboard::create_category),
+        )
+        .route(
+            "/overlay/soundboard/categories/{category_id}",
+            axum::routing::patch(soundboard::update_category).delete(soundboard::delete_category),
+        )
+        .route(
+            "/overlay/soundboard/order",
+            axum::routing::put(soundboard::put_order),
+        );
 
     // Administrative routes of the guild: one audit layer journals each
     // successful mutation with the token's guild and member (see `audit`).

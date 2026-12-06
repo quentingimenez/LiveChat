@@ -86,13 +86,15 @@ async fn migration_fraiche_puis_idempotente() {
         "playback_jobs",
         "role_rights",
         "server_flags",
+        "soundboard_categories",
+        "soundboard_entries",
     ] {
         assert!(
             tables.iter().any(|table| table == expected),
             "table `{expected}` absente (tables : {tables:?})"
         );
     }
-    assert_eq!(tables.len(), 19, "tables inattendues : {tables:?}");
+    assert_eq!(tables.len(), 21, "tables inattendues : {tables:?}");
 
     // L'invariant « un seul PLAYING par guilde » est porté par un index unique
     // partiel créé par la migration 0002.
@@ -795,6 +797,229 @@ async fn migration_0029_accepte_les_lives_sans_perdre_le_board_ni_la_file() {
             .await
             .unwrap();
     assert_eq!(job_media, None, "ON DELETE SET NULL de la file");
+
+    let violations = sqlx::query("PRAGMA foreign_key_check")
+        .fetch_all(db.pool())
+        .await
+        .unwrap();
+    assert!(violations.is_empty(), "PRAGMA foreign_key_check non vide");
+}
+
+/// `(unique, partial)` flags of an index of `table`, `None` when it is absent.
+async fn index_flags(db: &Db, table: &str, index: &str) -> Option<(i64, i64)> {
+    sqlx::query_as(&format!(
+        "SELECT \"unique\", partial FROM pragma_index_list('{table}') WHERE name = ?"
+    ))
+    .bind(index)
+    .fetch_optional(db.pool())
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn migration_0031_ajoute_la_soundboard_sans_toucher_au_board() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("livechat.db");
+
+    // Base au schéma 0030 : un membre, un son sur le board, un favori.
+    let pool = pool_at_version(&dir, 30).await;
+    sqlx::query(
+        "INSERT INTO guild_members (id, guild_id, display_name, role, created_at) \
+         VALUES ('member-0031', '123456789012345678', 'Alice', 'MEMBER', ?)",
+    )
+    .bind(common::NOW_MS)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO media_assets ( \
+            id, source_hash, source_url, kind, mime, storage_path, size_bytes, status, \
+            last_accessed_at, expires_at, created_at \
+         ) VALUES ('audio-0031', 'hash-0031', 'https://example.test/son', 'AUDIO', \
+            'audio/mpeg', 'media/son', 10, 'READY', ?, ?, ?)",
+    )
+    .bind(common::NOW_MS)
+    .bind(common::NOW_MS)
+    .bind(common::NOW_MS)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO media_board_items (id, guild_id, media_asset_id, title, created_at) \
+         VALUES ('item-0031', '123456789012345678', 'audio-0031', 'Son', ?)",
+    )
+    .bind(common::NOW_MS)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO media_board_favorites (member_id, item_id, created_at) \
+         VALUES ('member-0031', 'item-0031', ?)",
+    )
+    .bind(common::NOW_MS)
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+
+    // Ouvre la même base avec les migrations embarquées : seule 0031 manque.
+    let db = Db::open(&path, &DbConfig::default()).await.unwrap();
+    let favorite: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM media_board_favorites \
+         WHERE member_id = 'member-0031' AND item_id = 'item-0031'",
+    )
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(favorite, 1, "le board et les favoris survivent à 0031");
+
+    for table in ["soundboard_categories", "soundboard_entries"] {
+        let strict: i64 =
+            sqlx::query_scalar("SELECT \"strict\" FROM pragma_table_list WHERE name = ?")
+                .bind(table)
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(strict, 1, "{table} doit être STRICT");
+    }
+    // Shortcuts: one partial unique index per table.
+    assert_eq!(
+        index_flags(
+            &db,
+            "soundboard_entries",
+            "idx_soundboard_entries_accelerator"
+        )
+        .await,
+        Some((1, 1))
+    );
+    assert_eq!(
+        index_flags(
+            &db,
+            "soundboard_categories",
+            "idx_soundboard_categories_accelerator"
+        )
+        .await,
+        Some((1, 1))
+    );
+    // Cascades from a board item or a category go through these indexes.
+    assert_index_definition(
+        &db,
+        "soundboard_entries",
+        "idx_soundboard_entries_item",
+        &["item_id"],
+    )
+    .await;
+    assert_index_definition(
+        &db,
+        "soundboard_entries",
+        "idx_soundboard_entries_category",
+        &["category_id"],
+    )
+    .await;
+
+    let insert_category = |id: &'static str, name: String, accelerator: Option<&'static str>| {
+        sqlx::query(
+            "INSERT INTO soundboard_categories \
+                (id, member_id, name, position, random_accelerator, created_at) \
+             VALUES (?, 'member-0031', ?, 0, ?, ?)",
+        )
+        .bind(id)
+        .bind(name)
+        .bind(accelerator)
+        .bind(common::NOW_MS)
+    };
+    insert_category("cat-1", "Memes".to_owned(), Some("Ctrl+K"))
+        .execute(db.pool())
+        .await
+        .unwrap();
+    // A shortcut is compared without ASCII case.
+    let error = insert_category("cat-2", "Autres".to_owned(), Some("ctrl+k"))
+        .execute(db.pool())
+        .await
+        .unwrap_err();
+    assert!(DbError::from(error).is_unique_violation());
+    let error = insert_category("cat-3", "Memes".to_owned(), None)
+        .execute(db.pool())
+        .await
+        .unwrap_err();
+    assert!(
+        DbError::from(error).is_unique_violation(),
+        "a name once per member"
+    );
+    for (id, name, accelerator) in [
+        ("cat-4", String::new(), None),
+        ("cat-5", "x".repeat(65), None),
+        ("cat-6", "Vide".to_owned(), Some("")),
+    ] {
+        let error = insert_category(id, name, accelerator)
+            .execute(db.pool())
+            .await
+            .unwrap_err();
+        assert!(DbError::from(error).is_check_violation(), "{id}");
+    }
+    insert_category("cat-7", "x".repeat(64), Some("Ctrl+L"))
+        .execute(db.pool())
+        .await
+        .expect("64 characters fit");
+
+    let insert_entry = |volume: i64, accelerator: Option<&'static str>| {
+        sqlx::query(
+            "INSERT INTO soundboard_entries \
+                (member_id, item_id, category_id, position, volume, accelerator, created_at) \
+             VALUES ('member-0031', 'item-0031', 'cat-1', 0, ?, ?, ?)",
+        )
+        .bind(volume)
+        .bind(accelerator)
+        .bind(common::NOW_MS)
+    };
+    for volume in [-1, 201] {
+        let error = insert_entry(volume, None)
+            .execute(db.pool())
+            .await
+            .unwrap_err();
+        assert!(DbError::from(error).is_check_violation(), "volume {volume}");
+    }
+    insert_entry(200, Some("Ctrl+S"))
+        .execute(db.pool())
+        .await
+        .expect("200 % is the loudest volume");
+    sqlx::query("DELETE FROM soundboard_entries")
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let volume: i64 = sqlx::query_scalar(
+        "INSERT INTO soundboard_entries (member_id, item_id, category_id, position, created_at) \
+         VALUES ('member-0031', 'item-0031', 'cat-1', 0, 0) RETURNING volume",
+    )
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        volume, 100,
+        "a sound plays at its original level by default"
+    );
+
+    // The category goes, its sound stays unsorted; the item goes, its sound too.
+    sqlx::query("DELETE FROM soundboard_categories WHERE id = 'cat-1'")
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let category: Option<String> = sqlx::query_scalar(
+        "SELECT category_id FROM soundboard_entries WHERE item_id = 'item-0031'",
+    )
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(category, None);
+    sqlx::query("DELETE FROM media_board_items WHERE id = 'item-0031'")
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM soundboard_entries")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
 
     let violations = sqlx::query("PRAGMA foreign_key_check")
         .fetch_all(db.pool())

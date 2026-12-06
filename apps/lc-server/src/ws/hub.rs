@@ -642,6 +642,46 @@ impl Hub {
         delivered
     }
 
+    /// Sends one protocol message to every socket of the given overlay
+    /// clients of a guild (`soundboard.changed` to a member's devices).
+    ///
+    /// Only the guild's room is searched: an id of another guild's client gets
+    /// nothing. Returns the number of sockets that accepted the frame.
+    pub(crate) fn send_to_overlay_clients(
+        &self,
+        guild_id: &GuildId,
+        client_ids: &[Uuid],
+        message: ServerMessage,
+    ) -> usize {
+        let envelope = ServerEnvelope::new(
+            self.next_message_id(message_prefix(&message)),
+            now_ms(),
+            message,
+        );
+        let text = match serde_json::to_string(&envelope) {
+            Ok(text) => text,
+            Err(error) => {
+                warn!(error = %error, "sérialisation d'un message serveur impossible");
+                return 0;
+            }
+        };
+        let inner = self.lock_inner();
+        let Some(room) = inner.guilds.get(guild_id) else {
+            return 0;
+        };
+        let mut delivered = 0;
+        for connection_id in room {
+            let Some(connection) = inner.connections.get(connection_id) else {
+                continue;
+            };
+            if client_ids.contains(&connection.client_uuid) && connection.enqueue_text(text.clone())
+            {
+                delivered += 1;
+            }
+        }
+        delivered
+    }
+
     /// Construit la liste des pairs d'une guilde (dédupliquée par client,
     /// triée par libellé puis `clientId`, tronquée à [`MAX_PEERS`]).
     pub(crate) fn peer_list(&self, guild_id: &GuildId) -> Vec<PeerInfo> {
@@ -1445,6 +1485,7 @@ pub(crate) fn message_prefix(message: &ServerMessage) -> &'static str {
         ServerMessage::DeviceSettings(_) => "device-settings",
         ServerMessage::SessionChanged(_) => "session-changed",
         ServerMessage::RightsChanged(_) => "rights-changed",
+        ServerMessage::SoundboardChanged(_) => "soundboard-changed",
     }
 }
 
@@ -1606,6 +1647,7 @@ mod tests {
     use super::*;
     use lc_protocol::{
         AdminChangeKind, AdminChangedPayload, RightsChangedPayload, SessionChangedPayload,
+        SoundboardChangedPayload,
     };
 
     fn registered_hub() -> (Arc<Hub>, Uuid, Uuid) {
@@ -1695,6 +1737,72 @@ mod tests {
         }
     }
 
+    /// Registers one socket of `client` in `guild` and returns its frames.
+    fn connect(hub: &Hub, guild: &GuildId, client: OverlayClientId) -> mpsc::Receiver<OutFrame> {
+        let (sender, receiver) = mpsc::channel(OUTBOUND_QUEUE_CAPACITY);
+        hub.register(
+            guild.clone(),
+            client,
+            client.to_canonical(),
+            "poste".to_owned(),
+            SessionMode::Normal,
+            None,
+            None,
+            sender,
+        )
+        .expect("connexion enregistrée");
+        receiver
+    }
+
+    /// The guild of the `soundboard.changed` frame waiting in `receiver`.
+    fn soundboard_change(receiver: &mut mpsc::Receiver<OutFrame>) -> Option<String> {
+        let Ok(OutFrame::Text(text)) = receiver.try_recv() else {
+            return None;
+        };
+        let envelope: ServerEnvelope = serde_json::from_str(&text).expect("enveloppe");
+        match envelope.message {
+            ServerMessage::SoundboardChanged(payload) => Some(payload.guild_id),
+            other => panic!("message inattendu : {other:?}"),
+        }
+    }
+
+    #[test]
+    fn soundboard_changes_reach_only_the_given_clients_of_the_guild() {
+        let hub = Hub::new();
+        let guild = GuildId::parse("123456789012345678").expect("guilde");
+        let other_guild = GuildId::parse("987654321098765432").expect("guilde");
+        let laptop = OverlayClientId::new_v4();
+        let desktop = OverlayClientId::new_v4();
+        let neighbour = OverlayClientId::new_v4();
+        let elsewhere = OverlayClientId::new_v4();
+        let mut laptop_first = connect(&hub, &guild, laptop);
+        let mut laptop_second = connect(&hub, &guild, laptop);
+        let mut desktop_socket = connect(&hub, &guild, desktop);
+        let mut neighbour_socket = connect(&hub, &guild, neighbour);
+        let mut elsewhere_socket = connect(&hub, &other_guild, elsewhere);
+
+        let message = ServerMessage::SoundboardChanged(SoundboardChangedPayload {
+            guild_id: guild.as_str().to_owned(),
+        });
+        let targets = [laptop.as_uuid(), desktop.as_uuid(), elsewhere.as_uuid()];
+        assert_eq!(
+            hub.send_to_overlay_clients(&guild, &targets, message.clone()),
+            3,
+            "both sockets of the laptop and the desktop's"
+        );
+        for receiver in [&mut laptop_first, &mut laptop_second, &mut desktop_socket] {
+            assert_eq!(soundboard_change(receiver).as_deref(), Some(guild.as_str()));
+        }
+        assert_eq!(soundboard_change(&mut neighbour_socket), None);
+        assert_eq!(
+            soundboard_change(&mut elsewhere_socket),
+            None,
+            "a client of another guild is not reached through this guild"
+        );
+        assert_eq!(hub.send_to_overlay_clients(&guild, &[], message), 0);
+        assert_eq!(soundboard_change(&mut laptop_first), None);
+    }
+
     #[test]
     fn new_server_messages_have_a_stable_prefix() {
         assert_eq!(
@@ -1710,6 +1818,14 @@ mod tests {
         assert_eq!(
             message_prefix(&ServerMessage::RightsChanged(RightsChangedPayload {})),
             "rights-changed"
+        );
+        assert_eq!(
+            message_prefix(&ServerMessage::SoundboardChanged(
+                SoundboardChangedPayload {
+                    guild_id: "g".to_owned(),
+                }
+            )),
+            "soundboard-changed"
         );
         assert_eq!(
             message_prefix(&ServerMessage::AdminChanged(AdminChangedPayload {

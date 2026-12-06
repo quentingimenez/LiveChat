@@ -135,6 +135,13 @@ uuid_id!(
     "guild_ban"
 );
 
+uuid_id!(
+    /// Identifier of a category of a member's soundboard
+    /// (`soundboard_categories.id`).
+    SoundboardCategoryId,
+    "soundboard_category"
+);
+
 /// Identifiant de guilde (numérique, stocké `TEXT`).
 ///
 /// Historiquement un snowflake Discord ; une guilde créée hors Discord reçoit

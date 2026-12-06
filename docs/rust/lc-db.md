@@ -125,6 +125,7 @@ Accesseurs de repositories (chacun `Clone`) :
 | `overlay_clients()` | `OverlayClientsRepository` | `create`, `get`, `get_by_token_hash`, `list_by_guild`, `touch_last_seen`, `revoke`, `update_mode` |
 | `ingest_clients()` | `IngestClientsRepository` | `create`, `get`, `get_by_token_hash`, `list`, `list_by_guild`, `touch_last_seen`, `revoke` |
 | `pairing_codes()` | `PairingCodesRepository` | `create`, `get`, `consume`, `revoke`, `delete_expired`, `list`, `list_by_guild` |
+| `soundboard()` | `SoundboardRepository` | `categories`, `entries` (sons + résumé de l'item du board), `put_entry`, `delete_entry`, `create_category`, `update_category`, `delete_category`, `reorder` |
 
 Conventions de signatures :
 
@@ -231,6 +232,29 @@ legacy. `upsert` remplace la ligne complète ; `set_busy_until` et
 `update_settings` ne touchent qu'à leurs colonnes et **créent** la ligne si
 besoin.
 
+### Soundboard personnelle (migration 0031)
+
+Chaque membre a une soundboard (une par guilde, puisqu'un membre appartient à
+une guilde) : `soundboard_categories` et `soundboard_entries`, deux tables
+`STRICT`. Un son part avec son membre et avec son item du board (`ON DELETE
+CASCADE`) ; une catégorie supprimée laisse ses sons sans catégorie (`ON DELETE
+SET NULL`). Le volume est un pourcentage `0..=200` (100 par défaut).
+
+Les écritures ouvrent `BEGIN IMMEDIATE` : les contrôles dont elles dépendent
+(item sur le board de la guilde du membre et audio ou vidéo, catégorie du
+membre, raccourci libre dans les deux tables, plafonds de 500 sons et 50
+catégories) sont lus sous le verrou d'écriture, donc deux écritures
+concurrentes du même membre ne peuvent pas les passer toutes les deux. Un
+refus n'est pas une erreur : il revient comme `Ok(Err(SoundboardRefusal))`
+(`ItemNotFound`, `NotAudible`, `CategoryNotFound`, `CategoryNameTaken`,
+`AcceleratorTaken`, `EntriesFull`, `CategoriesFull`, `OrderMismatch`).
+
+Un raccourci (texte d'accélérateur de l'overlay) est comparé sans la casse
+ASCII (`COLLATE NOCASE`) et unique par membre sur les sons **et** les
+catégories : chaque table a son index unique partiel, le repository vérifie
+l'autre table dans la même transaction. `reorder` exige exactement les
+catégories et sons du membre, chacun une fois ; sinon rien ne bouge.
+
 ## 4. Purges (parité legacy)
 
 | Méthode | Requête | Legacy |
@@ -311,6 +335,15 @@ tous les chemins). Les plans des deux sélections, des deux suppressions et de
 - `pairing_codes.rs` — normalisation MAJUSCULES, `consume` unique, consommation
   concurrente (un seul gagnant), expiration, codes permanents, révocation,
   purge ;
+- `soundboard.rs` — soundboard propre à chaque membre (listes, écritures et
+  ordre ne se croisent jamais), seuls les items audio/vidéo du board de la
+  guilde du membre, raccourci unique par membre sur sons et catégories sans
+  la casse ASCII, plafonds épinglés à leur limite exacte (500 sons, 50
+  catégories), cascades (item du board, membre) et `SET NULL` (catégorie),
+  ordre refusé s'il ne nomme pas exactement les sons et catégories du membre,
+  résumé de l'item (titre, média, prêt, image prête, favori du membre) ;
+  `migration.rs` couvre la montée 0030 → 0031 (tables `STRICT`, index
+  partiels, `CHECK`, cascades) ;
 - `read_only.rs` — `Db::connect("file:…?mode=ro")` : lecture OK, config
   effective `create_if_missing`/`create_parent_dirs`/`run_migrations = false`,
   `journal_mode` inchangé (pas de bascule WAL), écriture refusée (`readonly`),

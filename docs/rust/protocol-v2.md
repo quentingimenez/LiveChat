@@ -495,6 +495,7 @@ gelé : les appareils restent figés à la nouvelle position, sans relancer la l
 | `error` | `ServerErrorPayload` | erreur non fatale (dispatch, média indisponible) |
 | `media.ingestion` | `MediaIngestionPayload` | fin d'une ingestion asynchrone du board, envoyée aux sockets du client demandeur |
 | `board.changed` | `BoardChangedPayload` | ajout/modification/suppression d'un item du board, diffusé à la guilde |
+| `soundboard.changed` | `SoundboardChangedPayload` | la soundboard personnelle d'un membre a changé, envoyé aux seuls appareils de ce membre |
 
 ### 6.1 `welcome`
 
@@ -749,6 +750,23 @@ supplémentaire. `media_unavailable` reste réservé aux hooks média Phase 5.
 - Pour une ingestion asynchrone, `added` n'est émis que si `created:true` ; un média
   déjà épinglé ne produit pas de second `board.changed`.
 
+### 6.9.1 `soundboard.changed`
+
+```json
+{"v":2,"type":"soundboard.changed","id":"srv-soundboard-changed-0001","ts":1794182400000,"payload":{"guildId":"123456789012345678"}}
+```
+
+- La soundboard personnelle du membre a changé (son ajouté, modifié ou retiré, catégorie,
+  ordre) : l'overlay relit `GET /overlay/soundboard` (`docs/rust/server-overlay.md` §7.7).
+- Envoyé **seulement** aux sockets des appareils actifs de ce membre dans la guilde, jamais à
+  la room entière : la soundboard d'un membre ne regarde pas les autres.
+- Aucun détail du changement dans le payload : la soundboard tient en une lecture, l'overlay
+  la relit en entier.
+- Un item retiré du board quitte les soundboards par cascade sans `soundboard.changed` : le
+  `board.changed {change:"deleted"}` diffusé à la guilde suffit pour relire.
+- Un overlay antérieur ne connaît pas ce type : il l'ignore et garde sa session
+  (`apps/lc-overlay/src/net/ws.rs`, `unknown_server_message_type`).
+
 ### 6.10 `pause`
 
 ```json
@@ -922,6 +940,9 @@ un échec.
 
 ### 7.17 `BoardChangedPayload`
 `{ change: "added"|"updated"|"deleted", itemId: string }`.
+
+### 7.18 `SoundboardChangedPayload`
+`{ guildId: string }` : guilde de la soundboard qui a changé.
 
 ---
 
@@ -1166,6 +1187,7 @@ et round-trip serde exact.
 | `v2_media_ingestion_ready.json` | S→C | `media.ingestion` | `ok:true`, `created:true`, `itemId` |
 | `v2_media_ingestion_failed.json` | S→C | `media.ingestion` | `ok:false`, `error.code` |
 | `v2_board_changed.json` | S→C | `board.changed` | `change:"added"`, `itemId` |
+| `v2_soundboard_changed.json` | S→C | `soundboard.changed` | `guildId` seul |
 | `v2_stop_request.json` | C→S | `stop.request` | payload vide = tous les jobs |
 | `v2_stop_request_user.json` | C→S | `stop.request` | `jobId` + `source:"user"` (rév. 2) |
 | `v2_peers_request.json` | C→S | `peers.request` | payload vide |

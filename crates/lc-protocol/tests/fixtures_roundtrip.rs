@@ -214,6 +214,11 @@ const FIXTURES: &[(&str, Direction, &str)] = &[
         Direction::Server,
         msg_type::RIGHTS_CHANGED,
     ),
+    (
+        "v2_soundboard_changed.json",
+        Direction::Server,
+        msg_type::SOUNDBOARD_CHANGED,
+    ),
 ];
 
 /// Chemin absolu d'une fixture.
@@ -345,6 +350,7 @@ fn protocol_constants_are_frozen() {
     assert_eq!(msg_type::BOARD_CHANGED, "board.changed");
     assert_eq!(msg_type::PAUSE_REQUEST, "pause.request");
     assert_eq!(msg_type::PAUSE, "pause");
+    assert_eq!(msg_type::SOUNDBOARD_CHANGED, "soundboard.changed");
 }
 
 #[test]
@@ -954,5 +960,25 @@ fn admin_changed_roundtrips_with_its_wire_names() {
     assert_eq!(value["payload"]["kind"], "pairing_codes");
 
     let decoded: ServerMessage = serde_json::from_value(value).expect("admin.changed");
+    assert_eq!(decoded, message);
+}
+
+#[test]
+fn soundboard_changed_roundtrips_with_its_wire_names() {
+    let value = read_fixture("v2_soundboard_changed.json");
+    let envelope: ServerEnvelope = serde_json::from_value(value).expect("soundboard.changed");
+    let ServerMessage::SoundboardChanged(payload) = &envelope.message else {
+        panic!("la fixture doit être un soundboard.changed");
+    };
+    assert_eq!(payload.guild_id, "123456789012345678");
+    assert_eq!(envelope.message.type_name(), "soundboard.changed");
+
+    let message = ServerMessage::SoundboardChanged(lc_protocol::SoundboardChangedPayload {
+        guild_id: "987654321098765432".to_owned(),
+    });
+    let value = serde_json::to_value(&message).expect("soundboard.changed");
+    assert_eq!(value["type"], "soundboard.changed");
+    assert_eq!(value["payload"]["guildId"], "987654321098765432");
+    let decoded: ServerMessage = serde_json::from_value(value).expect("soundboard.changed");
     assert_eq!(decoded, message);
 }

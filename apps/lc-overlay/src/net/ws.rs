@@ -1074,6 +1074,9 @@ async fn run_session<E: SessionEffects>(
                                     ServerMessage::RightsChanged(payload) => {
                                         effects.on_rights_changed(payload)
                                     }
+                                    // The soundboard sync of the overlay is
+                                    // not there yet: nothing to reload.
+                                    ServerMessage::SoundboardChanged(_) => {}
                                 }
                             }
                             Message::Close(frame) => {

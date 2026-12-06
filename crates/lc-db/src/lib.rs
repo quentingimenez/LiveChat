@@ -64,8 +64,10 @@ pub use retry::with_busy_retry;
 pub const MIGRATION_SQL: &str = include_str!("../migrations/0001_init.sql");
 
 pub use repos::{
-    crop_columns, BanWithDevices, BoardItemEdit, DiscordLinkCodesRepository, GuildBansRepository,
-    GuildInvitesRepository, GuildMembersRepository, GuildsRepository, IngestClientsRepository,
-    LinkOutcome, MediaAssetsRepository, MediaBoardRepository, MemberChange, MetadataRepository,
-    OverlayClientsRepository, PairingCodesRepository, PlaybackJobsRepository,
+    crop_columns, BanWithDevices, BoardItemEdit, CategoryEdit, DiscordLinkCodesRepository,
+    EntrySettings, GuildBansRepository, GuildInvitesRepository, GuildMembersRepository,
+    GuildsRepository, IngestClientsRepository, LinkOutcome, MediaAssetsRepository,
+    MediaBoardRepository, MemberChange, MetadataRepository, OverlayClientsRepository,
+    PairingCodesRepository, PlaybackJobsRepository, SoundboardArtwork, SoundboardEntryView,
+    SoundboardRefusal, SoundboardRepository, SoundboardResult,
 };

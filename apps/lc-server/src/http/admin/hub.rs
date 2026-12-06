@@ -62,6 +62,20 @@ pub trait AdminHub: Send + Sync {
         false
     }
 
+    /// Sends one protocol message to every socket of the given overlay
+    /// clients of a guild (a member's devices).
+    ///
+    /// Returns the number of sockets the message was delivered to; clients
+    /// without a connected socket are skipped.
+    fn send_to_overlay_clients(
+        &self,
+        _guild_id: &GuildId,
+        _client_ids: &[Uuid],
+        _message: ServerMessage,
+    ) -> usize {
+        0
+    }
+
     /// Last `device.settings.state` reported by a connected overlay client.
     ///
     /// Kept in memory by the hub and cleared when the client disconnects.
@@ -201,5 +215,12 @@ mod tests {
         assert!(!hub.close_client_with_reason(&client_id, 4404, "guild_deleted"));
         assert_eq!(hub.broadcast_stop(&guild_id).await, 0);
         assert_eq!(hub.broadcast_settings(&guild_id).await, 0);
+        let message = ServerMessage::SoundboardChanged(lc_protocol::SoundboardChangedPayload {
+            guild_id: guild_id.as_str().to_owned(),
+        });
+        assert_eq!(
+            hub.send_to_overlay_clients(&guild_id, &[client_id], message),
+            0
+        );
     }
 }

@@ -333,6 +333,11 @@ Toutes les routes authentifiées acceptent uniquement `Authorization: Bearer <to
 | `POST` | `/overlay/media-board/items/{itemId}/cover` | `EditAnyMedia` ou `EditOwnMedia` + auteur |
 | `PUT` | `/overlay/media-board/items/{itemId}/artwork` | `EditAnyMedia` ou `EditOwnMedia` + auteur |
 | `PUT` | `/overlay/media-board/items/{itemId}/favorite` | aucun (préférence personnelle du membre, hors board) |
+| `GET` | `/overlay/soundboard` | `ViewBoard`, membre seulement (invité ou appareil sans membre : `member_required`) |
+| `PUT`, `DELETE` | `/overlay/soundboard/entries/{itemId}` | `ViewBoard`, membre (soundboard personnelle, lecture locale hors file) |
+| `POST` | `/overlay/soundboard/categories` | `ViewBoard`, membre |
+| `PATCH`, `DELETE` | `/overlay/soundboard/categories/{categoryId}` | `ViewBoard`, membre |
+| `PUT` | `/overlay/soundboard/order` | `ViewBoard`, membre |
 | `POST` | `/overlay/say` | `TriggerPlayback` |
 | `GET` | `/overlay/media-board/media/{assetId}` | `ViewBoard` (invité selon `guests_can_view_board`) |
 | `PATCH` | `/overlay/media-board/items/{itemId}` | `EditAnyMedia` (admin) ou `EditOwnMedia` + auteur (membre) |

@@ -13,7 +13,7 @@ use crate::repos::{
     DiscordLinkCodesRepository, GuildBanDevicesRepository, GuildBansRepository,
     GuildInvitesRepository, GuildMembersRepository, GuildUploadCacheRepository, GuildsRepository,
     IngestClientsRepository, MediaAssetsRepository, MediaBoardRepository, MetadataRepository,
-    OverlayClientsRepository, PairingCodesRepository, PlaybackJobsRepository,
+    OverlayClientsRepository, PairingCodesRepository, PlaybackJobsRepository, SoundboardRepository,
 };
 
 /// Version du schéma attendue dans `app_metadata.schema_version`.
@@ -266,6 +266,11 @@ impl Db {
     /// Repository `pairing_codes`.
     pub fn pairing_codes(&self) -> PairingCodesRepository {
         PairingCodesRepository::new(self.pool.clone())
+    }
+
+    /// Repository of the members' soundboards.
+    pub fn soundboard(&self) -> SoundboardRepository {
+        SoundboardRepository::new(self.pool.clone())
     }
 }
 

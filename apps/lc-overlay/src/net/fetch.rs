@@ -78,7 +78,8 @@ fn check_link(url: &Url) -> Result<(), LinkError> {
 /// devient [`LinkError::Http`].
 pub(crate) async fn get(raw: &str) -> Result<reqwest::Response, LinkError> {
     let mut target = parse_link(raw)?;
-    let client = reqwest::Client::builder()
+    let client = crate::net::tls::http_client_builder(false)
+        .map_err(|_| LinkError::Unreachable)?
         .connect_timeout(CONNECT_TIMEOUT)
         .user_agent(concat!("lc-overlay/", env!("CARGO_PKG_VERSION")))
         // Redirections suivies à la main pour les plafonner et revalider

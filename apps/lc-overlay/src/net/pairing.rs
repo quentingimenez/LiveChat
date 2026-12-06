@@ -155,13 +155,9 @@ fn pairing_endpoint_with(server_url: &str, allow_insecure: bool) -> Result<Url, 
 }
 
 fn build_client(insecure_tls: bool) -> Result<reqwest::Client, String> {
-    let mut builder = reqwest::Client::builder()
+    tls::http_client_builder(insecure_tls)?
         .timeout(PAIR_TIMEOUT)
-        .user_agent(concat!("lc-overlay/", env!("CARGO_PKG_VERSION")));
-    if insecure_tls {
-        builder = builder.danger_accept_invalid_certs(true);
-    }
-    builder
+        .user_agent(concat!("lc-overlay/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|error| format!("client HTTP impossible : {error}"))
 }
@@ -342,6 +338,18 @@ pub async fn consume(state: &AppState, request: PairingRequest) -> PairingOutcom
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::net::test_support::get_from_untrusted_tls13_server;
+
+    #[tokio::test]
+    async fn pairing_client_follows_the_shared_tls_policy() {
+        let insecure = build_client(true).expect("client de développement");
+        let body = get_from_untrusted_tls13_server(&insecure)
+            .await
+            .expect("dérogation de développement");
+        assert_eq!(body, "ok");
+        let secure = build_client(false).expect("client");
+        assert!(get_from_untrusted_tls13_server(&secure).await.is_err());
+    }
 
     fn request() -> PairingRequest {
         PairingRequest {

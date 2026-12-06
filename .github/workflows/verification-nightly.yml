@@ -39,7 +39,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [protocol_frame, media_url, html_parsers, media_header]
+        target: [protocol_frame, media_url, html_parsers, media_header, mic_ring]
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -81,6 +81,11 @@ jobs:
             printf '\000\000\000\020moov\000\000\000\010mvex\000\000\000\010moof' > fuzz/corpus/media_header/fragmented
             printf '\000\000\000\020moov\000\000\000\010trak' > fuzz/corpus/media_header/whole
             printf 'ID3\004\000\000\000\000\000\004....Xing' > fuzz/corpus/media_header/mp3
+          elif [ "${{ matrix.target }}" = "mic_ring" ]; then
+            # Rings of 16, one 48 kHz mono reader, a played block, a mixed block.
+            printf '\020\020\001\002\200\273\000\000\001\001\004\010\001\000\000\200\077\001\003\000\004\000\000\000\077\000\000\000\077\000\000\000\077\000\000\000\077' > fuzz/corpus/mic_ring/play
+            # The same, then a muted voice, a scrambled header and a reset.
+            printf '\020\020\001\002\200\273\000\000\001\001\006\000\000\000\100\001\001\003\000\002\000\000\200\077\000\000\200\077\001\000\005\377\377\377\377\377\377\377\377\001\011\377\377\377\377\377\377\377\377\001' > fuzz/corpus/mic_ring/hostile
           else
             printf '%s' 'https://www.tiktok.com/@a/video/1' > fuzz/corpus/media_url/tiktok-url
             printf '%s' 'http://0x7f.1/' > fuzz/corpus/media_url/short-host

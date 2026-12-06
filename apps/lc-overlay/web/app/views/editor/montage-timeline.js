@@ -11,11 +11,15 @@
 // waveform of its source once the mixed preview decoded it
 // (`setSourcePeaks`).
 //
+// The ruler and the waveforms are canvases painted with the `--tl-*` tokens of
+// the active theme; a theme switch repaints them.
+//
 // The placement rules and `buildComposePayload` live in `montage-model.js`.
 
 import { apiForGuild } from '../../core/api.js';
 import { h, icon, registerIcons } from '../../core/dom.js';
 import { state } from '../../core/state.js';
+import { subscribeTheme } from '../../core/theme.js';
 import { notify } from '../../core/toast.js';
 import { startFileUpload } from '../uploads.js';
 import {
@@ -73,6 +77,9 @@ const SNAP_PX = 7;
 // would pass the browser's canvas limit. The canvas is stretched instead.
 const MAX_WAVE_PX = 4096;
 const WAVE_HEIGHT = 30;
+// The ruler's ticks are its label colour, faded.
+const MAJOR_TICK_ALPHA = 0.4;
+const MINOR_TICK_ALPHA = 0.2;
 const TRACK_ORDER = ['video', 'audio'];
 const SOURCE_MIME = 'application/x-montage-source';
 // The file picker lists the server's own extensions, not the browser's MIME
@@ -110,6 +117,12 @@ function clipLabel(clip) {
 
 function sourceIcon(kind) {
   return icon(kind === 'audio' ? 'music' : 'film');
+}
+
+// A colour token of the active theme. The tokens are declared on :root, so a
+// timeline not yet placed in the page reads them too.
+function themeColor(name) {
+  return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 }
 
 export function createMontageTimeline({
@@ -224,8 +237,6 @@ export function createMontageTimeline({
   }
 
   // --- Ruler --------------------------------------------------------------
-  let rulerDirty = true;
-
   function drawRuler() {
     const width = Math.max(1, Math.round(innerWidth()));
     const height = 24;
@@ -236,25 +247,28 @@ export function createMontageTimeline({
     ruler.style.height = `${height}px`;
     const context = ruler.getContext('2d');
     context.setTransform(ratio, 0, 0, ratio, 0, 0);
-    const styles = getComputedStyle(ruler);
-    context.fillStyle = styles.getPropertyValue('--slate-800').trim() || '#1e2330';
+    context.globalAlpha = 1;
+    context.fillStyle = themeColor('--tl-ruler-bg');
     context.fillRect(0, 0, width, height);
     const candidates = [0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 1200];
     const major = candidates.find((step) => step * pxPerSec >= 64) || 1200;
-    context.strokeStyle = 'rgba(163, 171, 194, 0.4)';
-    context.fillStyle = '#a3abc2';
+    const text = themeColor('--tl-ruler-text');
+    context.strokeStyle = text;
+    context.fillStyle = text;
     context.font = '10px "Segoe UI", system-ui, sans-serif';
     context.textBaseline = 'top';
     for (let seconds = 0; seconds * pxPerSec <= width; seconds += major) {
       const x = Math.round(seconds * pxPerSec) + 0.5;
+      context.globalAlpha = MAJOR_TICK_ALPHA;
       context.beginPath();
       context.moveTo(x, height - 7);
       context.lineTo(x, height);
       context.stroke();
+      context.globalAlpha = 1;
       context.fillText(formatDuration(seconds), x + 4, 3);
     }
     const minor = major / 5;
-    context.strokeStyle = 'rgba(163, 171, 194, 0.2)';
+    context.globalAlpha = MINOR_TICK_ALPHA;
     for (let seconds = 0; seconds * pxPerSec <= width; seconds += minor) {
       const x = Math.round(seconds * pxPerSec) + 0.5;
       context.beginPath();
@@ -262,7 +276,6 @@ export function createMontageTimeline({
       context.lineTo(x, height);
       context.stroke();
     }
-    rulerDirty = false;
   }
 
   // --- Lanes --------------------------------------------------------------
@@ -303,7 +316,6 @@ export function createMontageTimeline({
       labelsList.append(trackLabel(track, clips.length));
     }
     inner.style.width = `${innerWidth()}px`;
-    rulerDirty = true;
     updatePlayhead();
   }
 
@@ -465,7 +477,7 @@ export function createMontageTimeline({
     }
     context.setTransform(ratio, 0, 0, ratio, 0, 0);
     context.clearRect(0, 0, drawn, WAVE_HEIGHT);
-    context.fillStyle = clip.track === 'video' ? 'rgba(190, 210, 250, 0.5)' : 'rgba(170, 235, 210, 0.55)';
+    context.fillStyle = themeColor(clip.track === 'video' ? '--tl-wave-video' : '--tl-wave-audio');
     for (const bar of clipWaveBars(clip, peaks, { pxPerSec: (pxPerSec * drawn) / width })) {
       const size = Math.max(1, bar.peak * (WAVE_HEIGHT - 2));
       context.fillRect(bar.x, (WAVE_HEIGHT - size) / 2, 1.2, size);
@@ -479,8 +491,14 @@ export function createMontageTimeline({
       return;
     }
     sourcePeaks.set(sourceId, peaks);
+    redrawWaves(sourceId);
+  }
+
+  // Draws again the waveform of each clip of `sourceId`, or of every clip; a
+  // clip whose source is not decoded yet stays without one.
+  function redrawWaves(sourceId = null) {
     for (const clip of montage.clips) {
-      if (clip.source !== sourceId) {
+      if (sourceId !== null && clip.source !== sourceId) {
         continue;
       }
       const node = inner.querySelector(`[data-clip-id="${clip.id}"]`);
@@ -1286,10 +1304,18 @@ export function createMontageTimeline({
   }
   window.addEventListener('resize', onResize);
 
+  // A theme switch changes the tokens without touching the canvases: the
+  // ruler and the waveforms repaint themselves in the new colours.
+  const stopThemeRepaint = subscribeTheme(() => {
+    drawRuler();
+    redrawWaves();
+  });
+
   function destroy() {
     disposed = true;
     closeContextMenu();
     window.removeEventListener('resize', onResize);
+    stopThemeRepaint();
     document.removeEventListener('livechat:uploads', onUploadsChanged);
     imports.clear();
     sourcePeaks.clear();

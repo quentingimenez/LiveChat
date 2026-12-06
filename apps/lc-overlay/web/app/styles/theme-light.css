@@ -53,8 +53,16 @@
      pistes resteraient sombres. Contrastes testés dans
      editor-timeline.test.mjs. */
   --tl-bg: #e3e9f3;
+  --tl-grid: rgba(23, 27, 37, 0.06);
   --tl-edge: #4f5972;
   --tl-edge-grip: #ffffff;
+  --tl-hatch: rgba(23, 27, 37, 0.08);
+  /* Règle et formes d'onde (canvas) : libellés en Texte doux, ondes dans le
+     bleu et le vert du thème clair. */
+  --tl-ruler-bg: #ffffff;
+  --tl-ruler-text: #4f5972;
+  --tl-wave-video: rgba(47, 91, 183, 0.8);
+  --tl-wave-audio: rgba(31, 125, 92, 0.9);
 }
 
 /* Le chevron des selects est une data-URI : sa couleur ne peut pas être un

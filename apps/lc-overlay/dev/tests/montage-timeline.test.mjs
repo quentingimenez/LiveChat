@@ -43,7 +43,8 @@
 //  - la forme d'onde d'une source est dessinée dans chacun de ses clips : une
 //    toile à la largeur du clip, à la densité de l'écran (plafonnée à 2), des
 //    barres centrées qui tiennent dans la toile et suivent les crêtes, une
-//    teinte par famille ; elle survit au redessin, n'est pas doublée, n'est
+//    teinte par famille dans chaque thème (lue dans les tokens des feuilles de
+//    style) ; elle survit au redessin, n'est pas doublée, n'est
 //    redessinée que pour sa source, et une timeline détruite n'en dessine plus.
 //
 // Le DOM factice ne reproduit que ce que h() et les gestes utilisent. Le pont
@@ -51,6 +52,7 @@
 // apiForGuild et startFileUpload tournent, et chaque requête est enregistrée.
 
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { after, test } from 'node:test';
 
 import {
@@ -599,10 +601,25 @@ setGlobal('Event', class FakeEvent {
     this.defaultPrevented = true;
   }
 });
+// Custom properties of the rule whose selector is exactly `selector`, read
+// from the real stylesheet: the waveforms paint with the theme's tokens.
+function stylesheetTokens(name, selector) {
+  const css = readFileSync(new URL(`../../web/app/styles/${name}`, import.meta.url), 'utf8');
+  for (const match of css.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+    if (match[1].replace(/\/\*[\s\S]*?\*\//g, '').trim() === selector) {
+      return new Map([...match[2].matchAll(/(--[a-z0-9-]+)\s*:\s*([^;]+);/g)].map((token) => [token[1], token[2].trim()]));
+    }
+  }
+  throw new Error(`règle ${selector} introuvable dans ${name}`);
+}
+const darkTokens = stylesheetTokens('base.css', ':root');
+const lightTokens = new Map([...darkTokens, ...stylesheetTokens('theme-light.css', ":root[data-theme='light']")]);
+
 setGlobal('getComputedStyle', () => ({
   paddingLeft: '0',
   paddingRight: '0',
-  getPropertyValue: () => '',
+  getPropertyValue: (name) =>
+    (fakeDocument.documentElement.getAttribute('data-theme') === 'light' ? lightTokens : darkTokens).get(name) || '',
 }));
 setGlobal('requestAnimationFrame', () => 1);
 setGlobal('cancelAnimationFrame', () => {});
@@ -2339,7 +2356,7 @@ test('les barres de la forme d’onde tiennent dans la toile, centrées, et suiv
   timeline.destroy();
 });
 
-test('une forme d’onde vidéo est bleutée, une forme d’onde son verdâtre', () => {
+test('une forme d’onde vidéo est bleutée, une forme d’onde son verdâtre, dans les deux thèmes', () => {
   resetWorld();
   const montage = createMontage();
   const sound = addSource(montage, { itemId: 'upload:son', title: 'Son', kind: 'audio', durationSec: 4, mediaUrl: 'blob:son' });
@@ -2347,21 +2364,28 @@ test('une forme d’onde vidéo est bleutée, une forme d’onde son verdâtre',
   const soundClip = addClip(montage, { sourceId: sound.id, track: 'audio', start: 0, outSec: 2 });
   const pictureClip = addClip(montage, { sourceId: picture.id, track: 'video', start: 0, outSec: 2 });
   const timeline = timelineFor(montage);
-  const canvases = recordCanvases(() => {
-    timeline.setSourcePeaks(sound.id, rampPeaks());
-    timeline.setSourcePeaks(picture.id, rampPeaks());
-  });
-  const tint = (clip) => {
-    const style = canvases.get(wave(timeline.element, clip)).fills[0].style;
-    const [red, green, blue] = (style.match(/[\d.]+/g) || []).map(Number);
-    assert.ok(style.startsWith('rgba('), `teinte lisible : ${style}`);
-    return { red, green, blue };
-  };
-  const soundTint = tint(soundClip);
-  const pictureTint = tint(pictureClip);
-  assert.ok(pictureTint.blue > pictureTint.green, 'la forme d’onde vidéo tire sur le bleu');
-  assert.ok(soundTint.green > soundTint.blue, 'la forme d’onde son tire sur le vert');
-  timeline.destroy();
+  try {
+    for (const theme of ['dark', 'light']) {
+      fakeDocument.documentElement.setAttribute('data-theme', theme);
+      const canvases = recordCanvases(() => {
+        timeline.setSourcePeaks(sound.id, rampPeaks());
+        timeline.setSourcePeaks(picture.id, rampPeaks());
+      });
+      const tint = (clip) => {
+        const style = canvases.get(wave(timeline.element, clip)).fills[0].style;
+        const [red, green, blue] = (style.match(/[\d.]+/g) || []).map(Number);
+        assert.ok(style.startsWith('rgba('), `${theme} : teinte lisible : ${style}`);
+        return { red, green, blue };
+      };
+      const soundTint = tint(soundClip);
+      const pictureTint = tint(pictureClip);
+      assert.ok(pictureTint.blue > pictureTint.green, `${theme} : la forme d’onde vidéo tire sur le bleu`);
+      assert.ok(soundTint.green > soundTint.blue, `${theme} : la forme d’onde son tire sur le vert`);
+    }
+  } finally {
+    fakeDocument.documentElement.removeAttribute('data-theme');
+    timeline.destroy();
+  }
 });
 
 test('redessiner la frise garde la forme d’onde, et un clip sans crêtes n’a rien de plus', () => {

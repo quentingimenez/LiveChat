@@ -254,7 +254,7 @@
   height: 44px;
   border-top: 1px solid var(--line);
   background:
-    repeating-linear-gradient(90deg, transparent 0 59px, rgba(255, 255, 255, 0.035) 59px 60px),
+    repeating-linear-gradient(90deg, transparent 0 59px, var(--tl-grid) 59px 60px),
     var(--tl-bg);
 }
 
@@ -311,7 +311,7 @@
   background-image: repeating-linear-gradient(
     135deg,
     transparent 0 6px,
-    rgba(255, 255, 255, 0.06) 6px 12px
+    var(--tl-hatch) 6px 12px
   );
 }
 

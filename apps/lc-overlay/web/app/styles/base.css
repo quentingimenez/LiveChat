@@ -54,10 +54,20 @@
   /* Aperçu du rendu à l'écran : reste sombre dans les deux thèmes. */
   --display-preview-bg: #0b0e14;
   /* Timeline de montage de l'éditeur audio/vidéo (styles/montage.css) : fond
-     des pistes, contour et poignées des clips. Les deux thèmes les déclarent. */
+     des pistes, quadrillage, contour, poignées et hachures des clips. Les deux
+     thèmes les déclarent. */
   --tl-bg: #171b25;
+  --tl-grid: rgba(255, 255, 255, 0.035);
   --tl-edge: #e9ebf3;
   --tl-edge-grip: #30384c;
+  --tl-hatch: rgba(255, 255, 255, 0.06);
+  /* Règle et formes d'onde de la timeline, peintes en canvas
+     (views/editor/montage-timeline.js) : les graduations prennent la couleur
+     des libellés, estompée. */
+  --tl-ruler-bg: #1e2330;
+  --tl-ruler-text: #a3abc2;
+  --tl-wave-video: rgba(190, 210, 250, 0.5);
+  --tl-wave-audio: rgba(170, 235, 210, 0.55);
   --radius-s: 6px;
   --radius-m: 10px;
   --rail: 68px;

@@ -2803,6 +2803,7 @@ dependencies = [
  "lc-mic-setup",
  "lc-protocol",
  "lc-win-audio",
+ "proptest",
  "rcgen",
  "reqwest 0.12.28",
  "rustls 0.23.46",

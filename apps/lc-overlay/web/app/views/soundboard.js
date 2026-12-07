@@ -23,6 +23,7 @@ import { itemTitle } from '../core/item-title.js';
 import { invoke, listen } from '../core/ipc.js';
 import { bindRangeFill } from '../core/range-fill.js';
 import { capturedKeyLabel, forgetShortcutLabel, shortcutLabel, writeShortcutLabel } from '../core/shortcut-labels.js';
+import { MODE_OPTIONS } from '../core/sound-engine.js';
 import { activeGuild, state } from '../core/state.js';
 import { notify } from '../core/toast.js';
 import { confirmDialog, openDialog } from '../core/ui.js';
@@ -60,10 +61,10 @@ registerIcons({
 
 const DROP_TYPE = 'application/x-livechat-sound';
 
-const MODE_LABELS = {
-  cut: 'Un nouveau son coupe le précédent',
-  overlap: 'Les sons se superposent',
-};
+// How sounds mix, in the words of the engine settings.
+function modeLabel(mode) {
+  return MODE_OPTIONS.find((option) => option.value === mode).label;
+}
 
 // The active guild as the store needs it.
 function soundboardContext() {
@@ -287,7 +288,7 @@ function syncTransport(node = document.querySelector('.sb-transport')) {
   node.querySelector('.sb-now-fill').style.width = `${Math.round((transport.current ? transport.current.progress : 0) * 100)}%`;
   const mode = document.querySelector('.sb-mode');
   if (mode) {
-    mode.textContent = MODE_LABELS[transport.mode];
+    mode.textContent = modeLabel(transport.mode);
   }
   const pause = node.querySelector('[data-action="pause_toggle"]');
   pause.replaceChildren(icon(transport.paused ? 'play' : 'pause'));
@@ -1230,7 +1231,7 @@ function statusLine() {
     h('span', { class: 'sb-count', title: 'Sons dans ta soundboard / maximum' }, `${entries.length} / ${limits.entries} sons`),
     h('span', { class: 'sb-cache', role: 'status' }, cacheText()),
     h('span', { class: 'sb-toolbar-spacer' }),
-    h('span', { class: 'sb-mode' }, MODE_LABELS[transportState(store.playback).mode]),
+    h('span', { class: 'sb-mode' }, modeLabel(transportState(store.playback).mode)),
   );
 }
 

@@ -29,6 +29,9 @@ after(() => harness.dom.restore());
 const { shell, emit, state, view, viewRoot, open, mount, setGuild, settle, settleMany, dialogRoot, pads, pad, section, drawerPart, toastMessages, menuItems } = harness;
 const { closeContextMenu } = await import('../../web/app/core/contextmenu.js');
 const { icon } = await import('../../web/app/core/dom.js');
+// The engine settings name the mix modes: the tab says it in the same words.
+const { MODE_OPTIONS } = await import('../../web/app/core/sound-engine.js');
+const modeLabel = (value) => MODE_OPTIONS.find((option) => option.value === value).label;
 // The window loads every view before painting: the board registers the
 // shared icons (star, edit, settings…) the soundboard draws too.
 await import('../../web/app/views/board.js');
@@ -432,7 +435,7 @@ test('the control room bar says what plays, for how long, and how sounds mix', a
   assert.equal(text('.sb-now-time'), 'Clique sur un son pour le jouer dans ton micro.');
   assert.equal(text('.sb-now-count'), '');
   assert.ok(!bar.classList.contains('is-live'));
-  assert.equal(viewRoot.querySelector('.sb-mode').textContent, 'Un nouveau son coupe le précédent');
+  assert.equal(viewRoot.querySelector('.sb-mode').textContent, modeLabel('cut'));
   // The dot and the progress bar repeat what the text says.
   assert.equal(bar.querySelector('.sb-now-dot').getAttribute('aria-hidden'), 'true');
   assert.equal(bar.querySelector('.sb-now-bar').getAttribute('aria-hidden'), 'true');
@@ -447,7 +450,7 @@ test('the control room bar says what plays, for how long, and how sounds mix', a
   assert.ok(bar.classList.contains('is-live'));
   assert.ok(!bar.classList.contains('is-paused'));
   assert.equal(text('.sb-now-count'), '+1');
-  assert.equal(viewRoot.querySelector('.sb-mode').textContent, 'Les sons se superposent');
+  assert.equal(viewRoot.querySelector('.sb-mode').textContent, modeLabel('overlap'));
   const pause = bar.querySelector('[data-action="pause_toggle"]');
   assert.equal(pause.getAttribute('aria-label'), 'Pause');
   assert.equal(pause.title, 'Pause');

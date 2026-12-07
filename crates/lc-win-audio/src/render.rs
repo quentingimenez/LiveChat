@@ -330,6 +330,7 @@ mod tests {
         let devices = render_devices().unwrap();
         assert!(devices.iter().filter(|device| device.default).count() <= 1);
         assert!(devices.iter().all(|device| !device.id.is_empty()));
+        let _output = crate::one_output_at_a_time();
         let _com = MtaScope::enter();
         // A default output that opens is listed, as the default.
         if RenderStream::open(None, 30).is_ok() {
@@ -339,6 +340,7 @@ mod tests {
 
     #[test]
     fn an_unknown_output_is_not_found() {
+        let _output = crate::one_output_at_a_time();
         let _com = MtaScope::enter();
         let opened = RenderStream::open(Some("{0.0.0.00000000}.{not-a-device}"), 30);
         assert_eq!(opened.err(), Some(RenderError::NotFound));
@@ -346,6 +348,7 @@ mod tests {
 
     #[test]
     fn the_default_output_takes_silence_up_to_the_latency() {
+        let _output = crate::one_output_at_a_time();
         let _com = MtaScope::enter();
         // A machine without any output (the CI runner) has nothing to test.
         let mut stream = match RenderStream::open(None, 30) {

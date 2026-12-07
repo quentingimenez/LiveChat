@@ -239,9 +239,13 @@ mod tests {
         if active_outputs().unwrap_or(0) == 0 {
             return;
         }
+        let _output = crate::one_output_at_a_time();
         let own = std::process::id();
+        // Windows keeps the session of a stream another test closed, idle.
         let before = render_sessions().unwrap();
-        assert!(before.iter().all(|s| s.pid != own && s.pid != 0));
+        assert!(before
+            .iter()
+            .all(|s| s.pid != 0 && !(s.pid == own && s.active)));
         let output = SilentOutput::open().unwrap();
         let mut active = false;
         for _ in 0..50 {

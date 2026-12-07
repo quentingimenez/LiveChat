@@ -64,3 +64,13 @@ pub use clock::{qpc_frequency, qpc_now, HiResTimer, MmcssScope};
 pub use input::{key_down, send_key};
 #[cfg(windows)]
 pub use render::{render_devices, MtaScope, RenderDevice, RenderError, RenderStream};
+
+/// Tests that open an audio output run one at a time: Windows lists one
+/// session per process, so they would see each other's streams.
+#[cfg(all(test, windows))]
+fn one_output_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+    static OUTPUTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    OUTPUTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}

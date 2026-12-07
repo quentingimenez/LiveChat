@@ -1,0 +1,19 @@
+[package]
+name = "lc-recorder"
+description = "Replay recorder of the LiveChat soundboard: timeline rings, lane allocation, FLAC encoding and silent-lane detection"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+proptest.workspace = true
+# An independent FLAC decoder: the round-trip tests read what the encoder
+# wrote with it, CRCs included.
+claxon = "0.4"
+
+[lints]
+workspace = true

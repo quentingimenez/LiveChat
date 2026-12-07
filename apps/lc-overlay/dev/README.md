@@ -209,8 +209,9 @@ Soundboard (onglet Soundboard) :
   `overlay://soundboard-cache`, comme le shell après sa synchro.
 - Moteur : `soundboard_play` (erreurs `not_cached` et `unknown_item`),
   `soundboard_stop`, `soundboard_pause_toggle`, `soundboard_replay`,
-  `soundboard_next`, `soundboard_previous`, `soundboard_random` ; la lecture
-  émet `overlay://soundboard-playback` dix fois par seconde. « Sad violin » est
+  `soundboard_next`, `soundboard_previous`, `soundboard_random` (comme le
+  shell : `unknown_item` sans son où piocher, `not_cached` quand aucun n'est
+  prêt sur l'appareil) ; la lecture émet `overlay://soundboard-playback` dix fois par seconde. « Sad violin » est
   en téléchargement, « Ah shit, here we go again » en échec ; un son ajouté
   passe de `pending` à `ready` en 2,5 s.
 - Raccourcis : `soundboard_check_accelerator` compare aux raccourcis de

@@ -11,6 +11,10 @@
     Le script n'installe RIEN : il ne produit que les installateurs NSIS et le binaire
     release. Les artefacts sont laisses dans target/release/bundle/nsis/ pour le Lead.
 
+    Le composant micro de la soundboard (lc_mic_apo.dll + lc-mic-setup.exe) est
+    construit une fois par build-mic.ps1 puis embarque par tauri.mic.conf.json
+    dans le dossier mic/ de l'installeur, pour les deux canaux.
+
 .PARAMETER Channel
     stable, beta ou both (defaut : both).
 
@@ -83,6 +87,8 @@ function Invoke-ChannelBuild([hashtable]$info) {
     if ($info.ConfigFile) {
         $cargoArgs += @('--config', $info.ConfigFile)
     }
+    # Composant micro (staged par build-mic.ps1) dans le dossier mic/ de l'installeur.
+    $cargoArgs += @('--config', 'tauri.mic.conf.json')
 
     Write-Host ("[release-build] cargo tauri build ({0}) ..." -f $info.Name)
     $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
@@ -210,6 +216,10 @@ if ($Channel -eq 'both' -or $Channel -eq 'beta') { $channels += Get-ChannelConfi
 
 if (-not (Test-Path $bundleDir)) {
     New-Item -ItemType Directory -Path $bundleDir -Force | Out-Null
+}
+
+if (-not $SkipBuild) {
+    & (Join-Path $scriptDir 'build-mic.ps1')
 }
 
 $results = @()

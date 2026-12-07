@@ -25,6 +25,10 @@ on:
       - "apps/lc-overlay/**"
       - "crates/lc-protocol/**"
       - "crates/lc-domain/**"
+      - "crates/lc-mic-ring/**"
+      - "crates/lc-mic-apo/**"
+      - "crates/lc-win-audio/**"
+      - "apps/lc-mic-setup/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - "rust-toolchain.toml"
@@ -34,6 +38,10 @@ on:
       - "apps/lc-overlay/**"
       - "crates/lc-protocol/**"
       - "crates/lc-domain/**"
+      - "crates/lc-mic-ring/**"
+      - "crates/lc-mic-apo/**"
+      - "crates/lc-win-audio/**"
+      - "apps/lc-mic-setup/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - "rust-toolchain.toml"
@@ -108,9 +116,15 @@ jobs:
             exit 1
           }
 
+      # Soundboard microphone component (APO DLL + elevated helper), CRT
+      # linked statically, staged in apps/lc-overlay/mic/ for the installer.
+      - name: Build microphone component
+        shell: pwsh
+        run: ./apps/lc-overlay/scripts/build-mic.ps1
+
       - name: Build installer (unsigned for the updater)
         working-directory: apps/lc-overlay
-        run: cargo tauri build --ci --config tauri.unsigned.conf.json
+        run: cargo tauri build --ci --config tauri.unsigned.conf.json --config tauri.mic.conf.json
 
       - name: Collect installer
         id: collect
@@ -178,6 +192,15 @@ jobs:
           Get-ChildItem $dir | Format-Table Name, Length
           $app = Get-ChildItem $dir -Filter *.exe | Where-Object { $_.Name -notlike "uninstall*" } | Select-Object -First 1
           if (-not $app) { Write-Error "exécutable absent après installation"; exit 1 }
+          # Microphone component: shipped in mic/, the helper runs on a clean
+          # Windows (static CRT) and reports nothing installed (exit 4), so
+          # the uninstaller below asks for no UAC prompt.
+          foreach ($file in "lc-mic-setup.exe", "lc_mic_apo.dll") {
+            if (-not (Test-Path (Join-Path $dir "mic\$file"))) { Write-Error "composant micro absent : mic\$file"; exit 1 }
+          }
+          $status = & (Join-Path $dir "mic\lc-mic-setup.exe") status
+          if ($LASTEXITCODE -ne 4) { Write-Error "lc-mic-setup status : code $LASTEXITCODE (4 attendu)`n$status"; exit 1 }
+          Write-Host "lc-mic-setup status : $($status -join ' ')"
           # Config isolée : le smoke test ne lit ni n'écrit %APPDATA%\LiveChat.
           $env:LIVECHAT_CONFIG_PATH = Join-Path $env:RUNNER_TEMP "livechat-smoke\config.json"
           $running = Start-Process $app.FullName -PassThru
@@ -189,6 +212,7 @@ jobs:
           if (-not $uninstaller) { Write-Error "désinstalleur absent"; exit 1 }
           $removal = Start-Process $uninstaller.FullName -ArgumentList "/S" -Wait -PassThru
           if ($removal.ExitCode -ne 0) { Write-Error "désinstallation silencieuse : code $($removal.ExitCode)"; exit 1 }
+          if (Test-Path (Join-Path $dir "mic")) { Write-Error "le dossier mic/ reste après la désinstallation"; exit 1 }
           Write-Host "installation, lancement et désinstallation OK"
 
       - name: Upload installer

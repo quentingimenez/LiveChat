@@ -1,2 +1,4 @@
 # Schémas ACL générés par tauri-build (artefacts locaux, non versionnés).
 /gen/schemas/
+# Microphone component staged by scripts/build-mic.ps1 for tauri.mic.conf.json.
+/mic/

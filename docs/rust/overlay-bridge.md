@@ -1077,7 +1077,11 @@ Aucun payload. Réponse `SettingsView` :
   "showText": true,
   "autoStart": false,
   "autoUpdate": true,
-  "shortcuts": { "stop": "CommandOrControl+Shift+S", "stopLocal": null, "muteAll": null, "openBoard": null },
+  "shortcuts": {
+    "stop": "CommandOrControl+Shift+S", "stopLocal": null, "muteAll": null, "openBoard": null,
+    "soundboardStop": null, "soundboardPause": null, "soundboardReplay": null,
+    "soundboardRandom": null, "soundboardNext": null, "soundboardPrevious": null
+  },
   "layout": {
     "zone": { "x": 0, "y": 0, "width": 1, "height": 1 },
     "align": "center"
@@ -1113,7 +1117,9 @@ Le payload est un objet partiel. Seules les clés présentes sont modifiées :
 `selectedDisplayKey`, `volume`, `seekBackSec`, `seekForwardSec`,
 `guildVolumes` (fusion par guilde),
 `generalMute`, `showText`, `autoStart`, `autoUpdate`, `shortcuts` (partiel : `stop`,
-`stopLocal`, `muteAll`, `openBoard` ; `null` efface un accélérateur), `layout`
+`stopLocal`, `muteAll`, `openBoard`, et les actions de la soundboard
+`soundboardStop`, `soundboardPause`, `soundboardReplay`, `soundboardRandom`,
+`soundboardNext`, `soundboardPrevious` ; `null` efface un accélérateur), `layout`
 (partiel), `profile` (partiel ; `null` efface un champ).
 
 Réponse en succès :
@@ -1139,10 +1145,11 @@ sien, puis la zone est normalisée), `null` pour l'écran entier, un nombre non
 numérique refusé (`layout.zone.<clé>`) ; `layout: null` remet la mise en page
 par défaut ; les autres clés de `layout` sont ignorées ; un
 accélérateur doit être analysable (noms de touches de `global-hotkey`, liste en
-`lc-overlay-shell.md` §9), ne pas entrer en collision avec l'autre
-raccourci global, un binding média ou le rechargement manuel, et être accepté
-par l'OS. En cas de refus OS, l'ancien raccourci est réenregistré et rien n'est
-persisté.
+`lc-overlay-shell.md` §9), ne pas entrer en collision avec un autre
+raccourci de `shortcuts`, un binding média, le rechargement manuel ou un son
+ou une catégorie de la soundboard (seuls les champs modifiés sont comparés à
+la soundboard), et être accepté par l'OS. En cas de refus OS, l'ancien
+raccourci est réenregistré et rien n'est persisté (§14.8).
 
 Effets immédiats : persistance atomique, replacement de l'overlay sur l'écran
 choisi, réenregistrement des raccourcis, activation/désactivation de
@@ -1253,3 +1260,59 @@ rechargé pendant un placement (`overlay_renderer_ready`) l'annule.
 `guild_media_url`, son entrée d'allowlist et `net::api::board_media_url` sont
 supprimés : chaque élément du board fournit désormais une URL signée
 `mediaUrl`, utilisée directement par le board.
+
+### 14.8 Raccourcis globaux : priorité et conflits
+
+Un seul réconciliateur (`src/shortcuts/`) enregistre tous les raccourcis
+globaux. La fonction pure `plan::plan` donne chaque combinaison de touches à un
+seul propriétaire, comparée par identité (`Ctrl+1` et `Control+1` sont la même
+combinaison). Priorité, de la plus forte à la plus faible (`source`) :
+
+| Niveau | `source` | Raccourcis |
+|---|---|---|
+| 1 | `manual_reload` | rechargement manuel de l'overlay |
+| 2 | `shortcut` | `stop`, `stopLocal`, `muteAll`, `openBoard` |
+| 3 | `soundboard_local` | `soundboardStop`, `soundboardPause`, `soundboardReplay`, `soundboardRandom` (toute la soundboard), `soundboardNext`, `soundboardPrevious` |
+| 4 | `media_binding` | bindings du board média (`mediaBindings`) |
+| 5 | `soundboard_sound`, `soundboard_category` | raccourci d'un son et raccourci « son aléatoire » d'une catégorie, venus du serveur |
+
+À égalité de niveau, la première entrée gagne. En mode invité, seuls les
+niveaux 1 et 2 sont enregistrés. Le registre ne désenregistre que ce qui part
+ou perd et n'enregistre que ce qui est nouveau : une combinaison n'est jamais
+enregistrée deux fois. Les enregistrements ne changent que sur le thread
+principal ; `shortcuts::reapply_for_session` y poste son travail (démarrage,
+changement de session ou de guilde, synchro de la soundboard).
+
+**À la saisie, tout conflit est refusé** : `settings_set` (§14.2),
+`media_board_set_bindings` (un nouveau binding déjà utilisé par un autre niveau
+est refusé, `failedAccelerators`) et `soundboard_check_accelerator`. **À
+l'application**, un raccourci peut perdre (conflit créé depuis un autre PC,
+refus de l'OS) : il est signalé.
+
+`soundboard_check_accelerator` — `{ "accelerator": "...", "itemId"?: "...",
+"categoryId"?: "..." }` (le son ou la catégorie en cours d'édition, exclu de la
+comparaison ; un binding média du même item reste un conflit) →
+
+```json
+{ "ok": true }
+{ "ok": false, "conflict": { "source": "shortcut", "label": "Ouvrir la board" } }
+```
+
+Un accélérateur illisible est une erreur de la commande.
+
+`shortcut_conflicts_get` — aucun payload → les raccourcis voulus mais non
+enregistrés au dernier passage, du plus fort au plus faible. `itemId` est
+présent pour `media_binding` et `soundboard_sound`, `categoryId` pour
+`soundboard_category`, `winner` (le libellé du propriétaire) pour `conflict` :
+
+```json
+[
+  { "accelerator": "CommandOrControl+1", "source": "soundboard_sound", "itemId": "…",
+    "reason": "conflict", "winner": "Ouvrir la board" },
+  { "accelerator": "CommandOrControl+2", "source": "shortcut", "reason": "os_refused" }
+]
+```
+
+L'événement `overlay://shortcut-conflicts` (board seulement) porte la même liste
+à chaque changement. La section « Raccourcis » des paramètres affiche sur sa
+ligne pourquoi un raccourci enregistré est inactif.

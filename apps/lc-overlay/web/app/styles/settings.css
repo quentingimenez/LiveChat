@@ -388,12 +388,16 @@
   grid-column: 3;
 }
 
+/* A message spans the row without sizing its columns: a long one would
+   otherwise widen the « Modifier » column of its row only. */
 .settings-shortcut-row .settings-shortcut-capture {
   grid-column: 1 / -1;
+  contain: inline-size;
 }
 
 .settings-shortcut-row .error-text {
   grid-column: 1 / -1;
+  contain: inline-size;
 }
 
 /* A named action under the control it belongs to, with the sentence that

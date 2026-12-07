@@ -78,6 +78,7 @@ windows = { version = "0.62", features = [
 ] }
 
 [dev-dependencies]
+proptest = { workspace = true }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
 tempfile = { workspace = true }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }

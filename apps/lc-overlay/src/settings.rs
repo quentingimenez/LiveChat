@@ -494,6 +494,43 @@ fn apply_shortcuts_patch(
             if let Some(open_board) = text_or_null(shortcuts, "openBoard", "shortcuts.openBoard")? {
                 config.shortcuts.open_board = open_board;
             }
+            let local = &mut config.shortcuts;
+            for (key, field, slot) in [
+                (
+                    "soundboardStop",
+                    "shortcuts.soundboardStop",
+                    &mut local.soundboard_stop,
+                ),
+                (
+                    "soundboardPause",
+                    "shortcuts.soundboardPause",
+                    &mut local.soundboard_pause,
+                ),
+                (
+                    "soundboardReplay",
+                    "shortcuts.soundboardReplay",
+                    &mut local.soundboard_replay,
+                ),
+                (
+                    "soundboardRandom",
+                    "shortcuts.soundboardRandom",
+                    &mut local.soundboard_random,
+                ),
+                (
+                    "soundboardNext",
+                    "shortcuts.soundboardNext",
+                    &mut local.soundboard_next,
+                ),
+                (
+                    "soundboardPrevious",
+                    "shortcuts.soundboardPrevious",
+                    &mut local.soundboard_previous,
+                ),
+            ] {
+                if let Some(value) = text_or_null(shortcuts, key, field)? {
+                    *slot = value;
+                }
+            }
         }
         _ => {
             return Err(SettingsError::new(
@@ -1208,6 +1245,78 @@ mod tests {
         )
         .expect("cleared shortcut");
         assert!(cleared.shortcuts.stop_local.is_none());
+    }
+
+    #[test]
+    fn settings_set_stores_and_clears_every_soundboard_shortcut() {
+        let fields = [
+            ("soundboardStop", "Ctrl+Alt+1"),
+            ("soundboardPause", "Ctrl+Alt+2"),
+            ("soundboardReplay", "Ctrl+Alt+3"),
+            ("soundboardRandom", "Ctrl+Alt+4"),
+            ("soundboardNext", "Ctrl+Alt+5"),
+            ("soundboardPrevious", "Ctrl+Alt+6"),
+        ];
+        let mut config = paired_config();
+        for (field, accelerator) in fields {
+            config = apply_settings_patch(
+                &config,
+                &json!({ "shortcuts": { field: format!("  {accelerator} ") } }),
+                &sample_displays(),
+            )
+            .unwrap_or_else(|error| panic!("{field}: {error:?}"));
+        }
+        let view = build_settings_view(&config, &sample_displays(), Some(0), true, idle_update());
+        let value = serde_json::to_value(view).expect("serializable view");
+        for (field, accelerator) in fields {
+            assert_eq!(value["shortcuts"][field], json!(accelerator), "{field}");
+        }
+        let entries = config.shortcuts.entries();
+        for (field, accelerator) in fields {
+            let key = format!("shortcuts.{field}");
+            assert!(
+                entries.contains(&(key.as_str(), Some(accelerator))),
+                "{key} is stored"
+            );
+        }
+
+        for (field, _) in fields {
+            config = apply_settings_patch(
+                &config,
+                &json!({ "shortcuts": { field: null } }),
+                &sample_displays(),
+            )
+            .unwrap_or_else(|error| panic!("{field}: {error:?}"));
+        }
+        assert_eq!(config.shortcuts, ShortcutSettings::default());
+    }
+
+    #[test]
+    fn settings_set_refuses_a_soundboard_shortcut_already_taken() {
+        let mut config = paired_config();
+        config.shortcuts.stop = Some("Ctrl+Shift+S".to_string());
+        config.shortcuts.soundboard_next = Some("Ctrl+Alt+N".to_string());
+        config
+            .media_bindings
+            .insert("Ctrl+Alt+M".to_string(), "media-1".to_string());
+        for (field, taken) in [
+            ("soundboardStop", "Control+Shift+S"),
+            ("soundboardPrevious", "Ctrl+Alt+N"),
+            ("soundboardRandom", "Ctrl+Alt+M"),
+            (
+                "soundboardPause",
+                crate::shortcuts::MANUAL_RELOAD_ACCELERATOR,
+            ),
+            ("soundboardReplay", "not a key"),
+        ] {
+            let error = apply_settings_patch(
+                &config,
+                &json!({ "shortcuts": { field: taken } }),
+                &sample_displays(),
+            )
+            .expect_err(field);
+            assert_eq!(error.field, format!("shortcuts.{field}"), "{taken}");
+        }
     }
 
     #[test]

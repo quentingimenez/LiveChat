@@ -65,3 +65,10 @@ test('capture hint and error span the whole control row', () => {
   const error = ruleOf(css, '.settings-shortcut-row .error-text') || '';
   assert.match(error, /grid-column:\s*1 \/ -1/);
 });
+
+test('a long message under a row leaves the button columns alone', () => {
+  for (const selector of ['.settings-shortcut-row .settings-shortcut-capture', '.settings-shortcut-row .error-text']) {
+    const rule = ruleOf(css, selector) || '';
+    assert.match(rule, /contain:\s*inline-size/, selector);
+  }
+});

@@ -55,7 +55,10 @@ apps/lc-overlay/
     windows.rs            # cycle de vie 2 fenêtres, topmost 2 s, second instance
     tray.rs               # icône + modèle de menu pur + handlers
     device_settings.rs    # réglages appareil retirés du tray (page Paramètres)
-    shortcuts.rs          # global-shortcuts / mediaBindings (squelette)
+    shortcuts/            # réconciliateur des raccourcis globaux (overlay-bridge.md §14.8)
+      plan.rs             #   plan pur : priorité, conflits, vérification à la saisie
+      registry.rs         #   application au système derrière le trait Registrar
+      tests.rs            #   cas épinglés et proptests (faux système)
     updater.rs            # vérification périodique, téléchargement, installation auto au repos (réglage autoUpdate)
     commands.rs           # commandes bridge (config, télémétrie, appairage, médias du board) + 2 commandes update
 ```

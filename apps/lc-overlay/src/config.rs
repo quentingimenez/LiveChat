@@ -179,6 +179,18 @@ pub struct ShortcutSettings {
     pub mute_all: Option<String>,
     /// Show the board and give it the focus (same action as the tray entry).
     pub open_board: Option<String>,
+    /// Soundboard: stop every sound.
+    pub soundboard_stop: Option<String>,
+    /// Soundboard: pause or resume the sounds.
+    pub soundboard_pause: Option<String>,
+    /// Soundboard: play the last sound again.
+    pub soundboard_replay: Option<String>,
+    /// Soundboard: play a random sound of the whole soundboard.
+    pub soundboard_random: Option<String>,
+    /// Soundboard: play the next sound.
+    pub soundboard_next: Option<String>,
+    /// Soundboard: play the previous sound.
+    pub soundboard_previous: Option<String>,
 }
 
 impl ShortcutSettings {
@@ -187,15 +199,39 @@ impl ShortcutSettings {
         self.stop_local = normalized_shortcut(self.stop_local.take());
         self.mute_all = normalized_shortcut(self.mute_all.take());
         self.open_board = normalized_shortcut(self.open_board.take());
+        self.soundboard_stop = normalized_shortcut(self.soundboard_stop.take());
+        self.soundboard_pause = normalized_shortcut(self.soundboard_pause.take());
+        self.soundboard_replay = normalized_shortcut(self.soundboard_replay.take());
+        self.soundboard_random = normalized_shortcut(self.soundboard_random.take());
+        self.soundboard_next = normalized_shortcut(self.soundboard_next.take());
+        self.soundboard_previous = normalized_shortcut(self.soundboard_previous.take());
     }
 
     /// Every action as `(settings field, accelerator)`, in registration order.
-    pub fn entries(&self) -> [(&'static str, Option<&str>); 4] {
+    pub fn entries(&self) -> [(&'static str, Option<&str>); 10] {
         [
             ("shortcuts.stop", self.stop.as_deref()),
             ("shortcuts.stopLocal", self.stop_local.as_deref()),
             ("shortcuts.muteAll", self.mute_all.as_deref()),
             ("shortcuts.openBoard", self.open_board.as_deref()),
+            ("shortcuts.soundboardStop", self.soundboard_stop.as_deref()),
+            (
+                "shortcuts.soundboardPause",
+                self.soundboard_pause.as_deref(),
+            ),
+            (
+                "shortcuts.soundboardReplay",
+                self.soundboard_replay.as_deref(),
+            ),
+            (
+                "shortcuts.soundboardRandom",
+                self.soundboard_random.as_deref(),
+            ),
+            ("shortcuts.soundboardNext", self.soundboard_next.as_deref()),
+            (
+                "shortcuts.soundboardPrevious",
+                self.soundboard_previous.as_deref(),
+            ),
         ]
     }
 }
@@ -994,6 +1030,12 @@ fn shortcut_settings_field(
         stop_local: string_field(object, "stopLocal", warnings),
         mute_all: string_field(object, "muteAll", warnings),
         open_board: string_field(object, "openBoard", warnings),
+        soundboard_stop: string_field(object, "soundboardStop", warnings),
+        soundboard_pause: string_field(object, "soundboardPause", warnings),
+        soundboard_replay: string_field(object, "soundboardReplay", warnings),
+        soundboard_random: string_field(object, "soundboardRandom", warnings),
+        soundboard_next: string_field(object, "soundboardNext", warnings),
+        soundboard_previous: string_field(object, "soundboardPrevious", warnings),
     }
 }
 
@@ -1564,6 +1606,55 @@ mod tests {
                 "{field} missing from {warnings:?}"
             );
         }
+    }
+
+    #[test]
+    fn soundboard_shortcuts_are_parsed_normalized_and_saved() {
+        let (config, warnings) = OverlayConfig::from_json_value(&json!({
+            "shortcuts": {
+                "soundboardStop": " Ctrl+Alt+1 ",
+                "soundboardPause": "Ctrl+Alt+2",
+                "soundboardReplay": "Ctrl+Alt+3",
+                "soundboardRandom": "Ctrl+Alt+4",
+                "soundboardNext": "Ctrl+Alt+5",
+                "soundboardPrevious": "  "
+            }
+        }));
+        assert!(warnings.is_empty(), "warnings: {warnings:?}");
+        let shortcuts = &config.shortcuts;
+        assert_eq!(shortcuts.soundboard_stop.as_deref(), Some("Ctrl+Alt+1"));
+        assert_eq!(shortcuts.soundboard_pause.as_deref(), Some("Ctrl+Alt+2"));
+        assert_eq!(shortcuts.soundboard_replay.as_deref(), Some("Ctrl+Alt+3"));
+        assert_eq!(shortcuts.soundboard_random.as_deref(), Some("Ctrl+Alt+4"));
+        assert_eq!(shortcuts.soundboard_next.as_deref(), Some("Ctrl+Alt+5"));
+        assert!(shortcuts.soundboard_previous.is_none(), "blank means none");
+
+        let fields: Vec<_> = shortcuts
+            .entries()
+            .iter()
+            .map(|(field, _)| *field)
+            .collect();
+        for field in [
+            "shortcuts.soundboardStop",
+            "shortcuts.soundboardPause",
+            "shortcuts.soundboardReplay",
+            "shortcuts.soundboardRandom",
+            "shortcuts.soundboardNext",
+            "shortcuts.soundboardPrevious",
+        ] {
+            assert!(fields.contains(&field), "{field} is a registered action");
+        }
+
+        let mut edited = config.clone();
+        edited.shortcuts.soundboard_previous = Some("Ctrl+Alt+6".to_string());
+        let saved = serde_json::to_value(&edited).expect("serializable config");
+        assert_eq!(
+            saved["shortcuts"]["soundboardPrevious"],
+            json!("Ctrl+Alt+6")
+        );
+        let (reloaded, warnings) = OverlayConfig::from_json_value(&saved);
+        assert!(warnings.is_empty(), "warnings: {warnings:?}");
+        assert_eq!(reloaded.shortcuts, edited.shortcuts);
     }
 
     #[test]

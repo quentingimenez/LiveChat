@@ -85,7 +85,8 @@ Codes de sortie : `lc_mic_setup::cli::Exit` (0 OK, 2 usage, 3 non élevé, 4 rie
   coupe : la section de réglages le dit avant chaque action.
 - **Sécurité** : outils système appelés par chemin absolu, dossiers connus résolus par l'API
   (`SHGetKnownFolderPath`), ACL posées sur les dossiers (Administrateurs et SYSTEM en contrôle
-  total, lecture pour les autres), point de réparation refusé, SID validé avant d'entrer dans
+  total, lecture pour les autres ; les droits qu'un utilisateur aurait laissés sur un dossier
+  créé avant l'assistant sont retirés), point de réparation refusé, SID validé avant d'entrer dans
   la SDDL.
 
 ## La section « Micro (soundboard) »
@@ -143,7 +144,9 @@ dans `target/`). Sans assistant, la section l'indique et ne propose rien.
     privilèges d'un assistant élevé, est remplacée par l'option simple dans les tests. Les
     dossiers du journal sont créés pour de bon dans un dossier temporaire : sur le runner,
     élevé, le test vérifie leur propriétaire et leurs droits exacts ; sans élévation, que le
-    refus du changement de propriétaire est signalé avant tout changement de droits ;
+    refus du changement de propriétaire est signalé avant tout changement de droits. Un
+    second test, donnant le dossier à l'utilisateur courant, vérifie partout que les droits
+    plantés avant l'assistant disparaissent ;
   - ceux de `lc-win-audio` ouvrent une section `Local\` (`LocalSection`), vérifient qu'elle
     vit jusqu'à son dernier handle, comparent le découpage de la ligne de commande avec
     celui de Windows, et lancent des programmes par `ShellExecuteExW` (le verbe `open` à la
@@ -159,8 +162,8 @@ dans `target/`). Sans assistant, la section l'indique et ne propose rien.
 ## Matrice manuelle
 
 Ce que les tests ne peuvent pas exécuter : l'invite UAC, les privilèges de sauvegarde et de
-restauration (les ACL posées par `icacls` ne sont vérifiées que par la CI, dont le runner est
-élevé), le vrai redémarrage d'Audiosrv et le chargement de l'APO par audiodg sur un micro réel. À refaire à la main sur un vrai PC à chaque changement de
+restauration (le propriétaire Administrateurs posé par `icacls` n'est vérifié que par la CI,
+dont le runner est élevé), le vrai redémarrage d'Audiosrv et le chargement de l'APO par audiodg sur un micro réel. À refaire à la main sur un vrai PC à chaque changement de
 l'APO ou de l'assistant (elle demande l'accord administrateur et redémarre le son) :
 
 | Essai | Attendu |

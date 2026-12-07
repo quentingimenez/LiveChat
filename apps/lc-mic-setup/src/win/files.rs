@@ -121,10 +121,19 @@ fn remove_link(path: &Path) -> Res<()> {
 /// `grants`: a link planted in its place is removed first (only users can
 /// create folders in ProgramData before us).
 fn secure_dir(path: &Path, grants: &[&str]) -> Res<()> {
+    secure_dir_for(path, "*S-1-5-32-544", grants)
+}
+
+/// [`secure_dir`] with another owner: unelevated, the tests can only give
+/// the folder to the current user.
+fn secure_dir_for(path: &Path, owner: &str, grants: &[&str]) -> Res<()> {
     remove_link(path)?;
     fs::create_dir_all(path).map_err(|e| format!("create {}: {e}", path.display()))?;
     // No `/C`: with it icacls exits 0 even when it changed nothing.
-    icacls(&["/setowner", "*S-1-5-32-544", "/T", "/Q"], path)?;
+    icacls(&["/setowner", owner, "/T", "/Q"], path)?;
+    // `/grant:r` replaces the rights of the SIDs it lists, no others: the
+    // rights a user left on a folder made before us would stay.
+    icacls(&["/reset", "/T", "/Q"], path)?;
     let mut args = vec!["/inheritance:r", "/grant:r"];
     args.extend_from_slice(grants);
     args.extend_from_slice(&["/T", "/Q"]);
@@ -536,6 +545,50 @@ mod tests {
         }
     }
 
+    const READ: &str = "0x1200a9";
+    const MODIFY: &str = "0x1301bf";
+
+    /// Gives Everyone modify rights on `path`, as a user who made the folder
+    /// before the helper could.
+    fn plant_rights(path: &Path) {
+        icacls(&["/grant", "*S-1-1-0:(OI)(CI)M", "/Q"], path).unwrap();
+        assert!(sddl(path).contains(";;;WD)"), "{}", sddl(path));
+    }
+
+    /// `S-1-5-21-…` of the user running the tests.
+    fn current_user_sid() -> String {
+        let out = Command::new(system_dir().join("whoami.exe"))
+            .args(["/user", "/fo", "csv", "/nh"])
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        let sid = text.trim().rsplit(',').next().unwrap().trim_matches('"');
+        assert!(sid.starts_with("S-1-5-"), "{text}");
+        sid.to_owned()
+    }
+
+    /// The folder and everything in it keep only the grants: rights a user
+    /// left before the helper ran go, `/grant:r` alone would keep them.
+    /// Runs unelevated, the folder given to the current user.
+    #[test]
+    fn rights_left_on_a_folder_made_before_us_are_dropped() {
+        let temp = tempfile::tempdir().unwrap();
+        let _reset = ResetAcl(temp.path());
+        let dir = temp.path().join("LiveChat");
+        let inside = dir.join("MicApo");
+        fs::create_dir_all(&inside).unwrap();
+        plant_rights(&dir);
+        plant_rights(&inside);
+        let owner = format!("*{}", current_user_sid());
+        secure_dir_for(&dir, &owner, &PARENT_GRANTS).unwrap();
+        let expected = aces(&[("FA", "SY"), ("FA", "BA"), (READ, "BU"), (READ, "LS")]);
+        for path in [&dir, &inside] {
+            let (_, flags, granted) = parts(&sddl(path));
+            assert!(flags.contains('P'), "inheritance cut: {flags}");
+            assert_eq!(granted, expected, "{}", path.display());
+        }
+    }
+
     /// Elevated (the CI runner), the log folder and its parent get the
     /// administrators as owner and exactly their grants, inheritance cut.
     /// Unelevated, the owner change is refused and reported, before any
@@ -546,29 +599,30 @@ mod tests {
         let _reset = ResetAcl(temp.path());
         let parent = temp.path().join("LiveChat");
         let dir = parent.join("MicApo");
+        fs::create_dir_all(&parent).unwrap();
+        plant_rights(&parent);
+        let before = sddl(&parent);
         let result = prepare_data_dir(&dir);
         if super::super::fake::elevated() {
             result.unwrap();
             let (owner, flags, granted) = parts(&sddl(&parent));
             assert_eq!(owner, "BA");
             assert!(flags.contains('P'), "inheritance cut: {flags}");
-            let read = "0x1200a9";
-            let expected = aces(&[("FA", "SY"), ("FA", "BA"), (read, "BU"), (read, "LS")]);
-            assert_eq!(granted, expected);
+            let expected = aces(&[("FA", "SY"), ("FA", "BA"), (READ, "BU"), (READ, "LS")]);
+            assert_eq!(granted, expected, "before: {before}");
             let (owner, flags, granted) = parts(&sddl(&dir));
             assert_eq!(owner, "BA");
             assert!(flags.contains('P'), "inheritance cut: {flags}");
-            let modify = "0x1301bf";
-            let expected = aces(&[("FA", "SY"), ("FA", "BA"), (modify, "LS"), (read, "BU")]);
-            assert_eq!(granted, expected);
+            let expected = aces(&[("FA", "SY"), ("FA", "BA"), (MODIFY, "LS"), (READ, "BU")]);
+            assert_eq!(granted, expected, "before: {before}");
         } else {
             let error = result.unwrap_err();
             assert!(error.contains("/setowner"), "{error}");
-            assert!(parent.is_dir() && !dir.exists(), "{error}");
-            let (_, flags, _) = parts(&sddl(&parent));
-            assert!(
-                !flags.contains('P'),
-                "rights changed after the refusal: {flags}"
+            assert!(!dir.exists(), "{error}");
+            assert_eq!(
+                sddl(&parent),
+                before,
+                "rights changed after the refusal: {error}"
             );
         }
     }

@@ -1264,6 +1264,53 @@ mod tests {
         assert!(!snapshot(&view, 1).producer_playing);
     }
 
+    /// What the board waits on when it presses pause or play: the engine
+    /// must publish the new state within a beat of the command, not at the
+    /// next position push (and not after the idle wait).
+    #[test]
+    fn a_pause_and_a_resume_reach_the_board_within_a_beat() {
+        use std::time::Instant;
+
+        let (sender, published) = mpsc::channel();
+        let mut engine = Engine::start(
+            NullIo::new,
+            config(SoundboardSettings::default()),
+            move |view| {
+                sender.send((Instant::now(), view)).ok();
+            },
+        )
+        .unwrap();
+        assert!(engine.send(Command::Play {
+            item_id: "a".into(),
+            clip: clip(5_000, 0.1),
+            gain: 1.0,
+        }));
+        let (_, start) = published
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the start is published");
+        assert!(!start.playing[0].paused);
+        for paused in [true, false] {
+            let sent = Instant::now();
+            assert!(engine.send(Command::PauseToggle));
+            // Position pushes of the sound still moving come first.
+            let at = loop {
+                let (at, view) = published
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("the new state is published");
+                if view.playing[0].paused == paused {
+                    break at;
+                }
+            };
+            let delay = at.duration_since(sent);
+            println!("paused={paused}: {delay:?} between the command and the event");
+            assert!(
+                delay < Duration::from_millis(50),
+                "paused={paused}: {delay:?} between the command and the event"
+            );
+        }
+        engine.shutdown();
+    }
+
     #[test]
     fn the_engine_thread_answers_and_stops() {
         let published = Arc::new(Mutex::new(Vec::new()));

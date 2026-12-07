@@ -234,6 +234,24 @@ function transportButton(action, label, iconName) {
   );
 }
 
+// What each bar showed last: the sound (null while empty) and its ratio.
+const shownFills = new WeakMap();
+
+// A bar moves with a scale and the stylesheet interpolates it between two
+// pushes of the engine, which makes the movement continuous (a width would be
+// laid out at each push and move in steps). Only a forward move of the same
+// sound is interpolated: the first paint, a stop, a replay or another sound
+// put the bar where it belongs at once instead of sliding across it.
+function paintFill(fill, itemId, voice) {
+  const ratio = voice ? voice.progress : 0;
+  const key = voice ? itemId : null;
+  const before = shownFills.get(fill);
+  const continues = Boolean(before) && before.key === key && ratio >= before.ratio;
+  fill.classList.toggle('is-instant', !continues);
+  fill.style.transform = `scaleX(${ratio})`;
+  shownFills.set(fill, { key, ratio });
+}
+
 function clockLabel(ms) {
   return formatDuration(Math.round(ms / 1000)) || '0:00';
 }
@@ -285,7 +303,7 @@ function syncTransport(node = document.querySelector('.sb-transport')) {
     ? `${clockLabel(transport.current.positionMs)} / ${clockLabel(transport.current.durationMs)}${transport.paused ? ' · en pause' : ''}`
     : 'Clique sur un son pour le jouer dans ton micro.';
   node.querySelector('.sb-now-count').textContent = transport.count > 1 ? `+${transport.count - 1}` : '';
-  node.querySelector('.sb-now-fill').style.width = `${Math.round((transport.current ? transport.current.progress : 0) * 100)}%`;
+  paintFill(node.querySelector('.sb-now-fill'), transport.current && transport.current.itemId, transport.current);
   const mode = document.querySelector('.sb-mode');
   if (mode) {
     mode.textContent = modeLabel(transport.mode);
@@ -301,9 +319,9 @@ function syncPad(node) {
   const playing = playingOf(store.playback, itemId);
   node.classList.toggle('is-playing', Boolean(playing) && !playing.paused);
   node.classList.toggle('is-paused', Boolean(playing) && playing.paused);
-  const progress = node.querySelector('.sb-pad-progress');
-  if (progress) {
-    progress.style.width = `${Math.round((playing ? playing.progress : 0) * 100)}%`;
+  const fill = node.querySelector('.sb-pad-progress-fill');
+  if (fill) {
+    paintFill(fill, itemId, playing);
   }
   const cached = cacheStateOf(store.cache, itemId);
   node.classList.toggle('is-pending', cached === 'pending');
@@ -859,7 +877,7 @@ function padNode(entry, { draggable, access, sectionEntries, categoryId }) {
       },
       icon('settings'),
     ),
-    h('span', { class: 'sb-pad-progress', 'aria-hidden': 'true' }),
+    h('span', { class: 'sb-pad-progress', 'aria-hidden': 'true' }, h('span', { class: 'sb-pad-progress-fill' })),
   );
   syncPad(node);
   return node;

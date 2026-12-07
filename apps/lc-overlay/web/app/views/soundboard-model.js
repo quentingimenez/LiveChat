@@ -1,0 +1,465 @@
+// Soundboard tab: pure model, no DOM and no IPC (tested in
+// dev/tests/soundboard-model.test.mjs).
+//
+// The soundboard is the member's own, one per guild, stored by the server
+// (`/overlay/soundboard`, docs/rust/server-overlay.md §7.7): categories, the
+// order of the sounds, and each sound's volume and global shortcut. The sounds
+// are board media (audios, and the sound track of videos) played locally into
+// the microphone by the shell's engine.
+
+export const VOLUME_MIN = 0;
+export const VOLUME_MAX = 200;
+export const VOLUME_DEFAULT = 100;
+export const NAME_MAX_CHARS = 64;
+export const DEFAULT_LIMITS = Object.freeze({ entries: 500, categories: 50 });
+
+export const SORT_LABELS = {
+  custom: 'Mon ordre',
+  title: 'Titre',
+  duration: 'Durée',
+};
+
+export const UNSORTED_LABEL = 'Sans catégorie';
+
+// Errors of the soundboard API (§7.7), worded for the member.
+export const ERROR_MESSAGES = {
+  unauthorized: 'Cet appareil n’est plus reconnu par la guilde : appaire-le à nouveau.',
+  read_only_session: 'Session en lecture seule : tu peux jouer tes sons, pas modifier la soundboard depuis cet appareil.',
+  member_required: 'La soundboard est réservée aux membres de la guilde.',
+  forbidden: 'Ton rôle ne permet pas de voir le board de cette guilde, ni donc la soundboard.',
+  item_not_found: 'Ce média n’est plus sur le board de la guilde.',
+  category_not_found: 'Cette catégorie n’existe plus : la soundboard a été rechargée.',
+  invalid_payload: 'Valeur refusée par le serveur : un nom ou un raccourci fait 1 à 64 caractères, un volume va de 0 à 200 %.',
+  not_audible: 'Ce média n’a pas de son à jouer : seuls les audios et les vidéos du board vont dans la soundboard.',
+  accelerator_taken: 'Ce raccourci est déjà pris par un autre son ou une catégorie de ta soundboard.',
+  category_name_taken: 'Tu as déjà une catégorie qui porte ce nom.',
+  order_mismatch: 'La soundboard a changé sur un autre appareil : elle a été rechargée, refais le déplacement.',
+  soundboard_full: 'Ta soundboard est pleine : 500 sons au maximum.',
+  soundboard_categories_full: 'Tu as déjà 50 catégories, le maximum.',
+};
+
+// Refusals of the shell's engine (`soundboard_play` and the transport).
+const PLAY_MESSAGES = {
+  not_cached: 'Ce son est encore en téléchargement sur cet appareil : réessaie dans un instant.',
+  unknown_item: 'Ce son n’est plus dans la soundboard de cet appareil : elle va être resynchronisée.',
+  no_engine: 'Le moteur audio n’est pas prêt : vérifie le micro de la soundboard dans les Paramètres.',
+};
+
+// Where a shortcut already lives (`source` of the shell's shortcut plan).
+export const SOURCE_LABELS = {
+  manual_reload: 'rechargement manuel de l’overlay',
+  shortcut: 'raccourci de l’overlay dans Paramètres',
+  soundboard_local: 'commande de la soundboard dans Paramètres',
+  media_binding: 'raccourci du board',
+  soundboard_sound: 'son de ta soundboard',
+  soundboard_category: 'son aléatoire d’une catégorie',
+};
+
+const SOUNDBOARD_SOURCES = new Set(['soundboard_sound', 'soundboard_category']);
+const CACHE_STATES = new Set(['ready', 'pending', 'failed']);
+
+function list(value) {
+  return Array.isArray(value) ? value : [];
+}
+
+function positionOf(value) {
+  const position = Number(value && value.position);
+  return Number.isFinite(position) ? position : 0;
+}
+
+function byPosition(left, right) {
+  return positionOf(left) - positionOf(right);
+}
+
+// Accents and case out, for the search.
+function folded(text) {
+  return String(text || '')
+    .normalize('NFD')
+    .replace(/[̀-ͯ]/g, '')
+    .toLowerCase();
+}
+
+export function titleOf(entry) {
+  return (entry && entry.item && entry.item.title) || 'Sans titre';
+}
+
+function limitsOf(value) {
+  const entries = Number(value && value.entries);
+  const categories = Number(value && value.categories);
+  return {
+    entries: Number.isInteger(entries) && entries > 0 ? entries : DEFAULT_LIMITS.entries,
+    categories: Number.isInteger(categories) && categories > 0 ? categories : DEFAULT_LIMITS.categories,
+  };
+}
+
+// The GET answer in the member's order. A sound whose category is not in the
+// answer is shown unsorted rather than lost.
+export function normalizeSoundboard(body) {
+  const source = body && typeof body === 'object' ? body : {};
+  const categories = list(source.categories).filter((category) => category && category.id).sort(byPosition);
+  const known = new Set(categories.map((category) => category.id));
+  const entries = list(source.entries)
+    .filter((entry) => entry && entry.itemId)
+    .map((entry) => ({ ...entry, categoryId: known.has(entry.categoryId) ? entry.categoryId : null }))
+    .sort(byPosition);
+  return {
+    guildId: source.guildId || null,
+    categories,
+    entries,
+    limits: limitsOf(source.limits),
+  };
+}
+
+export function clampVolume(value) {
+  // Number() reads these two as 0; anything else not a number is NaN.
+  if (value === null || value === '') {
+    return VOLUME_DEFAULT;
+  }
+  const number = Number(value);
+  if (!Number.isFinite(number)) {
+    return VOLUME_DEFAULT;
+  }
+  return Math.min(VOLUME_MAX, Math.max(VOLUME_MIN, Math.round(number)));
+}
+
+export function formatVolume(volume) {
+  return `${clampVolume(volume)} %`;
+}
+
+// Body of `PUT /overlay/soundboard/entries/{itemId}`. The server writes every
+// setting of the sound and resets an absent one, so a body made for one change
+// carries the two others as they are.
+export function entryBody(entry, patch = {}) {
+  const next = {
+    categoryId: entry.categoryId ?? null,
+    volume: entry.volume,
+    accelerator: entry.accelerator ?? null,
+  };
+  for (const key of ['categoryId', 'volume', 'accelerator']) {
+    if (patch[key] !== undefined) {
+      next[key] = patch[key];
+    }
+  }
+  next.volume = clampVolume(next.volume);
+  return next;
+}
+
+// Sounds grouped by category, in the categories' order, unsorted ones last.
+function grouped(soundboard) {
+  const groups = soundboard.categories.map((category) => ({
+    id: category.id,
+    category,
+    entries: soundboard.entries.filter((entry) => entry.categoryId === category.id),
+  }));
+  const known = new Set(soundboard.categories.map((category) => category.id));
+  groups.push({ id: null, category: null, entries: soundboard.entries.filter((entry) => !known.has(entry.categoryId)) });
+  return groups;
+}
+
+function filtering(viewOptions) {
+  return Boolean(folded(viewOptions.search).trim()) || Boolean(viewOptions.favorites);
+}
+
+function durationOf(entry) {
+  const seconds = Number(entry.item && entry.item.durationSec);
+  return entry.item && entry.item.durationSec !== null && Number.isFinite(seconds) ? seconds : Number.POSITIVE_INFINITY;
+}
+
+const SORTS = {
+  title: (left, right) => titleOf(left).localeCompare(titleOf(right), 'fr', { sensitivity: 'base', numeric: true }),
+  duration: (left, right) => durationOf(left) - durationOf(right),
+};
+
+// The sections shown: search, favorites, then the sort inside each section.
+// Unfiltered, every category stays (an empty one is where a sound is dropped)
+// and « Sans catégorie » only when it holds sounds; a filter hides every
+// empty section.
+export function sections(soundboard, viewOptions = {}) {
+  const needle = folded(viewOptions.search).trim();
+  const filtered = filtering(viewOptions);
+  const sort = SORTS[viewOptions.sort] || null;
+  return grouped(soundboard)
+    .map((group) => {
+      const entries = group.entries.filter((entry) => {
+        if (viewOptions.favorites && !(entry.item && entry.item.favorite)) {
+          return false;
+        }
+        return !needle || folded(titleOf(entry)).includes(needle);
+      });
+      if (sort) {
+        entries.sort(sort);
+      }
+      return { ...group, entries };
+    })
+    .filter((group) => (filtered || group.id === null ? group.entries.length > 0 : true));
+}
+
+// A drag is only meaningful on the member's own order, as stored.
+export function canReorder(viewOptions, access) {
+  return access === 'full' && (viewOptions.sort || 'custom') === 'custom' && !filtering(viewOptions);
+}
+
+// Body of `PUT /overlay/soundboard/order`: every category and every sound once,
+// the sounds grouped like the screen shows them.
+export function orderBody(soundboard) {
+  return {
+    categories: soundboard.categories.map((category) => category.id),
+    entries: grouped(soundboard).flatMap((group) => group.entries.map((entry) => entry.itemId)),
+  };
+}
+
+// Positions rewritten from the grouped order: a re-read paints the same order.
+function renumbered(categories, groups) {
+  return {
+    categories: categories.map((category, position) => ({ ...category, position })),
+    entries: groups.flatMap((group) => group.entries).map((entry, position) => ({ ...entry, position })),
+  };
+}
+
+// Moves a sound into `categoryId` (null: unsorted), before `beforeItemId`
+// (null: at the end). Returns `{ soundboard, categoryChanged }`, or null when
+// nothing would change or a target is unknown.
+export function moveEntry(soundboard, itemId, target) {
+  const moving = soundboard.entries.find((entry) => entry.itemId === itemId);
+  const categoryId = target && target.categoryId !== undefined ? target.categoryId : null;
+  const beforeItemId = (target && target.beforeItemId) || null;
+  if (!moving) {
+    return null;
+  }
+  if (categoryId !== null && !soundboard.categories.some((category) => category.id === categoryId)) {
+    return null;
+  }
+  const groups = grouped(soundboard).map((group) => ({ ...group, entries: group.entries.filter((entry) => entry.itemId !== itemId) }));
+  const destination = groups.find((group) => group.id === categoryId);
+  const index = beforeItemId === null ? destination.entries.length : destination.entries.findIndex((entry) => entry.itemId === beforeItemId);
+  if (index === -1) {
+    return null;
+  }
+  const before = orderBody(soundboard).entries.join('\n');
+  destination.entries.splice(index, 0, { ...moving, categoryId });
+  const next = { ...soundboard, ...renumbered(soundboard.categories, groups) };
+  const categoryChanged = (moving.categoryId ?? null) !== categoryId;
+  if (!categoryChanged && orderBody(next).entries.join('\n') === before) {
+    return null;
+  }
+  return { soundboard: next, categoryChanged };
+}
+
+// Moves a category before `beforeCategoryId` (null: last), or null.
+export function moveCategory(soundboard, categoryId, beforeCategoryId) {
+  const moving = soundboard.categories.find((category) => category.id === categoryId);
+  if (!moving) {
+    return null;
+  }
+  const rest = soundboard.categories.filter((category) => category.id !== categoryId);
+  const index = beforeCategoryId === null ? rest.length : rest.findIndex((category) => category.id === beforeCategoryId);
+  if (index === -1) {
+    return null;
+  }
+  rest.splice(index, 0, moving);
+  if (rest.every((category, position) => category.id === soundboard.categories[position].id)) {
+    return null;
+  }
+  const reordered = { ...soundboard, categories: rest };
+  return { ...reordered, ...renumbered(rest, grouped(reordered)) };
+}
+
+// The move of one place up (-1) or down (+1) inside the sound's section, as a
+// `moveEntry` target, or null at an edge.
+export function stepEntry(soundboard, itemId, delta) {
+  const group = grouped(soundboard).find((candidate) => candidate.entries.some((entry) => entry.itemId === itemId));
+  if (!group) {
+    return null;
+  }
+  const index = group.entries.findIndex((entry) => entry.itemId === itemId);
+  const target = index + delta;
+  if (target < 0 || target >= group.entries.length) {
+    return null;
+  }
+  const others = group.entries.filter((entry) => entry.itemId !== itemId);
+  const before = others[target];
+  return { categoryId: group.id, beforeItemId: before ? before.itemId : null };
+}
+
+// The move of a category one place, as a `moveCategory` target, or null.
+export function stepCategory(soundboard, categoryId, delta) {
+  const index = soundboard.categories.findIndex((category) => category.id === categoryId);
+  const target = index + delta;
+  if (index === -1 || target < 0 || target >= soundboard.categories.length) {
+    return null;
+  }
+  const others = soundboard.categories.filter((category) => category.id !== categoryId);
+  const before = others[target];
+  return { beforeCategoryId: before ? before.id : null };
+}
+
+// Board media that can become a sound: audios and videos (their sound track),
+// not lives, images, nor media already in the soundboard.
+export function addableItems(items, soundboard, search = '') {
+  const present = new Set(soundboard.entries.map((entry) => entry.itemId));
+  const needle = folded(search).trim();
+  return list(items).filter((item) => {
+    const kind = item && item.media && item.media.kind;
+    if ((kind !== 'audio' && kind !== 'video') || present.has(item.id)) {
+      return false;
+    }
+    return !needle || folded(item.title).includes(needle);
+  });
+}
+
+// What the member may do with the tab:
+//  - 'unavailable': a guest, a device without member, or a role that cannot
+//    view the board (the server refuses the read);
+//  - 'readonly': a read-only session (or the server said so on a write):
+//    playing stays possible, the soundboard cannot change;
+//  - 'full'.
+export function accessOf(context = {}) {
+  if (context.role === 'guest' || context.errorCode === 'member_required' || context.errorCode === 'forbidden') {
+    return 'unavailable';
+  }
+  if (context.guestMode || context.sessionMode === 'invite_read_only' || context.readOnlyRefused) {
+    return 'readonly';
+  }
+  return 'full';
+}
+
+export function unavailableMessage(code) {
+  return code === 'forbidden' ? ERROR_MESSAGES.forbidden : ERROR_MESSAGES.member_required;
+}
+
+export function errorMessage(error) {
+  if (typeof error === 'string' && error) {
+    return error;
+  }
+  if (error && ERROR_MESSAGES[error.code]) {
+    return ERROR_MESSAGES[error.code];
+  }
+  return (error && error.message) || 'Action impossible.';
+}
+
+// Code of a refused shell command: Tauri rejects with the command's error
+// string; a test or another caller may hand an Error or an object.
+export function commandErrorCode(error) {
+  if (typeof error === 'string') {
+    return error.trim();
+  }
+  if (error && typeof error.code === 'string') {
+    return error.code;
+  }
+  if (error && typeof error.message === 'string') {
+    return error.message.trim();
+  }
+  return null;
+}
+
+export function playErrorMessage(code) {
+  return PLAY_MESSAGES[code] || 'Lecture impossible.';
+}
+
+// Message of a `soundboard_check_accelerator` refusal, or null when the
+// shortcut is free. A missing or unreadable answer refuses: a shortcut is
+// never saved unchecked.
+export function checkRefusal(result) {
+  if (result && result.ok === true) {
+    return null;
+  }
+  const conflict = result && result.conflict;
+  if (!conflict) {
+    return 'Impossible de vérifier ce raccourci : réessaie dans un instant.';
+  }
+  const where = SOURCE_LABELS[conflict.source] || 'autre raccourci de LiveChat';
+  return conflict.label
+    ? `Ce raccourci est déjà pris par « ${conflict.label} » (${where}).`
+    : `Ce raccourci est déjà pris (${where}).`;
+}
+
+// Shortcuts of the soundboard that the shell could not register.
+export function lostShortcuts(conflicts) {
+  return list(conflicts).filter((conflict) => conflict && SOUNDBOARD_SOURCES.has(conflict.source));
+}
+
+export function conflictFor(conflicts, target) {
+  return (
+    lostShortcuts(conflicts).find((conflict) =>
+      target.itemId !== undefined
+        ? conflict.source === 'soundboard_sound' && conflict.itemId === target.itemId
+        : conflict.source === 'soundboard_category' && conflict.categoryId === target.categoryId,
+    ) || null
+  );
+}
+
+export function lostReason(conflict) {
+  if (conflict && conflict.reason === 'os_refused') {
+    return 'Windows refuse ce raccourci : une autre application l’utilise déjà.';
+  }
+  if (conflict && conflict.winner) {
+    return `Inactif : pris par « ${conflict.winner} ».`;
+  }
+  return 'Inactif : pris par un autre raccourci de LiveChat.';
+}
+
+function playingList(playback) {
+  return playback && Array.isArray(playback.playing) ? playback.playing.filter((entry) => entry && entry.itemId) : [];
+}
+
+function withProgress(entry) {
+  const durationMs = Number(entry.durationMs) || 0;
+  const positionMs = Number(entry.positionMs) || 0;
+  const progress = durationMs > 0 ? Math.min(1, Math.max(0, positionMs / durationMs)) : 0;
+  return { positionMs, durationMs, paused: Boolean(entry.paused), progress };
+}
+
+// How a sound plays now (its newest copy when several overlap), or null.
+export function playingOf(playback, itemId) {
+  const copies = playingList(playback).filter((entry) => entry.itemId === itemId);
+  return copies.length > 0 ? withProgress(copies[copies.length - 1]) : null;
+}
+
+// The transport bar: the newest sound, how many play, and the mode.
+export function transportState(playback) {
+  const playing = playingList(playback);
+  const last = playing[playing.length - 1];
+  return {
+    active: playing.length > 0,
+    paused: playing.length > 0 && playing.every((entry) => entry.paused),
+    count: playing.length,
+    current: last ? { itemId: last.itemId, ...withProgress(last) } : null,
+    mode: playback && playback.mode === 'overlap' ? 'overlap' : 'cut',
+  };
+}
+
+export function cacheStateOf(cache, itemId) {
+  const value = cache && cache.items ? cache.items[itemId] : null;
+  return CACHE_STATES.has(value) ? value : null;
+}
+
+export function cacheSummary(cache, entries) {
+  const summary = { pending: 0, failed: 0 };
+  for (const entry of list(entries)) {
+    const value = cacheStateOf(cache, entry.itemId);
+    if (value === 'pending' || value === 'failed') {
+      summary[value] += 1;
+    }
+  }
+  return summary;
+}
+
+// A category name as the server takes it: trimmed, 1 to 64 characters, no
+// control character.
+export function validCategoryName(value) {
+  if (typeof value !== 'string') {
+    return { ok: false, message: 'Donne un nom à la catégorie.' };
+  }
+  const name = value.trim();
+  if (!name) {
+    return { ok: false, message: 'Donne un nom à la catégorie.' };
+  }
+  if ([...name].length > NAME_MAX_CHARS) {
+    return { ok: false, message: `Un nom de catégorie fait ${NAME_MAX_CHARS} caractères au plus.` };
+  }
+  // eslint-disable-next-line no-control-regex
+  if (/[\u0000-\u001f\u007f-\u009f]/.test(name)) {
+    return { ok: false, message: 'Ce nom contient un caractère invisible : retape-le.' };
+  }
+  return { ok: true, name };
+}

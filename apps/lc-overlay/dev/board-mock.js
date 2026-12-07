@@ -32,6 +32,17 @@
 // simule une invite UAC refusée).
 // Moteur de la soundboard : section `soundboard` des réglages (patch fusionné
 // tel quel) et soundboard_outputs_get (deux sorties, la première par défaut).
+// Onglet Soundboard : l'API /overlay/soundboard/* (§7.7 de
+// docs/rust/server-overlay.md) en mémoire, avec ses refus (invité :
+// member_required ; image ou live : not_audible ; doublons : 409), les
+// commandes du moteur (soundboard_play… : lecture simulée, progression
+// 10 fois par seconde ; « Sad violin » en téléchargement, « Ah shit… » en
+// échec) et des raccourcis (soundboard_check_accelerator,
+// shortcut_conflicts_get : « Fanfare… » perd le sien contre le raccourci de
+// board de « Chat qui tombe »). `?readonly` : session en lecture seule d'un
+// membre ; `?soundboard=empty` : soundboard vide. Console :
+// `__mock.soundboard.cache(itemId, état)`, `.refuse(raccourci)`,
+// `.mode('overlap')`, `.changed()`.
 // Chaque changement émet `overlay://device-settings` avec une copie profonde.
 // Ajouts (lien ou fichier) : le serveur répond 202 puis envoie le résultat
 // `overlay://media-ingestion` et `overlay://board-changed`. Selon le nom du
@@ -76,13 +87,16 @@
   const latency = Math.max(0, Number(new URLSearchParams(location.search).get('latency')) || 0);
   const isAdmin = role === 'admin';
   const isGuest = role === 'guest';
+  // `?readonly` : session en lecture seule (invitation) d'un membre : la
+  // soundboard se lit et se joue, ses écritures sont refusées.
+  const readOnlySession = new URLSearchParams(location.search).has('readonly');
 
   const membership = (guildId, guildName, extra) =>
     Object.assign(
-      { serverUrl: 'https://livechat.exemple.fr', guildId, guildName, clientId: 'c-' + guildId, memberId: 'm-' + guildId, displayName: 'Quentin', role, guestMode: isGuest, muted: false, active: false },
+      { serverUrl: 'https://livechat.exemple.fr', guildId, guildName, clientId: 'c-' + guildId, memberId: 'm-' + guildId, displayName: 'Quentin', role, guestMode: isGuest || readOnlySession, muted: false, active: false },
       extra || {},
     );
-  const connection = (status) => ({ status, reason: null, serverVersion: '3.0.0', minVersion: null, guildId: null, clientId: null, sessionMode: 'normal', peers: [], lastError: null });
+  const connection = (status) => ({ status, reason: null, serverVersion: '3.0.0', minVersion: null, guildId: null, clientId: null, sessionMode: readOnlySession ? 'invite_read_only' : 'normal', peers: [], lastError: null });
 
   // Guild icons: real image files from dev/fixtures (Discord-style tiles), so
   // the rail shows actual pictures like the paired Discord guilds.
@@ -479,13 +493,14 @@
   // Global shortcuts the shell could not register: `shortcut_conflicts_get`
   // and `overlay://shortcut-conflicts`. `?lostshortcut` starts with the stop
   // shortcut refused by Windows; `__mock.setShortcutConflicts(list)` pushes a
-  // new list.
-  let shortcutConflicts = new URLSearchParams(location.search).has('lostshortcut')
+  // new list. The soundboard's own lost hotkeys are added to it
+  // (`shortcutConflicts()`, with the Soundboard tab's mock).
+  let otherShortcutConflicts = new URLSearchParams(location.search).has('lostshortcut')
     ? [{ accelerator: 'CommandOrControl+Shift+S', source: 'shortcut', reason: 'os_refused' }]
     : [];
   function setShortcutConflicts(list) {
-    shortcutConflicts = JSON.parse(JSON.stringify(list || []));
-    emit('overlay://shortcut-conflicts', JSON.parse(JSON.stringify(shortcutConflicts)));
+    otherShortcutConflicts = JSON.parse(JSON.stringify(list || []));
+    emit('overlay://shortcut-conflicts', shortcutConflicts());
   }
 
   const mic = {
@@ -746,9 +761,438 @@
       .then(() => setUpdate('ready', '3.2.0', 'La version 3.2.0 est prête à être installée.'));
   }
 
+  // --- Soundboard: server API (docs/rust/server-overlay.md §7.7), audio
+  // engine (P4) and shortcuts (P5). One soundboard per guild for the member,
+  // in memory; every accepted write emits `overlay://soundboard-changed`, as
+  // the shell relays it once its own sync is done.
+  const SOUNDBOARD_LIMITS = { entries: 500, categories: 50 };
+  const soundboards = new Map();
+  let nextSoundboardCategory = 1;
+  // `?soundboard=empty` : la soundboard de « Les Sardines » commence vide.
+  const emptySoundboard = new URLSearchParams(location.search).get('soundboard') === 'empty';
+
+  function soundboardOf(guildId) {
+    const key = guildId || '111';
+    if (!soundboards.has(key)) {
+      soundboards.set(
+        key,
+        key === '111' && !emptySoundboard
+          ? {
+              categories: [
+                { id: 'sc-memes', name: 'Mèmes', position: 0, randomAccelerator: 'CommandOrControl+Alt+M' },
+                { id: 'sc-fx', name: 'Bruitages', position: 1, randomAccelerator: null },
+                { id: 'sc-intro', name: 'Intros', position: 2, randomAccelerator: null },
+              ],
+              entries: [
+                { itemId: 'item-2', categoryId: 'sc-memes', position: 0, volume: 100, accelerator: 'CommandOrControl+Alt+1' },
+                { itemId: 'item-0', categoryId: 'sc-memes', position: 1, volume: 80, accelerator: 'CommandOrControl+Alt+2' },
+                { itemId: 'item-5', categoryId: 'sc-memes', position: 2, volume: 100, accelerator: null },
+                // « Fanfare… » takes the board shortcut of « Chat qui tombe »:
+                // the shell cannot register it (lost shortcut).
+                { itemId: 'item-7', categoryId: 'sc-fx', position: 3, volume: 140, accelerator: 'CommandOrControl+Shift+1' },
+                { itemId: 'item-3', categoryId: 'sc-fx', position: 4, volume: 100, accelerator: null },
+                { itemId: 'item-9', categoryId: null, position: 5, volume: 60, accelerator: null },
+              ],
+            }
+          : { categories: [], entries: [] },
+      );
+    }
+    return soundboards.get(key);
+  }
+
+  function soundboardItem(item) {
+    return {
+      title: item.title,
+      kind: item.media.kind,
+      assetId: item.mediaAssetId,
+      durationSec: item.media.durationSec,
+      processing: false,
+      mediaUrl: item.mediaUrl,
+      mediaUrlExpiresAt: item.mediaUrlExpiresAt,
+      artwork: item.artwork ? { ...item.artwork } : null,
+      favorite: Boolean(item.favorite),
+    };
+  }
+
+  function boardItem(guildId, itemId) {
+    return items.find((item) => item.id === itemId && (item.guildId || '111') === (guildId || '111')) || null;
+  }
+
+  function soundboardEntry(guildId, entry) {
+    const item = boardItem(guildId, entry.itemId);
+    return item ? { ...entry, item: soundboardItem(item) } : null;
+  }
+
+  function soundboardBody(guildId) {
+    const board = soundboardOf(guildId);
+    return {
+      guildId: guildId || '111',
+      categories: board.categories.map((category) => ({ ...category })),
+      entries: board.entries.map((entry) => soundboardEntry(guildId, entry)).filter(Boolean),
+      limits: { ...SOUNDBOARD_LIMITS },
+    };
+  }
+
+  const sameAccelerator = (left, right) => String(left || '').toLowerCase() === String(right || '').toLowerCase();
+
+  // A 1–64 character value after trim, without control characters.
+  function soundboardText(value) {
+    if (typeof value !== 'string') {
+      return null;
+    }
+    const text = value.trim();
+    const length = Array.from(text).length;
+    return length >= 1 && length <= 64 && !/[\u0000-\u001f\u007f]/.test(text) ? text : null;
+  }
+
+  function acceleratorTakenInSoundboard(board, accelerator, { itemId, categoryId } = {}) {
+    return (
+      board.entries.some((entry) => entry.itemId !== itemId && sameAccelerator(entry.accelerator, accelerator)) ||
+      board.categories.some((category) => category.id !== categoryId && sameAccelerator(category.randomAccelerator, accelerator))
+    );
+  }
+
+  function soundboardChanged(guildId) {
+    setTimeout(() => {
+      emit('overlay://soundboard-changed', { guildId: guildId || '111' });
+      emit('overlay://shortcut-conflicts', shortcutConflicts());
+      emit('overlay://soundboard-cache', soundboardCache());
+    }, 120);
+  }
+
+  function soundboardApi(payload) {
+    const { method, path } = payload;
+    const guildId = payload.guildId || '111';
+    const body = payload.body || {};
+    const done = (value, status = 200) => ({ ok: true, status, body: value });
+    const refuse = (status, error) => ({ ok: false, status, body: { error } });
+    if (method !== 'GET' && readOnlySession) {
+      return refuse(403, 'read_only_session');
+    }
+    if (isGuest) {
+      return refuse(403, 'member_required');
+    }
+    const board = soundboardOf(guildId);
+    if (path === '/overlay/soundboard' && method === 'GET') {
+      return done(soundboardBody(guildId));
+    }
+    const entryPath = /^\/overlay\/soundboard\/entries\/([^/]+)$/.exec(path);
+    if (entryPath) {
+      const itemId = decodeURIComponent(entryPath[1]);
+      const index = board.entries.findIndex((entry) => entry.itemId === itemId);
+      if (method === 'DELETE') {
+        if (index < 0) {
+          return done({ itemId, deleted: false });
+        }
+        board.entries.splice(index, 1);
+        board.entries.forEach((entry, position) => {
+          entry.position = position;
+        });
+        delete soundboardCacheStates[itemId];
+        soundboardChanged(guildId);
+        return done({ itemId, deleted: true });
+      }
+      if (method === 'PUT') {
+        const item = boardItem(guildId, itemId);
+        if (!item) {
+          return refuse(404, 'item_not_found');
+        }
+        const categoryId = body.categoryId === undefined ? null : body.categoryId;
+        if (categoryId !== null && !board.categories.some((category) => category.id === categoryId)) {
+          return refuse(404, 'category_not_found');
+        }
+        const volume = body.volume === undefined ? 100 : body.volume;
+        const accelerator = body.accelerator === undefined || body.accelerator === null ? null : soundboardText(body.accelerator);
+        if (!Number.isInteger(volume) || volume < 0 || volume > 200 || (body.accelerator && accelerator === null)) {
+          return refuse(400, 'invalid_payload');
+        }
+        if (item.media.kind !== 'audio' && item.media.kind !== 'video') {
+          return refuse(422, 'not_audible');
+        }
+        if (accelerator && acceleratorTakenInSoundboard(board, accelerator, { itemId })) {
+          return refuse(409, 'accelerator_taken');
+        }
+        if (index < 0 && board.entries.length >= SOUNDBOARD_LIMITS.entries) {
+          return refuse(409, 'soundboard_full');
+        }
+        const entry = index >= 0 ? board.entries[index] : { itemId, position: board.entries.length };
+        Object.assign(entry, { categoryId, volume, accelerator });
+        if (index < 0) {
+          board.entries.push(entry);
+          // A new sound is downloaded by the engine first.
+          soundboardCacheStates[itemId] = 'pending';
+          setTimeout(() => {
+            if (soundboardCacheStates[itemId] === 'pending') {
+              soundboardCacheStates[itemId] = 'ready';
+              emit('overlay://soundboard-cache', soundboardCache());
+            }
+          }, 2500);
+        }
+        soundboardChanged(guildId);
+        return done({ entry: soundboardEntry(guildId, entry) });
+      }
+    }
+    if (path === '/overlay/soundboard/categories' && method === 'POST') {
+      const name = soundboardText(body.name);
+      const randomAccelerator = body.randomAccelerator ? soundboardText(body.randomAccelerator) : null;
+      if (!name || (body.randomAccelerator && !randomAccelerator)) {
+        return refuse(400, 'invalid_payload');
+      }
+      if (board.categories.some((category) => category.name.toLowerCase() === name.toLowerCase())) {
+        return refuse(409, 'category_name_taken');
+      }
+      if (randomAccelerator && acceleratorTakenInSoundboard(board, randomAccelerator)) {
+        return refuse(409, 'accelerator_taken');
+      }
+      if (board.categories.length >= SOUNDBOARD_LIMITS.categories) {
+        return refuse(409, 'soundboard_categories_full');
+      }
+      const category = { id: 'sc-new-' + nextSoundboardCategory++, name, position: board.categories.length, randomAccelerator };
+      board.categories.push(category);
+      soundboardChanged(guildId);
+      return done({ category: { ...category } }, 201);
+    }
+    const categoryPath = /^\/overlay\/soundboard\/categories\/([^/]+)$/.exec(path);
+    if (categoryPath) {
+      const categoryId = decodeURIComponent(categoryPath[1]);
+      const category = board.categories.find((value) => value.id === categoryId);
+      if (!category) {
+        return refuse(404, 'category_not_found');
+      }
+      if (method === 'DELETE') {
+        board.categories = board.categories.filter((value) => value.id !== categoryId);
+        board.categories.forEach((value, position) => {
+          value.position = position;
+        });
+        board.entries.forEach((entry) => {
+          if (entry.categoryId === categoryId) {
+            entry.categoryId = null;
+          }
+        });
+        soundboardChanged(guildId);
+        return done({ categoryId, deleted: true });
+      }
+      if (method === 'PATCH') {
+        const name = body.name === undefined ? category.name : soundboardText(body.name);
+        const randomAccelerator =
+          body.randomAccelerator === undefined ? category.randomAccelerator : body.randomAccelerator === null ? null : soundboardText(body.randomAccelerator);
+        if (!name || (body.randomAccelerator && !randomAccelerator)) {
+          return refuse(400, 'invalid_payload');
+        }
+        if (board.categories.some((value) => value.id !== categoryId && value.name.toLowerCase() === name.toLowerCase())) {
+          return refuse(409, 'category_name_taken');
+        }
+        if (randomAccelerator && acceleratorTakenInSoundboard(board, randomAccelerator, { categoryId })) {
+          return refuse(409, 'accelerator_taken');
+        }
+        Object.assign(category, { name, randomAccelerator });
+        soundboardChanged(guildId);
+        return done({ category: { ...category } });
+      }
+    }
+    if (path === '/overlay/soundboard/order' && method === 'PUT') {
+      const categories = Array.isArray(body.categories) ? body.categories : null;
+      const entries = Array.isArray(body.entries) ? body.entries : null;
+      const sameSet = (names, ids) =>
+        names && names.length === ids.length && new Set(names).size === names.length && names.every((name) => ids.includes(name));
+      if (!sameSet(categories, board.categories.map((value) => value.id)) || !sameSet(entries, board.entries.map((value) => value.itemId))) {
+        return refuse(409, 'order_mismatch');
+      }
+      board.categories.sort((left, right) => categories.indexOf(left.id) - categories.indexOf(right.id));
+      board.categories.forEach((value, position) => {
+        value.position = position;
+      });
+      board.entries.sort((left, right) => entries.indexOf(left.itemId) - entries.indexOf(right.itemId));
+      board.entries.forEach((value, position) => {
+        value.position = position;
+      });
+      soundboardChanged(guildId);
+      return done({ updated: true });
+    }
+    return refuse(404, 'request_error');
+  }
+
+  // Engine cache (P4): « Sad violin » is still downloading, « Ah shit… »
+  // failed; every other sound is ready.
+  const soundboardCacheStates = emptySoundboard ? {} : { 'item-9': 'pending', 'item-5': 'failed' };
+
+  function soundboardCache() {
+    const entries = soundboardOf(guilds.activeGuildId).entries;
+    return { items: Object.fromEntries(entries.map((entry) => [entry.itemId, soundboardCacheStates[entry.itemId] || 'ready'])) };
+  }
+
+  // Engine playback (P4): progress events at most 10 times a second while a
+  // sound plays, like the shell.
+  const soundboardPlayback = { playing: [], mode: 'cut' };
+  const soundboardHistory = [];
+  let soundboardTimer = null;
+
+  function playbackCopy() {
+    return { playing: soundboardPlayback.playing.map((sound) => ({ ...sound })), mode: soundboardPlayback.mode };
+  }
+
+  function publishPlayback() {
+    emit('overlay://soundboard-playback', playbackCopy());
+  }
+
+  function tickPlayback() {
+    for (const sound of soundboardPlayback.playing) {
+      if (!sound.paused) {
+        sound.positionMs = Math.min(sound.durationMs, sound.positionMs + 100);
+      }
+    }
+    soundboardPlayback.playing = soundboardPlayback.playing.filter((sound) => sound.positionMs < sound.durationMs);
+    publishPlayback();
+    if (soundboardPlayback.playing.length === 0) {
+      clearInterval(soundboardTimer);
+      soundboardTimer = null;
+    }
+  }
+
+  function activeSoundboardEntries() {
+    return soundboardOf(guilds.activeGuildId).entries;
+  }
+
+  function startSound(itemId) {
+    const entry = activeSoundboardEntries().find((value) => value.itemId === itemId);
+    const item = entry ? boardItem(guilds.activeGuildId, itemId) : null;
+    if (!entry || !item) {
+      return Promise.reject('unknown_item');
+    }
+    if ((soundboardCacheStates[itemId] || 'ready') !== 'ready') {
+      return Promise.reject('not_cached');
+    }
+    const sound = { itemId, positionMs: 0, durationMs: Math.round((item.media.durationSec || 3) * 1000), paused: false };
+    soundboardPlayback.playing = soundboardPlayback.mode === 'overlap' ? soundboardPlayback.playing.concat(sound) : [sound];
+    soundboardHistory.push(itemId);
+    publishPlayback();
+    if (!soundboardTimer) {
+      soundboardTimer = setInterval(tickPlayback, 100);
+    }
+    return Promise.resolve(null);
+  }
+
+  function stepSound(delta) {
+    const entries = activeSoundboardEntries().filter((entry) => (soundboardCacheStates[entry.itemId] || 'ready') === 'ready');
+    if (entries.length === 0) {
+      return Promise.resolve(null);
+    }
+    const last = soundboardHistory[soundboardHistory.length - 1];
+    const index = entries.findIndex((entry) => entry.itemId === last);
+    const next = entries[(index + delta + entries.length) % entries.length] || entries[0];
+    return startSound(next.itemId);
+  }
+
+  function randomSound(categoryId) {
+    const pool = activeSoundboardEntries().filter(
+      (entry) => (categoryId === null || entry.categoryId === categoryId) && (soundboardCacheStates[entry.itemId] || 'ready') === 'ready',
+    );
+    return pool.length > 0 ? startSound(pool[Math.floor(Math.random() * pool.length)].itemId) : Promise.resolve(null);
+  }
+
+  // Shortcuts (P5): the soundboard's hotkeys compete with the device
+  // shortcuts and the board's media shortcuts.
+  const DEVICE_SHORTCUT_LABELS = {
+    stop: 'Arrêter le média',
+    stopLocal: 'Arrêter sur cet appareil',
+    muteAll: 'Couper tous les médias',
+    openBoard: 'Ouvrir la board',
+  };
+  const mediaBindings = { 'CommandOrControl+Shift+1': 'item-0' };
+  // `__mock.soundboard.osRefused` : raccourcis que Windows refuse.
+  const osRefused = new Set();
+
+  function shortcutOwner(accelerator, { itemId, categoryId } = {}) {
+    for (const [key, label] of Object.entries(DEVICE_SHORTCUT_LABELS)) {
+      if (sameAccelerator(settings.shortcuts[key], accelerator)) {
+        return { source: 'shortcut', label };
+      }
+    }
+    for (const [key, boundItemId] of Object.entries(mediaBindings)) {
+      if (sameAccelerator(key, accelerator)) {
+        const item = items.find((value) => value.id === boundItemId);
+        return { source: 'media_binding', label: (item && item.title) || 'Média du board' };
+      }
+    }
+    const board = soundboardOf(guilds.activeGuildId);
+    for (const entry of board.entries) {
+      if (entry.itemId !== itemId && sameAccelerator(entry.accelerator, accelerator)) {
+        const item = boardItem(guilds.activeGuildId, entry.itemId);
+        return { source: 'soundboard_sound', label: (item && item.title) || 'Son' };
+      }
+    }
+    for (const category of board.categories) {
+      if (category.id !== categoryId && sameAccelerator(category.randomAccelerator, accelerator)) {
+        return { source: 'soundboard_category', label: category.name };
+      }
+    }
+    return null;
+  }
+
+  // Soundboard hotkeys of the active guild that the shell cannot register:
+  // taken by a device or board shortcut, or refused by Windows.
+  function shortcutConflicts() {
+    const others = JSON.parse(JSON.stringify(otherShortcutConflicts));
+    // A guest has no soundboard, so the shell registers none of its hotkeys.
+    if (isGuest) {
+      return others;
+    }
+    const board = soundboardOf(guilds.activeGuildId);
+    const lost = [];
+    const check = (accelerator, source, target) => {
+      if (!accelerator) {
+        return;
+      }
+      if (osRefused.has(accelerator.toLowerCase())) {
+        lost.push({ accelerator, source, ...target, reason: 'os_refused' });
+        return;
+      }
+      const owner = shortcutOwner(accelerator, { itemId: '\u0000', categoryId: '\u0000' });
+      if (owner && (owner.source === 'shortcut' || owner.source === 'media_binding')) {
+        lost.push({ accelerator, source, ...target, reason: 'conflict', winner: owner.label });
+      }
+    };
+    board.entries.forEach((entry) => check(entry.accelerator, 'soundboard_sound', { itemId: entry.itemId }));
+    board.categories.forEach((category) => check(category.randomAccelerator, 'soundboard_category', { categoryId: category.id }));
+    return others.concat(lost);
+  }
+
+  function checkAccelerator(payload) {
+    const owner = shortcutOwner(payload.accelerator, { itemId: payload.itemId, categoryId: payload.categoryId });
+    return owner ? { ok: false, conflict: owner } : { ok: true };
+  }
+
+  const soundboardMock = {
+    soundboards,
+    playback: soundboardPlayback,
+    osRefused,
+    // `__mock.soundboard.cache('item-9', 'ready')` : état du cache d'un son.
+    cache(itemId, state) {
+      soundboardCacheStates[itemId] = state;
+      emit('overlay://soundboard-cache', soundboardCache());
+    },
+    // `__mock.soundboard.refuse('CommandOrControl+Alt+1')` : Windows refuse ce raccourci.
+    refuse(accelerator) {
+      osRefused.add(String(accelerator).toLowerCase());
+      emit('overlay://shortcut-conflicts', shortcutConflicts());
+    },
+    // `__mock.soundboard.mode('overlap')` : les sons se superposent.
+    mode(mode) {
+      soundboardPlayback.mode = mode === 'overlap' ? 'overlap' : 'cut';
+      publishPlayback();
+    },
+    // `__mock.soundboard.changed()` : un autre appareil du membre a modifié la soundboard.
+    changed(guildId) {
+      soundboardChanged(guildId || guilds.activeGuildId);
+    },
+  };
+
   function api(payload) {
     const { method, path } = payload;
     const ok = (body) => ({ ok: true, status: 200, body });
+    if (path === '/overlay/soundboard' || path.startsWith('/overlay/soundboard/')) {
+      return soundboardApi(payload);
+    }
     function sameSourceUrl(left, right) {
       try {
         const a = new URL(left);
@@ -1859,7 +2303,7 @@
     });
   }
 
-  window.__mock = { emit, removeGuild, finishPlaying, reconnect, restartServer, openSettings: openSettingsPage, finishPlacement, openMultitrack, setShortcutConflicts, settings, previewLayouts, mic, queue, items, guilds, ingestions, invites, pairingCodes, devices, requests, CACHED_UPLOAD_SHA, BOARDED_UPLOAD_SHA };
+  window.__mock = { emit, removeGuild, finishPlaying, reconnect, restartServer, openSettings: openSettingsPage, finishPlacement, openMultitrack, setShortcutConflicts, settings, previewLayouts, mic, queue, items, guilds, ingestions, invites, pairingCodes, devices, requests, soundboard: soundboardMock, CACHED_UPLOAD_SHA, BOARDED_UPLOAD_SHA };
 
   window.__TAURI_INTERNALS__ = {
     transformCallback(callback) {
@@ -1941,8 +2385,6 @@
               { id: '{0.0.0.00000000}.{AAAAAAAA-0000-0000-0000-000000000002}', name: 'Casque (USB Audio)', default: false },
             ],
           }));
-        case 'shortcut_conflicts_get':
-          return delay(30).then(() => JSON.parse(JSON.stringify(shortcutConflicts)));
         case 'mic_setup_status':
           return delay(80).then(() => micCopy());
         case 'mic_setup_run':
@@ -1988,9 +2430,44 @@
             },
           }));
         case 'media_board_get_bindings':
-          return Promise.resolve({ bindings: { 'CommandOrControl+Shift+1': 'item-0' } });
+          return Promise.resolve({ bindings: { ...mediaBindings } });
         case 'media_board_set_bindings':
+          for (const key of Object.keys(mediaBindings)) {
+            delete mediaBindings[key];
+          }
+          Object.assign(mediaBindings, payload.bindings || {});
+          setTimeout(() => emit('overlay://shortcut-conflicts', shortcutConflicts()), 50);
           return Promise.resolve({ ok: true, bindings: payload.bindings || {}, failedAccelerators: [] });
+        case 'soundboard_play':
+          return delay(30).then(() => startSound(payload.itemId));
+        case 'soundboard_stop':
+          soundboardPlayback.playing = [];
+          publishPlayback();
+          return Promise.resolve(null);
+        case 'soundboard_pause_toggle': {
+          const pause = soundboardPlayback.playing.some((sound) => !sound.paused);
+          soundboardPlayback.playing.forEach((sound) => {
+            sound.paused = pause;
+          });
+          publishPlayback();
+          return Promise.resolve(null);
+        }
+        case 'soundboard_replay':
+          return soundboardHistory.length > 0 ? startSound(soundboardHistory[soundboardHistory.length - 1]) : Promise.resolve(null);
+        case 'soundboard_next':
+          return stepSound(1);
+        case 'soundboard_previous':
+          return stepSound(-1);
+        case 'soundboard_random':
+          return randomSound(payload.categoryId || null);
+        case 'soundboard_playback_get':
+          return Promise.resolve(playbackCopy());
+        case 'soundboard_cache_get':
+          return Promise.resolve(soundboardCache());
+        case 'soundboard_check_accelerator':
+          return delay(40).then(() => checkAccelerator(payload));
+        case 'shortcut_conflicts_get':
+          return delay(30).then(() => shortcutConflicts());
         case 'media_board_trigger':
           return delay(250, trigger(payload.itemId));
         case 'media_board_stop':

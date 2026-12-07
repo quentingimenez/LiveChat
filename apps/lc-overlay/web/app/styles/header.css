@@ -91,6 +91,12 @@
   font-weight: 400;
 }
 
+/* Soundboard shortcuts that do not work on this computer: a fault, in red. */
+.tab .count.is-warning {
+  background: var(--danger-bg);
+  color: var(--red-text);
+}
+
 /* The connection count stays: it is the only in-app sign that overlays are
    listening. When the row runs out of room the actions wrap under the title
    (`flex-wrap` on `.header-top`) instead of dropping the count. */

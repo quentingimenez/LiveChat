@@ -207,6 +207,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_block_the_writer_is_overwriting_counts_as_lost() {
+        let (mut writer, mut tap) = mix_tap(4, 10_000_000);
+        for n in 0..4 {
+            writer.write(n, &[0.0; BLOCK_SAMPLES]);
+        }
+        // The writer started block 4 in block 0's slot and has not
+        // published it yet: the reader skips block 0 as lost.
+        if let Some(slot) = tap.shared.slots.first() {
+            slot.seq.store(writing(4), Ordering::Relaxed);
+        }
+        assert_eq!(tap.read().map(|block| block.qpc), Some(1));
+        assert_eq!(tap.lost(), 1);
+        assert_eq!(tap.read().map(|block| block.qpc), Some(2));
+        assert_eq!(tap.lost(), 1);
+    }
+
+    #[test]
     fn a_block_being_written_never_reads_as_a_whole_one() {
         // A reader takes a slot only when its stamp is the whole stamp of
         // the block it expects: a stamp of a block being written is never

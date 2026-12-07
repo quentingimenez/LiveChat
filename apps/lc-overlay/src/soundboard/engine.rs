@@ -297,6 +297,12 @@ impl<I: Io> Loop<'_, I> {
     }
 }
 
+/// The loop blocks on its queue only when nothing plays and a command may
+/// still come: a sound playing never waits for one.
+fn waits_for_commands(busy: bool, senders_gone: bool) -> bool {
+    !busy && !senders_gone
+}
+
 /// The loop, until a shutdown, or the senders' end once idle (a sound
 /// playing then finishes first).
 pub fn run<I: Io>(
@@ -317,7 +323,7 @@ pub fn run<I: Io>(
     let mut busy = false;
     let mut senders_gone = false;
     loop {
-        let first = if busy || senders_gone {
+        let first = if !waits_for_commands(busy, senders_gone) {
             match commands.try_recv() {
                 Ok(command) => Some(command),
                 Err(TryRecvError::Empty) => None,
@@ -1142,6 +1148,59 @@ mod tests {
         fn send_key(&mut self, key: ScanKey, down: bool) {
             self.0.send_key(key, down);
         }
+    }
+
+    #[test]
+    fn a_new_push_to_talk_key_lets_the_held_one_go() {
+        let mut io = FakeIo::new(false);
+        let keys = Arc::clone(&io.keys);
+        let ptt = |code: &str| {
+            config(SoundboardSettings {
+                push_to_talk: true,
+                push_to_talk_key: Some(code.into()),
+                ..SoundboardSettings::default()
+            })
+        };
+        let held = lc_win_audio::keys::scan_code("KeyV").unwrap();
+        let start = ptt("KeyV");
+        let frequency = io.qpc_frequency();
+        let mut state = Loop {
+            core: Core::new(start.core.clone(), frequency),
+            io: &mut io,
+            config: start,
+            pressed: Some(held),
+            throttle: PlaybackThrottle::new(SoundboardMode::Cut),
+        };
+        // The same key again: still held.
+        assert!(state.command(Command::Configure(ptt("KeyV"))).is_ok());
+        assert_eq!(state.pressed, Some(held));
+        assert!(keys.lock().unwrap().is_empty());
+        // Another key: the one held goes up now.
+        assert!(state.command(Command::Configure(ptt("F14"))).is_ok());
+        assert_eq!(state.pressed, None);
+        assert_eq!(*keys.lock().unwrap(), [(held, false)]);
+    }
+
+    #[test]
+    fn the_loop_waits_for_commands_only_when_idle_and_listened_to() {
+        assert!(waits_for_commands(false, false));
+        assert!(!waits_for_commands(true, false), "a sound plays");
+        assert!(!waits_for_commands(false, true), "no one sends any more");
+        assert!(!waits_for_commands(true, true));
+    }
+
+    #[test]
+    fn the_null_io_keeps_wall_time_and_presses_nothing() {
+        let mut io = NullIo::new();
+        let (ms, qpc) = (io.now_ms(), io.now_qpc());
+        assert!(ms >= 1, "the ring's clock never reads 0");
+        io.sleep(Duration::from_millis(20));
+        assert!(io.now_ms() >= ms + 20, "{} then {}", ms, io.now_ms());
+        let ticks = 20 * io.qpc_frequency() / 1_000;
+        assert!(io.now_qpc() >= qpc + ticks, "{} then {}", qpc, io.now_qpc());
+        assert_eq!(io.qpc_frequency(), NullIo::QPC_FREQUENCY);
+        let key = lc_win_audio::keys::scan_code("KeyV").unwrap();
+        assert!(!io.key_down(key));
     }
 
     #[test]

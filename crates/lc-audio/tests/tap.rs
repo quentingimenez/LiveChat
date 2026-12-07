@@ -65,6 +65,16 @@ fn a_reader_a_ring_behind_loses_the_oldest_blocks() {
     writer.write(10, &frames(10 * BLOCK_FRAMES, BLOCK_FRAMES));
     assert_eq!(tap.read().unwrap().qpc, 10);
     assert_eq!(tap.lost(), 6);
+    // Behind again after reading: only the blocks it missed since count.
+    for block in 11..21 {
+        writer.write(block as u64, &frames(block * BLOCK_FRAMES, BLOCK_FRAMES));
+    }
+    let mut read = Vec::new();
+    while let Some(block) = tap.read() {
+        read.push(block.qpc);
+    }
+    assert_eq!(read, [17, 18, 19, 20]);
+    assert_eq!(tap.lost(), 6 + 6);
 }
 
 #[test]

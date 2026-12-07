@@ -67,7 +67,11 @@ pub fn resolve_cache_dir(
 
 /// [`resolve_cache_dir`] from the environment.
 pub fn cache_dir_from_env(identifier: &str) -> PathBuf {
-    cache_dir_with(identifier, |name| std::env::var_os(name), &std::env::temp_dir())
+    cache_dir_with(
+        identifier,
+        |name| std::env::var_os(name),
+        &std::env::temp_dir(),
+    )
 }
 
 /// [`resolve_cache_dir`] from the variables `env` gives: an empty one
@@ -282,6 +286,8 @@ struct Inner {
 #[derive(Debug)]
 pub struct Cache {
     dir: PathBuf,
+    /// Largest file downloaded: [`MAX_FILE_BYTES`], lower in tests.
+    max_file_bytes: usize,
     inner: Mutex<Inner>,
     wake: Condvar,
 }
@@ -290,6 +296,7 @@ impl Cache {
     pub fn new(dir: PathBuf, clip_budget: usize) -> Cache {
         Cache {
             dir,
+            max_file_bytes: MAX_FILE_BYTES,
             inner: Mutex::new(Inner {
                 items: Vec::new(),
                 ready: HashSet::new(),
@@ -303,6 +310,12 @@ impl Cache {
             }),
             wake: Condvar::new(),
         }
+    }
+
+    #[cfg(test)]
+    fn with_max_file_bytes(mut self, max_file_bytes: usize) -> Cache {
+        self.max_file_bytes = max_file_bytes;
+        self
     }
 
     pub fn dir(&self) -> &Path {
@@ -447,14 +460,14 @@ impl Cache {
         let mut response = fetch::get(url).await?;
         if response
             .content_length()
-            .is_some_and(|length| length > MAX_FILE_BYTES as u64)
+            .is_some_and(|length| length > self.max_file_bytes as u64)
         {
             return Err(LinkError::TooLarge);
         }
         let mut file = tokio::fs::File::create(&part)
             .await
             .map_err(|_| LinkError::Io)?;
-        let written = write_body(&mut file, &mut response).await;
+        let written = write_body(&mut file, &mut response, self.max_file_bytes).await;
         drop(file);
         if let Err(error) = written {
             drop(tokio::fs::remove_file(&part).await);
@@ -611,14 +624,16 @@ impl Cache {
     }
 }
 
+/// Writes the body to `file`, refused beyond `max_bytes`.
 async fn write_body(
     file: &mut tokio::fs::File,
     response: &mut reqwest::Response,
+    max_bytes: usize,
 ) -> Result<(), LinkError> {
     let mut written = 0usize;
     while let Some(chunk) = response.chunk().await.map_err(|_| LinkError::Unreachable)? {
         written = written.saturating_add(chunk.len());
-        if written > MAX_FILE_BYTES {
+        if written > max_bytes {
             return Err(LinkError::TooLarge);
         }
         file.write_all(&chunk).await.map_err(|_| LinkError::Io)?;
@@ -876,6 +891,165 @@ mod tests {
         assert_eq!(cache.view().items.len(), 2, "only the last sync's sounds");
         cache.track(None);
         assert!(cache.view().items.is_empty());
+    }
+
+    #[test]
+    fn an_item_with_no_way_to_its_file_fails_unless_it_is_on_its_way() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::new(dir.path().to_path_buf(), CLIP_BUDGET_BYTES);
+        cache.track(Some(&snapshot(json!([
+            entry("i-link", Some("shared"), Some("https://x/s"), false),
+            entry("i-twin", Some("shared"), None, false),
+            entry("i-nolink", Some("nolink"), None, false),
+            entry("i-conv", None, None, true),
+        ]))));
+        let states = cache.view().items;
+        assert_eq!(states["i-nolink"], ItemState::Failed, "no file, no link");
+        assert_eq!(states["i-conv"], ItemState::Pending, "being converted");
+        assert!(cache.claim_downloader());
+        assert_eq!(
+            cache.next_download().map(|next| next.0).as_deref(),
+            Some("shared")
+        );
+        cache.finish_download("shared", Err(LinkError::Unreachable));
+        // Its file is retried at the next sync, by the item that has a link.
+        assert_eq!(cache.view().items["i-twin"], ItemState::Pending);
+        assert_eq!(cache.view().items["i-nolink"], ItemState::Failed);
+    }
+
+    #[test]
+    fn a_failed_download_is_retried_only_when_it_may_work_later() {
+        let cases = [
+            (LinkError::Unreachable, ItemState::Pending),
+            (LinkError::Io, ItemState::Pending),
+            (LinkError::Http(500), ItemState::Pending),
+            (LinkError::Http(503), ItemState::Pending),
+            (LinkError::Http(429), ItemState::Pending),
+            // An expired signature: signed again by the next sync.
+            (LinkError::Http(403), ItemState::Pending),
+            (LinkError::Http(499), ItemState::Failed),
+            (LinkError::Http(404), ItemState::Failed),
+            (LinkError::TooLarge, ItemState::Failed),
+            (LinkError::Empty, ItemState::Failed),
+        ];
+        for (error, state) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let cache = Cache::new(dir.path().to_path_buf(), CLIP_BUDGET_BYTES);
+            let sync = snapshot(json!([entry("i", Some("a"), Some("https://x/a"), false)]));
+            cache.track(Some(&sync));
+            assert_eq!(
+                cache.next_download().map(|next| next.0).as_deref(),
+                Some("a")
+            );
+            cache.finish_download("a", Err(error));
+            assert_eq!(cache.view().items["i"], state, "{error:?}");
+            assert_eq!(cache.next_download(), None, "{error:?}: not before a sync");
+            // The next sync fetches again only what may work now.
+            cache.track(Some(&sync));
+            let again = cache.next_download().is_some();
+            assert_eq!(again, state == ItemState::Pending, "{error:?}");
+        }
+    }
+
+    #[test]
+    fn a_job_for_a_file_not_on_disk_does_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::new(dir.path().to_path_buf(), CLIP_BUDGET_BYTES);
+        cache.track(Some(&snapshot(json!([entry(
+            "i",
+            Some("away"),
+            Some("https://x/a"),
+            false
+        )]))));
+        let play = Job::Play {
+            item_id: "i".into(),
+            asset_id: "away".into(),
+            gain: 1.0,
+        };
+        assert!(cache.process(play).is_none());
+        let preload = Job::Preload {
+            asset_id: "away".into(),
+        };
+        assert!(cache.process(preload).is_none());
+        assert_eq!(
+            cache.view().items["i"],
+            ItemState::Pending,
+            "still to fetch"
+        );
+    }
+
+    /// The files of `dir`, sorted.
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Answers every request with `reply`, on 127.0.0.1.
+    async fn serving(reply: Vec<u8>) -> (String, tokio::task::JoinHandle<()>) {
+        crate::net::test_support::serve(move |_| reply.clone()).await
+    }
+
+    /// A body read until the connection closes: no length announced.
+    fn unannounced(body: &[u8]) -> Vec<u8> {
+        let mut reply = b"HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n".to_vec();
+        reply.extend_from_slice(body);
+        reply
+    }
+
+    #[tokio::test]
+    async fn a_download_lands_whole_in_its_file_up_to_the_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::new(dir.path().to_path_buf(), CLIP_BUDGET_BYTES).with_max_file_bytes(64);
+        let body: Vec<u8> = (0..64u8).collect();
+        // Announced, exactly the cap.
+        let announced = crate::net::test_support::http_response("200 OK", &[], &body);
+        let (url, task) = serving(announced).await;
+        assert_eq!(cache.download("a", &format!("{url}/a")).await, Ok(()));
+        task.abort();
+        // Counted while it arrives, exactly the cap.
+        let (url, task) = serving(unannounced(&body)).await;
+        assert_eq!(cache.download("b", &format!("{url}/b")).await, Ok(()));
+        task.abort();
+        for name in ["a.media", "b.media"] {
+            assert_eq!(
+                std::fs::read(dir.path().join(name)).unwrap(),
+                body,
+                "{name}"
+            );
+        }
+        assert_eq!(names(dir.path()), ["a.media", "b.media"], "no part file");
+    }
+
+    #[tokio::test]
+    async fn a_download_past_the_cap_or_empty_leaves_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::new(dir.path().to_path_buf(), CLIP_BUDGET_BYTES).with_max_file_bytes(64);
+        let download = |asset_id: &'static str, url: String| {
+            let cache = &cache;
+            async move { cache.download(asset_id, &format!("{url}/{asset_id}")).await }
+        };
+        // Announced past the cap: refused before its body is read (none
+        // comes; reading it would fail as unreachable).
+        let head = b"HTTP/1.1 200 OK\r\ncontent-length: 65\r\nconnection: close\r\n\r\n";
+        let (url, task) = serving(head.to_vec()).await;
+        assert_eq!(download("a", url).await, Err(LinkError::TooLarge));
+        task.abort();
+        // Not announced: counted while it arrives.
+        let (url, task) = serving(unannounced(&[7; 65])).await;
+        assert_eq!(download("b", url).await, Err(LinkError::TooLarge));
+        task.abort();
+        let (url, task) = serving(unannounced(b"")).await;
+        assert_eq!(download("c", url).await, Err(LinkError::Empty));
+        task.abort();
+        let missing = crate::net::test_support::http_response("404 Not Found", &[], b"");
+        let (url, task) = serving(missing).await;
+        assert_eq!(download("d", url).await, Err(LinkError::Http(404)));
+        task.abort();
+        assert!(names(dir.path()).is_empty(), "{:?}", names(dir.path()));
     }
 
     #[test]

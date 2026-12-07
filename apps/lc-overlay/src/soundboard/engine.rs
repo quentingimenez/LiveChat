@@ -898,6 +898,13 @@ mod tests {
         };
         let config = EngineConfig::from_settings(&settings);
         assert_eq!(config.core.mode, Mode::Overlap);
+        // The board is told the mode it chose.
+        assert_eq!(config.mode(), SoundboardMode::Overlap);
+        let cut = EngineConfig::from_settings(&SoundboardSettings::default());
+        assert_eq!(
+            (cut.core.mode, cut.mode()),
+            (Mode::Cut, SoundboardMode::Cut)
+        );
         assert!((config.core.mic_gain - 1.5).abs() < 1e-6);
         assert!((config.core.monitor_gain - 0.5).abs() < 1e-6);
         assert!(config.core.mute_voice && config.core.ptt);

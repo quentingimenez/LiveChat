@@ -35,9 +35,9 @@ use lc_protocol::{
     MediaTriggerPayload, PeerInfo, PeersPayload, PeersRequestPayload, Platform, PlayPayload,
     PlaybackEndedPayload, PlaybackEndedReason, PlaybackState, PlaybackStatePayload,
     RightsChangedPayload, ServerErrorPayload, ServerMessage, SessionChangedPayload, SessionMode,
-    SettingsPayload, StopPayload, StopReason, StopRequestPayload, StopRequestSource, TextPayload,
-    TweetCardPayload, TweetCardVideo, WelcomeConfig, WelcomePayload, MAX_FRAME_BYTES,
-    PROTOCOL_VERSION,
+    SettingsPayload, SoundboardChangedPayload, StopPayload, StopReason, StopRequestPayload,
+    StopRequestSource, TextPayload, TweetCardPayload, TweetCardVideo, WelcomeConfig,
+    WelcomePayload, MAX_FRAME_BYTES, PROTOCOL_VERSION,
 };
 
 // ---------------------------------------------------------------------------
@@ -676,6 +676,9 @@ fn server_message() -> impl Strategy<Value = ServerMessage> {
         1 => device_settings_payload().prop_map(ServerMessage::DeviceSettings),
         1 => session_changed_payload().prop_map(ServerMessage::SessionChanged),
         1 => Just(ServerMessage::RightsChanged(RightsChangedPayload {})),
+        1 => snowflake().prop_map(|guild_id| {
+            ServerMessage::SoundboardChanged(SoundboardChangedPayload { guild_id })
+        }),
     ]
 }
 

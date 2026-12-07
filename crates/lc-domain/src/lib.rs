@@ -21,6 +21,7 @@ pub mod enums;
 pub mod error;
 pub mod ids;
 pub mod rights;
+pub mod soundboard;
 pub mod time;
 
 pub use clock::{Clock, FixedClock, SystemClock};
@@ -37,7 +38,8 @@ pub use enums::{
 pub use error::DomainError;
 pub use ids::{
     GuildBanId, GuildId, GuildMemberId, IngestClientId, MediaAssetId, MediaBoardItemId,
-    OverlayClientId, PairingCode, PlaybackJobId,
+    OverlayClientId, PairingCode, PlaybackJobId, SoundboardCategoryId,
 };
 pub use rights::{Action as RightsAction, RightsRole, RightsTable, Surface};
+pub use soundboard::{SoundboardCategory, SoundboardEntry};
 pub use time::{datetime_to_ms, ms_to_datetime, now_ms};

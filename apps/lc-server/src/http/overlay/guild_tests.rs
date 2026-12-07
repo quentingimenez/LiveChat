@@ -59,13 +59,22 @@ pub(super) struct RecordingAdminHub {
     closes: Mutex<Vec<(uuid::Uuid, u16, String)>>,
     sent: Mutex<Vec<(uuid::Uuid, lc_protocol::ServerMessage)>>,
     broadcasts: Mutex<Vec<(GuildId, lc_protocol::ServerMessage)>>,
+    targeted: Mutex<Vec<TargetedSend>>,
     connected: Mutex<Vec<uuid::Uuid>>,
     device_states:
         Mutex<std::collections::HashMap<uuid::Uuid, lc_protocol::DeviceSettingsStatePayload>>,
     deliver: Mutex<bool>,
 }
 
+/// One `send_to_overlay_clients` call: guild, client ids, message.
+pub(super) type TargetedSend = (GuildId, Vec<uuid::Uuid>, lc_protocol::ServerMessage);
+
 impl RecordingAdminHub {
+    /// Messages sent to chosen overlay clients of a guild, in order.
+    pub(super) fn targeted(&self) -> Vec<TargetedSend> {
+        self.targeted.lock().expect("verrou du hub").clone()
+    }
+
     pub(super) fn closes(&self) -> Vec<(uuid::Uuid, u16, String)> {
         self.closes.lock().expect("verrou du hub").clone()
     }
@@ -165,6 +174,20 @@ impl AdminHub for RecordingAdminHub {
             .expect("verrou du hub")
             .push((guild_id.clone(), message));
         1
+    }
+
+    fn send_to_overlay_clients(
+        &self,
+        guild_id: &GuildId,
+        client_ids: &[uuid::Uuid],
+        message: lc_protocol::ServerMessage,
+    ) -> usize {
+        self.targeted.lock().expect("verrou du hub").push((
+            guild_id.clone(),
+            client_ids.to_vec(),
+            message,
+        ));
+        client_ids.len()
     }
 
     async fn broadcast_stop(&self, _guild_id: &GuildId) -> usize {

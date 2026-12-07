@@ -196,6 +196,8 @@ pub mod msg_type {
     pub const SESSION_CHANGED: &str = "session.changed";
     /// S→C : the effective rights changed; the overlay reloads them.
     pub const RIGHTS_CHANGED: &str = "rights.changed";
+    /// S→C : the member's soundboard changed; their overlays reload it.
+    pub const SOUNDBOARD_CHANGED: &str = "soundboard.changed";
 }
 
 /// Indique si une trame dépasse la limite autorisée.
@@ -486,6 +488,10 @@ pub enum ServerMessage {
     /// The overlay's effective rights changed.
     #[serde(rename = "rights.changed")]
     RightsChanged(RightsChangedPayload),
+    /// The soundboard of the overlay's member changed (sent to that member's
+    /// overlays only).
+    #[serde(rename = "soundboard.changed")]
+    SoundboardChanged(SoundboardChangedPayload),
 }
 
 impl ServerMessage {
@@ -508,6 +514,7 @@ impl ServerMessage {
             Self::DeviceSettings(_) => msg_type::DEVICE_SETTINGS,
             Self::SessionChanged(_) => msg_type::SESSION_CHANGED,
             Self::RightsChanged(_) => msg_type::RIGHTS_CHANGED,
+            Self::SoundboardChanged(_) => msg_type::SOUNDBOARD_CHANGED,
         }
     }
 }
@@ -1307,6 +1314,18 @@ pub struct SessionChangedPayload {
 /// Payload of `rights.changed` (empty).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RightsChangedPayload {}
+
+/// Payload of `soundboard.changed`.
+///
+/// An invalidation hint: the overlay reloads `GET /overlay/soundboard` for
+/// this guild. It goes to every overlay of the member whose soundboard
+/// changed, the one that made the change included, and to no one else.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SoundboardChangedPayload {
+    /// Guild of the soundboard (the member's guild).
+    pub guild_id: String,
+}
 
 /// Payload de `error` serveur→client.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

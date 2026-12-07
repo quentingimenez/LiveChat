@@ -18,6 +18,7 @@ mod metadata;
 mod overlay_clients;
 mod pairing_codes;
 mod playback_jobs;
+mod soundboard;
 
 pub use discord_link_codes::{DiscordLinkCodesRepository, LinkOutcome};
 pub use guild_ban_devices::GuildBanDevicesRepository;
@@ -33,3 +34,7 @@ pub use metadata::MetadataRepository;
 pub use overlay_clients::OverlayClientsRepository;
 pub use pairing_codes::PairingCodesRepository;
 pub use playback_jobs::PlaybackJobsRepository;
+pub use soundboard::{
+    CategoryEdit, EntrySettings, SoundboardArtwork, SoundboardEntryView, SoundboardRefusal,
+    SoundboardRepository, SoundboardResult,
+};

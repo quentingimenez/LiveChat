@@ -185,9 +185,10 @@ Règles de complétude :
 | `error` | `{code, message, jobId?}` | erreur **non fatale** émise effectivement (rév. 4) : `dispatch_failed` (aucun socket de la room n'a pu recevoir un `play` média) et `internal_error` (échec moteur après `ack` de `stop.request`/`media.trigger`) |
 | `media.ingestion` | `{ingestionId, ok, created?, itemId?, error?: {code, message?}}` | **unicast à toutes les sockets d'un client overlay** : fin d'une ingestion asynchrone du board demandée par ce client (`202 {ingestionId}`) |
 | `board.changed` | `{change: added\|updated\|deleted, itemId}` | **broadcast room** : ajout/modification/suppression d'un item du board (overlay, `/ingest` `saveToBoard`, Discord `/media-add`, panneau admin) |
+| `soundboard.changed` | `{guildId}` | **unicast aux appareils d'un membre** : sa soundboard personnelle a changé (`/overlay/soundboard/*`) ; jamais diffusé à la room |
 
 Les `id` serveur sont de la forme `srv-<préfixe>-NNNNNN` (`welcome`, `settings`, `peers`, `play`,
-`stop`, `ack`, `error`, `ingestion`, `board`), `ts` en millisecondes Unix, `v = 2`.
+`stop`, `ack`, `error`, `ingestion`, `board`, `soundboard-changed`), `ts` en millisecondes Unix, `v = 2`.
 
 `currentJob` : présent seulement si un job `PLAYING` existe ; c'est un `PlayPayload` (URL re-signée
 pour ce socket) + `startedAt` + `remainingMs`. Au plus un job `PLAYING` par guilde (invariant du
@@ -287,6 +288,7 @@ et déléguer sans conversion.
 | `close_client(&self, client_id: &Uuid, code: u16) -> bool` | sync | envoie `OutFrame::Close` à tous les sockets du client ; `true` si au moins un ciblé. Raison mappée : `4402 → revoked`, `1000 → client_shutdown`, `1001 → server_shutdown`, sinon `internal_error` |
 | `send_to_client(&self, client_id: &Uuid, message: ServerMessage) -> bool` | sync | envoie un message protocolaire à **toutes** les sockets du client (comparaison `client_uuid`, plusieurs sockets possibles) ; `true` si au moins une socket l'a accepté. Utilisé pour `media.ingestion` |
 | `broadcast_to_guild(&self, guild_id: &GuildId, message: ServerMessage) -> usize` | sync | diffuse un message protocolaire à toutes les sockets de la guilde ; retourne le nombre de sockets servies. Utilisé pour `board.changed` (et disponible pour l'admin) |
+| `send_to_overlay_clients(&self, guild_id: &GuildId, client_ids: &[Uuid], message: ServerMessage) -> usize` | sync | envoie un message protocolaire aux sockets de la guilde dont le client est dans la liste (les appareils d'un membre) ; retourne le nombre de sockets servies. Utilisé pour `soundboard.changed` |
 | `broadcast_stop(&self, guild_id: &GuildId) -> usize` | async | `engine.stop_with_reason(guild, None, StopReason::Manual)` et retourne le nombre de jobs arrêtés (`0` sans moteur) |
 | `broadcast_settings(&self, guild_id: &GuildId) -> usize` | async | relit les défauts de guilde (DB) et diffuse un `settings` à jour à chaque socket ; retourne le nombre de sockets servis (`0` sans moteur/DB) |
 | `broadcast_purge(&self, guild_id: &GuildId) -> usize` | async | `engine.stop_all_with_reason(guild, StopReason::Purge)` : diffuse `stop {reason:"purge", jobId:null}` ; retourne le nombre de jobs arrêtés (`0` sans moteur). Implémentation par défaut du trait = repli sur `broadcast_stop` ; `Hub` la surcharge |

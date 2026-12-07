@@ -64,6 +64,15 @@ impl AdminHub for Hub {
         Hub::broadcast_message(self, guild_id, message)
     }
 
+    fn send_to_overlay_clients(
+        &self,
+        guild_id: &GuildId,
+        client_ids: &[Uuid],
+        message: ServerMessage,
+    ) -> usize {
+        Hub::send_to_overlay_clients(self, guild_id, client_ids, message)
+    }
+
     fn device_settings(&self, client_id: &Uuid) -> Option<DeviceSettingsStatePayload> {
         Hub::device_settings(self, client_id)
     }
@@ -174,6 +183,36 @@ mod tests {
         assert_eq!(admin.connected_for_guild(&guild), 0);
         assert!(!admin.is_connected(&Uuid::new_v4()));
         assert!(!admin.close_client(&Uuid::new_v4(), 1000));
+    }
+
+    #[test]
+    fn admin_hub_contract_reaches_the_given_clients() {
+        let hub = hub();
+        let guild = GuildId::parse("123456789012345678").expect("guild id valide");
+        let client = lc_domain::ids::OverlayClientId::new_v4();
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(8);
+        hub.register(
+            guild.clone(),
+            client,
+            client.to_canonical(),
+            "poste".to_owned(),
+            SessionMode::Normal,
+            None,
+            None,
+            sender,
+        )
+        .expect("connexion enregistrée");
+        let message = ServerMessage::SoundboardChanged(lc_protocol::SoundboardChangedPayload {
+            guild_id: guild.as_str().to_owned(),
+        });
+        assert_eq!(
+            as_dyn(&hub).send_to_overlay_clients(&guild, &[client.as_uuid()], message),
+            1
+        );
+        assert!(
+            receiver.try_recv().is_ok(),
+            "the client's socket got the frame"
+        );
     }
 
     #[tokio::test]

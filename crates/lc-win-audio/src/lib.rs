@@ -8,8 +8,15 @@
 //!   exit code ([`run_elevated`]), and [`MicLink`], the overlay's end of the
 //!   microphone APO's shared section (`lc-mic-ring`), with
 //!   [`LocalSection`] standing in for the APO's section in tests.
+//! - The soundboard's engine: [`keys`] (every OS: the push-to-talk key's
+//!   scan code), and on Windows the outputs and a WASAPI stream to the
+//!   headphones ([`render_devices`], [`RenderStream`]), the push-to-talk
+//!   key pressed by scan code ([`send_key`], [`key_down`]), the QPC clock,
+//!   MMCSS and a high-resolution timer for the mixing thread
+//!   ([`qpc_now`], [`MmcssScope`], [`HiResTimer`]).
 
 pub mod args;
+pub mod keys;
 
 #[cfg(windows)]
 mod com;
@@ -30,3 +37,17 @@ pub use elevate::{run_elevated, Elevated};
 pub use link::{now_ms, LinkError, LocalSection, MicLink};
 #[cfg(windows)]
 pub use token::current_user_sid;
+
+#[cfg(windows)]
+mod clock;
+#[cfg(windows)]
+mod input;
+#[cfg(windows)]
+mod render;
+
+#[cfg(windows)]
+pub use clock::{qpc_frequency, qpc_now, HiResTimer, MmcssScope};
+#[cfg(windows)]
+pub use input::{key_down, send_key};
+#[cfg(windows)]
+pub use render::{render_devices, MtaScope, RenderDevice, RenderError, RenderStream};

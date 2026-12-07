@@ -62,7 +62,7 @@ pub fn capture_devices() -> Result<Vec<CaptureDevice>, String> {
 
 /// # Safety
 /// COM must be initialised on this thread.
-unsafe fn device_id(device: &IMMDevice) -> windows::core::Result<String> {
+pub(crate) unsafe fn device_id(device: &IMMDevice) -> windows::core::Result<String> {
     let raw: PWSTR = device.GetId()?;
     let id = raw.to_string();
     CoTaskMemFree(Some(raw.0.cast_const().cast()));
@@ -71,7 +71,7 @@ unsafe fn device_id(device: &IMMDevice) -> windows::core::Result<String> {
 
 /// # Safety
 /// COM must be initialised on this thread.
-unsafe fn friendly_name(device: &IMMDevice) -> Option<String> {
+pub(crate) unsafe fn friendly_name(device: &IMMDevice) -> Option<String> {
     let store = device.OpenPropertyStore(STGM_READ).ok()?;
     let value = store.GetValue(&PKEY_Device_FriendlyName).ok()?;
     let name = value.to_string();

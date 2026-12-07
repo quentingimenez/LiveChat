@@ -67,15 +67,25 @@ pub fn resolve_cache_dir(
 
 /// [`resolve_cache_dir`] from the environment.
 pub fn cache_dir_from_env(identifier: &str) -> PathBuf {
+    cache_dir_with(identifier, |name| std::env::var_os(name), &std::env::temp_dir())
+}
+
+/// [`resolve_cache_dir`] from the variables `env` gives: an empty one
+/// counts as unset.
+fn cache_dir_with(
+    identifier: &str,
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+    temp_dir: &Path,
+) -> PathBuf {
     let env_path = |name: &str| {
-        std::env::var_os(name)
+        env(name)
             .map(PathBuf::from)
             .filter(|path| !path.as_os_str().is_empty())
     };
     resolve_cache_dir(
         env_path(crate::config::CONFIG_PATH_ENV).as_deref(),
         env_path("LOCALAPPDATA").as_deref(),
-        &std::env::temp_dir(),
+        temp_dir,
         identifier,
     )
 }
@@ -667,6 +677,48 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_variable_counts_as_unset() {
+        let dir = |config: &'static str, local: &'static str| {
+            cache_dir_with(
+                "com.livechat",
+                |name| match name {
+                    crate::config::CONFIG_PATH_ENV => Some(config.into()),
+                    "LOCALAPPDATA" => Some(local.into()),
+                    _ => None,
+                },
+                Path::new("temp"),
+            )
+        };
+        let under = |root: &str| Path::new(root).join("com.livechat").join(CACHE_DIR_NAME);
+        assert_eq!(dir("", ""), under("temp"));
+        assert_eq!(dir("", "local"), under("local"));
+        assert_eq!(
+            dir("isolated/config.json", ""),
+            Path::new("isolated").join(CACHE_DIR_NAME)
+        );
+        // The real environment, whatever it holds.
+        assert!(cache_dir_from_env("com.livechat").ends_with(CACHE_DIR_NAME));
+    }
+
+    #[test]
+    fn the_limits_keep_a_long_video_and_about_twenty_minutes_decoded() {
+        // A ten-minute clip (the decoder's cap) at 5 Mbit/s fits in a file.
+        let long_video = lc_audio::decode::MAX_CLIP_SECONDS * 5_000_000 / 8;
+        assert!(MAX_FILE_BYTES as u64 >= long_video, "{MAX_FILE_BYTES}");
+        // Four of the largest files fit on disk.
+        assert!(
+            MAX_CACHE_BYTES >= 4 * MAX_FILE_BYTES as u64,
+            "{MAX_CACHE_BYTES}"
+        );
+        // 20 to 25 minutes of 48 kHz stereo f32 in memory.
+        let minute = 60 * lc_audio::RATE as usize * lc_audio::CHANNELS * 4;
+        assert!(
+            (20 * minute..=25 * minute).contains(&CLIP_BUDGET_BYTES),
+            "{CLIP_BUDGET_BYTES}"
+        );
+    }
+
+    #[test]
     fn only_plain_asset_ids_become_file_names() {
         assert_eq!(
             file_name_for("3f1c-AB_9").as_deref(),
@@ -750,6 +802,11 @@ mod tests {
         lru.remove("a");
         assert_eq!(lru.used(), 1_200);
         assert!(lru.get("a").is_none());
+        // Exactly the whole budget: kept, alone.
+        lru.insert("whole", clip(300));
+        assert!(lru.contains("whole"));
+        assert_eq!(lru.used(), 2_400);
+        assert!(!lru.contains("c") && !lru.contains("d"));
     }
 
     #[test]

@@ -699,9 +699,8 @@ pub fn settings_set(
     if base.display_key != saved.display_key || base.display_index != saved.display_index {
         let _positioned = windows::position_overlay_without_persisting(&app);
     }
-    if base.soundboard != saved.soundboard {
-        soundboard::apply_settings(&app, &saved.soundboard);
-    }
+    // Idempotent: the engine takes the same settings again without effect.
+    soundboard::apply_settings(&app, &saved.soundboard);
     if base.enabled != saved.enabled {
         tray::apply_general_mute_effect(&app, saved.enabled);
         if let Err(error) = events::emit_guilds_changed(&app) {

@@ -195,6 +195,39 @@ impl SoundboardState {
         (changed, removed)
     }
 
+    /// The soundboard held is not `guild_id`'s (none held, for no guild, is
+    /// up to date).
+    fn is_stale_for(&self, guild_id: Option<&str>) -> bool {
+        lock(&self.snapshot)
+            .as_ref()
+            .map(|snapshot| snapshot.guild_id.as_str())
+            != guild_id
+    }
+
+    /// A `soundboard.changed` of `guild_id`: `true` when it is the `active`
+    /// guild's, synced before the board hears of it; another guild's is
+    /// relayed at once.
+    fn note_change(&self, active: Option<&str>, guild_id: &str) -> bool {
+        let ours = is_active(active, guild_id);
+        if ours {
+            self.relay_change.store(true, Ordering::Release);
+        }
+        ours
+    }
+
+    /// Keeps a sync's soundboard (of `guild_id`) and says what follows.
+    fn apply(&self, guild_id: Option<&str>, snapshot: Option<Snapshot>) -> Applied {
+        let (changed, removed) = self.replace_snapshot(snapshot.clone());
+        self.cache.track(snapshot.as_ref());
+        let relay = self.relay_change.swap(false, Ordering::AcqRel);
+        Applied {
+            forget: (!removed.is_empty()).then_some(removed),
+            changed,
+            relay: guild_id.filter(|_| changed || relay).map(str::to_owned),
+            prune: !self.pruned.swap(true, Ordering::AcqRel),
+        }
+    }
+
     fn send(&self, command: Command) -> Result<(), PlayError> {
         match lock(&self.engine).as_ref() {
             Some(engine) if engine.send(command) => Ok(()),
@@ -327,6 +360,64 @@ impl SoundboardState {
     }
 }
 
+/// What follows a sync's soundboard.
+#[derive(Debug, PartialEq, Eq)]
+struct Applied {
+    /// Sounds that left it, for the engine to forget.
+    forget: Option<Vec<String>>,
+    /// It changed: the shortcuts follow.
+    changed: bool,
+    /// The guild whose change the board hears of.
+    relay: Option<String>,
+    /// The cache's first prune is due.
+    prune: bool,
+}
+
+/// What a sync of the soundboard got.
+#[derive(Debug, PartialEq)]
+enum Fetched {
+    /// The active guild's soundboard, or none for this device (no guild,
+    /// guest, rights, revoked).
+    Apply(Option<Snapshot>),
+    /// The server failed: the soundboard held stays if it is this guild's.
+    Keep,
+    /// An answer it cannot read: nothing changes.
+    Unreadable,
+}
+
+/// The answer of `GET /overlay/soundboard`.
+fn fetched(answer: Result<crate::net::api::ApiResponse, String>) -> Fetched {
+    match answer {
+        Ok(response) if response.ok => match sync::parse_snapshot(&response.body) {
+            Ok(snapshot) => Fetched::Apply(Some(snapshot)),
+            Err(error) => {
+                tracing::warn!(%error, "soundboard illisible");
+                Fetched::Unreadable
+            }
+        },
+        Ok(response) if matches!(response.status, 401 | 403 | 404) => {
+            tracing::info!(
+                status = response.status,
+                "pas de soundboard pour cet appareil"
+            );
+            Fetched::Apply(None)
+        }
+        Ok(response) => {
+            tracing::warn!(status = response.status, "synchro de la soundboard refusée");
+            Fetched::Keep
+        }
+        Err(error) => {
+            tracing::warn!(%error, "synchro de la soundboard impossible");
+            Fetched::Keep
+        }
+    }
+}
+
+/// `guild_id` is the `active` guild.
+fn is_active(active: Option<&str>, guild_id: &str) -> bool {
+    active == Some(guild_id)
+}
+
 /// Runs an action on the engine (hotkey thread or IPC); never blocks on audio.
 pub fn dispatch(app: &AppHandle<Wry>, action: SoundboardAction) {
     if let Err(error) = run_action(app, &action) {
@@ -453,11 +544,10 @@ pub fn apply_settings(app: &AppHandle<Wry>, settings: &SoundboardSettings) {
 /// The guilds changed: a new active guild gets its soundboard.
 pub fn on_guilds_changed(app: &AppHandle<Wry>) {
     let active = app.state::<AppState>().active_guild();
-    let synced = app
+    if app
         .state::<SoundboardState>()
-        .snapshot()
-        .map(|snapshot| snapshot.guild_id);
-    if active != synced {
+        .is_stale_for(active.as_deref())
+    {
         request_sync(app);
     }
 }
@@ -465,10 +555,11 @@ pub fn on_guilds_changed(app: &AppHandle<Wry>) {
 /// The server says `guild_id`'s soundboard changed: the active one is synced
 /// before the board hears of it, another is relayed at once.
 pub fn on_soundboard_changed(app: &AppHandle<Wry>, guild_id: &str) {
-    if app.state::<AppState>().active_guild().as_deref() == Some(guild_id) {
-        app.state::<SoundboardState>()
-            .relay_change
-            .store(true, Ordering::Release);
+    let active = app.state::<AppState>().active_guild();
+    if app
+        .state::<SoundboardState>()
+        .note_change(active.as_deref(), guild_id)
+    {
         request_sync(app);
     } else {
         emit_changed(app, guild_id);
@@ -478,7 +569,7 @@ pub fn on_soundboard_changed(app: &AppHandle<Wry>, guild_id: &str) {
 /// A board change or a reconnection of `guild_id`: its soundboard may have
 /// changed with it.
 pub fn on_guild_event(app: &AppHandle<Wry>, guild_id: &str) {
-    if app.state::<AppState>().active_guild().as_deref() == Some(guild_id) {
+    if is_active(app.state::<AppState>().active_guild().as_deref(), guild_id) {
         request_sync(app);
     }
 }
@@ -507,59 +598,32 @@ async fn sync_once(app: &AppHandle<Wry>) {
         .and_then(|guild_id| config.membership(guild_id))
         .cloned();
     let fetched = match membership {
-        None => None,
+        None => Fetched::Apply(None),
         Some(membership) => {
-            match crate::net::api::request(&membership, "GET", SOUNDBOARD_PATH, None).await {
-                Ok(response) if response.ok => match sync::parse_snapshot(&response.body) {
-                    Ok(snapshot) => Some(snapshot),
-                    Err(error) => {
-                        tracing::warn!(%error, "soundboard illisible");
-                        return;
-                    }
-                },
-                // No soundboard for this device (guest, rights, revoked).
-                Ok(response) if matches!(response.status, 401 | 403 | 404) => {
-                    tracing::info!(
-                        status = response.status,
-                        "pas de soundboard pour cet appareil"
-                    );
-                    None
-                }
-                Ok(response) => {
-                    tracing::warn!(status = response.status, "synchro de la soundboard refusée");
-                    keep_if_same_guild(app, guild_id.as_deref());
-                    return;
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "synchro de la soundboard impossible");
-                    keep_if_same_guild(app, guild_id.as_deref());
-                    return;
-                }
-            }
+            fetched(crate::net::api::request(&membership, "GET", SOUNDBOARD_PATH, None).await)
         }
     };
-    apply_snapshot(app, guild_id.as_deref(), fetched);
+    match fetched {
+        Fetched::Apply(snapshot) => apply_snapshot(app, guild_id.as_deref(), snapshot),
+        Fetched::Keep => keep_if_same_guild(app, guild_id.as_deref()),
+        Fetched::Unreadable => {}
+    }
 }
 
 /// A failed sync keeps the soundboard of the same guild; another guild's
 /// soundboard does not stay active.
 fn keep_if_same_guild(app: &AppHandle<Wry>, guild_id: Option<&str>) {
-    let synced = app
-        .state::<SoundboardState>()
-        .snapshot()
-        .map(|snapshot| snapshot.guild_id);
-    if synced.as_deref() != guild_id {
+    if app.state::<SoundboardState>().is_stale_for(guild_id) {
         apply_snapshot(app, guild_id, None);
     }
 }
 
 fn apply_snapshot(app: &AppHandle<Wry>, guild_id: Option<&str>, snapshot: Option<Snapshot>) {
     let state = app.state::<SoundboardState>();
-    let (changed, removed) = state.replace_snapshot(snapshot.clone());
-    state.cache.track(snapshot.as_ref());
+    let applied = state.apply(guild_id, snapshot);
     emit_cache(app, state.cache_view());
     start_downloads(app);
-    if !removed.is_empty() {
+    if let Some(removed) = applied.forget {
         if let Err(error) = state.send(Command::Forget(removed)) {
             tracing::debug!(
                 code = error.code(),
@@ -567,14 +631,13 @@ fn apply_snapshot(app: &AppHandle<Wry>, guild_id: Option<&str>, snapshot: Option
             );
         }
     }
-    if changed {
+    if applied.changed {
         crate::shortcuts::reapply_for_session(app);
     }
-    let relay = state.relay_change.swap(false, Ordering::AcqRel);
-    if let Some(guild_id) = guild_id.filter(|_| changed || relay) {
-        emit_changed(app, guild_id);
+    if let Some(guild_id) = applied.relay {
+        emit_changed(app, &guild_id);
     }
-    if !state.pruned.swap(true, Ordering::AcqRel) {
+    if applied.prune {
         let cache = Arc::clone(&state.cache);
         drop(tauri::async_runtime::spawn_blocking(move || cache.prune()));
     }
@@ -706,7 +769,157 @@ mod tests {
             engine.shutdown();
         }
         assert_eq!(state.run(&play("ia")), Err(PlayError::NoEngine));
-        assert_eq!(state.run(&SoundboardAction::Stop), Err(PlayError::NoEngine));
+        for action in [
+            SoundboardAction::Stop,
+            SoundboardAction::PauseToggle,
+            SoundboardAction::Replay,
+        ] {
+            assert_eq!(state.run(&action), Err(PlayError::NoEngine), "{action:?}");
+        }
+    }
+
+    #[test]
+    fn a_sound_plays_at_its_volume() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(&dir, &["a"]);
+        // `entry` gives it a volume of 50: half its level.
+        let synced = snapshot(json!([entry("ia", None, "a")]));
+        state.replace_snapshot(Some(synced.clone()));
+        state.cache.track(Some(&synced));
+        let play = SoundboardAction::Play {
+            item_id: "ia".into(),
+        };
+        assert_eq!(state.run(&play), Ok(()));
+        let gains: Vec<Option<f32>> = state
+            .cache
+            .take_jobs()
+            .into_iter()
+            .filter_map(|job| state.cache.process(job))
+            .map(|delivery| match delivery {
+                Delivery::Play { gain, .. } => Some(gain),
+                Delivery::Failed { .. } => None,
+            })
+            .collect();
+        assert_eq!(gains, [Some(0.5)]);
+    }
+
+    #[test]
+    fn a_sync_keeps_its_soundboard_and_says_what_follows() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = SoundboardState::with_cache_dir(dir.path().to_path_buf());
+        let first = snapshot(json!([entry("ia", None, "a"), entry("ib", None, "b")]));
+        // The first sync: the board and the shortcuts follow, the cache
+        // tracks its files and is pruned once.
+        assert_eq!(
+            state.apply(Some("1"), Some(first.clone())),
+            Applied {
+                forget: None,
+                changed: true,
+                relay: Some("1".into()),
+                prune: true,
+            }
+        );
+        assert_eq!(state.snapshot(), Some(first.clone()));
+        assert_eq!(state.cache_view().items.len(), 2);
+        // The same soundboard again: nothing follows.
+        assert_eq!(
+            state.apply(Some("1"), Some(first)),
+            Applied {
+                forget: None,
+                changed: false,
+                relay: None,
+                prune: false,
+            }
+        );
+        // A sound left: the engine forgets it.
+        let second = snapshot(json!([entry("ib", None, "b")]));
+        assert_eq!(
+            state.apply(Some("1"), Some(second)),
+            Applied {
+                forget: Some(vec!["ia".into()]),
+                changed: true,
+                relay: Some("1".into()),
+                prune: false,
+            }
+        );
+        // Without a guild the board hears of nothing.
+        assert_eq!(state.apply(None, None).relay, None);
+    }
+
+    #[test]
+    fn a_change_of_the_active_guild_reaches_the_board_after_its_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = SoundboardState::with_cache_dir(dir.path().to_path_buf());
+        let synced = snapshot(json!([entry("ia", None, "a")]));
+        state.apply(Some("1"), Some(synced.clone()));
+        // Another guild's change goes to the board at once.
+        assert!(!state.note_change(Some("1"), "2"));
+        assert!(!state.note_change(None, "1"));
+        assert_eq!(state.apply(Some("1"), Some(synced.clone())).relay, None);
+        // The active guild's waits for its sync, even an unchanged one.
+        assert!(state.note_change(Some("1"), "1"));
+        assert_eq!(
+            state.apply(Some("1"), Some(synced.clone())).relay,
+            Some("1".into())
+        );
+        assert_eq!(state.apply(Some("1"), Some(synced)).relay, None, "once");
+    }
+
+    #[test]
+    fn another_guilds_soundboard_is_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = SoundboardState::with_cache_dir(dir.path().to_path_buf());
+        assert!(!state.is_stale_for(None), "none held, no guild");
+        assert!(state.is_stale_for(Some("1")));
+        state.replace_snapshot(Some(snapshot(json!([]))));
+        assert!(!state.is_stale_for(Some("1")));
+        assert!(state.is_stale_for(Some("2")));
+        assert!(state.is_stale_for(None));
+        assert!(is_active(Some("1"), "1"));
+        assert!(!is_active(Some("2"), "1"));
+        assert!(!is_active(None, "1"));
+    }
+
+    #[test]
+    fn every_answer_of_the_server_has_its_outcome() {
+        let answer = |ok: bool, status: u16, body: serde_json::Value| {
+            Ok(crate::net::api::ApiResponse { ok, status, body })
+        };
+        let body = json!({
+            "guildId": "1",
+            "categories": [{ "id": "cat", "name": "Cat" }],
+            "entries": []
+        });
+        assert_eq!(
+            fetched(answer(true, 200, body.clone())),
+            Fetched::Apply(Some(snapshot(json!([]))))
+        );
+        assert_eq!(
+            fetched(answer(true, 200, json!("garbage"))),
+            Fetched::Unreadable
+        );
+        for status in [401, 403, 404] {
+            assert_eq!(
+                fetched(answer(false, status, json!(null))),
+                Fetched::Apply(None),
+                "{status}"
+            );
+        }
+        // A server that fails keeps the soundboard, even with a body.
+        for status in [400, 429, 500, 503] {
+            assert_eq!(fetched(answer(false, status, body.clone())), Fetched::Keep);
+        }
+        assert_eq!(fetched(Err("unreachable".into())), Fetched::Keep);
+    }
+
+    #[test]
+    fn the_taps_stamps_tick_with_the_engines_clock() {
+        use self::engine::Io;
+        #[cfg(windows)]
+        let io = engine::WinIo::new();
+        #[cfg(not(windows))]
+        let io = engine::NullIo::new();
+        assert_eq!(qpc_frequency(), io.qpc_frequency());
     }
 
     #[test]

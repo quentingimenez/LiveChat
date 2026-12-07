@@ -72,6 +72,24 @@ test('a conflict without a winner falls back to the refusal message', () => {
   assert.equal(lostShortcutMessage(conflicts, 'CommandOrControl+1'), OS_REFUSED_MESSAGE);
 });
 
+test('the reason picks the message, not the presence of a winner', () => {
+  const conflicts = [
+    { accelerator: 'CommandOrControl+3', source: 'shortcut', reason: 'os_refused', winner: 'Ouvrir la board' },
+  ];
+  assert.equal(lostShortcutMessage(conflicts, 'CommandOrControl+3'), OS_REFUSED_MESSAGE);
+});
+
+test('a row without a shortcut never shows a loss, even against a malformed item', () => {
+  const conflicts = [
+    { source: 'shortcut', reason: 'os_refused' },
+    { accelerator: '', source: 'soundboard_local', reason: 'os_refused' },
+    { accelerator: null, source: 'shortcut', reason: 'os_refused' },
+  ];
+  for (const accelerator of [undefined, '', null]) {
+    assert.equal(lostShortcutMessage(conflicts, accelerator), null, String(accelerator));
+  }
+});
+
 test('the loss of another level or of another key leaves the row alone', () => {
   const conflicts = [
     // A board media or a soundboard sound that lost to this very row.

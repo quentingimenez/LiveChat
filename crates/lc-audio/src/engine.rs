@@ -141,6 +141,14 @@ impl Monitor {
         self.fifo.len() / CHANNELS
     }
 
+    /// Frames of the mix (at 48 kHz) not written to the device yet: the
+    /// buffer, and what the resampler converted and still holds.
+    fn level(&self) -> f64 {
+        let (rate, _) = self.resampler.format();
+        self.fifo_frames() as f64
+            + self.resampler.buffered() as f64 * f64::from(RATE) / f64::from(rate)
+    }
+
     /// Pads the buffer with silence up to a full conversion step (the end of
     /// a sound).
     fn pad_to_step(&mut self) {
@@ -231,6 +239,15 @@ impl Core {
 
     pub fn mixer_ref(&self) -> &Mixer {
         &self.mixer
+    }
+
+    /// The headphones' drift correction (input consumed per output frame ×
+    /// `1 + c`): about how far the microphone's clock runs from theirs once
+    /// it settled; `None` without headphones.
+    pub fn monitor_correction(&self) -> Option<f64> {
+        self.monitor
+            .as_ref()
+            .map(|monitor| monitor.drift.correction())
     }
 
     /// The recorder's tap gets every block mixed from now on (replacing an
@@ -405,10 +422,10 @@ impl Core {
                     if mixer.is_active() {
                         underrun = true;
                     } else {
-                        // The end of the sound.
-                        monitor.pad_to_step();
-                        let rest = &mut device[written * channels..];
-                        monitor.resampler.fill(&mut monitor.fifo, rest);
+                        // The end of the sound went out in whole steps: what
+                        // is left, less than a step, is the silence fed to
+                        // the microphone after it (MIC_LINGER_MS), and the
+                        // device's frames past `written` are silent already.
                         monitor.fifo.clear();
                     }
                     monitor.primed = false;
@@ -416,10 +433,10 @@ impl Core {
                 }
             }
             if monitor.primed {
-                let level = monitor.fifo_frames() as f64
-                    + monitor.resampler.buffered() as f64 * f64::from(RATE) / f64::from(rate);
                 if let Some(elapsed) = elapsed_ms {
-                    let correction = monitor.drift.update(level, elapsed as f64 / 1000.0);
+                    let correction = monitor
+                        .drift
+                        .update(monitor.level(), elapsed as f64 / 1000.0);
                     monitor.resampler.set_correction(correction);
                 }
             }
@@ -553,5 +570,35 @@ impl Core {
             tap.writer.flush();
             tap.anchor = None;
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_monitor_level_counts_the_mix_not_heard_yet() {
+        // At 96 kHz a conversion step makes 480 device frames of 240 of the
+        // mix: a device taking less leaves part of the step converted.
+        let mut monitor = Monitor::new(MonitorResampler::new(96_000, 2).unwrap());
+        let given = 4_800;
+        monitor
+            .fifo
+            .extend(std::iter::repeat_n(0.25, given * CHANNELS));
+        assert!((monitor.level() - given as f64).abs() < 1e-9);
+        let mut device = vec![0.0; 100 * 2];
+        assert_eq!(monitor.resampler.fill(&mut monitor.fifo, &mut device), 100);
+        assert!(monitor.resampler.buffered() > 0);
+        // 100 frames at 96 kHz were heard, 50 of the mix: the rest counts,
+        // what the resampler holds included.
+        let heard = 100.0 * f64::from(RATE) / 96_000.0;
+        let level = monitor.level();
+        assert!(
+            (level - (given as f64 - heard)).abs() < 4.0,
+            "level {level} for {} not heard",
+            given as f64 - heard
+        );
     }
 }

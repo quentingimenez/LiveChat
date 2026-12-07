@@ -49,7 +49,9 @@ Tout tourne en `f32` stéréo entrelacé à 48 kHz (`lc_audio::RATE`, `CHANNELS`
   (micro qui cesse de lire) se signale une fois (`monitor_underrun`) et le tampon n'est réamorcé
   qu'au retour du son du micro ; quand le lecteur de l'APO expire (1 s), le casque redonne le
   rythme. Une sortie bloquée garde au plus 500 ms de son (`MONITOR_MAX_MS`), le plus ancien part.
-  Sans micro, le casque demande ses trames et la fin d'un son est vidée jusqu'à sa dernière trame.
+  Sans micro, le casque demande ses trames et la fin d'un son est vidée jusqu'à sa dernière trame ;
+  avec le micro, elle sort en pas entiers, suivie des 40 ms de silence que le moteur envoie encore
+  au micro (`MIC_LINGER_MS`). La correction en cours se lit par `Core::monitor_correction()`.
   Le micro de l'APO est mono : le mixage y part en `(G + D) / 2`.
 - **Sélection** (`select.rs`) : aléatoire **sans répétition** par portée (toute la soundboard ou
   une catégorie) — chaque son passe une fois avant qu'un autre repasse, et un nouveau tirage ne

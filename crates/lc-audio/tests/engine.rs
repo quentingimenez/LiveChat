@@ -7,8 +7,10 @@
 //! when asked; the push-to-talk key goes down with the sound and up after
 //! the delay; the headphones get the sound at their gain without a
 //! microphone, and keep getting it without running dry while the
-//! microphone, 500 ppm off, sets the pace; a sound's last frames reach the
-//! headphones; a microphone that stops reading shows as one underrun, then
+//! microphone, 500 ppm off, sets the pace, the drift correction settling on
+//! those 500 ppm; a sound's last frames reach the headphones, a device
+//! taking 20 ms at a time included; stalled headphones keep exactly the
+//! last 500 ms; a microphone that stops reading shows as one underrun, then
 //! the headphones set the pace; the engine rests once everything left; with
 //! no output at all, sounds still move on and end; the tap gets every mixed
 //! block, stamped; a shutdown leaves the microphone as the APO would
@@ -18,6 +20,7 @@
 mod common;
 
 use common::{clip_of, middle, power, rms};
+use lc_audio::drift::MAX_CORRECTION;
 use lc_audio::engine::{Core, MonitorSink, Settings, Tick};
 use lc_audio::ptt::PttAction;
 use lc_audio::tap::{mix_tap, BLOCK_FRAMES};
@@ -277,6 +280,7 @@ fn the_headphones_keep_up_while_a_drifting_microphone_sets_the_pace() {
         let apo_period_us = 10_000.0 / (1.0 + ppm * 1e-6);
         let mut apo_calls = 0u64;
         let mut underruns_after_start = 0;
+        let mut settled = (f64::INFINITY, f64::NEG_INFINITY);
         for now in (1..120_000u64).step_by(5) {
             while ((apo_calls + 1) as f64 * apo_period_us) as u64 <= now * 1000 {
                 apo_calls += 1;
@@ -288,7 +292,20 @@ fn the_headphones_keep_up_while_a_drifting_microphone_sets_the_pace() {
             if report.monitor_underrun && now > 1000 {
                 underruns_after_start += 1;
             }
+            if now > 100_000 {
+                let correction = core.monitor_correction().unwrap();
+                settled.0 = settled.0.min(correction);
+                settled.1 = settled.1.max(correction);
+            }
         }
+        // The correction settled near the drift: more of the mix is read
+        // when the microphone runs fast. What is left (±0.2 ‰) swings
+        // slowly as the microphone's blocks beat against the ticks.
+        let (low, high) = settled;
+        assert!(
+            (low - ppm * 1e-6).abs() < 3e-4 && (high - ppm * 1e-6).abs() < 3e-4,
+            "{ppm} ppm: correction from {low} to {high} over the last 20 s"
+        );
         assert_eq!(underruns_after_start, 0, "{ppm} ppm");
         assert_eq!(device.dry_ms, 0, "{ppm} ppm");
         assert_eq!(
@@ -534,6 +551,48 @@ fn the_headphones_get_the_microphones_mix_whole_at_their_gain_after_the_lead() {
 }
 
 #[test]
+fn headphones_taking_20_ms_at_a_time_get_the_end_of_the_sound_in_place() {
+    // A device playing by 20 ms periods asks for four conversion steps at
+    // once: the sound still comes whole and without holes, its end
+    // included, however many of the four the buffer still had.
+    for frames in [24_300, 24_540, 24_780, 25_020] {
+        let ring = ring();
+        let view = ring.view();
+        let mut reader = Reader::claim(&view, 1, 48_000, 1).unwrap();
+        let mut device = Device::new(48_000, 2, 0.0);
+        let mut core = Core::new(Settings::default(), QPC);
+        core.mixer().play("a", clip_of(frames, tone), 1.0);
+        for now in (1..1_200u64).step_by(5) {
+            if (now - 1) % 10 == 5 {
+                let mut buf = vec![0.0f32; 480];
+                process_block(&view, &mut reader, now, &mut buf);
+            }
+            if (now - 1) % 20 == 0 {
+                device.advance(now);
+            }
+            core.tick(tick(now, Some(view), Some(&mut device)));
+        }
+        let left = device.left();
+        let (first, last) = span(&left, 0.01);
+        let sound = &left[first..=last];
+        // Every frame, the last ones included; the drift correction drains
+        // the first period's excess level, so the sound is up to 0.2 %
+        // shorter.
+        let shortest = frames - (frames as f64 * MAX_CORRECTION) as usize - 4;
+        assert!(
+            (shortest..=frames + 2).contains(&sound.len()),
+            "{} frames for {frames}",
+            sound.len()
+        );
+        assert!(
+            longest_hole(sound) < 4,
+            "{frames}: a hole of {} frames",
+            longest_hole(sound)
+        );
+    }
+}
+
+#[test]
 fn a_16_khz_microphone_gets_the_whole_sound_in_time() {
     for headphones in [false, true] {
         let mut core = Core::new(Settings::default(), QPC);
@@ -742,9 +801,11 @@ fn stalled_headphones_hold_at_most_half_a_second_of_sound() {
     // 50 ms after the stream resumed (past what the resampler itself held).
     let after = left[resumed_at.unwrap() + 2_400];
     let position_ms = f64::from(after) * 3_000.0;
-    // The mix reached about 2.1 s; the buffer kept its last 500 ms.
+    // The mix reached about 2.1 s and the ring's 30 ms lead; the buffer
+    // kept its last 500 ms, no more and no less; the sample read is 50 ms
+    // past them.
     assert!(
-        position_ms > 2_100.0 - 500.0 - 60.0,
+        (position_ms - (2_100.0 + 30.0 - 500.0 + 50.0)).abs() < 30.0,
         "the headphones resume {position_ms} ms into the sound"
     );
 }

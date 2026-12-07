@@ -54,7 +54,8 @@ pub struct MixTap {
     shared: Arc<Shared>,
     /// Next block to read.
     next: u64,
-    lost: u64,
+    /// Blocks read: the others it moved past were lost.
+    delivered: u64,
 }
 
 /// Stamp of a slot while block `n` is written into it: odd, so a reader
@@ -91,7 +92,7 @@ pub fn mix_tap(blocks: usize, qpc_frequency: u64) -> (TapWriter, MixTap) {
     let tap = MixTap {
         shared,
         next: 0,
-        lost: 0,
+        delivered: 0,
     };
     (writer, tap)
 }
@@ -161,7 +162,6 @@ impl MixTap {
             }
             let oldest = written.saturating_sub(len);
             if self.next < oldest {
-                self.lost += oldest - self.next;
                 self.next = oldest;
             }
             let n = self.next;
@@ -171,8 +171,7 @@ impl MixTap {
                 .and_then(|i| shared.slots.get(i as usize))?;
             let seq = slot.seq.load(Ordering::Acquire);
             if seq != whole(n) {
-                // Already overwritten by a newer block.
-                self.lost += 1;
+                // Already overwritten by a newer block: lost.
                 continue;
             }
             let qpc = slot.qpc.load(Ordering::Relaxed);
@@ -183,17 +182,17 @@ impl MixTap {
                 .collect();
             fence(Ordering::Acquire);
             if slot.seq.load(Ordering::Relaxed) != seq {
-                // Overwritten while it was read.
-                self.lost += 1;
+                // Overwritten while it was read: lost.
                 continue;
             }
+            self.delivered += 1;
             return Some(TapBlock { qpc, samples });
         }
     }
 
     /// Blocks overwritten before they could be read.
     pub fn lost(&self) -> u64 {
-        self.lost
+        self.next - self.delivered
     }
 
     /// QPC ticks per second of the stamps.

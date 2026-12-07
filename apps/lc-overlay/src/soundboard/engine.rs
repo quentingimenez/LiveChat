@@ -297,10 +297,10 @@ impl<I: Io> Loop<'_, I> {
     }
 }
 
-/// The loop blocks on its queue only when nothing plays and a command may
-/// still come: a sound playing never waits for one.
-fn waits_for_commands(busy: bool, senders_gone: bool) -> bool {
-    !busy && !senders_gone
+/// The loop only polls its queue while a sound plays (it never waits for a
+/// command then) or once no one can send; otherwise it blocks on it.
+fn polls_commands(busy: bool, senders_gone: bool) -> bool {
+    busy || senders_gone
 }
 
 /// The loop, until a shutdown, or the senders' end once idle (a sound
@@ -323,7 +323,7 @@ pub fn run<I: Io>(
     let mut busy = false;
     let mut senders_gone = false;
     loop {
-        let first = if !waits_for_commands(busy, senders_gone) {
+        let first = if polls_commands(busy, senders_gone) {
             match commands.try_recv() {
                 Ok(command) => Some(command),
                 Err(TryRecvError::Empty) => None,
@@ -1183,10 +1183,10 @@ mod tests {
 
     #[test]
     fn the_loop_waits_for_commands_only_when_idle_and_listened_to() {
-        assert!(waits_for_commands(false, false));
-        assert!(!waits_for_commands(true, false), "a sound plays");
-        assert!(!waits_for_commands(false, true), "no one sends any more");
-        assert!(!waits_for_commands(true, true));
+        assert!(!polls_commands(false, false), "idle: it waits");
+        assert!(polls_commands(true, false), "a sound plays");
+        assert!(polls_commands(false, true), "no one sends any more");
+        assert!(polls_commands(true, true));
     }
 
     #[test]

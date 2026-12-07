@@ -123,6 +123,10 @@ mod tests {
             Some("Ctrl+Shift+K")
         );
         assert_eq!(normalize_accelerator(""), None);
+        // A key pressed alone is a shortcut too: no modifier is required.
+        for bare in ["F13", " Pause ", "num5", "A"] {
+            assert_eq!(normalize_accelerator(bare).as_deref(), Some(bare.trim()));
+        }
         let longest = "K".repeat(SOUNDBOARD_ACCELERATOR_MAX_CHARS);
         assert_eq!(normalize_accelerator(&longest), Some(longest.clone()));
         assert_eq!(normalize_accelerator(&format!("{longest}K")), None);

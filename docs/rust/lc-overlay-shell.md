@@ -362,6 +362,16 @@ la board. L'infobulle reste `tray_tooltip`.
   `localStorage` (`livechat.shortcut-labels.v1`) propre à ce poste et à sa
   disposition ; l'accélérateur persisté reste le nom global-hotkey, sans
   libellé.
+- Touche seule : un raccourci n'a pas besoin de modificateur (`F13`, `Pause`,
+  `num5`, une lettre…), comme dans Soundpad ; le parseur `global-hotkey` et
+  `RegisterHotKey` l'acceptent. Une touche seule est captée dans tout Windows
+  tant que le raccourci est actif : la saisie prévient (message non bloquant)
+  quand la touche tape un caractère (lettre, chiffre, ponctuation, Espace,
+  Entrée, Tabulation, Retour arrière), sans la refuser. Échap seul annule la
+  saisie et n'est jamais un raccourci (avec un modificateur, il est enregistré) ;
+  une touche que `global-hotkey` ne nomme pas reste refusée. Une touche seule
+  déjà prise par une autre application remonte comme tout refus de l'OS
+  (raccourci perdu).
 - Touches acceptées : lettres, chiffres, pavé numérique (y compris ses
   opérateurs), F1–F24, Échap (avec modificateur), Espace, Entrée, Tabulation,
   Retour arrière, Suppr,

@@ -15,7 +15,7 @@
 // node tests paint it over a fake DOM).
 
 import { apiForGuild } from '../core/api.js';
-import { acceleratorFromEvent, BARE_KEY_MESSAGE, cancelsCapture, UNSUPPORTED_KEY, UNSUPPORTED_KEY_MESSAGE } from '../core/accelerators.js';
+import { acceleratorFromEvent, cancelsCapture, typingKeyWarning, UNSUPPORTED_KEY, UNSUPPORTED_KEY_MESSAGE } from '../core/accelerators.js';
 import { contextMenuOpen, openContextMenu } from '../core/contextmenu.js';
 import { h, icon, registerIcons, resetOnDoubleClick } from '../core/dom.js';
 import { formatDuration } from '../core/format.js';
@@ -400,9 +400,9 @@ function onKeydown(event) {
       notify(UNSUPPORTED_KEY_MESSAGE, true);
       return;
     }
-    if (accelerator === undefined) {
-      notify(BARE_KEY_MESSAGE, true);
-      return;
+    const warning = typingKeyWarning(accelerator);
+    if (warning) {
+      notify(warning);
     }
     const target = capture;
     capture = null;
@@ -436,7 +436,7 @@ function shortcutField({ kind, id, accelerator, lost, editable }) {
     return h(
       'div',
       { class: 'sb-shortcut-field' },
-      h('button', { class: 'shortcut-key is-capturing sb-shortcut', type: 'button', title: 'Annuler', onClick: stopCapture }, 'Appuie sur la combinaison…', h('kbd', null, 'Échap')),
+      h('button', { class: 'shortcut-key is-capturing sb-shortcut', type: 'button', title: 'Annuler', onClick: stopCapture }, 'Appuie sur une touche…', h('kbd', null, 'Échap')),
     );
   }
   return h(

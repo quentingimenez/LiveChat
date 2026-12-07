@@ -12,7 +12,8 @@
 //! within `MAX_CORRECTION` and converges to the drift; without drift the
 //! correction stays near zero; a reset forgets the past; the monitor
 //! resampler converts 48 kHz stereo to the device's rate and channels,
-//! consumes more input with a positive correction, and stops when its
+//! each side in its place and their average on a mono device, consumes
+//! more input with a positive correction, and stops when its
 //! input runs out; the microphone resampler drops its staged input on a
 //! clear; only device rates from 8 to 384 kHz are taken; a drift is
 //! caught up without overshoot (critical
@@ -188,6 +189,34 @@ fn the_monitor_resampler_converts_to_the_device_format() {
         }
         if channels > 2 {
             assert!(out.iter().skip(2).step_by(channels).all(|&x| x == 0.0));
+        }
+    }
+}
+
+#[test]
+fn each_side_keeps_its_place_and_a_mono_device_gets_their_average() {
+    for (rate, channels) in [(96_000u32, 1usize), (44_100, 2), (48_000, 6)] {
+        let mut resampler = MonitorResampler::new(rate, channels).unwrap();
+        // Left at 0.6, right at 0.2, for half a second.
+        let mut fifo: VecDeque<f32> = std::iter::repeat_n([0.6f32, 0.2], 24_000)
+            .flatten()
+            .collect();
+        let out = pull_all(&mut resampler, &mut fifo);
+        let frames: Vec<&[f32]> = out.chunks(channels).collect();
+        // Past the resampler's first frames, which start from silence.
+        for frame in &frames[frames.len() / 4..frames.len() * 3 / 4] {
+            let expected: &[f32] = match channels {
+                1 => &[0.4],
+                2 => &[0.6, 0.2],
+                _ => &[0.6, 0.2, 0.0, 0.0, 0.0, 0.0],
+            };
+            assert!(
+                frame
+                    .iter()
+                    .zip(expected)
+                    .all(|(x, e)| (x - e).abs() < 1e-4),
+                "{rate} Hz × {channels}: {frame:?}"
+            );
         }
     }
 }

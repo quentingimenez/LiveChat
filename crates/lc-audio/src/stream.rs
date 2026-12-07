@@ -250,11 +250,4 @@ impl MonitorResampler {
     pub fn buffered(&self) -> usize {
         self.made - self.next
     }
-
-    /// Drops what is buffered and the resampler's history.
-    pub fn reset(&mut self) {
-        self.resampler.reset();
-        self.next = 0;
-        self.made = 0;
-    }
 }

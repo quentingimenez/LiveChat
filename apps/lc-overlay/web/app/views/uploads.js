@@ -907,7 +907,12 @@ async function sendFile(entry) {
   }
   if (!result || !result.ok) {
     await cancelRemote(uploadId);
-    fail(entry, uploadErrorMessage(result && result.status, result && result.body, ERROR_LABELS));
+    fail(
+      entry,
+      uploadErrorMessage(result && result.status, result && result.body, ERROR_LABELS, {
+        montage: entry.purpose === 'montage',
+      }),
+    );
     return;
   }
   // Un média de montage ne crée pas d’item : la réponse porte `sourceId` et le

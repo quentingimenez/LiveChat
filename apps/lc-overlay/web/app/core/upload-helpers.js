@@ -73,8 +73,9 @@ export function formatSizeLimit(bytes) {
 
 // Readable message for an upload rejected by the server. `labels` is the
 // known error-label table (ERROR_LABELS), passed in to keep this module free of
-// imports.
-export function uploadErrorMessage(status, body, labels) {
+// imports. `montage` marks a file sent as a temporary montage source: the
+// server refuses those for montage reasons of its own.
+export function uploadErrorMessage(status, body, labels, { montage = false } = {}) {
   const code = body && body.error;
   if (status === 429 && code === 'too_many_ingestions') {
     return 'Trop de médias en cours de conversion. Réessaie dans un instant.';
@@ -89,7 +90,15 @@ export function uploadErrorMessage(status, body, labels) {
       : 'Fichier trop volumineux pour le serveur.';
   }
   if (status === 415) {
-    return 'Format de fichier non pris en charge.';
+    // A montage refuses an extension no montage track can ever use.
+    return montage
+      ? 'Ce format ne peut pas servir dans un montage.'
+      : 'Format de fichier non pris en charge.';
+  }
+  // The reason a montage source is refused varies (no readable stream, empty
+  // file…): the server's sentence says it, where the code alone would not.
+  if (montage && status === 400 && body && body.message) {
+    return body.message;
   }
   if (status === 422) {
     return (body && body.message) || 'Le serveur n’a pas pu convertir ce média.';

@@ -24,6 +24,8 @@
 //    clip a été supprimé ou une source ajoutée pendant l'envoi ;
 //  - retirer une composition échouée libère les sources temporaires qu'elle
 //    gardait pour un nouvel essai ;
+//  - un média de montage refusé dit ce que le montage refuse (format
+//    inutilisable, fichier sans flux lisible), pas le libellé du board ;
 //  - setClipEdit refuse sans rien changer et repeint les pistes quand il
 //    accepte ;
 //  - des fichiers ouverts ensemble (un enregistrement multipiste) ont chacun
@@ -1743,6 +1745,40 @@ test('retirer un fichier échoué ne lève pas et n’envoie aucun DELETE', asyn
   await new Promise((resolve) => realSetTimeout(resolve, 0));
   assert.equal(deletes().length, 0);
   assert.equal(state.uploads.includes(entry), false);
+});
+
+test('un média de montage refusé garde la raison du montage dans la file', async () => {
+  // The server refuses a montage source with its own reasons. The upload queue
+  // card must carry them, while an ordinary file refused the same way keeps
+  // the board wording.
+  const refused = async (response, purpose) => {
+    resetWorld();
+    finishResponse = response;
+    const entry = startFileUpload({
+      guildId: 'guild-1',
+      file: fakeFile('clip.bin', 'application/octet-stream'),
+      purpose,
+    });
+    assert.ok(entry, 'the upload entry exists');
+    await waitFor(() => entry.status === 'failed', 'the upload failure');
+    removeUpload(entry.id);
+    return entry.error;
+  };
+  const format = {
+    ok: false,
+    status: 415,
+    body: { error: 'unsupported_media', message: 'Ce format ne peut pas servir dans un montage.' },
+  };
+  const unreadable = {
+    ok: false,
+    status: 400,
+    body: { error: 'invalid_payload', message: 'Ce fichier n’a ni image ni son lisible.' },
+  };
+
+  assert.match(await refused(format, 'montage'), /montage/);
+  assert.equal(await refused(unreadable, 'montage'), 'Ce fichier n’a ni image ni son lisible.');
+  assert.equal(await refused(format, null), 'Format de fichier non pris en charge.');
+  assert.equal(await refused(unreadable, null), 'Valeur invalide.');
 });
 
 test('une ingestion ordinaire ne rappelle pas le callback des imports de montage', async () => {

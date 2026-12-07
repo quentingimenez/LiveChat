@@ -37,6 +37,7 @@ use crate::net::ws::{self, NetCommand};
 use crate::placement;
 use crate::screen::OwnedJob;
 use crate::settings::{self, SettingsActionResponse, SettingsSetResponse, SettingsView};
+use crate::soundboard::mic_setup;
 use crate::state::{AppState, GuildRemoval};
 use crate::tray;
 use crate::updater::{self, UpdateStatus};
@@ -110,6 +111,9 @@ const COMMAND_MATRIX: &[(&str, &[&str])] = &[
             "media_artwork_upload",
             "media_artwork_link",
             "media_download",
+            "mic_setup_status",
+            "mic_setup_run",
+            "mic_test_sound",
         ],
     ),
 ];
@@ -697,6 +701,61 @@ pub fn settings_set(
         tracing::debug!(%error, "échec d'émission overlay://device-settings après settings_set");
     }
     Ok(SettingsSetResponse::success(settings::settings_view(&app)))
+}
+
+/// `mic_setup_status` — state of the soundboard microphone (helper status
+/// and active microphones). Async: it runs `lc-mic-setup status` and lists
+/// the capture endpoints off the main thread.
+#[tauri::command]
+pub async fn mic_setup_status(
+    window: WebviewWindow<Wry>,
+    app: AppHandle<Wry>,
+) -> Result<mic_setup::MicSetupView, String> {
+    ensure_allowed(&window, "mic_setup_status")?;
+    let helper = mic_setup::find_helper(app.path().resource_dir().ok().as_deref());
+    tauri::async_runtime::spawn_blocking(move || mic_setup::read_view(helper.as_deref()))
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// `mic_setup_run` — installs, repairs, removes, disables or enables the
+/// microphone APO through the elevated helper (one UAC prompt, owned by the
+/// board). Async: the run waits for the prompt and the audio services.
+#[tauri::command]
+pub async fn mic_setup_run(
+    window: WebviewWindow<Wry>,
+    app: AppHandle<Wry>,
+    payload: Value,
+) -> Result<mic_setup::MicRunResponse, String> {
+    ensure_allowed(&window, "mic_setup_run")?;
+    let helper = mic_setup::find_helper(app.path().resource_dir().ok().as_deref());
+    let parent = board_hwnd(&window);
+    tauri::async_runtime::spawn_blocking(move || {
+        mic_setup::run(helper.as_deref(), &payload, parent)
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
+
+/// `mic_test_sound` — plays a short chime into the microphone, through the
+/// APO, for the applications that use it.
+#[tauri::command]
+pub fn mic_test_sound(window: WebviewWindow<Wry>) -> Result<mic_setup::MicTestResponse, String> {
+    ensure_allowed(&window, "mic_test_sound")?;
+    Ok(mic_setup::play_test_sound())
+}
+
+/// Raw handle of the board, to own the UAC prompt (0: none).
+fn board_hwnd(window: &WebviewWindow<Wry>) -> isize {
+    #[cfg(windows)]
+    {
+        window.hwnd().map_or(0, |hwnd| hwnd.0 as isize)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = window;
+        0
+    }
 }
 
 /// `settings_identify_displays` — shows an index card on every monitor for 3 s.
@@ -2422,6 +2481,10 @@ mod tests {
         assert!(command_allowed("board", "media_download"));
         assert!(command_allowed("board", "media_upload_finish"));
         assert!(command_allowed("board", "media_upload_cancel"));
+        // The soundboard microphone is set up from the board's settings.
+        assert!(command_allowed("board", "mic_setup_status"));
+        assert!(command_allowed("board", "mic_setup_run"));
+        assert!(command_allowed("board", "mic_test_sound"));
         assert!(!command_allowed("board", "overlay_renderer_ready"));
         // Les commandes de guilde restent fermées aux autres fenêtres.
         for command in [
@@ -2445,6 +2508,9 @@ mod tests {
             "media_artwork_upload",
             "media_artwork_link",
             "media_download",
+            "mic_setup_status",
+            "mic_setup_run",
+            "mic_test_sound",
         ] {
             assert!(!command_allowed("overlay", command), "{command}");
         }

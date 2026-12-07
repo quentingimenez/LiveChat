@@ -31,6 +31,7 @@ import { notify } from '../core/toast.js';
 import { currentUpdateStatus, setUpdateStatus } from '../core/update-status.js';
 import { applyGuilds } from '../data.js';
 import { renderHeader } from './header.js';
+import { loadMicSetup, renderMicSetup } from './mic-settings.js';
 import { renderRail, selectGuild } from './rail.js';
 import { renderView } from './view.js';
 
@@ -165,6 +166,8 @@ export function openSettings() {
   renderHeader();
   renderView();
   loadDeviceSettings();
+  // Microphones come and go: read the soundboard microphone state again.
+  loadMicSetup();
 }
 
 export function initDeviceSettings() {
@@ -1051,6 +1054,7 @@ export function renderSettings() {
     renderDisplay(settings),
     renderPlayback(settings),
     renderSound(settings),
+    renderMicSetup(),
     renderShortcuts(settings),
     renderProfile(settings),
     renderStartup(settings),

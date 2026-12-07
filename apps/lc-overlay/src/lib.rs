@@ -37,6 +37,7 @@ pub mod repository;
 pub mod screen;
 pub mod settings;
 pub mod shortcuts;
+pub mod soundboard;
 pub mod state;
 pub mod tray;
 pub mod updater;
@@ -263,6 +264,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             commands::media_artwork_upload,
             commands::media_artwork_link,
             commands::media_download,
+            commands::mic_setup_status,
+            commands::mic_setup_run,
+            commands::mic_test_sound,
         ])
         .setup(setup)
         .build(context)?;

@@ -200,6 +200,8 @@ jobs:
           }
           $status = & (Join-Path $dir "mic\lc-mic-setup.exe") status
           if ($LASTEXITCODE -ne 4) { Write-Error "lc-mic-setup status : code $LASTEXITCODE (4 attendu)`n$status"; exit 1 }
+          # The expected 4 would otherwise become the exit code of the step.
+          $global:LASTEXITCODE = 0
           Write-Host "lc-mic-setup status : $($status -join ' ')"
           # Config isolée : le smoke test ne lit ni n'écrit %APPDATA%\LiveChat.
           $env:LIVECHAT_CONFIG_PATH = Join-Path $env:RUNNER_TEMP "livechat-smoke\config.json"

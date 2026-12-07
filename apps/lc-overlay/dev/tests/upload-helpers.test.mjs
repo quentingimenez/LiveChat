@@ -114,6 +114,57 @@ test('uploadErrorMessage: code known from the labels table', () => {
   assert.equal(uploadErrorMessage(400, { error: 'invalid_payload' }, LABELS), 'Valeur invalide.');
 });
 
+// A file sent as a temporary montage source is refused for montage reasons:
+// `415` for an extension a montage track can never use, `400` with the
+// server's reason (no readable stream, empty file…). The board wording ("not
+// supported", "invalid value") would hide what to change.
+const MONTAGE = { montage: true };
+const MONTAGE_FORMAT = { error: 'unsupported_media', message: 'Ce format ne peut pas servir dans un montage.' };
+const MONTAGE_UNREADABLE = { error: 'invalid_payload', message: 'Ce fichier n’a ni image ni son lisible.' };
+
+test('uploadErrorMessage: a montage source in an unusable format says it is the montage that refuses it', () => {
+  const ordinary = uploadErrorMessage(415, MONTAGE_FORMAT, ERROR_LABELS);
+  for (const body of [MONTAGE_FORMAT, { error: 'unsupported_media' }, null]) {
+    const message = uploadErrorMessage(415, body, ERROR_LABELS, MONTAGE);
+    assert.match(message, /montage/, JSON.stringify(body));
+    assert.notEqual(message, ordinary, JSON.stringify(body));
+  }
+});
+
+test('uploadErrorMessage: a montage source refused 400 shows the server reason', () => {
+  assert.equal(uploadErrorMessage(400, MONTAGE_UNREADABLE, ERROR_LABELS, MONTAGE), MONTAGE_UNREADABLE.message);
+  assert.equal(
+    uploadErrorMessage(400, { error: 'invalid_payload', message: 'Le fichier est vide.' }, ERROR_LABELS, MONTAGE),
+    'Le fichier est vide.',
+  );
+  // Without a reason, the label of the code is all there is.
+  assert.equal(uploadErrorMessage(400, { error: 'invalid_payload' }, ERROR_LABELS, MONTAGE), ERROR_LABELS.invalid_payload);
+});
+
+test('uploadErrorMessage: an ordinary upload keeps the board wording for 415 and 400', () => {
+  assert.equal(uploadErrorMessage(415, MONTAGE_FORMAT, ERROR_LABELS), 'Format de fichier non pris en charge.');
+  assert.equal(uploadErrorMessage(400, MONTAGE_UNREADABLE, ERROR_LABELS), ERROR_LABELS.invalid_payload);
+  assert.equal(uploadErrorMessage(415, MONTAGE_FORMAT, ERROR_LABELS, { montage: false }), 'Format de fichier non pris en charge.');
+});
+
+test('uploadErrorMessage: the montage mark changes nothing for the other refusals', () => {
+  const cases = [
+    [413, { error: 'payload_too_large', maxBytes: 2048 * 1024 * 1024 }],
+    [422, { error: 'media_ingestion_failed', message: 'Ce fichier est protégé.' }],
+    [429, { error: 'montage_sources_full', message: 'Trop de médias.' }],
+    [429, { error: 'too_many_uploads' }],
+    [403, { error: 'read_only_session' }],
+    [500, { error: 'internal_error' }],
+  ];
+  for (const [status, body] of cases) {
+    assert.equal(
+      uploadErrorMessage(status, body, ERROR_LABELS, MONTAGE),
+      uploadErrorMessage(status, body, ERROR_LABELS),
+      `${status} ${body.error}`,
+    );
+  }
+});
+
 test('uploadErrorMessage: unknown status', () => {
   assert.equal(uploadErrorMessage(500, { error: 'teapot' }, LABELS), 'Le serveur a répondu 500.');
 });
@@ -177,11 +228,30 @@ test('uploadErrorMessage: 413 names the server limit when it is known', () => {
   assert.equal(uploadErrorMessage(413, body, LABELS), 'Fichier trop volumineux : 2 Go maximum.');
 });
 
+test('uploadErrorMessage: 413 without a usable limit names none', () => {
+  // A limit of zero (or below) is no limit to show: "0 Mo maximum" would be false.
+  for (const maxBytes of [0, -1, 'abc']) {
+    assert.equal(
+      uploadErrorMessage(413, { error: 'payload_too_large', maxBytes }, LABELS),
+      'Fichier trop volumineux pour le serveur.',
+      String(maxBytes),
+    );
+  }
+});
+
 test('uploadErrorMessage: too_many_uploads', () => {
   assert.equal(
     uploadErrorMessage(429, { error: 'too_many_uploads' }, LABELS),
     'Trop d’envois en cours. Réessaie dans un instant.',
   );
+});
+
+test('uploadErrorMessage: the busy codes only speak for a 429', () => {
+  // The status decides first: a gateway failure stays a gateway failure, even
+  // with a body that names a busy code.
+  for (const code of ['too_many_ingestions', 'too_many_uploads']) {
+    assert.equal(uploadErrorMessage(503, { error: code }, LABELS), serverStatusMessage(503), code);
+  }
 });
 
 test('formatSizeLimit: mebibytes under 1 GiB, gibibytes above', () => {

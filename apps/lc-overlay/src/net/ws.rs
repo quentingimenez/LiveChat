@@ -1370,6 +1370,8 @@ fn apply_remote_device_settings(
             .update_config(|config| *config = candidate)
             .map_err(|error| format!("sauvegarde des réglages impossible : {error}"))?;
         crate::shortcuts::reapply_for_session(app);
+        // The whole configuration was saved again: the recorder follows it.
+        crate::recorder::apply_settings(app);
         if state.overlay_ready() {
             if let Err(error) = events::emit_settings(app, &state.view()) {
                 tracing::debug!(%error, "échec d'émission des settings après device.settings");

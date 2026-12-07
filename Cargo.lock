@@ -2802,12 +2802,14 @@ name = "lc-overlay"
 version = "3.35.0"
 dependencies = [
  "base64 0.22.1",
+ "claxon",
  "futures-util",
  "lc-audio",
  "lc-domain",
  "lc-mic-ring",
  "lc-mic-setup",
  "lc-protocol",
+ "lc-recorder",
  "lc-win-audio",
  "proptest",
  "rcgen",

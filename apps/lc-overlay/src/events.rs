@@ -55,6 +55,9 @@ pub const EVENT_SOUNDBOARD_CACHE: &str = "overlay://soundboard-cache";
 pub const EVENT_SOUNDBOARD_CHANGED: &str = "overlay://soundboard-changed";
 /// Global shortcuts that lost their key combination (board window only).
 pub const EVENT_SHORTCUT_CONFLICTS: &str = "overlay://shortcut-conflicts";
+/// A replay was saved; the board opens it in the montage editor (board
+/// window only).
+pub const EVENT_RECORDER_REPLAY: &str = "overlay://recorder-replay";
 
 /// Délai maximal de rétention des événements avant que le renderer ne soit prêt.
 pub const READY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -387,6 +390,18 @@ pub fn emit_board_navigate(app: &AppHandle<Wry>, view: &str) -> tauri::Result<()
         EventTarget::labeled(BOARD_LABEL),
         EVENT_NAVIGATE,
         navigate_payload(view),
+    )
+}
+
+/// Announces a saved replay to the board.
+pub fn emit_recorder_replay(
+    app: &AppHandle<Wry>,
+    replay: &crate::recorder::replay::ReplayInfo,
+) -> tauri::Result<()> {
+    app.emit_to(
+        EventTarget::labeled(BOARD_LABEL),
+        EVENT_RECORDER_REPLAY,
+        replay,
     )
 }
 

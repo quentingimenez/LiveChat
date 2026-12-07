@@ -52,6 +52,8 @@ lc-domain = { workspace = true }
 # shared section's layout.
 lc-mic-setup = { workspace = true }
 lc-mic-ring = { workspace = true }
+# Replay recorder: lanes, timeline and FLAC encoding (pure, every OS).
+lc-recorder = { workspace = true }
 tauri-plugin-dialog = "2"
 # Soundboard engine: decoding, mixer, ring fill, monitoring (no OS code).
 lc-audio = { workspace = true }
@@ -78,6 +80,8 @@ windows = { version = "0.62", features = [
 ] }
 
 [dev-dependencies]
+# Decodes the replay's FLAC files in the recorder's tests.
+claxon = "0.4"
 proptest = { workspace = true }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
 tempfile = { workspace = true }

@@ -127,6 +127,11 @@ const COMMAND_MATRIX: &[(&str, &[&str])] = &[
             "soundboard_outputs_get",
             "soundboard_check_accelerator",
             "shortcut_conflicts_get",
+            "recorder_status",
+            "recorder_save",
+            "recorder_take_replay",
+            "recorder_replay_track",
+            "recorder_discard_replay",
         ],
     ),
 ];
@@ -708,6 +713,9 @@ pub fn settings_set(
     }
     // Idempotent: the engine takes the same settings again without effect.
     soundboard::apply_settings(&app, &saved.soundboard);
+    // The recorder starts, stops or restarts only when its own settings
+    // changed (`recorder::engine_change`).
+    crate::recorder::apply_settings(&app);
     if base.enabled != saved.enabled {
         tray::apply_general_mute_effect(&app, saved.enabled);
         if let Err(error) = events::emit_guilds_changed(&app) {

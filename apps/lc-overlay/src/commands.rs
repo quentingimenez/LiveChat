@@ -125,6 +125,8 @@ const COMMAND_MATRIX: &[(&str, &[&str])] = &[
             "soundboard_playback_get",
             "soundboard_cache_get",
             "soundboard_outputs_get",
+            "soundboard_check_accelerator",
+            "shortcut_conflicts_get",
         ],
     ),
 ];
@@ -620,11 +622,16 @@ pub fn settings_set(
 
     let shortcuts_changed = base.shortcuts != candidate.shortcuts;
     if shortcuts_changed {
-        if let Err(error) = crate::shortcuts::replace_configured_shortcuts(
-            &app,
-            &base.shortcuts,
-            &candidate.shortcuts,
-        ) {
+        if let Err(error) =
+            crate::shortcuts::check_new_shortcuts(&app, &base.shortcuts, &candidate.shortcuts)
+                .and_then(|()| {
+                    crate::shortcuts::replace_configured_shortcuts(
+                        &app,
+                        &base.shortcuts,
+                        &candidate.shortcuts,
+                    )
+                })
+        {
             return Ok(SettingsSetResponse::failure(
                 error.field,
                 error.message,
@@ -900,6 +907,45 @@ pub async fn soundboard_outputs_get(
     tauri::async_runtime::spawn_blocking(soundboard::outputs)
         .await
         .map_err(|error| error.to_string())
+}
+
+/// `soundboard_check_accelerator` input of the soundboard tab.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckAcceleratorRequest {
+    pub accelerator: String,
+    pub item_id: Option<String>,
+    pub category_id: Option<String>,
+}
+
+/// `soundboard_check_accelerator` — refuses a soundboard sound or category
+/// shortcut that another shortcut already uses (the edited one left out),
+/// before the tab saves it on the server.
+#[tauri::command]
+pub fn soundboard_check_accelerator(
+    window: WebviewWindow<Wry>,
+    app: AppHandle<Wry>,
+    payload: CheckAcceleratorRequest,
+) -> Result<crate::shortcuts::plan::AcceleratorCheck, String> {
+    ensure_allowed(&window, "soundboard_check_accelerator")?;
+    crate::shortcuts::check_accelerator(
+        &app,
+        &payload.accelerator,
+        payload.item_id.as_deref(),
+        payload.category_id.as_deref(),
+    )
+}
+
+/// `shortcut_conflicts_get` — the global shortcuts that lost their key
+/// combination at the last apply (also pushed as
+/// `overlay://shortcut-conflicts`).
+#[tauri::command]
+pub fn shortcut_conflicts_get(
+    window: WebviewWindow<Wry>,
+    app: AppHandle<Wry>,
+) -> Result<Vec<crate::shortcuts::plan::ConflictView>, String> {
+    ensure_allowed(&window, "shortcut_conflicts_get")?;
+    Ok(crate::shortcuts::conflicts(&app))
 }
 
 /// Raw handle of the board, to own the UAC prompt (0: none).
@@ -1385,7 +1431,7 @@ pub fn media_board_set_bindings(
         .transpose()
         .map_err(|error| format!("bindings invalides : {error}"))?
         .unwrap_or_default();
-    let result = crate::shortcuts::apply_media_bindings(&app, bindings, true, true);
+    let result = crate::shortcuts::apply_media_bindings(&app, bindings);
     tray::refresh_tray(&app);
     Ok(MediaBoardSetBindingsResponse {
         ok: result.ok,
@@ -2642,6 +2688,9 @@ mod tests {
         assert!(command_allowed("board", "mic_setup_status"));
         assert!(command_allowed("board", "mic_setup_run"));
         assert!(command_allowed("board", "mic_test_sound"));
+        // Global shortcut checks and conflicts belong to the board.
+        assert!(command_allowed("board", "soundboard_check_accelerator"));
+        assert!(command_allowed("board", "shortcut_conflicts_get"));
         assert!(!command_allowed("board", "overlay_renderer_ready"));
         // The soundboard plays from the board only.
         for command in SOUNDBOARD_COMMANDS {
@@ -2673,6 +2722,8 @@ mod tests {
             "mic_setup_status",
             "mic_setup_run",
             "mic_test_sound",
+            "soundboard_check_accelerator",
+            "shortcut_conflicts_get",
         ] {
             assert!(!command_allowed("overlay", command), "{command}");
         }

@@ -25,6 +25,8 @@
 // `__mock.previewLayouts`), settings_placement_start / settings_placement_cancel
 // (`__mock.finishPlacement(zone)` simule la validation sur l'overlay, `null`
 // l'annulation), overlay_check_updates et board_take_pending_view.
+// Raccourcis perdus : shortcut_conflicts_get (`?lostshortcut` : le raccourci
+// d'arrêt refusé par Windows ; `__mock.setShortcutConflicts(list)`).
 // Micro de la soundboard : mic_setup_status / mic_setup_run / mic_test_sound
 // sur `__mock.mic` (`?mic=missing` : composant absent ; le micro « Refus »
 // simule une invite UAC refusée).
@@ -161,7 +163,18 @@
     seekForwardSec: 10,
     autoStart: false,
     autoUpdate: AUTO_UPDATE,
-    shortcuts: { stop: 'CommandOrControl+Shift+S', stopLocal: null, muteAll: null, openBoard: null },
+    shortcuts: {
+      stop: 'CommandOrControl+Shift+S',
+      stopLocal: null,
+      muteAll: null,
+      openBoard: null,
+      soundboardStop: null,
+      soundboardPause: null,
+      soundboardReplay: null,
+      soundboardRandom: null,
+      soundboardNext: null,
+      soundboardPrevious: null,
+    },
     layout: { zone: { x: 0, y: 0, width: 1, height: 1 }, align: 'center' },
     placing: false,
     profile: { displayName: 'Quentin', avatar: null },
@@ -463,6 +476,18 @@
   // `?mic=missing` simulates a build without the helper; a run on the
   // microphone named « Refus » simulates a refused UAC prompt.
   const micParam = new URLSearchParams(location.search).get('mic');
+  // Global shortcuts the shell could not register: `shortcut_conflicts_get`
+  // and `overlay://shortcut-conflicts`. `?lostshortcut` starts with the stop
+  // shortcut refused by Windows; `__mock.setShortcutConflicts(list)` pushes a
+  // new list.
+  let shortcutConflicts = new URLSearchParams(location.search).has('lostshortcut')
+    ? [{ accelerator: 'CommandOrControl+Shift+S', source: 'shortcut', reason: 'os_refused' }]
+    : [];
+  function setShortcutConflicts(list) {
+    shortcutConflicts = JSON.parse(JSON.stringify(list || []));
+    emit('overlay://shortcut-conflicts', JSON.parse(JSON.stringify(shortcutConflicts)));
+  }
+
   const mic = {
     available: micParam !== 'missing',
     unavailableReason: micParam === 'missing' ? 'missing_helper' : null,
@@ -608,7 +633,10 @@
     if ('shortcuts' in input) {
       const shortcuts = input.shortcuts;
       if (shortcuts === null) {
-        next.shortcuts = { stop: null, stopLocal: null, muteAll: null, openBoard: null };
+        next.shortcuts = {
+          stop: null, stopLocal: null, muteAll: null, openBoard: null,
+          soundboardStop: null, soundboardPause: null, soundboardReplay: null, soundboardRandom: null, soundboardNext: null, soundboardPrevious: null,
+        };
       } else if (!shortcuts || typeof shortcuts !== 'object') {
         return settingsError('shortcuts', 'Raccourcis invalides.');
       } else {
@@ -1831,7 +1859,7 @@
     });
   }
 
-  window.__mock = { emit, removeGuild, finishPlaying, reconnect, restartServer, openSettings: openSettingsPage, finishPlacement, openMultitrack, settings, previewLayouts, mic, queue, items, guilds, ingestions, invites, pairingCodes, devices, requests, CACHED_UPLOAD_SHA, BOARDED_UPLOAD_SHA };
+  window.__mock = { emit, removeGuild, finishPlaying, reconnect, restartServer, openSettings: openSettingsPage, finishPlacement, openMultitrack, setShortcutConflicts, settings, previewLayouts, mic, queue, items, guilds, ingestions, invites, pairingCodes, devices, requests, CACHED_UPLOAD_SHA, BOARDED_UPLOAD_SHA };
 
   window.__TAURI_INTERNALS__ = {
     transformCallback(callback) {
@@ -1913,6 +1941,8 @@
               { id: '{0.0.0.00000000}.{AAAAAAAA-0000-0000-0000-000000000002}', name: 'Casque (USB Audio)', default: false },
             ],
           }));
+        case 'shortcut_conflicts_get':
+          return delay(30).then(() => JSON.parse(JSON.stringify(shortcutConflicts)));
         case 'mic_setup_status':
           return delay(80).then(() => micCopy());
         case 'mic_setup_run':

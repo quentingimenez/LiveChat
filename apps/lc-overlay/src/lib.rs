@@ -281,6 +281,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             commands::soundboard_playback_get,
             commands::soundboard_cache_get,
             commands::soundboard_outputs_get,
+            commands::soundboard_check_accelerator,
+            commands::shortcut_conflicts_get,
         ])
         .setup(setup)
         .build(context)?;

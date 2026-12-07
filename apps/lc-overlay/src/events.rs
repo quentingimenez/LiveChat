@@ -53,6 +53,8 @@ pub const EVENT_SOUNDBOARD_PLAYBACK: &str = "overlay://soundboard-playback";
 pub const EVENT_SOUNDBOARD_CACHE: &str = "overlay://soundboard-cache";
 /// The active guild's soundboard changed and is synced (board window only).
 pub const EVENT_SOUNDBOARD_CHANGED: &str = "overlay://soundboard-changed";
+/// Global shortcuts that lost their key combination (board window only).
+pub const EVENT_SHORTCUT_CONFLICTS: &str = "overlay://shortcut-conflicts";
 
 /// Délai maximal de rétention des événements avant que le renderer ne soit prêt.
 pub const READY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -268,6 +270,19 @@ pub fn emit_guild_removed(app: &AppHandle<Wry>, removal: &GuildRemoval) -> tauri
         EventTarget::labeled(BOARD_LABEL),
         EVENT_GUILD_REMOVED,
         removal.clone(),
+    )
+}
+
+/// Emits `overlay://shortcut-conflicts` to the board: every global shortcut
+/// that is not registered (same payload as `shortcut_conflicts_get`).
+pub fn emit_shortcut_conflicts(
+    app: &AppHandle<Wry>,
+    conflicts: &[crate::shortcuts::plan::ConflictView],
+) -> tauri::Result<()> {
+    app.emit_to(
+        EventTarget::labeled(BOARD_LABEL),
+        EVENT_SHORTCUT_CONFLICTS,
+        conflicts,
     )
 }
 

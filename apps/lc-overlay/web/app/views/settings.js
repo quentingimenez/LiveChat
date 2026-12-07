@@ -18,6 +18,7 @@ import { acceleratorFromEvent, ALTGR_HINT, BARE_KEY_MESSAGE, UNSUPPORTED_KEY, UN
 import { resizeAvatar } from '../core/avatar.js';
 import { avatarNode, h, icon, markSettingsDirty, registerIcons, resetOnDoubleClick, settingsControlActive, settingsFormDirty, SLIDER_RESET_HINT } from '../core/dom.js';
 import { setDeviceSettings } from '../core/device-settings.js';
+import { lostShortcutMessage, SHORTCUT_GROUPS, shortcutConflicts } from '../core/global-shortcuts.js';
 import { invoke, listen } from '../core/ipc.js';
 import { previewPlaybackEnabled } from '../core/media-playback.js';
 import { forgetFollower, PROFILE_SYNCED_EVENT } from '../core/profile-sync.js';
@@ -49,13 +50,6 @@ export const ALIGNMENTS = [
   ['bottom-right', 'En bas à droite'],
 ];
 
-const SHORTCUTS = [
-  ['stop', 'Arrêter le média pour tous'],
-  ['stopLocal', 'Arrêter le média chez moi'],
-  ['muteAll', 'Couper tous les médias ici'],
-  ['openBoard', 'Ouvrir la board'],
-];
-
 // Resolved from this module, so it works from web/board.html and from the
 // dev harness page alike. The logo corners follow the surface: Craie on the
 // dark board, Ardoise on the light one (docs/brand/README.md).
@@ -82,6 +76,8 @@ let loading = false;
 let loadError = null;
 let shortcutCapture = null;
 let shortcutErrors = {};
+// Saved shortcuts the shell could not register (`shortcut_conflicts_get`).
+let lostShortcuts = [];
 let identifyingDisplays = false;
 let testingMedia = false;
 let startingPlacement = false;
@@ -167,8 +163,25 @@ export function openSettings() {
   renderHeader();
   renderView();
   loadDeviceSettings();
+  loadShortcutConflicts();
   // Microphones come and go: read the soundboard microphone state again.
   loadMicSetup();
+}
+
+// The shell pushes the list again whenever it changes.
+async function loadShortcutConflicts() {
+  try {
+    applyShortcutConflicts(await invoke('shortcut_conflicts_get'));
+  } catch (error) {
+    console.warn('Raccourcis perdus illisibles :', error);
+  }
+}
+
+function applyShortcutConflicts(payload) {
+  lostShortcuts = shortcutConflicts(payload);
+  if (state.page === 'settings' && !settingsControlActive()) {
+    renderView();
+  }
 }
 
 export function initDeviceSettings() {
@@ -194,6 +207,7 @@ export function initDeviceSettings() {
       openSettings();
     }
   });
+  listen('overlay://shortcut-conflicts', applyShortcutConflicts);
   // A followed Discord profile was copied into the device profile: refresh the
   // page when it is open and idle. A focused field or an edited form keeps its
   // DOM, so the user's caret and typed value survive.
@@ -772,10 +786,13 @@ function renderShortcuts(settings) {
   const shortcuts = settings.shortcuts || {};
   return section(
     'Raccourcis',
-    h(
-      'div',
-      { class: 'settings-shortcuts' },
-      SHORTCUTS.map(([action, label]) => renderShortcutRow(action, label, shortcuts[action] || null)),
+    SHORTCUT_GROUPS.map((group) =>
+      h(
+        'div',
+        { class: 'settings-shortcuts' },
+        group.title ? h('p', { class: 'settings-subtitle' }, group.title) : null,
+        group.rows.map(([action, label]) => renderShortcutRow(action, label, shortcuts[action] || null)),
+      ),
     ),
     hint(ALTGR_HINT),
   );
@@ -784,7 +801,7 @@ function renderShortcuts(settings) {
 function renderShortcutRow(action, label, accelerator) {
   const capturing = shortcutCapture === action;
   const key = `shortcuts.${action}`;
-  const message = shortcutErrors[key];
+  const message = shortcutErrors[key] || (capturing ? null : lostShortcutMessage(lostShortcuts, accelerator));
   const value = capturing
     ? null
     : h(

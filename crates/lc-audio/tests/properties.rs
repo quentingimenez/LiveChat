@@ -1,0 +1,220 @@
+//! Property tests of `lc-audio`.
+//!
+//! - Mixer: any sequence of plays (any gain, loud clips), stops, pauses,
+//!   replays, mode changes and renders keeps the output finite and within
+//!   `[-1, 1]`, positions within their clip, at most one sound in the
+//!   playback right after a play in cut mode, at most `MAX_VOICES` in
+//!   overlap; the same script rendered in other chunk sizes gives the same
+//!   output sample for sample; a lone voice is its clip times its gain.
+//! - Decoding: any bytes, and any cut of a real file, never panic and only
+//!   yield finite samples within `[-1, 1]`.
+//! - Selector: in every scope, each cycle of draws plays every candidate
+//!   once, never the same sound twice in a row, only current candidates.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod common;
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use common::{clip_of, fixture};
+use lc_audio::decode::{decode_bytes, Clip};
+use lc_audio::mixer::{Mixer, Mode, MAX_VOICES};
+use lc_audio::select::Selector;
+use proptest::prelude::*;
+
+#[derive(Debug, Clone)]
+enum Op {
+    Play { clip: usize, gain: f32 },
+    Stop,
+    Pause,
+    Replay,
+    Forget { clip: usize },
+    Mode(bool),
+    Render(usize),
+}
+
+fn op() -> impl Strategy<Value = Op> {
+    prop_oneof![
+        4 => (0usize..4, -1.0f32..4.0).prop_map(|(clip, gain)| Op::Play { clip, gain }),
+        1 => Just(Op::Stop),
+        1 => Just(Op::Pause),
+        1 => Just(Op::Replay),
+        1 => (0usize..4).prop_map(|clip| Op::Forget { clip }),
+        1 => any::<bool>().prop_map(Op::Mode),
+        6 => (0usize..700).prop_map(Op::Render),
+    ]
+}
+
+/// Four clips: short, long, full-scale square, silent.
+fn clips() -> Vec<Arc<Clip>> {
+    vec![
+        clip_of(300, |i| ((i as f32) * 0.05).sin() * 0.8),
+        clip_of(3000, |i| ((i as f32) * 0.011).sin() * 0.6),
+        clip_of(1200, |i| if i % 50 < 25 { 1.0 } else { -1.0 }),
+        clip_of(800, |_| 0.0),
+    ]
+}
+
+/// Runs `ops`, rendering each `Render(n)` in pieces of at most `chunk`
+/// frames; returns the whole output.
+fn run(ops: &[Op], chunk: usize, mut check: impl FnMut(&Mixer, &Op)) -> Vec<f32> {
+    let clips = clips();
+    let mut mixer = Mixer::new(Mode::Cut);
+    let mut output = Vec::new();
+    for op in ops {
+        match op {
+            Op::Play { clip, gain } => {
+                mixer.play(&format!("s{clip}"), Arc::clone(&clips[*clip]), *gain)
+            }
+            Op::Stop => mixer.stop(),
+            Op::Pause => mixer.pause_toggle(),
+            Op::Replay => {
+                mixer.replay();
+            }
+            Op::Forget { clip } => mixer.forget(&format!("s{clip}")),
+            Op::Mode(cut) => mixer.set_mode(if *cut { Mode::Cut } else { Mode::Overlap }),
+            Op::Render(frames) => {
+                let mut left = *frames;
+                while left > 0 {
+                    let n = left.min(chunk.max(1));
+                    let mut out = vec![f32::NAN; n * 2];
+                    mixer.render(&mut out);
+                    output.extend_from_slice(&out);
+                    left -= n;
+                }
+            }
+        }
+        check(&mixer, op);
+    }
+    output
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    #[test]
+    fn any_script_keeps_the_mix_bounded(ops in prop::collection::vec(op(), 0..60)) {
+        let output = run(&ops, 4096, |mixer, op| {
+            let playback = mixer.playback();
+            for voice in &playback {
+                assert!(voice.position_ms <= voice.duration_ms, "{voice:?}");
+            }
+            assert!(playback.len() <= MAX_VOICES);
+            if matches!(op, Op::Play { .. }) && mixer.mode() == Mode::Cut {
+                assert_eq!(playback.len(), 1, "a play in cut mode leaves one sound");
+            }
+        });
+        for x in output {
+            prop_assert!(x.is_finite() && (-1.0..=1.0).contains(&x), "{x}");
+        }
+    }
+
+    #[test]
+    fn chunk_sizes_do_not_change_the_mix(
+        ops in prop::collection::vec(op(), 0..40),
+        chunk in 1usize..300,
+    ) {
+        let whole = run(&ops, usize::MAX, |_, _| {});
+        let pieces = run(&ops, chunk, |_, _| {});
+        prop_assert_eq!(whole, pieces);
+    }
+
+    #[test]
+    fn a_lone_voice_is_its_clip_times_its_gain(
+        values in prop::collection::vec(-0.45f32..0.45, 1..500),
+        gain in 0.0f32..2.0,
+        chunks in prop::collection::vec(1usize..97, 1..20),
+    ) {
+        let mut samples = Vec::new();
+        for v in &values {
+            samples.push(*v);
+            samples.push(-*v);
+        }
+        let mut mixer = Mixer::new(Mode::Cut);
+        mixer.play("a", Arc::new(Clip::from_stereo(samples.clone())), gain);
+        let mut output = Vec::new();
+        let mut chunks = chunks.into_iter().cycle();
+        while output.len() < samples.len() + 20 {
+            let n = chunks.next().unwrap();
+            let mut out = vec![f32::NAN; n * 2];
+            mixer.render(&mut out);
+            output.extend_from_slice(&out);
+        }
+        for (i, want) in samples.iter().enumerate() {
+            prop_assert_eq!(output[i], want * gain, "sample {}", i);
+        }
+        prop_assert!(output[samples.len()..].iter().all(|&x| x == 0.0));
+        prop_assert!(!mixer.is_active());
+    }
+
+    #[test]
+    fn any_bytes_decode_or_fail_without_panic(bytes in prop::collection::vec(any::<u8>(), 0..4096)) {
+        if let Ok(clip) = decode_bytes(bytes) {
+            prop_assert!(clip.samples().iter().all(|x| x.is_finite() && x.abs() <= 1.0));
+        }
+    }
+
+    #[test]
+    fn any_cut_or_scramble_of_a_real_file_is_safe(
+        name in prop::sample::select(vec!["tone-440-mono-44k1.mp3", "tone-440L-1000R-48k.m4a", "video-660-mono-32k.mp4"]),
+        cut in 0.0f64..1.0,
+        flips in prop::collection::vec((0.0f64..1.0, any::<u8>()), 0..8),
+    ) {
+        let mut bytes = std::fs::read(fixture(name)).unwrap();
+        let keep = (bytes.len() as f64 * cut) as usize;
+        bytes.truncate(keep.max(1));
+        let len = bytes.len();
+        for (at, value) in flips {
+            let index = ((len as f64 * at) as usize).min(len - 1);
+            bytes[index] = value;
+        }
+        if let Ok(clip) = decode_bytes(bytes) {
+            prop_assert!(clip.samples().iter().all(|x| x.is_finite() && x.abs() <= 1.0));
+        }
+    }
+
+    #[test]
+    fn random_draws_cycle_through_every_sound(
+        seed in any::<u64>(),
+        count in 1usize..12,
+        cycles in 1usize..5,
+        scoped in any::<bool>(),
+    ) {
+        let candidates: Vec<String> = (0..count).map(|i| format!("s{i}")).collect();
+        let scope = scoped.then_some("cat");
+        let mut selector = Selector::new(seed);
+        let mut previous: Option<String> = None;
+        for _ in 0..cycles {
+            let mut seen = BTreeSet::new();
+            for _ in 0..count {
+                let drawn = selector.random(scope, &candidates).unwrap();
+                prop_assert!(candidates.contains(&drawn));
+                if count > 1 {
+                    prop_assert_ne!(Some(&drawn), previous.as_ref(), "no repeat");
+                }
+                prop_assert!(seen.insert(drawn.clone()), "{} twice in a cycle", drawn);
+                previous = Some(drawn);
+            }
+        }
+    }
+
+    #[test]
+    fn a_shrinking_soundboard_only_draws_current_sounds(
+        seed in any::<u64>(),
+        first in 2usize..10,
+        draws in 0usize..10,
+        keep in 1usize..10,
+    ) {
+        let all: Vec<String> = (0..first).map(|i| format!("s{i}")).collect();
+        let mut selector = Selector::new(seed);
+        for _ in 0..draws {
+            selector.random(None, &all);
+        }
+        let kept: Vec<String> = all.iter().take(keep.min(first)).cloned().collect();
+        for _ in 0..kept.len() * 2 {
+            let drawn = selector.random(None, &kept).unwrap();
+            prop_assert!(kept.contains(&drawn), "{} left the soundboard", drawn);
+        }
+    }
+}

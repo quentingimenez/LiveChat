@@ -1097,29 +1097,41 @@
     return pool.length > 0 ? startSound(pool[Math.floor(Math.random() * pool.length)].itemId) : Promise.reject('not_cached');
   }
 
-  // Shortcuts (P5): the soundboard's hotkeys compete with the device
-  // shortcuts and the board's media shortcuts.
-  const DEVICE_SHORTCUT_LABELS = {
-    stop: 'Arrêter le média',
-    stopLocal: 'Arrêter sur cet appareil',
-    muteAll: 'Couper tous les médias',
-    openBoard: 'Ouvrir la board',
-  };
+  // Shortcuts, like the shell's plan (P5, `shortcuts/plan.rs`): strongest
+  // first, the manual reload, the device settings, the soundboard actions of
+  // the settings and the board's media shortcuts all win over the
+  // soundboard's sounds and categories.
+  const MANUAL_RELOAD = { accelerator: 'CommandOrControl+Shift+Alt+R', label: "Recharger l'overlay" };
+  const SETTINGS_SHORTCUTS = [
+    ['stop', 'shortcut', 'Arrêter le média pour tous'],
+    ['stopLocal', 'shortcut', 'Arrêter le média chez moi'],
+    ['muteAll', 'shortcut', 'Couper tous les médias ici'],
+    ['openBoard', 'shortcut', 'Ouvrir la board'],
+    ['soundboardStop', 'soundboard_local', 'Soundboard : arrêter les sons'],
+    ['soundboardPause', 'soundboard_local', 'Soundboard : pause ou reprise'],
+    ['soundboardReplay', 'soundboard_local', 'Soundboard : rejouer le dernier son'],
+    ['soundboardRandom', 'soundboard_local', 'Soundboard : son aléatoire'],
+    ['soundboardNext', 'soundboard_local', 'Soundboard : son suivant'],
+    ['soundboardPrevious', 'soundboard_local', 'Soundboard : son précédent'],
+  ];
+  // The shell only knows a media binding's item id.
+  const MEDIA_BINDING_LABEL = 'Média du board';
+  const STRONGER_THAN_SOUNDBOARD = new Set(['manual_reload', 'shortcut', 'soundboard_local', 'media_binding']);
   const mediaBindings = { 'CommandOrControl+Shift+1': 'item-0' };
   // `__mock.soundboard.osRefused` : raccourcis que Windows refuse.
   const osRefused = new Set();
 
   function shortcutOwner(accelerator, { itemId, categoryId } = {}) {
-    for (const [key, label] of Object.entries(DEVICE_SHORTCUT_LABELS)) {
+    if (sameAccelerator(MANUAL_RELOAD.accelerator, accelerator)) {
+      return { source: 'manual_reload', label: MANUAL_RELOAD.label };
+    }
+    for (const [key, source, label] of SETTINGS_SHORTCUTS) {
       if (sameAccelerator(settings.shortcuts[key], accelerator)) {
-        return { source: 'shortcut', label };
+        return { source, label };
       }
     }
-    for (const [key, boundItemId] of Object.entries(mediaBindings)) {
-      if (sameAccelerator(key, accelerator)) {
-        const item = items.find((value) => value.id === boundItemId);
-        return { source: 'media_binding', label: (item && item.title) || 'Média du board' };
-      }
+    if (Object.keys(mediaBindings).some((key) => sameAccelerator(key, accelerator))) {
+      return { source: 'media_binding', label: MEDIA_BINDING_LABEL };
     }
     const board = soundboardOf(guilds.activeGuildId);
     for (const entry of board.entries) {
@@ -1137,7 +1149,7 @@
   }
 
   // Soundboard hotkeys of the active guild that the shell cannot register:
-  // taken by a device or board shortcut, or refused by Windows.
+  // taken by a stronger shortcut, or refused by Windows.
   function shortcutConflicts() {
     const others = JSON.parse(JSON.stringify(otherShortcutConflicts));
     // A guest has no soundboard, so the shell registers none of its hotkeys.
@@ -1155,7 +1167,7 @@
         return;
       }
       const owner = shortcutOwner(accelerator, { itemId: '\u0000', categoryId: '\u0000' });
-      if (owner && (owner.source === 'shortcut' || owner.source === 'media_binding')) {
+      if (owner && STRONGER_THAN_SOUNDBOARD.has(owner.source)) {
         lost.push({ accelerator, source, ...target, reason: 'conflict', winner: owner.label });
       }
     };

@@ -103,6 +103,10 @@ export const ERROR_LABELS = {
   internal_error: 'Le serveur n’a pas pu lancer ce média.',
   payload_too_large: 'Fichier trop volumineux pour le serveur.',
   unsupported_media: 'Format de fichier non pris en charge.',
+  // The guild keeps too many montage sources, by count or total size; the
+  // client cannot check that cap before sending.
+  montage_sources_full:
+    'La guilde a atteint la limite de médias importés pour des montages (nombre ou taille totale). Termine ou ferme un montage en cours, ou attends que les médias inutilisés expirent (6 h).',
   timeout: 'Le serveur met trop de temps à répondre.',
   settings_conflict: 'Ces réglages ont été modifiés sur un autre appareil. Recharge-les avant d’enregistrer.',
 };

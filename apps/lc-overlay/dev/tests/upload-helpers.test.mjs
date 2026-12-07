@@ -10,6 +10,8 @@ import {
   uploadErrorMessage,
   uploadStatusLabel,
 } from '../../web/app/core/upload-helpers.js';
+import { serverStatusMessage } from '../../web/app/core/http-status.js';
+import { ERROR_LABELS } from '../../web/app/core/state.js';
 
 test('chunkRanges: empty file', () => {
   assert.deepEqual(chunkRanges(0, 4), []);
@@ -128,6 +130,40 @@ test('uploadErrorMessage: another 429 is explained as a rate limit', () => {
     uploadErrorMessage(429, { error: 'request_error' }, LABELS),
     'Trop de requêtes vers le serveur (429) : réessaie dans quelques minutes.',
   );
+});
+
+// A montage upload is refused `429 montage_sources_full` when the guild already
+// keeps too many montage sources (count or total size). The client cannot check
+// that cap beforehand, so the refusal itself must say what happened and how to
+// free room, with the real label table the upload queue uses.
+test('uploadErrorMessage: 429 montage_sources_full explains the guild montage cap', () => {
+  const body = {
+    error: 'montage_sources_full',
+    message: 'Trop de médias importés pour des montages en cours. Termine ou ferme un montage, puis réessaie.',
+  };
+  const message = uploadErrorMessage(429, body, ERROR_LABELS);
+  assert.notEqual(message, serverStatusMessage(429), 'not the generic rate-limit wording');
+  assert.doesNotMatch(message, /429/);
+  assert.match(message, /guilde/, 'the cap is shared by the whole guild');
+  assert.match(message, /montage/);
+  assert.match(message, /[Tt]ermine ou ferme un montage/, 'finishing or closing a montage frees room');
+  assert.match(message, /attends/, 'waiting frees room too: unused sources expire');
+});
+
+test('uploadErrorMessage: montage_sources_full keeps its label, with or without a server message', () => {
+  const label = ERROR_LABELS.montage_sources_full;
+  assert.equal(typeof label, 'string');
+  assert.equal(uploadErrorMessage(429, { error: 'montage_sources_full' }, ERROR_LABELS), label);
+  assert.equal(
+    uploadErrorMessage(429, { error: 'montage_sources_full', message: 'Autre texte du serveur.' }, ERROR_LABELS),
+    label,
+  );
+});
+
+test('uploadErrorMessage: with the real labels, any other 429 stays a rate limit', () => {
+  for (const code of ['too_many_requests', 'request_error']) {
+    assert.equal(uploadErrorMessage(429, { error: code }, ERROR_LABELS), serverStatusMessage(429), code);
+  }
 });
 
 test('uploadErrorMessage: gateway failures say the server is unreachable', () => {

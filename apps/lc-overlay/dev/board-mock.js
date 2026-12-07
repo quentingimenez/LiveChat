@@ -45,7 +45,8 @@
 // `.mode('overlap')`, `.changed()`.
 // Enregistreur de replay : recorder_status / recorder_save / recorder_take_replay
 // / recorder_replay_track / recorder_discard_replay (`?recorder` : activé ;
-// `__mock.saveReplay()` simule le raccourci « sauver le replay »).
+// `__mock.pressSaveReplay()` simule le raccourci « sauver le replay » : un
+// échec part en overlay://recorder-save-failed).
 // Chaque changement émet `overlay://device-settings` avec une copie profonde.
 // Ajouts (lien ou fichier) : le serveur répond 202 puis envoie le résultat
 // `overlay://media-ingestion` et `overlay://board-changed`. Selon le nom du
@@ -2384,8 +2385,13 @@
     return info;
   }
 
+  // The « sauver le replay » shortcut: a save that fails is told to the board.
+  function pressSaveReplay() {
+    return saveReplay().catch((code) => emit('overlay://recorder-save-failed', { code }));
+  }
+
   window.__mock = { emit, removeGuild, finishPlaying, reconnect, restartServer, openSettings: openSettingsPage, finishPlacement, openMultitrack, setShortcutConflicts, settings, previewLayouts, mic, queue, items, guilds, ingestions, invites, pairingCodes, devices, requests, soundboard: soundboardMock, CACHED_UPLOAD_SHA, BOARDED_UPLOAD_SHA };
-  Object.assign(window.__mock, { saveReplay, recorder });
+  Object.assign(window.__mock, { saveReplay, pressSaveReplay, recorder });
 
   window.__TAURI_INTERNALS__ = {
     transformCallback(callback) {

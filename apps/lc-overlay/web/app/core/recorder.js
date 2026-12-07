@@ -7,6 +7,9 @@ import { formatBytes } from './format.js';
 export const RECORDER_SECTION_TITLE = 'Enregistreur de replay';
 // Announced by the shell after each save (`EVENT_RECORDER_REPLAY`).
 export const REPLAY_EVENT = 'overlay://recorder-replay';
+// Announced by the shell when the « sauver le replay » shortcut could not
+// save (`EVENT_RECORDER_SAVE_FAILED`), with the error's code.
+export const SAVE_FAILED_EVENT = 'overlay://recorder-save-failed';
 // The lengths offered, within the recorder's bounds (`lc-recorder`: 5 to
 // 120 s, 30 by default).
 export const RECORDER_SECONDS = [5, 10, 15, 30, 45, 60, 90, 120];
@@ -87,6 +90,11 @@ export function recorderStatusText(status) {
 
 export function replayErrorMessage(code) {
   return Object.hasOwn(ERROR_MESSAGES, code) ? ERROR_MESSAGES[code] : FALLBACK_ERROR;
+}
+
+// Why the shortcut could not save, from the shell's `{ code }`.
+export function saveFailedMessage(payload) {
+  return replayErrorMessage(payload?.code);
 }
 
 export function replayBlockedMessage(reason) {

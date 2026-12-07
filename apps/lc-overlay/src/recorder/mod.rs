@@ -320,6 +320,20 @@ pub fn save_and_announce(app: &AppHandle<Wry>) -> Result<ReplayInfo, ReplayError
     Ok(info)
 }
 
+/// The « sauver le replay » shortcut: saves off the calling thread (encoding
+/// takes a moment) and tells the board when it could not.
+pub fn save_from_shortcut(app: &AppHandle<Wry>) {
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Err(error) = save_and_announce(&app) {
+            tracing::info!(code = error.code(), "replay non sauvé par le raccourci");
+            if let Err(emit) = crate::events::emit_recorder_save_failed(&app, error) {
+                tracing::debug!(%emit, "échec d'émission de overlay://recorder-save-failed");
+            }
+        }
+    });
+}
+
 fn stopped(available: bool) -> RecorderStatus {
     RecorderStatus {
         available,

@@ -58,6 +58,9 @@ pub const EVENT_SHORTCUT_CONFLICTS: &str = "overlay://shortcut-conflicts";
 /// A replay was saved; the board opens it in the montage editor (board
 /// window only).
 pub const EVENT_RECORDER_REPLAY: &str = "overlay://recorder-replay";
+/// The « sauver le replay » shortcut could not save: the error's code, for
+/// a toast (board window only).
+pub const EVENT_RECORDER_SAVE_FAILED: &str = "overlay://recorder-save-failed";
 
 /// Délai maximal de rétention des événements avant que le renderer ne soit prêt.
 pub const READY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -402,6 +405,18 @@ pub fn emit_recorder_replay(
         EventTarget::labeled(BOARD_LABEL),
         EVENT_RECORDER_REPLAY,
         replay,
+    )
+}
+
+/// Tells the board why the shortcut could not save a replay.
+pub fn emit_recorder_save_failed(
+    app: &AppHandle<Wry>,
+    error: crate::recorder::replay::ReplayError,
+) -> tauri::Result<()> {
+    app.emit_to(
+        EventTarget::labeled(BOARD_LABEL),
+        EVENT_RECORDER_SAVE_FAILED,
+        crate::recorder::replay::SaveFailed::from(error),
     )
 }
 

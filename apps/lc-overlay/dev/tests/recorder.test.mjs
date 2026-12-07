@@ -7,7 +7,8 @@
 // nothing is open over it, once per replay, the newest one, its files
 // dropped from the shell once the editor has them, a replay the editor
 // refused waiting again and the reason told once; the shell's commands
-// with their payloads, which the shell must declare, and its event.
+// with their payloads, which the shell must declare, and its two events
+// (a replay saved, a save the shortcut could not make).
 
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -38,6 +39,8 @@ import {
   replayFiles,
   replayReadiness,
   replayTitle,
+  SAVE_FAILED_EVENT,
+  saveFailedMessage,
 } from '../../web/app/core/recorder.js';
 
 const read = (path) => readFileSync(new URL(`../../${path}`, import.meta.url), 'utf8');
@@ -140,6 +143,17 @@ test('every save error has a message of its own', () => {
   assert.equal(replayErrorMessage(undefined), fallback);
   assert.match(replayErrorMessage('disabled'), /Active/);
   assert.match(replayErrorMessage('nothing_heard'), /son/);
+});
+
+test('a save the shortcut could not make says why', () => {
+  for (const code of ['disabled', 'unavailable', 'nothing_heard', 'encoding']) {
+    assert.equal(saveFailedMessage({ code }), replayErrorMessage(code), code);
+  }
+  // A payload the shell would never send still says the save failed.
+  const fallback = replayErrorMessage('boom');
+  for (const payload of [null, undefined, {}, 'disabled', { code: 7 }, { code: 'toString' }]) {
+    assert.equal(saveFailedMessage(payload), fallback, JSON.stringify(payload));
+  }
 });
 
 test('a replay is titled by the moment it was saved', () => {
@@ -535,6 +549,9 @@ test('every command the board calls and the event it listens to are the shell’
   const event = /pub const EVENT_RECORDER_REPLAY: &str = "([^"]+)";/.exec(readRepo('apps/lc-overlay/src/events.rs'));
   assert.ok(event, 'EVENT_RECORDER_REPLAY');
   assert.equal(REPLAY_EVENT, event[1]);
+  const failed = /pub const EVENT_RECORDER_SAVE_FAILED: &str = "([^"]+)";/.exec(readRepo('apps/lc-overlay/src/events.rs'));
+  assert.ok(failed, 'EVENT_RECORDER_SAVE_FAILED');
+  assert.equal(SAVE_FAILED_EVENT, failed[1]);
 });
 
 test('the board shows the section and opens the replays it is told of', () => {
@@ -544,6 +561,7 @@ test('the board shows the section and opens the replays it is told of', () => {
   const replay = read('web/app/views/recorder-replay.js');
   assert.match(replay, /createReplayShell\(invoke\)/);
   assert.match(replay, /listen\(REPLAY_EVENT,/);
+  assert.match(replay, /listen\(SAVE_FAILED_EVENT, \(payload\) => notify\(saveFailedMessage\(payload\), true\)\)/);
   assert.match(replay, /openMontageFromFiles\(files, options\)/);
   assert.match(read('web/app/views/recorder-settings.js'), /createRecorderCommands\(invoke\)/);
 });

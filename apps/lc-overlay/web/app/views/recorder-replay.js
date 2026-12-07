@@ -1,7 +1,7 @@
 // Opens each replay the shell saves (hotkey or « Sauver le replay ») in the
 // montage editor, one lane per source, once the board is shown with a guild
 // active and no editor or dialog open. A replay saved while the board was
-// closed is taken at boot.
+// closed is taken at boot. A save the shortcut could not make is told.
 //
 // When to open is decided by core/recorder.js (pure, tested); this module
 // talks to the shell and the editor.
@@ -14,6 +14,8 @@ import {
   replayBlockedMessage,
   replayErrorMessage,
   replayReadiness,
+  SAVE_FAILED_EVENT,
+  saveFailedMessage,
 } from '../core/recorder.js';
 import { can, state } from '../core/state.js';
 import { notify } from '../core/toast.js';
@@ -57,6 +59,7 @@ const opener = createReplayOpener({
 
 export function startRecorderReplays() {
   listen(REPLAY_EVENT, (replay) => opener.offer(replay));
+  listen(SAVE_FAILED_EVENT, (payload) => notify(saveFailedMessage(payload), true));
   shell
     .take()
     .then((replay) => opener.offer(replay))

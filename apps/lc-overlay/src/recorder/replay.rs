@@ -47,6 +47,19 @@ impl ReplayError {
     }
 }
 
+/// What the board is told of a save the shortcut could not make.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct SaveFailed {
+    /// [`ReplayError::code`].
+    pub code: &'static str,
+}
+
+impl From<ReplayError> for SaveFailed {
+    fn from(error: ReplayError) -> SaveFailed {
+        SaveFailed { code: error.code() }
+    }
+}
+
 /// One lane of a replay, encoded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReplayTrack {
@@ -213,6 +226,21 @@ mod tests {
     use lc_recorder::Lane;
 
     use super::*;
+
+    #[test]
+    fn a_save_the_shortcut_could_not_make_tells_its_code() {
+        for error in [
+            ReplayError::Disabled,
+            ReplayError::Unavailable,
+            ReplayError::NothingHeard,
+            ReplayError::Encoding,
+        ] {
+            assert_eq!(
+                serde_json::to_value(SaveFailed::from(error)).unwrap(),
+                serde_json::json!({ "code": error.code() })
+            );
+        }
+    }
 
     fn track(lane: usize, label: &str, channels: usize, seconds: f64) -> Track {
         let frames = (seconds * f64::from(SAMPLE_RATE)) as usize;

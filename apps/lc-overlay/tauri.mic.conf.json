@@ -1,0 +1,8 @@
+{
+  "bundle": {
+    "resources": {
+      "mic/lc-mic-setup.exe": "mic/lc-mic-setup.exe",
+      "mic/lc_mic_apo.dll": "mic/lc_mic_apo.dll"
+    }
+  }
+}

@@ -25,6 +25,9 @@
 // `__mock.previewLayouts`), settings_placement_start / settings_placement_cancel
 // (`__mock.finishPlacement(zone)` simule la validation sur l'overlay, `null`
 // l'annulation), overlay_check_updates et board_take_pending_view.
+// Micro de la soundboard : mic_setup_status / mic_setup_run / mic_test_sound
+// sur `__mock.mic` (`?mic=missing` : composant absent ; le micro « Refus »
+// simule une invite UAC refusée).
 // Chaque changement émet `overlay://device-settings` avec une copie profonde.
 // Ajouts (lien ou fichier) : le serveur répond 202 puis envoie le résultat
 // `overlay://media-ingestion` et `overlay://board-changed`. Selon le nom du
@@ -441,6 +444,63 @@
   const settingsError = (field, message) => ({ ok: false, field, message, settings: settingsCopy() });
   // Draft layouts sent by the live preview, oldest first.
   const previewLayouts = [];
+
+  // Soundboard microphone (settings « Micro (soundboard) »): the state the
+  // shell reports, changed by `mic_setup_run` as the elevated helper would.
+  // `?mic=missing` simulates a build without the helper; a run on the
+  // microphone named « Refus » simulates a refused UAC prompt.
+  const micParam = new URLSearchParams(location.search).get('mic');
+  const mic = {
+    available: micParam !== 'missing',
+    unavailableReason: micParam === 'missing' ? 'missing_helper' : null,
+    bundledVersion: 1,
+    installed: false,
+    installedVersion: null,
+    endpoint: null,
+    endpointName: null,
+    disabled: false,
+    needsRepair: false,
+    orphan: false,
+    devices: [
+      { id: '{0.0.1.00000000}.{AAAAAAAA-1111-2222-3333-444444444444}', name: 'Casque (Arctis 7)', default: true },
+      { id: '{0.0.1.00000000}.{6E0A2D4C-1B7F-4A39-9C2E-5D8B7F1A0C33}', name: 'Shure MV7', default: false },
+      { id: '{0.0.1.00000000}.{BBBBBBBB-0000-0000-0000-000000000000}', name: 'Refus', default: false },
+    ],
+  };
+  const micCopy = () => JSON.parse(JSON.stringify(mic));
+  function micRun(payload) {
+    const device = mic.devices.find((d) => payload && d.id === payload.endpoint);
+    if (!mic.available) {
+      return { ok: false, reason: 'unavailable', view: micCopy() };
+    }
+    if (device && device.name === 'Refus') {
+      return { ok: false, reason: 'cancelled', view: micCopy() };
+    }
+    switch (payload && payload.action) {
+      case 'install':
+        if (!device) {
+          return { ok: false, reason: 'bad_endpoint', view: micCopy() };
+        }
+        Object.assign(mic, { installed: true, installedVersion: 1, endpoint: device.id.toLowerCase(), endpointName: device.name, needsRepair: false, orphan: false });
+        break;
+      case 'repair':
+        mic.needsRepair = false;
+        break;
+      case 'uninstall':
+        Object.assign(mic, { installed: false, installedVersion: null, endpoint: null, endpointName: null, disabled: false, needsRepair: false, orphan: false });
+        break;
+      case 'disable':
+      case 'enable':
+        if (!mic.installed) {
+          return { ok: false, reason: 'not_installed', view: micCopy() };
+        }
+        mic.disabled = payload.action === 'disable';
+        break;
+      default:
+        return { ok: false, reason: 'bad_request', view: micCopy() };
+    }
+    return { ok: true, reason: null, view: micCopy() };
+  }
 
   function validAccelerator(value) {
     if (typeof value !== 'string' || /bad/i.test(value)) {
@@ -1755,7 +1815,7 @@
     });
   }
 
-  window.__mock = { emit, removeGuild, finishPlaying, reconnect, restartServer, openSettings: openSettingsPage, finishPlacement, openMultitrack, settings, previewLayouts, queue, items, guilds, ingestions, invites, pairingCodes, devices, requests, CACHED_UPLOAD_SHA, BOARDED_UPLOAD_SHA };
+  window.__mock = { emit, removeGuild, finishPlaying, reconnect, restartServer, openSettings: openSettingsPage, finishPlacement, openMultitrack, settings, previewLayouts, mic, queue, items, guilds, ingestions, invites, pairingCodes, devices, requests, CACHED_UPLOAD_SHA, BOARDED_UPLOAD_SHA };
 
   window.__TAURI_INTERNALS__ = {
     transformCallback(callback) {
@@ -1830,6 +1890,15 @@
           return delay(200).then(() => ({ count: settings.displays.length }));
         case 'settings_test_media':
           return delay(120).then(() => (queue.playing ? { ok: false, reason: 'overlay_busy' } : { ok: true }));
+        case 'mic_setup_status':
+          return delay(80).then(() => micCopy());
+        case 'mic_setup_run':
+          // The UAC prompt plus the audio engine restart take a few seconds.
+          return delay(1500).then(() => micRun(payload));
+        case 'mic_test_sound':
+          return delay(60).then(() =>
+            !mic.installed || mic.disabled ? { ok: false, reason: 'mic_idle', readers: 0 } : { ok: true, reason: null, readers: 1 },
+          );
         case 'settings_preview_layout':
           previewLayouts.push(JSON.parse(JSON.stringify(payload.guildId ? { ...payload.layout, guildId: payload.guildId } : payload.layout)));
           return Promise.resolve(null);

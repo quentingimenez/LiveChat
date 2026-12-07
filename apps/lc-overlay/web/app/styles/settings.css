@@ -226,6 +226,16 @@
   margin: 0;
 }
 
+/* State of the soundboard microphone: a sentence on the control line, as
+   tall as a control so the row keeps its rhythm. */
+.settings-mic-status {
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--control-h);
+  max-width: var(--measure);
+  color: var(--text-soft);
+}
+
 .settings-value {
   min-width: 48px;
   color: var(--text-soft);

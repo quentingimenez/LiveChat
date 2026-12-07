@@ -1,0 +1,53 @@
+[package]
+name = "lc-win-audio"
+description = "Windows audio FFI of the overlay: capture endpoints, elevated runs of the microphone helper, the microphone APO's shared section"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+lc-mic-ring.workspace = true
+windows-core = "0.62"
+windows = { version = "0.62", features = [
+    "Win32_Devices_FunctionDiscovery",
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Memory",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+proptest.workspace = true
+# The capture IDs listed must be the ones the helper accepts.
+lc-mic-setup.workspace = true
+
+# Same lints as the workspace except `unsafe_code`: the Windows modules call
+# COM, the shell and the memory manager, each with `#![allow(unsafe_code)]`.
+# The overlay itself stays without `unsafe` outside its `win32.rs`.
+[lints.rust]
+unsafe_code = "deny"
+rust_2018_idioms = { level = "warn", priority = -1 }
+unused_lifetimes = "warn"
+let_underscore_drop = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)"] }
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+dbg_macro = "deny"
+todo = "warn"
+unimplemented = "warn"
+redundant_clone = "warn"
+trivially_copy_pass_by_ref = "warn"

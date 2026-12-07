@@ -145,6 +145,7 @@ supprime les DLL. Comparaison des clés de B1 avec le relevé fait avant toute i
 
 À faire en P2 : refaire un cycle installation puis désinstallation sur un point de capture que
 rien d'autre n'utilise, en relevant tout Properties avant et après, pour attribuer cette valeur.
+Ce relevé fait partie de la matrice manuelle de la P2 ([`soundboard-mic.md`](soundboard-mic.md)).
 Une restauration complète de Properties est à écarter : elle remettrait des horodatages périmés.
 
 ## Changements à reporter dans le plan
@@ -155,4 +156,7 @@ Une restauration complète de Properties est à écarter : elle remettrait des h
 | P2 `lc-mic-apo` | Slot **MFX** (clés `{d04e05a6-…},6` et modes `{d3993a3f-…},6`) ; objet COM **agrégeable** écrit à la main, sans `#[implement]` ; ne jamais échouer à la création ; handle de section gardé ouvert ; mode transparent au démarrage |
 | P2 `lc-mic-setup` | Mise à jour de la DLL : redémarrer **Audiosrv seul**, avec relance de ses dépendants (`net stop /y` les laisse arrêtés). Redémarrer AudioEndpointBuilder seulement quand les clés du point de capture changent : ce redémarrage a fait disparaître tous les périphériques de lecture de l'utilisateur jusqu'à la relance de Voicemeeter et de Sonar |
 | P2, matrice manuelle | Micro matériel ; RAW ; Chrome WebRTC, OBS, Enregistreur Windows ; veille ; Smart App Control actif (signature) |
+
+Les changements P2 sont repris dans [`soundboard-mic.md`](soundboard-mic.md), avec la matrice
+manuelle à refaire.
 | P8 enregistreur | Capture par processus validée ; le micro propre est lu dans l'anneau de l'APO (lecture vérifiée, B1 était silencieux) |

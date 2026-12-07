@@ -303,6 +303,12 @@ pub use platform::{play_test_sound, read_view, run};
 pub use other::{play_test_sound, read_view, run};
 
 #[cfg(windows)]
+pub use platform::test_sound_active;
+
+#[cfg(not(windows))]
+pub use other::test_sound_active;
+
+#[cfg(windows)]
 mod platform {
     use std::os::windows::process::CommandExt as _;
     use std::path::Path;
@@ -424,6 +430,12 @@ mod platform {
                 respond(Some("failed"))
             }
         }
+    }
+
+    /// The test chime is in the microphone: the soundboard engine leaves
+    /// the ring to it meanwhile (two producers would mix their beats).
+    pub fn test_sound_active() -> bool {
+        TESTING.load(Ordering::Acquire)
     }
 
     /// Starts the test chime in the microphone and returns at once.
@@ -699,6 +711,10 @@ mod platform {
                     readers: 1
                 }
             );
+            assert!(
+                test_sound_active(),
+                "the soundboard leaves the ring to the chime"
+            );
             for _ in 0..2 {
                 assert_eq!(
                     play_test_sound_on(open),
@@ -727,6 +743,7 @@ mod platform {
                 }
                 assert!(Instant::now() < deadline, "still busy: {again:?}");
             }
+            assert!(!test_sound_active(), "the ring is the soundboard's again");
         }
     }
 }
@@ -755,6 +772,11 @@ mod other {
         MicTestResponse::refused("unavailable")
     }
 
+    /// No chime elsewhere than on Windows.
+    pub fn test_sound_active() -> bool {
+        false
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -771,6 +793,7 @@ mod other {
             );
             assert_eq!(response.view, view);
             assert_eq!(play_test_sound(), MicTestResponse::refused("unavailable"));
+            assert!(!test_sound_active());
         }
     }
 }

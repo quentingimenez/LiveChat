@@ -17,6 +17,7 @@ use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use futures_util::{SinkExt, StreamExt};
+use lc_protocol::SoundboardChangedPayload;
 use lc_protocol::{
     AckPayload, AdminChangedPayload, BoardChangedPayload, ClientEnvelope, ClientMessage,
     DeviceSettingsPayload, DeviceSettingsStatePayload, HeartbeatPayload, HelloPayload,
@@ -193,6 +194,8 @@ pub trait SessionEffects: Send + Sync {
     fn on_board_changed(&self, payload: &BoardChangedPayload);
     /// An administration list of the guild changed elsewhere.
     fn on_admin_changed(&self, _payload: &AdminChangedPayload) {}
+    /// The member's soundboard of the guild changed.
+    fn on_soundboard_changed(&self, _payload: &SoundboardChangedPayload) {}
     /// Applies `device.settings` (admin remote control) through the same path
     /// as the board settings page, then returns the resulting state to report.
     fn on_device_settings(
@@ -1074,9 +1077,9 @@ async fn run_session<E: SessionEffects>(
                                     ServerMessage::RightsChanged(payload) => {
                                         effects.on_rights_changed(payload)
                                     }
-                                    // The soundboard sync of the overlay is
-                                    // not there yet: nothing to reload.
-                                    ServerMessage::SoundboardChanged(_) => {}
+                                    ServerMessage::SoundboardChanged(payload) => {
+                                        effects.on_soundboard_changed(&payload)
+                                    }
                                 }
                             }
                             Message::Close(frame) => {
@@ -1431,6 +1434,8 @@ impl SessionEffects for AppEffects {
             let adopted = adopt_current_job(current.play.clone(), current.remaining_ms);
             self.present_play(&adopted);
         }
+        // Changes made while offline: the soundboard is synced again.
+        crate::soundboard::on_guild_event(app, guild_id);
     }
 
     fn on_settings(&self, payload: &SettingsPayload) {
@@ -1602,6 +1607,12 @@ impl SessionEffects for AppEffects {
         if let Err(error) = events::emit_board_changed(&self.app, &self.guild_id, payload) {
             tracing::debug!(%error, "échec d'émission du changement de board");
         }
+        // A removed item leaves the soundboards with no `soundboard.changed`.
+        crate::soundboard::on_guild_event(&self.app, &self.guild_id);
+    }
+
+    fn on_soundboard_changed(&self, _payload: &SoundboardChangedPayload) {
+        crate::soundboard::on_soundboard_changed(&self.app, &self.guild_id);
     }
 
     fn on_admin_changed(&self, payload: &AdminChangedPayload) {
@@ -1810,6 +1821,7 @@ mod tests {
         acks: StdMutex<u32>,
         media_ingestions: StdMutex<Vec<MediaIngestionPayload>>,
         board_changes: StdMutex<Vec<BoardChangedPayload>>,
+        soundboard_changes: StdMutex<Vec<SoundboardChangedPayload>>,
         device_settings: StdMutex<Vec<DeviceSettingsPayload>>,
         device_state: StdMutex<Option<DeviceSettingsStatePayload>>,
         session_changes: StdMutex<Vec<SessionMode>>,
@@ -1870,6 +1882,12 @@ mod tests {
 
         fn on_board_changed(&self, payload: &BoardChangedPayload) {
             if let Ok(mut received) = self.board_changes.lock() {
+                received.push(payload.clone());
+            }
+        }
+
+        fn on_soundboard_changed(&self, payload: &SoundboardChangedPayload) {
+            if let Ok(mut received) = self.soundboard_changes.lock() {
                 received.push(payload.clone());
             }
         }
@@ -2127,6 +2145,14 @@ mod tests {
                 ServerMessage::BoardChanged(board_changed_payload()),
             )
             .await;
+            send_server_message(
+                &mut socket,
+                "srv-soundboard",
+                ServerMessage::SoundboardChanged(SoundboardChangedPayload {
+                    guild_id: "guild-1".into(),
+                }),
+            )
+            .await;
             socket
                 .send(Message::Close(Some(CloseFrame {
                     code: CloseCode::Normal,
@@ -2165,6 +2191,16 @@ mod tests {
                 .expect("changements de board")
                 .as_slice(),
             [board_changed_payload()]
+        );
+        assert_eq!(
+            effects
+                .soundboard_changes
+                .lock()
+                .expect("changements de soundboard")
+                .as_slice(),
+            [SoundboardChangedPayload {
+                guild_id: "guild-1".into()
+            }]
         );
         drop(sender);
         server.await.expect("serveur mock");

@@ -1,8 +1,1037 @@
 //! Soundboard of the board window: sounds of the guild board played into the
-//! user's own microphone through the LiveChat microphone APO.
+//! user's own microphone through the LiveChat microphone APO, and into their
+//! headphones.
 //!
 //! - [`mic_setup`]: installs, repairs and removes the APO (through the
 //!   elevated `lc-mic-setup` helper) and plays a test sound into the
 //!   microphone.
+//! - [`sync`]: the active guild's soundboard (`GET /overlay/soundboard`).
+//! - [`cache`]: its files on this device, downloaded once, decoded ahead.
+//! - [`engine`]: the mixing thread (microphone ring, headphones,
+//!   push-to-talk).
+//!
+//! This module is the soundboard's interface for the rest of the overlay
+//! (docs/rust/soundboard-engine.md): [`dispatch`] for the hotkeys and the
+//! commands, [`bindings`] for the shortcut reconciler, [`mix_tap`] for the
+//! replay recorder, and the hooks the shell calls ([`init`], [`shutdown`],
+//! [`request_sync`], [`apply_settings`]).
 
+pub mod cache;
+pub mod devices;
+pub mod engine;
 pub mod mic_setup;
+pub mod sync;
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use lc_audio::select::{self, Selector};
+use lc_audio::tap::MixTap;
+use tauri::{AppHandle, Emitter, EventTarget, Manager, Wry};
+
+use self::cache::{Cache, CacheView, Delivery, ItemState, Lookup, CLIP_BUDGET_BYTES};
+use self::engine::{Command, Engine, EngineConfig, Playback};
+use self::sync::{Snapshot, SyncGate};
+use crate::config::SoundboardSettings;
+use crate::events::{EVENT_SOUNDBOARD_CACHE, EVENT_SOUNDBOARD_CHANGED, EVENT_SOUNDBOARD_PLAYBACK};
+use crate::state::AppState;
+use crate::windows::BOARD_LABEL;
+
+/// What a hotkey or a command asks of the soundboard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SoundboardAction {
+    Play {
+        item_id: String,
+    },
+    Stop,
+    PauseToggle,
+    Replay,
+    /// `None`: the whole soundboard.
+    Random {
+        category_id: Option<String>,
+    },
+    Next,
+    Previous,
+}
+
+/// One hotkey of the active guild's soundboard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SoundboardBinding {
+    pub accelerator: String,
+    pub action: SoundboardAction,
+    pub label: String,
+}
+
+/// Why an action did nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlayError {
+    /// The sound's file is not on this device yet.
+    NotCached,
+    /// No such sound (or category) in the active guild's soundboard.
+    UnknownItem,
+    /// The mixing thread could not start.
+    NoEngine,
+}
+
+impl PlayError {
+    /// The error string of the `soundboard_*` commands.
+    pub fn code(self) -> &'static str {
+        match self {
+            PlayError::NotCached => "not_cached",
+            PlayError::UnknownItem => "unknown_item",
+            PlayError::NoEngine => "no_engine",
+        }
+    }
+}
+
+/// One output of `soundboard_outputs_get`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct OutputView {
+    /// `None` in the settings means the default output.
+    pub id: String,
+    pub name: String,
+    pub default: bool,
+}
+
+/// `soundboard_outputs_get`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct OutputsView {
+    pub outputs: Vec<OutputView>,
+}
+
+/// The active outputs the headphones can be (blocking: COM).
+pub fn outputs() -> OutputsView {
+    #[cfg(windows)]
+    {
+        match lc_win_audio::render_devices() {
+            Ok(devices) => OutputsView {
+                outputs: devices
+                    .into_iter()
+                    .map(|device| OutputView {
+                        id: device.id,
+                        name: device.name,
+                        default: device.default,
+                    })
+                    .collect(),
+            },
+            Err(error) => {
+                tracing::warn!(%error, "liste des sorties impossible");
+                OutputsView::default()
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        OutputsView::default()
+    }
+}
+
+/// Path of the soundboard route (docs/rust/server-overlay.md §7.7).
+const SOUNDBOARD_PATH: &str = "/overlay/soundboard";
+/// Blocks of the recorder's tap (2 s of mix).
+const TAP_BLOCKS: usize = 200;
+
+/// The soundboard's state, managed by Tauri from the start (the board may
+/// call a command before `setup` runs).
+pub struct SoundboardState {
+    snapshot: Mutex<Option<Snapshot>>,
+    gate: Mutex<SyncGate>,
+    selector: Mutex<Selector>,
+    /// The last sound started: `next` and `previous` go from it.
+    current: Mutex<Option<String>>,
+    /// A `soundboard.changed` waits for the end of the sync to be relayed.
+    relay_change: AtomicBool,
+    pruned: AtomicBool,
+    cache: Arc<Cache>,
+    engine: Mutex<Option<Engine>>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl SoundboardState {
+    /// The state for the product `identifier` (its cache folder).
+    pub fn new(identifier: &str) -> SoundboardState {
+        SoundboardState::with_cache_dir(cache::cache_dir_from_env(identifier))
+    }
+
+    pub fn with_cache_dir(dir: PathBuf) -> SoundboardState {
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos() as u64);
+        SoundboardState {
+            snapshot: Mutex::new(None),
+            gate: Mutex::new(SyncGate::default()),
+            selector: Mutex::new(Selector::new(seed)),
+            current: Mutex::new(None),
+            relay_change: AtomicBool::new(false),
+            pruned: AtomicBool::new(false),
+            cache: Arc::new(Cache::new(dir, CLIP_BUDGET_BYTES)),
+            engine: Mutex::new(None),
+        }
+    }
+
+    /// The active guild's soundboard, as of the last sync.
+    pub fn snapshot(&self) -> Option<Snapshot> {
+        lock(&self.snapshot).clone()
+    }
+
+    /// Keeps a sync's soundboard; gives whether it changed and the sounds
+    /// that left it.
+    pub fn replace_snapshot(&self, newer: Option<Snapshot>) -> (bool, Vec<String>) {
+        let mut current = lock(&self.snapshot);
+        let changed = match (current.as_ref(), newer.as_ref()) {
+            (Some(old), Some(new)) => !old.same_soundboard(new),
+            (None, None) => false,
+            _ => true,
+        };
+        let removed = current
+            .as_ref()
+            .map(|old| old.removed_items(newer.as_ref()))
+            .unwrap_or_default();
+        *current = newer;
+        (changed, removed)
+    }
+
+    /// The soundboard held is not `guild_id`'s (none held, for no guild, is
+    /// up to date).
+    fn is_stale_for(&self, guild_id: Option<&str>) -> bool {
+        lock(&self.snapshot)
+            .as_ref()
+            .map(|snapshot| snapshot.guild_id.as_str())
+            != guild_id
+    }
+
+    /// A `soundboard.changed` of `guild_id`: `true` when it is the `active`
+    /// guild's, synced before the board hears of it; another guild's is
+    /// relayed at once.
+    fn note_change(&self, active: Option<&str>, guild_id: &str) -> bool {
+        let ours = is_active(active, guild_id);
+        if ours {
+            self.relay_change.store(true, Ordering::Release);
+        }
+        ours
+    }
+
+    /// Keeps a sync's soundboard (of `guild_id`) and says what follows.
+    fn apply(&self, guild_id: Option<&str>, snapshot: Option<Snapshot>) -> Applied {
+        let (changed, removed) = self.replace_snapshot(snapshot.clone());
+        self.cache.track(snapshot.as_ref());
+        let relay = self.relay_change.swap(false, Ordering::AcqRel);
+        Applied {
+            forget: (!removed.is_empty()).then_some(removed),
+            changed,
+            relay: guild_id.filter(|_| changed || relay).map(str::to_owned),
+            prune: !self.pruned.swap(true, Ordering::AcqRel),
+        }
+    }
+
+    fn send(&self, command: Command) -> Result<(), PlayError> {
+        match lock(&self.engine).as_ref() {
+            Some(engine) if engine.send(command) => Ok(()),
+            _ => Err(PlayError::NoEngine),
+        }
+    }
+
+    fn ready(&self, snapshot: &Snapshot) -> impl Fn(&str) -> bool {
+        let states = self.cache.view().items;
+        let snapshot = snapshot.clone();
+        move |item_id| {
+            snapshot.entry(item_id).is_some() && states.get(item_id) == Some(&ItemState::Ready)
+        }
+    }
+
+    /// Starts `item_id` of the active soundboard.
+    fn play(&self, snapshot: &Snapshot, item_id: &str) -> Result<(), PlayError> {
+        let entry = snapshot.entry(item_id).ok_or(PlayError::UnknownItem)?;
+        let asset_id = entry.asset_id.as_deref().ok_or(PlayError::NotCached)?;
+        if lock(&self.engine).is_none() {
+            return Err(PlayError::NoEngine);
+        }
+        let gain = entry.volume as f32 / 100.0;
+        match self.cache.lookup(item_id, asset_id, gain) {
+            Lookup::Clip(clip) => self.send(Command::Play {
+                item_id: item_id.to_owned(),
+                clip,
+                gain,
+            })?,
+            Lookup::Queued => {}
+            Lookup::NotCached => return Err(PlayError::NotCached),
+        }
+        *lock(&self.current) = Some(item_id.to_owned());
+        Ok(())
+    }
+
+    /// The next (or previous) sound on this device after the current one.
+    fn step(&self, snapshot: &Snapshot, forward: bool) -> Result<(), PlayError> {
+        let order = snapshot.play_order();
+        if order.is_empty() {
+            return Err(PlayError::UnknownItem);
+        }
+        let ready = self.ready(snapshot);
+        let mut cursor = lock(&self.current).clone();
+        for _ in 0..order.len() {
+            let candidate = if forward {
+                select::next(&order, cursor.as_deref())
+            } else {
+                select::previous(&order, cursor.as_deref())
+            };
+            let Some(candidate) = candidate else {
+                break;
+            };
+            if ready(&candidate) {
+                return self.play(snapshot, &candidate);
+            }
+            cursor = Some(candidate);
+        }
+        Err(PlayError::NotCached)
+    }
+
+    /// A random sound on this device, never twice before the others.
+    fn random(&self, snapshot: &Snapshot, category_id: Option<&str>) -> Result<(), PlayError> {
+        let candidates = snapshot.random_candidates(category_id);
+        if candidates.is_empty() {
+            return Err(PlayError::UnknownItem);
+        }
+        let ready = self.ready(snapshot);
+        let playable: Vec<String> = candidates.into_iter().filter(|id| ready(id)).collect();
+        let picked = lock(&self.selector)
+            .random(category_id, &playable)
+            .ok_or(PlayError::NotCached)?;
+        self.play(snapshot, &picked)
+    }
+
+    /// Runs an action; never waits on audio.
+    pub fn run(&self, action: &SoundboardAction) -> Result<(), PlayError> {
+        match action {
+            SoundboardAction::Stop => return self.send(Command::Stop),
+            SoundboardAction::PauseToggle => return self.send(Command::PauseToggle),
+            SoundboardAction::Replay => return self.send(Command::Replay),
+            _ => {}
+        }
+        let snapshot = self.snapshot().ok_or(PlayError::UnknownItem)?;
+        match action {
+            SoundboardAction::Play { item_id } => self.play(&snapshot, item_id),
+            SoundboardAction::Random { category_id } => {
+                self.random(&snapshot, category_id.as_deref())
+            }
+            SoundboardAction::Next => self.step(&snapshot, true),
+            SoundboardAction::Previous => self.step(&snapshot, false),
+            SoundboardAction::Stop | SoundboardAction::PauseToggle | SoundboardAction::Replay => {
+                Ok(())
+            }
+        }
+    }
+
+    /// A decoded clip goes to the engine, a broken file to the board.
+    fn deliver(&self, delivery: Delivery) -> bool {
+        match delivery {
+            Delivery::Play {
+                item_id,
+                clip,
+                gain,
+            } => {
+                if let Err(error) = self.send(Command::Play {
+                    item_id,
+                    clip,
+                    gain,
+                }) {
+                    tracing::debug!(code = error.code(), "son décodé non joué");
+                }
+                false
+            }
+            Delivery::Failed { .. } => true,
+        }
+    }
+
+    pub fn playback(&self) -> Playback {
+        let playback = lock(&self.engine).as_ref().map(Engine::playback);
+        playback.unwrap_or_else(|| Playback::idle(crate::config::SoundboardMode::Cut))
+    }
+
+    pub fn cache_view(&self) -> CacheView {
+        self.cache.view()
+    }
+
+    fn gate(&self) -> MutexGuard<'_, SyncGate> {
+        lock(&self.gate)
+    }
+}
+
+/// What follows a sync's soundboard.
+#[derive(Debug, PartialEq, Eq)]
+struct Applied {
+    /// Sounds that left it, for the engine to forget.
+    forget: Option<Vec<String>>,
+    /// It changed: the shortcuts follow.
+    changed: bool,
+    /// The guild whose change the board hears of.
+    relay: Option<String>,
+    /// The cache's first prune is due.
+    prune: bool,
+}
+
+/// What a sync of the soundboard got.
+#[derive(Debug, PartialEq)]
+enum Fetched {
+    /// The active guild's soundboard, or none for this device (no guild,
+    /// guest, rights, revoked).
+    Apply(Option<Snapshot>),
+    /// The server failed: the soundboard held stays if it is this guild's.
+    Keep,
+    /// An answer it cannot read: nothing changes.
+    Unreadable,
+}
+
+/// The answer of `GET /overlay/soundboard`.
+fn fetched(answer: Result<crate::net::api::ApiResponse, String>) -> Fetched {
+    match answer {
+        Ok(response) if response.ok => match sync::parse_snapshot(&response.body) {
+            Ok(snapshot) => Fetched::Apply(Some(snapshot)),
+            Err(error) => {
+                tracing::warn!(%error, "soundboard illisible");
+                Fetched::Unreadable
+            }
+        },
+        Ok(response) if matches!(response.status, 401 | 403 | 404) => {
+            tracing::info!(
+                status = response.status,
+                "pas de soundboard pour cet appareil"
+            );
+            Fetched::Apply(None)
+        }
+        Ok(response) => {
+            tracing::warn!(status = response.status, "synchro de la soundboard refusée");
+            Fetched::Keep
+        }
+        Err(error) => {
+            tracing::warn!(%error, "synchro de la soundboard impossible");
+            Fetched::Keep
+        }
+    }
+}
+
+/// `guild_id` is the `active` guild.
+fn is_active(active: Option<&str>, guild_id: &str) -> bool {
+    active == Some(guild_id)
+}
+
+/// Runs an action on the engine (hotkey thread or IPC); never blocks on audio.
+pub fn dispatch(app: &AppHandle<Wry>, action: SoundboardAction) {
+    if let Err(error) = run_action(app, &action) {
+        tracing::info!(
+            ?action,
+            code = error.code(),
+            "action de soundboard sans effet"
+        );
+    }
+}
+
+/// [`dispatch`] with its outcome, for the commands.
+pub fn run_action(app: &AppHandle<Wry>, action: &SoundboardAction) -> Result<(), PlayError> {
+    app.state::<SoundboardState>().run(action)
+}
+
+/// Hotkeys of the active guild's soundboard, from the last sync: one per sound
+/// with an accelerator, one per category with a random accelerator.
+pub fn bindings(app: &AppHandle<Wry>) -> Vec<SoundboardBinding> {
+    app.state::<SoundboardState>()
+        .snapshot()
+        .map(|snapshot| sync::bindings_of(&snapshot))
+        .unwrap_or_default()
+}
+
+/// The QPC frequency of the engine's stamps.
+fn qpc_frequency() -> u64 {
+    #[cfg(windows)]
+    {
+        lc_win_audio::qpc_frequency()
+    }
+    #[cfg(not(windows))]
+    {
+        engine::NullIo::QPC_FREQUENCY
+    }
+}
+
+/// A tap on the soundboard's mix for the replay recorder: 48 kHz stereo
+/// blocks stamped in QPC, read without ever blocking the mixing loop (losses
+/// counted). One reader at a time: a new tap replaces the previous one.
+/// `None` without an engine.
+pub fn mix_tap(app: &AppHandle<Wry>) -> Option<MixTap> {
+    let (writer, tap) = lc_audio::tap::mix_tap(TAP_BLOCKS, qpc_frequency());
+    app.state::<SoundboardState>()
+        .send(Command::AttachTap(writer))
+        .ok()
+        .map(|()| tap)
+}
+
+fn emit_to_board<T: serde::Serialize + Clone>(app: &AppHandle<Wry>, event: &str, payload: T) {
+    if let Err(error) = app.emit_to(EventTarget::labeled(BOARD_LABEL), event, payload) {
+        tracing::debug!(%error, event, "échec d'émission d'un événement de soundboard");
+    }
+}
+
+fn emit_cache(app: &AppHandle<Wry>, view: CacheView) {
+    emit_to_board(app, EVENT_SOUNDBOARD_CACHE, view);
+}
+
+fn emit_changed(app: &AppHandle<Wry>, guild_id: &str) {
+    emit_to_board(
+        app,
+        EVENT_SOUNDBOARD_CHANGED,
+        serde_json::json!({ "guildId": guild_id }),
+    );
+}
+
+/// Starts the mixing and decoding threads, then the first sync (`setup`).
+pub fn init(app: &AppHandle<Wry>) {
+    let state = app.state::<SoundboardState>();
+    let settings = app.state::<AppState>().config_snapshot().soundboard;
+    let config = EngineConfig::from_settings(&settings);
+    let publisher = app.clone();
+    let publish = move |playback: Playback| {
+        emit_to_board(&publisher, EVENT_SOUNDBOARD_PLAYBACK, playback);
+    };
+    #[cfg(windows)]
+    let started = Engine::start(engine::WinIo::new, config, publish);
+    #[cfg(not(windows))]
+    let started = Engine::start(engine::NullIo::new, config, publish);
+    match started {
+        Ok(engine) => *lock(&state.engine) = Some(engine),
+        Err(error) => tracing::warn!(%error, "moteur de la soundboard indisponible"),
+    }
+    let decoder = app.clone();
+    let cache = Arc::clone(&state.cache);
+    let spawned = std::thread::Builder::new()
+        .name("soundboard-decode".into())
+        .spawn(move || {
+            while let Some(job) = cache.wait_job() {
+                if let Some(delivery) = cache.process(job) {
+                    let state = decoder.state::<SoundboardState>();
+                    if state.deliver(delivery) {
+                        emit_cache(&decoder, state.cache_view());
+                    }
+                }
+            }
+        });
+    if let Err(error) = spawned {
+        tracing::warn!(%error, "fil de décodage de la soundboard impossible");
+    }
+    request_sync(app);
+}
+
+/// Stops the engine (voice back, key released) and the decoding thread
+/// (`RunEvent::Exit`).
+pub fn shutdown(app: &AppHandle<Wry>) {
+    let state = app.state::<SoundboardState>();
+    state.cache.stop();
+    let engine = lock(&state.engine).take();
+    if let Some(mut engine) = engine {
+        engine.shutdown();
+    }
+}
+
+/// New soundboard settings of this device (`settings_set`).
+pub fn apply_settings(app: &AppHandle<Wry>, settings: &SoundboardSettings) {
+    let state = app.state::<SoundboardState>();
+    if let Err(error) = state.send(Command::Configure(EngineConfig::from_settings(settings))) {
+        tracing::debug!(code = error.code(), "réglages de soundboard non appliqués");
+    }
+}
+
+/// The guilds changed: a new active guild gets its soundboard.
+pub fn on_guilds_changed(app: &AppHandle<Wry>) {
+    let active = app.state::<AppState>().active_guild();
+    if app
+        .state::<SoundboardState>()
+        .is_stale_for(active.as_deref())
+    {
+        request_sync(app);
+    }
+}
+
+/// The server says `guild_id`'s soundboard changed: the active one is synced
+/// before the board hears of it, another is relayed at once.
+pub fn on_soundboard_changed(app: &AppHandle<Wry>, guild_id: &str) {
+    let active = app.state::<AppState>().active_guild();
+    if app
+        .state::<SoundboardState>()
+        .note_change(active.as_deref(), guild_id)
+    {
+        request_sync(app);
+    } else {
+        emit_changed(app, guild_id);
+    }
+}
+
+/// A board change or a reconnection of `guild_id`: its soundboard may have
+/// changed with it.
+pub fn on_guild_event(app: &AppHandle<Wry>, guild_id: &str) {
+    if is_active(app.state::<AppState>().active_guild().as_deref(), guild_id) {
+        request_sync(app);
+    }
+}
+
+/// Syncs the active guild's soundboard, at most one sync at a time.
+pub fn request_sync(app: &AppHandle<Wry>) {
+    if !app.state::<SoundboardState>().gate().request() {
+        return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            sync_once(&app).await;
+            if !app.state::<SoundboardState>().gate().finish() {
+                break;
+            }
+        }
+    });
+}
+
+async fn sync_once(app: &AppHandle<Wry>) {
+    let config = app.state::<AppState>().config_snapshot();
+    let guild_id = config.guild_id.clone();
+    let membership = guild_id
+        .as_deref()
+        .and_then(|guild_id| config.membership(guild_id))
+        .cloned();
+    let fetched = match membership {
+        None => Fetched::Apply(None),
+        Some(membership) => {
+            fetched(crate::net::api::request(&membership, "GET", SOUNDBOARD_PATH, None).await)
+        }
+    };
+    match fetched {
+        Fetched::Apply(snapshot) => apply_snapshot(app, guild_id.as_deref(), snapshot),
+        Fetched::Keep => keep_if_same_guild(app, guild_id.as_deref()),
+        Fetched::Unreadable => {}
+    }
+}
+
+/// A failed sync keeps the soundboard of the same guild; another guild's
+/// soundboard does not stay active.
+fn keep_if_same_guild(app: &AppHandle<Wry>, guild_id: Option<&str>) {
+    if app.state::<SoundboardState>().is_stale_for(guild_id) {
+        apply_snapshot(app, guild_id, None);
+    }
+}
+
+fn apply_snapshot(app: &AppHandle<Wry>, guild_id: Option<&str>, snapshot: Option<Snapshot>) {
+    let state = app.state::<SoundboardState>();
+    let applied = state.apply(guild_id, snapshot);
+    emit_cache(app, state.cache_view());
+    start_downloads(app);
+    if let Some(removed) = applied.forget {
+        if let Err(error) = state.send(Command::Forget(removed)) {
+            tracing::debug!(
+                code = error.code(),
+                "sons retirés non oubliés par le moteur"
+            );
+        }
+    }
+    if applied.changed {
+        crate::shortcuts::reapply_for_session(app);
+    }
+    if let Some(guild_id) = applied.relay {
+        emit_changed(app, &guild_id);
+    }
+    if applied.prune {
+        let cache = Arc::clone(&state.cache);
+        drop(tauri::async_runtime::spawn_blocking(move || cache.prune()));
+    }
+}
+
+/// Downloads the missing files, one at a time, in the member's order.
+fn start_downloads(app: &AppHandle<Wry>) {
+    let state = app.state::<SoundboardState>();
+    if !state.cache.claim_downloader() {
+        return;
+    }
+    let app = app.clone();
+    let cache = Arc::clone(&state.cache);
+    tauri::async_runtime::spawn(async move {
+        while let Some((asset_id, url)) = cache.next_download() {
+            let result = cache.download(&asset_id, &url).await;
+            if let Err(error) = result {
+                tracing::info!(asset_id, code = %error.code(), "son de la soundboard non téléchargé");
+            }
+            cache.finish_download(&asset_id, result);
+            emit_cache(&app, cache.view());
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use serde_json::json;
+
+    use super::*;
+
+    fn snapshot(entries: serde_json::Value) -> Snapshot {
+        sync::parse_snapshot(&json!({
+            "guildId": "1",
+            "categories": [{ "id": "cat", "name": "Cat" }],
+            "entries": entries
+        }))
+        .unwrap()
+    }
+
+    fn entry(item: &str, category: Option<&str>, asset: &str) -> serde_json::Value {
+        json!({ "itemId": item, "categoryId": category, "volume": 50, "item": {
+            "title": item, "assetId": asset, "mediaUrl": format!("https://x/{asset}")
+        } })
+    }
+
+    fn fixture() -> Vec<u8> {
+        std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../crates/lc-audio/tests/fixtures/tone-440-mono-44k1.mp3"),
+        )
+        .unwrap()
+    }
+
+    /// A state with a silent engine, `cached` assets on disk and the
+    /// decoder run by hand.
+    fn state(dir: &tempfile::TempDir, cached: &[&str]) -> SoundboardState {
+        for asset in cached {
+            std::fs::write(dir.path().join(format!("{asset}.media")), fixture()).unwrap();
+        }
+        let state = SoundboardState::with_cache_dir(dir.path().to_path_buf());
+        let engine = Engine::start(
+            engine::NullIo::new,
+            EngineConfig::from_settings(&SoundboardSettings::default()),
+            |_playback| {},
+        )
+        .unwrap();
+        *lock(&state.engine) = Some(engine);
+        state
+    }
+
+    /// Runs the decoder's queued jobs, handing what they give to the engine.
+    fn decode_all(state: &SoundboardState) {
+        loop {
+            let jobs = state.cache.take_jobs();
+            if jobs.is_empty() {
+                break;
+            }
+            for job in jobs {
+                if let Some(delivery) = state.cache.process(job) {
+                    state.deliver(delivery);
+                }
+            }
+        }
+    }
+
+    fn playing(state: &SoundboardState) -> Vec<String> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let ids: Vec<String> = state
+                .playback()
+                .playing
+                .into_iter()
+                .map(|voice| voice.item_id)
+                .collect();
+            if !ids.is_empty() || Instant::now() > deadline {
+                return ids;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_sound_on_disk_plays_and_one_missing_says_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(&dir, &["a"]);
+        let play = |item: &str| SoundboardAction::Play {
+            item_id: item.into(),
+        };
+        assert_eq!(
+            state.run(&play("x")),
+            Err(PlayError::UnknownItem),
+            "no sync yet"
+        );
+        let synced = snapshot(json!([entry("ia", None, "a"), entry("ib", None, "b")]));
+        state.replace_snapshot(Some(synced.clone()));
+        state.cache.track(Some(&synced));
+        assert_eq!(state.run(&play("ib")), Err(PlayError::NotCached));
+        assert_eq!(state.run(&play("nope")), Err(PlayError::UnknownItem));
+        assert_eq!(state.run(&play("ia")), Ok(()));
+        decode_all(&state);
+        assert_eq!(playing(&state), ["ia"]);
+        assert_eq!(state.run(&SoundboardAction::Stop), Ok(()));
+        // Without an engine nothing plays.
+        let engine = lock(&state.engine).take();
+        if let Some(mut engine) = engine {
+            engine.shutdown();
+        }
+        assert_eq!(state.run(&play("ia")), Err(PlayError::NoEngine));
+        for action in [
+            SoundboardAction::Stop,
+            SoundboardAction::PauseToggle,
+            SoundboardAction::Replay,
+        ] {
+            assert_eq!(state.run(&action), Err(PlayError::NoEngine), "{action:?}");
+        }
+    }
+
+    #[test]
+    fn a_sound_plays_at_its_volume() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(&dir, &["a"]);
+        // `entry` gives it a volume of 50: half its level.
+        let synced = snapshot(json!([entry("ia", None, "a")]));
+        state.replace_snapshot(Some(synced.clone()));
+        state.cache.track(Some(&synced));
+        let play = SoundboardAction::Play {
+            item_id: "ia".into(),
+        };
+        assert_eq!(state.run(&play), Ok(()));
+        let gains: Vec<Option<f32>> = state
+            .cache
+            .take_jobs()
+            .into_iter()
+            .filter_map(|job| state.cache.process(job))
+            .map(|delivery| match delivery {
+                Delivery::Play { gain, .. } => Some(gain),
+                Delivery::Failed { .. } => None,
+            })
+            .collect();
+        assert_eq!(gains, [Some(0.5)]);
+    }
+
+    #[test]
+    fn a_sync_keeps_its_soundboard_and_says_what_follows() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = SoundboardState::with_cache_dir(dir.path().to_path_buf());
+        let first = snapshot(json!([entry("ia", None, "a"), entry("ib", None, "b")]));
+        // The first sync: the board and the shortcuts follow, the cache
+        // tracks its files and is pruned once.
+        assert_eq!(
+            state.apply(Some("1"), Some(first.clone())),
+            Applied {
+                forget: None,
+                changed: true,
+                relay: Some("1".into()),
+                prune: true,
+            }
+        );
+        assert_eq!(state.snapshot(), Some(first.clone()));
+        assert_eq!(state.cache_view().items.len(), 2);
+        // The same soundboard again: nothing follows.
+        assert_eq!(
+            state.apply(Some("1"), Some(first)),
+            Applied {
+                forget: None,
+                changed: false,
+                relay: None,
+                prune: false,
+            }
+        );
+        // A sound left: the engine forgets it.
+        let second = snapshot(json!([entry("ib", None, "b")]));
+        assert_eq!(
+            state.apply(Some("1"), Some(second)),
+            Applied {
+                forget: Some(vec!["ia".into()]),
+                changed: true,
+                relay: Some("1".into()),
+                prune: false,
+            }
+        );
+        // Without a guild the board hears of nothing.
+        assert_eq!(state.apply(None, None).relay, None);
+    }
+
+    #[test]
+    fn a_change_of_the_active_guild_reaches_the_board_after_its_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = SoundboardState::with_cache_dir(dir.path().to_path_buf());
+        let synced = snapshot(json!([entry("ia", None, "a")]));
+        state.apply(Some("1"), Some(synced.clone()));
+        // Another guild's change goes to the board at once.
+        assert!(!state.note_change(Some("1"), "2"));
+        assert!(!state.note_change(None, "1"));
+        assert_eq!(state.apply(Some("1"), Some(synced.clone())).relay, None);
+        // The active guild's waits for its sync, even an unchanged one.
+        assert!(state.note_change(Some("1"), "1"));
+        assert_eq!(
+            state.apply(Some("1"), Some(synced.clone())).relay,
+            Some("1".into())
+        );
+        assert_eq!(state.apply(Some("1"), Some(synced)).relay, None, "once");
+    }
+
+    #[test]
+    fn another_guilds_soundboard_is_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = SoundboardState::with_cache_dir(dir.path().to_path_buf());
+        assert!(!state.is_stale_for(None), "none held, no guild");
+        assert!(state.is_stale_for(Some("1")));
+        state.replace_snapshot(Some(snapshot(json!([]))));
+        assert!(!state.is_stale_for(Some("1")));
+        assert!(state.is_stale_for(Some("2")));
+        assert!(state.is_stale_for(None));
+        assert!(is_active(Some("1"), "1"));
+        assert!(!is_active(Some("2"), "1"));
+        assert!(!is_active(None, "1"));
+    }
+
+    #[test]
+    fn every_answer_of_the_server_has_its_outcome() {
+        let answer = |ok: bool, status: u16, body: serde_json::Value| {
+            Ok(crate::net::api::ApiResponse { ok, status, body })
+        };
+        let body = json!({
+            "guildId": "1",
+            "categories": [{ "id": "cat", "name": "Cat" }],
+            "entries": []
+        });
+        assert_eq!(
+            fetched(answer(true, 200, body.clone())),
+            Fetched::Apply(Some(snapshot(json!([]))))
+        );
+        assert_eq!(
+            fetched(answer(true, 200, json!("garbage"))),
+            Fetched::Unreadable
+        );
+        for status in [401, 403, 404] {
+            assert_eq!(
+                fetched(answer(false, status, json!(null))),
+                Fetched::Apply(None),
+                "{status}"
+            );
+        }
+        // A server that fails keeps the soundboard, even with a body.
+        for status in [400, 429, 500, 503] {
+            assert_eq!(fetched(answer(false, status, body.clone())), Fetched::Keep);
+        }
+        assert_eq!(fetched(Err("unreachable".into())), Fetched::Keep);
+    }
+
+    #[test]
+    fn the_taps_stamps_tick_with_the_engines_clock() {
+        use self::engine::Io;
+        #[cfg(windows)]
+        let io = engine::WinIo::new();
+        #[cfg(not(windows))]
+        let io = engine::NullIo::new();
+        assert_eq!(qpc_frequency(), io.qpc_frequency());
+    }
+
+    #[test]
+    fn next_previous_and_random_skip_what_is_not_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(&dir, &["a", "c"]);
+        // Play order: the category's (ib, ic), then the loose one (ia).
+        let synced = snapshot(json!([
+            entry("ia", None, "a"),
+            entry("ib", Some("cat"), "b"),
+            entry("ic", Some("cat"), "c"),
+        ]));
+        state.replace_snapshot(Some(synced.clone()));
+        state.cache.track(Some(&synced));
+        let current = |state: &SoundboardState| lock(&state.current).clone();
+        assert_eq!(state.run(&SoundboardAction::Next), Ok(()));
+        assert_eq!(current(&state).as_deref(), Some("ic"), "ib is not on disk");
+        assert_eq!(state.run(&SoundboardAction::Next), Ok(()));
+        assert_eq!(current(&state).as_deref(), Some("ia"));
+        assert_eq!(state.run(&SoundboardAction::Next), Ok(()));
+        assert_eq!(current(&state).as_deref(), Some("ic"), "it wraps around");
+        assert_eq!(state.run(&SoundboardAction::Previous), Ok(()));
+        assert_eq!(current(&state).as_deref(), Some("ia"));
+        // Random in the category: only ic is on disk.
+        for _ in 0..3 {
+            assert_eq!(
+                state.run(&SoundboardAction::Random {
+                    category_id: Some("cat".into())
+                }),
+                Ok(())
+            );
+            assert_eq!(current(&state).as_deref(), Some("ic"));
+        }
+        assert_eq!(
+            state.run(&SoundboardAction::Random {
+                category_id: Some("other".into())
+            }),
+            Err(PlayError::UnknownItem)
+        );
+        // Over the whole soundboard, never the same twice before the other.
+        let mut drawn = Vec::new();
+        for _ in 0..4 {
+            assert_eq!(
+                state.run(&SoundboardAction::Random { category_id: None }),
+                Ok(())
+            );
+            drawn.push(current(&state).unwrap());
+        }
+        for pair in drawn.chunks(2) {
+            let mut pair = pair.to_vec();
+            pair.sort();
+            assert_eq!(pair, ["ia", "ic"], "{drawn:?}");
+        }
+        // Nothing on disk: next says why.
+        let empty = snapshot(json!([entry("ib", None, "b")]));
+        state.replace_snapshot(Some(empty.clone()));
+        state.cache.track(Some(&empty));
+        assert_eq!(
+            state.run(&SoundboardAction::Next),
+            Err(PlayError::NotCached)
+        );
+        assert_eq!(
+            state.run(&SoundboardAction::Random { category_id: None }),
+            Err(PlayError::NotCached)
+        );
+        state.replace_snapshot(Some(snapshot(json!([]))));
+        assert_eq!(
+            state.run(&SoundboardAction::Next),
+            Err(PlayError::UnknownItem)
+        );
+    }
+
+    #[test]
+    fn a_sync_says_what_changed_and_what_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = SoundboardState::with_cache_dir(dir.path().to_path_buf());
+        let first = snapshot(json!([entry("ia", None, "a"), entry("ib", None, "b")]));
+        assert_eq!(state.replace_snapshot(None), (false, Vec::new()));
+        assert_eq!(
+            state.replace_snapshot(Some(first.clone())),
+            (true, Vec::new())
+        );
+        assert_eq!(state.replace_snapshot(Some(first)), (false, Vec::new()));
+        let second = snapshot(json!([entry("ib", None, "b")]));
+        assert_eq!(
+            state.replace_snapshot(Some(second)),
+            (true, vec!["ia".to_string()])
+        );
+        assert_eq!(state.replace_snapshot(None), (true, vec!["ib".to_string()]));
+        assert_eq!(state.snapshot(), None);
+    }
+
+    #[test]
+    fn errors_have_the_contract_codes() {
+        assert_eq!(PlayError::NotCached.code(), "not_cached");
+        assert_eq!(PlayError::UnknownItem.code(), "unknown_item");
+        assert_eq!(PlayError::NoEngine.code(), "no_engine");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_outputs_are_those_windows_lists() {
+        let listed: Vec<_> = lc_win_audio::render_devices()
+            .unwrap()
+            .into_iter()
+            .map(|device| (device.id, device.name, device.default))
+            .collect();
+        let shown: Vec<_> = super::outputs()
+            .outputs
+            .into_iter()
+            .map(|output| (output.id, output.name, output.default))
+            .collect();
+        assert_eq!(shown, listed);
+    }
+}

@@ -1,0 +1,604 @@
+//! The engine's core: one [`Core::tick`] per wake-up of the overlay's
+//! mixing thread (every few milliseconds, MMCSS priority), with the OS parts
+//! left to the caller: the ring's [`View`] (the APO's shared section), the
+//! headphones as a [`MonitorSink`] (WASAPI), the clocks, the push-to-talk
+//! key (`SendInput`).
+//!
+//! Who sets the pace, in order:
+//!
+//! 1. the microphone, when an application reads it through the APO: the
+//!    [`FillController`] tops the ring up with what the APO consumed, the
+//!    mix rendered for it also feeds the monitor buffer, and the
+//!    [`DriftController`] keeps that buffer level against the headphones'
+//!    clock;
+//! 2. else the headphones: the mix is rendered as the device asks for it;
+//! 3. else the wall clock, so sounds still move on and end.
+//!
+//! Every mixed block also goes to the recorder's tap, when one is attached,
+//! stamped with the time it was mixed: the frames of one tick are spread
+//! over the time before it, and stamps run on frame by frame as long as
+//! they stay within [`TAP_REANCHOR_MS`] of that clock. When the engine has
+//! nothing left to do, the block being filled ends with silence and goes
+//! out, so no block holds the end of one sound and the start of the next.
+
+use std::collections::VecDeque;
+
+use lc_mic_ring::{produce, set_gain, set_voice_muted, View};
+
+use crate::drift::DriftController;
+use crate::fill::{FillController, FillReport};
+use crate::mixer::{Mixer, Mode, MAX_GAIN};
+use crate::ptt::{PttAction, PttMachine};
+use crate::stream::{MicResampler, MonitorResampler};
+use crate::tap::{frames_to_qpc, TapWriter};
+use crate::{CHANNELS, RATE};
+
+/// Frames rendered at a time (5 ms).
+pub const RENDER_FRAMES: usize = 240;
+/// Level the monitor buffer is kept at while the microphone sets the pace.
+pub const MONITOR_LEAD_MS: u32 = 30;
+/// Most of the mix the monitor buffer holds (an absent or stalled device).
+pub const MONITOR_MAX_MS: u32 = 500;
+/// Longest wall-clock step rendered at once (after a sleep or a stall).
+pub const MAX_CLOCK_STEP_MS: u64 = 100;
+/// The ring keeps being fed (silence) this long after the last sound, so
+/// the end of the sound leaves the microphone resampler.
+pub const MIC_LINGER_MS: u64 = 40;
+/// Largest gap between the tap's running stamps and the clock before they
+/// start again from the clock.
+pub const TAP_REANCHOR_MS: u64 = 20;
+/// Renders in a row that give the microphone resampler nothing before a
+/// sample counts as silence (never with a working resampler).
+const MAX_EMPTY_RENDERS: usize = 8;
+
+/// The headphones.
+pub trait MonitorSink {
+    /// `(rate, channels)` of the device.
+    fn format(&self) -> (u32, usize);
+    /// Frames the device takes now.
+    fn writable(&mut self) -> usize;
+    /// Writes interleaved frames (`frames × channels` samples).
+    fn write(&mut self, interleaved: &[f32]);
+}
+
+/// The engine's settings.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Settings {
+    pub mode: Mode,
+    /// Gain of the sounds in the microphone (`0..=2`, applied by the APO).
+    pub mic_gain: f32,
+    /// Gain of the sounds in the headphones (`0..=2`).
+    pub monitor_gain: f32,
+    /// Mutes the voice while a sound is audible.
+    pub mute_voice: bool,
+    /// Holds the push-to-talk key while a sound is audible.
+    pub ptt: bool,
+    /// How long the key stays down after the last sound.
+    pub ptt_release_ms: u64,
+}
+
+impl Default for Settings {
+    fn default() -> Settings {
+        Settings {
+            mode: Mode::Cut,
+            mic_gain: 1.0,
+            monitor_gain: 1.0,
+            mute_voice: false,
+            ptt: false,
+            ptt_release_ms: 300,
+        }
+    }
+}
+
+/// What the caller hands to one tick.
+pub struct Tick<'a> {
+    /// Milliseconds on the ring's clock (`GetTickCount64`, the APO's).
+    pub now_ms: u64,
+    /// QPC time, for the tap's stamps.
+    pub now_qpc: u64,
+    /// The APO's section, when it is open.
+    pub ring: Option<View<'a>>,
+    /// The headphones, when a device is open.
+    pub monitor: Option<&'a mut dyn MonitorSink>,
+    /// The push-to-talk key reads down.
+    pub ptt_key_down: bool,
+}
+
+/// What one tick did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TickReport {
+    /// Press or release the push-to-talk key.
+    pub ptt: Option<PttAction>,
+    /// The ring's tick, when the section is open.
+    pub mic: Option<FillReport>,
+    /// Device frames written to the headphones.
+    pub monitor_frames: usize,
+    /// The headphones wanted sound the monitor buffer did not have.
+    pub monitor_underrun: bool,
+}
+
+/// The headphones' side.
+struct Monitor {
+    resampler: MonitorResampler,
+    /// The mix at 48 kHz stereo, at the monitor gain, waiting for the device.
+    fifo: VecDeque<f32>,
+    drift: DriftController,
+    /// The microphone sets the pace and the buffer was brought to its level.
+    primed: bool,
+}
+
+impl Monitor {
+    fn new(resampler: MonitorResampler) -> Monitor {
+        Monitor {
+            resampler,
+            fifo: VecDeque::new(),
+            drift: DriftController::new(f64::from(MONITOR_LEAD_MS * RATE / 1000)),
+            primed: false,
+        }
+    }
+
+    fn fifo_frames(&self) -> usize {
+        self.fifo.len() / CHANNELS
+    }
+
+    /// Frames of the mix (at 48 kHz) not written to the device yet: the
+    /// buffer, and what the resampler converted and still holds.
+    fn level(&self) -> f64 {
+        let (rate, _) = self.resampler.format();
+        self.fifo_frames() as f64
+            + self.resampler.buffered() as f64 * f64::from(RATE) / f64::from(rate)
+    }
+
+    /// Pads the buffer with silence up to a full conversion step (the end of
+    /// a sound).
+    fn pad_to_step(&mut self) {
+        let needed = self.resampler.input_needed();
+        let missing = needed.saturating_sub(self.fifo_frames());
+        self.fifo
+            .extend(std::iter::repeat_n(0.0, missing * CHANNELS));
+    }
+}
+
+/// The recorder's tap and its running stamps.
+struct Tap {
+    writer: TapWriter,
+    /// Stamp of the first frame since the last anchoring, and the frames
+    /// written since.
+    anchor: Option<(u64, usize)>,
+}
+
+/// The engine, without its OS parts.
+pub struct Core {
+    settings: Settings,
+    mixer: Mixer,
+    ptt: PttMachine,
+    fill: FillController,
+    mic: Option<MicResampler>,
+    monitor: Option<Monitor>,
+    tap: Option<Tap>,
+    qpc_frequency: u64,
+    last_ms: Option<u64>,
+    /// The ring is fed until then (see [`MIC_LINGER_MS`]).
+    linger_until: u64,
+    /// One rendered block.
+    block: Vec<f32>,
+    /// Everything mixed during the current tick.
+    mixed: Vec<f32>,
+    /// The device's frames of the current tick.
+    device: Vec<f32>,
+}
+
+/// A gain bounded to `0..=MAX_GAIN` (not finite: 0).
+fn bounded(gain: f32) -> f32 {
+    if gain.is_finite() {
+        gain.clamp(0.0, MAX_GAIN)
+    } else {
+        0.0
+    }
+}
+
+/// Renders the next `block.len() / 2` frames and keeps a copy for the tap.
+fn render_block(mixer: &mut Mixer, block: &mut [f32], mixed: &mut Vec<f32>) {
+    mixer.render(block);
+    mixed.extend_from_slice(block);
+}
+
+impl Core {
+    /// `qpc_frequency`: QPC ticks per second (the tap's stamps).
+    pub fn new(settings: Settings, qpc_frequency: u64) -> Core {
+        Core {
+            mixer: Mixer::new(settings.mode),
+            ptt: PttMachine::new(settings.ptt_release_ms),
+            settings,
+            fill: FillController::new(),
+            mic: None,
+            monitor: None,
+            tap: None,
+            qpc_frequency,
+            last_ms: None,
+            linger_until: 0,
+            block: vec![0.0; RENDER_FRAMES * CHANNELS],
+            mixed: Vec::new(),
+            device: Vec::new(),
+        }
+    }
+
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    pub fn set_settings(&mut self, settings: Settings) {
+        self.mixer.set_mode(settings.mode);
+        self.ptt.set_release_delay(settings.ptt_release_ms);
+        self.settings = settings;
+    }
+
+    pub fn mixer(&mut self) -> &mut Mixer {
+        &mut self.mixer
+    }
+
+    pub fn mixer_ref(&self) -> &Mixer {
+        &self.mixer
+    }
+
+    /// The headphones' drift correction (input consumed per output frame ×
+    /// `1 + c`): about how far the microphone's clock runs from theirs once
+    /// it settled; `None` without headphones.
+    pub fn monitor_correction(&self) -> Option<f64> {
+        self.monitor
+            .as_ref()
+            .map(|monitor| monitor.drift.correction())
+    }
+
+    /// The recorder's tap gets every block mixed from now on (replacing an
+    /// older one).
+    pub fn attach_tap(&mut self, writer: TapWriter) {
+        self.tap = Some(Tap {
+            writer,
+            anchor: None,
+        });
+    }
+
+    /// One wake-up of the mixing thread.
+    pub fn tick(&mut self, tick: Tick<'_>) -> TickReport {
+        let Tick {
+            now_ms,
+            now_qpc,
+            ring,
+            monitor,
+            ptt_key_down,
+        } = tick;
+        let mut report = TickReport::default();
+        self.mixed.clear();
+        let elapsed_ms = self.last_ms.map(|last| now_ms.saturating_sub(last));
+        self.last_ms = Some(now_ms);
+
+        let mut mic_paced = false;
+        if let Some(view) = ring.as_ref() {
+            set_gain(view, bounded(self.settings.mic_gain));
+            let fill = self.tick_ring(view, now_ms);
+            mic_paced = fill.rate.is_some();
+            report.mic = Some(fill);
+        }
+        let monitored = match monitor {
+            Some(sink) => self.tick_monitor(sink, mic_paced, elapsed_ms),
+            None => None,
+        };
+        match monitored {
+            Some((frames, underrun)) => {
+                report.monitor_frames = frames;
+                report.monitor_underrun = underrun;
+            }
+            None => {
+                self.monitor = None;
+                if !mic_paced {
+                    self.tick_wall_clock(elapsed_ms);
+                }
+            }
+        }
+
+        // Audible in the microphone until its end left the resampler.
+        let audible = self.mixer.is_active() || now_ms < self.linger_until;
+        if let Some(view) = ring.as_ref() {
+            set_voice_muted(view, self.settings.mute_voice && audible);
+        }
+        report.ptt = self
+            .ptt
+            .update(now_ms, audible, self.settings.ptt, ptt_key_down);
+        self.write_tap(now_qpc);
+        if !self.is_busy(now_ms) {
+            // The mixing thread may sleep now: the end of the sound goes out.
+            self.end_tap_block();
+        }
+        report
+    }
+
+    /// The microphone: tops the ring up with the mix, resampled to its rate.
+    fn tick_ring(&mut self, view: &View<'_>, now_ms: u64) -> FillReport {
+        if self.fill.rate().is_none() {
+            // Learn the ring's rate first, so the samples are made for it.
+            self.fill.tick(view, now_ms, false, || 0.0);
+        }
+        match self.fill.rate() {
+            Some(rate) if self.mic.as_ref().map(MicResampler::rate) != Some(rate) => {
+                self.mic = MicResampler::new(rate).ok();
+            }
+            Some(_) => {}
+            None => self.mic = None,
+        }
+        let playing = self.mic.is_some() && (self.mixer.is_active() || now_ms < self.linger_until);
+        let Core {
+            mixer,
+            mic,
+            block,
+            mixed,
+            fill,
+            ..
+        } = self;
+        let report = fill.tick(view, now_ms, playing, || {
+            let Some(mic) = mic.as_mut() else {
+                return 0.0;
+            };
+            for _ in 0..MAX_EMPTY_RENDERS {
+                if let Some(sample) = mic.pop() {
+                    return sample;
+                }
+                render_block(mixer, block, mixed);
+                mic.push(block);
+            }
+            mic.pop().unwrap_or(0.0)
+        });
+        if let Some(mic) = self.mic.as_mut() {
+            if !playing {
+                mic.clear();
+            }
+            if report.rate.is_some_and(|rate| rate != mic.rate()) {
+                // The ring changed rate during the tick: start again at the
+                // new one on the next.
+                self.mic = None;
+            }
+        }
+        if self.mixer.is_active() {
+            self.linger_until = now_ms + MIC_LINGER_MS;
+        }
+        report
+    }
+
+    /// The headphones: `None` when the device's format cannot be served.
+    fn tick_monitor(
+        &mut self,
+        sink: &mut dyn MonitorSink,
+        mic_paced: bool,
+        elapsed_ms: Option<u64>,
+    ) -> Option<(usize, bool)> {
+        let format = sink.format();
+        if self
+            .monitor
+            .as_ref()
+            .map(|monitor| monitor.resampler.format())
+            != Some(format)
+        {
+            self.monitor = MonitorResampler::new(format.0, format.1)
+                .ok()
+                .map(Monitor::new);
+        }
+        let Core {
+            monitor,
+            mixer,
+            block,
+            mixed,
+            device,
+            settings,
+            ..
+        } = self;
+        let monitor = monitor.as_mut()?;
+        let (rate, channels) = format;
+        let gain = bounded(settings.monitor_gain);
+        let want = sink.writable();
+        device.clear();
+        device.resize(want * channels, 0.0);
+        let mut underrun = false;
+        if mic_paced {
+            // The mix made for the microphone, at the microphone's pace.
+            monitor.fifo.extend(mixed.iter().map(|&x| x * gain));
+            if !monitor.primed && !mixed.is_empty() {
+                // Bring the buffer to its level once the device took what
+                // it asks for now: the sound starts a little later in the
+                // headphones, then never waits. Only when the microphone
+                // sends more: what an underrun left (less than a step) waits
+                // for it, or every tick would add silence before it.
+                let target = (MONITOR_LEAD_MS * RATE / 1000) as usize;
+                let asked = want * RATE as usize / rate as usize;
+                let pad = (target + asked).saturating_sub(monitor.fifo_frames());
+                for _ in 0..pad * CHANNELS {
+                    monitor.fifo.push_front(0.0);
+                }
+                monitor.primed = true;
+                monitor.drift.reset();
+            }
+            if monitor.primed {
+                let written = monitor.resampler.fill(&mut monitor.fifo, device);
+                if written < want {
+                    if mixer.is_active() {
+                        underrun = true;
+                    } else {
+                        // The end of the sound went out in whole steps: what
+                        // is left, less than a step, is the silence fed to
+                        // the microphone after it (MIC_LINGER_MS), and the
+                        // device's frames past `written` are silent already.
+                        monitor.fifo.clear();
+                    }
+                    monitor.primed = false;
+                    monitor.drift.reset();
+                }
+            }
+            if monitor.primed {
+                if let Some(elapsed) = elapsed_ms {
+                    let correction = monitor
+                        .drift
+                        .update(monitor.level(), elapsed as f64 / 1000.0);
+                    monitor.resampler.set_correction(correction);
+                }
+            }
+        } else {
+            // The headphones set the pace: nothing to correct, and the
+            // buffer is brought to its level again when the microphone
+            // takes over.
+            monitor.primed = false;
+            monitor.drift.reset();
+            monitor.resampler.set_correction(0.0);
+            // Mix what they ask for. Each turn writes, mixes one more block,
+            // flushes the end of the sound or stops, so the loop ends with
+            // the sound at the latest.
+            let mut written = 0;
+            loop {
+                written += monitor
+                    .resampler
+                    .fill(&mut monitor.fifo, &mut device[written * channels..]);
+                if written >= want {
+                    break;
+                }
+                if mixer.is_active() {
+                    render_block(mixer, block, mixed);
+                    monitor.fifo.extend(block.iter().map(|&x| x * gain));
+                } else if !monitor.fifo.is_empty() {
+                    // The end of the sound: flush it.
+                    monitor.pad_to_step();
+                    let rest = &mut device[written * channels..];
+                    written += monitor.resampler.fill(&mut monitor.fifo, rest);
+                    monitor.fifo.clear();
+                } else {
+                    break;
+                }
+            }
+        }
+        let max = (MONITOR_MAX_MS * RATE / 1000) as usize * CHANNELS;
+        if monitor.fifo.len() > max {
+            let extra = monitor.fifo.len() - max;
+            monitor.fifo.drain(..extra);
+        }
+        sink.write(device);
+        Some((want, underrun))
+    }
+
+    /// No output: the sounds move on with the clock.
+    fn tick_wall_clock(&mut self, elapsed_ms: Option<u64>) {
+        let Some(elapsed) = elapsed_ms else {
+            return;
+        };
+        let mut frames = (elapsed.min(MAX_CLOCK_STEP_MS) * u64::from(RATE) / 1000) as usize;
+        while frames > 0 && self.mixer.is_active() {
+            let n = frames.min(RENDER_FRAMES);
+            render_block(
+                &mut self.mixer,
+                &mut self.block[..n * CHANNELS],
+                &mut self.mixed,
+            );
+            frames -= n;
+        }
+    }
+
+    /// Hands what this tick mixed to the tap.
+    fn write_tap(&mut self, now_qpc: u64) {
+        let Some(tap) = self.tap.as_mut() else {
+            return;
+        };
+        let frames = self.mixed.len() / CHANNELS;
+        if frames == 0 {
+            return;
+        }
+        let clock = now_qpc.saturating_sub(frames_to_qpc(frames, self.qpc_frequency));
+        let tolerance = frames_to_qpc(
+            (TAP_REANCHOR_MS * u64::from(RATE) / 1000) as usize,
+            self.qpc_frequency,
+        );
+        let running = tap
+            .anchor
+            .map(|(first, since)| first.saturating_add(frames_to_qpc(since, self.qpc_frequency)))
+            .filter(|&stamp| stamp.abs_diff(clock) <= tolerance);
+        let stamp = match running {
+            Some(stamp) => stamp,
+            None => {
+                // The sound goes on: its block keeps filling, only the
+                // stamps of the next blocks jump.
+                tap.anchor = Some((clock, 0));
+                clock
+            }
+        };
+        tap.writer.write(stamp, &self.mixed);
+        if let Some((_, since)) = tap.anchor.as_mut() {
+            *since += frames;
+        }
+    }
+
+    /// Something is left to do at `now_ms`: a sound audible, the end of one
+    /// still leaving for the microphone or the headphones, or the
+    /// push-to-talk key held. The mixing thread may sleep otherwise.
+    ///
+    /// Asked right after the tick at the same `now_ms`: that tick already
+    /// told the APO the sound ended, so stopping there leaves no producer
+    /// marked playing over an empty ring.
+    pub fn is_busy(&self, now_ms: u64) -> bool {
+        self.mixer.is_active()
+            || now_ms < self.linger_until
+            || self.ptt.is_pressed()
+            || self
+                .monitor
+                .as_ref()
+                .is_some_and(|monitor| !monitor.fifo.is_empty())
+    }
+
+    /// Leaves the microphone as the APO would without the overlay: voice
+    /// unmuted, producer idle; releases the push-to-talk key if held.
+    pub fn shutdown(&mut self, ring: Option<View<'_>>, now_ms: u64) -> Option<PttAction> {
+        if let Some(view) = ring.as_ref() {
+            set_voice_muted(view, false);
+            produce(view, now_ms, 0, false, || 0.0);
+        }
+        if let Some(mic) = self.mic.as_mut() {
+            mic.clear();
+        }
+        self.linger_until = 0;
+        self.end_tap_block();
+        self.ptt.release_now()
+    }
+
+    /// Publishes the tap's partial block (ended with silence); the next
+    /// frames are stamped afresh.
+    fn end_tap_block(&mut self) {
+        if let Some(tap) = self.tap.as_mut() {
+            tap.writer.flush();
+            tap.anchor = None;
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_monitor_level_counts_the_mix_not_heard_yet() {
+        // At 96 kHz a conversion step makes 480 device frames of 240 of the
+        // mix: a device taking less leaves part of the step converted.
+        let mut monitor = Monitor::new(MonitorResampler::new(96_000, 2).unwrap());
+        let given = 4_800;
+        monitor
+            .fifo
+            .extend(std::iter::repeat_n(0.25, given * CHANNELS));
+        assert!((monitor.level() - given as f64).abs() < 1e-9);
+        let mut device = vec![0.0; 100 * 2];
+        assert_eq!(monitor.resampler.fill(&mut monitor.fifo, &mut device), 100);
+        assert!(monitor.resampler.buffered() > 0);
+        // 100 frames at 96 kHz were heard, 50 of the mix: the rest counts,
+        // what the resampler holds included.
+        let heard = 100.0 * f64::from(RATE) / 96_000.0;
+        let level = monitor.level();
+        assert!(
+            (level - (given as f64 - heard)).abs() < 4.0,
+            "level {level} for {} not heard",
+            given as f64 - heard
+        );
+    }
+}

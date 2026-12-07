@@ -153,6 +153,7 @@ fn setup(app: &mut tauri::App<Wry>) -> Result<(), Box<dyn Error>> {
     }
     windows::bootstrap_windows(&handle);
     shortcuts::restore_bindings(&handle);
+    soundboard::init(&handle);
     // Le superviseur WebSocket démarre en dernier : la configuration, le tray et
     // les raccourcis sont prêts avant la première connexion.
     net::ws::start(&handle);
@@ -203,6 +204,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         .manage(net::upload::UploadRegistry::default())
         .manage(updater::UpdaterState::default())
         .manage(log)
+        .manage(soundboard::SoundboardState::new(
+            &context.config().identifier,
+        ))
         .plugin(tauri_plugin_single_instance::init(
             |app: &tauri::AppHandle<Wry>, argv: Vec<String>, _cwd: String| {
                 handle_second_instance(app, argv);
@@ -267,6 +271,16 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             commands::mic_setup_status,
             commands::mic_setup_run,
             commands::mic_test_sound,
+            commands::soundboard_play,
+            commands::soundboard_stop,
+            commands::soundboard_pause_toggle,
+            commands::soundboard_replay,
+            commands::soundboard_next,
+            commands::soundboard_previous,
+            commands::soundboard_random,
+            commands::soundboard_playback_get,
+            commands::soundboard_cache_get,
+            commands::soundboard_outputs_get,
         ])
         .setup(setup)
         .build(context)?;
@@ -275,6 +289,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         if let tauri::RunEvent::Exit = event {
             net::ws::request_shutdown(app_handle);
             shortcuts::unregister_all(app_handle);
+            soundboard::shutdown(app_handle);
             tracing::info!("overlay : sortie propre");
         }
     });

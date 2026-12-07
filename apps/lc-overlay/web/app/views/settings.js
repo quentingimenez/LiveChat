@@ -32,6 +32,7 @@ import { currentUpdateStatus, setUpdateStatus } from '../core/update-status.js';
 import { applyGuilds } from '../data.js';
 import { renderHeader } from './header.js';
 import { loadMicSetup, renderMicSetup } from './mic-settings.js';
+import { renderSoundEngine } from './sound-engine-settings.js';
 import { renderRail, selectGuild } from './rail.js';
 import { renderView } from './view.js';
 
@@ -1055,6 +1056,7 @@ export function renderSettings() {
     renderPlayback(settings),
     renderSound(settings),
     renderMicSetup(),
+    renderSoundEngine(settings),
     renderShortcuts(settings),
     renderProfile(settings),
     renderStartup(settings),

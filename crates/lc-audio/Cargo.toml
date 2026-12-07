@@ -1,0 +1,22 @@
+[package]
+name = "lc-audio"
+description = "Soundboard audio engine of the overlay, without OS code: decoding, resampling to 48 kHz, mixer, ring fill and monitoring drift control, sound selection, push-to-talk, mix tap"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Board media are normalised by the server to MP3 (audio) and MP4 with AAC
+# (video): only those decoders and containers are built.
+symphonia = { version = "0.6", default-features = false, features = ["mp3", "aac", "isomp4", "id3v2"] }
+rubato = "5"
+# The microphone APO's ring: the engine is its producer.
+lc-mic-ring.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

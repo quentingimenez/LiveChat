@@ -1,0 +1,923 @@
+//! The engine's core with a real ring (an `OwnedRing` read by
+//! `process_block`, as the APO does), a model of the headphones, and the
+//! recorder's tap.
+//!
+//! Protects: a sound reaches the microphone exactly as its mono mix, at
+//! the microphone gain; the voice is muted while a sound is audible only
+//! when asked; the push-to-talk key goes down with the sound and up after
+//! the delay; the headphones get the sound at their gain without a
+//! microphone, and keep getting it without running dry while the
+//! microphone, 500 ppm off, sets the pace, the drift correction settling on
+//! those 500 ppm; a sound's last frames reach the headphones, a device
+//! taking 20 ms at a time included; stalled headphones keep exactly the
+//! last 500 ms; a microphone that stops reading shows as one underrun, then
+//! the headphones set the pace; the engine rests once everything left; with
+//! no output at all, sounds still move on and end; the tap gets every mixed
+//! block, stamped; a shutdown leaves the microphone as the APO would
+//! without the overlay.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod common;
+
+use common::{clip_of, middle, power, rms};
+use lc_audio::drift::MAX_CORRECTION;
+use lc_audio::engine::{Core, MonitorSink, Settings, Tick};
+use lc_audio::ptt::PttAction;
+use lc_audio::tap::{mix_tap, BLOCK_FRAMES};
+use lc_mic_ring::{process_block, snapshot, OwnedRing, Reader, View};
+
+const QPC: u64 = 10_000_000;
+
+/// Headphones draining their buffer at their own clock.
+struct Device {
+    rate: u32,
+    channels: usize,
+    /// Frames kept queued in the device.
+    target: f64,
+    queued: f64,
+    /// Device frames per millisecond of the test clock.
+    per_ms: f64,
+    last_ms: u64,
+    written: Vec<f32>,
+    dry_ms: u64,
+    /// A stalled stream: takes nothing.
+    stalled: bool,
+}
+
+impl Device {
+    fn new(rate: u32, channels: usize, ppm: f64) -> Device {
+        Device {
+            rate,
+            channels,
+            target: f64::from(rate) * 0.02,
+            queued: 0.0,
+            per_ms: f64::from(rate) / 1000.0 * (1.0 + ppm * 1e-6),
+            last_ms: 0,
+            written: Vec::new(),
+            dry_ms: 0,
+            stalled: false,
+        }
+    }
+
+    /// Lets the device play until `now_ms`.
+    fn advance(&mut self, now_ms: u64) {
+        let elapsed = now_ms.saturating_sub(self.last_ms);
+        self.last_ms = now_ms;
+        let played = self.per_ms * elapsed as f64;
+        if played > self.queued && !self.written.is_empty() {
+            self.dry_ms += elapsed;
+        }
+        self.queued = (self.queued - played).max(0.0);
+    }
+
+    fn left(&self) -> Vec<f32> {
+        self.written
+            .iter()
+            .step_by(self.channels)
+            .copied()
+            .collect()
+    }
+}
+
+impl MonitorSink for Device {
+    fn format(&self) -> (u32, usize) {
+        (self.rate, self.channels)
+    }
+
+    fn writable(&mut self) -> usize {
+        if self.stalled {
+            return 0;
+        }
+        (self.target - self.queued).max(0.0) as usize
+    }
+
+    fn write(&mut self, interleaved: &[f32]) {
+        self.queued += (interleaved.len() / self.channels) as f64;
+        self.written.extend_from_slice(interleaved);
+    }
+}
+
+fn ring() -> OwnedRing {
+    let ring = OwnedRing::new();
+    ring.view().reset();
+    ring
+}
+
+fn tick<'a>(
+    now_ms: u64,
+    ring: Option<View<'a>>,
+    monitor: Option<&'a mut dyn MonitorSink>,
+) -> Tick<'a> {
+    Tick {
+        now_ms,
+        now_qpc: now_ms * (QPC / 1000),
+        ring,
+        monitor,
+        ptt_key_down: false,
+    }
+}
+
+/// Runs the engine every 5 ms and the APO every 10 ms (480 frames, voice
+/// at `voice`) for `ms`; returns the APO's output.
+fn run_with_apo(
+    core: &mut Core,
+    ring: &OwnedRing,
+    reader: &mut Reader,
+    from: u64,
+    ms: u64,
+    voice: f32,
+) -> Vec<f32> {
+    let view = ring.view();
+    let mut out = Vec::new();
+    for now in (from..from + ms).step_by(5) {
+        core.tick(tick(now, Some(view), None));
+        if (now - from) % 10 == 5 {
+            let mut buf = vec![voice; 480];
+            process_block(&view, reader, now, &mut buf);
+            out.extend_from_slice(&buf);
+        }
+    }
+    out
+}
+
+fn ramp(i: usize) -> f32 {
+    ((i % 991) + 1) as f32 / 2048.0
+}
+
+#[test]
+fn a_sound_reaches_the_microphone_as_its_mono_mix() {
+    let ring = ring();
+    let mut reader = Reader::claim(&ring.view(), 1, 48_000, 1).unwrap();
+    let mut core = Core::new(Settings::default(), QPC);
+    let frames = 9_600;
+    core.mixer().play("a", clip_of(frames, ramp), 1.0);
+    let out = run_with_apo(&mut core, &ring, &mut reader, 1, 400, 0.0);
+    let played: Vec<f32> = out.into_iter().filter(|&x| x != 0.0).collect();
+    let expected: Vec<f32> = (0..frames).map(ramp).collect();
+    assert_eq!(played, expected);
+    assert_eq!(
+        snapshot(&ring.view(), 400).readers[reader.slot()].underrun_frames,
+        0
+    );
+}
+
+#[test]
+fn the_microphone_gain_goes_to_the_apo() {
+    let ring = ring();
+    let mut core = Core::new(
+        Settings {
+            mic_gain: 1.5,
+            ..Settings::default()
+        },
+        QPC,
+    );
+    core.tick(tick(1, Some(ring.view()), None));
+    assert_eq!(snapshot(&ring.view(), 1).gain, 1.5);
+    core.set_settings(Settings {
+        mic_gain: 7.0,
+        ..Settings::default()
+    });
+    core.tick(tick(2, Some(ring.view()), None));
+    assert_eq!(snapshot(&ring.view(), 2).gain, 2.0, "bounded to 200 %");
+}
+
+#[test]
+fn the_voice_is_muted_while_a_sound_plays_only_when_asked() {
+    for mute in [false, true] {
+        let ring = ring();
+        let mut reader = Reader::claim(&ring.view(), 1, 48_000, 1).unwrap();
+        let mut core = Core::new(
+            Settings {
+                mute_voice: mute,
+                ..Settings::default()
+            },
+            QPC,
+        );
+        run_with_apo(&mut core, &ring, &mut reader, 1, 50, 0.25);
+        assert!(!snapshot(&ring.view(), 50).voice_muted);
+        core.mixer().play("a", clip_of(4_800, |_| 0.1), 1.0);
+        run_with_apo(&mut core, &ring, &mut reader, 51, 50, 0.25);
+        assert_eq!(snapshot(&ring.view(), 100).voice_muted, mute);
+        run_with_apo(&mut core, &ring, &mut reader, 101, 300, 0.25);
+        assert!(
+            !snapshot(&ring.view(), 400).voice_muted,
+            "unmuted after the sound"
+        );
+    }
+}
+
+#[test]
+fn the_push_to_talk_key_follows_the_sound() {
+    let mut core = Core::new(
+        Settings {
+            ptt: true,
+            ptt_release_ms: 100,
+            ..Settings::default()
+        },
+        QPC,
+    );
+    let mut actions = Vec::new();
+    core.mixer().play("a", clip_of(4_800, |_| 0.1), 1.0);
+    for now in (1..600).step_by(5) {
+        if let Some(action) = core.tick(tick(now, None, None)).ptt {
+            actions.push((now, action));
+        }
+    }
+    assert_eq!(actions.len(), 2, "{actions:?}");
+    assert_eq!(actions[0], (1, PttAction::Press));
+    assert_eq!(actions[1].1, PttAction::Release);
+    // 100 ms of sound, then the 100 ms delay.
+    assert!((196..=216).contains(&actions[1].0), "{actions:?}");
+}
+
+#[test]
+fn the_headphones_get_the_sound_at_their_gain_without_a_microphone() {
+    let tone = |i: usize| 0.5 * (std::f32::consts::TAU * 1000.0 * i as f32 / 48_000.0).sin();
+    let mut levels = Vec::new();
+    for gain in [1.0f32, 0.5] {
+        let mut device = Device::new(44_100, 2, 0.0);
+        let mut core = Core::new(
+            Settings {
+                monitor_gain: gain,
+                ..Settings::default()
+            },
+            QPC,
+        );
+        core.mixer().play("a", clip_of(48_000, tone), 1.0);
+        for now in (1..1200).step_by(5) {
+            device.advance(now);
+            core.tick(tick(now, None, Some(&mut device)));
+        }
+        let left = device.left();
+        let sound: Vec<f32> = left.iter().copied().take(44_100).collect();
+        assert!(sound.len() > 40_000, "{} frames", sound.len());
+        assert!(
+            power(middle(&sound), 44_100.0, 1000.0)
+                > 100.0 * power(middle(&sound), 44_100.0, 1500.0)
+        );
+        assert_eq!(device.dry_ms, 0, "the headphones ran dry");
+        levels.push(rms(middle(&sound)));
+    }
+    assert!((levels[0] - 0.354).abs() < 0.04, "{levels:?}");
+    assert!((levels[1] / levels[0] - 0.5).abs() < 0.02, "{levels:?}");
+}
+
+#[test]
+fn the_headphones_keep_up_while_a_drifting_microphone_sets_the_pace() {
+    // Two minutes 500 ppm off either way: uncorrected, a slow microphone
+    // runs the headphones' buffer dry within one, a fast one fills it.
+    for ppm in [500.0, -500.0] {
+        let ring = ring();
+        let view = ring.view();
+        let mut reader = Reader::claim(&view, 1, 48_000, 1).unwrap();
+        let mut device = Device::new(48_000, 2, 0.0);
+        let mut core = Core::new(Settings::default(), QPC);
+        core.mixer().play(
+            "a",
+            clip_of(48_000 * 130, |i| ((i % 480) as f32 / 480.0) - 0.5),
+            1.0,
+        );
+        let apo_period_us = 10_000.0 / (1.0 + ppm * 1e-6);
+        let mut apo_calls = 0u64;
+        let mut underruns_after_start = 0;
+        let mut settled = (f64::INFINITY, f64::NEG_INFINITY);
+        for now in (1..120_000u64).step_by(5) {
+            while ((apo_calls + 1) as f64 * apo_period_us) as u64 <= now * 1000 {
+                apo_calls += 1;
+                let mut buf = vec![0.0f32; 480];
+                process_block(&view, &mut reader, now, &mut buf);
+            }
+            device.advance(now);
+            let report = core.tick(tick(now, Some(view), Some(&mut device)));
+            if report.monitor_underrun && now > 1000 {
+                underruns_after_start += 1;
+            }
+            if now > 100_000 {
+                let correction = core.monitor_correction().unwrap();
+                settled.0 = settled.0.min(correction);
+                settled.1 = settled.1.max(correction);
+            }
+        }
+        // The correction settled near the drift: more of the mix is read
+        // when the microphone runs fast. What is left (±0.2 ‰) swings
+        // slowly as the microphone's blocks beat against the ticks.
+        let (low, high) = settled;
+        assert!(
+            (low - ppm * 1e-6).abs() < 3e-4 && (high - ppm * 1e-6).abs() < 3e-4,
+            "{ppm} ppm: correction from {low} to {high} over the last 20 s"
+        );
+        assert_eq!(underruns_after_start, 0, "{ppm} ppm");
+        assert_eq!(device.dry_ms, 0, "{ppm} ppm");
+        assert_eq!(
+            snapshot(&view, 120_000).readers[reader.slot()].underrun_frames,
+            0
+        );
+    }
+}
+
+#[test]
+fn with_no_output_sounds_still_move_on_and_end() {
+    let mut core = Core::new(Settings::default(), QPC);
+    core.mixer().play("a", clip_of(24_000, |_| 0.1), 1.0);
+    core.tick(tick(1000, None, None));
+    for now in (1010..1400).step_by(10) {
+        core.tick(tick(now, None, None));
+    }
+    let position = core.mixer_ref().playback()[0].position_ms;
+    assert!(
+        (380..=410).contains(&position),
+        "{position} ms after 400 ms"
+    );
+    // A long stall is not replayed at once (at most 100 ms per tick).
+    core.tick(tick(60_000, None, None));
+    assert!(core.mixer_ref().is_active());
+    for now in (60_010..60_500).step_by(10) {
+        core.tick(tick(now, None, None));
+    }
+    assert!(!core.mixer_ref().is_active());
+    assert!(core.mixer_ref().playback().is_empty());
+}
+
+#[test]
+fn the_tap_gets_every_mixed_block_stamped() {
+    let (writer, mut tap) = mix_tap(64, QPC);
+    let mut core = Core::new(Settings::default(), QPC);
+    core.attach_tap(writer);
+    let frames = 2_400;
+    core.mixer().play("a", clip_of(frames, ramp), 1.0);
+    core.tick(tick(1000, None, None));
+    for now in (1010..1200).step_by(10) {
+        core.tick(tick(now, None, None));
+    }
+    let mut samples = Vec::new();
+    let mut stamps = Vec::new();
+    while let Some(block) = tap.read() {
+        assert_eq!(block.samples.len(), BLOCK_FRAMES * 2);
+        stamps.push(block.qpc);
+        samples.extend_from_slice(&block.samples);
+    }
+    assert!(samples.len() >= frames * 2);
+    let expected: Vec<f32> = (0..frames).flat_map(|i| [ramp(i), ramp(i)]).collect();
+    assert_eq!(&samples[..frames * 2], &expected[..]);
+    let step = BLOCK_FRAMES as u64 * QPC / 48_000;
+    assert!(stamps.windows(2).all(|w| w[1] == w[0] + step), "{stamps:?}");
+}
+
+#[test]
+fn a_shutdown_leaves_the_microphone_as_without_the_overlay() {
+    let ring = ring();
+    let mut reader = Reader::claim(&ring.view(), 1, 48_000, 1).unwrap();
+    let mut core = Core::new(
+        Settings {
+            mute_voice: true,
+            ptt: true,
+            ..Settings::default()
+        },
+        QPC,
+    );
+    core.mixer().play("a", clip_of(48_000, |_| 0.1), 1.0);
+    run_with_apo(&mut core, &ring, &mut reader, 1, 50, 0.0);
+    let before = snapshot(&ring.view(), 50);
+    assert!(before.voice_muted && before.producer_playing);
+    assert_eq!(
+        core.shutdown(Some(ring.view()), 51),
+        Some(PttAction::Release)
+    );
+    let after = snapshot(&ring.view(), 51);
+    assert!(!after.voice_muted);
+    assert!(!after.producer_playing);
+    assert_eq!(core.shutdown(Some(ring.view()), 52), None);
+}
+
+#[test]
+fn the_engine_is_busy_until_the_sound_the_key_and_the_microphone_are_done() {
+    let ring = ring();
+    let mut reader = Reader::claim(&ring.view(), 1, 48_000, 1).unwrap();
+    let mut core = Core::new(
+        Settings {
+            ptt: true,
+            ptt_release_ms: 100,
+            ..Settings::default()
+        },
+        QPC,
+    );
+    assert!(!core.is_busy(0), "nothing to do yet");
+    core.mixer().play("a", clip_of(2_400, |_| 0.1), 1.0);
+    assert!(core.is_busy(0), "a sound to play");
+    let mut idle_at = None;
+    for now in (1..400u64).step_by(5) {
+        core.tick(tick(now, Some(ring.view()), None));
+        if (now - 1) % 10 == 5 {
+            let mut buf = vec![0.0f32; 480];
+            process_block(&ring.view(), &mut reader, now, &mut buf);
+        }
+        if idle_at.is_none() && !core.is_busy(now) {
+            idle_at = Some(now);
+        }
+    }
+    // 50 ms of sound, then the key's 100 ms (the microphone's linger ends
+    // within it): idle once the key is released, not before.
+    let idle_at = idle_at.unwrap();
+    assert!((146..=166).contains(&idle_at), "idle at {idle_at} ms");
+    assert!(!snapshot(&ring.view(), idle_at).producer_playing);
+}
+
+#[test]
+fn the_engine_stays_busy_until_the_microphone_hears_the_sound_ended() {
+    let ring = ring();
+    let mut reader = Reader::claim(&ring.view(), 1, 48_000, 1).unwrap();
+    let mut core = Core::new(Settings::default(), QPC);
+    core.mixer().play("a", clip_of(2_400, |_| 0.1), 1.0);
+    let mut idle_at = None;
+    for now in (1..400u64).step_by(5) {
+        core.tick(tick(now, Some(ring.view()), None));
+        if (now - 1) % 10 == 5 {
+            let mut buf = vec![0.0f32; 480];
+            process_block(&ring.view(), &mut reader, now, &mut buf);
+        }
+        if !core.is_busy(now) {
+            idle_at = Some(now);
+            break;
+        }
+    }
+    // Once idle the thread stops ticking: its last tick must have told the
+    // APO the sound ended, or the APO counts the empty ring as underruns
+    // until the heartbeat goes stale.
+    let idle_at = idle_at.unwrap();
+    assert!(
+        !snapshot(&ring.view(), idle_at).producer_playing,
+        "idle at {idle_at} ms with the producer still playing"
+    );
+    assert!(idle_at <= 120, "idle at {idle_at} ms");
+}
+
+/// Runs the APO (one 10 ms block of `mic_rate` mono every 10 ms) and the
+/// engine every 5 ms, with headphones at 44.1 kHz when `headphones`;
+/// returns what the APO gave and the headphones' left channel.
+fn run_mic_paced(
+    core: &mut Core,
+    mic_rate: u32,
+    headphones: bool,
+    ms: u64,
+) -> (Vec<f32>, Vec<f32>) {
+    let ring = ring();
+    let view = ring.view();
+    let mut reader = Reader::claim(&view, 1, mic_rate, 1).unwrap();
+    let mut device = Device::new(44_100, 2, 0.0);
+    let block = mic_rate as usize / 100;
+    let mut mic = Vec::new();
+    for now in (1..ms).step_by(5) {
+        if (now - 1) % 10 == 5 {
+            let mut buf = vec![0.0f32; block];
+            process_block(&view, &mut reader, now, &mut buf);
+            mic.extend_from_slice(&buf);
+        }
+        device.advance(now);
+        let monitor = headphones.then_some(&mut device as &mut dyn MonitorSink);
+        core.tick(tick(now, Some(view), monitor));
+    }
+    assert_eq!(
+        snapshot(&view, ms).readers[reader.slot()].underrun_frames,
+        0
+    );
+    (mic, device.left())
+}
+
+/// First and last index of a sample above `floor`.
+fn span(samples: &[f32], floor: f32) -> (usize, usize) {
+    let first = samples.iter().position(|x| x.abs() > floor).unwrap();
+    let last = samples.iter().rposition(|x| x.abs() > floor).unwrap();
+    (first, last)
+}
+
+/// Longest run of samples at about zero.
+fn longest_hole(samples: &[f32]) -> usize {
+    let mut longest = 0;
+    let mut run = 0;
+    for x in samples {
+        run = if x.abs() < 1e-3 { run + 1 } else { 0 };
+        longest = longest.max(run);
+    }
+    longest
+}
+
+fn tone(i: usize) -> f32 {
+    0.5 * (std::f32::consts::TAU * 1000.0 * i as f32 / 48_000.0).sin()
+}
+
+#[test]
+fn the_headphones_get_the_microphones_mix_whole_at_their_gain_after_the_lead() {
+    let settings = Settings {
+        monitor_gain: 0.5,
+        ..Settings::default()
+    };
+    let mut core = Core::new(settings.clone(), QPC);
+    assert_eq!(core.settings(), &settings);
+    // Half a second of 1 kHz and a bit, so its end does not fall on a
+    // conversion step; the microphone sets the pace.
+    core.mixer().play("a", clip_of(24_300, tone), 1.0);
+    let (_, left) = run_mic_paced(&mut core, 48_000, true, 1_200);
+    let (first, last) = span(&left, 0.01);
+    // The buffer's level is the ring's lead (30 ms) plus what the device
+    // takes at once (its 20 ms). The first top-up of the ring is already
+    // the 30 ms of sound, so 20 ms of silence go before it: the sound starts
+    // 20 ms in, then never waits.
+    let lead_frames = 0.020 * 44_100.0;
+    assert!(
+        (first as f64 - lead_frames).abs() < 20.0,
+        "the sound starts at frame {first}, not about {lead_frames}"
+    );
+    let sound = &left[first..=last];
+    // Every frame, the last ones included, at 44.1 kHz.
+    let expected = 24_300.0 * 44_100.0 / 48_000.0;
+    assert!(
+        (sound.len() as f64 - expected).abs() < 20.0,
+        "{} frames for {expected}",
+        sound.len()
+    );
+    assert!(
+        longest_hole(sound) < 4,
+        "a hole of {} frames",
+        longest_hole(sound)
+    );
+    assert!(
+        (rms(middle(sound)) - 0.177).abs() < 0.01,
+        "{}",
+        rms(middle(sound))
+    );
+    assert!(
+        power(middle(sound), 44_100.0, 1000.0) > 100.0 * power(middle(sound), 44_100.0, 1500.0)
+    );
+}
+
+#[test]
+fn headphones_taking_20_ms_at_a_time_get_the_end_of_the_sound_in_place() {
+    // A device playing by 20 ms periods asks for four conversion steps at
+    // once: the sound still comes whole and without holes, its end
+    // included, however many of the four the buffer still had.
+    for frames in [24_300, 24_540, 24_780, 25_020] {
+        let ring = ring();
+        let view = ring.view();
+        let mut reader = Reader::claim(&view, 1, 48_000, 1).unwrap();
+        let mut device = Device::new(48_000, 2, 0.0);
+        let mut core = Core::new(Settings::default(), QPC);
+        core.mixer().play("a", clip_of(frames, tone), 1.0);
+        for now in (1..1_200u64).step_by(5) {
+            if (now - 1) % 10 == 5 {
+                let mut buf = vec![0.0f32; 480];
+                process_block(&view, &mut reader, now, &mut buf);
+            }
+            if (now - 1) % 20 == 0 {
+                device.advance(now);
+            }
+            core.tick(tick(now, Some(view), Some(&mut device)));
+        }
+        let left = device.left();
+        let (first, last) = span(&left, 0.01);
+        let sound = &left[first..=last];
+        // Every frame, the last ones included; the drift correction drains
+        // the first period's excess level, so the sound is up to 0.2 %
+        // shorter.
+        let shortest = frames - (frames as f64 * MAX_CORRECTION) as usize - 4;
+        assert!(
+            (shortest..=frames + 2).contains(&sound.len()),
+            "{} frames for {frames}",
+            sound.len()
+        );
+        assert!(
+            longest_hole(sound) < 4,
+            "{frames}: a hole of {} frames",
+            longest_hole(sound)
+        );
+    }
+}
+
+#[test]
+fn a_16_khz_microphone_gets_the_whole_sound_in_time() {
+    for headphones in [false, true] {
+        let mut core = Core::new(Settings::default(), QPC);
+        core.mixer().play("a", clip_of(24_000, tone), 1.0);
+        let (mic, _) = run_mic_paced(&mut core, 16_000, headphones, 1_200);
+        let (first, last) = span(&mic, 0.01);
+        let sound = &mic[first..=last];
+        assert!(
+            (sound.len() as i64 - 8_000).abs() < 40,
+            "{} samples for half a second at 16 kHz",
+            sound.len()
+        );
+        assert!(
+            longest_hole(sound) < 3,
+            "a hole of {} samples",
+            longest_hole(sound)
+        );
+        assert!(
+            (rms(middle(sound)) - 0.354).abs() < 0.01,
+            "{}",
+            rms(middle(sound))
+        );
+        assert!(
+            power(middle(sound), 16_000.0, 1000.0) > 100.0 * power(middle(sound), 16_000.0, 3000.0)
+        );
+    }
+}
+
+#[test]
+fn the_voice_comes_back_and_the_producer_stops_as_the_sound_leaves() {
+    let ring = ring();
+    let view = ring.view();
+    let mut reader = Reader::claim(&view, 1, 48_000, 1).unwrap();
+    let mut core = Core::new(
+        Settings {
+            mute_voice: true,
+            ..Settings::default()
+        },
+        QPC,
+    );
+    core.mixer().play("a", clip_of(4_800, |_| 0.1), 1.0);
+    let mut last_active = None;
+    let mut muted = Vec::new();
+    let mut playing = Vec::new();
+    for now in (1..400u64).step_by(5) {
+        if (now - 1) % 10 == 5 {
+            let mut buf = vec![0.0f32; 480];
+            process_block(&view, &mut reader, now, &mut buf);
+        }
+        core.tick(tick(now, Some(view), None));
+        if core.mixer_ref().is_active() {
+            last_active = Some(now);
+        }
+        let state = snapshot(&view, now);
+        muted.push((now, state.voice_muted));
+        playing.push((now, state.producer_playing));
+    }
+    // The ring is fed MIC_LINGER_MS (40 ms) past the last tick that mixed.
+    let end = last_active.unwrap() + 40;
+    let at = |log: &[(u64, bool)], t: u64| log.iter().find(|(now, _)| *now == t).unwrap().1;
+    assert!(at(&muted, end - 5), "muted until the sound left");
+    assert!(!at(&muted, end), "the voice is back at {end} ms");
+    assert!(at(&playing, end - 5));
+    assert!(!at(&playing, end), "the producer still plays at {end} ms");
+    assert!(
+        playing
+            .iter()
+            .filter(|(now, _)| *now >= end)
+            .all(|(_, on)| !on),
+        "the producer played again over silence"
+    );
+}
+
+#[test]
+fn the_headphones_alone_get_the_whole_sound_without_holes() {
+    // Sounds ending on a mixed block (their last block is all sound, cut
+    // short of a conversion step) and inside one.
+    for frames in [24_000, 23_760, 24_300] {
+        let mut device = Device::new(44_100, 2, 0.0);
+        let mut core = Core::new(Settings::default(), QPC);
+        core.mixer().play("a", clip_of(frames, tone), 1.0);
+        for now in (1..1200).step_by(5) {
+            device.advance(now);
+            core.tick(tick(now, None, Some(&mut device)));
+        }
+        let left = device.left();
+        let (first, last) = span(&left, 0.01);
+        assert!(first < 20, "the sound starts at frame {first}");
+        let sound = &left[first..=last];
+        let expected = frames as f64 * 44_100.0 / 48_000.0;
+        assert!(
+            (sound.len() as f64 - expected).abs() < 20.0,
+            "{} frames for {expected}",
+            sound.len()
+        );
+        assert!(
+            longest_hole(sound) < 4,
+            "a hole of {} frames",
+            longest_hole(sound)
+        );
+        assert!(
+            (rms(middle(sound)) - 0.354).abs() < 0.01,
+            "{}",
+            rms(middle(sound))
+        );
+        assert_eq!(device.dry_ms, 0);
+        assert!(!core.is_busy(1200), "{frames}: busy after the sound");
+    }
+}
+
+#[test]
+fn a_microphone_that_stops_reading_starves_the_headphones_until_it_times_out() {
+    let ring = ring();
+    let view = ring.view();
+    let mut reader = Reader::claim(&view, 1, 48_000, 1).unwrap();
+    let mut device = Device::new(44_100, 2, 0.0);
+    let mut core = Core::new(Settings::default(), QPC);
+    core.mixer().play("a", clip_of(48_000 * 4, tone), 1.0);
+    let mut underruns = Vec::new();
+    for now in (1..3_000u64).step_by(5) {
+        // The APO reads for half a second, then no more: its stream stopped.
+        if now < 500 && (now - 1) % 10 == 5 {
+            let mut buf = vec![0.0f32; 480];
+            process_block(&view, &mut reader, now, &mut buf);
+        }
+        device.advance(now);
+        let report = core.tick(tick(now, Some(view), Some(&mut device)));
+        if report.monitor_underrun {
+            underruns.push(now);
+        }
+        if now == 2_001 {
+            device.written.clear();
+        }
+    }
+    // The microphone's mix stops coming, the buffer's lead (30 ms) runs
+    // out: an underrun, once.
+    assert_eq!(underruns.len(), 1, "{underruns:?}");
+    assert!((500..600).contains(&underruns[0]), "{underruns:?}");
+    // Once the reader timed out (1 s), the headphones set the pace again.
+    let left = device.left();
+    assert!(left.len() > 40_000, "{} frames", left.len());
+    assert!(longest_hole(&left) < 4, "a hole of {}", longest_hole(&left));
+}
+
+#[test]
+fn the_engine_rests_once_the_headphones_played_the_microphones_sound() {
+    let mut core = Core::new(Settings::default(), QPC);
+    core.mixer().play("a", clip_of(2_400, tone), 1.0);
+    let ring = ring();
+    let view = ring.view();
+    let mut reader = Reader::claim(&view, 1, 48_000, 1).unwrap();
+    let mut device = Device::new(44_100, 2, 0.0);
+    let mut idle_at = None;
+    for now in (1..400u64).step_by(5) {
+        if (now - 1) % 10 == 5 {
+            let mut buf = vec![0.0f32; 480];
+            process_block(&view, &mut reader, now, &mut buf);
+        }
+        device.advance(now);
+        core.tick(tick(now, Some(view), Some(&mut device)));
+        if !core.is_busy(now) {
+            idle_at = Some(now);
+            break;
+        }
+    }
+    // 50 ms of sound, the microphone's 40 ms linger, the headphones' lead:
+    // then nothing is left to do.
+    let idle_at = idle_at.expect("still busy after 400 ms");
+    assert!(idle_at <= 200, "idle at {idle_at} ms");
+    let left = device.left();
+    let (first, last) = span(&left, 0.01);
+    let expected = 2_400.0 * 44_100.0 / 48_000.0;
+    assert!(
+        ((last - first + 1) as f64 - expected).abs() < 20.0,
+        "{} frames for {expected}",
+        last - first + 1
+    );
+}
+
+#[test]
+fn stalled_headphones_hold_at_most_half_a_second_of_sound() {
+    let ring = ring();
+    let view = ring.view();
+    let mut reader = Reader::claim(&view, 1, 48_000, 1).unwrap();
+    let mut device = Device::new(48_000, 2, 0.0);
+    let mut core = Core::new(Settings::default(), QPC);
+    // Each frame says where it is in the sound (0 to 1 over 3 s).
+    let frames = 48_000 * 3;
+    core.mixer()
+        .play("a", clip_of(frames, |i| i as f32 / frames as f32), 1.0);
+    let mut resumed_at = None;
+    for now in (1..2_600u64).step_by(5) {
+        if (now - 1) % 10 == 5 {
+            let mut buf = vec![0.0f32; 480];
+            process_block(&view, &mut reader, now, &mut buf);
+        }
+        // The stream stalls from 100 ms to 2.1 s, the microphone goes on.
+        device.stalled = (100..2_100).contains(&now);
+        if now >= 2_100 && resumed_at.is_none() {
+            resumed_at = Some(device.written.len() / 2);
+        }
+        device.advance(now);
+        core.tick(tick(now, Some(view), Some(&mut device)));
+    }
+    let left = device.left();
+    // 50 ms after the stream resumed (past what the resampler itself held).
+    let after = left[resumed_at.unwrap() + 2_400];
+    let position_ms = f64::from(after) * 3_000.0;
+    // The mix reached about 2.1 s and the ring's 30 ms lead; the buffer
+    // kept its last 500 ms, no more and no less; the sample read is 50 ms
+    // past them.
+    assert!(
+        (position_ms - (2_100.0 + 30.0 - 500.0 + 50.0)).abs() < 30.0,
+        "the headphones resume {position_ms} ms into the sound"
+    );
+}
+
+/// Runs the APO (one 480-frame block every 10 ms, its clock `ppm` off) and
+/// the engine every 5 ms from `from` to `to`; returns every tap block with
+/// the tick time it was read at.
+fn run_tapped(
+    core: &mut Core,
+    ring: &OwnedRing,
+    reader: &mut Reader,
+    tap: &mut lc_audio::tap::MixTap,
+    (from, to): (u64, u64),
+    ppm: f64,
+) -> Vec<(u64, lc_audio::tap::TapBlock)> {
+    let view = ring.view();
+    let period_us = 10_000.0 / (1.0 + ppm * 1e-6);
+    let mut calls = (from as f64 * 1000.0 / period_us) as u64;
+    let mut blocks = Vec::new();
+    for now in (from..to).step_by(5) {
+        while ((calls + 1) as f64 * period_us) as u64 <= now * 1000 {
+            calls += 1;
+            let mut buf = vec![0.0f32; 480];
+            process_block(&view, reader, now, &mut buf);
+        }
+        core.tick(tick(now, Some(view), None));
+        while let Some(block) = tap.read() {
+            blocks.push((now, block));
+        }
+    }
+    blocks
+}
+
+fn qpc(ms: u64) -> u64 {
+    ms * (QPC / 1000)
+}
+
+#[test]
+fn the_tap_stamps_follow_the_clock_and_start_afresh_after_a_pause() {
+    let ring = ring();
+    let mut reader = Reader::claim(&ring.view(), 1, 48_000, 1).unwrap();
+    let (writer, mut tap) = mix_tap(512, QPC);
+    let mut core = Core::new(Settings::default(), QPC);
+    core.attach_tap(writer);
+    core.mixer().play("a", clip_of(24_300, |_| 0.25), 1.0);
+    let mut blocks = run_tapped(&mut core, &ring, &mut reader, &mut tap, (1_000, 1_900), 0.0);
+    core.mixer().play("b", clip_of(4_800, |_| -0.25), 1.0);
+    blocks.extend(run_tapped(
+        &mut core,
+        &ring,
+        &mut reader,
+        &mut tap,
+        (1_900, 2_400),
+        0.0,
+    ));
+    let step = BLOCK_FRAMES as u64 * QPC / 48_000;
+    let split = blocks
+        .iter()
+        .position(|(_, block)| block.samples.iter().any(|&x| x < 0.0))
+        .unwrap();
+    let (first, second) = blocks.split_at(split);
+    for sound in [first, second] {
+        assert!(
+            sound.windows(2).all(|w| w[1].1.qpc == w[0].1.qpc + step),
+            "stamps of one sound run on block by block"
+        );
+        // Stamped when mixed: before the tick that read it, at most the
+        // ring's lead and a block earlier.
+        for (now, block) in sound {
+            assert!(block.qpc <= qpc(*now), "{} after {now} ms", block.qpc);
+            assert!(
+                block.qpc + qpc(60) >= qpc(*now),
+                "{} long before {now} ms",
+                block.qpc
+            );
+        }
+    }
+    // The first sound's last block ends in silence; no block holds both.
+    let last = &first.last().unwrap().1.samples;
+    assert!(last.iter().all(|&x| x >= 0.0));
+    assert_eq!(*last.last().unwrap(), 0.0);
+    assert!(second[0].1.samples.iter().all(|&x| x <= 0.0));
+    assert!(second[0].1.qpc >= qpc(1_900) - qpc(60));
+}
+
+#[test]
+fn the_tap_stamps_stay_on_the_clock_under_a_drifting_microphone() {
+    let ring = ring();
+    let mut reader = Reader::claim(&ring.view(), 1, 48_000, 1).unwrap();
+    let (writer, mut tap) = mix_tap(4_096, QPC);
+    let mut core = Core::new(Settings::default(), QPC);
+    core.attach_tap(writer);
+    core.mixer().play("a", clip_of(48_000 * 130, |_| 0.1), 1.0);
+    // 500 ppm fast: the frames run 60 ms ahead of the clock in two minutes.
+    let blocks = run_tapped(
+        &mut core,
+        &ring,
+        &mut reader,
+        &mut tap,
+        (1_000, 121_000),
+        500.0,
+    );
+    assert!(blocks.len() > 11_000);
+    let ahead = blocks
+        .iter()
+        .map(|(now, block)| block.qpc as i64 - qpc(*now) as i64)
+        .max()
+        .unwrap();
+    // Anchored again whenever they drift TAP_REANCHOR_MS (20 ms) off.
+    assert!(
+        ahead <= qpc(25) as i64,
+        "a block stamped {} ms ahead",
+        ahead / 10_000
+    );
+}

@@ -38,6 +38,7 @@ use crate::placement;
 use crate::screen::OwnedJob;
 use crate::settings::{self, SettingsActionResponse, SettingsSetResponse, SettingsView};
 use crate::soundboard::mic_setup;
+use crate::soundboard::{self, SoundboardAction};
 use crate::state::{AppState, GuildRemoval};
 use crate::tray;
 use crate::updater::{self, UpdateStatus};
@@ -114,6 +115,16 @@ const COMMAND_MATRIX: &[(&str, &[&str])] = &[
             "mic_setup_status",
             "mic_setup_run",
             "mic_test_sound",
+            "soundboard_play",
+            "soundboard_stop",
+            "soundboard_pause_toggle",
+            "soundboard_replay",
+            "soundboard_next",
+            "soundboard_previous",
+            "soundboard_random",
+            "soundboard_playback_get",
+            "soundboard_cache_get",
+            "soundboard_outputs_get",
         ],
     ),
 ];
@@ -403,6 +414,7 @@ fn playback_target(state: &AppState, job_id: &str) -> Option<String> {
 fn publish_guilds(app: &AppHandle<Wry>) {
     let state = app.state::<AppState>();
     crate::shortcuts::reapply_for_session(app);
+    crate::soundboard::on_guilds_changed(app);
     if state.overlay_ready() {
         if let Err(error) = events::emit_settings(app, &state.view()) {
             tracing::debug!(%error, "échec d'émission des settings après changement de guilde");
@@ -687,6 +699,8 @@ pub fn settings_set(
     if base.display_key != saved.display_key || base.display_index != saved.display_index {
         let _positioned = windows::position_overlay_without_persisting(&app);
     }
+    // Idempotent: the engine takes the same settings again without effect.
+    soundboard::apply_settings(&app, &saved.soundboard);
     if base.enabled != saved.enabled {
         tray::apply_general_mute_effect(&app, saved.enabled);
         if let Err(error) = events::emit_guilds_changed(&app) {
@@ -743,6 +757,149 @@ pub async fn mic_setup_run(
 pub fn mic_test_sound(window: WebviewWindow<Wry>) -> Result<mic_setup::MicTestResponse, String> {
     ensure_allowed(&window, "mic_test_sound")?;
     Ok(mic_setup::play_test_sound())
+}
+
+/// `soundboard_play` payload.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct SoundboardItemRequest {
+    item_id: Option<String>,
+}
+
+/// `soundboard_random` payload.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct SoundboardRandomRequest {
+    category_id: Option<String>,
+}
+
+/// A soundboard action for the board: `()` or the contract's error code.
+fn run_soundboard(
+    window: &WebviewWindow<Wry>,
+    app: &AppHandle<Wry>,
+    command: &str,
+    action: SoundboardAction,
+) -> Result<(), String> {
+    ensure_allowed(window, command)?;
+    soundboard::run_action(app, &action).map_err(|error| error.code().to_owned())
+}
+
+/// A non-empty identifier of a payload.
+fn payload_id(raw: Option<String>) -> Option<String> {
+    raw.map(|id| id.trim().to_owned())
+        .filter(|id| !id.is_empty())
+}
+
+/// `soundboard_play` `{ itemId }` — plays a sound of the active soundboard
+/// on this device (`not_cached`, `unknown_item`, `no_engine`).
+#[tauri::command]
+pub fn soundboard_play(
+    window: WebviewWindow<Wry>,
+    app: AppHandle<Wry>,
+    payload: Value,
+) -> Result<(), String> {
+    let request = serde_json::from_value::<SoundboardItemRequest>(payload).unwrap_or_default();
+    let item_id = payload_id(request.item_id).unwrap_or_default();
+    run_soundboard(
+        &window,
+        &app,
+        "soundboard_play",
+        SoundboardAction::Play { item_id },
+    )
+}
+
+/// `soundboard_stop` — stops every sound.
+#[tauri::command]
+pub fn soundboard_stop(window: WebviewWindow<Wry>, app: AppHandle<Wry>) -> Result<(), String> {
+    run_soundboard(&window, &app, "soundboard_stop", SoundboardAction::Stop)
+}
+
+/// `soundboard_pause_toggle` — pauses or resumes the sounds.
+#[tauri::command]
+pub fn soundboard_pause_toggle(
+    window: WebviewWindow<Wry>,
+    app: AppHandle<Wry>,
+) -> Result<(), String> {
+    run_soundboard(
+        &window,
+        &app,
+        "soundboard_pause_toggle",
+        SoundboardAction::PauseToggle,
+    )
+}
+
+/// `soundboard_replay` — plays the last sound again from its start.
+#[tauri::command]
+pub fn soundboard_replay(window: WebviewWindow<Wry>, app: AppHandle<Wry>) -> Result<(), String> {
+    run_soundboard(&window, &app, "soundboard_replay", SoundboardAction::Replay)
+}
+
+/// `soundboard_next` — the sound after the last one started.
+#[tauri::command]
+pub fn soundboard_next(window: WebviewWindow<Wry>, app: AppHandle<Wry>) -> Result<(), String> {
+    run_soundboard(&window, &app, "soundboard_next", SoundboardAction::Next)
+}
+
+/// `soundboard_previous` — the sound before the last one started.
+#[tauri::command]
+pub fn soundboard_previous(window: WebviewWindow<Wry>, app: AppHandle<Wry>) -> Result<(), String> {
+    run_soundboard(
+        &window,
+        &app,
+        "soundboard_previous",
+        SoundboardAction::Previous,
+    )
+}
+
+/// `soundboard_random` `{ categoryId: string | null }` — a random sound of
+/// the category, or of the whole soundboard.
+#[tauri::command]
+pub fn soundboard_random(
+    window: WebviewWindow<Wry>,
+    app: AppHandle<Wry>,
+    payload: Value,
+) -> Result<(), String> {
+    let request = serde_json::from_value::<SoundboardRandomRequest>(payload).unwrap_or_default();
+    run_soundboard(
+        &window,
+        &app,
+        "soundboard_random",
+        SoundboardAction::Random {
+            category_id: payload_id(request.category_id),
+        },
+    )
+}
+
+/// `soundboard_playback_get` — what the soundboard plays now.
+#[tauri::command]
+pub fn soundboard_playback_get(
+    window: WebviewWindow<Wry>,
+    app: AppHandle<Wry>,
+) -> Result<soundboard::engine::Playback, String> {
+    ensure_allowed(&window, "soundboard_playback_get")?;
+    Ok(app.state::<soundboard::SoundboardState>().playback())
+}
+
+/// `soundboard_cache_get` — the state of each sound's file on this device.
+#[tauri::command]
+pub fn soundboard_cache_get(
+    window: WebviewWindow<Wry>,
+    app: AppHandle<Wry>,
+) -> Result<soundboard::cache::CacheView, String> {
+    ensure_allowed(&window, "soundboard_cache_get")?;
+    Ok(app.state::<soundboard::SoundboardState>().cache_view())
+}
+
+/// `soundboard_outputs_get` — the outputs the headphones can be, for the
+/// settings. Async: listing them goes through COM.
+#[tauri::command]
+pub async fn soundboard_outputs_get(
+    window: WebviewWindow<Wry>,
+) -> Result<soundboard::OutputsView, String> {
+    ensure_allowed(&window, "soundboard_outputs_get")?;
+    tauri::async_runtime::spawn_blocking(soundboard::outputs)
+        .await
+        .map_err(|error| error.to_string())
 }
 
 /// Raw handle of the board, to own the UAC prompt (0: none).
@@ -2486,6 +2643,11 @@ mod tests {
         assert!(command_allowed("board", "mic_setup_run"));
         assert!(command_allowed("board", "mic_test_sound"));
         assert!(!command_allowed("board", "overlay_renderer_ready"));
+        // The soundboard plays from the board only.
+        for command in SOUNDBOARD_COMMANDS {
+            assert!(command_allowed("board", command), "{command}");
+            assert!(!command_allowed("overlay", command), "{command}");
+        }
         // Les commandes de guilde restent fermées aux autres fenêtres.
         for command in [
             "guilds_list",
@@ -2522,6 +2684,34 @@ mod tests {
         assert!(!command_allowed("unknown", "overlay_get_config"));
         assert!(!command_allowed("unknown", "board_take_pending_view"));
         assert!(!command_allowed("", "overlay_get_config"));
+    }
+
+    /// Every command of the soundboard engine (contract of P4).
+    const SOUNDBOARD_COMMANDS: [&str; 10] = [
+        "soundboard_play",
+        "soundboard_stop",
+        "soundboard_pause_toggle",
+        "soundboard_replay",
+        "soundboard_next",
+        "soundboard_previous",
+        "soundboard_random",
+        "soundboard_playback_get",
+        "soundboard_cache_get",
+        "soundboard_outputs_get",
+    ];
+
+    #[test]
+    fn soundboard_payload_ids_are_trimmed_and_never_blank() {
+        use super::{payload_id, SoundboardItemRequest, SoundboardRandomRequest};
+        assert_eq!(payload_id(Some("  abc ".into())).as_deref(), Some("abc"));
+        assert_eq!(payload_id(Some("   ".into())), None);
+        assert_eq!(payload_id(None), None);
+        let request: SoundboardItemRequest =
+            serde_json::from_value(serde_json::json!({ "itemId": "x" })).unwrap();
+        assert_eq!(request.item_id.as_deref(), Some("x"));
+        let request: SoundboardRandomRequest =
+            serde_json::from_value(serde_json::json!({ "categoryId": null })).unwrap();
+        assert_eq!(request.category_id, None);
     }
 
     #[test]

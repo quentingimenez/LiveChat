@@ -36,7 +36,7 @@ pub const DEFAULT_SEEK_FORWARD_SEC: u32 = 10;
 pub const MIN_SEEK_STEP_SEC: u32 = 1;
 pub const MAX_SEEK_STEP_SEC: u32 = 300;
 
-const KNOWN_KEYS: [&str; 33] = [
+const KNOWN_KEYS: [&str; 34] = [
     "displayId",
     "displayIndex",
     "displayKey",
@@ -71,6 +71,7 @@ const KNOWN_KEYS: [&str; 33] = [
     "profileAvatar",
     "shortcuts",
     "layout",
+    "soundboard",
 ];
 
 /// Adhésion à une guilde : un jeton overlay par guilde rejointe.
@@ -196,6 +197,78 @@ impl ShortcutSettings {
             ("shortcuts.muteAll", self.mute_all.as_deref()),
             ("shortcuts.openBoard", self.open_board.as_deref()),
         ]
+    }
+}
+
+/// Highest volume of the soundboard in the microphone and the headphones (%).
+pub const MAX_SOUNDBOARD_VOLUME: u32 = 200;
+/// Volume of the soundboard by default (%).
+pub const DEFAULT_SOUNDBOARD_VOLUME: u32 = 100;
+/// Longest the push-to-talk key stays down after the last sound (ms).
+pub const MAX_PTT_RELEASE_MS: u32 = 2_000;
+/// How long the push-to-talk key stays down after the last sound by default.
+pub const DEFAULT_PTT_RELEASE_MS: u32 = 300;
+
+/// What a new soundboard sound does to the ones playing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SoundboardMode {
+    /// It stops them.
+    #[default]
+    Cut,
+    /// It plays with them.
+    Overlap,
+}
+
+/// The soundboard engine on this device (`soundboard` section of the
+/// settings): where the sounds go and how they play.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SoundboardSettings {
+    /// Output the sounds are monitored on (`None`: the default output).
+    pub output_id: Option<String>,
+    /// The sounds play in the headphones too.
+    pub monitor: bool,
+    /// Volume of the sounds in the microphone (`0..=200` %).
+    pub mic_volume: u32,
+    /// Volume of the sounds in the headphones (`0..=200` %).
+    pub monitor_volume: u32,
+    pub mode: SoundboardMode,
+    /// The user's voice is muted while a sound plays.
+    pub mute_voice: bool,
+    /// The push-to-talk key is held while a sound plays.
+    pub push_to_talk: bool,
+    /// The key, as a `KeyboardEvent.code` (`"KeyV"`, `"F13"`…).
+    pub push_to_talk_key: Option<String>,
+    /// How long the key stays down after the last sound (ms).
+    pub push_to_talk_release_ms: u32,
+}
+
+impl Default for SoundboardSettings {
+    fn default() -> Self {
+        Self {
+            output_id: None,
+            monitor: true,
+            mic_volume: DEFAULT_SOUNDBOARD_VOLUME,
+            monitor_volume: DEFAULT_SOUNDBOARD_VOLUME,
+            mode: SoundboardMode::Cut,
+            mute_voice: false,
+            push_to_talk: false,
+            push_to_talk_key: None,
+            push_to_talk_release_ms: DEFAULT_PTT_RELEASE_MS,
+        }
+    }
+}
+
+impl SoundboardSettings {
+    /// Volumes and delay in their bounds, an unknown key dropped.
+    pub fn normalize(&mut self) {
+        self.output_id = normalized_shortcut(self.output_id.take());
+        self.mic_volume = self.mic_volume.min(MAX_SOUNDBOARD_VOLUME);
+        self.monitor_volume = self.monitor_volume.min(MAX_SOUNDBOARD_VOLUME);
+        self.push_to_talk_release_ms = self.push_to_talk_release_ms.min(MAX_PTT_RELEASE_MS);
+        self.push_to_talk_key = normalized_shortcut(self.push_to_talk_key.take())
+            .filter(|code| lc_win_audio::keys::scan_code(code).is_some());
     }
 }
 
@@ -341,6 +414,8 @@ pub struct OverlayConfig {
     pub shortcuts: ShortcutSettings,
     /// Media frame placement sent to the renderer.
     pub layout: OverlayLayout,
+    /// Soundboard engine of this device.
+    pub soundboard: SoundboardSettings,
     /// Champs écrits par une autre version (Electron) : conservés à l'écriture
     /// pour ne pas casser un rollback.
     #[serde(flatten)]
@@ -389,6 +464,7 @@ impl Default for OverlayConfig {
             profile_avatar: None,
             shortcuts: ShortcutSettings::default(),
             layout: OverlayLayout::default(),
+            soundboard: SoundboardSettings::default(),
             extra: BTreeMap::new(),
         }
     }
@@ -468,6 +544,7 @@ impl OverlayConfig {
         config.profile_avatar = string_field(map, "profileAvatar", &mut warnings);
         config.shortcuts = shortcut_settings_field(map, &mut warnings);
         config.layout = layout_field(map, &mut warnings);
+        config.soundboard = soundboard_settings_field(map, &mut warnings);
         if let Some(raw) = map.get("memberships") {
             match serde_json::from_value::<Vec<Membership>>(raw.clone()) {
                 Ok(memberships) => config.memberships = memberships,
@@ -503,6 +580,7 @@ impl OverlayConfig {
         }
         self.shortcuts.normalize();
         self.layout.normalize();
+        self.soundboard.normalize();
         self.reconcile_memberships();
     }
 
@@ -916,6 +994,65 @@ fn shortcut_settings_field(
         stop_local: string_field(object, "stopLocal", warnings),
         mute_all: string_field(object, "muteAll", warnings),
         open_board: string_field(object, "openBoard", warnings),
+    }
+}
+
+/// The `soundboard` section, field by field: an invalid field keeps its
+/// default and leaves the others.
+fn soundboard_settings_field(
+    map: &Map<String, Value>,
+    warnings: &mut Vec<String>,
+) -> SoundboardSettings {
+    let defaults = SoundboardSettings::default();
+    let Some(raw) = map.get("soundboard") else {
+        return defaults;
+    };
+    if raw.is_null() {
+        return defaults;
+    }
+    let Some(object) = raw.as_object() else {
+        warnings.push(format!(
+            "champ soundboard ignoré (attendu: objet, reçu: {raw})"
+        ));
+        return defaults;
+    };
+    let number = |key: &str, default: u32, warnings: &mut Vec<String>| match object.get(key) {
+        None => default,
+        Some(value) => match value.as_u64().and_then(|number| u32::try_from(number).ok()) {
+            Some(number) => number,
+            None => {
+                warnings.push(format!(
+                    "champ soundboard.{key} ignoré (attendu: entier, reçu: {value})"
+                ));
+                default
+            }
+        },
+    };
+    let mode = match object.get("mode") {
+        None => defaults.mode,
+        Some(value) => {
+            serde_json::from_value::<SoundboardMode>(value.clone()).unwrap_or_else(|_| {
+                warnings.push(format!(
+                    "champ soundboard.mode ignoré (attendu: cut ou overlap, reçu: {value})"
+                ));
+                defaults.mode
+            })
+        }
+    };
+    SoundboardSettings {
+        output_id: string_field(object, "outputId", warnings),
+        monitor: bool_field(object, "monitor", defaults.monitor, warnings),
+        mic_volume: number("micVolume", defaults.mic_volume, warnings),
+        monitor_volume: number("monitorVolume", defaults.monitor_volume, warnings),
+        mode,
+        mute_voice: bool_field(object, "muteVoice", defaults.mute_voice, warnings),
+        push_to_talk: bool_field(object, "pushToTalk", defaults.push_to_talk, warnings),
+        push_to_talk_key: string_field(object, "pushToTalkKey", warnings),
+        push_to_talk_release_ms: number(
+            "pushToTalkReleaseMs",
+            defaults.push_to_talk_release_ms,
+            warnings,
+        ),
     }
 }
 
@@ -1813,5 +1950,91 @@ mod tests {
             resolve_config_path(None, Some(fallback)),
             fallback.join("config.json")
         );
+    }
+
+    #[test]
+    fn the_soundboard_settings_start_from_their_defaults() {
+        let (config, warnings) = OverlayConfig::from_json_value(&json!({}));
+        assert!(warnings.is_empty(), "warnings: {warnings:?}");
+        let settings = &config.soundboard;
+        assert_eq!(settings, &SoundboardSettings::default());
+        // Monitoring on, both volumes at 100 %, nothing that touches the
+        // user's voice or keyboard until they ask.
+        assert!(settings.monitor);
+        assert_eq!((settings.mic_volume, settings.monitor_volume), (100, 100));
+        assert_eq!(settings.mode, SoundboardMode::Cut);
+        assert!(!settings.mute_voice && !settings.push_to_talk);
+        assert_eq!(settings.push_to_talk_release_ms, 300);
+    }
+
+    #[test]
+    fn the_soundboard_settings_are_read_bounded_and_written_back() {
+        let (config, warnings) = OverlayConfig::from_json_value(&json!({
+            "soundboard": {
+                "outputId": "  {0.0.0.00000000}.{headphones}  ",
+                "monitor": false,
+                "micVolume": 250,
+                "monitorVolume": 40,
+                "mode": "overlap",
+                "muteVoice": true,
+                "pushToTalk": true,
+                "pushToTalkKey": "KeyV",
+                "pushToTalkReleaseMs": 9000
+            }
+        }));
+        assert!(warnings.is_empty(), "warnings: {warnings:?}");
+        let expected = SoundboardSettings {
+            output_id: Some("{0.0.0.00000000}.{headphones}".to_string()),
+            monitor: false,
+            mic_volume: MAX_SOUNDBOARD_VOLUME,
+            monitor_volume: 40,
+            mode: SoundboardMode::Overlap,
+            mute_voice: true,
+            push_to_talk: true,
+            push_to_talk_key: Some("KeyV".to_string()),
+            push_to_talk_release_ms: MAX_PTT_RELEASE_MS,
+        };
+        assert_eq!(config.soundboard, expected);
+        assert!(!config.extra.contains_key("soundboard"));
+        let saved = serde_json::to_value(&config).expect("serializable config");
+        assert_eq!(saved["soundboard"]["micVolume"], 200);
+        assert_eq!(saved["soundboard"]["mode"], "overlap");
+        assert_eq!(saved["soundboard"]["pushToTalkKey"], "KeyV");
+        let (reloaded, warnings) = OverlayConfig::from_json_value(&saved);
+        assert!(warnings.is_empty(), "warnings: {warnings:?}");
+        assert_eq!(reloaded.soundboard, expected);
+    }
+
+    #[test]
+    fn an_invalid_soundboard_field_keeps_its_default_alone() {
+        let (config, warnings) = OverlayConfig::from_json_value(&json!({
+            "soundboard": {
+                "micVolume": "loud",
+                "mode": "shuffle",
+                "monitorVolume": -3,
+                "pushToTalkKey": "MediaPlayPause",
+                "muteVoice": true
+            }
+        }));
+        let settings = &config.soundboard;
+        assert_eq!(settings.mic_volume, DEFAULT_SOUNDBOARD_VOLUME);
+        assert_eq!(settings.monitor_volume, DEFAULT_SOUNDBOARD_VOLUME);
+        assert_eq!(settings.mode, SoundboardMode::Cut);
+        // A key the push-to-talk cannot press is dropped.
+        assert_eq!(settings.push_to_talk_key, None);
+        assert!(settings.mute_voice, "the valid field is kept");
+        for field in [
+            "soundboard.micVolume",
+            "soundboard.mode",
+            "soundboard.monitorVolume",
+        ] {
+            assert!(
+                warnings.iter().any(|warning| warning.contains(field)),
+                "{field} missing from {warnings:?}"
+            );
+        }
+        let (config, warnings) = OverlayConfig::from_json_value(&json!({ "soundboard": 3 }));
+        assert_eq!(config.soundboard, SoundboardSettings::default());
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
     }
 }

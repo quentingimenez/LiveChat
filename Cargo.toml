@@ -10,6 +10,7 @@ members = [
     "crates/lc-mic-ring",
     "crates/lc-mic-apo",
     "crates/lc-win-audio",
+    "crates/lc-audio",
     "apps/lc-server",
     "apps/lc-overlay",
     "apps/lc-mic-setup",
@@ -102,6 +103,7 @@ lc-playback = { path = "crates/lc-playback" }
 lc-discord = { path = "crates/lc-discord" }
 lc-mic-ring = { path = "crates/lc-mic-ring" }
 lc-win-audio = { path = "crates/lc-win-audio" }
+lc-audio = { path = "crates/lc-audio" }
 lc-mic-setup = { path = "apps/lc-mic-setup" }
 
 [workspace.lints.rust]

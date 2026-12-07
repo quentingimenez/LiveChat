@@ -1,0 +1,245 @@
+# Moteur audio de la soundboard (P4)
+
+L'overlay joue les sons de la soundboard de la guilde active **dans le micro de l'utilisateur**
+(par l'anneau de l'APO, voir [`soundboard-mic.md`](soundboard-mic.md)) et, s'il le veut, **dans
+son casque**. Ce document décrit ce que la P4 livre : la caisse `lc-audio`, les nouveaux modules
+de `lc-win-audio`, la synchro, le cache et la boucle de mélange de l'overlay, la section de
+réglages « Soundboard », et l'interface que les phases suivantes utilisent (raccourcis P5,
+onglet P6, enregistreur P8).
+
+## Les pièces
+
+| Pièce | Rôle |
+|---|---|
+| `crates/lc-audio` | Tout le moteur sans OS ni `unsafe` (`forbid(unsafe_code)`), testé sous Linux : décodage, mixeur, remplissage de l'anneau, dérive du casque, sélection, push-to-talk, prise pour l'enregistreur, cœur `engine::Core` |
+| `crates/lc-win-audio` | Les appels Windows du moteur : `render.rs` (flux WASAPI partagé du casque, `RenderStream`), `devices.rs` (`render_devices`, liste des sorties), `input.rs` (`SendInput` par scan code), `keys.rs` (table `KeyboardEvent.code` → scan code, compilée partout), `clock.rs` (QPC, `MmcssScope`, timer haute résolution) |
+| `apps/lc-overlay/src/soundboard/sync.rs` | Lecture de `GET /overlay/soundboard`, comparaison de deux instantanés, ordre de lecture, raccourcis de la soundboard |
+| `apps/lc-overlay/src/soundboard/cache.rs` | Fichiers des sons sur disque, téléchargements, sons décodés en mémoire |
+| `apps/lc-overlay/src/soundboard/engine.rs` | Le fil de mélange : `Io` (la couche OS), `WinIo` sous Windows, `NullIo` ailleurs et dans les tests |
+| `apps/lc-overlay/src/soundboard/devices.rs` | Quand ouvrir l'anneau de l'APO et le casque (`Opened`, derrière le trait `Devices`) : la règle se teste sans OS, `WinDevices` n'est que les appels |
+| `apps/lc-overlay/src/soundboard/mod.rs` | État partagé, interface du contrat (`dispatch`, `bindings`, `mix_tap`), synchro, événements |
+| `config.rs` (`SoundboardSettings`), `settings.rs` | Section `soundboard` des réglages de l'appareil |
+| `web/app/core/sound-engine.js`, `web/app/views/sound-engine-settings.js` | Section « Soundboard » de la page Paramètres |
+
+L'overlay ne contient toujours pas d'`unsafe` hors de `win32.rs` : l'`unsafe` audio et clavier
+est dans `lc-win-audio`.
+
+## `lc-audio`
+
+Tout tourne en `f32` stéréo entrelacé à 48 kHz (`lc_audio::RATE`, `CHANNELS`).
+
+- **Décodage** (`decode.rs`) : symphonia (MP3, AAC dans MP4, piste son d'une vidéo MP4), puis
+  rubato vers 48 kHz. Mono copié des deux côtés, plus de deux canaux réduits à gauche et droite
+  avec le centre à −3 dB. Un son est borné à `MAX_CLIP_SECONDS` (10 min, `Clip::truncated`) ; un
+  paquet illisible est sauté, un flux coupé garde ce qui précède, un fichier dont rien ne se
+  décode est refusé. Échantillons non finis remis à zéro.
+- **Mixeur** (`mixer.rs`) : mode **couper** (un nouveau son arrête les autres) ou **superposer**
+  (au plus 16 voix, la plus ancienne part en premier). Un son relancé recommence. Arrêt, coupure,
+  pause et reprise passent par un fondu de 5 ms (`FADE_FRAMES`) ; un son démarre tel quel. Gain
+  par son jusqu'à 200 %, sortie toujours finie et dans `[-1, 1]`. Les fondus se calculent sur des
+  compteurs de trames : le mixage ne dépend pas du découpage des rendus.
+- **Remplissage du micro** (`fill.rs`, `FillController`) : garde l'anneau environ 30 ms en avance
+  sur l'APO (marge qui grandit après un manque, 120 ms au plus). C'est **l'horloge du micro qui
+  donne le rythme** : on écrit ce que l'APO a consommé.
+- **Casque** (`drift.rs`, `stream.rs`) : le casque a sa propre horloge. Le mixage rendu pour le
+  micro alimente aussi un tampon du casque, rééchantillonné vers le format de la sortie ; le
+  `DriftController` corrige le rapport de rééchantillonnage (±0,2 % au plus) pour que ce tampon ne
+  se vide ni ne grossisse. Le tampon est amorcé à 30 ms (`MONITOR_LEAD_MS`) plus ce que la sortie
+  prend d'un coup : le son arrive un peu plus tard dans le casque, puis n'attend plus. Un trou
+  (micro qui cesse de lire) se signale une fois (`monitor_underrun`) et le tampon n'est réamorcé
+  qu'au retour du son du micro ; quand le lecteur de l'APO expire (1 s), le casque redonne le
+  rythme. Une sortie bloquée garde au plus 500 ms de son (`MONITOR_MAX_MS`), le plus ancien part.
+  Sans micro, le casque demande ses trames et la fin d'un son est vidée jusqu'à sa dernière trame ;
+  avec le micro, elle sort en pas entiers, suivie des 40 ms de silence que le moteur envoie encore
+  au micro (`MIC_LINGER_MS`). La correction en cours se lit par `Core::monitor_correction()`.
+  Le micro de l'APO est mono : le mixage y part en `(G + D) / 2`.
+- **Sélection** (`select.rs`) : aléatoire **sans répétition** par portée (toute la soundboard ou
+  une catégorie) — chaque son passe une fois avant qu'un autre repasse, et un nouveau tirage ne
+  commence jamais par le dernier son du précédent ; suivant et précédent parcourent l'ordre de la
+  soundboard à partir du dernier son joué, en bouclant.
+- **Push-to-talk** (`ptt.rs`, `PttMachine`) : la touche descend au début d'un son et remonte
+  après le délai de relâche quand le dernier son a fini de partir dans le micro ; un son lancé
+  pendant le délai la garde enfoncée sans second appui. Une touche **que l'utilisateur tient
+  déjà** au début d'un son est la sienne : ni appuyée ni relâchée par le moteur.
+- **Cœur** (`engine.rs`, `Core`) : un `tick(now)` par réveil du fil de mélange. Qui donne le
+  rythme, dans l'ordre : le micro (une application le lit à travers l'APO), sinon le casque,
+  sinon l'horloge murale pour que les sons avancent et finissent quand même. `is_busy(now)`,
+  demandé juste après le tick au même instant, dit s'il reste quelque chose à faire (un son
+  audible, la fin d'un son encore en route vers le micro ou le casque, la touche tenue) ; ce tick
+  a déjà dit à l'APO que le son est fini, aucun producteur ne reste donc marqué « en lecture »
+  sur un anneau vide.
+
+## Le fil de mélange de l'overlay
+
+`engine::run` tourne dans un fil à lui, sous MMCSS (« Pro Audio ») avec un timer haute
+résolution, et reçoit ses ordres par un canal (`Command`). La couche OS est derrière le trait
+`Io` : `WinIo` (section partagée de l'APO par `MicLink`, flux WASAPI du casque, `SendInput`,
+`GetTickCount64`, QPC) sous Windows, `NullIo` (horloge murale, rien d'ouvert) ailleurs et dans
+les tests.
+
+- **Au repos** (aucun son) : attente d'un ordre jusqu'à 500 ms, section de l'APO fermée. Le
+  casque reste ouvert 30 s après le dernier son (pas de délai d'ouverture au suivant) puis se
+  ferme. Au son suivant, la section est rouverte ; si aucune application n'a le micro ouvert, elle
+  n'existe pas : le son ne passe que dans le casque, nouvel essai au plus une fois par seconde
+  (seulement après un échec : un son lancé juste après un autre retrouve l'anneau tout de
+  suite).
+- **En lecture** : un tick toutes les 2 ms. Les changements de lecture sont publiés tout de suite,
+  les positions au plus 10 fois par seconde (`PUBLISH_EVERY_MS`).
+- **Sortie du casque** perdue (débranchée) : rouverte, au plus un essai par seconde ; une sortie
+  choisie qui n'existe plus retombe sur la sortie par défaut. Choisir une autre sortie rouvre le
+  casque dessus tout de suite, même juste après un échec.
+- **Son de test du micro** (`mic_test_sound`) : tant qu'il joue, le moteur laisse l'anneau au
+  carillon (`mic_setup::test_sound_active`) et ne joue que dans le casque.
+- **Arrêt** (fermeture de l'overlay) : voix rétablie, producteur marqué arrêté, touche relâchée,
+  puis réponse ; l'overlay attend au plus 500 ms.
+- **Overlay tué** : plus de battement ; l'APO repasse le micro tel quel après
+  `PRODUCER_TIMEOUT_MS` (250 ms, `lc-mic-ring`).
+
+## Synchro et cache
+
+- **Synchro** : `GET /overlay/soundboard` de la guilde active, au démarrage, au changement de
+  guilde active, à la reconnexion ou au changement du board de cette guilde, et sur
+  `soundboard.changed` (bras de `net/ws.rs`). Une seule à la fois (`SyncGate`) : une demande
+  arrivée pendant une synchro en relance une après. 401, 403 et 404 vident la soundboard ; une
+  autre erreur garde l'instantané s'il est de la même guilde.
+- **Comparaison** : deux instantanés sont « la même soundboard » au-delà des URL signées (qui
+  changent à chaque réponse). Seule une synchro qui change la soundboard appelle
+  `crate::shortcuts::reapply_for_session(app)` et émet `overlay://soundboard-changed`. Après un
+  `soundboard.changed` du serveur pour la guilde active, l'événement est relayé **une fois la
+  synchro faite** (même si rien n'a changé) ; pour une autre guilde, il est relayé tout de suite.
+  Les sons retirés sont oubliés par le moteur (arrêtés s'ils jouent).
+- **Ordre de lecture** (suivant, précédent) : les catégories dans leur ordre avec leurs sons, puis
+  les sons sans catégorie.
+- **Cache disque** : `%LOCALAPPDATA%\<identifiant de l'app>\soundboard-cache` (à côté de la
+  configuration d'une instance isolée), un fichier `<assetId>.media` par son — `assetId` limité à
+  `[A-Za-z0-9_-]{1,128}`, rien ne sort du dossier. Téléchargement un par un (500 Mio au plus par
+  fichier) dans `<assetId>.part` puis renommé. Erreurs réseau, 5xx, 429 et 403 (URL signée
+  expirée) : nouvel essai à la synchro suivante ; les autres : « failed » pour la session.
+  Au-delà de 2 Gio, les fichiers les plus anciens partent, jamais ceux de la soundboard active
+  ni le `.part` en cours.
+- **Sons décodés** : un fil de décodage, budget mémoire de 512 Mio (LRU). Un son demandé passe
+  devant les préchargements ; un préchargement n'évince jamais un son déjà décodé. Un fichier
+  illisible est supprimé et le son passe « failed ».
+- **Jouer un son pas encore sur disque** : erreur `not_cached` (le board le grise grâce à
+  `overlay://soundboard-cache`) ; aléatoire, suivant et précédent ne choisissent que des sons
+  prêts.
+
+## Interface pour les autres phases
+
+### Rust (`apps/lc-overlay/src/soundboard/mod.rs`)
+
+Conforme au contrat :
+
+```rust
+pub enum SoundboardAction { Play { item_id }, Stop, PauseToggle, Replay,
+                            Random { category_id: Option<String> }, Next, Previous }
+pub fn dispatch(app: &AppHandle<Wry>, action: SoundboardAction);      // ne bloque jamais
+pub struct SoundboardBinding { pub accelerator: String, pub action: SoundboardAction,
+                               pub label: String }
+pub fn bindings(app: &AppHandle<Wry>) -> Vec<SoundboardBinding>;
+pub fn mix_tap(app: &AppHandle<Wry>) -> Option<lc_audio::tap::MixTap>;
+```
+
+- `dispatch` depuis le fil des raccourcis (P5) : une action qui échoue (son pas en cache, aucun
+  moteur) est journalisée, jamais remontée.
+- `bindings` : un raccourci par son qui en a un (libellé : son titre), puis un par catégorie
+  avec un raccourci aléatoire (libellé : le nom de la catégorie), tirés de la dernière synchro.
+- `reapply_for_session(app)` est appelé après chaque synchro qui change la soundboard, y compris
+  quand la guilde active change.
+
+### `mix_tap` (piste A2 de l'enregistreur, P8)
+
+- Blocs de 480 trames (10 ms) en `f32` stéréo entrelacé à 48 kHz, **le mixage de la soundboard
+  avant les volumes micro et casque** (les gains par son sont appliqués).
+- Chaque bloc porte l'horodatage QPC de sa première trame (`TapBlock`), et
+  `MixTap::qpc_frequency()` donne la fréquence. Les blocs d'un tick sont étalés sur le temps qui
+  précède ce tick ; les horodatages avancent trame par trame tant qu'ils restent à moins de 20 ms
+  de l'horloge, sinon ils se recalent (après un silence, par exemple) ; un recalage ne coupe
+  pas le bloc en cours. Quand le moteur n'a plus rien à faire, le dernier bloc d'un son,
+  incomplet, est complété de silence et publié ; rien n'est écrit au repos : un trou
+  d'horodatage est un silence.
+- Anneau SPSC de 200 blocs (2 s) : l'écrivain ne bloque jamais ; un lecteur en retard d'un anneau
+  entier perd les plus anciens, comptés par `MixTap::lost()`. Un bloc réécrit pendant sa lecture
+  est compté perdu, jamais rendu déchiré (seqlock en atomiques).
+- **Un seul lecteur** : un nouvel appel remplace la prise précédente. `None` sans moteur.
+
+### Commandes et événements (fenêtre board seulement)
+
+| Commande | Entrée | Sortie |
+|---|---|---|
+| `soundboard_play` | `{ itemId }` | `()` ou erreur `not_cached`, `unknown_item`, `no_engine` |
+| `soundboard_stop`, `soundboard_pause_toggle`, `soundboard_replay`, `soundboard_next`, `soundboard_previous` | `{}` | `()` |
+| `soundboard_random` | `{ categoryId: string \| null }` | `()` |
+| `soundboard_playback_get` | `{}` | `Playback` |
+| `soundboard_cache_get` | `{}` | `{ items: { [itemId]: "ready" \| "pending" \| "failed" } }` |
+| `soundboard_outputs_get` | `{}` | `{ outputs: [{ id, name, default }] }` |
+
+- `Playback = { playing: [{ itemId, positionMs, durationMs, paused }], mode: "cut" | "overlap" }`.
+- `overlay://soundboard-playback` (`Playback`), `overlay://soundboard-cache` (même charge que
+  `soundboard_cache_get`), `overlay://soundboard-changed` (`{ guildId }`).
+- `soundboard_outputs_get` **n'est pas dans le contrat** : la section de réglages en a besoin pour
+  lister les sorties du casque (liste vide hors Windows).
+
+### Réglages (`settings_get` / `settings_set`, section `soundboard`)
+
+| Champ | Défaut | Bornes |
+|---|---|---|
+| `outputId` | `null` (sortie par défaut) | id WASAPI ou `null` |
+| `monitor` | `true` | écouter dans le casque |
+| `micVolume`, `monitorVolume` | `100` | entiers `0..=200` (%) |
+| `mode` | `"cut"` | `"cut"` ou `"overlap"` |
+| `muteVoice` | `false` | voix coupée tant qu'un son joue |
+| `pushToTalk` | `false` | |
+| `pushToTalkKey` | `null` | un `KeyboardEvent.code` que `lc-win-audio::keys` sait presser |
+| `pushToTalkReleaseMs` | `300` | `0..=2000` |
+
+Un patch invalide est refusé en entier ; un champ invalide du fichier de configuration garde sa
+valeur par défaut seul, avec un avertissement. La touche du push-to-talk est enregistrée par sa
+place (`KeyboardEvent.code`, pressée par scan code) et affichée comme la disposition du clavier
+l'imprime (`navigator.keyboard.getLayoutMap()` : la touche A d'un clavier AZERTY se lit « A »,
+pas « Q ») ; sans cette carte, par son caractère sur un clavier américain.
+
+## Tests
+
+- `crates/lc-audio/tests/` : un fichier par pièce (`decode.rs`, `mixer.rs`, `fill.rs`, `drift.rs`,
+  `engine.rs`, `tap.rs`, `ptt.rs`, `select.rs`, `properties.rs` pour les bornes), chacun avec son en-tête « Protects ». Le cœur
+  est testé avec un vrai anneau (`OwnedRing` lu par `process_block`, comme l'APO), un modèle de
+  casque à sa propre horloge et la prise de l'enregistreur.
+- `crates/lc-audio/tests/fixtures/` : fichiers de référence faits par ffmpeg comme le serveur
+  normalise les médias, 1 s chacun : `tone-440-mono-44k1.mp3` (MP3 mono 44,1 kHz, tag ID3v2),
+  `tone-440L-1000R-48k.m4a` (AAC stéréo 48 kHz, 440 Hz à gauche, 1000 Hz à droite),
+  `video-660-mono-32k.mp4` (image H.264 puis son AAC mono 32 kHz), `video-silent.mp4` (image
+  sans son).
+- `apps/lc-overlay/src/soundboard/devices.rs` : la règle d'ouverture sur un faux `Devices` ;
+  `engine.rs` : le fil de mélange sur `NullIo`, et sous Windows `WinDevices` sur les vrais
+  appareils (une sortie inconnue est introuvable, l'anneau est là ou introuvable).
+- `crates/lc-win-audio` : formats et masques de haut-parleurs, flux du casque sur la sortie par
+  défaut quand elle existe (jamais de son audible : du silence), table des touches, lecture de
+  l'état d'une touche ; `send_key` n'est jamais appelé par un test (il taperait sur le bureau).
+- `apps/lc-overlay/dev/tests/sound-engine-settings.test.mjs` : modèle de la section de réglages.
+
+## Limites connues
+
+- **Touches simulées** : une fenêtre lancée en administrateur ignore les touches de `SendInput`
+  (UIPI), et certains anti-triches aussi. La section le dit à côté de l'interrupteur.
+- **Overlay tué pendant un son avec push-to-talk** : la touche reste logiquement enfoncée pour
+  Windows jusqu'au prochain appui de l'utilisateur sur cette touche ; aucun processus ne reste
+  pour la relâcher. Un arrêt normal la relâche.
+- **Client du micro en mode RAW** : le slot MFX n'est pas traversé, la soundboard n'y est pas
+  entendue (limite de la P2).
+
+## Matrice manuelle
+
+Ce que les tests ne peuvent pas exécuter : un vrai micro avec l'APO installé (invite UAC,
+redémarrage du son), un vrai casque et une vraie application en push-to-talk. À refaire à la main
+sur un vrai PC à chaque changement du moteur :
+
+| Essai | Attendu |
+|---|---|
+| Un son de 30 min joué en boucle, Discord sur le micro, casque branché | Aucun craquement ni décalage qui grandit, ni dans le micro (test micro de Discord) ni dans le casque |
+| Overlay tué pendant un son | Le micro repasse tel quel en moins de 300 ms |
+| Couper ma voix pendant un son | Voix coupée pendant le son, revenue juste après |
+| Push-to-talk sur une touche de Discord | Discord transmet pendant le son et le délai, puis se tait |
+| Casque débranché puis rebranché pendant un son | Le son continue dans le micro, le casque reprend |
+| Changer la sortie du casque pendant un son | Le son passe sur la nouvelle sortie |
+| Son de test du micro pendant un son | Le carillon dans le micro, le son de la soundboard reste dans le casque |

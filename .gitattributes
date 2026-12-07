@@ -16,3 +16,5 @@ android/scripts/*.sh text eol=lf
 android/scripts/*.py text eol=lf
 android/gradle/verification-metadata.xml text eol=lf
 android/app/gradle.lockfile text eol=lf
+# Reference media of the soundboard decoder: bytes, never text
+crates/lc-audio/tests/fixtures/* binary

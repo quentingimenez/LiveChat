@@ -1,5 +1,5 @@
-// Main view router: settings page, or board, queue, admin or settings of the
-// active guild.
+// Main view router: settings page, or board, soundboard, queue, admin or
+// settings of the active guild.
 
 import { h } from '../core/dom.js';
 import { fitSingleLineDescriptions } from '../core/measure.js';
@@ -11,6 +11,7 @@ import { openJoinDialog } from './join.js';
 import { renderGuildSettings } from './guild-settings.js';
 import { renderQueue } from './queue.js';
 import { renderSettings } from './settings.js';
+import { renderSoundboard, subscribeSoundboard } from './soundboard.js';
 
 // Identity of the view currently in #view. Repainting the same view keeps its
 // position; a real change (page, guild, tab, admin section) starts at the top.
@@ -56,6 +57,8 @@ export function renderView() {
         h('button', { class: 'btn is-air', onClick: openJoinDialog }, 'Saisir un code'),
       ),
     );
+  } else if (state.tab === 'soundboard') {
+    view.replaceChildren(renderSoundboard());
   } else if (state.tab === 'queue') {
     view.replaceChildren(renderQueue());
   } else if (state.tab === 'admin') {
@@ -71,3 +74,11 @@ export function renderView() {
   view.scrollTop = keepScroll;
   paintedView = nextView;
 }
+
+// The soundboard repaints itself when its data or a local choice (drawer,
+// filters) changes; playback and cache updates are painted in place.
+subscribeSoundboard(() => {
+  if (state.page === 'guild' && state.activeGuildId && state.tab === 'soundboard') {
+    renderView();
+  }
+});

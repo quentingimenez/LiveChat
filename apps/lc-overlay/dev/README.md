@@ -151,6 +151,8 @@ Options de l'URL :
 | `?update=downloading` | L'updater démarre sur `downloading` (version 3.2.0) : Paramètres → Mise à jour affiche « Téléchargement de la version 3.2.0… ». |
 | `?multitrack` | Ouvre l'éditeur sur trois pistes WAV synthétisées d'un même enregistrement (« Micro », « Discord », « Jeu ») avec `openMontageFromFiles` : pistes nommées à 0 s, envois, aperçu mixé, volume et solo par piste, formes d'onde. `__mock.openMultitrack()` fait la même chose depuis la console. |
 | `?autoupdate=off` | Désactive l'installation automatique (`autoUpdate: false`) : avec `?update=downloading` ou `?update=ready`, la board affiche le bandeau de mise à jour. Dans le navigateur, l'installation échoue (pas d'installeur) et l'erreur reste dans le bandeau. |
+| `?readonly` | Session en lecture seule (invitation) d'un membre : l'onglet Soundboard se lit et joue ses sons, ses écritures répondent `403 read_only_session`. Avec `?role=guest`, l'onglet explique qu'il est réservé aux membres (`403 member_required`). |
+| `?soundboard=empty` | La soundboard de « Les Sardines » commence vide (état d'accueil de l'onglet). |
 
 Depuis la console :
 
@@ -162,6 +164,10 @@ Depuis la console :
 | `__mock.finishPlaying()` | Termine le média à l'antenne et passe au suivant. |
 | `__mock.finishPlacement(zone)` | Fait ce que fait l'overlay en fin de placement : enregistre `zone` (`{ x, y, width, height }`) ou annule (`null`), puis émet `overlay://device-settings`. |
 | `__mock.reconnect(guildId)`, `__mock.restartServer()`, `__mock.removeGuild(guildId, reason)` | Simulent les incidents de connexion et les retraits de guilde. |
+| `__mock.soundboard.cache(itemId, état)` | Passe un son de la soundboard à `ready`, `pending` ou `failed` et émet `overlay://soundboard-cache`. |
+| `__mock.soundboard.refuse(raccourci)` | Windows refuse ce raccourci : `overlay://shortcut-conflicts` le signale (`os_refused`). |
+| `__mock.soundboard.mode('overlap')` | Les sons de la soundboard se superposent au lieu de se couper. |
+| `__mock.soundboard.changed()` | Simule une modification depuis un autre appareil du membre (`overlay://soundboard-changed`). |
 
 Commandes shell simulées pour les réglages :
 
@@ -190,6 +196,28 @@ Commandes shell simulées pour les réglages :
   sans pseudo, et `pairing_code_invalid_or_expired` sinon.
 - `PATCH /overlay/profile` mémorise le pseudo et l'avatar de la guilde (avatar
   `null` pour le retirer, clé absente pour conserver la valeur).
+
+Soundboard (onglet Soundboard) :
+
+- `/overlay/soundboard/*` suit le §7.7 de `docs/rust/server-overlay.md` : lecture,
+  `PUT entries/{itemId}` (tous les réglages, absent = défaut), catégories,
+  `PUT order`, en mémoire par guilde. Les refus du serveur sont simulés :
+  `member_required` pour un invité, `read_only_session` avec `?readonly`,
+  `not_audible` pour une image ou un live, `accelerator_taken`,
+  `category_name_taken`, `order_mismatch`. Chaque écriture émet ensuite
+  `overlay://soundboard-changed`, `overlay://shortcut-conflicts` et
+  `overlay://soundboard-cache`, comme le shell après sa synchro.
+- Moteur : `soundboard_play` (erreurs `not_cached` et `unknown_item`),
+  `soundboard_stop`, `soundboard_pause_toggle`, `soundboard_replay`,
+  `soundboard_next`, `soundboard_previous`, `soundboard_random` (comme le
+  shell : `unknown_item` sans son où piocher, `not_cached` quand aucun n'est
+  prêt sur l'appareil) ; la lecture émet `overlay://soundboard-playback` dix fois par seconde. « Sad violin » est
+  en téléchargement, « Ah shit, here we go again » en échec ; un son ajouté
+  passe de `pending` à `ready` en 2,5 s.
+- Raccourcis : `soundboard_check_accelerator` compare aux raccourcis de
+  l'appareil, aux raccourcis de média du board et à la soundboard ;
+  `shortcut_conflicts_get` signale le raccourci de « Fanfare… », pris par le
+  raccourci de board de « Chat qui tombe ».
 
 ## Mode mock en détail
 

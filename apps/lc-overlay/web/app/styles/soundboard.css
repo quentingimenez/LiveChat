@@ -1,0 +1,877 @@
+/* Soundboard tab (views/soundboard.js): the member's sounds, played into the
+ * microphone.
+ *
+ * Same control-room palette as the board: slate surfaces, and amber only for
+ * what is on air, here a sound playing into the microphone (the transport
+ * light, a playing pad and its progress). Lost shortcuts are a fault, in red.
+ * Only tokens are used, so the light theme needs no rule of its own.
+ */
+
+.soundboard {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  column-gap: var(--space-5);
+  align-items: start;
+}
+
+.soundboard > .sb-head,
+.soundboard > .board-banner {
+  grid-column: 1 / -1;
+}
+
+.soundboard > .sb-body {
+  grid-column: 1;
+  min-width: 0;
+}
+
+/* --- head: transport bar and toolbar ------------------------------------ */
+/* Sticky like the board's toolbar: the transport stays in reach while the
+   sounds scroll. The negative margins put its background under the view's
+   padding, so the pads never show through at the edges. */
+.sb-head {
+  position: sticky;
+  top: -20px;
+  z-index: 4;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: -20px -24px var(--space-4);
+  padding: 20px 24px var(--space-3);
+  background: var(--slate-800);
+}
+
+.sb-transport {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: var(--space-2) var(--space-4);
+  padding: 10px 12px 10px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-m);
+  background: var(--slate-900);
+}
+
+.sb-now {
+  position: relative;
+  display: flex;
+  flex: 1 1 260px;
+  align-items: center;
+  gap: var(--space-3);
+  min-width: 0;
+  padding-bottom: 8px;
+}
+
+/* The on-air light: off (outline) when nothing plays, amber while a sound
+   goes into the microphone, hollow amber while paused. */
+.sb-now-dot {
+  flex: none;
+  width: 10px;
+  height: 10px;
+  border: 2px solid var(--text-faint);
+  border-radius: 50%;
+}
+
+.sb-transport.is-live .sb-now-dot {
+  border-color: var(--amber);
+  background: var(--amber);
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--amber) 22%, transparent);
+}
+
+.sb-transport.is-paused .sb-now-dot {
+  border-color: var(--amber);
+}
+
+.sb-now-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.sb-now-title {
+  overflow: hidden;
+  color: var(--text-soft);
+  font-weight: 600;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.sb-transport.is-live .sb-now-title,
+.sb-transport.is-paused .sb-now-title {
+  color: var(--text);
+}
+
+.sb-now-time {
+  overflow: hidden;
+  color: var(--text-faint);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.sb-now-count:empty {
+  display: none;
+}
+
+.sb-now-count {
+  flex: none;
+  padding: 0 7px;
+  border-radius: 9px;
+  background: var(--slate-600);
+  color: var(--text-soft);
+  font-size: var(--text-xs);
+}
+
+.sb-now-bar {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  left: 22px;
+  height: 3px;
+  border-radius: 2px;
+  background: var(--slate-700);
+  overflow: hidden;
+}
+
+.sb-now-fill {
+  display: block;
+  width: 0;
+  height: 100%;
+  background: var(--amber);
+}
+
+.sb-transport.is-paused .sb-now-fill {
+  background: var(--text-faint);
+}
+
+.sb-transport-buttons {
+  display: flex;
+  flex: none;
+  gap: 2px;
+}
+
+.sb-transport-btn svg {
+  width: 17px;
+  height: 17px;
+}
+
+.sb-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.sb-toolbar .sb-search {
+  flex: 1 1 120px;
+  min-width: 110px;
+  max-width: 300px;
+}
+
+.sb-favorites {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.sb-favorites svg {
+  width: 14px;
+  height: 14px;
+}
+
+.sb-sort-label {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  color: var(--text-soft);
+  font-size: var(--text-sm);
+}
+
+.sb-toolbar-spacer {
+  flex: 1 1 0;
+}
+
+/* State line: secondary information, one quiet row under the toolbar. */
+.sb-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1) var(--space-4);
+  min-height: 24px;
+  color: var(--text-soft);
+  font-size: var(--text-sm);
+}
+
+.sb-cache:empty {
+  display: none;
+}
+
+.sb-mode {
+  color: var(--text-faint);
+}
+
+.sb-count {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.btn.sb-lost {
+  height: 24px;
+  margin-left: -8px;
+  padding: 0 8px;
+  color: var(--red-text);
+}
+
+.btn.sb-lost:hover {
+  color: var(--red-text);
+}
+
+.btn.sb-lost svg {
+  width: 15px;
+  height: 15px;
+}
+
+/* --- sections ----------------------------------------------------------- */
+.sb-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-6);
+}
+
+.sb-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.sb-section-head {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: 34px;
+  border-bottom: 1px solid var(--line);
+  padding-bottom: 4px;
+}
+
+.sb-section-head[draggable='true'] {
+  cursor: grab;
+}
+
+.sb-section-title {
+  margin: 0;
+  color: var(--text);
+  font-size: var(--text-base);
+  font-weight: 600;
+}
+
+.sb-section-count {
+  color: var(--text-faint);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+}
+
+.sb-section-spacer {
+  flex: 1 1 0;
+}
+
+/* The category's random shortcut sits in the flow of its header, not over a
+   pad corner. */
+.sb-section-head .sb-section-key {
+  position: static;
+}
+
+.sb-section-head .sb-shortcut-field {
+  margin-left: var(--space-1);
+}
+
+.btn.sb-random svg {
+  width: 15px;
+  height: 15px;
+}
+
+.sb-section-empty {
+  padding: 14px;
+  border: 1px dashed var(--line);
+  border-radius: var(--radius-m);
+  color: var(--text-faint);
+  font-size: var(--text-sm);
+  text-align: center;
+}
+
+/* --- pads --------------------------------------------------------------- */
+.sb-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(208px, 1fr));
+  gap: 10px;
+  border-radius: var(--radius-m);
+}
+
+.sb-pad {
+  position: relative;
+  display: flex;
+  min-width: 0;
+  min-height: 64px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-m);
+  background: var(--slate-700);
+  transition: border-color var(--motion-card-lift) ease, background-color var(--motion-card-lift) ease;
+}
+
+.sb-pad:hover {
+  border-color: var(--field-line);
+}
+
+.sb-pad[draggable='true'] {
+  cursor: grab;
+}
+
+.sb-pad.is-open {
+  border-color: var(--text-soft);
+}
+
+/* The whole pad plays the sound: a button the size of the tile. The corners
+   on the right keep room for the shortcut and the settings button. */
+.sb-pad-play {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  padding: 9px 40px 11px 9px;
+  border: 0;
+  border-radius: inherit;
+  background: none;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.sb-pad-play:focus-visible {
+  outline-offset: -2px;
+}
+
+.sb-pad-art {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  border-radius: var(--radius-s);
+  background: var(--slate-600);
+  color: var(--text-soft);
+  overflow: hidden;
+}
+
+.sb-pad-art svg {
+  width: 20px;
+  height: 20px;
+}
+
+.sb-pad-art img,
+.sb-drawer-art img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.sb-pad-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.sb-pad-title {
+  display: -webkit-box;
+  overflow: hidden;
+  color: var(--text);
+  font-weight: 600;
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+}
+
+.sb-pad-meta {
+  display: flex;
+  gap: 6px;
+  color: var(--text-soft);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.sb-pad-meta:empty {
+  display: none;
+}
+
+.sb-pad-volume {
+  color: var(--blue-text);
+}
+
+/* The engine has not downloaded the sound yet, or could not: said on the pad
+   itself, where the click would fail. */
+.sb-pad.is-pending .sb-pad-art,
+.sb-pad.is-failed .sb-pad-art {
+  opacity: 0.55;
+}
+
+.sb-pad.is-pending .sb-pad-meta::after {
+  content: 'Téléchargement…';
+  color: var(--text-faint);
+}
+
+.sb-pad.is-failed .sb-pad-meta::after {
+  content: 'Indisponible ici';
+  color: var(--red-text);
+}
+
+.sb-pad.is-pending .sb-pad-meta,
+.sb-pad.is-failed .sb-pad-meta {
+  display: flex;
+}
+
+.sb-pad-fav {
+  position: absolute;
+  bottom: 9px;
+  left: 41px;
+  display: grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--slate-700);
+  color: var(--amber-text);
+  pointer-events: none;
+}
+
+.sb-pad-fav svg {
+  width: 12px;
+  height: 12px;
+  fill: currentColor;
+}
+
+.sb-pad-key {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  pointer-events: none;
+}
+
+.sb-pad-key kbd {
+  padding: 0 5px;
+  color: var(--text-soft);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.sb-pad-key svg,
+.shortcut-key.is-lost svg {
+  width: 13px;
+  height: 13px;
+  color: var(--red-text);
+}
+
+.sb-pad-key.is-lost kbd,
+.shortcut-key.is-lost kbd {
+  color: var(--text-faint);
+  text-decoration: line-through;
+}
+
+/* With a shortcut in the top corner, the title clears it. */
+.sb-pad:has(.sb-pad-key) .sb-pad-play {
+  padding-top: 22px;
+}
+
+.sb-pad-more {
+  position: absolute;
+  right: 4px;
+  bottom: 4px;
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border: 0;
+  border-radius: var(--radius-s);
+  background: none;
+  color: var(--text-faint);
+  cursor: pointer;
+}
+
+.sb-pad-more:hover {
+  background: var(--slate-600);
+  color: var(--text);
+}
+
+.sb-pad-more svg {
+  width: 16px;
+  height: 16px;
+}
+
+.sb-pad-progress {
+  position: absolute;
+  bottom: -1px;
+  left: -1px;
+  width: 0;
+  height: 3px;
+  border-radius: 0 2px 2px var(--radius-m);
+  background: var(--amber);
+  pointer-events: none;
+}
+
+/* On air: amber border and a faint amber wash, so a playing pad reads at a
+   glance in a full grid. */
+.sb-pad.is-playing {
+  border-color: var(--amber);
+  background: color-mix(in srgb, var(--amber) 9%, var(--slate-700));
+}
+
+.sb-pad.is-playing .sb-pad-art {
+  box-shadow: 0 0 0 2px var(--amber);
+}
+
+.sb-pad.is-paused {
+  border-color: color-mix(in srgb, var(--amber) 55%, var(--line));
+  border-style: dashed;
+}
+
+.sb-pad.is-paused .sb-pad-progress {
+  background: var(--text-faint);
+}
+
+/* --- drag and drop ------------------------------------------------------ */
+.sb-pad.is-dragging,
+.sb-section-head.is-dragging {
+  opacity: 0.45;
+}
+
+.sb-pad.is-drop-before::before,
+.sb-pad.is-drop-after::before {
+  position: absolute;
+  top: 6px;
+  bottom: 6px;
+  width: 3px;
+  border-radius: 2px;
+  background: var(--blue);
+  content: '';
+}
+
+.sb-pad.is-drop-before::before {
+  left: -7px;
+}
+
+.sb-pad.is-drop-after::before {
+  right: -7px;
+}
+
+.sb-section-head.is-drop-before {
+  box-shadow: 0 -3px 0 var(--blue);
+}
+
+.sb-section-head.is-drop-after {
+  box-shadow: 0 3px 0 var(--blue);
+}
+
+.sb-grid.is-drop-into,
+.sb-section-empty.is-drop-into {
+  outline: 2px dashed var(--blue);
+  outline-offset: 3px;
+}
+
+/* --- skeleton ----------------------------------------------------------- */
+.sb-pad.is-skeleton {
+  overflow: hidden;
+  border-color: transparent;
+}
+
+.sb-skeleton {
+  margin-top: var(--space-4);
+}
+
+/* --- drawer: one sound's settings --------------------------------------- */
+.sb-drawer {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  padding: var(--space-4);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-m);
+  background: var(--slate-800);
+  box-shadow: var(--shadow-detail);
+}
+
+/* Wide window: the drawer is a column next to the sounds and follows the
+   scroll. Narrow window: it floats over them on the right. */
+@media (min-width: 980px) {
+  .soundboard.has-drawer {
+    grid-template-columns: minmax(0, 1fr) 320px;
+  }
+
+  .sb-drawer {
+    position: sticky;
+    top: 180px;
+    grid-column: 2;
+    max-height: calc(100dvh - 200px);
+    overflow-y: auto;
+    box-shadow: none;
+  }
+}
+
+@media (max-width: 979.98px) {
+  .sb-drawer {
+    position: fixed;
+    top: 104px;
+    right: 16px;
+    z-index: 20;
+    width: min(340px, calc(100vw - var(--rail) - 32px));
+    /* Clear of the header's tabs and of the guild's playback bar below. */
+    max-height: calc(100dvh - 104px - 84px);
+    overflow-y: auto;
+  }
+}
+
+.sb-drawer-head {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-3);
+}
+
+.sb-drawer-art {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 56px;
+  height: 56px;
+  border-radius: var(--radius-s);
+  background: var(--slate-600);
+  color: var(--text-soft);
+  overflow: hidden;
+}
+
+.sb-drawer-art svg {
+  width: 24px;
+  height: 24px;
+}
+
+.sb-drawer-title {
+  flex: 1;
+  min-width: 0;
+}
+
+.sb-drawer-title h2 {
+  margin: 2px 0 2px;
+  color: var(--text);
+  font-size: var(--text-lg);
+  font-weight: 600;
+  line-height: var(--leading-tight);
+  overflow-wrap: anywhere;
+}
+
+.sb-drawer-title .meta {
+  margin: 0;
+}
+
+.sb-drawer-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.btn.sb-favorite svg {
+  width: 15px;
+  height: 15px;
+}
+
+/* editor.css styles every `.btn.is-on` in blue: the favourite keeps the
+   board's amber star, as on the board's own favourite toggle. */
+.btn.sb-favorite.is-on,
+.btn.sb-favorite.is-on:hover {
+  border-color: transparent;
+  color: var(--amber-text);
+}
+
+.btn.sb-favorite.is-on svg {
+  fill: currentColor;
+}
+
+.sb-drawer-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.sb-drawer-label {
+  color: var(--text-soft);
+  font-size: var(--text-sm);
+  font-weight: 600;
+}
+
+.sb-volume-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+.sb-volume {
+  flex: 1;
+  min-width: 0;
+}
+
+.sb-volume-value {
+  min-width: 52px;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.sb-shortcut-field {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.sb-drawer .sb-shortcut.is-empty {
+  min-height: 30px;
+  padding-inline: 10px;
+}
+
+.sb-shortcut:disabled {
+  cursor: default;
+}
+
+.sb-lost-reason {
+  flex-basis: 100%;
+  margin: 2px 0 0;
+  color: var(--red-text);
+  font-size: var(--text-xs);
+}
+
+.sb-drawer .sb-category {
+  width: 100%;
+}
+
+.sb-move {
+  display: flex;
+  gap: var(--space-1);
+}
+
+.btn.sb-remove {
+  align-self: flex-start;
+}
+
+.sb-drawer .hint {
+  margin: 0;
+  color: var(--text-faint);
+  font-size: var(--text-sm);
+}
+
+/* --- dialogs ------------------------------------------------------------ */
+.sb-pick-tools {
+  display: flex;
+  gap: var(--space-2);
+  margin: var(--space-3) 0;
+}
+
+.sb-pick-tools .field[type='search'] {
+  flex: 1;
+}
+
+.sb-pick-list,
+.sb-lost-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.sb-pick {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  min-height: 44px;
+  padding: 4px 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.sb-pick-glyph {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border-radius: var(--radius-s);
+  background: var(--slate-700);
+  color: var(--text-soft);
+}
+
+.sb-pick-glyph svg {
+  width: 16px;
+  height: 16px;
+}
+
+.sb-pick-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.sb-pick-empty {
+  padding: var(--space-5) 0;
+  color: var(--text-faint);
+  text-align: center;
+}
+
+.sb-lost-list li {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 2px var(--space-3);
+  padding: var(--space-2) 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.sb-lost-name {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.sb-lost-why {
+  grid-column: 2;
+  color: var(--text-soft);
+  font-size: var(--text-sm);
+}
+
+.sb-lost-list .btn {
+  grid-row: 1 / span 2;
+  grid-column: 3;
+}
+
+.sb-category-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  margin-top: var(--space-3);
+}
+
+.sb-field-label {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  color: var(--text-soft);
+  font-size: var(--text-sm);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root:not(.force-motion) .sb-pad {
+    transition: none;
+  }
+}

@@ -9,6 +9,7 @@ import { activeGuild, canAdmin, guildLabel, ROLE_LABELS, state } from '../core/s
 import { applyGuilds, loadAdmin, loadGuildInfo, loadQueue } from '../data.js';
 import { openGuildDialog } from './profile.js';
 import { renderRail } from './rail.js';
+import { soundboardTabCount, subscribeSoundboard } from './soundboard.js';
 import { renderView } from './view.js';
 
 export function renderHeader() {
@@ -29,8 +30,20 @@ export function renderHeader() {
   // The Administration tab shows at once for a guild whose role is admin; the
   // real permissions replace that guess as soon as the guild info lands.
   const canManage = state.info ? canAdmin() : role === 'admin';
+  // The soundboard badge counts its shortcuts that do not work on this
+  // computer (taken by another shortcut or refused by Windows).
+  const lostShortcuts = soundboardTabCount();
   const tabs = [
     ['board', 'Board', null],
+    [
+      'soundboard',
+      'Soundboard',
+      lostShortcuts || null,
+      lostShortcuts
+        ? `Soundboard (${lostShortcuts} raccourci${lostShortcuts > 1 ? 's' : ''} inactif${lostShortcuts > 1 ? 's' : ''})`
+        : null,
+      'is-warning',
+    ],
     ['queue', 'File d’attente', queueCount || null],
   ];
   if (canManage) {
@@ -101,7 +114,7 @@ export function renderHeader() {
     h(
       'div',
       { class: 'tabs', role: 'tablist' },
-      tabs.map(([id, label, count, accessibleLabel]) =>
+      tabs.map(([id, label, count, accessibleLabel, countClass]) =>
         h(
           'button',
           {
@@ -113,7 +126,7 @@ export function renderHeader() {
             onClick: () => setTab(id),
           },
           label,
-          count ? h('span', { class: 'count' }, count) : null,
+          count ? h('span', { class: countClass ? `count ${countClass}` : 'count' }, count) : null,
         ),
       ),
     ),
@@ -149,6 +162,14 @@ async function toggleMediaSound(guildId, muted, control) {
     onFinally: () => renderHeader(),
   });
 }
+
+// The lost soundboard shortcuts changed: repaint the tab badge. The first
+// read starts with the module, possibly before the window is laid out.
+subscribeSoundboard((kind) => {
+  if (kind === 'conflicts' && document.getElementById('header')) {
+    renderHeader();
+  }
+});
 
 // The device settings changed (tray, Paramètres): refresh the media sound state.
 document.addEventListener('livechat:sound', () => renderHeader());

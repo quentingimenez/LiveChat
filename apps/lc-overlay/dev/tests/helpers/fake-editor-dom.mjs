@@ -15,7 +15,28 @@ const realSetTimeout = globalThis.setTimeout;
 
 // --- Nodes ---------------------------------------------------------------
 
+// A selector list (`a, b`) matches when one of its selectors does. Commas
+// inside an attribute selector do not split it.
 function matchesSelector(node, selector) {
+  const parts = [];
+  let depth = 0;
+  let start = 0;
+  const text = String(selector);
+  for (let index = 0; index < text.length; index += 1) {
+    if (text[index] === '[') {
+      depth += 1;
+    } else if (text[index] === ']') {
+      depth -= 1;
+    } else if (text[index] === ',' && depth === 0) {
+      parts.push(text.slice(start, index));
+      start = index + 1;
+    }
+  }
+  parts.push(text.slice(start));
+  return parts.some((part) => matchesCompound(node, part));
+}
+
+function matchesCompound(node, selector) {
   let rest = String(selector).trim();
   if (!rest) {
     return false;
@@ -200,6 +221,14 @@ class FakeNode {
     }
   }
 
+  prepend(...nodes) {
+    const kept = this.children;
+    this.children = [];
+    this.append(...nodes);
+    const added = this.children;
+    this.children = [...added, ...kept.filter((child) => !added.includes(child))];
+  }
+
   appendChild(node) {
     this.append(node);
     return node;
@@ -369,8 +398,16 @@ class FakeNode {
 
   scrollIntoView() {}
 
-  // The title field puts the caret at the end of its text.
-  setSelectionRange() {}
+  // The title field puts the caret at the end of its text; the soundboard
+  // search field gets its caret back after a repaint.
+  setSelectionRange(start, end) {
+    // A slider or a box has no caret: a browser refuses.
+    if (['range', 'checkbox', 'radio', 'color', 'file'].includes(this.getAttribute('type'))) {
+      throw new Error(`InvalidStateError: no selection on a ${this.getAttribute('type')} input`);
+    }
+    this.selectionStart = start;
+    this.selectionEnd = end;
+  }
 
   getContext() {
     if (!this._context) {
@@ -394,6 +431,23 @@ class FakeNode {
 // A <video>/<audio> stand-in. Assigning `src` reports the metadata registered
 // for that URL on the next microtask, once `loadMetadata` has installed its
 // listeners. `load()` is a no-op: the fake file never needs reloading.
+// An option without a value of its own takes its text as its value, as in a
+// browser: a forgotten `value: ''` would send the label.
+class FakeOptionElement extends FakeNode {
+  constructor(tag) {
+    super(tag);
+    this._value = null;
+  }
+
+  get value() {
+    return this._value === null ? this.textContent : this._value;
+  }
+
+  set value(value) {
+    this._value = String(value);
+  }
+}
+
 class FakeMediaElement extends FakeNode {
   constructor(tag) {
     super(tag);
@@ -490,6 +544,16 @@ let fakeDocument;
 let fakeWindow;
 let fakeEnvironment;
 
+// A browser refuses an element name that is not a valid XML name
+// (`InvalidCharacterError`), an empty one included.
+function checkedTag(tag) {
+  const name = String(tag);
+  if (!/^[A-Za-z][\w.-]*$/.test(name)) {
+    throw new Error(`InvalidCharacterError: "${name}" is not a valid element name`);
+  }
+  return name;
+}
+
 function createDocument(created) {
   const document = {
     body: new FakeNode('body'),
@@ -498,16 +562,16 @@ function createDocument(created) {
     activeElement: null,
     hidden: false,
     visibilityState: 'visible',
-    createElement(tag) {
+    createElement(rawTag) {
+      const tag = checkedTag(rawTag);
+      const lower = String(tag).toLowerCase();
       const node =
-        String(tag).toLowerCase() === 'video' || String(tag).toLowerCase() === 'audio'
-          ? new FakeMediaElement(tag)
-          : new FakeNode(tag);
+        lower === 'video' || lower === 'audio' ? new FakeMediaElement(tag) : lower === 'option' ? new FakeOptionElement(tag) : new FakeNode(tag);
       created.push(node);
       return node;
     },
     createElementNS(namespace, tag) {
-      const node = new FakeNode(tag);
+      const node = new FakeNode(checkedTag(tag));
       created.push(node);
       return node;
     },
@@ -577,6 +641,7 @@ export function installFakeEditorDom() {
           }
         : listener;
     entry.__original = listener;
+    entry.__capture = options === true || Boolean(options && options.capture);
     if (!windowListeners.has(type)) {
       windowListeners.set(type, []);
     }
@@ -611,8 +676,16 @@ export function installFakeEditorDom() {
       event.stopPropagation = event.stopPropagation || function stopPropagation() {
         event.propagationStopped = true;
       };
-      for (const listener of [...(windowListeners.get(type) || [])]) {
+      // The event comes from the page: the window's capture listeners hear it
+      // first, and one that stops it keeps it from the others.
+      const listeners = [...(windowListeners.get(type) || [])];
+      for (const listener of listeners.filter((entry) => entry.__capture)) {
         listener.call(fakeWindow, event);
+      }
+      if (!event.propagationStopped) {
+        for (const listener of listeners.filter((entry) => !entry.__capture)) {
+          listener.call(fakeWindow, event);
+        }
       }
       return !event.defaultPrevented;
     },

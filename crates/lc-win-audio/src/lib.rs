@@ -14,6 +14,11 @@
 //!   key pressed by scan code ([`send_key`], [`key_down`]), the QPC clock,
 //!   MMCSS and a high-resolution timer for the mixing thread
 //!   ([`qpc_now`], [`MmcssScope`], [`HiResTimer`]).
+//! - Windows only, for the replay recorder: the audio sessions of the
+//!   outputs and the processes behind them ([`render_sessions`],
+//!   [`processes`], [`process_path`]), and [`ProcessLoopback`], the capture
+//!   of one process tree stamped by the performance counter
+//!   ([`qpc_ticks`]).
 
 pub mod args;
 pub mod keys;
@@ -27,6 +32,10 @@ mod elevate;
 #[cfg(windows)]
 mod link;
 #[cfg(windows)]
+mod loopback;
+#[cfg(windows)]
+mod sessions;
+#[cfg(windows)]
 mod token;
 
 #[cfg(windows)]
@@ -35,6 +44,10 @@ pub use devices::{capture_devices, CaptureDevice};
 pub use elevate::{run_elevated, Elevated};
 #[cfg(windows)]
 pub use link::{now_ms, LinkError, LocalSection, MicLink};
+#[cfg(windows)]
+pub use loopback::{qpc_ticks, Packet, ProcessLoopback, LOOPBACK_CHANNELS, LOOPBACK_RATE};
+#[cfg(windows)]
+pub use sessions::{process_path, processes, render_sessions, AudioSession, ProcessEntry};
 #[cfg(windows)]
 pub use token::current_user_sid;
 

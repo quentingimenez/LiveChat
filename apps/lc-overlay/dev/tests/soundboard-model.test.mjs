@@ -493,16 +493,34 @@ test('the engine refusals read in French', () => {
   assert.equal(commandErrorCode({ code: 'unknown_item', message: 'x' }), 'unknown_item');
   assert.equal(commandErrorCode({ message: 'brut' }), 'brut');
   assert.equal(commandErrorCode(null), null);
-  assert.match(playErrorMessage('not_cached'), /téléchargement/);
-  assert.match(playErrorMessage('unknown_item'), /soundboard/);
+  assert.match(playErrorMessage('not_cached'), /encore en téléchargement/);
+  assert.match(playErrorMessage('unknown_item'), /pas encore synchronisé/);
   assert.match(playErrorMessage('no_engine'), /moteur audio/);
   assert.equal(playErrorMessage('autre'), 'Lecture impossible.');
+});
+
+// The engine answers `not_cached` and `unknown_item` for one sound and for a
+// pick among several (random, next, previous) alike: the message says what
+// went wrong with what was asked.
+test('an engine refusal reads for what was asked', () => {
+  // One sound whose file could not come to this device will not come later.
+  assert.match(playErrorMessage('not_cached', { failed: true }), /n’a pas pu être téléchargé/);
+  assert.doesNotMatch(playErrorMessage('not_cached', { failed: true }), /réessaie/);
+  // A pick: nothing to pick from, or nothing ready on this device.
+  assert.match(playErrorMessage('unknown_item', { pick: true, empty: true }), /aucun son/i);
+  assert.match(playErrorMessage('unknown_item', { pick: true, empty: true, category: true }), /Cette catégorie n’a aucun son/);
+  assert.match(playErrorMessage('unknown_item', { pick: true }), /pas encore synchronisés/);
+  assert.match(playErrorMessage('not_cached', { pick: true }), /Aucun son n’est prêt sur cet appareil/);
+  assert.match(playErrorMessage('not_cached', { pick: true, category: true }), /Aucun son de cette catégorie n’est prêt/);
+  // The engine that cannot start reads the same whatever was asked.
+  assert.equal(playErrorMessage('no_engine', { pick: true, category: true }), playErrorMessage('no_engine'));
+  assert.equal(playErrorMessage('autre', { pick: true }), 'Lecture impossible.');
 });
 
 test('a refusal code is read without the spaces around it', () => {
   assert.equal(commandErrorCode('  not_cached\n'), 'not_cached');
   assert.equal(commandErrorCode(new Error(' no_engine ')), 'no_engine');
-  assert.match(playErrorMessage(commandErrorCode(' unknown_item ')), /soundboard/);
+  assert.match(playErrorMessage(commandErrorCode(' unknown_item ')), /pas encore synchronisé/);
 });
 
 test('a refusal without a readable code has none', () => {

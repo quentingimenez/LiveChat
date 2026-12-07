@@ -598,6 +598,35 @@ test('a favorite flips on the board item and comes back when refused', async () 
   assert.equal(entryOf(env.store, 's-boom').item.favorite, true);
 });
 
+test('an engine refusal is read for the sound or the pick asked', async () => {
+  const env = await loaded({
+    commands: { soundboard_play: 'not_cached', soundboard_random: 'unknown_item', soundboard_next: 'not_cached', soundboard_previous: 'unknown_item' },
+  });
+  env.store.applyCache({ items: { 's-boom': 'pending', 's-door': 'failed' } });
+  assert.match((await env.store.play('s-boom')).message, /encore en téléchargement/);
+  // A sound marked unavailable here will not be downloaded later.
+  assert.match((await env.store.play('s-door')).message, /n’a pas pu être téléchargé/);
+  env.commandAnswers.set('soundboard_play', 'unknown_item');
+  assert.match((await env.store.play('s-bruh')).message, /pas encore synchronisé/);
+  // The soundboard shown has sounds: the engine's copy lags behind.
+  assert.match((await env.store.random('c-m')).message, /pas encore synchronisés/);
+  assert.match((await env.store.random(null)).message, /pas encore synchronisés/);
+  assert.match((await env.store.transport('previous')).message, /pas encore synchronisés/);
+  assert.match((await env.store.transport('next')).message, /Aucun son n’est prêt sur cet appareil/);
+  env.commandAnswers.set('soundboard_random', 'not_cached');
+  assert.match((await env.store.random('c-b')).message, /Aucun son de cette catégorie n’est prêt/);
+  assert.match((await env.store.random(null)).message, /Aucun son n’est prêt sur cet appareil/);
+});
+
+test('a pick refused on an empty soundboard or category says it has no sound', async () => {
+  const env = await loaded({ commands: { soundboard_random: 'unknown_item', soundboard_next: 'unknown_item' } });
+  env.store.soundboard.categories.push({ id: 'c-x', name: 'Vide', position: 2, randomAccelerator: null });
+  assert.match((await env.store.random('c-x')).message, /Cette catégorie n’a aucun son/);
+  env.store.soundboard.entries.length = 0;
+  assert.match((await env.store.random(null)).message, /Ta soundboard n’a aucun son/);
+  assert.match((await env.store.transport('next')).message, /Ta soundboard n’a aucun son/);
+});
+
 test('the engine commands and their refusals', async () => {
   const env = await loaded({ commands: { soundboard_play: 'not_cached', soundboard_next: new Error('no_engine') } });
   const refused = await env.store.play('s-boom');

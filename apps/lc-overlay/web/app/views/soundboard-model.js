@@ -38,11 +38,23 @@ export const ERROR_MESSAGES = {
   soundboard_categories_full: 'Tu as déjà 50 catégories, le maximum.',
 };
 
-// Refusals of the shell's engine (`soundboard_play` and the transport).
-const PLAY_MESSAGES = {
+// Refusals of the shell's engine. `not_cached` and `unknown_item` answer one
+// sound (`soundboard_play`) and a pick among several (random, next,
+// previous) alike: the message depends on what was asked.
+const NO_ENGINE_MESSAGE = 'Le moteur audio n’est pas prêt : vérifie le micro de la soundboard dans les Paramètres.';
+const SOUND_MESSAGES = {
+  // The engine's copy of the soundboard does not have it (yet).
+  unknown_item: 'Ce son n’est pas encore synchronisé sur cet appareil : réessaie dans un instant.',
   not_cached: 'Ce son est encore en téléchargement sur cet appareil : réessaie dans un instant.',
-  unknown_item: 'Ce son n’est plus dans la soundboard de cet appareil : elle va être resynchronisée.',
-  no_engine: 'Le moteur audio n’est pas prêt : vérifie le micro de la soundboard dans les Paramètres.',
+  failed: 'Ce son n’a pas pu être téléchargé sur cet appareil : il ne peut pas y être joué.',
+};
+const PICK_MESSAGES = {
+  empty: 'Ta soundboard n’a aucun son : ajoute-en depuis le board.',
+  emptyCategory: 'Cette catégorie n’a aucun son.',
+  // The soundboard shown has sounds, the engine's copy none yet.
+  unknown_item: 'Les sons ne sont pas encore synchronisés sur cet appareil : réessaie dans un instant.',
+  not_cached: 'Aucun son n’est prêt sur cet appareil : ils sont en téléchargement ou indisponibles ici.',
+  notCachedCategory: 'Aucun son de cette catégorie n’est prêt sur cet appareil : ils sont en téléchargement ou indisponibles ici.',
 };
 
 // Where a shortcut already lives (`source` of the shell's shortcut plan).
@@ -352,8 +364,26 @@ export function commandErrorCode(error) {
   return null;
 }
 
-export function playErrorMessage(code) {
-  return PLAY_MESSAGES[code] || 'Lecture impossible.';
+// `context`: `pick` for random, next and previous, `category` when the pick
+// keeps to one category, `empty` when the soundboard (or that category) shown
+// has no sound, `failed` when the sound asked is unavailable on this device.
+export function playErrorMessage(code, context = {}) {
+  if (code === 'no_engine') {
+    return NO_ENGINE_MESSAGE;
+  }
+  if (context.pick && code === 'unknown_item') {
+    if (context.empty) {
+      return context.category ? PICK_MESSAGES.emptyCategory : PICK_MESSAGES.empty;
+    }
+    return PICK_MESSAGES.unknown_item;
+  }
+  if (context.pick && code === 'not_cached') {
+    return context.category ? PICK_MESSAGES.notCachedCategory : PICK_MESSAGES.not_cached;
+  }
+  if (code === 'not_cached' && context.failed) {
+    return SOUND_MESSAGES.failed;
+  }
+  return SOUND_MESSAGES[code] || 'Lecture impossible.';
 }
 
 // Message of a `soundboard_check_accelerator` refusal, or null when the

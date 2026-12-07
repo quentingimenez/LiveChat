@@ -17,6 +17,7 @@
 
 import {
   accessOf,
+  cacheStateOf,
   checkRefusal,
   clampVolume,
   commandErrorCode,
@@ -462,7 +463,7 @@ export function createSoundboardStore(deps) {
     },
 
     play(itemId) {
-      return run('soundboard_play', { itemId });
+      return run('soundboard_play', { itemId }, { failed: cacheStateOf(store.cache, itemId) === 'failed' });
     },
 
     transport(action) {
@@ -470,11 +471,11 @@ export function createSoundboardStore(deps) {
       if (!name) {
         return Promise.resolve(failure('unknown_action', 'Commande inconnue.'));
       }
-      return run(name, {});
+      return run(name, {}, action === 'next' || action === 'previous' ? pickContext(null) : {});
     },
 
     random(categoryId) {
-      return run('soundboard_random', { categoryId: categoryId || null });
+      return run('soundboard_random', { categoryId: categoryId || null }, pickContext(categoryId || null));
     },
 
     // Reads the engine state, the cache and the lost shortcuts once; the
@@ -632,13 +633,20 @@ export function createSoundboardStore(deps) {
     }
   }
 
-  async function run(name, payload) {
+  // What a pick (random, next, previous) is made from, for its refusal.
+  function pickContext(categoryId) {
+    const { entries } = store.soundboard;
+    const pool = categoryId ? entries.filter((entry) => entry.categoryId === categoryId) : entries;
+    return { pick: true, category: Boolean(categoryId), empty: pool.length === 0 };
+  }
+
+  async function run(name, payload, context) {
     try {
       await command(name, payload);
       return OK;
     } catch (error) {
       const code = commandErrorCode(error);
-      return failure(code, playErrorMessage(code));
+      return failure(code, playErrorMessage(code, context));
     }
   }
 

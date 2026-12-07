@@ -1072,10 +1072,15 @@
     return Promise.resolve(null);
   }
 
+  // Like the shell (P4): nothing to pick from is `unknown_item`, nothing
+  // ready on this device `not_cached`.
   function stepSound(delta) {
+    if (activeSoundboardEntries().length === 0) {
+      return Promise.reject('unknown_item');
+    }
     const entries = activeSoundboardEntries().filter((entry) => (soundboardCacheStates[entry.itemId] || 'ready') === 'ready');
     if (entries.length === 0) {
-      return Promise.resolve(null);
+      return Promise.reject('not_cached');
     }
     const last = soundboardHistory[soundboardHistory.length - 1];
     const index = entries.findIndex((entry) => entry.itemId === last);
@@ -1084,10 +1089,12 @@
   }
 
   function randomSound(categoryId) {
-    const pool = activeSoundboardEntries().filter(
-      (entry) => (categoryId === null || entry.categoryId === categoryId) && (soundboardCacheStates[entry.itemId] || 'ready') === 'ready',
-    );
-    return pool.length > 0 ? startSound(pool[Math.floor(Math.random() * pool.length)].itemId) : Promise.resolve(null);
+    const candidates = activeSoundboardEntries().filter((entry) => categoryId === null || entry.categoryId === categoryId);
+    if (candidates.length === 0) {
+      return Promise.reject('unknown_item');
+    }
+    const pool = candidates.filter((entry) => (soundboardCacheStates[entry.itemId] || 'ready') === 'ready');
+    return pool.length > 0 ? startSound(pool[Math.floor(Math.random() * pool.length)].itemId) : Promise.reject('not_cached');
   }
 
   // Shortcuts (P5): the soundboard's hotkeys compete with the device

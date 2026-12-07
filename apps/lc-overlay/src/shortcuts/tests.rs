@@ -262,6 +262,11 @@ fn each_settings_field_has_its_level_action_and_label() {
             Source::SoundboardLocal,
             Action::Soundboard(SoundboardAction::Previous),
         ),
+        (
+            "shortcuts.soundboardSaveReplay",
+            Source::SoundboardLocal,
+            Action::SaveReplay,
+        ),
     ];
     let fields: Vec<_> = ShortcutSettings::default()
         .entries()
@@ -295,6 +300,7 @@ fn every_set_settings_field_is_wanted_with_its_own_combination() {
         soundboard_random: set("Ctrl+Alt+8"),
         soundboard_next: set("Ctrl+Alt+9"),
         soundboard_previous: set("Ctrl+Alt+0"),
+        soundboard_save_replay: set("Ctrl+Shift+0"),
     };
     let got: Vec<_> = wanted(&shortcuts, &MediaBindings::default(), &[])
         .into_iter()
@@ -315,6 +321,7 @@ fn every_set_settings_field_is_wanted_with_its_own_combination() {
         ("shortcuts.soundboardRandom", "Ctrl+Alt+8"),
         ("shortcuts.soundboardNext", "Ctrl+Alt+9"),
         ("shortcuts.soundboardPrevious", "Ctrl+Alt+0"),
+        ("shortcuts.soundboardSaveReplay", "Ctrl+Shift+0"),
     ];
     let expected: Vec<_> = expected
         .iter()
@@ -1296,6 +1303,7 @@ fn a_pressed_shortcut_runs_only_when_its_action_is_allowed() {
             Action::MuteAll,
             Action::OpenBoard,
             Action::Soundboard(SoundboardAction::Next),
+            Action::SaveReplay,
         ] {
             assert!(always.runs(enabled, guest), "{always:?}, {context}");
         }

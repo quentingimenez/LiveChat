@@ -192,6 +192,7 @@
       soundboardRandom: null,
       soundboardNext: null,
       soundboardPrevious: null,
+      soundboardSaveReplay: null,
     },
     layout: { zone: { x: 0, y: 0, width: 1, height: 1 }, align: 'center' },
     placing: false,
@@ -655,7 +656,7 @@
       if (shortcuts === null) {
         next.shortcuts = {
           stop: null, stopLocal: null, muteAll: null, openBoard: null,
-          soundboardStop: null, soundboardPause: null, soundboardReplay: null, soundboardRandom: null, soundboardNext: null, soundboardPrevious: null,
+          soundboardStop: null, soundboardPause: null, soundboardReplay: null, soundboardRandom: null, soundboardNext: null, soundboardPrevious: null, soundboardSaveReplay: null,
         };
       } else if (!shortcuts || typeof shortcuts !== 'object') {
         return settingsError('shortcuts', 'Raccourcis invalides.');

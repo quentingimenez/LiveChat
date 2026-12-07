@@ -54,6 +54,12 @@ fréquence ou une section rouverte, la source repart sur sa propre heure.
 
 ## La sauvegarde
 
+On sauve depuis la section de Paramètres ou par le raccourci global « Sauver le replay »
+(`shortcuts.soundboardSaveReplay`, au niveau des actions de la soundboard : il n'existe pas en
+mode invité). Un raccourci qui ne peut pas sauver (enregistreur éteint ou indisponible, rien
+entendu, échec d'encodage) le dit au board par `overlay://recorder-save-failed` (`{ code }`),
+affiché en toast.
+
 1. Le replay s'arrête 100 ms avant le clic : les derniers paquets de chaque source sont arrivés.
 2. Chaque piste qui a du son devient un fichier FLAC 48 kHz 16 bits (mono pour le micro,
    stéréo sinon), nommé `A3-Discord.flac`. Les pistes muettes sont écartées.
@@ -88,7 +94,8 @@ le replay qui attendait le board ; une sauvegarde encore en cours à ce moment n
   section en mémoire écrite par le vrai chemin de l'APO (`recorder::sources`).
 - JS : `apps/lc-overlay/dev/tests/recorder.test.mjs`.
 - Board simulé : `dev/board-mock.html?settings&recorder`, puis `__mock.saveReplay()` dans la
-  console, ouvre un faux replay de trois pistes dans l'éditeur.
+  console, ouvre un faux replay de trois pistes dans l'éditeur ; `__mock.pressSaveReplay()` simule le
+  raccourci.
 
 ## Matrice manuelle
 

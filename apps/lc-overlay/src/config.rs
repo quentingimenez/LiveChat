@@ -194,6 +194,8 @@ pub struct ShortcutSettings {
     pub soundboard_next: Option<String>,
     /// Soundboard: play the previous sound.
     pub soundboard_previous: Option<String>,
+    /// Replay recorder: save the last seconds and open them in the editor.
+    pub soundboard_save_replay: Option<String>,
 }
 
 impl ShortcutSettings {
@@ -208,10 +210,11 @@ impl ShortcutSettings {
         self.soundboard_random = normalized_shortcut(self.soundboard_random.take());
         self.soundboard_next = normalized_shortcut(self.soundboard_next.take());
         self.soundboard_previous = normalized_shortcut(self.soundboard_previous.take());
+        self.soundboard_save_replay = normalized_shortcut(self.soundboard_save_replay.take());
     }
 
     /// Every action as `(settings field, accelerator)`, in registration order.
-    pub fn entries(&self) -> [(&'static str, Option<&str>); 10] {
+    pub fn entries(&self) -> [(&'static str, Option<&str>); 11] {
         [
             ("shortcuts.stop", self.stop.as_deref()),
             ("shortcuts.stopLocal", self.stop_local.as_deref()),
@@ -234,6 +237,10 @@ impl ShortcutSettings {
             (
                 "shortcuts.soundboardPrevious",
                 self.soundboard_previous.as_deref(),
+            ),
+            (
+                "shortcuts.soundboardSaveReplay",
+                self.soundboard_save_replay.as_deref(),
             ),
         ]
     }
@@ -1044,6 +1051,7 @@ fn shortcut_settings_field(
         soundboard_random: string_field(object, "soundboardRandom", warnings),
         soundboard_next: string_field(object, "soundboardNext", warnings),
         soundboard_previous: string_field(object, "soundboardPrevious", warnings),
+        soundboard_save_replay: string_field(object, "soundboardSaveReplay", warnings),
     }
 }
 
@@ -1625,7 +1633,8 @@ mod tests {
                 "soundboardReplay": "Ctrl+Alt+3",
                 "soundboardRandom": "Ctrl+Alt+4",
                 "soundboardNext": "Ctrl+Alt+5",
-                "soundboardPrevious": "  "
+                "soundboardPrevious": "  ",
+                "soundboardSaveReplay": "  Ctrl+Shift+R "
             }
         }));
         assert!(warnings.is_empty(), "warnings: {warnings:?}");
@@ -1636,6 +1645,10 @@ mod tests {
         assert_eq!(shortcuts.soundboard_random.as_deref(), Some("Ctrl+Alt+4"));
         assert_eq!(shortcuts.soundboard_next.as_deref(), Some("Ctrl+Alt+5"));
         assert!(shortcuts.soundboard_previous.is_none(), "blank means none");
+        assert_eq!(
+            shortcuts.soundboard_save_replay.as_deref(),
+            Some("Ctrl+Shift+R")
+        );
 
         let fields: Vec<_> = shortcuts
             .entries()
@@ -1649,6 +1662,7 @@ mod tests {
             "shortcuts.soundboardRandom",
             "shortcuts.soundboardNext",
             "shortcuts.soundboardPrevious",
+            "shortcuts.soundboardSaveReplay",
         ] {
             assert!(fields.contains(&field), "{field} is a registered action");
         }

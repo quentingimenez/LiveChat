@@ -530,6 +530,11 @@ fn apply_shortcuts_patch(
                     "shortcuts.soundboardPrevious",
                     &mut local.soundboard_previous,
                 ),
+                (
+                    "soundboardSaveReplay",
+                    "shortcuts.soundboardSaveReplay",
+                    &mut local.soundboard_save_replay,
+                ),
             ] {
                 if let Some(value) = text_or_null(shortcuts, key, field)? {
                     *slot = value;
@@ -1266,6 +1271,7 @@ mod tests {
             ("soundboardRandom", "Ctrl+Alt+4"),
             ("soundboardNext", "Ctrl+Alt+5"),
             ("soundboardPrevious", "Ctrl+Alt+6"),
+            ("soundboardSaveReplay", "Ctrl+Alt+7"),
         ];
         let mut config = paired_config();
         for (field, accelerator) in fields {
@@ -1318,6 +1324,7 @@ mod tests {
                 crate::shortcuts::MANUAL_RELOAD_ACCELERATOR,
             ),
             ("soundboardReplay", "not a key"),
+            ("soundboardSaveReplay", "Ctrl+Alt+N"),
         ] {
             let error = apply_settings_patch(
                 &config,

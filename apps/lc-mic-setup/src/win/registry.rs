@@ -1,0 +1,788 @@
+//! Registry reads and writes of the helper: the endpoint values of the plan,
+//! the COM and APO registration, and the helper's own key.
+//!
+//! The endpoint keys belong to the audio service: an administrator writes
+//! them only through backup/restore semantics, with `SeBackupPrivilege` and
+//! `SeRestorePrivilege` enabled (`enable_privileges`).
+#![allow(unsafe_code)]
+
+use lc_mic_ring::install::{
+    APO_CLSID, REGISTRY_KEY, VALUE_APO_VERSION, VALUE_BACKUP, VALUE_DISABLED, VALUE_DLL_PATH,
+    VALUE_ENDPOINT, VALUE_USER_SID,
+};
+use lc_mic_setup::plan::{Endpoint, Value, COMPOSITE_MFX, DISABLE_SYSFX, MFX, MFX_MODES};
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_FILE_NOT_FOUND, ERROR_NOT_ALL_ASSIGNED, HANDLE, LUID,
+};
+use windows::Win32::Security::{
+    AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES, SE_BACKUP_NAME,
+    SE_PRIVILEGE_ENABLED, SE_RESTORE_NAME, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegDeleteTreeW, RegDeleteValueW, RegEnumValueW,
+    RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_ALL_ACCESS,
+    KEY_READ, REG_OPEN_CREATE_OPTIONS, REG_OPTION_NON_VOLATILE, REG_VALUE_TYPE,
+};
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows_core::{HSTRING, PCWSTR, PWSTR};
+
+/// Capture endpoints of the audio service.
+const CAPTURE: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Capture";
+
+pub type Res<T> = Result<T, String>;
+
+/// Options of a `Mode::Restore` open: backup/restore semantics, which need
+/// the privileges only the elevated helper holds. The tests run unelevated
+/// against a redirected HKLM (`fake::Hklm`), where plain options reach the
+/// same keys; this is the one line they do not run as shipped.
+#[cfg(not(test))]
+const RESTORE_OPTIONS: REG_OPEN_CREATE_OPTIONS =
+    windows::Win32::System::Registry::REG_OPTION_BACKUP_RESTORE;
+#[cfg(test)]
+const RESTORE_OPTIONS: REG_OPEN_CREATE_OPTIONS = REG_OPTION_NON_VOLATILE;
+
+/// An open key, closed on drop.
+pub struct Key(HKEY);
+
+impl Drop for Key {
+    fn drop(&mut self) {
+        // SAFETY: the key is open and closed once.
+        unsafe {
+            let _closed = RegCloseKey(self.0);
+        }
+    }
+}
+
+/// How to open a key.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Read,
+    /// Create if missing, read and write.
+    Write,
+    /// Create if missing, with backup/restore semantics (endpoint keys).
+    Restore,
+}
+
+/// Opens `HKLM\path`; `None` when reading a missing key.
+pub fn open(path: &str, mode: Mode) -> Res<Option<Key>> {
+    let mut key = HKEY::default();
+    let name = HSTRING::from(path);
+    // SAFETY: `key` receives the handle; strings live for the call.
+    let status = unsafe {
+        match mode {
+            Mode::Read => RegOpenKeyExW(HKEY_LOCAL_MACHINE, &name, None, KEY_READ, &mut key),
+            Mode::Write | Mode::Restore => {
+                let options = if mode == Mode::Restore {
+                    RESTORE_OPTIONS
+                } else {
+                    REG_OPTION_NON_VOLATILE
+                };
+                RegCreateKeyExW(
+                    HKEY_LOCAL_MACHINE,
+                    &name,
+                    None,
+                    PCWSTR::null(),
+                    options,
+                    KEY_ALL_ACCESS,
+                    None,
+                    &mut key,
+                    None,
+                )
+            }
+        }
+    };
+    if status.is_ok() {
+        Ok(Some(Key(key)))
+    } else if mode == Mode::Read && status == ERROR_FILE_NOT_FOUND {
+        Ok(None)
+    } else {
+        Err(format!("open HKLM\\{path}: {status:?}"))
+    }
+}
+
+impl Key {
+    pub fn get(&self, name: &str) -> Option<Value> {
+        let name = HSTRING::from(name);
+        let mut kind = REG_VALUE_TYPE::default();
+        let mut len = 0u32;
+        // SAFETY: size query, no buffer.
+        let sized =
+            unsafe { RegQueryValueExW(self.0, &name, None, Some(&mut kind), None, Some(&mut len)) };
+        if sized.is_err() {
+            return None;
+        }
+        let mut data = vec![0u8; usize::try_from(len).ok()?];
+        // SAFETY: `data` holds `len` writable bytes.
+        let read = unsafe {
+            RegQueryValueExW(
+                self.0,
+                &name,
+                None,
+                Some(&mut kind),
+                Some(data.as_mut_ptr()),
+                Some(&mut len),
+            )
+        };
+        if read.is_err() {
+            return None;
+        }
+        data.truncate(usize::try_from(len).ok()?);
+        Some(Value { kind: kind.0, data })
+    }
+
+    pub fn set(&self, name: &str, value: &Value) -> Res<()> {
+        // SAFETY: the data slice lives for the call.
+        let status = unsafe {
+            RegSetValueExW(
+                self.0,
+                &HSTRING::from(name),
+                None,
+                REG_VALUE_TYPE(value.kind),
+                Some(&value.data),
+            )
+        };
+        status.ok().map_err(|e| format!("set {name}: {e}"))
+    }
+
+    pub fn delete(&self, name: &str) -> Res<()> {
+        // SAFETY: plain call on an open key.
+        let status = unsafe { RegDeleteValueW(self.0, &HSTRING::from(name)) };
+        if status.is_ok() || status == ERROR_FILE_NOT_FOUND {
+            Ok(())
+        } else {
+            Err(format!("delete {name}: {status:?}"))
+        }
+    }
+
+    /// Sets `value`, or deletes the value for `None`.
+    pub fn put(&self, name: &str, value: Option<&Value>) -> Res<()> {
+        match value {
+            Some(value) => self.set(name, value),
+            None => self.delete(name),
+        }
+    }
+
+    /// Names of every value of the key.
+    pub fn names(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for index in 0u32.. {
+            let mut name = [0u16; 512];
+            let mut len = u32::try_from(name.len()).unwrap_or(0);
+            // SAFETY: `name` holds `len` UTF-16 units; data is not read.
+            let status = unsafe {
+                RegEnumValueW(
+                    self.0,
+                    index,
+                    Some(PWSTR(name.as_mut_ptr())),
+                    &mut len,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            };
+            if status.is_err() {
+                break;
+            }
+            let len = usize::try_from(len).unwrap_or(0).min(name.len());
+            out.push(String::from_utf16_lossy(
+                name.get(..len).unwrap_or_default(),
+            ));
+        }
+        out
+    }
+
+    pub fn get_sz(&self, name: &str) -> Option<String> {
+        self.get(name).and_then(|v| v.as_sz())
+    }
+
+    pub fn get_dword(&self, name: &str) -> Option<u32> {
+        self.get(name).and_then(|v| v.as_dword())
+    }
+}
+
+/// Enables the backup and restore privileges; fails when not elevated.
+pub fn enable_privileges() -> Res<()> {
+    let mut token = HANDLE::default();
+    // SAFETY: opens our own process token.
+    unsafe {
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            &mut token,
+        )
+    }
+    .map_err(|e| e.to_string())?;
+    let result = (|| {
+        for name in [SE_BACKUP_NAME, SE_RESTORE_NAME] {
+            let mut luid = LUID::default();
+            // SAFETY: `luid` receives the privilege id.
+            unsafe { LookupPrivilegeValueW(PCWSTR::null(), name, &mut luid) }
+                .map_err(|e| e.to_string())?;
+            let privileges = TOKEN_PRIVILEGES {
+                PrivilegeCount: 1,
+                Privileges: [LUID_AND_ATTRIBUTES {
+                    Luid: luid,
+                    Attributes: SE_PRIVILEGE_ENABLED,
+                }],
+            };
+            // SAFETY: adjusts our own token with a well-formed structure.
+            unsafe { AdjustTokenPrivileges(token, false, Some(&privileges), 0, None, None) }
+                .map_err(|e| e.to_string())?;
+            // SAFETY: reads this thread's last error, right after the call.
+            if unsafe { GetLastError() } == ERROR_NOT_ALL_ASSIGNED {
+                return Err(
+                    "run as administrator: the backup/restore privileges are not held".to_owned(),
+                );
+            }
+        }
+        Ok(())
+    })();
+    // SAFETY: the token handle is ours and closed once.
+    unsafe {
+        drop(CloseHandle(token));
+    }
+    result
+}
+
+pub(super) fn endpoint_path(guid: &str) -> String {
+    format!(r"{CAPTURE}\{guid}")
+}
+
+/// True when `guid` is a capture endpoint of this PC.
+pub fn endpoint_exists(guid: &str) -> Res<bool> {
+    Ok(open(&endpoint_path(guid), Mode::Read)?.is_some())
+}
+
+/// The plan's values of an endpoint.
+pub fn read_endpoint(guid: &str) -> Res<Endpoint> {
+    let fx = open(
+        &format!(r"{}\FxProperties", endpoint_path(guid)),
+        Mode::Read,
+    )?;
+    let props = open(&format!(r"{}\Properties", endpoint_path(guid)), Mode::Read)?;
+    let tracked = [MFX, COMPOSITE_MFX, MFX_MODES];
+    Ok(Endpoint {
+        fx_key: fx.is_some(),
+        fx_others: fx.as_ref().is_some_and(|k| {
+            k.names()
+                .iter()
+                .any(|n| !tracked.iter().any(|t| t.eq_ignore_ascii_case(n)))
+        }),
+        mfx: fx.as_ref().and_then(|k| k.get(MFX)),
+        composite_mfx: fx.as_ref().and_then(|k| k.get(COMPOSITE_MFX)),
+        mfx_modes: fx.as_ref().and_then(|k| k.get(MFX_MODES)),
+        disable_sysfx: props.as_ref().and_then(|k| k.get(DISABLE_SYSFX)),
+    })
+}
+
+/// Writes the values that differ between `current` and `target`.
+pub fn write_endpoint(guid: &str, current: &Endpoint, target: &Endpoint) -> Res<()> {
+    let fx_path = format!(r"{}\FxProperties", endpoint_path(guid));
+    if target.fx_key {
+        let fx = open(&fx_path, Mode::Restore)?.ok_or("FxProperties")?;
+        for (name, before, after) in [
+            (COMPOSITE_MFX, &current.composite_mfx, &target.composite_mfx),
+            (MFX_MODES, &current.mfx_modes, &target.mfx_modes),
+        ] {
+            if before != after {
+                fx.put(name, after.as_ref())?;
+            }
+        }
+    } else if current.fx_key {
+        // Back to "no FxProperties key": remove our values, then the key if
+        // nothing else is left in it.
+        if let Some(fx) = open(&fx_path, Mode::Restore)? {
+            fx.delete(COMPOSITE_MFX)?;
+            fx.delete(MFX_MODES)?;
+            let empty = fx.names().is_empty();
+            drop(fx);
+            if empty {
+                // SAFETY: deletes an empty key by path.
+                let status =
+                    unsafe { RegDeleteKeyW(HKEY_LOCAL_MACHINE, &HSTRING::from(fx_path.as_str())) };
+                if status.is_err() {
+                    return Err(format!("delete FxProperties: {status:?}"));
+                }
+            }
+        }
+    }
+    if current.disable_sysfx != target.disable_sysfx {
+        let props = open(
+            &format!(r"{}\Properties", endpoint_path(guid)),
+            Mode::Restore,
+        )?
+        .ok_or("Properties")?;
+        props.put(DISABLE_SYSFX, target.disable_sysfx.as_ref())?;
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------------ registration
+
+fn com_path() -> String {
+    format!(r"SOFTWARE\Classes\CLSID\{APO_CLSID}")
+}
+
+fn apo_path() -> String {
+    format!(r"SOFTWARE\Classes\AudioEngine\AudioProcessingObjects\{APO_CLSID}")
+}
+
+/// The DLL as an in-process COM server and as an audio processing object.
+pub fn register_com(dll: &str, friendly: &str) -> Res<()> {
+    let com = open(&com_path(), Mode::Write)?.ok_or("CLSID")?;
+    com.set("", &Value::sz(friendly))?;
+    let inproc =
+        open(&format!(r"{}\InprocServer32", com_path()), Mode::Write)?.ok_or("InprocServer32")?;
+    inproc.set("", &Value::sz(dll))?;
+    inproc.set("ThreadingModel", &Value::sz("Both"))?;
+    let apo = open(&apo_path(), Mode::Write)?.ok_or("AudioProcessingObjects")?;
+    apo.set("FriendlyName", &Value::sz(friendly))?;
+    apo.set("Copyright", &Value::sz("LiveChat"))?;
+    for (name, value) in [
+        ("MajorVersion", lc_mic_ring::install::APO_VERSION),
+        ("MinorVersion", 0),
+        // APO_FLAG_DEFAULT: rate, sample size and channel count must match.
+        ("Flags", 0xE),
+        ("MinInputConnections", 1),
+        ("MaxInputConnections", 1),
+        ("MinOutputConnections", 1),
+        ("MaxOutputConnections", 1),
+        ("MaxInstances", u32::MAX),
+        ("NumAPOInterfaces", 1),
+    ] {
+        apo.set(name, &Value::dword(value))?;
+    }
+    // IID_IAudioProcessingObject.
+    apo.set(
+        "APOInterface0",
+        &Value::sz("{FD7F2B29-24D0-4B5C-B177-592C39F9CA10}"),
+    )
+}
+
+fn delete_tree(path: &str) -> Res<()> {
+    // SAFETY: deletes a key tree by path.
+    let status = unsafe { RegDeleteTreeW(HKEY_LOCAL_MACHINE, &HSTRING::from(path)) };
+    if status.is_ok() || status == ERROR_FILE_NOT_FOUND {
+        Ok(())
+    } else {
+        Err(format!("delete HKLM\\{path}: {status:?}"))
+    }
+}
+
+/// True when the COM class is registered.
+pub fn com_registered() -> Res<bool> {
+    Ok(open(&com_path(), Mode::Read)?.is_some())
+}
+
+pub fn unregister_com() -> Res<()> {
+    delete_tree(&com_path())?;
+    delete_tree(&apo_path())
+}
+
+// ------------------------------------------------------------ our own key
+
+/// What the helper recorded about the installation.
+#[derive(Debug, Default)]
+pub struct Installed {
+    pub sid: Option<String>,
+    pub dll: Option<String>,
+    pub version: Option<u32>,
+    pub endpoint: Option<String>,
+    pub backup: Option<String>,
+    pub disabled: bool,
+}
+
+pub fn read_ours() -> Res<Option<Installed>> {
+    let Some(key) = open(REGISTRY_KEY, Mode::Read)? else {
+        return Ok(None);
+    };
+    Ok(Some(Installed {
+        sid: key.get_sz(VALUE_USER_SID),
+        dll: key.get_sz(VALUE_DLL_PATH),
+        version: key.get_dword(VALUE_APO_VERSION),
+        endpoint: key.get_sz(VALUE_ENDPOINT),
+        backup: key.get_sz(VALUE_BACKUP),
+        disabled: key.get_dword(VALUE_DISABLED).is_some_and(|v| v != 0),
+    }))
+}
+
+pub fn write_ours(values: &[(&str, Option<Value>)]) -> Res<()> {
+    let key = open(REGISTRY_KEY, Mode::Write)?.ok_or("LiveChat key")?;
+    for (name, value) in values {
+        key.put(name, value.as_ref())?;
+    }
+    Ok(())
+}
+
+pub fn delete_ours() -> Res<()> {
+    delete_tree(REGISTRY_KEY)?;
+    // The parent `SOFTWARE\LiveChat` goes too when it is left empty.
+    if let Some(parent) = REGISTRY_KEY.rsplit_once('\\').map(|(parent, _)| parent) {
+        let empty = open(parent, Mode::Read)?.is_some_and(|key| key.names().is_empty());
+        if empty {
+            // SAFETY: RegDeleteKeyW refuses a key that still has subkeys.
+            let _status = unsafe { RegDeleteKeyW(HKEY_LOCAL_MACHINE, &HSTRING::from(parent)) };
+        }
+    }
+    Ok(())
+}
+
+/// A `REG_SZ` value.
+pub fn sz(text: &str) -> Option<Value> {
+    Some(Value::sz(text))
+}
+
+/// A `REG_DWORD` value.
+pub fn dword(value: u32) -> Option<Value> {
+    Some(Value::dword(value))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::super::fake::{elevated, endpoint, list, Hklm};
+    use super::*;
+    use lc_mic_setup::plan::{self, MODE_DEFAULT};
+
+    const GUID: &str = "{6e0a2d4c-1b7f-4a39-9c2e-5d8b7f1a0c33}";
+    /// A manufacturer's effect.
+    const VENDOR: &str = "{11111111-2222-3333-4444-555555555555}";
+    const OTHER_PROPERTY: &str = "{a45c254e-df1c-4efd-8020-67d146a850e0},2";
+
+    fn sorted(mut names: Vec<String>) -> Vec<String> {
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_key_keeps_what_is_written_and_lists_its_values() {
+        let _hklm = Hklm::new();
+        assert!(
+            open(r"SOFTWARE\Test", Mode::Read).unwrap().is_none(),
+            "reading creates nothing"
+        );
+        let key = open(r"SOFTWARE\Test", Mode::Write).unwrap().unwrap();
+        let long = list(&["{C18E2F7E-933D-4965-B7D1-1EEF228D2AF3}"; 64]);
+        key.set("", &Value::sz("default")).unwrap();
+        key.set("text", &Value::sz("é ü")).unwrap();
+        key.set("number", &Value::dword(7)).unwrap();
+        key.put("list", Some(&long)).unwrap();
+
+        let read = open(r"SOFTWARE\Test", Mode::Read).unwrap().unwrap();
+        assert_eq!(read.get_sz("").as_deref(), Some("default"));
+        assert_eq!(read.get_sz("text").as_deref(), Some("é ü"));
+        assert_eq!(read.get_dword("number"), Some(7));
+        assert_eq!(
+            read.get("list"),
+            Some(long),
+            "a value of several KB reads back whole"
+        );
+        assert_eq!(read.get("missing"), None);
+        assert_eq!(read.get_dword("text"), None);
+        assert_eq!(read.get_sz("number"), None);
+        assert_eq!(sorted(read.names()), ["", "list", "number", "text"]);
+
+        key.put("list", None).unwrap();
+        key.delete("number").unwrap();
+        key.delete("number").unwrap();
+        assert_eq!(
+            sorted(read.names()),
+            ["", "text"],
+            "deleting twice is not an error"
+        );
+    }
+
+    #[test]
+    fn writing_creates_the_key_and_a_bad_path_is_an_error_not_a_missing_key() {
+        let _hklm = Hklm::new();
+        assert!(open(r"SOFTWARE\A\B", Mode::Restore).unwrap().is_some());
+        assert!(open(r"SOFTWARE\A\B", Mode::Read).unwrap().is_some());
+        // Registry key names stop at 255 characters.
+        let bad = format!(r"SOFTWARE\{}", "x".repeat(300));
+        let error = open(&bad, Mode::Read).err().unwrap();
+        assert!(error.starts_with(r"open HKLM\SOFTWARE\xxx"), "{error}");
+        assert!(open(&bad, Mode::Write).is_err());
+    }
+
+    #[test]
+    fn an_endpoint_exists_once_windows_lists_it() {
+        let _hklm = Hklm::new();
+        assert!(!endpoint_exists(GUID).unwrap());
+        endpoint(GUID, None, &[]);
+        assert!(endpoint_exists(GUID).unwrap());
+        assert!(!endpoint_exists("{00000000-0000-0000-0000-000000000000}").unwrap());
+    }
+
+    #[test]
+    fn an_endpoint_reads_back_its_effect_values() {
+        let _hklm = Hklm::new();
+        assert_eq!(read_endpoint(GUID).unwrap(), Endpoint::default());
+        endpoint(
+            GUID,
+            Some(&[
+                (MFX, Value::sz(VENDOR)),
+                (COMPOSITE_MFX, list(&[VENDOR])),
+                (MFX_MODES, list(&[MODE_DEFAULT])),
+            ]),
+            &[(DISABLE_SYSFX, Value::dword(1))],
+        );
+        assert_eq!(
+            read_endpoint(GUID).unwrap(),
+            Endpoint {
+                fx_key: true,
+                fx_others: false,
+                mfx: Some(Value::sz(VENDOR)),
+                composite_mfx: Some(list(&[VENDOR])),
+                mfx_modes: Some(list(&[MODE_DEFAULT])),
+                disable_sysfx: Some(Value::dword(1)),
+            }
+        );
+        let fx = open(
+            &format!(r"{}\FxProperties", endpoint_path(GUID)),
+            Mode::Write,
+        )
+        .unwrap()
+        .unwrap();
+        fx.delete(MFX).unwrap();
+        // Value names are case-insensitive: still one of the tracked ones.
+        fx.set(&MFX.to_uppercase(), &Value::sz(VENDOR)).unwrap();
+        assert!(!read_endpoint(GUID).unwrap().fx_others);
+        fx.set(OTHER_PROPERTY, &Value::sz("x")).unwrap();
+        assert!(read_endpoint(GUID).unwrap().fx_others);
+    }
+
+    /// Named values of one key.
+    type Values = Vec<(&'static str, Value)>;
+
+    /// Endpoint shapes met on real PCs (`FxProperties`, `Properties`):
+    /// bare, a manufacturer's composite effects with enhancements off, a
+    /// legacy effect beside other properties, an empty `FxProperties`,
+    /// enhancements explicitly on.
+    fn shapes() -> Vec<(Option<Values>, Values)> {
+        vec![
+            (None, vec![]),
+            (
+                Some(vec![
+                    (COMPOSITE_MFX, list(&[VENDOR])),
+                    (MFX_MODES, list(&[MODE_DEFAULT])),
+                ]),
+                vec![(DISABLE_SYSFX, Value::dword(1))],
+            ),
+            (
+                Some(vec![
+                    (MFX, Value::sz(VENDOR)),
+                    (OTHER_PROPERTY, Value::sz("x")),
+                ]),
+                vec![],
+            ),
+            (Some(vec![]), vec![]),
+            (None, vec![(DISABLE_SYSFX, Value::dword(0))]),
+        ]
+    }
+
+    #[test]
+    fn installing_then_removing_through_the_registry_puts_every_endpoint_back() {
+        for (fx, props) in shapes() {
+            let _hklm = Hklm::new();
+            endpoint(GUID, fx.as_deref(), &props);
+            let original = read_endpoint(GUID).unwrap();
+
+            let (target, backup) = plan::install(&original, APO_CLSID, None);
+            write_endpoint(GUID, &original, &target).unwrap();
+            let installed = read_endpoint(GUID).unwrap();
+            assert_eq!(installed, target, "{fx:?} {props:?}");
+            assert_eq!(
+                installed
+                    .disable_sysfx
+                    .as_ref()
+                    .and_then(Value::as_dword)
+                    .unwrap_or(0),
+                0
+            );
+
+            let back = plan::uninstall(&installed, &backup, APO_CLSID);
+            write_endpoint(GUID, &installed, &back).unwrap();
+            assert_eq!(read_endpoint(GUID).unwrap(), original, "{fx:?} {props:?}");
+        }
+    }
+
+    #[test]
+    fn an_effect_key_someone_else_uses_since_stays_on_removal() {
+        let _hklm = Hklm::new();
+        endpoint(GUID, None, &[]);
+        let original = read_endpoint(GUID).unwrap();
+        let (target, backup) = plan::install(&original, APO_CLSID, None);
+        write_endpoint(GUID, &original, &target).unwrap();
+        let fx_path = format!(r"{}\FxProperties", endpoint_path(GUID));
+        open(&fx_path, Mode::Write)
+            .unwrap()
+            .unwrap()
+            .set(OTHER_PROPERTY, &Value::sz("x"))
+            .unwrap();
+        let installed = read_endpoint(GUID).unwrap();
+        let back = plan::uninstall(&installed, &backup, APO_CLSID);
+        write_endpoint(GUID, &installed, &back).unwrap();
+        let fx = open(&fx_path, Mode::Read).unwrap().unwrap();
+        assert_eq!(fx.names(), [OTHER_PROPERTY]);
+    }
+
+    #[test]
+    fn an_emptied_effect_key_with_a_value_left_by_hand_is_kept() {
+        // The plan asks for no key, but a value appeared in it since the
+        // endpoint was read: the key stays.
+        let _hklm = Hklm::new();
+        endpoint(GUID, Some(&[(COMPOSITE_MFX, list(&[APO_CLSID]))]), &[]);
+        let current = read_endpoint(GUID).unwrap();
+        open(
+            &format!(r"{}\FxProperties", endpoint_path(GUID)),
+            Mode::Write,
+        )
+        .unwrap()
+        .unwrap()
+        .set(OTHER_PROPERTY, &Value::sz("x"))
+        .unwrap();
+        let target = Endpoint {
+            fx_key: false,
+            ..Endpoint::default()
+        };
+        write_endpoint(GUID, &current, &target).unwrap();
+        let read = read_endpoint(GUID).unwrap();
+        assert!(read.fx_key && read.fx_others && read.composite_mfx.is_none());
+    }
+
+    #[test]
+    fn the_registration_names_the_dll_and_goes_away_whole() {
+        let _hklm = Hklm::new();
+        let dll = r"C:\Program Files\LiveChat\MicApo\lc_mic_apo-v1-0123456789ab.dll";
+        assert!(!com_registered().unwrap());
+        unregister_com().unwrap();
+        register_com(dll, "LiveChat Mic APO").unwrap();
+        assert!(com_registered().unwrap());
+        // The keys COM and the audio engine look up.
+        let com_key = format!(r"SOFTWARE\Classes\CLSID\{APO_CLSID}");
+        let apo_key = format!(r"SOFTWARE\Classes\AudioEngine\AudioProcessingObjects\{APO_CLSID}");
+        let com = open(&com_key, Mode::Read).unwrap().unwrap();
+        assert_eq!(com.get_sz("").as_deref(), Some("LiveChat Mic APO"));
+        let inproc = open(&format!(r"{com_key}\InprocServer32"), Mode::Read)
+            .unwrap()
+            .unwrap();
+        assert_eq!(inproc.get_sz("").as_deref(), Some(dll));
+        assert_eq!(inproc.get_sz("ThreadingModel").as_deref(), Some("Both"));
+        let apo = open(&apo_key, Mode::Read).unwrap().unwrap();
+        assert_eq!(
+            apo.get_sz("FriendlyName").as_deref(),
+            Some("LiveChat Mic APO")
+        );
+        assert_eq!(
+            apo.get_dword("MajorVersion"),
+            Some(lc_mic_ring::install::APO_VERSION)
+        );
+        assert_eq!(apo.get_dword("Flags"), Some(0xE));
+        assert_eq!(apo.get_dword("MaxInstances"), Some(u32::MAX));
+        assert_eq!(apo.get_dword("NumAPOInterfaces"), Some(1));
+        assert_eq!(
+            apo.get_sz("APOInterface0").as_deref(),
+            Some("{FD7F2B29-24D0-4B5C-B177-592C39F9CA10}")
+        );
+        drop((com, inproc, apo));
+        unregister_com().unwrap();
+        assert!(!com_registered().unwrap());
+        assert!(open(&com_key, Mode::Read).unwrap().is_none());
+        assert!(open(&apo_key, Mode::Read).unwrap().is_none());
+    }
+
+    fn handles() -> u32 {
+        let mut count = 0;
+        // SAFETY: the pseudo handle of this process and a writable count.
+        unsafe {
+            windows::Win32::System::Threading::GetProcessHandleCount(
+                windows::Win32::System::Threading::GetCurrentProcess(),
+                &mut count,
+            )
+        }
+        .unwrap();
+        count
+    }
+
+    #[test]
+    fn a_key_closes_its_handle_when_dropped() {
+        let _hklm = Hklm::new();
+        open(r"SOFTWARE\LiveChat.handles", Mode::Write)
+            .unwrap()
+            .unwrap();
+        let before = handles();
+        for _ in 0..200 {
+            drop(
+                open(r"SOFTWARE\LiveChat.handles", Mode::Read)
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+        let grown = handles().saturating_sub(before);
+        assert!(grown < 100, "{grown} handles left open");
+    }
+
+    #[test]
+    fn our_key_reads_back_and_leaves_with_its_empty_parent() {
+        let _hklm = Hklm::new();
+        assert!(read_ours().unwrap().is_none());
+        write_ours(&[
+            (VALUE_USER_SID, sz("S-1-5-21-1-2-3-1001")),
+            (VALUE_DLL_PATH, sz(r"C:\x.dll")),
+            (VALUE_APO_VERSION, dword(3)),
+            (VALUE_ENDPOINT, sz("{0.0.1.00000000}.{guid}")),
+            (VALUE_BACKUP, sz("backup")),
+            (VALUE_DISABLED, dword(2)),
+        ])
+        .unwrap();
+        let ours = read_ours().unwrap().unwrap();
+        assert_eq!(ours.sid.as_deref(), Some("S-1-5-21-1-2-3-1001"));
+        assert_eq!(ours.dll.as_deref(), Some(r"C:\x.dll"));
+        assert_eq!(ours.version, Some(3));
+        assert_eq!(ours.endpoint.as_deref(), Some("{0.0.1.00000000}.{guid}"));
+        assert_eq!(ours.backup.as_deref(), Some("backup"));
+        assert!(ours.disabled, "any non-zero switch disables");
+
+        write_ours(&[(VALUE_DISABLED, dword(0)), (VALUE_BACKUP, None)]).unwrap();
+        let ours = read_ours().unwrap().unwrap();
+        assert!(!ours.disabled && ours.backup.is_none());
+        assert_eq!(ours.version, Some(3), "other values stay");
+
+        delete_ours().unwrap();
+        assert!(read_ours().unwrap().is_none());
+        let parent = REGISTRY_KEY.rsplit_once('\\').unwrap().0;
+        assert!(
+            open(parent, Mode::Read).unwrap().is_none(),
+            "the empty parent goes too"
+        );
+        delete_ours().unwrap();
+    }
+
+    #[test]
+    fn a_parent_still_in_use_stays() {
+        let parent = REGISTRY_KEY.rsplit_once('\\').unwrap().0;
+        for sibling_value in [true, false] {
+            let _hklm = Hklm::new();
+            write_ours(&[(VALUE_APO_VERSION, dword(1))]).unwrap();
+            let key = open(parent, Mode::Write).unwrap().unwrap();
+            if sibling_value {
+                key.set("Other", &Value::sz("x")).unwrap();
+            } else {
+                drop(open(&format!(r"{parent}\Overlay"), Mode::Write).unwrap());
+            }
+            delete_ours().unwrap();
+            assert!(read_ours().unwrap().is_none());
+            assert!(open(parent, Mode::Read).unwrap().is_some());
+        }
+    }
+
+    #[test]
+    fn the_privileges_are_held_only_by_an_elevated_helper() {
+        let enabled = enable_privileges();
+        assert_eq!(enabled.is_ok(), elevated(), "{enabled:?}");
+        if let Err(message) = enabled {
+            assert!(message.contains("administrator"), "{message}");
+        }
+    }
+}

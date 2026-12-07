@@ -8,8 +8,11 @@ members = [
     "crates/lc-playback",
     "crates/lc-discord",
     "crates/lc-mic-ring",
+    "crates/lc-mic-apo",
+    "crates/lc-win-audio",
     "apps/lc-server",
     "apps/lc-overlay",
+    "apps/lc-mic-setup",
     "xtask",
 ]
 # Les spikes (POC) ont leur propre target/ et ne font pas partie du workspace.
@@ -97,6 +100,9 @@ lc-db = { path = "crates/lc-db" }
 lc-media = { path = "crates/lc-media" }
 lc-playback = { path = "crates/lc-playback" }
 lc-discord = { path = "crates/lc-discord" }
+lc-mic-ring = { path = "crates/lc-mic-ring" }
+lc-win-audio = { path = "crates/lc-win-audio" }
+lc-mic-setup = { path = "apps/lc-mic-setup" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

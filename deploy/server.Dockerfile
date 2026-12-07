@@ -61,8 +61,11 @@ COPY crates/lc-media/Cargo.toml crates/lc-media/Cargo.toml
 COPY crates/lc-playback/Cargo.toml crates/lc-playback/Cargo.toml
 COPY crates/lc-discord/Cargo.toml crates/lc-discord/Cargo.toml
 COPY crates/lc-mic-ring/Cargo.toml crates/lc-mic-ring/Cargo.toml
+COPY crates/lc-mic-apo/Cargo.toml crates/lc-mic-apo/Cargo.toml
+COPY crates/lc-win-audio/Cargo.toml crates/lc-win-audio/Cargo.toml
 COPY apps/lc-server/Cargo.toml apps/lc-server/Cargo.toml
 COPY apps/lc-overlay/Cargo.toml apps/lc-overlay/Cargo.toml
+COPY apps/lc-mic-setup/Cargo.toml apps/lc-mic-setup/Cargo.toml
 COPY xtask/Cargo.toml xtask/Cargo.toml
 
 # --- 1b) Sources factices minimales : le workspace est valide, seules les

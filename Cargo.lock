@@ -2716,11 +2716,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "lc-mic-apo"
+version = "3.27.0"
+dependencies = [
+ "lc-mic-ring",
+ "lc-win-audio",
+ "proptest",
+ "sha2 0.10.9",
+ "tempfile",
+ "windows",
+ "windows-core 0.62.2",
+]
+
+[[package]]
 name = "lc-mic-ring"
 version = "3.27.0"
 dependencies = [
  "loom",
  "proptest",
+]
+
+[[package]]
+name = "lc-mic-setup"
+version = "3.27.0"
+dependencies = [
+ "lc-mic-ring",
+ "proptest",
+ "sha2 0.10.9",
+ "tempfile",
+ "windows",
+ "windows-core 0.62.2",
 ]
 
 [[package]]
@@ -2730,7 +2755,10 @@ dependencies = [
  "base64 0.22.1",
  "futures-util",
  "lc-domain",
+ "lc-mic-ring",
+ "lc-mic-setup",
  "lc-protocol",
+ "lc-win-audio",
  "rcgen",
  "reqwest 0.12.28",
  "rustls 0.23.46",
@@ -2820,6 +2848,17 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "lc-win-audio"
+version = "3.27.0"
+dependencies = [
+ "lc-mic-ring",
+ "lc-mic-setup",
+ "proptest",
+ "windows",
+ "windows-core 0.62.2",
 ]
 
 [[package]]

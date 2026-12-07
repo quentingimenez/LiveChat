@@ -15,7 +15,9 @@
 //!   [`set_gain`], and [`read_tap`], which reads the clean microphone (before
 //!   any injection) for the recorder;
 //! - the name and security descriptor of the section ([`SECTION_NAME`],
-//!   [`section_sddl`]).
+//!   [`section_sddl`]);
+//! - the names the APO, its setup helper and the overlay share about the
+//!   installation ([`install`]).
 //!
 //! Findings of the P0 spike (`docs/rust/poc-mic-apo-report.md`) that shape
 //! it: one MFX instance per processing mode reads the ring, so a slot per
@@ -26,6 +28,7 @@
     deny(clippy::indexing_slicing, clippy::arithmetic_side_effects)
 )]
 
+pub mod install;
 mod layout;
 mod producer;
 mod reader;

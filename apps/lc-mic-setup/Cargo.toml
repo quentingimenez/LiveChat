@@ -1,0 +1,57 @@
+[package]
+name = "lc-mic-setup"
+description = "Elevated helper that installs, repairs and removes the LiveChat microphone APO (soundboard)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "lc-mic-setup"
+path = "src/main.rs"
+
+[dependencies]
+lc-mic-ring.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+sha2.workspace = true
+windows-core = "0.62"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+] }
+
+[dev-dependencies]
+proptest.workspace = true
+
+[target.'cfg(windows)'.dev-dependencies]
+# The file tests of the Windows modules run in a temporary folder.
+tempfile.workspace = true
+
+# Same lints as the workspace except `unsafe_code`: the binary calls the
+# registry and shell APIs. The library stays `forbid(unsafe_code)` (lib.rs);
+# only the binary's Windows modules allow it locally.
+[lints.rust]
+unsafe_code = "deny"
+rust_2018_idioms = { level = "warn", priority = -1 }
+unused_lifetimes = "warn"
+let_underscore_drop = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)"] }
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+dbg_macro = "deny"
+todo = "warn"
+unimplemented = "warn"
+redundant_clone = "warn"
+trivially_copy_pass_by_ref = "warn"

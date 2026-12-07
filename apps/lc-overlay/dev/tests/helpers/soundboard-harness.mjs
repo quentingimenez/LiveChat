@@ -1,11 +1,13 @@
-// Shared harness of the soundboard view tests (soundboard-view, -drawer,
-// -dialogs, -states): views/soundboard.js runs for real over
+// Shared harness of the soundboard view tests (soundboard-view, -editing,
+// -states, -detail): views/soundboard.js runs for real over
 // helpers/fake-editor-dom.mjs, and a recorder stands in for the shell
 // (`guild_api`, the engine and shortcut commands, the `overlay://…` events).
+// A sound's settings open in the board's detail window (views/media-detail.js),
+// which also runs for real: its transitions tick on the fake frame clock.
 //
 // Each test file runs in its own process, so each gets its own harness and
 // its own module state. Call `createSoundboardHarness()` once at the top of
-// the file, `harness.reset()` in `beforeEach`, `harness.dom.restore()` in
+// the file, `await harness.reset()` in `beforeEach`, `await harness.done()` in
 // `after`.
 
 import { installFakeEditorDom } from './fake-editor-dom.mjs';
@@ -72,7 +74,7 @@ export function boardItems() {
 }
 
 export async function createSoundboardHarness() {
-  const dom = installFakeEditorDom();
+  const dom = installFakeEditorDom({ animations: true });
 
   const callbacks = new Map();
   const listeners = new Map();
@@ -174,7 +176,24 @@ export async function createSoundboardHarness() {
     await settleMany(5);
   }
 
-  function reset() {
+  // The sound's window lives in the document body, not in the view. A window
+  // that is closing stays there until its transition ends.
+  const openShells = () => dom.nodesByClass('hp-page-shell').filter((node) => node.parentElement);
+
+  // Resolves once every window is gone, or after `limit` ms.
+  async function closed(limit = 2000) {
+    const deadline = Date.now() + limit;
+    while (openShells().length > 0 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    return openShells().length === 0;
+  }
+
+  async function reset() {
+    // A window left open by the previous test finishes its transition first:
+    // it must not repaint or take the focus during the next one.
+    view.closeSoundboardDetail();
+    await closed();
     shell.calls.length = 0;
     shell.commands.length = 0;
     shell.routes.clear();
@@ -206,10 +225,34 @@ export async function createSoundboardHarness() {
     pads: () => viewRoot.querySelectorAll('.sb-pad'),
     pad: (itemId) => viewRoot.querySelector(`.sb-pad[data-item-id="${itemId}"]`),
     section: (categoryId) => viewRoot.querySelector(`.sb-section[data-category-id="${categoryId}"]`),
+    // The window of the open sound: the board's detail window, in the body.
+    detailWindow: () => document.body.querySelector('.hp-page'),
     // The fake DOM matches compound selectors only: descend one step at a time.
-    drawerPart: (selector) => {
-      const drawer = viewRoot.querySelector('.sb-drawer');
-      return drawer ? drawer.querySelector(selector) : null;
+    detailPart: (selector) => {
+      const detail = document.body.querySelector('.hp-page');
+      return detail ? detail.querySelector(selector) : null;
+    },
+    closed,
+    // Ends the file: a window still closing finishes before the fake DOM goes,
+    // its frames would otherwise land on a missing `window`.
+    done: async () => {
+      view.closeSoundboardDetail();
+      await closed();
+      dom.restore();
+    },
+    // Opens a sound's window the way a member does: its settings button.
+    // It waits for the opening transition to end: the window then takes the focus.
+    openDetail: async (itemId) => {
+      viewRoot.querySelector(`.sb-pad[data-item-id="${itemId}"]`).querySelector('.sb-pad-more').click();
+      await settle();
+      const deadline = Date.now() + 2000;
+      while (Date.now() < deadline) {
+        const detail = document.body.querySelector('.hp-page');
+        if (detail && detail.dataset.transition === 'done') {
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
     },
     writes: () => shell.calls.filter((call) => call.method !== 'GET'),
     toastMessages: () => dom.toasts().map((entry) => entry.message),

@@ -25,6 +25,14 @@
 // board puts its favorite toggle there. refreshDetail() replaces that node too,
 // like the information column, so a favorite change repaints both.
 //
+// The window is not the board's alone: the soundboard opens the same one from
+// its pads. That caller never uses the hover preview (it does not call
+// hoverCard), and tells this module two things: `thumb`, the selector of the
+// element inside the origin node that the window grows from (`.thumb` on the
+// board), and `cardFor(id)`, which finds the origin node again when its tab
+// repainted it while the window was open, so the window still shrinks back onto
+// it instead of fading.
+//
 // Motion contract: every duration and curve comes from the single table in
 // styles/motion.css, read through readMotion() on the document element at the
 // start of each transition. Reduced motion and the debug `html.force-motion`
@@ -342,6 +350,16 @@ export function createMediaDetail(options) {
     ? opts.hoverEnabled(card?.dataset?.itemId) !== false
     : true);
   const describe = (id) => (typeof opts.describe === 'function' ? opts.describe(id) : null);
+  // The element of an origin node the window grows from, and the node itself
+  // found again after its tab repainted it (see the header).
+  const thumbOf = (card) => card.querySelector(opts.thumb || '.thumb');
+  const liveCard = (page) => {
+    if (page._card && page._card.isConnected) {
+      return page._card;
+    }
+    const found = typeof opts.cardFor === 'function' ? opts.cardFor(page._id) : null;
+    return found || page._card;
+  };
   // The media bytes start loading while the pointer rests on a card, so the
   // preview and the window open on what the browser already has.
   const prefetcher = createMediaPrefetcher();
@@ -2177,7 +2195,7 @@ export function createMediaDetail(options) {
     if (detailPage || !card) {
       return;
     }
-    const thumb = card.querySelector('.thumb');
+    const thumb = thumbOf(card);
     if (!thumb) {
       return;
     }
@@ -2400,8 +2418,8 @@ export function createMediaDetail(options) {
       page._unwatch = null;
     }
     holdHover();
-    const card = page._card;
-    const thumb = page._thumb;
+    const card = liveCard(page);
+    const thumb = card && card !== page._card ? thumbOf(card) : page._thumb;
     const shell = page._shell;
     const viewEl = view();
     const viewRect = viewEl ? viewEl.getBoundingClientRect() : null;

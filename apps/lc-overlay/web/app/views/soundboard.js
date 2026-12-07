@@ -10,6 +10,9 @@
 // - Shortcuts: checked by `soundboard_check_accelerator` before they are
 //   saved; those the shell could not register come with
 //   `overlay://shortcut-conflicts` and are marked, and counted on the tab.
+// - One sound's settings open in the board's own detail window
+//   (views/media-detail.js, without its hover preview): the pad is the origin
+//   of the window, its information column is built here.
 //
 // The view never imports the router or the header: they subscribe with
 // `subscribeSoundboard`, which keeps this module loadable on its own (the
@@ -49,6 +52,7 @@ import {
   VOLUME_MAX,
   VOLUME_MIN,
 } from './soundboard-model.js';
+import { createMediaDetail } from './media-detail.js';
 import { createSoundboardStore } from './soundboard-store.js';
 
 registerIcons({
@@ -90,7 +94,6 @@ const store = createSoundboardStore({
 // --- view state ---
 
 const viewOptions = { search: '', favorites: false, sort: 'custom' };
-let drawerItemId = null;
 // Shortcut being recorded: `{ kind: 'item' | 'category', id }`.
 let capture = null;
 // What is being dragged: `{ kind: 'entry' | 'category', id }`.
@@ -98,11 +101,43 @@ let dragging = null;
 // Guild whose engine state was last read.
 let realtimeGuildId;
 
+// The window of one sound's settings: the board's detail window, grown from
+// the sound's pad. It has no hover preview here: nothing feeds it hoverCard.
+// Declared before the store's first events can repaint (see syncDetail).
+const mediaDetail = createMediaDetail({
+  view: () => document.getElementById('view'),
+  thumb: '.sb-pad-art',
+  // A repaint replaces the pads: the window finds its pad again to close on it.
+  cardFor: (itemId) => padOf(itemId),
+  describe: (itemId) => describeSound(itemId),
+  onClose: (itemId) => {
+    // A newer window may already be open while this one fades out.
+    if (mediaDetail.openId()) {
+      return;
+    }
+    // Closing the window while it records a shortcut stops the recording: the
+    // control that shows it is gone. (Opening a window already ended any other.)
+    if (capture) {
+      capture = null;
+      repaint();
+    }
+    // The focus comes back to the sound's settings button.
+    const active = document.activeElement;
+    if (!active || active === document.body) {
+      const pad = padOf(itemId);
+      const more = pad ? pad.querySelector('.sb-pad-more') : null;
+      if (more) {
+        more.focus();
+      }
+    }
+  },
+});
+
 const subscribers = new Set();
 
 // The router and the header repaint through this: `kind` is 'data' (the
 // soundboard changed), 'conflicts' (lost shortcuts) or 'view' (a local choice
-// such as the drawer).
+// such as the filters).
 export function subscribeSoundboard(listener) {
   subscribers.add(listener);
   return () => subscribers.delete(listener);
@@ -110,14 +145,18 @@ export function subscribeSoundboard(listener) {
 
 function repaint(kind = 'view') {
   // A repaint replaces the whole tab: the control that had the focus (the
-  // search field, a setting of the drawer: its `data-focus-key`) keeps it,
-  // so typing or a keyboard change goes on; the search field keeps its caret.
+  // search field, a setting of the sound's window: its `data-focus-key`) keeps
+  // it, so typing or a keyboard change goes on; the search field keeps its
+  // caret.
   const active = document.activeElement;
   const key = active && active.dataset ? active.dataset.focusKey : null;
   const caret = key === 'search' ? active.selectionStart : null;
   for (const listener of [...subscribers]) {
     listener(kind);
   }
+  // The window lives outside the tab: it is rebuilt here, before the focus
+  // goes back to the control that had it.
+  syncDetail();
   if (key) {
     const field = document.querySelector(`[data-focus-key="${key}"]`);
     if (field && field !== active) {
@@ -158,7 +197,7 @@ export function resetSoundboardForTests() {
   viewOptions.search = '';
   viewOptions.favorites = false;
   viewOptions.sort = 'custom';
-  drawerItemId = null;
+  mediaDetail.closeDetail();
   capture = null;
   dragging = null;
   realtimeGuildId = undefined;
@@ -398,11 +437,11 @@ function onKeydown(event) {
   if (
     onTab &&
     event.key === 'Escape' &&
-    drawerItemId &&
+    mediaDetail.openId() &&
     !contextMenuOpen() &&
     !(dialogRoot && dialogRoot.children.length > 0)
   ) {
-    closeDrawer();
+    mediaDetail.closeDetail();
   }
 }
 
@@ -489,7 +528,7 @@ function openLostDialog() {
                   type: 'button',
                   onClick: () => {
                     close();
-                    openDrawer(entry.itemId);
+                    openSoundDetail(entry.itemId);
                   },
                 },
                 'Modifier',
@@ -502,18 +541,50 @@ function openLostDialog() {
   ]);
 }
 
-// --- drawer ---
+// --- detail window ---
 
-function openDrawer(itemId) {
-  drawerItemId = itemId;
-  capture = null;
-  repaint();
+// Opens the window of one sound's settings on its pad. A sound the search or
+// the favorites filter hides has no pad: the filters are cleared so it shows.
+function openSoundDetail(itemId) {
+  if (capture) {
+    capture = null;
+    repaint();
+  }
+  let pad = padOf(itemId);
+  if (!pad) {
+    viewOptions.search = '';
+    viewOptions.favorites = false;
+    repaint();
+    pad = padOf(itemId);
+  }
+  if (pad) {
+    mediaDetail.openDetail(pad);
+  }
 }
 
-function closeDrawer() {
-  drawerItemId = null;
-  capture = null;
-  repaint();
+// Leaving the tab closes the window, which lives outside it (the router calls
+// this, like the board's own `closeDetail`).
+export function closeSoundboardDetail() {
+  mediaDetail.closeDetail();
+}
+
+// The open window follows the soundboard: its information column is rebuilt
+// from the sound's current state, and it closes when the sound is gone (its
+// media left the board, another guild).
+function syncDetail() {
+  const itemId = mediaDetail.openId();
+  if (!itemId) {
+    return;
+  }
+  if (!entryOf(itemId)) {
+    mediaDetail.closeDetail();
+    return;
+  }
+  mediaDetail.refreshDetail();
+}
+
+function padOf(itemId) {
+  return Array.from(document.querySelectorAll('.sb-pad')).find((node) => node.dataset.itemId === itemId) || null;
 }
 
 function artworkOf(entry) {
@@ -523,6 +594,61 @@ function artworkOf(entry) {
 
 function kindGlyph(entry) {
   return icon(entry.item && entry.item.kind === 'video' ? 'video' : 'audio');
+}
+
+// A signed media link is good for an hour: an expired one would only fail, so
+// the window then shows the sound without a player.
+function playableUrl(item) {
+  const url = typeof item.mediaUrl === 'string' ? item.mediaUrl : '';
+  const expiresAt = Number(item.mediaUrlExpiresAt);
+  return expiresAt > 0 && expiresAt <= Date.now() ? '' : url;
+}
+
+// What views/media-detail.js needs to know about a sound: its media, listened
+// to at its own level (the window's player caps it at full volume), and the
+// two nodes this view builds.
+function describeSound(itemId) {
+  const entry = entryOf(itemId);
+  if (!entry) {
+    return null;
+  }
+  const item = entry.item || {};
+  const access = store.access();
+  const shape = item.artwork;
+  const width = Number(shape && shape.width);
+  const height = Number(shape && shape.height);
+  return {
+    kind: item.kind === 'video' ? 'video' : 'audio',
+    url: playableUrl(item),
+    expiresAt: item.mediaUrlExpiresAt,
+    poster: artworkOf(entry) || '',
+    ratio: width > 0 && height > 0 ? width / height : null,
+    volume: entry.volume / VOLUME_DEFAULT,
+    label: titleOf(entry),
+    detailBody: () => soundDetail(entry, access),
+    // The favorite toggle sits in the top bar, like the board's.
+    tools: () => favoriteTool(entry, access),
+  };
+}
+
+function favoriteTool(entry, access) {
+  if (access !== 'full') {
+    return null;
+  }
+  const favorite = Boolean(entry.item && entry.item.favorite);
+  return h(
+    'button',
+    {
+      type: 'button',
+      class: `btn is-quiet fav-toggle hp-fav${favorite ? ' is-on' : ''}`,
+      'data-focus-key': 'favorite',
+      'aria-pressed': String(favorite),
+      title: favorite ? 'Retirer des favoris' : 'Ajouter aux favoris',
+      onClick: () => store.toggleFavorite(entry.itemId).then((result) => show(result)),
+    },
+    h('span', { class: 'hp-fav-glyph' }, icon('star')),
+    h('span', { class: 'hp-fav-label' }, favorite ? 'Retirer des favoris' : 'Ajouter aux favoris'),
+  );
 }
 
 function moveButtons(entry) {
@@ -537,19 +663,11 @@ function moveButtons(entry) {
   );
 }
 
-function drawerRow(label, control) {
-  return h('div', { class: 'sb-drawer-row' }, h('span', { class: 'sb-drawer-label' }, label), control);
-}
-
-function renderDrawer(access) {
-  const entry = drawerItemId ? entryOf(drawerItemId) : null;
-  if (!entry) {
-    drawerItemId = null;
-    return null;
-  }
+// The information column of the window: the name, the settings as the board's
+// fact rows, and the actions pinned at its foot. Every change applies at once.
+function soundDetail(entry, access) {
   const editable = access === 'full';
   const title = titleOf(entry);
-  const art = artworkOf(entry);
   const volumeValue = h('span', { class: 'sb-volume-value' }, formatVolume(entry.volume));
   const volume = h('input', {
     class: 'sb-volume',
@@ -584,44 +702,16 @@ function renderDrawer(access) {
     store.soundboard.categories.map((value) => h('option', { value: value.id, selected: value.id === entry.categoryId }, value.name)),
   );
   category.value = entry.categoryId || '';
-  const duration = formatDuration(entry.item && entry.item.durationSec);
-  return h(
-    'aside',
-    { class: 'sb-drawer', 'aria-label': `Réglages de ${title}` },
+  const kicker = [entry.item && entry.item.kind === 'video' ? 'Son d’une vidéo' : 'Audio', formatDuration(entry.item && entry.item.durationSec)]
+    .filter(Boolean)
+    .join(' · ');
+  const facts = [
+    h('dt', null, 'Volume'),
+    h('dd', null, h('div', { class: 'sb-volume-row' }, volume, volumeValue)),
+    h('dt', null, 'Raccourci'),
     h(
-      'div',
-      { class: 'sb-drawer-head' },
-      h('span', { class: `sb-drawer-art${art ? ' has-art' : ''}` }, art ? h('img', { src: art, alt: '' }) : kindGlyph(entry)),
-      h(
-        'div',
-        { class: 'sb-drawer-title' },
-        h('h2', null, title),
-        h('p', { class: 'meta' }, [entry.item && entry.item.kind === 'video' ? 'Son d’une vidéo' : 'Audio', duration].filter(Boolean).join(', ')),
-      ),
-      h('button', { class: 'btn is-quiet icon-btn sb-drawer-close', type: 'button', title: 'Fermer', 'aria-label': 'Fermer', onClick: closeDrawer }, icon('close')),
-    ),
-    h(
-      'div',
-      { class: 'sb-drawer-actions' },
-      h('button', { class: 'btn is-air sb-drawer-play', type: 'button', onClick: () => playSound(entry) }, icon('play'), 'Jouer dans le micro'),
-      editable
-        ? h(
-            'button',
-            {
-              class: `btn is-quiet sb-favorite${entry.item && entry.item.favorite ? ' is-on' : ''}`,
-              'data-focus-key': 'favorite',
-              type: 'button',
-              'aria-pressed': String(Boolean(entry.item && entry.item.favorite)),
-              onClick: () => store.toggleFavorite(entry.itemId).then((result) => show(result)),
-            },
-            icon('star'),
-            entry.item && entry.item.favorite ? 'Favori' : 'Ajouter aux favoris',
-          )
-        : null,
-    ),
-    drawerRow('Volume', h('div', { class: 'sb-volume-row' }, volume, volumeValue)),
-    drawerRow(
-      'Raccourci',
+      'dd',
+      null,
       shortcutField({
         kind: 'item',
         id: entry.itemId,
@@ -630,22 +720,42 @@ function renderDrawer(access) {
         editable,
       }),
     ),
-    drawerRow('Catégorie', category),
-    editable ? drawerRow('Place', moveButtons(entry)) : null,
-    editable
-      ? entry.categoryId
-        ? h(
-            'button',
-            {
-              class: 'btn is-quiet sb-reset',
-              type: 'button',
-              onClick: () => resetCategory(entry, title),
-            },
-            icon('replay'),
-            resetLabel(),
-          )
-        : null
-      : h('p', { class: 'hint' }, 'Session en lecture seule : les réglages ne peuvent pas changer sur cet appareil.'),
+    h('dt', null, 'Catégorie'),
+    h('dd', null, category),
+  ];
+  return h(
+    'div',
+    null,
+    h('div', { class: 'hp-page-head' }, h('p', { class: 'hp-page-kicker', title: kicker }, kicker), h('h2', { class: 'hp-page-title', title }, title)),
+    h(
+      'div',
+      { class: 'hp-page-footer' },
+      h('dl', { class: 'hp-page-facts sb-facts' }, facts),
+      h(
+        'div',
+        { class: 'hp-page-actionzone' },
+        h(
+          'div',
+          { class: 'hp-page-actions' },
+          h('button', { class: 'btn is-air is-wide hp-page-send', type: 'button', onClick: () => playSound(entry) }, icon('play'), 'Jouer dans le micro'),
+        ),
+        editable
+          ? h(
+              'div',
+              { class: 'hp-page-secondary' },
+              moveButtons(entry),
+              entry.categoryId
+                ? h(
+                    'button',
+                    { class: 'btn is-quiet sb-reset', type: 'button', onClick: () => resetCategory(entry, title) },
+                    icon('replay'),
+                    resetLabel(),
+                  )
+                : null,
+            )
+          : h('p', { class: 'hint' }, 'Session en lecture seule : les réglages ne peuvent pas changer sur cet appareil.'),
+      ),
+    ),
   );
 }
 
@@ -795,7 +905,7 @@ function openPadMenu(event, entry, access) {
   openContextMenu(event, [
     { heading: titleOf(entry) },
     { label: 'Jouer dans le micro', icon: 'play', onSelect: () => playSound(entry) },
-    { label: 'Réglages du son', icon: 'settings', onSelect: () => openDrawer(entry.itemId) },
+    { label: 'Réglages du son', icon: 'settings', onSelect: () => openSoundDetail(entry.itemId) },
     editable
       ? { label: entry.item && entry.item.favorite ? 'Retirer des favoris' : 'Ajouter aux favoris', icon: 'star', onSelect: () => store.toggleFavorite(entry.itemId).then((result) => show(result)) }
       : null,
@@ -814,7 +924,7 @@ function padNode(entry, { draggable, access, sectionEntries, categoryId }) {
   const node = h(
     'div',
     {
-      class: `sb-pad${entry.itemId === drawerItemId ? ' is-open' : ''}`,
+      class: 'sb-pad',
       'data-item-id': entry.itemId,
       draggable: draggable ? 'true' : null,
       onDragstart: draggable ? (event) => startDrag(event, 'entry', entry.itemId) : null,
@@ -860,7 +970,7 @@ function padNode(entry, { draggable, access, sectionEntries, categoryId }) {
         type: 'button',
         title: 'Réglages du son',
         'aria-label': `Réglages de ${title}`,
-        onClick: () => openDrawer(entry.itemId),
+        onClick: () => openSoundDetail(entry.itemId),
       },
       icon('settings'),
     ),
@@ -1198,7 +1308,7 @@ export function renderSoundboard() {
   }
   return h(
     'div',
-    { class: `soundboard${drawerItemId ? ' has-drawer' : ''}` },
+    { class: 'soundboard' },
     h('div', { class: 'sb-head' }, transportBar(), toolbar(access), statusLine()),
     access === 'readonly'
       ? h('div', { class: 'board-banner sb-readonly', role: 'status' }, 'Session en lecture seule : tu peux jouer tes sons, pas modifier la soundboard depuis cet appareil.')
@@ -1212,6 +1322,5 @@ export function renderSoundboard() {
         )
       : null,
     h('div', { class: 'sb-body' }, buildContent(access)),
-    renderDrawer(access),
   );
 }

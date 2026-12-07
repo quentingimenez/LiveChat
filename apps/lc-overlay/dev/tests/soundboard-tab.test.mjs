@@ -12,6 +12,9 @@
 //    soundboard change does not repaint the header;
 //  - the router shows the soundboard on its tab, and a soundboard change
 //    repaints the view only while that tab is shown;
+//  - the window of a sound lives outside the view: the router closes it
+//    whenever the soundboard stops being what is shown (another tab, the
+//    settings page, no guild);
 //  - the board's card menu has no soundboard entry: every board media with a
 //    sound is in the soundboard already.
 //
@@ -22,7 +25,7 @@ import { after, beforeEach, test } from 'node:test';
 
 import { installFakeEditorDom } from './helpers/fake-editor-dom.mjs';
 
-const dom = installFakeEditorDom();
+const dom = installFakeEditorDom({ animations: true });
 after(() => dom.restore());
 
 // --- The shell -----------------------------------------------------------
@@ -277,6 +280,43 @@ test('the Soundboard tab shows the soundboard, and its changes repaint it there 
   await soundboardChanged();
   assert.equal(viewRoot.children[0], settings, 'the settings page is not repainted for the soundboard');
   state.page = 'guild';
+});
+
+test('the window of a sound closes when the soundboard stops being shown', async () => {
+  const windows = () => document.body.querySelectorAll('.hp-page');
+  const leave = {
+    'another tab': () => setTab('board'),
+    'the settings page': () => {
+      state.page = 'settings';
+      renderView();
+    },
+    'no guild': () => {
+      state.activeGuildId = null;
+      renderView();
+    },
+  };
+  for (const [name, go] of Object.entries(leave)) {
+    setGuild({ tab: 'soundboard' });
+    renderView();
+    await settle();
+    viewRoot.querySelector('.sb-pad[data-item-id="s-boom"]').querySelector('.sb-pad-more').click();
+    await settle();
+    assert.equal(windows().length, 1, `${name}: the window is open`);
+    go();
+    for (let tries = 0; tries < 400 && windows().length > 0; tries += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    assert.equal(windows().length, 0, `${name}: the window is gone`);
+  }
+});
+
+test('repainting the soundboard keeps the window of a sound open', async () => {
+  setTab('soundboard');
+  await settle();
+  viewRoot.querySelector('.sb-pad[data-item-id="s-boom"]').querySelector('.sb-pad-more').click();
+  await settle();
+  await soundboardChanged();
+  assert.equal(document.body.querySelectorAll('.hp-page').length, 1);
 });
 
 test('without a guild, a soundboard push leaves the view alone', async () => {

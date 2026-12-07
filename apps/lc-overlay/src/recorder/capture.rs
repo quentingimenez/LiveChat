@@ -53,6 +53,15 @@ struct Shared {
 }
 
 impl Shared {
+    /// A recorder of the last `seconds` whose timeline starts now.
+    fn new(seconds: u32) -> Shared {
+        Shared {
+            recorder: Mutex::new(Recorder::new(seconds)),
+            clock: Clock::new(now_ticks()),
+            stop: AtomicBool::new(false),
+        }
+    }
+
     fn recorder(&self) -> MutexGuard<'_, Recorder> {
         self.recorder.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -88,11 +97,7 @@ impl Engine {
     /// `mix` asks the soundboard for a tap on its mix (`None` while it has
     /// no engine).
     pub fn start(seconds: u32, mix: impl Fn() -> Option<MixTap> + Send + 'static) -> Engine {
-        let shared = Arc::new(Shared {
-            recorder: Mutex::new(Recorder::new(seconds)),
-            clock: Clock::new(now_ticks()),
-            stop: AtomicBool::new(false),
-        });
+        let shared = Arc::new(Shared::new(seconds));
         let threads = [
             spawn("recorder-mic", &shared, mic),
             spawn("recorder-mix", &shared, move |shared| {
@@ -311,4 +316,160 @@ fn start_capture(shared: &Arc<Shared>, pid: u32, exe: &str) -> Result<ProcessLoo
             &mut sink.recorder(),
         );
     })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use lc_audio::tap::mix_tap;
+    use lc_recorder::Lane;
+
+    use super::*;
+
+    #[test]
+    fn the_clock_runs_in_100_ns_units() {
+        let start = now_ticks();
+        let clock = Instant::now();
+        std::thread::sleep(Duration::from_millis(50));
+        let ticks = now_ticks() - start;
+        let elapsed = u64::try_from(clock.elapsed().as_nanos() / 100).unwrap();
+        assert!(
+            ticks.abs_diff(elapsed) < 20_000,
+            "{ticks} ticks for {elapsed}"
+        );
+    }
+
+    /// Runs the A2 thread on a new recorder, with taps from `attach`, until
+    /// `done` holds (at most five seconds); then stops it. Whether `done`
+    /// held, and the recorder.
+    fn run_mix(
+        attach: impl Fn() -> Option<MixTap> + Send + 'static,
+        done: impl Fn(&Shared) -> bool,
+    ) -> (bool, Arc<Shared>) {
+        let shared = Arc::new(Shared::new(5));
+        let thread = spawn("test-mix", &shared, move |shared| {
+            soundboard(shared, &attach);
+        })
+        .unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        let mut held = done(&shared);
+        while !held && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+            held = done(&shared);
+        }
+        shared.stop.store(true, Ordering::Relaxed);
+        thread.join().unwrap();
+        (held, shared)
+    }
+
+    #[test]
+    fn the_mix_of_the_engines_tap_reaches_lane_a2() {
+        let (mut writer, tap) = mix_tap(200, qpc_frequency());
+        // 10 ms at a constant level, never real sound.
+        writer.write(qpc_now(), &[0.5; 960]);
+        let tap = Mutex::new(Some(tap));
+        let (held, _) = run_mix(
+            move || tap.lock().unwrap().take(),
+            |shared| {
+                shared
+                    .recorder()
+                    .lanes()
+                    .iter()
+                    .any(|lane| lane.lane == Lane::SOUNDBOARD)
+            },
+        );
+        drop(writer);
+        assert!(held, "nothing reached lane A2");
+    }
+
+    #[test]
+    fn a_tap_the_engine_dropped_is_asked_for_again() {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&asked);
+        let (writer, tap) = mix_tap(4, qpc_frequency());
+        drop(writer);
+        let tap = Mutex::new(Some(tap));
+        let (held, _) = run_mix(
+            move || {
+                count.fetch_add(1, Ordering::Relaxed);
+                tap.lock().unwrap().take()
+            },
+            |_| asked.load(Ordering::Relaxed) >= 2,
+        );
+        assert!(held, "asked {} time(s)", asked.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_soundboard_without_a_tap_is_asked_again_every_two_seconds() {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&asked);
+        let started = Instant::now();
+        let second = Mutex::new(None);
+        let (held, _) = run_mix(
+            move || {
+                count.fetch_add(1, Ordering::Relaxed);
+                None
+            },
+            |_| {
+                let asked = asked.load(Ordering::Relaxed);
+                if asked >= 2 {
+                    second.lock().unwrap().get_or_insert(started.elapsed());
+                }
+                asked >= 2
+            },
+        );
+        assert!(held, "asked once only");
+        let second = second.lock().unwrap().unwrap();
+        assert!(
+            second >= MIX_RETRY - Duration::from_millis(100),
+            "{second:?}"
+        );
+    }
+
+    #[test]
+    fn the_mix_of_a_new_tap_starts_over_on_its_own_stamps() {
+        let frequency = qpc_frequency();
+        let (mut first_writer, first) = mix_tap(200, frequency);
+        let (mut second_writer, second) = mix_tap(200, frequency);
+        // Levels, never real sound, a moment ahead of the recorder's start.
+        let start = qpc_now() + frequency / 10;
+        first_writer.write(start, &[0.5; 960]);
+        // 600 frames after the first block's start: within the placer's
+        // tolerance of its end, yet from another tap.
+        second_writer.write(start + 600 * frequency / 48_000, &[0.25; 960]);
+        // The engine dropped the first tap: it is read, then replaced.
+        drop(first_writer);
+        let taps = Mutex::new(vec![second, first]);
+        let at = |shared: &Shared| shared.clock.frame(qpc_to_ticks(start, frequency));
+        let (held, shared) = run_mix(
+            move || taps.lock().unwrap().pop(),
+            |shared| {
+                let end = at(shared) + 1_000;
+                shared
+                    .recorder()
+                    .lanes()
+                    .iter()
+                    .any(|lane| lane.lane == Lane::SOUNDBOARD && lane.head >= end)
+            },
+        );
+        drop(second_writer);
+        assert!(held, "the second tap never reached lane A2");
+        let at = usize::try_from(at(&shared)).unwrap();
+        let tracks = shared
+            .recorder()
+            .snapshot(u64::try_from(at + 2_000).unwrap());
+        let track = tracks
+            .iter()
+            .find(|track| track.lane == Lane::SOUNDBOARD)
+            .unwrap();
+        let left: Vec<i16> = track.samples.iter().step_by(2).copied().collect();
+        assert!(left[at..at + 480].iter().all(|sample| *sample == 16_384));
+        assert!(left[at + 480..at + 599].iter().all(|sample| *sample == 0));
+        let second = left[at + 599..at + 1_100]
+            .iter()
+            .filter(|sample| **sample == 8_192);
+        assert_eq!(second.count(), 480);
+    }
 }

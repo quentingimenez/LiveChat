@@ -865,9 +865,11 @@ fn removed_entries_are_unregistered() {
     );
     registry.apply(&mut os, vec![entry(Source::Shortcut, "Ctrl+2", "b")]);
     assert!(!os.holds("Ctrl+1") && os.holds("Ctrl+2"));
-    registry.clear(&mut os);
+    // Nothing wanted any more: everything is unregistered.
+    registry.apply(&mut os, Vec::new());
     assert!(os.registered.is_empty());
     assert!(registry.active().is_empty() && registry.conflicts().is_empty());
+    assert!(registry.desired().is_empty());
     assert!(os.doubles.is_empty() && os.strays.is_empty());
 }
 
@@ -1441,7 +1443,7 @@ proptest! {
             registry.apply(&mut os, desired.clone());
             check_invariants(&os, &registry, &desired);
         }
-        registry.clear(&mut os);
+        registry.apply(&mut os, Vec::new());
         prop_assert!(os.registered.is_empty());
         prop_assert!(os.strays.is_empty());
     }

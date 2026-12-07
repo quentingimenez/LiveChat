@@ -95,15 +95,6 @@ impl Registry {
         Err(failures)
     }
 
-    /// Unregisters everything.
-    pub fn clear(&mut self, os: &mut impl Registrar) {
-        for entry in std::mem::take(&mut self.active) {
-            os.unregister(&entry.accelerator);
-        }
-        self.desired.clear();
-        self.conflicts.clear();
-    }
-
     /// The action of the registered entry with this key combination.
     pub fn action_for(&self, key: &Key) -> Option<Action> {
         self.active

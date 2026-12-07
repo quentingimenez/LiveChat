@@ -9,7 +9,7 @@
 
 mod common;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
@@ -38,22 +38,48 @@ struct Dll {
     can_unload: unsafe extern "system" fn() -> HRESULT,
 }
 
-/// The cdylib cargo built next to this test (`deps/`, or uplifted).
+/// The cdylib cargo built for this test. Older cargo puts it next to the
+/// test (`deps/`, or uplifted one level up); newer cargo builds each unit in
+/// its own hashed folder (`build/lc-mic-apo/<hash>/out/`), the test in one,
+/// the library in a sibling. Several builds may have left one: the newest is
+/// the one built for this run.
+fn dll_path() -> PathBuf {
+    const NAME: &str = "lc_mic_apo.dll";
+    let exe = std::env::current_exe().unwrap();
+    let here = exe.parent().unwrap();
+    let mut candidates = vec![here.join(NAME)];
+    if let Some(up) = here.parent() {
+        candidates.push(up.join(NAME));
+    }
+    if let Some(package) = here.parent().and_then(Path::parent) {
+        if let Ok(entries) = std::fs::read_dir(package) {
+            candidates.extend(
+                entries
+                    .flatten()
+                    .map(|entry| entry.path().join("out").join(NAME)),
+            );
+        }
+    }
+    candidates
+        .into_iter()
+        .filter_map(|path| {
+            let modified = std::fs::metadata(&path)
+                .ok()
+                .filter(std::fs::Metadata::is_file)?
+                .modified()
+                .ok()?;
+            Some((modified, path))
+        })
+        .max_by_key(|(modified, _)| *modified)
+        .map(|(_, path)| path)
+        .unwrap_or_else(|| panic!("{NAME} not found near {}", exe.display()))
+}
+
 fn dll() -> &'static Dll {
     static DLL: OnceLock<Dll> = OnceLock::new();
     DLL.get_or_init(|| {
         common::use_test_section();
-        let exe = std::env::current_exe().unwrap();
-        let deps = exe.parent().unwrap().to_path_buf();
-        let candidates: Vec<PathBuf> = [Some(deps.clone()), deps.parent().map(PathBuf::from)]
-            .into_iter()
-            .flatten()
-            .map(|dir| dir.join("lc_mic_apo.dll"))
-            .collect();
-        let path = candidates
-            .iter()
-            .find(|p| p.is_file())
-            .unwrap_or_else(|| panic!("lc_mic_apo.dll not found in {candidates:?}"));
+        let path = dll_path();
         // Never unloaded: the APO's section view lives as long as the process.
         let module: HMODULE = unsafe { LoadLibraryW(&HSTRING::from(path.as_os_str())) }.unwrap();
         let get = unsafe { GetProcAddress(module, windows_core::s!("DllGetClassObject")) }

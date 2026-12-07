@@ -43,6 +43,10 @@
 // membre ; `?soundboard=empty` : soundboard vide. Console :
 // `__mock.soundboard.cache(itemId, état)`, `.refuse(raccourci)`,
 // `.mode('overlap')`, `.changed()`.
+// Enregistreur de replay : recorder_status / recorder_save / recorder_take_replay
+// / recorder_replay_track / recorder_discard_replay (`?recorder` : activé ;
+// `__mock.pressSaveReplay()` simule le raccourci « sauver le replay » : un
+// échec part en overlay://recorder-save-failed).
 // Chaque changement émet `overlay://device-settings` avec une copie profonde.
 // Ajouts (lien ou fichier) : le serveur répond 202 puis envoie le résultat
 // `overlay://media-ingestion` et `overlay://board-changed`. Selon le nom du
@@ -188,6 +192,7 @@
       soundboardRandom: null,
       soundboardNext: null,
       soundboardPrevious: null,
+      soundboardSaveReplay: null,
     },
     layout: { zone: { x: 0, y: 0, width: 1, height: 1 }, align: 'center' },
     placing: false,
@@ -203,6 +208,7 @@
       pushToTalkKey: 'KeyQ',
       pushToTalkReleaseMs: 300,
     },
+    recorder: { enabled: new URLSearchParams(location.search).has('recorder'), seconds: 30 },
   };
   // `?nozone` : aucun écran connu, donc aucune zone d'affichage côté éditeur.
   if (new URLSearchParams(location.search).has('nozone')) {
@@ -650,7 +656,7 @@
       if (shortcuts === null) {
         next.shortcuts = {
           stop: null, stopLocal: null, muteAll: null, openBoard: null,
-          soundboardStop: null, soundboardPause: null, soundboardReplay: null, soundboardRandom: null, soundboardNext: null, soundboardPrevious: null,
+          soundboardStop: null, soundboardPause: null, soundboardReplay: null, soundboardRandom: null, soundboardNext: null, soundboardPrevious: null, soundboardSaveReplay: null,
         };
       } else if (!shortcuts || typeof shortcuts !== 'object') {
         return settingsError('shortcuts', 'Raccourcis invalides.');
@@ -735,6 +741,27 @@
             return settingsError(`profile.${key}`, 'Valeur invalide.');
           }
           next.profile[key] = value;
+        }
+      }
+    }
+    if ('recorder' in input) {
+      const recorder = input.recorder;
+      if (recorder === null) {
+        next.recorder = { enabled: false, seconds: 30 };
+      } else if (!recorder || typeof recorder !== 'object') {
+        return settingsError('recorder', 'objet JSON ou null attendu');
+      } else {
+        if ('enabled' in recorder) {
+          if (typeof recorder.enabled !== 'boolean') {
+            return settingsError('recorder.enabled', 'valeur booléenne attendue');
+          }
+          next.recorder.enabled = recorder.enabled;
+        }
+        if ('seconds' in recorder) {
+          if (!Number.isInteger(recorder.seconds) || recorder.seconds < 5 || recorder.seconds > 120) {
+            return settingsError('recorder.seconds', 'entier entre 5 et 120 attendu');
+          }
+          next.recorder.seconds = recorder.seconds;
         }
       }
     }
@@ -2322,7 +2349,50 @@
     });
   }
 
+  // Replay recorder: three lanes heard (microphone, Discord, the game), saved
+  // as the shell would, each file read once by index.
+  const recorder = { nextId: 0, pending: null };
+  function recorderStatus() {
+    const { enabled, seconds } = settings.recorder;
+    if (!enabled) {
+      return { available: true, running: false, seconds: 0, lanes: [], memoryBytes: 0 };
+    }
+    const lanes = [
+      { lane: 'A1', label: 'Micro' },
+      { lane: 'A3', label: 'Discord' },
+      { lane: 'A4', label: 'Jeu' },
+    ];
+    return { available: true, running: true, seconds, lanes, memoryBytes: seconds * 48_000 * 2 * 5 };
+  }
+  async function saveReplay() {
+    if (!settings.recorder.enabled) {
+      throw 'disabled';
+    }
+    const seconds = Math.min(settings.recorder.seconds, 12);
+    const files = [
+      ['A1', 'Micro', wavFile('A1-Micro.wav', seconds, voice(150, [[0.4, 3.2], [5.5, 7.8], [10, 11.6]]))],
+      ['A3', 'Discord', wavFile('A3-Discord.wav', seconds, voice(230, [[3.4, 5.3], [8, 9.8]]))],
+      ['A4', 'Jeu', wavFile('A4-Jeu.wav', seconds, (time) => 0.2 * Math.sin(2 * Math.PI * 220 * time) * (0.55 + 0.45 * Math.sin(Math.PI * time)))],
+    ];
+    recorder.nextId += 1;
+    const buffers = await Promise.all(files.map(([, , file]) => file.arrayBuffer()));
+    const info = {
+      id: recorder.nextId,
+      savedAtMs: Date.now(),
+      tracks: files.map(([lane, label, file], index) => ({ lane, label, fileName: file.name, seconds, bytes: buffers[index].byteLength })),
+    };
+    recorder.pending = { info, buffers };
+    emit('overlay://recorder-replay', info);
+    return info;
+  }
+
+  // The « sauver le replay » shortcut: a save that fails is told to the board.
+  function pressSaveReplay() {
+    return saveReplay().catch((code) => emit('overlay://recorder-save-failed', { code }));
+  }
+
   window.__mock = { emit, removeGuild, finishPlaying, reconnect, restartServer, openSettings: openSettingsPage, finishPlacement, openMultitrack, setShortcutConflicts, settings, previewLayouts, mic, queue, items, guilds, ingestions, invites, pairingCodes, devices, requests, soundboard: soundboardMock, CACHED_UPLOAD_SHA, BOARDED_UPLOAD_SHA };
+  Object.assign(window.__mock, { saveReplay, pressSaveReplay, recorder });
 
   window.__TAURI_INTERNALS__ = {
     transformCallback(callback) {
@@ -2409,6 +2479,24 @@
         case 'mic_setup_run':
           // The UAC prompt plus the audio engine restart take a few seconds.
           return delay(1500).then(() => micRun(payload));
+        case 'recorder_status':
+          return delay(40).then(() => recorderStatus());
+        case 'recorder_save':
+          return delay(400).then(() => saveReplay());
+        case 'recorder_take_replay':
+          return Promise.resolve(recorder.pending ? recorder.pending.info : null);
+        case 'recorder_replay_track': {
+          const pending = recorder.pending;
+          const buffer = pending && pending.info.id === payload.id ? pending.buffers[payload.index] : undefined;
+          return buffer ? delay(30).then(() => buffer.slice(0)) : Promise.reject('unknown_replay');
+        }
+        case 'recorder_discard_replay': {
+          const dropped = Boolean(recorder.pending && recorder.pending.info.id === payload.id);
+          if (dropped) {
+            recorder.pending = null;
+          }
+          return Promise.resolve(dropped);
+        }
         case 'mic_test_sound':
           return delay(60).then(() =>
             !mic.installed || mic.disabled ? { ok: false, reason: 'mic_idle', readers: 0 } : { ok: true, reason: null, readers: 1 },

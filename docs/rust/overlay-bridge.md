@@ -1080,7 +1080,8 @@ Aucun payload. Réponse `SettingsView` :
   "shortcuts": {
     "stop": "CommandOrControl+Shift+S", "stopLocal": null, "muteAll": null, "openBoard": null,
     "soundboardStop": null, "soundboardPause": null, "soundboardReplay": null,
-    "soundboardRandom": null, "soundboardNext": null, "soundboardPrevious": null
+    "soundboardRandom": null, "soundboardNext": null, "soundboardPrevious": null,
+    "soundboardSaveReplay": null
   },
   "layout": {
     "zone": { "x": 0, "y": 0, "width": 1, "height": 1 },
@@ -1119,7 +1120,8 @@ Le payload est un objet partiel. Seules les clés présentes sont modifiées :
 `generalMute`, `showText`, `autoStart`, `autoUpdate`, `shortcuts` (partiel : `stop`,
 `stopLocal`, `muteAll`, `openBoard`, et les actions de la soundboard
 `soundboardStop`, `soundboardPause`, `soundboardReplay`, `soundboardRandom`,
-`soundboardNext`, `soundboardPrevious` ; `null` efface un accélérateur), `layout`
+`soundboardNext`, `soundboardPrevious`, et `soundboardSaveReplay` qui sauve le replay de
+l'enregistreur ; `null` efface un accélérateur), `layout`
 (partiel), `profile` (partiel ; `null` efface un champ).
 
 Réponse en succès :
@@ -1272,7 +1274,7 @@ combinaison). Priorité, de la plus forte à la plus faible (`source`) :
 |---|---|---|
 | 1 | `manual_reload` | rechargement manuel de l'overlay |
 | 2 | `shortcut` | `stop`, `stopLocal`, `muteAll`, `openBoard` |
-| 3 | `soundboard_local` | `soundboardStop`, `soundboardPause`, `soundboardReplay`, `soundboardRandom` (toute la soundboard), `soundboardNext`, `soundboardPrevious` |
+| 3 | `soundboard_local` | `soundboardStop`, `soundboardPause`, `soundboardReplay`, `soundboardRandom` (toute la soundboard), `soundboardNext`, `soundboardPrevious`, `soundboardSaveReplay` (sauver le replay de l'enregistreur) |
 | 4 | `media_binding` | bindings du board média (`mediaBindings`) |
 | 5 | `soundboard_sound`, `soundboard_category` | raccourci d'un son et raccourci « son aléatoire » d'une catégorie, venus du serveur |
 

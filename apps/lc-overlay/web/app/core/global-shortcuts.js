@@ -24,6 +24,7 @@ export const SHORTCUT_GROUPS = [
       ['soundboardRandom', 'Son aléatoire'],
       ['soundboardNext', 'Son suivant'],
       ['soundboardPrevious', 'Son précédent'],
+      ['soundboardSaveReplay', 'Sauver le replay'],
     ],
   },
 ];

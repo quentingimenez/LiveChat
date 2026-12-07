@@ -19,6 +19,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::recorder::RecorderSettings;
+
 /// Nom du dossier de configuration dans `%APPDATA%` (compatibilité Electron).
 pub const CONFIG_DIR_NAME: &str = "LiveChat";
 /// Nom du fichier de configuration (compatibilité Electron).
@@ -36,7 +38,7 @@ pub const DEFAULT_SEEK_FORWARD_SEC: u32 = 10;
 pub const MIN_SEEK_STEP_SEC: u32 = 1;
 pub const MAX_SEEK_STEP_SEC: u32 = 300;
 
-const KNOWN_KEYS: [&str; 34] = [
+const KNOWN_KEYS: [&str; 35] = [
     "displayId",
     "displayIndex",
     "displayKey",
@@ -72,6 +74,7 @@ const KNOWN_KEYS: [&str; 34] = [
     "shortcuts",
     "layout",
     "soundboard",
+    "recorder",
 ];
 
 /// Adhésion à une guilde : un jeton overlay par guilde rejointe.
@@ -191,6 +194,8 @@ pub struct ShortcutSettings {
     pub soundboard_next: Option<String>,
     /// Soundboard: play the previous sound.
     pub soundboard_previous: Option<String>,
+    /// Replay recorder: save the last seconds and open them in the editor.
+    pub soundboard_save_replay: Option<String>,
 }
 
 impl ShortcutSettings {
@@ -205,10 +210,11 @@ impl ShortcutSettings {
         self.soundboard_random = normalized_shortcut(self.soundboard_random.take());
         self.soundboard_next = normalized_shortcut(self.soundboard_next.take());
         self.soundboard_previous = normalized_shortcut(self.soundboard_previous.take());
+        self.soundboard_save_replay = normalized_shortcut(self.soundboard_save_replay.take());
     }
 
     /// Every action as `(settings field, accelerator)`, in registration order.
-    pub fn entries(&self) -> [(&'static str, Option<&str>); 10] {
+    pub fn entries(&self) -> [(&'static str, Option<&str>); 11] {
         [
             ("shortcuts.stop", self.stop.as_deref()),
             ("shortcuts.stopLocal", self.stop_local.as_deref()),
@@ -231,6 +237,10 @@ impl ShortcutSettings {
             (
                 "shortcuts.soundboardPrevious",
                 self.soundboard_previous.as_deref(),
+            ),
+            (
+                "shortcuts.soundboardSaveReplay",
+                self.soundboard_save_replay.as_deref(),
             ),
         ]
     }
@@ -452,6 +462,8 @@ pub struct OverlayConfig {
     pub layout: OverlayLayout,
     /// Soundboard engine of this device.
     pub soundboard: SoundboardSettings,
+    /// The replay recorder of this device.
+    pub recorder: RecorderSettings,
     /// Champs écrits par une autre version (Electron) : conservés à l'écriture
     /// pour ne pas casser un rollback.
     #[serde(flatten)]
@@ -501,6 +513,7 @@ impl Default for OverlayConfig {
             shortcuts: ShortcutSettings::default(),
             layout: OverlayLayout::default(),
             soundboard: SoundboardSettings::default(),
+            recorder: RecorderSettings::default(),
             extra: BTreeMap::new(),
         }
     }
@@ -581,6 +594,7 @@ impl OverlayConfig {
         config.shortcuts = shortcut_settings_field(map, &mut warnings);
         config.layout = layout_field(map, &mut warnings);
         config.soundboard = soundboard_settings_field(map, &mut warnings);
+        config.recorder = RecorderSettings::from_config(map.get("recorder"), &mut warnings);
         if let Some(raw) = map.get("memberships") {
             match serde_json::from_value::<Vec<Membership>>(raw.clone()) {
                 Ok(memberships) => config.memberships = memberships,
@@ -617,6 +631,7 @@ impl OverlayConfig {
         self.shortcuts.normalize();
         self.layout.normalize();
         self.soundboard.normalize();
+        self.recorder.normalize();
         self.reconcile_memberships();
     }
 
@@ -1036,6 +1051,7 @@ fn shortcut_settings_field(
         soundboard_random: string_field(object, "soundboardRandom", warnings),
         soundboard_next: string_field(object, "soundboardNext", warnings),
         soundboard_previous: string_field(object, "soundboardPrevious", warnings),
+        soundboard_save_replay: string_field(object, "soundboardSaveReplay", warnings),
     }
 }
 
@@ -1617,7 +1633,8 @@ mod tests {
                 "soundboardReplay": "Ctrl+Alt+3",
                 "soundboardRandom": "Ctrl+Alt+4",
                 "soundboardNext": "Ctrl+Alt+5",
-                "soundboardPrevious": "  "
+                "soundboardPrevious": "  ",
+                "soundboardSaveReplay": "  Ctrl+Shift+R "
             }
         }));
         assert!(warnings.is_empty(), "warnings: {warnings:?}");
@@ -1628,6 +1645,10 @@ mod tests {
         assert_eq!(shortcuts.soundboard_random.as_deref(), Some("Ctrl+Alt+4"));
         assert_eq!(shortcuts.soundboard_next.as_deref(), Some("Ctrl+Alt+5"));
         assert!(shortcuts.soundboard_previous.is_none(), "blank means none");
+        assert_eq!(
+            shortcuts.soundboard_save_replay.as_deref(),
+            Some("Ctrl+Shift+R")
+        );
 
         let fields: Vec<_> = shortcuts
             .entries()
@@ -1641,6 +1662,7 @@ mod tests {
             "shortcuts.soundboardRandom",
             "shortcuts.soundboardNext",
             "shortcuts.soundboardPrevious",
+            "shortcuts.soundboardSaveReplay",
         ] {
             assert!(fields.contains(&field), "{field} is a registered action");
         }

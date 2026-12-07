@@ -33,6 +33,7 @@ pub mod layout_preview;
 pub mod logfile;
 pub mod net;
 pub mod placement;
+pub mod recorder;
 pub mod repository;
 pub mod screen;
 pub mod settings;
@@ -158,6 +159,7 @@ fn setup(app: &mut tauri::App<Wry>) -> Result<(), Box<dyn Error>> {
     // les raccourcis sont prêts avant la première connexion.
     net::ws::start(&handle);
     updater::start(&handle);
+    recorder::apply_settings(&handle);
     Ok(())
 }
 
@@ -203,6 +205,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         .manage(AppState::new(initial_store()))
         .manage(net::upload::UploadRegistry::default())
         .manage(updater::UpdaterState::default())
+        .manage(recorder::RecorderState::default())
         .manage(log)
         .manage(soundboard::SoundboardState::new(
             &context.config().identifier,
@@ -283,6 +286,11 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             commands::soundboard_outputs_get,
             commands::soundboard_check_accelerator,
             commands::shortcut_conflicts_get,
+            recorder::commands::recorder_status,
+            recorder::commands::recorder_save,
+            recorder::commands::recorder_take_replay,
+            recorder::commands::recorder_replay_track,
+            recorder::commands::recorder_discard_replay,
         ])
         .setup(setup)
         .build(context)?;
@@ -292,6 +300,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             net::ws::request_shutdown(app_handle);
             shortcuts::unregister_all(app_handle);
             soundboard::shutdown(app_handle);
+            recorder::shutdown(app_handle);
             tracing::info!("overlay : sortie propre");
         }
     });

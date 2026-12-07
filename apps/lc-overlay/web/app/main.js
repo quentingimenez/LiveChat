@@ -36,6 +36,7 @@ import {
 import { initGuildRemovalNotices } from './views/notices.js';
 import { tickQueueClock } from './views/queue.js';
 import { renderRail } from './views/rail.js';
+import { startRecorderReplays } from './views/recorder-replay.js';
 import { initDeviceSettings, openSettings } from './views/settings.js';
 import { showSettingsRemoteUpdate } from './views/settings-banner.js';
 import { initUpdateNotice } from './views/update-notice.js';
@@ -65,6 +66,8 @@ listen('overlay://guilds', applyGuilds);
 initDeviceSettings();
 // A ready update only shows a banner when automatic installs are disabled.
 initUpdateNotice();
+// Each saved replay opens in the montage editor once the board is shown.
+startRecorderReplays();
 
 // The device profile follows the linked Discord account: refresh every six
 // hours like the server does. Guild loads and a fresh link sync sooner. The

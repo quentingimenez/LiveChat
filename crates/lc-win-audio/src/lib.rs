@@ -14,6 +14,10 @@
 //!   key pressed by scan code ([`send_key`], [`key_down`]), the QPC clock,
 //!   MMCSS and a high-resolution timer for the mixing thread
 //!   ([`qpc_now`], [`MmcssScope`], [`HiResTimer`]).
+//! - Windows only, for the replay recorder: the audio sessions of the
+//!   outputs and the processes behind them ([`render_sessions`],
+//!   [`processes`], [`process_path`]), and [`ProcessLoopback`], the capture
+//!   of one process tree stamped by the performance counter.
 
 pub mod args;
 pub mod keys;
@@ -27,6 +31,10 @@ mod elevate;
 #[cfg(windows)]
 mod link;
 #[cfg(windows)]
+mod loopback;
+#[cfg(windows)]
+mod sessions;
+#[cfg(windows)]
 mod token;
 
 #[cfg(windows)]
@@ -35,6 +43,10 @@ pub use devices::{capture_devices, CaptureDevice};
 pub use elevate::{run_elevated, Elevated};
 #[cfg(windows)]
 pub use link::{now_ms, LinkError, LocalSection, MicLink};
+#[cfg(windows)]
+pub use loopback::{Packet, ProcessLoopback, LOOPBACK_CHANNELS, LOOPBACK_RATE};
+#[cfg(windows)]
+pub use sessions::{process_path, processes, render_sessions, AudioSession, ProcessEntry};
 #[cfg(windows)]
 pub use token::current_user_sid;
 
@@ -51,3 +63,13 @@ pub use clock::{qpc_frequency, qpc_now, HiResTimer, MmcssScope};
 pub use input::{key_down, send_key};
 #[cfg(windows)]
 pub use render::{render_devices, MtaScope, RenderDevice, RenderError, RenderStream};
+
+/// Tests that open an audio output run one at a time: Windows lists one
+/// session per process, so they would see each other's streams.
+#[cfg(all(test, windows))]
+fn one_output_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+    static OUTPUTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    OUTPUTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}

@@ -18,6 +18,7 @@ use crate::config::{
     SoundboardMode, SoundboardSettings, MAX_PTT_RELEASE_MS, MAX_SOUNDBOARD_VOLUME,
 };
 use crate::display::DisplayInfo;
+use crate::recorder::RecorderSettings;
 use crate::state::AppState;
 use crate::updater::{UpdateStatus, UpdaterState};
 
@@ -83,6 +84,8 @@ pub struct SettingsView {
     /// The display zone is being placed on the overlay screen.
     pub placing: bool,
     pub profile: SettingsProfile,
+    /// The replay recorder of this device.
+    pub recorder: RecorderSettings,
 }
 
 /// Device settings of one guild.
@@ -252,6 +255,7 @@ pub fn build_settings_view(
             display_name: config.profile_name.clone(),
             avatar: config.profile_avatar.clone(),
         },
+        recorder: config.recorder,
     }
 }
 
@@ -525,6 +529,11 @@ fn apply_shortcuts_patch(
                     "soundboardPrevious",
                     "shortcuts.soundboardPrevious",
                     &mut local.soundboard_previous,
+                ),
+                (
+                    "soundboardSaveReplay",
+                    "shortcuts.soundboardSaveReplay",
+                    &mut local.soundboard_save_replay,
                 ),
             ] {
                 if let Some(value) = text_or_null(shortcuts, key, field)? {
@@ -835,6 +844,12 @@ pub fn apply_settings_patch(
     apply_display_patch(&mut config, object, displays)?;
     apply_profile_patch(&mut config, object)?;
     apply_soundboard_patch(&mut config, object)?;
+    if let Some(raw_recorder) = object.get("recorder") {
+        config
+            .recorder
+            .apply_patch(raw_recorder)
+            .map_err(|error| SettingsError::new(error.field, error.message))?;
+    }
 
     config.normalize();
     Ok(config)
@@ -1256,6 +1271,7 @@ mod tests {
             ("soundboardRandom", "Ctrl+Alt+4"),
             ("soundboardNext", "Ctrl+Alt+5"),
             ("soundboardPrevious", "Ctrl+Alt+6"),
+            ("soundboardSaveReplay", "Ctrl+Alt+7"),
         ];
         let mut config = paired_config();
         for (field, accelerator) in fields {
@@ -1308,6 +1324,7 @@ mod tests {
                 crate::shortcuts::MANUAL_RELOAD_ACCELERATOR,
             ),
             ("soundboardReplay", "not a key"),
+            ("soundboardSaveReplay", "Ctrl+Alt+N"),
         ] {
             let error = apply_settings_patch(
                 &config,

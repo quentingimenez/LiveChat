@@ -58,6 +58,7 @@ pub enum Action {
     OpenBoard,
     TriggerMedia { item_id: String },
     Soundboard(SoundboardAction),
+    SaveReplay,
 }
 
 impl Action {
@@ -281,6 +282,11 @@ pub fn setting_target(field: &str) -> Option<(Source, Action, &'static str)> {
         "shortcuts.soundboardPrevious" => {
             soundboard(SoundboardAction::Previous, "Soundboard : son précédent")
         }
+        "shortcuts.soundboardSaveReplay" => Some((
+            Source::SoundboardLocal,
+            Action::SaveReplay,
+            "Enregistreur : sauver le replay",
+        )),
         _ => None,
     }
 }

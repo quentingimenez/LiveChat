@@ -589,6 +589,7 @@ fn run_action(app: &AppHandle<Wry>, action: Action) {
             tracing::info!(item_id = %item_id, sent, "déclenchement de média du board demandé");
         }
         Action::Soundboard(action) => crate::soundboard::dispatch(app, action),
+        Action::SaveReplay => crate::recorder::save_from_shortcut(app),
     }
 }
 

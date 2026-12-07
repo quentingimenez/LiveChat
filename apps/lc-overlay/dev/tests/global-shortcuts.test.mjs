@@ -41,7 +41,7 @@ test('the soundboard actions have their own group of rows', () => {
   assert.ok(soundboard, 'a « Soundboard » group');
   assert.deepEqual(
     soundboard.rows.map(([action]) => action),
-    ['soundboardStop', 'soundboardPause', 'soundboardReplay', 'soundboardRandom', 'soundboardNext', 'soundboardPrevious'],
+    ['soundboardStop', 'soundboardPause', 'soundboardReplay', 'soundboardRandom', 'soundboardNext', 'soundboardPrevious', 'soundboardSaveReplay'],
   );
 });
 

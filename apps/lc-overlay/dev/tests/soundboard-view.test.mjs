@@ -117,14 +117,14 @@ test('playback and cache pushes repaint the sounds in place', async () => {
   emit('overlay://soundboard-playback', { playing: [{ itemId: 's-boom', positionMs: 1500, durationMs: 3000, paused: false }], mode: 'cut' });
   assert.equal(pad('s-boom'), boom, 'the same node is updated');
   assert.ok(boom.classList.contains('is-playing'));
-  assert.equal(boom.querySelector('.sb-pad-progress').style.width, '50%');
+  assert.equal(boom.querySelector('.sb-pad-progress-fill').style.transform, 'scaleX(0.5)');
   assert.match(viewRoot.querySelector('.sb-now-title').textContent, /Vine boom/);
   emit('overlay://soundboard-playback', { playing: [{ itemId: 's-boom', positionMs: 1500, durationMs: 3000, paused: true }], mode: 'cut' });
   assert.ok(boom.classList.contains('is-paused'));
   emit('overlay://soundboard-playback', { playing: [], mode: 'cut' });
   assert.ok(!boom.classList.contains('is-playing'));
   assert.ok(!boom.classList.contains('is-paused'));
-  assert.equal(boom.querySelector('.sb-pad-progress').style.width, '0%');
+  assert.equal(boom.querySelector('.sb-pad-progress-fill').style.transform, 'scaleX(0)');
 
   emit('overlay://soundboard-cache', { items: { 's-boom': 'ready', 's-bruh': 'pending', 's-door': 'failed' } });
   assert.equal(pad('s-boom'), boom);

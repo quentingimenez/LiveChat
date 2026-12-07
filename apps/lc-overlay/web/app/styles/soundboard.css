@@ -136,9 +136,22 @@
 
 .sb-now-fill {
   display: block;
-  width: 0;
+  width: 100%;
   height: 100%;
   background: var(--amber);
+  transform: scaleX(0);
+  transform-origin: left;
+  /* The engine pushes the position every 100 ms: the transition fills the gap
+     so the bar moves at a constant speed instead of in steps, like the queue's
+     bar. Keep this duration equal to `PUBLISH_EVERY_MS` (engine.rs). */
+  transition: transform 100ms linear;
+  will-change: transform;
+}
+
+/* A bar put back (stop, replay, another sound, first paint) must not slide. */
+.sb-now-fill.is-instant,
+.sb-pad-progress-fill.is-instant {
+  transition: none !important;
 }
 
 .sb-transport.is-paused .sb-now-fill {
@@ -516,13 +529,24 @@
 
 .sb-pad-progress {
   position: absolute;
+  right: -1px;
   bottom: -1px;
   left: -1px;
-  width: 0;
   height: 3px;
-  border-radius: 0 2px 2px var(--radius-m);
-  background: var(--amber);
+  border-radius: 0 0 var(--radius-m) var(--radius-m);
+  overflow: hidden;
   pointer-events: none;
+}
+
+.sb-pad-progress-fill {
+  display: block;
+  width: 100%;
+  height: 100%;
+  background: var(--amber);
+  transform: scaleX(0);
+  transform-origin: left;
+  transition: transform 100ms linear;
+  will-change: transform;
 }
 
 /* On air: amber border and a faint amber wash, so a playing pad reads at a
@@ -541,7 +565,7 @@
   border-style: dashed;
 }
 
-.sb-pad.is-paused .sb-pad-progress {
+.sb-pad.is-paused .sb-pad-progress-fill {
   background: var(--text-faint);
 }
 
@@ -873,5 +897,17 @@
 @media (prefers-reduced-motion: reduce) {
   :root:not(.force-motion) .sb-pad {
     transition: none;
+  }
+
+  /* The progress bars are essential status, like the queue's: they keep their
+     interpolation when the OS asks for reduced motion. */
+  .sb-now-fill,
+  .sb-pad-progress-fill {
+    transition: transform 100ms linear !important;
+  }
+
+  .sb-now-fill.is-instant,
+  .sb-pad-progress-fill.is-instant {
+    transition: none !important;
   }
 }

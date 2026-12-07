@@ -462,7 +462,7 @@ test('the control room bar says what plays, for how long, and how sounds mix', a
   assert.equal(text('.sb-now-count'), '');
   assert.ok(bar.classList.contains('is-paused'));
   assert.ok(!bar.classList.contains('is-live'));
-  assert.equal(bar.querySelector('.sb-now-fill').style.width, '50%');
+  assert.equal(bar.querySelector('.sb-now-fill').style.transform, 'scaleX(0.5)');
   assert.equal(pause.getAttribute('aria-label'), 'Reprendre');
   assert.equal(pause.title, 'Reprendre');
   assert.equal(pause.firstElementChild.firstElementChild.getAttribute('d'), iconPath('play'));
@@ -470,10 +470,10 @@ test('the control room bar says what plays, for how long, and how sounds mix', a
   emit('overlay://soundboard-playback', { playing: [{ itemId: 'gone', positionMs: 1000, durationMs: 4000, paused: false }], mode: 'cut' });
   assert.equal(text('.sb-now-title'), 'Son hors de cette soundboard');
   assert.equal(text('.sb-now-time'), '0:01 / 0:04');
-  assert.equal(bar.querySelector('.sb-now-fill').style.width, '25%');
+  assert.equal(bar.querySelector('.sb-now-fill').style.transform, 'scaleX(0.25)');
 
   emit('overlay://soundboard-playback', { playing: [], mode: 'cut' });
-  assert.equal(bar.querySelector('.sb-now-fill').style.width, '0%');
+  assert.equal(bar.querySelector('.sb-now-fill').style.transform, 'scaleX(0)');
 });
 
 test('the transport buttons are named for what they do', async () => {

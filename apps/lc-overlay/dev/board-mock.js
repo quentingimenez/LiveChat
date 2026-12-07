@@ -28,6 +28,8 @@
 // Micro de la soundboard : mic_setup_status / mic_setup_run / mic_test_sound
 // sur `__mock.mic` (`?mic=missing` : composant absent ; le micro « Refus »
 // simule une invite UAC refusée).
+// Moteur de la soundboard : section `soundboard` des réglages (patch fusionné
+// tel quel) et soundboard_outputs_get (deux sorties, la première par défaut).
 // Chaque changement émet `overlay://device-settings` avec une copie profonde.
 // Ajouts (lien ou fichier) : le serveur répond 202 puis envoie le résultat
 // `overlay://media-ingestion` et `overlay://board-changed`. Selon le nom du
@@ -163,6 +165,17 @@
     layout: { zone: { x: 0, y: 0, width: 1, height: 1 }, align: 'center' },
     placing: false,
     profile: { displayName: 'Quentin', avatar: null },
+    soundboard: {
+      outputId: null,
+      monitor: true,
+      micVolume: 100,
+      monitorVolume: 80,
+      mode: 'cut',
+      muteVoice: false,
+      pushToTalk: true,
+      pushToTalkKey: 'KeyQ',
+      pushToTalkReleaseMs: 300,
+    },
   };
   // `?nozone` : aucun écran connu, donc aucune zone d'affichage côté éditeur.
   if (new URLSearchParams(location.search).has('nozone')) {
@@ -621,6 +634,9 @@
           taken.set(value, action);
         }
       }
+    }
+    if (input.soundboard && typeof input.soundboard === 'object') {
+      Object.assign(next.soundboard, input.soundboard);
     }
     if ('layout' in input) {
       const layout = input.layout;
@@ -1890,6 +1906,13 @@
           return delay(200).then(() => ({ count: settings.displays.length }));
         case 'settings_test_media':
           return delay(120).then(() => (queue.playing ? { ok: false, reason: 'overlay_busy' } : { ok: true }));
+        case 'soundboard_outputs_get':
+          return delay(60).then(() => ({
+            outputs: [
+              { id: '{0.0.0.00000000}.{AAAAAAAA-0000-0000-0000-000000000001}', name: 'Haut-parleurs (Realtek Audio)', default: true },
+              { id: '{0.0.0.00000000}.{AAAAAAAA-0000-0000-0000-000000000002}', name: 'Casque (USB Audio)', default: false },
+            ],
+          }));
         case 'mic_setup_status':
           return delay(80).then(() => micCopy());
         case 'mic_setup_run':

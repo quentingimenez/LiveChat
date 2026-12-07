@@ -47,6 +47,12 @@ pub const EVENT_RIGHTS_CHANGED: &str = "overlay://rights-changed";
 pub const EVENT_GUILD_SETTINGS_CHANGED: &str = "overlay://guild-settings-changed";
 /// The guild's administration lists changed (board window only).
 pub const EVENT_ADMIN_CHANGED: &str = "overlay://admin-changed";
+/// What the soundboard plays (board window only, `soundboard::engine::Playback`).
+pub const EVENT_SOUNDBOARD_PLAYBACK: &str = "overlay://soundboard-playback";
+/// State of the soundboard's files on this device (board window only).
+pub const EVENT_SOUNDBOARD_CACHE: &str = "overlay://soundboard-cache";
+/// The active guild's soundboard changed and is synced (board window only).
+pub const EVENT_SOUNDBOARD_CHANGED: &str = "overlay://soundboard-changed";
 
 /// Délai maximal de rétention des événements avant que le renderer ne soit prêt.
 pub const READY_TIMEOUT: Duration = Duration::from_secs(5);

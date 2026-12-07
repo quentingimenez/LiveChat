@@ -14,6 +14,9 @@ use crate::config::{
     LayoutAnchor, LayoutZone, OverlayConfig, OverlayLayout, ShortcutSettings, MAX_SEEK_STEP_SEC,
     MIN_SEEK_STEP_SEC,
 };
+use crate::config::{
+    SoundboardMode, SoundboardSettings, MAX_PTT_RELEASE_MS, MAX_SOUNDBOARD_VOLUME,
+};
 use crate::display::DisplayInfo;
 use crate::state::AppState;
 use crate::updater::{UpdateStatus, UpdaterState};
@@ -75,6 +78,8 @@ pub struct SettingsView {
     pub auto_update: bool,
     pub shortcuts: ShortcutSettings,
     pub layout: OverlayLayout,
+    /// The soundboard engine on this device.
+    pub soundboard: SoundboardSettings,
     /// The display zone is being placed on the overlay screen.
     pub placing: bool,
     pub profile: SettingsProfile,
@@ -241,6 +246,7 @@ pub fn build_settings_view(
         auto_update: config.auto_update,
         shortcuts: config.shortcuts.clone(),
         layout: config.layout.clone(),
+        soundboard: config.soundboard.clone(),
         placing: false,
         profile: SettingsProfile {
             display_name: config.profile_name.clone(),
@@ -633,6 +639,103 @@ fn apply_profile_patch(
     Ok(())
 }
 
+/// A whole number in `0..=max` (a JSON number, integral).
+fn bounded_integer(
+    object: &Map<String, Value>,
+    key: &str,
+    field: &str,
+    max: u32,
+) -> Result<Option<u32>, SettingsError> {
+    let Some(value) = object.get(key) else {
+        return Ok(None);
+    };
+    value
+        .as_f64()
+        .filter(|number| number.is_finite() && number.fract() == 0.0)
+        .filter(|number| *number >= 0.0 && *number <= f64::from(max))
+        .map(|number| Some(number as u32))
+        .ok_or_else(|| SettingsError::new(field, format!("entier entre 0 et {max} attendu")))
+}
+
+/// The `soundboard` section: each field given is checked, `null` resets
+/// the section.
+fn apply_soundboard_patch(
+    config: &mut OverlayConfig,
+    object: &Map<String, Value>,
+) -> Result<(), SettingsError> {
+    let patch = match object.get("soundboard") {
+        None => return Ok(()),
+        Some(Value::Null) => {
+            config.soundboard = SoundboardSettings::default();
+            return Ok(());
+        }
+        Some(Value::Object(patch)) => patch,
+        Some(_) => {
+            return Err(SettingsError::new(
+                "soundboard",
+                "objet JSON ou null attendu",
+            ))
+        }
+    };
+    let flag = |key: &str| {
+        bool_value(patch, key)
+            .map_err(|error| SettingsError::new(format!("soundboard.{key}"), error.message))
+    };
+    let settings = &mut config.soundboard;
+    if let Some(output_id) = text_or_null(patch, "outputId", "soundboard.outputId")? {
+        settings.output_id = output_id;
+    }
+    if let Some(monitor) = flag("monitor")? {
+        settings.monitor = monitor;
+    }
+    if let Some(volume) = bounded_integer(
+        patch,
+        "micVolume",
+        "soundboard.micVolume",
+        MAX_SOUNDBOARD_VOLUME,
+    )? {
+        settings.mic_volume = volume;
+    }
+    if let Some(volume) = bounded_integer(
+        patch,
+        "monitorVolume",
+        "soundboard.monitorVolume",
+        MAX_SOUNDBOARD_VOLUME,
+    )? {
+        settings.monitor_volume = volume;
+    }
+    if let Some(mode) = patch.get("mode") {
+        settings.mode = serde_json::from_value::<SoundboardMode>(mode.clone())
+            .map_err(|_| SettingsError::new("soundboard.mode", "« cut » ou « overlap » attendu"))?;
+    }
+    if let Some(mute_voice) = flag("muteVoice")? {
+        settings.mute_voice = mute_voice;
+    }
+    if let Some(push_to_talk) = flag("pushToTalk")? {
+        settings.push_to_talk = push_to_talk;
+    }
+    if let Some(key) = text_or_null(patch, "pushToTalkKey", "soundboard.pushToTalkKey")? {
+        if let Some(code) = key.as_deref() {
+            if lc_win_audio::keys::scan_code(code.trim()).is_none() {
+                return Err(SettingsError::new(
+                    "soundboard.pushToTalkKey",
+                    "touche que le push-to-talk ne sait pas presser",
+                ));
+            }
+        }
+        settings.push_to_talk_key = key;
+    }
+    if let Some(delay) = bounded_integer(
+        patch,
+        "pushToTalkReleaseMs",
+        "soundboard.pushToTalkReleaseMs",
+        MAX_PTT_RELEASE_MS,
+    )? {
+        settings.push_to_talk_release_ms = delay;
+    }
+    Ok(())
+}
+
 /// Applies a partial `settings_set` payload to a copy of `base`.
 ///
 /// Every field is validated before returning: a failure means the caller must
@@ -694,6 +797,7 @@ pub fn apply_settings_patch(
     apply_layout_patch(&mut config, object)?;
     apply_display_patch(&mut config, object, displays)?;
     apply_profile_patch(&mut config, object)?;
+    apply_soundboard_patch(&mut config, object)?;
 
     config.normalize();
     Ok(config)
@@ -1448,5 +1552,89 @@ mod tests {
             "Écran 1 — G27q-20 (2560 × 1440, principal)"
         );
         assert_eq!(view.displays[1].label, "Écran 2 — LC27G5xT (1920 × 1080)");
+    }
+
+    #[test]
+    fn the_soundboard_section_is_patched_field_by_field_and_shown() {
+        let base = paired_config();
+        let patched = apply_settings_patch(
+            &base,
+            &json!({ "soundboard": {
+                "outputId": "{0.0.0.00000000}.{headphones}",
+                "micVolume": 150,
+                "mode": "overlap",
+                "pushToTalk": true,
+                "pushToTalkKey": "F13",
+                "pushToTalkReleaseMs": 500.0
+            } }),
+            &sample_displays(),
+        )
+        .unwrap();
+        let settings = &patched.soundboard;
+        assert_eq!(
+            settings.output_id.as_deref(),
+            Some("{0.0.0.00000000}.{headphones}")
+        );
+        assert_eq!(settings.mic_volume, 150);
+        assert_eq!(settings.mode, SoundboardMode::Overlap);
+        assert!(settings.push_to_talk);
+        assert_eq!(settings.push_to_talk_key.as_deref(), Some("F13"));
+        assert_eq!(settings.push_to_talk_release_ms, 500);
+        // Fields left out keep their value.
+        assert_eq!(settings.monitor_volume, base.soundboard.monitor_volume);
+        assert_eq!(settings.monitor, base.soundboard.monitor);
+        let view = build_settings_view(&patched, &sample_displays(), Some(0), false, idle_update());
+        assert_eq!(&view.soundboard, settings);
+        let json = serde_json::to_value(&view).unwrap();
+        assert_eq!(json["soundboard"]["pushToTalkKey"], "F13");
+
+        // `null` clears the output and the key, then the whole section.
+        let cleared = apply_settings_patch(
+            &patched,
+            &json!({ "soundboard": { "outputId": null, "pushToTalkKey": null } }),
+            &sample_displays(),
+        )
+        .unwrap();
+        assert_eq!(cleared.soundboard.output_id, None);
+        assert_eq!(cleared.soundboard.push_to_talk_key, None);
+        let reset =
+            apply_settings_patch(&patched, &json!({ "soundboard": null }), &sample_displays())
+                .unwrap();
+        assert_eq!(reset.soundboard, SoundboardSettings::default());
+    }
+
+    #[test]
+    fn an_invalid_soundboard_field_refuses_the_whole_patch() {
+        let base = paired_config();
+        let cases = [
+            (json!({ "micVolume": 201 }), "soundboard.micVolume"),
+            (json!({ "monitorVolume": -1 }), "soundboard.monitorVolume"),
+            (json!({ "micVolume": 50.5 }), "soundboard.micVolume"),
+            (json!({ "mode": "shuffle" }), "soundboard.mode"),
+            (json!({ "monitor": "yes" }), "soundboard.monitor"),
+            (json!({ "muteVoice": 1 }), "soundboard.muteVoice"),
+            (
+                json!({ "pushToTalkKey": "MediaPlayPause" }),
+                "soundboard.pushToTalkKey",
+            ),
+            (json!({ "pushToTalkKey": 47 }), "soundboard.pushToTalkKey"),
+            (
+                json!({ "pushToTalkReleaseMs": 2001 }),
+                "soundboard.pushToTalkReleaseMs",
+            ),
+            (json!({ "outputId": false }), "soundboard.outputId"),
+        ];
+        for (section, field) in cases {
+            let error = apply_settings_patch(
+                &base,
+                &json!({ "soundboard": section, "showText": false }),
+                &sample_displays(),
+            )
+            .unwrap_err();
+            assert_eq!(error.field, field, "{section}");
+        }
+        let error = apply_settings_patch(&base, &json!({ "soundboard": [] }), &sample_displays())
+            .unwrap_err();
+        assert_eq!(error.field, "soundboard");
     }
 }

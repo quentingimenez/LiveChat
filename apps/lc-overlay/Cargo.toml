@@ -53,14 +53,17 @@ lc-domain = { workspace = true }
 lc-mic-setup = { workspace = true }
 lc-mic-ring = { workspace = true }
 tauri-plugin-dialog = "2"
+# Soundboard engine: decoding, mixer, ring fill, monitoring (no OS code).
+lc-audio = { workspace = true }
+# The soundboard microphone's Windows calls (the overlay keeps no `unsafe`
+# outside win32.rs); on every OS for the push-to-talk key table, its
+# Windows modules build on Windows only.
+lc-win-audio = { workspace = true }
 
 # Blob Win32 isolé (styles étendus + topmost) : même version que Tauri 2.12.5,
 # pour partager le type `HWND` sans conversion. Windows uniquement : la CI Linux
 # compile le workspace et `windows-future` ne compile pas hors Windows.
 [target.'cfg(windows)'.dependencies]
-# The soundboard microphone's Windows calls (the overlay keeps no `unsafe`
-# outside win32.rs).
-lc-win-audio = { workspace = true }
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",

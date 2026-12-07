@@ -616,6 +616,9 @@ test('an engine refusal is read for the sound or the pick asked', async () => {
   env.commandAnswers.set('soundboard_random', 'not_cached');
   assert.match((await env.store.random('c-b')).message, /Aucun son de cette catégorie n’est prêt/);
   assert.match((await env.store.random(null)).message, /Aucun son n’est prêt sur cet appareil/);
+  // Replay plays the last sound again: one sound, not a pick.
+  env.commandAnswers.set('soundboard_replay', 'not_cached');
+  assert.match((await env.store.transport('replay')).message, /Ce son est encore en téléchargement/);
 });
 
 test('a pick refused on an empty soundboard or category says it has no sound', async () => {

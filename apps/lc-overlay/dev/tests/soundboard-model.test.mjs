@@ -506,6 +506,9 @@ test('an engine refusal reads for what was asked', () => {
   // One sound whose file could not come to this device will not come later.
   assert.match(playErrorMessage('not_cached', { failed: true }), /n’a pas pu être téléchargé/);
   assert.doesNotMatch(playErrorMessage('not_cached', { failed: true }), /réessaie/);
+  // The engine's copy that lacks the sound says so, whatever its file here.
+  assert.match(playErrorMessage('unknown_item', { failed: true }), /pas encore synchronisé/);
+  assert.equal(playErrorMessage('autre', { failed: true }), 'Lecture impossible.');
   // A pick: nothing to pick from, or nothing ready on this device.
   assert.match(playErrorMessage('unknown_item', { pick: true, empty: true }), /aucun son/i);
   assert.match(playErrorMessage('unknown_item', { pick: true, empty: true, category: true }), /Cette catégorie n’a aucun son/);

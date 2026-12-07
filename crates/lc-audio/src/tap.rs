@@ -26,8 +26,8 @@ pub struct TapBlock {
     pub samples: Vec<f32>,
 }
 
-/// One block of the ring. `seq` is `2n + 1` while block `n` is written
-/// into it and `2n + 2` once it holds block `n` whole.
+/// One block of the ring. `seq` is [`writing`]`(n)` while block `n` is
+/// written into it and [`whole`]`(n)` once it holds block `n` whole.
 struct Slot {
     seq: AtomicU64,
     qpc: AtomicU64,
@@ -55,6 +55,17 @@ pub struct MixTap {
     /// Next block to read.
     next: u64,
     lost: u64,
+}
+
+/// Stamp of a slot while block `n` is written into it: odd, so a reader
+/// never takes it for the whole block it expects.
+fn writing(n: u64) -> u64 {
+    2 * n + 1
+}
+
+/// Stamp of a slot holding block `n` whole: even.
+fn whole(n: u64) -> u64 {
+    2 * n + 2
 }
 
 /// A tap of `blocks` blocks (at least 2); `qpc_frequency` converts frames
@@ -125,13 +136,13 @@ impl TapWriter {
             .checked_rem(len)
             .and_then(|i| shared.slots.get(i as usize))
         {
-            slot.seq.store(2 * n + 1, Ordering::Relaxed);
+            slot.seq.store(writing(n), Ordering::Relaxed);
             fence(Ordering::Release);
             slot.qpc.store(self.staging_qpc, Ordering::Relaxed);
             for (cell, sample) in slot.samples.iter().zip(&self.staging) {
                 cell.store(sample.to_bits(), Ordering::Relaxed);
             }
-            slot.seq.store(2 * n + 2, Ordering::Release);
+            slot.seq.store(whole(n), Ordering::Release);
         }
         shared.written.store(n + 1, Ordering::Release);
         self.staging.clear();
@@ -159,7 +170,7 @@ impl MixTap {
                 .checked_rem(len)
                 .and_then(|i| shared.slots.get(i as usize))?;
             let seq = slot.seq.load(Ordering::Acquire);
-            if seq != 2 * n + 2 {
+            if seq != whole(n) {
                 // Already overwritten by a newer block.
                 self.lost += 1;
                 continue;
@@ -188,5 +199,22 @@ impl MixTap {
     /// QPC ticks per second of the stamps.
     pub fn qpc_frequency(&self) -> u64 {
         self.shared.qpc_frequency
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_block_being_written_never_reads_as_a_whole_one() {
+        // A reader takes a slot only when its stamp is the whole stamp of
+        // the block it expects: a stamp of a block being written is never
+        // one, and each whole block has its own.
+        for n in (0..2_000).chain([u64::MAX / 4, u64::MAX / 2 - 2]) {
+            assert_eq!(writing(n) % 2, 1, "{n}");
+            assert_eq!(whole(n) % 2, 0, "{n}");
+            assert!(whole(n + 1) > whole(n), "{n}");
+        }
     }
 }

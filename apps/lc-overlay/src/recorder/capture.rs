@@ -1,7 +1,8 @@
 //! The capture threads of the recorder (Windows): the clean microphone read
-//! from the APO's tap (A1) and one process loopback per application with an
-//! audio session (A3–A8), every block stamped by the performance counter
-//! and placed on the recorder's timeline.
+//! from the APO's tap (A1), the soundboard's mix read from its engine's tap
+//! (A2) and one process loopback per application with an audio session
+//! (A3–A8), every block stamped by the performance counter and placed on
+//! the recorder's timeline.
 //!
 //! The decisions (which processes to capture, stamps, retries, lanes) are
 //! the pure functions of [`super::sources`] and `lc-recorder`; this module
@@ -13,21 +14,37 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use lc_recorder::{plan_captures, Clock, LaneStatus, Process, Recorder, StreamId, Track};
+use lc_audio::tap::MixTap;
+use lc_recorder::{
+    plan_captures, qpc_to_ticks, Clock, LaneStatus, Process, Recorder, StreamId, Track,
+};
 use lc_win_audio::{
-    now_ms, process_path, processes, qpc_ticks, render_sessions, MicLink, ProcessLoopback,
+    now_ms, process_path, processes, qpc_frequency, qpc_now, render_sessions, MicLink,
+    ProcessLoopback,
 };
 
-use super::sources::{app_key, app_label, capture_changes, replay_end, AppStream, MicTap, Retry};
+use super::sources::{
+    app_key, app_label, capture_changes, replay_end, AppStream, MicTap, MixReader, Retry,
+};
 
 /// The tap is read this often (it holds about five seconds).
 const MIC_POLL: Duration = Duration::from_millis(20);
 /// The APO's section is looked for again this often while it is missing.
 const MIC_RETRY: Duration = Duration::from_secs(2);
+/// The soundboard's tap is read this often (it holds two seconds).
+const MIX_POLL: Duration = Duration::from_millis(20);
+/// The soundboard is asked for a tap again this often while it has none
+/// to give (its engine not started yet, or unavailable).
+const MIX_RETRY: Duration = Duration::from_secs(2);
 /// The audio sessions are listed this often.
 const APPS_POLL: Duration = Duration::from_secs(1);
 /// A waiting thread checks for the stop this often.
 const STOP_CHECK: Duration = Duration::from_millis(20);
+
+/// The performance counter now, in the clock's 100 ns units.
+fn now_ticks() -> u64 {
+    qpc_to_ticks(qpc_now(), qpc_frequency())
+}
 
 struct Shared {
     recorder: Mutex<Recorder>,
@@ -68,14 +85,19 @@ pub struct Engine {
 
 impl Engine {
     /// Starts keeping the last `seconds` (bounded by `lc-recorder`).
-    pub fn start(seconds: u32) -> Engine {
+    /// `mix` asks the soundboard for a tap on its mix (`None` while it has
+    /// no engine).
+    pub fn start(seconds: u32, mix: impl Fn() -> Option<MixTap> + Send + 'static) -> Engine {
         let shared = Arc::new(Shared {
             recorder: Mutex::new(Recorder::new(seconds)),
-            clock: Clock::new(qpc_ticks()),
+            clock: Clock::new(now_ticks()),
             stop: AtomicBool::new(false),
         });
         let threads = [
             spawn("recorder-mic", &shared, mic),
+            spawn("recorder-mix", &shared, move |shared| {
+                soundboard(shared, &mix)
+            }),
             spawn("recorder-apps", &shared, apps),
         ]
         .into_iter()
@@ -90,7 +112,7 @@ impl Engine {
 
     /// The lanes holding sound in the replay ending now.
     pub fn snapshot(&self) -> Vec<Track> {
-        let end = replay_end(self.shared.clock.frame(qpc_ticks()));
+        let end = replay_end(self.shared.clock.frame(now_ticks()));
         self.shared.recorder().snapshot(end)
     }
 
@@ -114,7 +136,11 @@ impl Drop for Engine {
     }
 }
 
-fn spawn(name: &str, shared: &Arc<Shared>, run: fn(&Arc<Shared>)) -> Option<JoinHandle<()>> {
+fn spawn(
+    name: &str,
+    shared: &Arc<Shared>,
+    run: impl FnOnce(&Arc<Shared>) + Send + 'static,
+) -> Option<JoinHandle<()>> {
     let shared = Arc::clone(shared);
     std::thread::Builder::new()
         .name(name.to_owned())
@@ -146,12 +172,33 @@ fn mic(shared: &Arc<Shared>) {
         if let Some(open) = &link {
             tap.read(
                 &open.view(),
-                qpc_ticks,
+                now_ticks,
                 shared.clock,
                 &mut shared.recorder(),
             );
         }
         if !shared.wait(MIC_POLL) {
+            return;
+        }
+    }
+}
+
+/// A2: the soundboard's mix, read from its engine's tap. A tap is asked for
+/// again while the soundboard has none to give, and once the engine dropped
+/// the one read (it stopped, or a newer tap replaced it).
+fn soundboard(shared: &Arc<Shared>, attach: &dyn Fn() -> Option<MixTap>) {
+    let mut tap: Option<MixTap> = None;
+    let mut mix = MixReader::default();
+    loop {
+        if !tap.as_ref().is_some_and(MixTap::is_attached) {
+            tap = attach();
+            mix.restart(&mut shared.recorder());
+        }
+        if let Some(tap) = tap.as_mut() {
+            mix.read(tap, shared.clock, &mut shared.recorder());
+        }
+        let pause = if tap.is_some() { MIX_POLL } else { MIX_RETRY };
+        if !shared.wait(pause) {
             return;
         }
     }

@@ -26,6 +26,7 @@ pub mod sources;
 use std::sync::Arc;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use lc_audio::tap::MixTap;
 use lc_recorder::Track;
 use serde::Serialize;
 use tauri::{AppHandle, Manager, Wry};
@@ -150,19 +151,29 @@ impl RecorderState {
     }
 
     /// Brings the recorder in line with `settings()`, read once every change
-    /// before this one is done.
+    /// before this one is done. A recorder started reads the soundboard's
+    /// mix from the taps `mix` gives.
     #[cfg(windows)]
-    fn follow(&self, settings: impl FnOnce() -> RecorderSettings) {
+    fn follow(
+        &self,
+        settings: impl FnOnce() -> RecorderSettings,
+        mix: impl Fn() -> Option<MixTap> + Send + 'static,
+    ) {
         self.engine.follow(
             settings,
             capture::Engine::seconds,
-            capture::Engine::start,
+            |seconds| capture::Engine::start(seconds, mix),
             |change| self.changed(change),
         );
     }
 
     #[cfg(not(windows))]
-    fn follow(&self, _settings: impl FnOnce() -> RecorderSettings) {}
+    fn follow(
+        &self,
+        _settings: impl FnOnce() -> RecorderSettings,
+        _mix: impl Fn() -> Option<MixTap> + Send + 'static,
+    ) {
+    }
 
     /// After a change of the engine: a recorder turned off keeps nothing,
     /// not even the replay waiting for the board.
@@ -272,17 +283,23 @@ pub fn engine_change(running: Option<u32>, settings: RecorderSettings) -> Engine
 pub fn apply_settings(app: &AppHandle<Wry>) {
     let app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        app.state::<RecorderState>()
-            .follow(|| app.state::<AppState>().config_snapshot().recorder);
+        let soundboard = app.clone();
+        app.state::<RecorderState>().follow(
+            || app.state::<AppState>().config_snapshot().recorder,
+            move || crate::soundboard::mix_tap(&soundboard),
+        );
     });
 }
 
 /// Stops the recorder when the overlay quits, after any change under way.
 pub fn shutdown(app: &AppHandle<Wry>) {
-    app.state::<RecorderState>().follow(|| RecorderSettings {
-        enabled: false,
-        ..RecorderSettings::default()
-    });
+    app.state::<RecorderState>().follow(
+        || RecorderSettings {
+            enabled: false,
+            ..RecorderSettings::default()
+        },
+        || None,
+    );
 }
 
 fn unix_ms() -> u64 {

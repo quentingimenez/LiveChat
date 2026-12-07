@@ -28,7 +28,6 @@ use windows::Win32::System::Com::StructuredStorage::{
     PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0,
 };
 use windows::Win32::System::Com::{IAgileObject, IAgileObject_Impl, BLOB, COINIT_MULTITHREADED};
-use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::Win32::System::Variant::VT_BLOB;
 use windows_core::{implement, Interface, Ref, HRESULT, PCWSTR};
@@ -54,22 +53,6 @@ const BUFFER: i64 = 2_000_000;
 const ACTIVATION_TIMEOUT: Duration = Duration::from_secs(5);
 /// Longest wait for a packet before the stop flag is checked again.
 const WAIT_MS: u32 = 100;
-
-/// The performance counter in 100 ns units, as WASAPI stamps its packets.
-pub fn qpc_ticks() -> u64 {
-    let (mut counter, mut frequency) = (0i64, 0i64);
-    // SAFETY: plain calls writing to locals; they cannot fail since
-    // Windows XP.
-    unsafe {
-        drop(QueryPerformanceCounter(&mut counter));
-        drop(QueryPerformanceFrequency(&mut frequency));
-    }
-    let (Ok(counter), Ok(frequency)) = (u128::try_from(counter), u128::try_from(frequency)) else {
-        return 0;
-    };
-    let ticks = (counter * 10_000_000).checked_div(frequency).unwrap_or(0);
-    u64::try_from(ticks).unwrap_or(u64::MAX)
-}
 
 /// One packet of the stream.
 #[derive(Debug, Clone, Copy)]
@@ -399,17 +382,10 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn the_counter_runs_in_100_ns_units() {
-        let start = qpc_ticks();
-        let clock = Instant::now();
-        std::thread::sleep(Duration::from_millis(50));
-        let ticks = qpc_ticks() - start;
-        let elapsed = clock.elapsed().as_nanos() as u64 / 100;
-        assert!(
-            ticks.abs_diff(elapsed) < 20_000,
-            "{ticks} ticks for {elapsed}"
-        );
+    /// The performance counter now, in 100 ns units.
+    fn now_100ns() -> u64 {
+        let ticks = u128::from(crate::qpc_now()) * 10_000_000 / u128::from(crate::qpc_frequency());
+        u64::try_from(ticks).unwrap()
     }
 
     #[test]
@@ -470,9 +446,9 @@ mod tests {
                 heard.fetch_add(1, Ordering::Relaxed);
             }
             assert_eq!(packet.samples.len() % LOOPBACK_CHANNELS, 0);
-            // Stamped by the same counter as `qpc_ticks`, a moment ago (at
-            // most the 200 ms buffer and a scheduling delay).
-            let now = qpc_ticks();
+            // Stamped by the performance counter in 100 ns units, a moment
+            // ago (at most the 200 ms buffer and a scheduling delay).
+            let now = now_100ns();
             match packet.ticks {
                 Some(ticks) if ticks <= now && now - ticks < 10_000_000 => {}
                 _ => {

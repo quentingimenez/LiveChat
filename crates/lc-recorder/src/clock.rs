@@ -7,6 +7,16 @@ use crate::SAMPLE_RATE;
 /// 100 ns ticks per second.
 const TICKS_PER_SECOND: u128 = 10_000_000;
 
+/// Time `qpc` of a performance counter running at `frequency` ticks per
+/// second, in the clock's 100 ns units, rounded down (0 for a frequency of
+/// 0, saturating at the end of the clock).
+pub fn qpc_to_ticks(qpc: u64, frequency: u64) -> u64 {
+    let ticks = (u128::from(qpc) * TICKS_PER_SECOND)
+        .checked_div(u128::from(frequency))
+        .unwrap_or(0);
+    u64::try_from(ticks).unwrap_or(u64::MAX)
+}
+
 /// Converts performance-counter times to timeline positions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Clock {
@@ -70,7 +80,41 @@ mod tests {
         assert_eq!(Clock::new(u64::MAX).ticks(u64::MAX), u64::MAX);
     }
 
+    #[test]
+    fn a_counter_time_converts_to_100_ns_units() {
+        assert_eq!(qpc_to_ticks(10_000_000, 10_000_000), 10_000_000);
+        assert_eq!(qpc_to_ticks(3_000_000, 3_000_000), 10_000_000);
+        assert_eq!(qpc_to_ticks(24_000_000, 24_000_000), 10_000_000);
+        // 1 tick of a 3 MHz counter: 3.33 units, rounded down; 2 ticks 6.67.
+        assert_eq!(qpc_to_ticks(1, 3_000_000), 3);
+        assert_eq!(qpc_to_ticks(2, 3_000_000), 6);
+        // 1 tick of a 3 579 545 Hz counter (the ACPI timer's).
+        assert_eq!(qpc_to_ticks(3_579_545 * 7 + 1, 3_579_545), 70_000_002);
+    }
+
+    #[test]
+    fn a_counter_without_a_frequency_or_far_away_never_fails() {
+        assert_eq!(qpc_to_ticks(7, 0), 0);
+        assert_eq!(qpc_to_ticks(u64::MAX, 1), u64::MAX);
+        assert_eq!(qpc_to_ticks(u64::MAX, u64::MAX), 10_000_000);
+        // Just past the end of the clock at 1 MHz.
+        assert_eq!(qpc_to_ticks(u64::MAX / 10 + 1, 1_000_000), u64::MAX);
+        assert_eq!(qpc_to_ticks(u64::MAX / 10, 1_000_000), u64::MAX / 10 * 10);
+    }
+
     proptest! {
+        /// Converting a counter time gives the exact time, rounded down.
+        #[test]
+        fn a_counter_time_is_exact_to_the_unit(
+            qpc in 0u64..1 << 56,
+            frequency in prop::sample::select(vec![1_000_000u64, 3_000_000, 3_579_545, 10_000_000, 14_318_180, 24_000_000]),
+        ) {
+            let ticks = u128::from(qpc_to_ticks(qpc, frequency));
+            let exact = u128::from(qpc) * 10_000_000;
+            prop_assert!(ticks * u128::from(frequency) <= exact);
+            prop_assert!((ticks + 1) * u128::from(frequency) > exact);
+        }
+
         #[test]
         fn frame_and_ticks_round_trip(origin in 0u64..1 << 60, frame in 0u64..1 << 40) {
             let clock = Clock::new(origin);

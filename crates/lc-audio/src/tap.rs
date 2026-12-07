@@ -199,6 +199,14 @@ impl MixTap {
     pub fn qpc_frequency(&self) -> u64 {
         self.shared.qpc_frequency
     }
+
+    /// A writer still holds this tap: false once the mixing thread dropped
+    /// it (its engine stopped, or a newer tap replaced this one). The blocks
+    /// already published can still be read.
+    pub fn is_attached(&self) -> bool {
+        // Held by this tap and by its writer, never cloned otherwise.
+        Arc::strong_count(&self.shared) > 1
+    }
 }
 
 #[cfg(test)]
@@ -220,6 +228,21 @@ mod tests {
         assert_eq!(tap.lost(), 1);
         assert_eq!(tap.read().map(|block| block.qpc), Some(2));
         assert_eq!(tap.lost(), 1);
+    }
+
+    #[test]
+    fn a_tap_whose_writer_is_gone_says_so_and_keeps_its_blocks() {
+        let (mut writer, mut tap) = mix_tap(4, 10_000_000);
+        assert!(tap.is_attached());
+        writer.write(7, &[0.25; BLOCK_SAMPLES]);
+        drop(writer);
+        assert!(!tap.is_attached());
+        assert_eq!(tap.read().map(|block| block.qpc), Some(7));
+        assert_eq!(tap.read(), None);
+        // Another tap's writer says nothing of this one.
+        let (other, _) = mix_tap(4, 10_000_000);
+        assert!(!tap.is_attached());
+        drop(other);
     }
 
     #[test]

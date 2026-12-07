@@ -40,7 +40,12 @@ Chaque bloc porte l'heure du compteur de performance à laquelle il a été capt
 - pour une application, l'heure du paquet donnée par WASAPI ; un paquet dont WASAPI dit
   l'heure fausse suit le précédent, et après un paquet perdu (discontinuité) la source repart
   sur l'heure du suivant ;
-- pour la soundboard, l'heure du bloc de mix (`mix_tap`) ;
+- pour la soundboard, l'heure du premier échantillon de chaque bloc de 10 ms que le moteur
+  copie dans sa prise (`soundboard::mix_tap`). Au repos, le moteur n'écrit rien : un bloc qui
+  arrive plus loin que la tolérance du placement (5 ms) après le précédent suit un silence, ou
+  des blocs perdus par la prise, et repart sur sa propre heure. Tant que la soundboard n'a pas
+  de moteur, l'enregistreur lui redemande une prise toutes les 2 s ; il en redemande une aussi
+  quand le moteur lâche la sienne ;
 - pour le micro, l'heure de lecture de la copie moins la durée du bloc.
 
 Le placement garde chaque source continue et suit ses heures par une erreur lissée, ce qui

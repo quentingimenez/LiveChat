@@ -17,8 +17,7 @@
 //! - Windows only, for the replay recorder: the audio sessions of the
 //!   outputs and the processes behind them ([`render_sessions`],
 //!   [`processes`], [`process_path`]), and [`ProcessLoopback`], the capture
-//!   of one process tree stamped by the performance counter
-//!   ([`qpc_ticks`]).
+//!   of one process tree stamped by the performance counter.
 
 pub mod args;
 pub mod keys;
@@ -45,7 +44,7 @@ pub use elevate::{run_elevated, Elevated};
 #[cfg(windows)]
 pub use link::{now_ms, LinkError, LocalSection, MicLink};
 #[cfg(windows)]
-pub use loopback::{qpc_ticks, Packet, ProcessLoopback, LOOPBACK_CHANNELS, LOOPBACK_RATE};
+pub use loopback::{Packet, ProcessLoopback, LOOPBACK_CHANNELS, LOOPBACK_RATE};
 #[cfg(windows)]
 pub use sessions::{process_path, processes, render_sessions, AudioSession, ProcessEntry};
 #[cfg(windows)]

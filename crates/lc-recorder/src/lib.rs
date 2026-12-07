@@ -37,7 +37,7 @@ mod sample;
 mod timeline;
 
 pub use captures::{plan_captures, Process};
-pub use clock::Clock;
+pub use clock::{qpc_to_ticks, Clock};
 pub use flac::{encode_flac, FlacError, BLOCK_SIZE};
 pub use lanes::{Assigned, Lane, LaneAllocator, APP_LANES};
 pub use placer::{Placement, Placer, RESYNC_FRAMES, TOLERANCE_FRAMES};

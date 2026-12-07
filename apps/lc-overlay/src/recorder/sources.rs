@@ -1,13 +1,17 @@
 //! The pure parts of the capture threads: the microphone read from the
-//! APO's tap (A1), the stamp of a microphone block, the packets of an
-//! application (A3–A8), the captures to start and stop, the lane key and
-//! label of an application, the delay before a capture that failed is
-//! tried again, and where a replay ends.
+//! APO's tap (A1), the stamp of a microphone block, the soundboard's mix
+//! read from its engine's tap (A2), the packets of an application (A3–A8),
+//! the captures to start and stop, the lane key and label of an
+//! application, the delay before a capture that failed is tried again, and
+//! where a replay ends.
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use lc_audio::tap::MixTap;
 use lc_mic_ring::{View, MAX_RATE, MIN_RATE};
-use lc_recorder::{Clock, Recorder, Resampler, StreamId, SAMPLE_RATE};
+use lc_recorder::{
+    qpc_to_ticks, Clock, Recorder, Resampler, StreamId, SAMPLE_RATE, TOLERANCE_FRAMES,
+};
 
 /// Ticks of the performance counter per second, as WASAPI stamps packets.
 pub const TICKS_PER_SECOND: u64 = 10_000_000;
@@ -16,7 +20,8 @@ pub const RETRY_MS: u64 = 30_000;
 /// A replay ends this many frames (100 ms) before the moment it is saved:
 /// the newest packets of every source have arrived by then.
 pub const END_MARGIN_FRAMES: u64 = 4_800;
-/// Channels of an application's packets (stereo, as the loopback gives).
+/// Channels of an application's packets and of the soundboard's mix
+/// (stereo, as the loopback and the engine's tap give).
 const APP_CHANNELS: usize = 2;
 
 /// The stamp of the first of `samples` samples at `rate` that were read at
@@ -95,6 +100,43 @@ impl MicTap {
         resampler.process(&self.read, &mut self.resampled);
         let stamp = clock.frame(block_start(now, self.read.len(), tap.rate));
         recorder.push_mic(stamp, &self.resampled);
+    }
+}
+
+/// A2: moves the soundboard's mix onto lane A2. The engine's tap gives
+/// blocks stamped with the counter time of their first frame, and nothing
+/// while the soundboard is idle. A block further ahead than the placer's
+/// tolerance follows a silence (or blocks the tap lost, at least one block
+/// long): it starts the stream over on its own stamp instead of being
+/// pulled back against the sound before it.
+#[derive(Debug, Default)]
+pub struct MixReader {
+    /// Timeline position right after the previous block's stamp.
+    next: Option<u64>,
+}
+
+impl MixReader {
+    /// A new tap: what it gives does not follow what came before.
+    pub fn restart(&mut self, recorder: &mut Recorder) {
+        self.next = None;
+        recorder.end_stream(StreamId::Soundboard);
+    }
+
+    /// Moves every block `tap` holds to `recorder`.
+    pub fn read(&mut self, tap: &mut MixTap, clock: Clock, recorder: &mut Recorder) {
+        let frequency = tap.qpc_frequency();
+        while let Some(block) = tap.read() {
+            let stamp = clock.frame(qpc_to_ticks(block.qpc, frequency));
+            if self
+                .next
+                .is_some_and(|next| stamp > next.saturating_add(TOLERANCE_FRAMES))
+            {
+                recorder.end_stream(StreamId::Soundboard);
+            }
+            let frames = (block.samples.len() / APP_CHANNELS) as u64;
+            self.next = Some(stamp.saturating_add(frames));
+            recorder.push_soundboard(stamp, &block.samples);
+        }
     }
 }
 
@@ -225,8 +267,9 @@ impl Retry {
 
 #[cfg(test)]
 mod tests {
+    use lc_audio::tap::{mix_tap, TapWriter};
     use lc_mic_ring::{header_layout, process_block, OwnedRing, Reader};
-    use lc_recorder::{Lane, MIC_LABEL};
+    use lc_recorder::{Lane, MIC_LABEL, SOUNDBOARD_LABEL};
     use proptest::prelude::*;
 
     use super::*;
@@ -637,6 +680,187 @@ mod tests {
         let a3 = lane_a3(&recorder, 50_000);
         assert_eq!(count(&a3, 8_192) + count(&a3, 24_575), 0);
         assert_eq!(count(&a3[48_000..48_480], 16_384), 480);
+    }
+
+    #[test]
+    fn a_mistimed_packet_follows_the_newest_packet_placed() {
+        let mut recorder = Recorder::new(5);
+        let mut stream = game();
+        let clock = Clock::new(0);
+        stream.push(
+            Some(ticks_of(48_000)),
+            false,
+            &level(0.5, 480),
+            clock,
+            1,
+            &mut recorder,
+        );
+        // Far ahead: the placer re-anchors on this stamp.
+        stream.push(
+            Some(ticks_of(96_000)),
+            false,
+            &level(0.25, 480),
+            clock,
+            2,
+            &mut recorder,
+        );
+        stream.push(None, false, &level(0.75, 480), clock, 3, &mut recorder);
+        let a3 = lane_a3(&recorder, 97_000);
+        assert_eq!(count(&a3[48_000..48_480], 16_384), 480);
+        assert!(a3[48_480..96_000].iter().all(|sample| *sample == 0));
+        assert_eq!(count(&a3[96_000..96_480], 8_192), 480);
+        assert_eq!(count(&a3[96_480..96_960], 24_575), 480);
+    }
+
+    /// Lane A2's left channel in the replay ending at `end`, from 0.
+    fn lane_a2(recorder: &Recorder, end: u64) -> Vec<i16> {
+        let tracks = recorder.snapshot(end);
+        let track = tracks
+            .iter()
+            .find(|track| track.lane == Lane::SOUNDBOARD)
+            .unwrap();
+        assert_eq!(
+            (track.channels, track.label.as_str()),
+            (2, SOUNDBOARD_LABEL)
+        );
+        track.samples.iter().step_by(2).copied().collect()
+    }
+
+    /// Counter time of timeline position `frame` (the clock starts at 0)
+    /// for a counter at `frequency`, rounded up.
+    fn qpc_of(frame: u64, frequency: u64) -> u64 {
+        u64::try_from((u128::from(frame) * u128::from(frequency)).div_ceil(48_000)).unwrap()
+    }
+
+    /// The engine mixes `frames` frames at `level` (never real sound) from
+    /// timeline position `frame` on.
+    fn mixes(writer: &mut TapWriter, frequency: u64, frame: u64, at: f32, frames: usize) {
+        writer.write(qpc_of(frame, frequency), &level(at, frames));
+    }
+
+    #[test]
+    fn the_mix_reaches_lane_a2_at_its_stamp() {
+        // The counter's frequency depends on the machine.
+        for frequency in [10_000_000, 3_579_545, 24_000_000] {
+            let (mut writer, mut tap) = mix_tap(200, frequency);
+            let mut recorder = Recorder::new(5);
+            let mut mix = MixReader::default();
+            mixes(&mut writer, frequency, 48_000, 0.5, 480);
+            mix.read(&mut tap, Clock::new(0), &mut recorder);
+            let a2 = lane_a2(&recorder, 49_000);
+            assert_eq!(count(&a2[48_000..48_480], 16_384), 480, "{frequency} Hz");
+            assert_eq!(count(&a2, 0), 49_000 - 480, "{frequency} Hz");
+        }
+    }
+
+    #[test]
+    fn the_blocks_of_a_sound_follow_each_other_without_a_gap() {
+        let frequency = 3_579_545;
+        let (mut writer, mut tap) = mix_tap(200, frequency);
+        let mut recorder = Recorder::new(5);
+        let mut mix = MixReader::default();
+        // Ten blocks, read in two goes.
+        mixes(&mut writer, frequency, 48_000, 0.5, 2_400);
+        mix.read(&mut tap, Clock::new(0), &mut recorder);
+        mixes(&mut writer, frequency, 50_400, 0.5, 2_400);
+        mix.read(&mut tap, Clock::new(0), &mut recorder);
+        let a2 = lane_a2(&recorder, 54_000);
+        assert_eq!(count(&a2[48_000..52_800], 16_384), 4_800);
+        assert_eq!(count(&a2, 0), 54_000 - 4_800);
+    }
+
+    #[test]
+    fn after_an_idle_gap_the_mix_starts_on_its_stamp() {
+        let frequency = TICKS_PER_SECOND;
+        let (mut writer, mut tap) = mix_tap(200, frequency);
+        let mut recorder = Recorder::new(5);
+        let mut mix = MixReader::default();
+        let clock = Clock::new(0);
+        mixes(&mut writer, frequency, 48_000, 0.5, 480);
+        mix.read(&mut tap, clock, &mut recorder);
+        // 90 ms of idle (the engine writes nothing), then the next sound:
+        // too short for the placer to re-anchor on its own.
+        mixes(&mut writer, frequency, 52_800, 0.25, 480);
+        mix.read(&mut tap, clock, &mut recorder);
+        let a2 = lane_a2(&recorder, 54_000);
+        assert_eq!(count(&a2[48_000..48_480], 16_384), 480);
+        assert!(a2[48_480..52_800].iter().all(|sample| *sample == 0));
+        assert_eq!(count(&a2[52_800..53_280], 8_192), 480);
+    }
+
+    #[test]
+    fn a_block_up_to_the_tolerance_ahead_or_behind_stays_with_the_sound() {
+        let frequency = TICKS_PER_SECOND;
+        let (mut writer, mut tap) = mix_tap(200, frequency);
+        let mut recorder = Recorder::new(5);
+        let mut mix = MixReader::default();
+        let clock = Clock::new(0);
+        mixes(&mut writer, frequency, 48_000, 0.5, 480);
+        // Exactly the tolerance ahead (the engine moved its stamps).
+        let ahead = 48_480 + TOLERANCE_FRAMES;
+        mixes(&mut writer, frequency, ahead, 0.25, 480);
+        // Then 100 frames behind where it should be.
+        mixes(&mut writer, frequency, ahead + 480 - 100, 0.75, 480);
+        mix.read(&mut tap, clock, &mut recorder);
+        let a2 = lane_a2(&recorder, 50_000);
+        assert_eq!(count(&a2[48_000..48_480], 16_384), 480);
+        assert_eq!(count(&a2[48_480..48_960], 8_192), 480);
+        assert_eq!(count(&a2[48_960..49_440], 24_575), 480);
+    }
+
+    #[test]
+    fn one_frame_past_the_tolerance_starts_the_mix_over() {
+        let frequency = TICKS_PER_SECOND;
+        let (mut writer, mut tap) = mix_tap(200, frequency);
+        let mut recorder = Recorder::new(5);
+        let mut mix = MixReader::default();
+        mixes(&mut writer, frequency, 48_000, 0.5, 480);
+        let ahead = 48_480 + TOLERANCE_FRAMES + 1;
+        mixes(&mut writer, frequency, ahead, 0.25, 480);
+        mix.read(&mut tap, Clock::new(0), &mut recorder);
+        let a2 = lane_a2(&recorder, 50_000);
+        let ahead = usize::try_from(ahead).unwrap();
+        assert!(a2[48_480..ahead].iter().all(|sample| *sample == 0));
+        assert_eq!(count(&a2[ahead..ahead + 480], 8_192), 480);
+    }
+
+    #[test]
+    fn blocks_the_tap_lost_stay_silent() {
+        let frequency = TICKS_PER_SECOND;
+        let (mut writer, mut tap) = mix_tap(4, frequency);
+        let mut recorder = Recorder::new(5);
+        let mut mix = MixReader::default();
+        let clock = Clock::new(0);
+        mixes(&mut writer, frequency, 48_000, 0.5, 480);
+        mix.read(&mut tap, clock, &mut recorder);
+        // Six blocks while the recorder looked away: the ring holds four.
+        mixes(&mut writer, frequency, 48_480, 0.25, 2_880);
+        mix.read(&mut tap, clock, &mut recorder);
+        assert_eq!(tap.lost(), 2);
+        let a2 = lane_a2(&recorder, 52_000);
+        assert_eq!(count(&a2[48_000..48_480], 16_384), 480);
+        assert!(a2[48_480..49_440].iter().all(|sample| *sample == 0));
+        assert_eq!(count(&a2[49_440..51_360], 8_192), 1_920);
+    }
+
+    #[test]
+    fn a_new_tap_starts_the_mix_over() {
+        let frequency = TICKS_PER_SECOND;
+        let (mut writer, mut tap) = mix_tap(200, frequency);
+        let mut recorder = Recorder::new(5);
+        let mut mix = MixReader::default();
+        let clock = Clock::new(0);
+        mixes(&mut writer, frequency, 48_000, 0.5, 480);
+        mix.read(&mut tap, clock, &mut recorder);
+        let (mut writer, mut tap) = mix_tap(200, frequency);
+        mix.restart(&mut recorder);
+        // Within the tolerance of the old tap's sound, yet a new stream:
+        // on its own stamp.
+        mixes(&mut writer, frequency, 48_600, 0.25, 480);
+        mix.read(&mut tap, clock, &mut recorder);
+        let a2 = lane_a2(&recorder, 50_000);
+        assert!(a2[48_480..48_600].iter().all(|sample| *sample == 0));
+        assert_eq!(count(&a2[48_600..49_080], 8_192), 480);
     }
 
     #[test]

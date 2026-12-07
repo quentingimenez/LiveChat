@@ -304,7 +304,7 @@ fn resample_to_engine_rate(stereo: &[f32], rate: u32) -> Result<Vec<f32>, Decode
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 
@@ -361,9 +361,10 @@ mod tests {
         let whole = read_track(Box::new(Cursor::new(TONE.to_vec())), max_frames()).unwrap();
         let (frames, rate) = (source_frames(&whole), whole.rate);
         let read_with = |limit: usize| {
-            let cap = (0..)
+            // Bounded, so a wrong cap fails here instead of searching forever.
+            let cap = (0..=4 * limit)
                 .find(|&cap| cap_in_source_frames(cap, rate) == limit)
-                .unwrap();
+                .expect("no cap reads exactly that many frames");
             read_track(Box::new(Cursor::new(TONE.to_vec())), cap).unwrap()
         };
         let exact = read_with(frames);

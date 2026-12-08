@@ -232,11 +232,13 @@ struct Tracked {
 /// Work of the decoding thread.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Job {
-    /// Decode if needed, then play.
+    /// Decode if needed, then play (or preview).
     Play {
         item_id: String,
         asset_id: String,
         gain: f32,
+        /// A preview of the settings, not a sound of the board.
+        preview: bool,
     },
     /// Decode ahead while the budget has room.
     Preload { asset_id: String },
@@ -249,6 +251,8 @@ pub enum Delivery {
         item_id: String,
         clip: Arc<Clip>,
         gain: f32,
+        /// A preview of the settings, not a sound of the board.
+        preview: bool,
     },
     /// The file could not be decoded: it was deleted.
     Failed { asset_id: String },
@@ -499,9 +503,9 @@ impl Cache {
         })
     }
 
-    /// A clip for `item_id`: decoded already, queued for decoding, or not
-    /// on disk.
-    pub fn lookup(&self, item_id: &str, asset_id: &str, gain: f32) -> Lookup {
+    /// A clip for `item_id` (played or, when `preview`, previewed): decoded
+    /// already, queued for decoding, or not on disk.
+    pub fn lookup(&self, item_id: &str, asset_id: &str, gain: f32, preview: bool) -> Lookup {
         let mut inner = self.lock();
         if let Some(clip) = inner.clips.get(asset_id) {
             return Lookup::Clip(clip);
@@ -513,6 +517,7 @@ impl Cache {
             item_id: item_id.to_owned(),
             asset_id: asset_id.to_owned(),
             gain,
+            preview,
         });
         drop(inner);
         self.wake.notify_all();
@@ -555,16 +560,18 @@ impl Cache {
                 item_id,
                 asset_id,
                 gain,
-            } => (asset_id, Some((item_id, gain))),
+                preview,
+            } => (asset_id, Some((item_id, gain, preview))),
             Job::Preload { asset_id } => (asset_id, None),
         };
         {
             let mut inner = self.lock();
             if let Some(clip) = inner.clips.get(&asset_id) {
-                return play.map(|(item_id, gain)| Delivery::Play {
+                return play.map(|(item_id, gain, preview)| Delivery::Play {
                     item_id,
                     clip,
                     gain,
+                    preview,
                 });
             }
             // A preload never pushes a clip out; a file gone is no job.
@@ -586,10 +593,11 @@ impl Cache {
                     inner.clips.insert(&asset_id, Arc::clone(&clip));
                 }
                 drop(inner);
-                play.map(|(item_id, gain)| Delivery::Play {
+                play.map(|(item_id, gain, preview)| Delivery::Play {
                     item_id,
                     clip,
                     gain,
+                    preview,
                 })
             }
             Err(error) => {
@@ -989,6 +997,7 @@ mod tests {
             item_id: "i".into(),
             asset_id: "away".into(),
             gain: 1.0,
+            preview: false,
         };
         assert!(cache.process(play).is_none());
         let preload = Job::Preload {
@@ -1081,7 +1090,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cache = Cache::new(dir.path().to_path_buf(), CLIP_BUDGET_BYTES);
         std::fs::write(dir.path().join("tone.media"), fixture()).unwrap();
-        assert!(matches!(cache.lookup("i", "tone", 1.0), Lookup::NotCached));
+        assert!(matches!(
+            cache.lookup("i", "tone", 1.0, false),
+            Lookup::NotCached
+        ));
         cache.track(Some(&snapshot(json!([entry(
             "i",
             Some("tone"),
@@ -1089,25 +1101,30 @@ mod tests {
             false
         )]))));
         // The sync queued its decoding; a play goes ahead of it.
-        assert!(matches!(cache.lookup("i", "tone", 0.5), Lookup::Queued));
+        assert!(matches!(
+            cache.lookup("i", "tone", 0.5, false),
+            Lookup::Queued
+        ));
         let job = cache.wait_job().unwrap();
         assert_eq!(
             job,
             Job::Play {
                 item_id: "i".into(),
                 asset_id: "tone".into(),
-                gain: 0.5
+                gain: 0.5,
+                preview: false,
             }
         );
         let Some(Delivery::Play {
             item_id,
             clip,
             gain,
+            preview,
         }) = cache.process(job)
         else {
             panic!("no play");
         };
-        assert_eq!((item_id.as_str(), gain), ("i", 0.5));
+        assert_eq!((item_id.as_str(), gain, preview), ("i", 0.5, false));
         assert!(
             (950..=1_100).contains(&clip.duration_ms()),
             "{}",
@@ -1117,9 +1134,59 @@ mod tests {
         let preload = cache.wait_job().unwrap();
         assert!(matches!(preload, Job::Preload { .. }));
         assert!(cache.process(preload).is_none());
-        assert!(matches!(cache.lookup("i", "tone", 1.0), Lookup::Clip(_)));
+        assert!(matches!(
+            cache.lookup("i", "tone", 1.0, false),
+            Lookup::Clip(_)
+        ));
         cache.stop();
         assert_eq!(cache.wait_job(), None);
+    }
+
+    #[test]
+    fn a_preview_waits_for_its_decoding_as_a_preview() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::new(dir.path().to_path_buf(), CLIP_BUDGET_BYTES);
+        std::fs::write(dir.path().join("tone.media"), fixture()).unwrap();
+        cache.track(Some(&snapshot(json!([entry(
+            "i",
+            Some("tone"),
+            Some("https://x/1"),
+            false
+        )]))));
+        assert!(matches!(
+            cache.lookup("i", "tone", 0.5, true),
+            Lookup::Queued
+        ));
+        let job = cache.wait_job().unwrap();
+        assert_eq!(
+            job,
+            Job::Play {
+                item_id: "i".into(),
+                asset_id: "tone".into(),
+                gain: 0.5,
+                preview: true,
+            }
+        );
+        assert!(matches!(
+            cache.process(job),
+            Some(Delivery::Play {
+                preview: true,
+                gain: 0.5,
+                ..
+            })
+        ));
+        // Decoded already: the same job is a preview still.
+        let again = Job::Play {
+            item_id: "i".into(),
+            asset_id: "tone".into(),
+            gain: 1.0,
+            preview: true,
+        };
+        assert!(matches!(
+            cache.process(again),
+            Some(Delivery::Play { preview: true, .. })
+        ));
+        cache.stop();
     }
 
     #[test]
@@ -1142,7 +1209,10 @@ mod tests {
         ));
         assert!(!path.exists());
         assert_eq!(cache.view().items["i"], ItemState::Failed);
-        assert!(matches!(cache.lookup("i", "junk", 1.0), Lookup::NotCached));
+        assert!(matches!(
+            cache.lookup("i", "junk", 1.0, false),
+            Lookup::NotCached
+        ));
         assert_eq!(cache.next_download(), None, "not fetched again this run");
     }
 
@@ -1163,13 +1233,25 @@ mod tests {
         assert!(cache.process(first).is_none());
         let second = cache.wait_job().unwrap();
         assert!(cache.process(second).is_none());
-        assert!(matches!(cache.lookup("ia", "a", 1.0), Lookup::Clip(_)));
+        assert!(matches!(
+            cache.lookup("ia", "a", 1.0, false),
+            Lookup::Clip(_)
+        ));
         // b did not fit beside a: a play decodes it and lets a go.
-        assert!(matches!(cache.lookup("ib", "b", 1.0), Lookup::Queued));
+        assert!(matches!(
+            cache.lookup("ib", "b", 1.0, false),
+            Lookup::Queued
+        ));
         let job = cache.wait_job().unwrap();
         assert!(matches!(cache.process(job), Some(Delivery::Play { .. })));
-        assert!(matches!(cache.lookup("ib", "b", 1.0), Lookup::Clip(_)));
-        assert!(matches!(cache.lookup("ia", "a", 1.0), Lookup::Queued));
+        assert!(matches!(
+            cache.lookup("ib", "b", 1.0, false),
+            Lookup::Clip(_)
+        ));
+        assert!(matches!(
+            cache.lookup("ia", "a", 1.0, false),
+            Lookup::Queued
+        ));
     }
 
     #[test]

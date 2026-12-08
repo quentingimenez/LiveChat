@@ -168,6 +168,7 @@ pub fn mix_tap(app: &AppHandle<Wry>) -> Option<lc_audio::tap::MixTap>;
 | Commande | Entrée | Sortie |
 |---|---|---|
 | `soundboard_play` | `{ itemId }` | `()` ou erreur `not_cached`, `unknown_item`, `no_engine` |
+| `soundboard_preview` | `{ itemId }` | `()` ou les erreurs de `soundboard_play` |
 | `soundboard_stop`, `soundboard_pause_toggle`, `soundboard_replay`, `soundboard_next`, `soundboard_previous` | `{}` | `()` |
 | `soundboard_random` | `{ categoryId: string \| null }` | `()` |
 | `soundboard_playback_get` | `{}` | `Playback` |
@@ -191,6 +192,18 @@ pub fn mix_tap(app: &AppHandle<Wry>) -> Option<lc_audio::tap::MixTap>;
   `soundboard_levels_get` → `{ running, voiceDb, soundDb, voiceLufs, micGainDb }` (`null` :
   silence, inconnu ou muet), même quand le vu-mètre ne tourne pas. Aucun autre chemin n'ouvre le
   micro.
+- Aperçu (`soundboard_preview`, hors contrat : le son de test des réglages) : un son du
+  soundboard actif, trouvé comme pour `soundboard_play` (mêmes erreurs, même cache), joué dans un
+  mélangeur à part (un aperçu à la fois : un nouveau remplace le précédent ; `soundboard_stop`
+  l'arrête aussi). Il va **dans le casque seulement**, au volume du casque, même si « Écouter dans
+  le casque » est coupé (la sortie est ouverte le temps de l'aperçu, la choisie ou celle par
+  défaut). Il ne va **jamais** dans l'anneau du micro, jamais dans la prise de l'enregistreur
+  (`mix_tap`), n'appuie jamais sur le push-to-talk et ne coupe jamais la voix ; il n'apparaît pas
+  dans `Playback`. Son niveau compte dans `soundDb` comme s'il allait au micro (mélange envoyé au
+  micro + aperçu, au gain du micro borné), et il compte comme audible (sa fuite du casque vers le
+  micro n'est pas apprise comme la voix). Un vrai son et un aperçu peuvent jouer ensemble : le vrai
+  va au micro comme d'habitude. Tant qu'un aperçu joue seul, le casque (ou l'horloge) donne le
+  rythme ; le moteur se rendort quand ni son ni aperçu ne joue.
 
 ### Réglages (`settings_get` / `settings_set`, section `soundboard`)
 

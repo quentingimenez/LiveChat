@@ -216,6 +216,11 @@ Soundboard (onglet Soundboard) :
   shell : `unknown_item` sans son où piocher, `not_cached` quand aucun n'est
   prêt sur l'appareil) ; la lecture émet `overlay://soundboard-playback` dix fois par seconde. « Sad violin » est
   en téléchargement, « Ah shit, here we go again » en échec.
+- Vu-mètre et aperçu : `soundboard_meter_start` / `_stop` et
+  `soundboard_levels_get` (bail de 2 s renouvelé par chaque lecture des
+  niveaux, comme le shell) ; `soundboard_preview` (mêmes erreurs que
+  `soundboard_play`) n'apparaît pas dans la lecture du board mais compte dans
+  le niveau des sons ; `soundboard_stop` l'arrête.
 - Raccourcis : `soundboard_check_accelerator` compare aux raccourcis de
   l'appareil, aux raccourcis de média du board et à la soundboard ;
   `shortcut_conflicts_get` signale le raccourci de « Fanfare… », pris par le

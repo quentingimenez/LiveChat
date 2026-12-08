@@ -10,11 +10,25 @@ const FLOOR_DBFS: f64 = -90.0;
 /// RMS level of `samples` in dBFS (a full-scale square reads 0); `None`
 /// when empty or below −90 dBFS.
 pub fn rms_dbfs(samples: &[f32]) -> Option<f32> {
-    if samples.is_empty() {
+    sum_rms_dbfs(samples, &[])
+}
+
+/// RMS level in dBFS of `a + b`, sample by sample, the shorter one followed
+/// by silence (two mixes of the same frames); `None` when both are empty or
+/// below −90 dBFS.
+pub fn sum_rms_dbfs(a: &[f32], b: &[f32]) -> Option<f32> {
+    let len = a.len().max(b.len());
+    if len == 0 {
         return None;
     }
-    let sum: f64 = samples.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
-    let dbfs = 10.0 * (sum / samples.len() as f64).log10();
+    let at = |samples: &[f32], i: usize| samples.get(i).map_or(0.0, |&x| f64::from(x));
+    let sum: f64 = (0..len)
+        .map(|i| {
+            let x = at(a, i) + at(b, i);
+            x * x
+        })
+        .sum();
+    let dbfs = 10.0 * (sum / len as f64).log10();
     (dbfs.is_finite() && dbfs >= FLOOR_DBFS).then_some(dbfs as f32)
 }
 

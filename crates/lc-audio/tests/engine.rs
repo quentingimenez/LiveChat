@@ -14,7 +14,9 @@
 //! the headphones set the pace; the engine rests once everything left; with
 //! no output at all, sounds still move on and end; the tap gets every mixed
 //! block, stamped; a shutdown leaves the microphone as the APO would
-//! without the overlay.
+//! without the overlay. A preview reaches the headphones only (even when
+//! the sounds are not monitored), never the ring, the tap, the voice's mute
+//! or push-to-talk, and publishes the level a real sound would.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod common;
@@ -1098,4 +1100,215 @@ fn a_tick_that_mixes_nothing_keeps_the_level_while_a_sound_is_audible() {
         }
     }
     assert!(kept > 10, "only {kept} unchanged levels");
+}
+
+/// What a run with the APO reading, headphones and the tap gave.
+struct PreviewRun {
+    /// What the APO gave (the voice and what the ring added).
+    mic: Vec<f32>,
+    /// The headphones' left channel.
+    left: Vec<f32>,
+    /// Every sample the tap got.
+    tapped: Vec<f32>,
+    /// The levels published after each tick.
+    levels: Vec<Option<f32>>,
+    /// The voice was muted or the producer played at some tick.
+    muted: bool,
+    producing: bool,
+    /// Push-to-talk actions asked for.
+    ptt: Vec<PttAction>,
+    /// Ticks after which the engine was audible, and busy.
+    audible: usize,
+    busy_at_end: bool,
+}
+
+/// Runs the engine every 5 ms for `ms`, the APO reading 10 ms of `voice`
+/// every 10 ms and 48 kHz headphones when `headphones`; `at_ms` plays
+/// sounds mid-run.
+fn run_preview(
+    core: &mut Core,
+    headphones: bool,
+    voice: f32,
+    ms: u64,
+    mut at_ms: impl FnMut(u64, &mut Core),
+) -> PreviewRun {
+    let ring = ring();
+    let view = ring.view();
+    let mut reader = Reader::claim(&view, 1, 48_000, 1).unwrap();
+    let mut device = Device::new(48_000, 2, 0.0);
+    let (writer, mut tap) = mix_tap(4_096, QPC);
+    core.attach_tap(writer);
+    let cell = core.sound_level();
+    let mut run = PreviewRun {
+        mic: Vec::new(),
+        left: Vec::new(),
+        tapped: Vec::new(),
+        levels: Vec::new(),
+        muted: false,
+        producing: false,
+        ptt: Vec::new(),
+        audible: 0,
+        busy_at_end: true,
+    };
+    for now in (1..ms).step_by(5) {
+        at_ms(now, core);
+        if (now - 1) % 10 == 5 {
+            let mut buf = vec![voice; 480];
+            process_block(&view, &mut reader, now, &mut buf);
+            run.mic.extend_from_slice(&buf);
+        }
+        device.advance(now);
+        let monitor = headphones.then_some(&mut device as &mut dyn MonitorSink);
+        let report = core.tick(tick(now, Some(view), monitor));
+        run.ptt.extend(report.ptt);
+        run.levels.push(cell.load());
+        let state = snapshot(&view, now);
+        run.muted |= state.voice_muted;
+        run.producing |= state.producer_playing;
+        if core.is_audible() {
+            run.audible += 1;
+        }
+        while let Some(block) = tap.read() {
+            run.tapped.extend_from_slice(&block.samples);
+        }
+        run.busy_at_end = core.is_busy(now);
+    }
+    run.left = device.left();
+    run
+}
+
+fn previewing(settings: Settings) -> Core {
+    let mut core = Core::new(settings, QPC);
+    core.preview().play("p", clip_of(9_600, tone), 1.0);
+    core
+}
+
+#[test]
+fn a_preview_reaches_the_headphones_and_never_the_microphone_nor_the_tap() {
+    let mut core = previewing(Settings {
+        monitor_gain: 0.5,
+        mute_voice: true,
+        ptt: true,
+        ..Settings::default()
+    });
+    let run = run_preview(&mut core, true, 0.25, 600, |_, _| {});
+    // The microphone gives the voice untouched: nothing in the ring, the
+    // voice never muted, the producer never playing, no key pressed.
+    assert!(
+        run.mic.iter().all(|&x| x == 0.25),
+        "the preview reached the microphone"
+    );
+    assert!(!run.muted, "the voice was muted");
+    assert!(!run.producing, "the producer played");
+    assert!(run.ptt.is_empty(), "push-to-talk: {:?}", run.ptt);
+    assert!(
+        run.tapped.iter().all(|&x| x == 0.0),
+        "the preview reached the tap"
+    );
+    // The headphones get all of it at their gain.
+    let (first, last) = span(&run.left, 0.01);
+    let sound = &run.left[first..=last];
+    assert!(
+        (sound.len() as i64 - 9_600).abs() < 20,
+        "{} frames in the headphones",
+        sound.len()
+    );
+    assert!(
+        (rms(middle(sound)) - 0.177).abs() < 0.01,
+        "{}",
+        rms(middle(sound))
+    );
+    // Audible (its leak in the microphone is not the voice) while it plays,
+    // then the engine rests.
+    assert!(run.audible >= 35, "audible for {} ticks", run.audible);
+    assert!(!core.is_audible());
+    assert!(!run.busy_at_end, "busy after the preview");
+}
+
+#[test]
+fn a_preview_is_heard_when_the_sounds_are_not_monitored() {
+    let settings = Settings {
+        monitor: false,
+        ..Settings::default()
+    };
+    // A real sound: not in the headphones.
+    let mut core = Core::new(settings.clone(), QPC);
+    core.mixer().play("a", clip_of(9_600, tone), 1.0);
+    let run = run_preview(&mut core, true, 0.0, 600, |_, _| {});
+    assert!(
+        run.left.iter().all(|&x| x == 0.0),
+        "an unmonitored sound reached the headphones"
+    );
+    assert!(run.mic.iter().any(|&x| x.abs() > 0.1), "nor the microphone");
+    // A preview: in them.
+    let mut core = previewing(settings);
+    let run = run_preview(&mut core, true, 0.0, 600, |_, _| {});
+    let (first, last) = span(&run.left, 0.01);
+    assert!(
+        (last - first + 1) as i64 > 9_500,
+        "{} frames of the preview",
+        last - first + 1
+    );
+}
+
+/// The median of the levels published while something was heard (the
+/// sound's last tick, half silence, left aside).
+fn median_level(levels: &[Option<f32>]) -> f32 {
+    let mut heard: Vec<f32> = levels.iter().flatten().copied().collect();
+    assert!(heard.len() > 10, "{} levels", heard.len());
+    heard.sort_by(f32::total_cmp);
+    heard[heard.len() / 2]
+}
+
+#[test]
+fn a_preview_publishes_the_level_a_real_sound_would_in_the_microphone() {
+    let settings = Settings {
+        mic_gain: 0.5,
+        monitor_gain: 2.0,
+        ..Settings::default()
+    };
+    let mut real = Core::new(settings.clone(), QPC);
+    real.mixer().play("a", clip_of(9_600, tone), 1.0);
+    let real = run_preview(&mut real, true, 0.0, 600, |_, _| {});
+    for headphones in [true, false] {
+        let mut core = previewing(settings.clone());
+        let preview = run_preview(&mut core, headphones, 0.0, 600, |_, _| {});
+        let (want, got) = (median_level(&real.levels), median_level(&preview.levels));
+        // A 1 kHz tone at 0.5 is -9.03 dBFS, at gain 0.5 -15.05.
+        assert!((want + 15.05).abs() < 0.3, "real sound at {want} dBFS");
+        assert!(
+            (got - want).abs() < 0.1,
+            "headphones {headphones}: preview at {got} dBFS, a real sound at {want}"
+        );
+    }
+    // A muted microphone: no level, even for a preview.
+    let mut core = previewing(Settings {
+        mic_gain: 0.0,
+        ..Settings::default()
+    });
+    let run = run_preview(&mut core, true, 0.0, 300, |_, _| {});
+    assert!(run.levels.iter().all(Option::is_none), "{:?}", run.levels);
+}
+
+#[test]
+fn a_real_sound_during_a_preview_still_reaches_the_microphone_and_the_tap_alone() {
+    let mut core = Core::new(Settings::default(), QPC);
+    core.preview().play("p", clip_of(48_000, tone), 1.0);
+    let frames = 9_600;
+    let run = run_preview(&mut core, true, 0.0, 800, |now, core| {
+        if now == 101 {
+            core.mixer().play("a", clip_of(frames, ramp), 1.0);
+        }
+    });
+    let expected: Vec<f32> = (0..frames).map(ramp).collect();
+    let played: Vec<f32> = run.mic.into_iter().filter(|&x| x != 0.0).collect();
+    assert_eq!(played, expected, "the microphone got more than the sound");
+    let tapped: Vec<f32> = run.tapped.into_iter().filter(|&x| x != 0.0).collect();
+    let stereo: Vec<f32> = expected.iter().flat_map(|&x| [x, x]).collect();
+    assert_eq!(tapped, stereo, "the tap got more than the sound");
+    assert!(run.producing);
+    // The headphones get both: peaks over what either reaches alone (0.5
+    // for the preview, 0.48 for the sound).
+    let peak = run.left.iter().fold(0.0f32, |peak, x| peak.max(x.abs()));
+    assert!(peak > 0.6, "peak {peak}");
 }

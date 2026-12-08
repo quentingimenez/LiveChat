@@ -116,6 +116,7 @@ const COMMAND_MATRIX: &[(&str, &[&str])] = &[
             "mic_setup_run",
             "mic_test_sound",
             "soundboard_play",
+            "soundboard_preview",
             "soundboard_stop",
             "soundboard_pause_toggle",
             "soundboard_replay",
@@ -779,7 +780,7 @@ pub fn mic_test_sound(window: WebviewWindow<Wry>) -> Result<mic_setup::MicTestRe
     Ok(mic_setup::play_test_sound())
 }
 
-/// `soundboard_play` payload.
+/// `soundboard_play` and `soundboard_preview` payload.
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 struct SoundboardItemRequest {
@@ -828,7 +829,28 @@ pub fn soundboard_play(
     )
 }
 
-/// `soundboard_stop` — stops every sound.
+/// `soundboard_preview` `{ itemId }` — the settings' test sound: a sound of
+/// the active soundboard, found like `soundboard_play` (same errors), heard
+/// in the headphones only (even when the sounds are not monitored), never
+/// sent to the microphone nor to the recorder; a new preview replaces the
+/// previous one, `soundboard_stop` stops it.
+#[tauri::command]
+pub fn soundboard_preview(
+    window: WebviewWindow<Wry>,
+    app: AppHandle<Wry>,
+    payload: Value,
+) -> Result<(), String> {
+    let request = serde_json::from_value::<SoundboardItemRequest>(payload).unwrap_or_default();
+    let item_id = payload_id(request.item_id).unwrap_or_default();
+    run_soundboard(
+        &window,
+        &app,
+        "soundboard_preview",
+        SoundboardAction::Preview { item_id },
+    )
+}
+
+/// `soundboard_stop` — stops every sound, and the preview.
 #[tauri::command]
 pub fn soundboard_stop(window: WebviewWindow<Wry>, app: AppHandle<Wry>) -> Result<(), String> {
     run_soundboard(&window, &app, "soundboard_stop", SoundboardAction::Stop)
@@ -2794,8 +2816,9 @@ mod tests {
     }
 
     /// Every command of the soundboard engine (contract of P4).
-    const SOUNDBOARD_COMMANDS: [&str; 13] = [
+    const SOUNDBOARD_COMMANDS: [&str; 14] = [
         "soundboard_play",
+        "soundboard_preview",
         "soundboard_stop",
         "soundboard_pause_toggle",
         "soundboard_replay",

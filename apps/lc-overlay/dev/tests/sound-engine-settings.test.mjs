@@ -382,6 +382,7 @@ test('the shell commands of the section and the soundboard are the board’s', (
   const overlay = commands.slice(matrixStart, boardStart);
   for (const command of [
     'soundboard_play',
+    'soundboard_preview',
     'soundboard_stop',
     'soundboard_pause_toggle',
     'soundboard_replay',

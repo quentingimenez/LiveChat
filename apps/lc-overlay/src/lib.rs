@@ -275,6 +275,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             commands::mic_setup_run,
             commands::mic_test_sound,
             commands::soundboard_play,
+            commands::soundboard_preview,
             commands::soundboard_stop,
             commands::soundboard_pause_toggle,
             commands::soundboard_replay,

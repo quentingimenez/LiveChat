@@ -32,9 +32,10 @@
 // simule une invite UAC refusée).
 // Moteur de la soundboard : section `soundboard` des réglages (patch fusionné
 // tel quel) et soundboard_outputs_get (deux sorties, la première par défaut) ;
-// vu-mètre : soundboard_meter_start / _stop et soundboard_levels_get (voix
-// simulée si le micro LiveChat est installé et actif, niveau des sons pendant
-// une lecture).
+// vu-mètre : soundboard_meter_start / _stop et soundboard_levels_get (bail de
+// 2 s renouvelé par chaque lecture des niveaux ; voix simulée si le micro
+// LiveChat est installé et actif, niveau des sons pendant une lecture ou un
+// aperçu soundboard_preview).
 // Onglet Soundboard : l'API /overlay/soundboard/* (§7.7 de
 // docs/rust/server-overlay.md) en mémoire, avec ses refus (invité :
 // member_required ; image, vidéo muette ou live : not_audible ; doublons :
@@ -542,7 +543,7 @@
   // level while one plays. The voice is « learned » once the meter has heard
   // it.
   const METER_LEASE_MS = 2000;
-  const meterRun = { until: 0, voice: null, voiceLufs: null };
+  const meterRun = { until: 0, voice: null, voiceLufs: null, previewUntil: 0 };
   function meterStart() {
     meterRun.voice = !mic.installed ? 'apo_missing' : mic.disabled || mic.needsRepair ? 'apo_disabled' : 'ok';
     meterRun.until = Date.now() + METER_LEASE_MS;
@@ -558,7 +559,8 @@
     if (talking) {
       meterRun.voiceLufs = -24;
     }
-    const sound = soundboardPlayback.playing.some((item) => !item.paused);
+    // A preview counts as if it went to the microphone.
+    const sound = soundboardPlayback.playing.some((item) => !item.paused) || Date.now() < meterRun.previewUntil;
     const offset = settings.soundboard.micOffsetDb || 0;
     // Following the voice: the voice over the shell's reference for the
     // sounds (−21 LUFS) plus the offset, at most +12 dB; 0 dB until heard.
@@ -1165,6 +1167,22 @@
     if (!soundboardTimer) {
       soundboardTimer = setInterval(tickPlayback, 100);
     }
+    return Promise.resolve(null);
+  }
+
+  // The settings' test sound (soundboard_preview): found like a play, heard
+  // in the headphones only, so never in the board's playback; a new one
+  // replaces the previous one, soundboard_stop ends it.
+  function previewSound(itemId) {
+    const entry = activeSoundboardEntries().find((value) => value.itemId === itemId);
+    const item = entry ? boardItem(guilds.activeGuildId, itemId) : null;
+    if (!entry || !item) {
+      return Promise.reject('unknown_item');
+    }
+    if ((soundboardCacheStates[itemId] || 'ready') !== 'ready') {
+      return Promise.reject('not_cached');
+    }
+    meterRun.previewUntil = Date.now() + Math.round((item.media.durationSec || 3) * 1000);
     return Promise.resolve(null);
   }
 
@@ -2623,7 +2641,10 @@
           return Promise.resolve({ ok: true, bindings: payload.bindings || {}, failedAccelerators: [] });
         case 'soundboard_play':
           return delay(30).then(() => startSound(payload.itemId));
+        case 'soundboard_preview':
+          return delay(30).then(() => previewSound(payload.itemId));
         case 'soundboard_stop':
+          meterRun.previewUntil = 0;
           soundboardPlayback.playing = [];
           publishPlayback();
           return Promise.resolve(null);

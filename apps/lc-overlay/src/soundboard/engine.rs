@@ -108,6 +108,7 @@ impl EngineConfig {
                 },
                 mic_gain: db_to_gain(mic_gain_db(settings, sound_lufs)),
                 monitor_gain: db_to_gain(settings.monitor_gain_db.map(|db| db as f32)),
+                monitor: settings.monitor,
                 mute_voice: settings.mute_voice,
                 ptt: ptt_key.is_some(),
                 ptt_release_ms: u64::from(settings.push_to_talk_release_ms),
@@ -133,6 +134,14 @@ pub enum Command {
         clip: Arc<Clip>,
         gain: f32,
     },
+    /// A preview of the settings: in the headphones only, replacing the
+    /// previous one.
+    Preview {
+        item_id: String,
+        clip: Arc<Clip>,
+        gain: f32,
+    },
+    /// Stops the sounds and the preview.
     Stop,
     PauseToggle,
     Replay,
@@ -265,7 +274,15 @@ impl<I: Io> Loop<'_, I> {
                 clip,
                 gain,
             } => self.core.mixer().play(&item_id, clip, gain),
-            Command::Stop => self.core.mixer().stop(),
+            Command::Preview {
+                item_id,
+                clip,
+                gain,
+            } => self.core.preview().play(&item_id, clip, gain),
+            Command::Stop => {
+                self.core.mixer().stop();
+                self.core.preview().stop();
+            }
             Command::PauseToggle => self.core.mixer().pause_toggle(),
             Command::Replay => {
                 self.core.mixer().replay();
@@ -297,9 +314,8 @@ impl<I: Io> Loop<'_, I> {
 
     /// One tick; `true` while something is left to do.
     fn tick(&mut self, now_ms: u64) -> bool {
-        let monitor = self
-            .config
-            .monitor
+        // The headphones while the sounds go there, and for a preview.
+        let monitor = (self.config.monitor || self.core.preview_ref().is_active())
             .then_some(self.config.output_id.as_deref());
         self.io.prepare(now_ms, true, monitor);
         let now_qpc = self.io.now_qpc();
@@ -1165,6 +1181,93 @@ mod tests {
         assert!(!snapshot(&view, io.now).producer_playing);
         assert!(io.now < 400, "the loop ticked until {} ms", io.now);
         assert!(io.keys.lock().unwrap().is_empty(), "push-to-talk is off");
+    }
+
+    #[test]
+    fn a_preview_reaches_the_headphones_only_even_unmonitored() {
+        let mut io = FakeIo::new(true);
+        let mic = Arc::clone(&io.mic_samples);
+        let headphones = Arc::clone(&io.headphones.written);
+        let keys = Arc::clone(&io.keys);
+        let settings = SoundboardSettings {
+            monitor: false,
+            mute_voice: true,
+            push_to_talk: true,
+            push_to_talk_key: Some("F13".into()),
+            ..SoundboardSettings::default()
+        };
+        let published = drive(
+            &mut io,
+            settings,
+            vec![Command::Preview {
+                item_id: "a".into(),
+                clip: clip(200, 0.25),
+                gain: 1.0,
+            }],
+        );
+        let mic = mic.lock().unwrap();
+        assert!(
+            mic.iter().all(|sample| *sample == 0.0),
+            "the preview reached the microphone"
+        );
+        let headphones = headphones.lock().unwrap();
+        let loud = headphones
+            .iter()
+            .filter(|sample| (**sample - 0.25).abs() < 1e-3)
+            .count();
+        assert!(
+            (18_000..=19_400).contains(&loud),
+            "{loud} samples in the headphones"
+        );
+        // The headphones were opened for it, monitoring off; let go after.
+        let (last, ticks) = io.opened.split_last().unwrap();
+        assert!(!ticks.is_empty() && ticks.iter().all(|(_, _, monitor)| *monitor));
+        assert!(!last.2);
+        assert!(keys.lock().unwrap().is_empty(), "push-to-talk pressed");
+        let view = io.ring.as_ref().unwrap().view();
+        let state = snapshot(&view, io.now);
+        assert!(!state.voice_muted && !state.producer_playing);
+        // Not a sound of the board: the board's playback never shows it.
+        assert!(published.iter().all(|view| view.playing.is_empty()));
+        assert!(io.now < 400, "the loop ticked until {} ms", io.now);
+    }
+
+    #[test]
+    fn a_stop_also_stops_the_preview() {
+        let mut io = FakeIo::new(false);
+        let headphones = Arc::clone(&io.headphones.written);
+        drive(
+            &mut io,
+            SoundboardSettings::default(),
+            vec![
+                Command::Preview {
+                    item_id: "a".into(),
+                    clip: clip(5_000, 0.25),
+                    gain: 1.0,
+                },
+                Command::Stop,
+            ],
+        );
+        assert!(io.now < 200, "the preview played on to {} ms", io.now);
+        let loud = headphones
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|sample| (**sample - 0.25).abs() < 1e-3)
+            .count();
+        // Its 5 ms fade out, no more.
+        assert!(loud < 10, "{loud} samples of the preview after the stop");
+    }
+
+    #[test]
+    fn the_monitoring_setting_reaches_the_core() {
+        let on = config(SoundboardSettings::default());
+        assert!(on.monitor && on.core.monitor);
+        let off = config(SoundboardSettings {
+            monitor: false,
+            ..SoundboardSettings::default()
+        });
+        assert!(!off.monitor && !off.core.monitor);
     }
 
     #[test]

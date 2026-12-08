@@ -53,6 +53,12 @@ pub enum SoundboardAction {
     Play {
         item_id: String,
     },
+    /// The settings' test sound: heard in the headphones only, never sent
+    /// to the microphone (never a hotkey's).
+    Preview {
+        item_id: String,
+    },
+    /// Stops the sounds and the preview.
     Stop,
     PauseToggle,
     Replay,
@@ -298,23 +304,25 @@ impl SoundboardState {
 
     /// Starts `item_id` of the active soundboard.
     fn play(&self, snapshot: &Snapshot, item_id: &str) -> Result<(), PlayError> {
+        self.start(snapshot, item_id, false)?;
+        *lock(&self.current) = Some(item_id.to_owned());
+        Ok(())
+    }
+
+    /// Starts `item_id` of the active soundboard, or its preview (which
+    /// leaves the current sound alone).
+    fn start(&self, snapshot: &Snapshot, item_id: &str, preview: bool) -> Result<(), PlayError> {
         let entry = snapshot.entry(item_id).ok_or(PlayError::UnknownItem)?;
         let asset_id = entry.asset_id.as_deref().ok_or(PlayError::NotCached)?;
         if lock(&self.engine).is_none() {
             return Err(PlayError::NoEngine);
         }
         let gain = entry.volume as f32 / 100.0;
-        match self.cache.lookup(item_id, asset_id, gain) {
-            Lookup::Clip(clip) => self.send(Command::Play {
-                item_id: item_id.to_owned(),
-                clip,
-                gain,
-            })?,
-            Lookup::Queued => {}
-            Lookup::NotCached => return Err(PlayError::NotCached),
+        match self.cache.lookup(item_id, asset_id, gain, preview) {
+            Lookup::Clip(clip) => self.send(start_command(item_id.to_owned(), clip, gain, preview)),
+            Lookup::Queued => Ok(()),
+            Lookup::NotCached => Err(PlayError::NotCached),
         }
-        *lock(&self.current) = Some(item_id.to_owned());
-        Ok(())
     }
 
     /// The next (or previous) sound on this device after the current one.
@@ -367,6 +375,7 @@ impl SoundboardState {
         let snapshot = self.snapshot().ok_or(PlayError::UnknownItem)?;
         match action {
             SoundboardAction::Play { item_id } => self.play(&snapshot, item_id),
+            SoundboardAction::Preview { item_id } => self.start(&snapshot, item_id, true),
             SoundboardAction::Random { category_id } => {
                 self.random(&snapshot, category_id.as_deref())
             }
@@ -385,12 +394,9 @@ impl SoundboardState {
                 item_id,
                 clip,
                 gain,
+                preview,
             } => {
-                if let Err(error) = self.send(Command::Play {
-                    item_id,
-                    clip,
-                    gain,
-                }) {
+                if let Err(error) = self.send(start_command(item_id, clip, gain, preview)) {
                     tracing::debug!(code = error.code(), "son décodé non joué");
                 }
                 false
@@ -452,6 +458,28 @@ impl SoundboardState {
 
     fn gate(&self) -> MutexGuard<'_, SyncGate> {
         lock(&self.gate)
+    }
+}
+
+/// The engine's command that starts a sound, or its preview.
+fn start_command(
+    item_id: String,
+    clip: Arc<lc_audio::decode::Clip>,
+    gain: f32,
+    preview: bool,
+) -> Command {
+    if preview {
+        Command::Preview {
+            item_id,
+            clip,
+            gain,
+        }
+    } else {
+        Command::Play {
+            item_id,
+            clip,
+            gain,
+        }
     }
 }
 
@@ -951,6 +979,54 @@ mod tests {
         ] {
             assert_eq!(state.run(&action), Err(PlayError::NoEngine), "{action:?}");
         }
+    }
+
+    #[test]
+    fn a_preview_resolves_like_a_play_and_stays_off_the_board() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(&dir, &["a"]);
+        let preview = |item: &str| SoundboardAction::Preview {
+            item_id: item.into(),
+        };
+        assert_eq!(
+            state.run(&preview("ia")),
+            Err(PlayError::UnknownItem),
+            "no sync yet"
+        );
+        let synced = snapshot(json!([entry("ia", None, "a"), entry("ib", None, "b")]));
+        state.replace_snapshot(Some(synced.clone()));
+        state.cache.track(Some(&synced));
+        assert_eq!(state.run(&preview("ib")), Err(PlayError::NotCached));
+        assert_eq!(state.run(&preview("nope")), Err(PlayError::UnknownItem));
+        // Queued for decoding, then delivered as a preview.
+        assert_eq!(state.run(&preview("ia")), Ok(()));
+        decode_all(&state);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !state.is_audible() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(state.is_audible(), "the preview never played");
+        // Not a sound of the board: not in its playback, not the current one.
+        assert!(
+            state.playback().playing.is_empty(),
+            "{:?}",
+            state.playback()
+        );
+        assert_eq!(*lock(&state.current), None);
+        // Decoded now: a preview goes straight to the engine, and stops.
+        assert_eq!(state.run(&preview("ia")), Ok(()));
+        assert!(state.playback().playing.is_empty());
+        assert_eq!(state.run(&SoundboardAction::Stop), Ok(()));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while state.is_audible() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!state.is_audible(), "the stop left the preview playing");
+        let engine = lock(&state.engine).take();
+        if let Some(mut engine) = engine {
+            engine.shutdown();
+        }
+        assert_eq!(state.run(&preview("ia")), Err(PlayError::NoEngine));
     }
 
     #[test]

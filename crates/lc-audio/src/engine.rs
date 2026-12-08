@@ -20,6 +20,14 @@
 //! they stay within [`TAP_REANCHOR_MS`] of that clock. When the engine has
 //! nothing left to do, the block being filled ends with silence and goes
 //! out, so no block holds the end of one sound and the start of the next.
+//!
+//! Previews ([`Core::preview`], the settings' test sound) play in a mixer of
+//! their own: they reach the headphones at their gain, even when the sounds
+//! are not monitored ([`Settings::monitor`]), and nothing else: never the
+//! ring, the tap, the voice's mute or push-to-talk. Their level counts in
+//! [`Core::sound_level`] as if they went to the microphone, and they keep
+//! [`Core::is_audible`] up. While only a preview plays, the headphones (or
+//! the wall clock) set the pace.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -28,7 +36,7 @@ use lc_mic_ring::{produce, set_gain, set_voice_muted, View, MAX_GAIN as MIC_MAX_
 
 use crate::drift::DriftController;
 use crate::fill::{FillController, FillReport};
-use crate::levels::{rms_dbfs, LevelCell};
+use crate::levels::{sum_rms_dbfs, LevelCell};
 use crate::mixer::{Mixer, Mode, MAX_GAIN};
 use crate::ptt::{PttAction, PttMachine};
 use crate::stream::{MicResampler, MonitorResampler};
@@ -71,6 +79,8 @@ pub struct Settings {
     pub mic_gain: f32,
     /// Gain of the sounds in the headphones (`0..=2`).
     pub monitor_gain: f32,
+    /// The sounds go to the headphones too (previews always do).
+    pub monitor: bool,
     /// Mutes the voice while a sound is audible.
     pub mute_voice: bool,
     /// Holds the push-to-talk key while a sound is audible.
@@ -85,6 +95,7 @@ impl Default for Settings {
             mode: Mode::Cut,
             mic_gain: 1.0,
             monitor_gain: 1.0,
+            monitor: true,
             mute_voice: false,
             ptt: false,
             ptt_release_ms: 300,
@@ -173,6 +184,8 @@ struct Tap {
 pub struct Core {
     settings: Settings,
     mixer: Mixer,
+    /// The previews: heard in the headphones only.
+    preview: Mixer,
     ptt: PttMachine,
     fill: FillController,
     mic: Option<MicResampler>,
@@ -186,11 +199,16 @@ pub struct Core {
     block: Vec<f32>,
     /// Everything mixed during the current tick.
     mixed: Vec<f32>,
+    /// One rendered block of the previews.
+    preview_block: Vec<f32>,
+    /// The previews mixed during the current tick.
+    preview_mixed: Vec<f32>,
     /// The device's frames of the current tick.
     device: Vec<f32>,
     /// Level of the sounds sent to the microphone (after its gain).
     sound_level: Arc<LevelCell>,
-    /// A sound is audible in the microphone (its linger included).
+    /// A sound is audible in the microphone (its linger included), or a
+    /// preview in the headphones.
     audible: bool,
 }
 
@@ -224,6 +242,7 @@ impl Core {
     pub fn new(settings: Settings, qpc_frequency: u64) -> Core {
         Core {
             mixer: Mixer::new(settings.mode),
+            preview: Mixer::new(Mode::Cut),
             ptt: PttMachine::new(settings.ptt_release_ms),
             settings,
             fill: FillController::new(),
@@ -235,6 +254,8 @@ impl Core {
             linger_until: 0,
             block: vec![0.0; RENDER_FRAMES * CHANNELS],
             mixed: Vec::new(),
+            preview_block: vec![0.0; RENDER_FRAMES * CHANNELS],
+            preview_mixed: Vec::new(),
             device: Vec::new(),
             sound_level: Arc::new(LevelCell::default()),
             audible: false,
@@ -242,8 +263,8 @@ impl Core {
     }
 
     /// The level, in dBFS, of the sounds sent to the microphone, after its
-    /// gain: the RMS of what the last tick mixed. `None` when no sound is
-    /// audible there or the gain is 0.
+    /// gain: the RMS of what the last tick mixed, previews included as if
+    /// they were sent there. `None` when nothing is audible or the gain is 0.
     pub fn sound_level(&self) -> Arc<LevelCell> {
         Arc::clone(&self.sound_level)
     }
@@ -254,7 +275,8 @@ impl Core {
     }
 
     /// A sound is audible in the microphone as of the last tick (the end of
-    /// it still leaving included).
+    /// it still leaving included), or a preview in the headphones (whose
+    /// leak into the microphone is not the voice).
     pub fn is_audible(&self) -> bool {
         self.audible
     }
@@ -275,6 +297,17 @@ impl Core {
 
     pub fn mixer_ref(&self) -> &Mixer {
         &self.mixer
+    }
+
+    /// The previews (one at a time): heard in the headphones at their gain,
+    /// whether the sounds are or not, never sent to the microphone nor to
+    /// the tap; their level counts as if they were.
+    pub fn preview(&mut self) -> &mut Mixer {
+        &mut self.preview
+    }
+
+    pub fn preview_ref(&self) -> &Mixer {
+        &self.preview
     }
 
     /// The headphones' drift correction (input consumed per output frame ×
@@ -316,6 +349,25 @@ impl Core {
             mic_paced = fill.rate.is_some();
             report.mic = Some(fill);
         }
+        // The microphone sets the pace while a sound goes to it, and until
+        // the headphones played what it sent them; a preview alone moves
+        // with the headphones, or the clock.
+        let mic_paced = mic_paced
+            && (self.mixer.is_active()
+                || now_ms < self.linger_until
+                || self.monitor.as_ref().is_some_and(|monitor| monitor.primed));
+        self.preview_mixed.clear();
+        if mic_paced {
+            // The previews move on with what the microphone took.
+            let Core {
+                preview,
+                preview_mixed,
+                mixed,
+                ..
+            } = self;
+            preview_mixed.resize(mixed.len(), 0.0);
+            preview.render(preview_mixed);
+        }
         let monitored = match monitor {
             Some(sink) => self.tick_monitor(sink, mic_paced, elapsed_ms),
             None => None,
@@ -335,8 +387,9 @@ impl Core {
 
         // Audible in the microphone until its end left the resampler.
         let audible = self.mixer.is_active() || now_ms < self.linger_until;
-        self.audible = audible;
-        self.publish_level(audible);
+        let previewing = self.preview.is_active();
+        self.audible = audible || previewing;
+        self.publish_level(audible || previewing);
         if let Some(view) = ring.as_ref() {
             set_voice_muted(view, self.settings.mute_voice && audible);
         }
@@ -351,14 +404,16 @@ impl Core {
         report
     }
 
-    /// Stores the level of this tick's mix, after the microphone gain. A
-    /// tick that mixed nothing keeps the last level while audible.
+    /// Stores the level of this tick's mix and previews, after the
+    /// microphone gain. A tick that mixed nothing keeps the last level while
+    /// audible.
     fn publish_level(&self, audible: bool) {
         let gain = bounded_mic(self.settings.mic_gain);
         if !audible || gain <= 0.0 {
             self.sound_level.store(None);
-        } else if !self.mixed.is_empty() {
-            let level = rms_dbfs(&self.mixed).map(|dbfs| dbfs + 20.0 * gain.log10());
+        } else if !self.mixed.is_empty() || !self.preview_mixed.is_empty() {
+            let level = sum_rms_dbfs(&self.mixed, &self.preview_mixed)
+                .map(|dbfs| dbfs + 20.0 * gain.log10());
             self.sound_level.store(level);
         }
     }
@@ -435,8 +490,11 @@ impl Core {
         let Core {
             monitor,
             mixer,
+            preview,
             block,
             mixed,
+            preview_block,
+            preview_mixed,
             device,
             settings,
             ..
@@ -444,13 +502,21 @@ impl Core {
         let monitor = monitor.as_mut()?;
         let (rate, channels) = format;
         let gain = bounded_monitor(settings.monitor_gain);
+        // The sounds when they are monitored; the previews always.
+        let sound_gain = if settings.monitor { gain } else { 0.0 };
         let want = sink.writable();
         device.clear();
         device.resize(want * channels, 0.0);
         let mut underrun = false;
         if mic_paced {
-            // The mix made for the microphone, at the microphone's pace.
-            monitor.fifo.extend(mixed.iter().map(|&x| x * gain));
+            // The mix made for the microphone, at the microphone's pace, and
+            // the previews of the same frames.
+            monitor.fifo.extend(
+                mixed
+                    .iter()
+                    .zip(preview_mixed.iter())
+                    .map(|(&sound, &preview)| sound * sound_gain + preview * gain),
+            );
             if !monitor.primed && !mixed.is_empty() {
                 // Bring the buffer to its level once the device took what
                 // it asks for now: the sound starts a little later in the
@@ -508,9 +574,20 @@ impl Core {
                 if written >= want {
                     break;
                 }
-                if mixer.is_active() {
-                    render_block(mixer, block, mixed);
-                    monitor.fifo.extend(block.iter().map(|&x| x * gain));
+                if mixer.is_active() || preview.is_active() {
+                    if mixer.is_active() {
+                        render_block(mixer, block, mixed);
+                    } else {
+                        block.fill(0.0);
+                    }
+                    preview.render(preview_block);
+                    preview_mixed.extend_from_slice(preview_block);
+                    monitor.fifo.extend(
+                        block
+                            .iter()
+                            .zip(preview_block.iter())
+                            .map(|(&sound, &preview)| sound * sound_gain + preview * gain),
+                    );
                 } else if !monitor.fifo.is_empty() {
                     // The end of the sound: flush it.
                     monitor.pad_to_step();
@@ -537,13 +614,22 @@ impl Core {
             return;
         };
         let mut frames = (elapsed.min(MAX_CLOCK_STEP_MS) * u64::from(RATE) / 1000) as usize;
-        while frames > 0 && self.mixer.is_active() {
+        while frames > 0 && (self.mixer.is_active() || self.preview.is_active()) {
             let n = frames.min(RENDER_FRAMES);
-            render_block(
-                &mut self.mixer,
-                &mut self.block[..n * CHANNELS],
-                &mut self.mixed,
-            );
+            if self.mixer.is_active() {
+                render_block(
+                    &mut self.mixer,
+                    &mut self.block[..n * CHANNELS],
+                    &mut self.mixed,
+                );
+            }
+            if self.preview.is_active() {
+                render_block(
+                    &mut self.preview,
+                    &mut self.preview_block[..n * CHANNELS],
+                    &mut self.preview_mixed,
+                );
+            }
             frames -= n;
         }
     }
@@ -581,15 +667,16 @@ impl Core {
         }
     }
 
-    /// Something is left to do at `now_ms`: a sound audible, the end of one
-    /// still leaving for the microphone or the headphones, or the
-    /// push-to-talk key held. The mixing thread may sleep otherwise.
+    /// Something is left to do at `now_ms`: a sound or a preview audible,
+    /// the end of one still leaving for the microphone or the headphones, or
+    /// the push-to-talk key held. The mixing thread may sleep otherwise.
     ///
     /// Asked right after the tick at the same `now_ms`: that tick already
     /// told the APO the sound ended, so stopping there leaves no producer
     /// marked playing over an empty ring.
     pub fn is_busy(&self, now_ms: u64) -> bool {
         self.mixer.is_active()
+            || self.preview.is_active()
             || now_ms < self.linger_until
             || self.ptt.is_pressed()
             || self

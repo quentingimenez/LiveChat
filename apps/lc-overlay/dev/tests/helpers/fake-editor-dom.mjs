@@ -250,6 +250,43 @@ class FakeNode {
     }
   }
 
+  get parentNode() {
+    return this.parentElement;
+  }
+
+  get firstChild() {
+    return this.children[0] || null;
+  }
+
+  // The node goes before `reference` (at the end without one), leaving its old
+  // parent first, as in a browser.
+  insertBefore(node, reference) {
+    node.remove();
+    const index = reference ? this.children.indexOf(reference) : -1;
+    node.parentElement = this;
+    if (index === -1) {
+      this.children.push(node);
+    } else {
+      this.children.splice(index, 0, node);
+    }
+    return node;
+  }
+
+  after(node) {
+    const parent = this.parentElement;
+    if (parent) {
+      parent.insertBefore(node, parent.children[parent.children.indexOf(this) + 1] || null);
+    }
+  }
+
+  replaceWith(node) {
+    const parent = this.parentElement;
+    if (parent) {
+      parent.insertBefore(node, this);
+      this.remove();
+    }
+  }
+
   ownerDocument() {
     return fakeDocument;
   }
@@ -623,7 +660,15 @@ function createDocument(created) {
   return document;
 }
 
-export function installFakeEditorDom() {
+// `animations: true` gives nodes a Web Animations `animate()` and the window a
+// frame clock that ticks 20 ms a frame, so the media detail window's opening and
+// closing transitions (views/media-detail.js) really run, in a few timers. It
+// also makes `isConnected` true only for a node attached to the document (it is
+// always true otherwise): a transition that must find its card again after a
+// repaint can then tell a replaced card from a live one. Its focus behaves like
+// a browser's too: a node that cannot take the focus ignores `focus()`, and the
+// focused node leaving the document hands the focus back to the body.
+export function installFakeEditorDom({ animations = false } = {}) {
   const created = [];
   const windowListeners = new Map();
   fakeDocument = createDocument(created);
@@ -693,6 +738,51 @@ export function installFakeEditorDom() {
     setTimeout: unrefSetTimeout,
     clearTimeout: globalThis.clearTimeout,
   };
+  if (animations) {
+    Object.defineProperty(FakeNode.prototype, 'isConnected', {
+      configurable: true,
+      get() {
+        let node = this;
+        while (node.parentElement) {
+          node = node.parentElement;
+        }
+        return node === fakeDocument.body || node === fakeDocument.documentElement;
+      },
+      // The constructor's `this.isConnected = true` of the plain fake.
+      set() {},
+    });
+    const takesFocus = (node) =>
+      (['BUTTON', 'INPUT', 'SELECT', 'TEXTAREA'].includes(node.tagName) && !node.disabled) ||
+      (node.tagName === 'A' && node.attributes.href !== undefined) ||
+      node.attributes.tabindex !== undefined ||
+      node.tabIndex !== undefined;
+    FakeNode.prototype.focus = function focus() {
+      if (takesFocus(this)) {
+        fakeDocument.activeElement = this;
+      }
+    };
+    let focused = null;
+    Object.defineProperty(fakeDocument, 'activeElement', {
+      configurable: true,
+      get: () => (focused && !focused.isConnected ? fakeDocument.body : focused),
+      set: (node) => {
+        focused = node;
+      },
+    });
+    let frameTime = 0;
+    fakeWindow.requestAnimationFrame = (callback) => unrefSetTimeout(() => callback((frameTime += 20)), 0);
+    fakeWindow.getComputedStyle = () => ({ getPropertyValue: () => '' });
+    FakeNode.prototype.animate = function animate() {
+      return {
+        currentTime: 0,
+        finished: Promise.resolve(),
+        pause() {},
+        play() {},
+        finish() {},
+        cancel() {},
+      };
+    };
+  }
 
   fakeEnvironment = {
     document: fakeDocument,
@@ -836,6 +926,7 @@ export function installFakeEditorDom() {
 
   fakeEnvironment.restore = () => {
     globalThis.setTimeout = realSetTimeout;
+    delete FakeNode.prototype.animate;
     for (const [name, descriptor] of savedGlobals) {
       if (descriptor) {
         Object.defineProperty(globalThis, name, descriptor);

@@ -26,7 +26,7 @@ import { after, beforeEach, test } from 'node:test';
 import { createSoundboardHarness, httpError, soundboardBody } from './helpers/soundboard-harness.mjs';
 
 const harness = await createSoundboardHarness();
-after(() => harness.dom.restore());
+after(() => harness.done());
 const { shell, viewRoot, open, settleMany, pads, pad, section, writes } = harness;
 
 beforeEach(() => harness.reset());
@@ -370,7 +370,7 @@ test('a refused move into a section or of a category is said as an error', async
   section('c-m').querySelector('.sb-grid').dispatch('drop', { dataTransfer });
   await settleMany(10);
   assert.deepEqual(harness.toasts().map((entry) => entry.error), [true], 'the sound move');
-  harness.reset();
+  await harness.reset();
   shell.body = threeCategories;
   shell.routes.set('PUT /overlay/soundboard/order', httpError(503, 'unavailable'));
   await open();

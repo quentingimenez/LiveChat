@@ -12,9 +12,9 @@
 //  - a read-only session can play but sees no editing control;
 //  - the search, the favorites chip and the sort filter the sounds, and
 //    dragging is only offered on the member's own order;
-//  - a drop sends the new order, the drawer sends the volume with every
-//    other setting and puts a sound back in the default section, the shortcut
-//    capture is checked by the shell first;
+//  - a drop sends the new order, the sound's window sends the volume with
+//    every other setting and puts a sound back in the default section, the
+//    shortcut capture is checked by the shell first;
 //  - there is no way to add or remove a sound: the soundboard is the board's
 //    sounds;
 //  - `overlay://soundboard-changed` re-reads the soundboard of this guild;
@@ -30,8 +30,8 @@ import { after, beforeEach, test } from 'node:test';
 import { createSoundboardHarness, httpError } from './helpers/soundboard-harness.mjs';
 
 const harness = await createSoundboardHarness();
-after(() => harness.dom.restore());
-const { shell, emit, state, view, viewRoot, open, settle, pads, pad, section, drawerPart, writes, toastMessages } = harness;
+after(() => harness.done());
+const { shell, emit, state, view, viewRoot, open, settle, pads, pad, section, detailPart, writes, toastMessages } = harness;
 
 beforeEach(() => harness.reset());
 
@@ -147,11 +147,11 @@ test('a read-only session plays but sees no editing control', async () => {
   assert.equal(shell.commands.at(-1).name, 'soundboard_play');
   pad('s-boom').querySelector('.sb-pad-more').click();
   await settle();
-  const drawer = viewRoot.querySelector('.sb-drawer');
-  assert.ok(drawer);
-  assert.equal(drawer.querySelector('.sb-volume').disabled, true);
-  assert.equal(drawer.querySelector('.sb-remove'), null);
-  assert.equal(drawer.querySelector('.sb-reset'), null, 'a read-only session cannot change the category');
+  const detail = harness.detailWindow();
+  assert.ok(detail);
+  assert.equal(detail.querySelector('.sb-volume').disabled, true);
+  assert.equal(detail.querySelector('.sb-remove'), null);
+  assert.equal(detail.querySelector('.sb-reset'), null, 'a read-only session cannot change the category');
 });
 
 test('the search, the favorites and the sort filter the sounds and stop the drag', async () => {
@@ -201,18 +201,18 @@ test('a drop sends the new order', async () => {
   assert.deepEqual(pads().map((node) => node.dataset.itemId), ['s-door', 's-boom', 's-bruh', 's-loose']);
 });
 
-test('the drawer sends the volume with every other setting and puts a sound back in the default section', async () => {
+test('the sound window sends the volume with every other setting and puts a sound back in the default section', async () => {
   await open();
   pad('s-boom').querySelector('.sb-pad-more').click();
   await settle();
-  const volume = drawerPart('.sb-volume');
+  const volume = detailPart('.sb-volume');
   assert.equal(volume.value, '80');
   volume.value = '140';
   volume.dispatch('change');
   await settle();
   assert.deepEqual(writes()[0], { method: 'PUT', path: '/overlay/soundboard/entries/s-boom', body: { categoryId: 'c-m', volume: 140, accelerator: 'Ctrl+1' } });
 
-  const category = drawerPart('.sb-category');
+  const category = detailPart('.sb-category');
   category.value = 'c-b';
   category.dispatch('change');
   for (let index = 0; index < 4; index += 1) {
@@ -222,8 +222,8 @@ test('the drawer sends the volume with every other setting and puts a sound back
   assert.equal(writes()[2].path, '/overlay/soundboard/order');
 
   // The sound never leaves the soundboard: what can be undone is its category.
-  assert.equal(drawerPart('.sb-remove'), null);
-  const reset = drawerPart('.sb-reset');
+  assert.equal(detailPart('.sb-remove'), null);
+  const reset = detailPart('.sb-reset');
   assert.equal(reset.textContent, 'Remettre dans « Sans catégorie »');
   reset.click();
   for (let index = 0; index < 4; index += 1) {
@@ -233,8 +233,8 @@ test('the drawer sends the volume with every other setting and puts a sound back
   assert.equal(writes()[4].path, '/overlay/soundboard/order');
   assert.ok(pad('s-boom'), 'the sound is still in the soundboard');
   assert.equal(section('').querySelectorAll('.sb-pad').at(-1).dataset.itemId, 's-boom', 'it lands at the end of the default section');
-  assert.ok(viewRoot.querySelector('.sb-drawer'), 'the drawer stays on the sound');
-  assert.equal(drawerPart('.sb-reset'), null, 'a sound with no category has nothing to put back');
+  assert.ok(harness.detailWindow(), 'the window stays on the sound');
+  assert.equal(detailPart('.sb-reset'), null, 'a sound with no category has nothing to put back');
 });
 
 test('a captured shortcut is checked by the shell before it is saved', async () => {
@@ -242,9 +242,9 @@ test('a captured shortcut is checked by the shell before it is saved', async () 
   shell.answers.set('soundboard_check_accelerator', { ok: false, conflict: { source: 'shortcut', label: 'Stop' } });
   pad('s-bruh').querySelector('.sb-pad-more').click();
   await settle();
-  drawerPart('.sb-shortcut').click();
+  detailPart('.sb-shortcut').click();
   await settle();
-  assert.ok(drawerPart('.sb-shortcut.is-capturing'));
+  assert.ok(detailPart('.sb-shortcut.is-capturing'));
   window.dispatch('keydown', { key: '2', keyCode: 50, ctrlKey: true, altKey: false, shiftKey: false, metaKey: false });
   for (let index = 0; index < 3; index += 1) {
     await settle();
@@ -254,7 +254,7 @@ test('a captured shortcut is checked by the shell before it is saved', async () 
   assert.ok(toastMessages().some((message) => /Stop/.test(message)));
 
   shell.answers.set('soundboard_check_accelerator', { ok: true });
-  drawerPart('.sb-shortcut').click();
+  detailPart('.sb-shortcut').click();
   await settle();
   window.dispatch('keydown', { key: '2', keyCode: 50, ctrlKey: true, altKey: false, shiftKey: false, metaKey: false });
   for (let index = 0; index < 3; index += 1) {
@@ -262,12 +262,12 @@ test('a captured shortcut is checked by the shell before it is saved', async () 
   }
   assert.deepEqual(writes()[0], { method: 'PUT', path: '/overlay/soundboard/entries/s-bruh', body: { categoryId: 'c-m', volume: 100, accelerator: 'CommandOrControl+2' } });
   // Escape alone cancels a capture without saving.
-  drawerPart('.sb-shortcut').click();
+  detailPart('.sb-shortcut').click();
   await settle();
   window.dispatch('keydown', { key: 'Escape', keyCode: 27, ctrlKey: false, altKey: false, shiftKey: false, metaKey: false });
   await settle();
   assert.equal(writes().length, 1);
-  assert.equal(drawerPart('.sb-shortcut.is-capturing'), null);
+  assert.equal(detailPart('.sb-shortcut.is-capturing'), null);
 });
 
 test('subscribers hear each repaint with its kind until they stop', async () => {
@@ -275,13 +275,17 @@ test('subscribers hear each repaint with its kind until they stop', async () => 
   const kinds = [];
   const stop = view.subscribeSoundboard((kind) => kinds.push(kind));
   emit('overlay://shortcut-conflicts', [{ accelerator: 'Ctrl+1', source: 'soundboard_sound', itemId: 's-boom', reason: 'conflict' }]);
-  // Opening the drawer is a local choice: nothing changed on the server.
+  // Opening a sound's window is not a repaint: the tab itself does not change.
   pad('s-boom').querySelector('.sb-pad-more').click();
+  await settle();
+  assert.deepEqual(kinds, ['conflicts']);
+  // Recording a shortcut is a local choice: the tab repaints as 'view'.
+  detailPart('.sb-shortcut').click();
   await settle();
   assert.deepEqual(kinds, ['conflicts', 'view']);
   stop();
   emit('overlay://shortcut-conflicts', []);
-  drawerPart('.sb-drawer-close').click();
+  detailPart('.sb-shortcut').click();
   await settle();
   assert.deepEqual(kinds, ['conflicts', 'view'], 'a stopped listener hears nothing');
 });

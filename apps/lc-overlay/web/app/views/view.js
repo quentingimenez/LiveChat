@@ -11,7 +11,7 @@ import { openJoinDialog } from './join.js';
 import { renderGuildSettings } from './guild-settings.js';
 import { renderQueue } from './queue.js';
 import { renderSettings } from './settings.js';
-import { renderSoundboard, subscribeSoundboard } from './soundboard.js';
+import { closeSoundboardDetail, renderSoundboard, subscribeSoundboard } from './soundboard.js';
 
 // Identity of the view currently in #view. Repainting the same view keeps its
 // position; a real change (page, guild, tab, admin section) starts at the top.
@@ -36,6 +36,12 @@ export function renderView() {
   const showsBoard = state.page !== 'settings' && Boolean(state.activeGuildId) && state.tab === 'board';
   if (!showsBoard) {
     closeDetail();
+  }
+  // The soundboard's sound window is outside the view too, and follows the
+  // same rule.
+  const showsSoundboard = state.page !== 'settings' && Boolean(state.activeGuildId) && state.tab === 'soundboard';
+  if (!showsSoundboard) {
+    closeSoundboardDetail();
   }
   // A repaint of the same view can move the scroller (WebView2 clamps it back to
   // the top on some repaints, Chromium's scroll anchoring shifts it while the

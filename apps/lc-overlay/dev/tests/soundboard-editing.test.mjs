@@ -1,15 +1,15 @@
-// Soundboard tab — editing: the drawer of a sound, the shortcut capture, the
+// Soundboard tab — editing: the window of a sound, the shortcut capture, the
 // menus of a sound and of a category, and the dialogs (lost shortcuts,
 // category name).
 //
 // What this file protects, over views/soundboard.js and a recorder in place
 // of the shell (helpers/soundboard-harness.mjs):
-//  - the drawer names the sound and what it is, plays it, shows the volume
+//  - the sound's window (the board's detail window) names the sound and what it is, plays it, shows the volume
 //    while it moves and saves it when released (a double click puts the
 //    default back), moves it to another category or one step up or down,
 //    toggles the board favorite, and puts it back in the default section (a
 //    refusal keeps it where it was); a sound is never removed;
-//  - Escape closes the drawer, but not over a menu, a dialog or another tab;
+//  - Escape closes the window, but not over a menu, a dialog or another tab;
 //  - the shortcut field: define, change, clear, lost (with its reason), and
 //    read-only; the capture ignores lone modifiers, refuses bare and
 //    unsupported keys, stops when the tab is left, and remembers the
@@ -25,8 +25,8 @@ import { after, beforeEach, test } from 'node:test';
 import { createSoundboardHarness, httpError, soundboardBody } from './helpers/soundboard-harness.mjs';
 
 const harness = await createSoundboardHarness();
-after(() => harness.dom.restore());
-const { shell, emit, state, viewRoot, open, settle, settleMany, dialogRoot, pad, section, drawerPart, writes, toastMessages, menuItems } = harness;
+after(() => harness.done());
+const { shell, emit, state, viewRoot, open, settle, settleMany, dialogRoot, pad, section, detailPart, writes, toastMessages, menuItems } = harness;
 const { closeContextMenu } = await import('../../web/app/core/contextmenu.js');
 const { icon } = await import('../../web/app/core/dom.js');
 const { TYPING_KEY_WARNING, UNSUPPORTED_KEY_MESSAGE } = await import('../../web/app/core/accelerators.js');
@@ -35,8 +35,8 @@ const { lostReason, VOLUME_MAX, VOLUME_MIN } = await import('../../web/app/views
 // shared icons the soundboard draws too.
 await import('../../web/app/views/board.js');
 
-beforeEach(() => {
-  harness.reset();
+beforeEach(async () => {
+  await harness.reset();
   closeContextMenu();
 });
 
@@ -56,11 +56,17 @@ function key(keyName, keyCode, modifiers = {}) {
   return window.dispatch('keydown', { key: keyName, keyCode, ctrlKey: false, altKey: false, shiftKey: false, metaKey: false, ...modifiers });
 }
 
-async function openDrawer(itemId, options) {
+async function openDetail(itemId, options) {
   await open(options);
-  pad(itemId).querySelector('.sb-pad-more').click();
-  await settle();
-  return viewRoot.querySelector('.sb-drawer');
+  await harness.openDetail(itemId);
+  return harness.detailWindow();
+}
+
+// The window is modal: another sound's settings open once it is closed.
+async function switchTo(itemId) {
+  detailPart('.hp-back').click();
+  await harness.closed();
+  await harness.openDetail(itemId);
 }
 
 function held() {
@@ -74,68 +80,76 @@ function held() {
 const LOST_SOUND = { accelerator: 'Ctrl+1', source: 'soundboard_sound', itemId: 's-boom', reason: 'os_refused' };
 const LOST_RANDOM = { accelerator: 'Ctrl+Alt+M', source: 'soundboard_category', categoryId: 'c-m', reason: 'conflict', winner: 'shortcut' };
 
-// --- Drawer ---------------------------------------------------------------------
+// --- Sound window --------------------------------------------------------------
 
-test('the drawer names the sound, says what it is and plays it', async () => {
+test('the window names the sound, says what it is, shows its picture and plays it', async () => {
   shell.body = () => {
     const body = soundboardBody();
-    body.entries[1].item.artwork = { url: 'https://cdn.example/bruh.jpg' };
+    body.entries[1].item.artwork = { url: 'https://cdn.example/bruh.jpg', width: 400, height: 400 };
     return body;
   };
-  const drawer = await openDrawer('s-boom');
-  assert.equal(drawer.getAttribute('aria-label'), 'Réglages de Vine boom');
-  assert.equal(drawer.querySelector('h2').textContent, 'Vine boom');
-  assert.equal(drawer.querySelector('.meta').textContent, 'Audio, 0:03');
-  const art = drawer.querySelector('.sb-drawer-art');
-  assert.ok(!art.classList.contains('has-art'));
-  assert.deepEqual(iconsIn(art), [iconPath('audio')]);
-  drawerPart('.sb-drawer-play').click();
+  const window = await openDetail('s-boom');
+  assert.equal(window.getAttribute('aria-label'), 'Détails de Vine boom');
+  assert.equal(window.getAttribute('role'), 'dialog');
+  assert.equal(detailPart('.hp-page-title').textContent, 'Vine boom');
+  assert.equal(detailPart('.hp-page-kicker').textContent, 'Audio · 0:03');
+  assert.equal(detailPart('.hp-page-audio').querySelector('img'), null, 'no picture, no image');
+  assert.ok(detailPart('.hp-page-audio-glyph'), 'a glyph stands for the picture');
+  detailPart('.hp-page-send').click();
   await settle();
   assert.deepEqual(shell.commands.at(-1), { name: 'soundboard_play', payload: { itemId: 's-boom' } });
 
-  pad('s-loose').querySelector('.sb-pad-more').click();
-  await settle();
-  assert.equal(drawerPart('.meta').textContent, 'Son d’une vidéo, 0:02');
-  assert.deepEqual(iconsIn(drawerPart('.sb-drawer-art')), [iconPath('video')]);
+  await switchTo('s-loose');
+  assert.equal(detailPart('.hp-page-kicker').textContent, 'Son d’une vidéo · 0:02');
 
-  pad('s-bruh').querySelector('.sb-pad-more').click();
-  await settle();
-  const picture = drawerPart('.sb-drawer-art');
-  assert.ok(picture.classList.contains('has-art'));
-  assert.equal(picture.querySelector('img').getAttribute('src'), 'https://cdn.example/bruh.jpg');
-  assert.equal(picture.querySelector('img').getAttribute('alt'), '');
+  await switchTo('s-bruh');
+  const picture = detailPart('.hp-page-audio').querySelector('img');
+  assert.equal(picture.src, 'https://cdn.example/bruh.jpg');
+  assert.equal(picture.alt, '');
 
-  const close = drawerPart('.sb-drawer-close');
-  assert.equal(close.getAttribute('aria-label'), 'Fermer');
-  close.click();
+  const back = detailPart('.hp-back');
+  back.click();
+  assert.equal(await harness.closed(), true);
+  assert.equal(harness.detailWindow(), null);
+  assert.ok(pad('s-bruh'), 'the sounds are still there');
+});
+
+test('the window is the board’s, without its hover preview', async () => {
+  const window = await openDetail('s-boom');
+  assert.ok(window.classList.contains('hp-page'));
+  assert.ok(detailPart('.hp-page-stage'), 'the stage of the board window');
+  assert.ok(detailPart('.hp-page-info'), 'its information column');
+  assert.ok(detailPart('.hp-page-footer'), 'pinned footer');
+  assert.ok(detailPart('.hp-page-tools'), 'the top bar tools');
+  assert.equal(document.body.querySelector('.hp-overlay'), null, 'no hover preview');
+  // Hovering a pad never opens one.
+  pad('s-bruh').dispatch('mouseenter');
   await settle();
-  assert.equal(viewRoot.querySelector('.sb-drawer'), null);
-  assert.ok(!pad('s-bruh').classList.contains('is-open'));
-  assert.ok(!viewRoot.querySelector('.soundboard').classList.contains('has-drawer'));
+  assert.equal(document.body.querySelector('.hp-overlay'), null);
 });
 
 test('the volume shows while it moves, is saved when released, and a double click puts the default back', async () => {
-  await openDrawer('s-boom');
-  const volume = drawerPart('.sb-volume');
+  await openDetail('s-boom');
+  const volume = detailPart('.sb-volume');
   assert.equal(volume.getAttribute('type'), 'range');
   assert.equal(volume.getAttribute('min'), String(VOLUME_MIN));
   assert.equal(volume.getAttribute('max'), String(VOLUME_MAX));
   assert.equal(volume.getAttribute('step'), '5');
   assert.equal(volume.getAttribute('aria-label'), 'Volume de Vine boom');
-  assert.match(drawerPart('.sb-volume-value').textContent, /^80\s%$/u);
+  assert.match(detailPart('.sb-volume-value').textContent, /^80\s%$/u);
   volume.value = '125';
   volume.dispatch('input');
-  assert.match(drawerPart('.sb-volume-value').textContent, /^125\s%$/u);
+  assert.match(detailPart('.sb-volume-value').textContent, /^125\s%$/u);
   assert.equal(writes().length, 0, 'moving the slider writes nothing');
   volume.dispatch('change');
   await settle();
   assert.equal(writes()[0].body.volume, 125);
 
-  const again = drawerPart('.sb-volume');
+  const again = detailPart('.sb-volume');
   again.dispatch('dblclick');
   await settle();
   assert.equal(writes().at(-1).body.volume, 100);
-  assert.match(drawerPart('.sb-volume-value').textContent, /^100\s%$/u);
+  assert.match(detailPart('.sb-volume-value').textContent, /^100\s%$/u);
 });
 
 test('a setting changed from the keyboard keeps the focus through the repaint', async () => {
@@ -148,14 +162,14 @@ test('a setting changed from the keyboard keeps the focus through the repaint', 
     }
     return body;
   };
-  await openDrawer('s-bruh');
-  const button = (label) => () => drawerPart('.sb-move').querySelectorAll('.btn').find((node) => node.textContent.includes(label));
-  const control = (selector) => () => drawerPart(selector);
+  await openDetail('s-bruh');
+  const button = (label) => () => detailPart('.sb-move').querySelectorAll('.btn').find((node) => node.textContent.includes(label));
+  const control = (selector) => () => detailPart(selector);
   const steps = [
     ['Descendre', button('Descendre'), (node) => node.dispatch('click')],
     ['Monter', button('Monter'), (node) => node.dispatch('click')],
     ['volume', control('.sb-volume'), (node) => { node.value = '60'; node.dispatch('change'); }],
-    ['favori', control('.sb-favorite'), (node) => node.dispatch('click')],
+    ['favori', control('.hp-fav'), (node) => node.dispatch('click')],
     ['catégorie', control('.sb-category'), (node) => { node.value = 'c-b'; node.dispatch('change'); }],
   ];
   for (const [name, find, change] of steps) {
@@ -167,31 +181,31 @@ test('a setting changed from the keyboard keeps the focus through the repaint', 
     await settleMany();
     assert.ok(writes().length > before, `${name} saved something`);
     const repainted = find();
-    assert.notEqual(repainted, node, `${name}: the drawer was repainted`);
+    assert.notEqual(repainted, node, `${name}: the window was rebuilt`);
     assert.equal(document.activeElement, repainted, `${name} keeps the focus`);
   }
 });
 
-test('a read-only drawer shows the settings without letting them change', async () => {
-  await openDrawer('s-boom', { guestMode: true });
-  const volume = drawerPart('.sb-volume');
+test('a read-only window shows the settings without letting them change', async () => {
+  await openDetail('s-boom', { guestMode: true });
+  const volume = detailPart('.sb-volume');
   assert.equal(volume.disabled, true);
   assert.equal(volume.title, '', 'no reset hint on a slider that cannot move');
   volume.dispatch('dblclick');
   await settle();
   assert.equal(writes().length, 0);
-  assert.equal(drawerPart('.sb-category').disabled, true);
-  assert.equal(drawerPart('.sb-favorite'), null);
-  assert.equal(drawerPart('.sb-move'), null);
-  assert.equal(drawerPart('.sb-shortcut').disabled, true);
-  assert.equal(drawerPart('.sb-shortcut').getAttribute('title'), null);
-  assert.equal(drawerPart('.sb-shortcut-clear'), null);
-  assert.match(drawerPart('.hint').textContent, /lecture seule/);
+  assert.equal(detailPart('.sb-category').disabled, true);
+  assert.equal(detailPart('.hp-fav'), null);
+  assert.equal(detailPart('.sb-move'), null);
+  assert.equal(detailPart('.sb-shortcut').disabled, true);
+  assert.equal(detailPart('.sb-shortcut').getAttribute('title'), null);
+  assert.equal(detailPart('.sb-shortcut-clear'), null);
+  assert.match(detailPart('.hint').textContent, /lecture seule/);
 });
 
 test('the category list offers every category and moves the sound', async () => {
-  await openDrawer('s-boom');
-  const select = drawerPart('.sb-category');
+  await openDetail('s-boom');
+  const select = detailPart('.sb-category');
   assert.equal(select.getAttribute('aria-label'), 'Catégorie');
   const options = select.querySelectorAll('option');
   assert.deepEqual(
@@ -208,13 +222,13 @@ test('the category list offers every category and moves the sound', async () => 
   await settleMany();
   assert.deepEqual(writes()[0].body, { categoryId: null, volume: 80, accelerator: 'Ctrl+1' });
   assert.equal(section('').querySelectorAll('.sb-pad').at(-1).dataset.itemId, 's-boom');
-  assert.equal(drawerPart('.sb-category').value, '');
-  assert.ok(drawerPart('.sb-category').querySelectorAll('option')[0].selected);
+  assert.equal(detailPart('.sb-category').value, '');
+  assert.ok(detailPart('.sb-category').querySelectorAll('option')[0].selected);
 });
 
 test('the place buttons move the sound one step', async () => {
-  await openDrawer('s-boom');
-  const [up, down] = drawerPart('.sb-move').querySelectorAll('button');
+  await openDetail('s-boom');
+  const [up, down] = detailPart('.sb-move').querySelectorAll('button');
   assert.equal(up.textContent, 'Monter');
   assert.equal(down.textContent, 'Descendre');
   assert.equal(up.disabled, true, 'the first sound cannot go up');
@@ -222,27 +236,27 @@ test('the place buttons move the sound one step', async () => {
   down.click();
   await settleMany();
   assert.deepEqual(writes().at(-1).body.entries, ['s-bruh', 's-boom', 's-door', 's-loose']);
-  const [upAgain] = drawerPart('.sb-move').querySelectorAll('button');
+  const [upAgain] = detailPart('.sb-move').querySelectorAll('button');
   upAgain.click();
   await settleMany();
   assert.deepEqual(writes().at(-1).body.entries, ['s-boom', 's-bruh', 's-door', 's-loose']);
 
-  pad('s-loose').querySelector('.sb-pad-more').click();
-  await settle();
-  const [, last] = drawerPart('.sb-move').querySelectorAll('button');
+  await switchTo('s-loose');
+  const [, last] = detailPart('.sb-move').querySelectorAll('button');
   assert.equal(last.disabled, true, 'the last sound cannot go down');
 });
 
 test('the favorite button toggles the board favorite', async () => {
-  await openDrawer('s-boom');
-  const favorite = drawerPart('.sb-favorite');
-  assert.equal(favorite.textContent, 'Favori');
+  await openDetail('s-boom');
+  const favorite = detailPart('.hp-fav');
+  assert.equal(favorite.textContent, 'Retirer des favoris');
   assert.equal(favorite.getAttribute('aria-pressed'), 'true');
+  assert.ok(detailPart('.hp-page-tools').contains(favorite), 'the star lives in the top bar');
   assert.ok(favorite.classList.contains('is-on'));
   favorite.click();
   await settle();
   assert.deepEqual(writes().at(-1), { method: 'PUT', path: '/overlay/media-board/items/s-boom/favorite', body: { favorite: false } });
-  const off = drawerPart('.sb-favorite');
+  const off = detailPart('.hp-fav');
   assert.equal(off.textContent, 'Ajouter aux favoris');
   assert.equal(off.getAttribute('aria-pressed'), 'false');
   assert.ok(!off.classList.contains('is-on'));
@@ -250,97 +264,96 @@ test('the favorite button toggles the board favorite', async () => {
 });
 
 test('a refused reset keeps the sound in its category, an accepted one says so', async () => {
-  await openDrawer('s-boom');
+  await openDetail('s-boom');
   shell.routes.set('PUT /overlay/soundboard/entries/s-boom', httpError(500, 'internal'));
-  const reset = drawerPart('.sb-reset');
+  const reset = detailPart('.sb-reset');
   assert.equal(reset.textContent, 'Remettre dans « Sans catégorie »');
   reset.click();
   await settleMany();
-  assert.ok(viewRoot.querySelector('.sb-drawer'), 'the drawer stays');
+  assert.ok(harness.detailWindow(), 'the window stays');
   assert.ok(section('c-m').querySelector('.sb-pad[data-item-id="s-boom"]'), 'the sound is back in its category');
   assert.equal(toastMessages().length, 1);
   shell.routes.clear();
-  drawerPart('.sb-reset').click();
+  detailPart('.sb-reset').click();
   await settleMany();
-  assert.ok(viewRoot.querySelector('.sb-drawer'), 'the drawer stays on the sound');
+  assert.ok(harness.detailWindow(), 'the window stays on the sound');
   assert.equal(section('').querySelectorAll('.sb-pad').at(-1).dataset.itemId, 's-boom');
-  assert.equal(drawerPart('.sb-reset'), null, 'a sound with no category has nothing to put back');
+  assert.equal(detailPart('.sb-reset'), null, 'a sound with no category has nothing to put back');
   assert.ok(toastMessages().includes('« Vine boom » remis dans « Sans catégorie ».'));
 });
 
 test('a sound has no way out of the soundboard', async () => {
-  await openDrawer('s-boom');
-  assert.equal(drawerPart('.sb-remove'), null);
+  await openDetail('s-boom');
+  assert.equal(detailPart('.sb-remove'), null);
   assert.equal(viewRoot.querySelector('.sb-add'), null);
   pad('s-boom').dispatch('contextmenu', { clientX: 5, clientY: 5 });
   assert.ok(!labels().some((label) => /Retirer de la soundboard|Ajouter à ma soundboard/.test(label)), labels().join(' | '));
 });
 
-test('Escape closes the drawer, but not over a menu, a dialog or another tab', async () => {
-  await openDrawer('s-boom');
+test('Escape closes the window, but not over a menu, a dialog or another tab', async () => {
+  await openDetail('s-boom');
   pad('s-bruh').dispatch('contextmenu', { clientX: 5, clientY: 5 });
   key('Escape', 27);
-  assert.ok(viewRoot.querySelector('.sb-drawer'), 'a menu is open');
+  assert.ok(harness.detailWindow(), 'a menu is open');
   closeContextMenu();
 
   const blocker = document.createElement('div');
   dialogRoot().append(blocker);
   key('Escape', 27);
-  assert.ok(viewRoot.querySelector('.sb-drawer'), 'a dialog is open');
+  assert.ok(harness.detailWindow(), 'a dialog is open');
   dialogRoot().replaceChildren();
 
   state.tab = 'board';
   key('Escape', 27);
-  assert.ok(viewRoot.querySelector('.sb-drawer'), 'the tab is not shown');
+  assert.ok(harness.detailWindow(), 'the tab is not shown');
   state.tab = 'soundboard';
   key('Enter', 13);
-  assert.ok(viewRoot.querySelector('.sb-drawer'), 'another key does nothing');
+  assert.ok(harness.detailWindow(), 'another key does nothing');
   key('Escape', 27);
-  await settle();
-  assert.equal(viewRoot.querySelector('.sb-drawer'), null);
+  assert.equal(await harness.closed(), true);
+  assert.equal(harness.detailWindow(), null);
 });
 
 // --- Shortcut field and capture ------------------------------------------------------
 
 test('the shortcut field defines, changes, clears and explains a lost shortcut', async () => {
-  await openDrawer('s-bruh');
-  const empty = drawerPart('.sb-shortcut');
+  await openDetail('s-bruh');
+  const empty = detailPart('.sb-shortcut');
   assert.ok(empty.classList.contains('is-empty'));
   assert.equal(empty.textContent, 'Définir');
   assert.deepEqual(iconsIn(empty), [iconPath('plus')]);
-  assert.equal(drawerPart('.sb-shortcut-clear'), null);
+  assert.equal(detailPart('.sb-shortcut-clear'), null);
 
-  pad('s-boom').querySelector('.sb-pad-more').click();
-  await settle();
-  const set = drawerPart('.sb-shortcut');
+  await switchTo('s-boom');
+  const set = detailPart('.sb-shortcut');
   assert.ok(!set.classList.contains('is-empty'));
   assert.equal(set.querySelector('kbd').textContent, 'Ctrl + 1');
   assert.equal(set.getAttribute('title'), 'Changer le raccourci');
   assert.deepEqual(iconsIn(set), [iconPath('edit')]);
-  assert.equal(drawerPart('.sb-lost-reason'), null);
+  assert.equal(detailPart('.sb-lost-reason'), null);
 
   emit('overlay://shortcut-conflicts', [LOST_SOUND]);
   await settle();
-  const lost = drawerPart('.sb-shortcut');
+  const lost = detailPart('.sb-shortcut');
   assert.ok(lost.classList.contains('is-lost'));
   assert.equal(lost.getAttribute('title'), lostReason(LOST_SOUND));
   assert.deepEqual(iconsIn(lost), [iconPath('warning'), iconPath('edit')]);
-  assert.equal(drawerPart('.sb-lost-reason').textContent, lostReason(LOST_SOUND));
+  assert.equal(detailPart('.sb-lost-reason').textContent, lostReason(LOST_SOUND));
 
-  const clear = drawerPart('.sb-shortcut-clear');
+  const clear = detailPart('.sb-shortcut-clear');
   assert.equal(clear.getAttribute('aria-label'), 'Retirer le raccourci');
   clear.click();
   await settleMany();
   assert.equal(shell.commands.filter((entry) => entry.name === 'soundboard_check_accelerator').length, 0, 'clearing needs no check');
   assert.deepEqual(writes().at(-1).body, { categoryId: 'c-m', volume: 80, accelerator: null });
-  assert.ok(drawerPart('.sb-shortcut').classList.contains('is-empty'));
+  assert.ok(detailPart('.sb-shortcut').classList.contains('is-empty'));
 });
 
 test('the capture waits for a real key and stops when the tab is left', async () => {
-  await openDrawer('s-bruh');
-  drawerPart('.sb-shortcut').click();
+  await openDetail('s-bruh');
+  detailPart('.sb-shortcut').click();
   await settle();
-  const recording = drawerPart('.sb-shortcut');
+  const recording = detailPart('.sb-shortcut');
   assert.ok(recording.classList.contains('is-capturing'));
   assert.equal(recording.getAttribute('title'), 'Annuler');
   assert.match(recording.textContent, /^Appuie sur une touche…/);
@@ -348,20 +361,20 @@ test('the capture waits for a real key and stops when the tab is left', async ()
 
   // A lone modifier keeps recording.
   assert.equal(key('Control', 17, { ctrlKey: true }), false, 'the key does not reach the page');
-  assert.ok(drawerPart('.sb-shortcut.is-capturing'));
+  assert.ok(detailPart('.sb-shortcut.is-capturing'));
   // A key Windows cannot register is refused, recording goes on.
   key('Dead', 0, { ctrlKey: true });
   assert.ok(toastMessages().includes(UNSUPPORTED_KEY_MESSAGE));
-  assert.ok(drawerPart('.sb-shortcut.is-capturing'));
+  assert.ok(detailPart('.sb-shortcut.is-capturing'));
   assert.equal(writes().length, 0);
 
   // A click on the recording field cancels.
-  drawerPart('.sb-shortcut').click();
+  detailPart('.sb-shortcut').click();
   await settle();
-  assert.equal(drawerPart('.sb-shortcut.is-capturing'), null);
+  assert.equal(detailPart('.sb-shortcut.is-capturing'), null);
 
   // Leaving the tab drops the capture: the key goes on to the page.
-  drawerPart('.sb-shortcut').click();
+  detailPart('.sb-shortcut').click();
   await settle();
   state.tab = 'board';
   assert.equal(key('2', 50, { ctrlKey: true }), true, 'the key reaches the page');
@@ -374,20 +387,20 @@ test('the capture waits for a real key and stops when the tab is left', async ()
 
 test('a key pressed alone is recorded, and a typing key says it is captured everywhere', async () => {
   shell.answers.set('soundboard_check_accelerator', { ok: true });
-  await openDrawer('s-bruh');
+  await openDetail('s-bruh');
 
   // A key that types nothing is saved without a word.
-  drawerPart('.sb-shortcut').click();
+  detailPart('.sb-shortcut').click();
   await settle();
   assert.equal(key('F13', 124), false, 'the key does not reach the page');
   await settleMany();
   assert.equal(writes().at(-1).body.accelerator, 'F13');
-  assert.equal(drawerPart('.sb-shortcut').querySelector('kbd').textContent, 'F13');
+  assert.equal(detailPart('.sb-shortcut').querySelector('kbd').textContent, 'F13');
   assert.deepEqual(harness.toasts(), []);
   assert.equal(shell.commands.filter((entry) => entry.name === 'soundboard_check_accelerator').at(-1).payload.accelerator, 'F13');
 
   // A letter alone is saved too, with a warning that is not an error.
-  drawerPart('.sb-shortcut').click();
+  detailPart('.sb-shortcut').click();
   await settle();
   key('x', 88);
   await settleMany();
@@ -397,16 +410,16 @@ test('a key pressed alone is recorded, and a typing key says it is captured ever
 
 test('Escape pressed alone cancels the capture, with a modifier it is recorded', async () => {
   shell.answers.set('soundboard_check_accelerator', { ok: true });
-  await openDrawer('s-bruh');
-  drawerPart('.sb-shortcut').click();
+  await openDetail('s-bruh');
+  detailPart('.sb-shortcut').click();
   await settle();
   key('Escape', 27);
   await settleMany();
-  assert.equal(drawerPart('.sb-shortcut.is-capturing'), null);
+  assert.equal(detailPart('.sb-shortcut.is-capturing'), null);
   assert.equal(writes().length, 0);
   assert.deepEqual(harness.toasts(), []);
 
-  drawerPart('.sb-shortcut').click();
+  detailPart('.sb-shortcut').click();
   await settle();
   key('Escape', 27, { shiftKey: true });
   await settleMany();
@@ -424,19 +437,19 @@ test('the character typed for a shortcut is remembered on this computer', async 
   try {
     shell.answers.set('soundboard_check_accelerator', { ok: true });
     shell.routes.set('PUT /overlay/soundboard/entries/s-bruh', (body) => ({ ok: true, status: 200, body: { entry: { ...soundboardBody().entries[1], ...body } } }));
-    await openDrawer('s-bruh');
-    drawerPart('.sb-shortcut').click();
+    await openDetail('s-bruh');
+    detailPart('.sb-shortcut').click();
     await settle();
     key('ä', 65, { ctrlKey: true });
     await settleMany();
     assert.equal(writes().at(-1).body.accelerator, 'CommandOrControl+A');
-    assert.equal(drawerPart('.sb-shortcut').querySelector('kbd').textContent, 'Ctrl + ä');
+    assert.equal(detailPart('.sb-shortcut').querySelector('kbd').textContent, 'Ctrl + ä');
     // The same key typed as its plain letter forgets the remembered one.
-    drawerPart('.sb-shortcut').click();
+    detailPart('.sb-shortcut').click();
     await settle();
     key('a', 65, { ctrlKey: true });
     await settleMany();
-    assert.equal(drawerPart('.sb-shortcut').querySelector('kbd').textContent, 'Ctrl + A');
+    assert.equal(detailPart('.sb-shortcut').querySelector('kbd').textContent, 'Ctrl + A');
   } finally {
     globalThis.localStorage = realStorage;
   }
@@ -468,7 +481,7 @@ test('the lost shortcuts dialog names each shortcut, says why and opens its soun
   edit.click();
   await settle();
   assert.equal(dialogRoot().children.length, 0, 'the dialog closes');
-  assert.equal(drawerPart('h2').textContent, 'Vine boom');
+  assert.equal(detailPart('.hp-page-title').textContent, 'Vine boom');
 
   emit('overlay://shortcut-conflicts', [LOST_SOUND]);
   await settle();
@@ -632,7 +645,7 @@ test('the menu of a sound plays, opens, favorites and puts it back in the defaul
   menu('s-bruh');
   choose('Réglages du son');
   await settle();
-  assert.equal(drawerPart('h2').textContent, 'Bruh');
+  assert.equal(detailPart('.hp-page-title').textContent, 'Bruh');
 
   menu('s-door');
   choose('Remettre dans « Sans catégorie »');
@@ -664,23 +677,23 @@ test('every edit the server or the engine refuses is said as an error', async ()
   const menu = (id) => section(id).querySelector('.sb-section-more').dispatch('click', { clientX: 5, clientY: 5 });
   const refused = httpError(503, 'unavailable');
   const cases = [
-    ['drawer place', 'PUT /overlay/soundboard/order', async () => {
-      await openDrawer('s-boom');
-      drawerPart('.sb-move').querySelectorAll('.btn').find((node) => node.textContent.includes('Descendre')).click();
+    ['window place', 'PUT /overlay/soundboard/order', async () => {
+      await openDetail('s-boom');
+      detailPart('.sb-move').querySelectorAll('.btn').find((node) => node.textContent.includes('Descendre')).click();
     }],
-    ['drawer volume', 'PUT /overlay/soundboard/entries/s-boom', async () => {
-      await openDrawer('s-boom');
-      drawerPart('.sb-volume').value = '60';
-      drawerPart('.sb-volume').dispatch('change');
+    ['window volume', 'PUT /overlay/soundboard/entries/s-boom', async () => {
+      await openDetail('s-boom');
+      detailPart('.sb-volume').value = '60';
+      detailPart('.sb-volume').dispatch('change');
     }],
-    ['drawer category', 'PUT /overlay/soundboard/entries/s-boom', async () => {
-      await openDrawer('s-boom');
-      drawerPart('.sb-category').value = 'c-b';
-      drawerPart('.sb-category').dispatch('change');
+    ['window category', 'PUT /overlay/soundboard/entries/s-boom', async () => {
+      await openDetail('s-boom');
+      detailPart('.sb-category').value = 'c-b';
+      detailPart('.sb-category').dispatch('change');
     }],
-    ['drawer favorite', 'PUT /overlay/media-board/items/s-boom/favorite', async () => {
-      await openDrawer('s-boom');
-      drawerPart('.sb-favorite').click();
+    ['window favorite', 'PUT /overlay/media-board/items/s-boom/favorite', async () => {
+      await openDetail('s-boom');
+      detailPart('.hp-fav').click();
     }],
     ['sound menu favorite', 'PUT /overlay/media-board/items/s-boom/favorite', async () => {
       await open();
@@ -705,7 +718,7 @@ test('every edit the server or the engine refuses is said as an error', async ()
     }],
   ];
   for (const [name, route, act] of cases) {
-    harness.reset();
+    await harness.reset();
     closeContextMenu();
     if (route.startsWith('soundboard_')) {
       shell.answers.set(route, 'no_engine');
@@ -722,8 +735,8 @@ test('every edit the server or the engine refuses is said as an error', async ()
 
 test('a capture refusal is said as an error, a success says nothing', async () => {
   shell.answers.set('soundboard_check_accelerator', { ok: true });
-  await openDrawer('s-bruh');
-  drawerPart('.sb-shortcut').click();
+  await openDetail('s-bruh');
+  detailPart('.sb-shortcut').click();
   await settle();
   key('!', 223);
   assert.deepEqual(harness.toasts(), [{ message: UNSUPPORTED_KEY_MESSAGE, error: true }]);
@@ -731,8 +744,8 @@ test('a capture refusal is said as an error, a success says nothing', async () =
   await settleMany();
   assert.equal(writes().at(-1).body.accelerator, 'CommandOrControl+5');
   assert.equal(harness.toasts().length, 1, 'a saved shortcut adds no toast');
-  // A sound played from the drawer says nothing either.
-  drawerPart('.sb-drawer-play').click();
+  // A sound played from the window says nothing either.
+  detailPart('.hp-page-send').click();
   await settleMany();
   assert.equal(harness.toasts().length, 1);
 });
@@ -740,9 +753,9 @@ test('a capture refusal is said as an error, a success says nothing', async () =
 test('a write that lands after a guild switch says nothing', async () => {
   let release;
   shell.routes.set('PUT /overlay/soundboard/entries/s-boom', () => new Promise((resolve) => (release = resolve)));
-  await openDrawer('s-boom');
-  drawerPart('.sb-volume').value = '60';
-  drawerPart('.sb-volume').dispatch('change');
+  await openDetail('s-boom');
+  detailPart('.sb-volume').value = '60';
+  detailPart('.sb-volume').dispatch('change');
   await settle();
   state.activeGuildId = '222';
   state.guilds.push({ membership: { guildId: '222', guildName: 'Autre', role: 'member', guestMode: false, muted: false }, connection: { status: 'connected', sessionMode: 'normal' } });
@@ -754,8 +767,8 @@ test('a write that lands after a guild switch says nothing', async () => {
 });
 
 test('leaving the guild page drops the capture as leaving the tab does', async () => {
-  await openDrawer('s-bruh');
-  drawerPart('.sb-shortcut').click();
+  await openDetail('s-bruh');
+  detailPart('.sb-shortcut').click();
   await settle();
   state.page = 'settings';
   assert.equal(key('2', 50, { ctrlKey: true }), true, 'the key reaches the page');
@@ -770,8 +783,8 @@ test('the capture hears the keys before the page does', async () => {
   const pageListener = (event) => heard.push(event.key);
   window.addEventListener('keydown', pageListener);
   try {
-    await openDrawer('s-bruh');
-    drawerPart('.sb-shortcut').click();
+    await openDetail('s-bruh');
+    detailPart('.sb-shortcut').click();
     await settle();
     key('Escape', 27);
     assert.deepEqual(heard, [], 'Escape cancels the capture without reaching the page');
@@ -791,13 +804,13 @@ test('only the shortcut being recorded shows the recording', async () => {
     body.entries[2].categoryId = 's-bruh';
     return body;
   };
-  await openDrawer('s-bruh');
-  drawerPart('.sb-shortcut').click();
+  await openDetail('s-bruh');
+  detailPart('.sb-shortcut').click();
   await settle();
-  assert.ok(drawerPart('.sb-shortcut.is-capturing'));
+  assert.ok(detailPart('.sb-shortcut.is-capturing'));
   assert.equal(section('s-bruh').querySelector('.sb-shortcut'), null, 'the category of the same id is not recording');
   key('Escape', 27);
-  drawerPart('.sb-drawer-close').click();
+  detailPart('.hp-back').click();
   await settle();
 
   section('c-m').querySelector('.sb-section-more').dispatch('click', { clientX: 5, clientY: 5 });
@@ -807,9 +820,9 @@ test('only the shortcut being recorded shows the recording', async () => {
   assert.equal(section('s-bruh').querySelector('.sb-shortcut'), null, 'another category is not recording');
 });
 
-test('a read-only drawer cannot define a shortcut either', async () => {
-  await openDrawer('s-bruh', { guestMode: true });
-  const empty = drawerPart('.sb-shortcut');
+test('a read-only window cannot define a shortcut either', async () => {
+  await openDetail('s-bruh', { guestMode: true });
+  const empty = detailPart('.sb-shortcut');
   assert.ok(empty.classList.contains('is-empty'));
   assert.equal(empty.disabled, true);
 });
@@ -824,8 +837,8 @@ test('a refused shortcut does not remember the character typed', async () => {
   };
   try {
     shell.answers.set('soundboard_check_accelerator', { ok: false, conflict: { source: 'board', label: 'Ouvrir la board' } });
-    await openDrawer('s-bruh');
-    drawerPart('.sb-shortcut').click();
+    await openDetail('s-bruh');
+    detailPart('.sb-shortcut').click();
     await settle();
     key('ä', 65, { ctrlKey: true });
     await settleMany();
@@ -852,23 +865,23 @@ test('the search field gets its caret back after a repaint', async () => {
   assert.equal(repainted.selectionStart, 2);
   assert.equal(repainted.selectionEnd, 2);
 
-  // A setting of the drawer has no caret to put back.
-  await openDrawer('s-boom');
-  const volume = drawerPart('.sb-volume');
+  // A setting of the window has no caret to put back.
+  await openDetail('s-boom');
+  const volume = detailPart('.sb-volume');
   volume.focus();
   volume.value = '60';
   volume.dispatch('change');
   await settleMany();
-  assert.equal(drawerPart('.sb-volume').selectionStart, undefined);
+  assert.equal(detailPart('.sb-volume').selectionStart, undefined);
 });
 
 test('a focused button that leaves with its category breaks nothing', async () => {
-  await openDrawer('s-boom');
-  drawerPart('.sb-reset').focus();
-  drawerPart('.sb-reset').click();
+  await openDetail('s-boom');
+  detailPart('.sb-reset').focus();
+  detailPart('.sb-reset').click();
   await settleMany();
-  assert.equal(drawerPart('.sb-reset'), null, 'the button left with the category');
-  assert.ok(viewRoot.querySelector('.sb-drawer'), 'the drawer stays on the sound');
+  assert.equal(detailPart('.sb-reset'), null, 'the button left with the category');
+  assert.ok(harness.detailWindow(), 'the window stays on the sound');
   assert.ok(harness.toastMessages().includes('« Vine boom » remis dans « Sans catégorie ».'));
 });
 
@@ -904,16 +917,21 @@ test('a board change re-reads the soundboard of the open tab', async () => {
   assert.equal(reads(), before + 1);
 });
 
-test('the drawer names its rows and says only what it knows of the sound', async () => {
+test('the window names its rows and says only what it knows of the sound', async () => {
   shell.body = () => {
     const body = soundboardBody();
     body.entries[1].item.durationSec = null;
     return body;
   };
-  await openDrawer('s-bruh');
+  await openDetail('s-bruh');
   assert.deepEqual(
-    viewRoot.querySelectorAll('.sb-drawer-label').map((node) => node.textContent),
-    ['Volume', 'Raccourci', 'Catégorie', 'Place'],
+    detailPart('.hp-page-facts').querySelectorAll('dt').map((node) => node.textContent),
+    ['Volume', 'Raccourci', 'Catégorie'],
   );
-  assert.equal(drawerPart('.meta').textContent, 'Audio');
+  assert.equal(detailPart('.hp-page-kicker').textContent, 'Audio');
+  assert.deepEqual(
+    detailPart('.hp-page-secondary').querySelectorAll('button').map((node) => node.textContent),
+    ['Monter', 'Descendre', 'Remettre dans « Sans catégorie »'],
+    'the place buttons and the reset to the default section are the secondary actions',
+  );
 });

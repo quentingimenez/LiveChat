@@ -340,10 +340,6 @@
   cursor: grab;
 }
 
-.sb-pad.is-open {
-  border-color: var(--text-soft);
-}
-
 /* The whole pad plays the sound: a button the size of the tile. The corners
    on the right keep room for the shortcut and the settings button. */
 .sb-pad-play {
@@ -382,8 +378,7 @@
   height: 20px;
 }
 
-.sb-pad-art img,
-.sb-drawer-art img {
+.sb-pad-art img {
   width: 100%;
   height: 100%;
   object-fit: cover;
@@ -618,122 +613,13 @@
   margin-top: var(--space-4);
 }
 
-/* --- drawer: one sound's settings --------------------------------------- */
-.sb-drawer {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-4);
-  padding: var(--space-4);
-  border: 1px solid var(--line);
-  border-radius: var(--radius-m);
-  background: var(--slate-800);
-  box-shadow: var(--shadow-detail);
-}
-
-/* Wide window: the drawer is a column next to the sounds and follows the
-   scroll. Narrow window: it floats over them on the right. */
-@media (min-width: 980px) {
-  .soundboard.has-drawer {
-    grid-template-columns: minmax(0, 1fr) 320px;
-  }
-
-  .sb-drawer {
-    position: sticky;
-    top: 180px;
-    grid-column: 2;
-    max-height: calc(100dvh - 200px);
-    overflow-y: auto;
-    box-shadow: none;
-  }
-}
-
-@media (max-width: 979.98px) {
-  .sb-drawer {
-    position: fixed;
-    top: 104px;
-    right: 16px;
-    z-index: 20;
-    width: min(340px, calc(100vw - var(--rail) - 32px));
-    /* Clear of the header's tabs and of the guild's playback bar below. */
-    max-height: calc(100dvh - 104px - 84px);
-    overflow-y: auto;
-  }
-}
-
-.sb-drawer-head {
-  display: flex;
-  align-items: flex-start;
-  gap: var(--space-3);
-}
-
-.sb-drawer-art {
-  display: grid;
-  flex: none;
-  place-items: center;
-  width: 56px;
-  height: 56px;
-  border-radius: var(--radius-s);
-  background: var(--slate-600);
-  color: var(--text-soft);
-  overflow: hidden;
-}
-
-.sb-drawer-art svg {
-  width: 24px;
-  height: 24px;
-}
-
-.sb-drawer-title {
-  flex: 1;
-  min-width: 0;
-}
-
-.sb-drawer-title h2 {
-  margin: 2px 0 2px;
-  color: var(--text);
-  font-size: var(--text-lg);
-  font-weight: 600;
-  line-height: var(--leading-tight);
-  overflow-wrap: anywhere;
-}
-
-.sb-drawer-title .meta {
-  margin: 0;
-}
-
-.sb-drawer-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--space-2);
-}
-
-.btn.sb-favorite svg {
-  width: 15px;
-  height: 15px;
-}
-
-/* editor.css styles every `.btn.is-on` in blue: the favourite keeps the
-   board's amber star, as on the board's own favourite toggle. */
-.btn.sb-favorite.is-on,
-.btn.sb-favorite.is-on:hover {
-  border-color: transparent;
-  color: var(--amber-text);
-}
-
-.btn.sb-favorite.is-on svg {
-  fill: currentColor;
-}
-
-.sb-drawer-row {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.sb-drawer-label {
-  color: var(--text-soft);
-  font-size: var(--text-sm);
-  font-weight: 600;
+/* --- detail window: one sound's settings ---------------------------------- */
+/* The window is the board's (media-detail.css): its information column only
+   adds the settings' own controls inside the board's fact rows. */
+/* The settings' controls are taller than a text line: their label is centered
+   on them, not left at the top of the row. */
+.sb-facts dt {
+  align-self: center;
 }
 
 .sb-volume-row {
@@ -761,7 +647,7 @@
   gap: var(--space-1);
 }
 
-.sb-drawer .sb-shortcut.is-empty {
+.hp-page-facts .sb-shortcut.is-empty {
   min-height: 30px;
   padding-inline: 10px;
 }
@@ -777,20 +663,21 @@
   font-size: var(--text-xs);
 }
 
-.sb-drawer .sb-category {
+.hp-page-facts .sb-category {
   width: 100%;
 }
 
+/* The place buttons are two cells of the secondary actions' grid; the reset to
+   the default section takes its whole row. */
 .sb-move {
-  display: flex;
-  gap: var(--space-1);
+  display: contents;
 }
 
-.btn.sb-reset {
-  align-self: flex-start;
+.hp-page-secondary .btn.sb-reset {
+  grid-column: 1 / -1;
 }
 
-.sb-drawer .hint {
+.hp-page-actionzone .hint {
   margin: 0;
   color: var(--text-faint);
   font-size: var(--text-sm);

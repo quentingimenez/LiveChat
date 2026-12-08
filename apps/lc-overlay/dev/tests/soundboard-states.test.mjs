@@ -25,8 +25,8 @@ import { after, beforeEach, test } from 'node:test';
 import { createSoundboardHarness, httpError, soundboardBody } from './helpers/soundboard-harness.mjs';
 
 const harness = await createSoundboardHarness();
-after(() => harness.dom.restore());
-const { shell, emit, state, view, viewRoot, open, mount, setGuild, settle, settleMany, dialogRoot, pads, pad, section, drawerPart, toastMessages, menuItems } = harness;
+after(() => harness.done());
+const { shell, emit, state, view, viewRoot, open, mount, setGuild, settle, settleMany, dialogRoot, pads, pad, section, detailPart, toastMessages, menuItems } = harness;
 const { closeContextMenu } = await import('../../web/app/core/contextmenu.js');
 const { icon } = await import('../../web/app/core/dom.js');
 // The engine settings name the mix modes: the tab says it in the same words.
@@ -36,8 +36,8 @@ const modeLabel = (value) => MODE_OPTIONS.find((option) => option.value === valu
 // shared icons (star, edit, settings…) the soundboard draws too.
 await import('../../web/app/views/board.js');
 
-beforeEach(() => {
-  harness.reset();
+beforeEach(async () => {
+  await harness.reset();
   closeContextMenu();
 });
 
@@ -57,7 +57,8 @@ function nodesOf(root) {
   return found;
 }
 
-const roots = () => [viewRoot, dialogRoot(), document.body.querySelector('.ctx-menu')].filter(Boolean);
+// The sound's window lives in the body, next to the dialogs and menus.
+const roots = () => [viewRoot, harness.detailWindow(), dialogRoot(), document.body.querySelector('.ctx-menu')].filter(Boolean);
 const allNodes = () => roots().flatMap(nodesOf);
 const attr = (node, name) => {
   const value = node.getAttribute(name);
@@ -127,19 +128,19 @@ async function walkStates(visit) {
   emit('overlay://soundboard-playback', { playing: [{ itemId: 's-boom', positionMs: 1500, durationMs: 3000, paused: true }], mode: 'overlap' });
   await visit('board, paused');
 
-  pad('s-boom').querySelector('.sb-pad-more').click();
+  await harness.openDetail('s-boom');
+  await visit('sound window of a lost favorite');
+  detailPart('.sb-shortcut').click();
   await settle();
-  await visit('drawer of a lost favorite');
-  drawerPart('.sb-shortcut').click();
-  await settle();
-  await visit('drawer, recording a shortcut');
+  await visit('sound window, recording a shortcut');
   key('Escape', 27);
   await settle();
-  pad('s-bruh').querySelector('.sb-pad-more').click();
-  await settle();
-  await visit('drawer of a sound without shortcut');
-  drawerPart('.sb-drawer-close').click();
-  await settle();
+  detailPart('.hp-back').click();
+  await harness.closed();
+  await harness.openDetail('s-bruh');
+  await visit('sound window of a sound without shortcut');
+  detailPart('.hp-back').click();
+  await harness.closed();
 
   viewRoot.querySelector('.sb-lost').click();
   await settle();
@@ -611,11 +612,12 @@ test('pads show the name, duration, volume, favorite, shortcut and picture of a 
   assert.equal(lostKey.firstElementChild.firstElementChild.getAttribute('d'), iconPath('warning'));
   assert.match(pad('s-boom').querySelector('.sb-pad-play').getAttribute('title'), /^Vine boom : ./);
 
-  pad('s-boom').querySelector('.sb-pad-more').click();
-  await settle();
-  assert.ok(pad('s-boom').classList.contains('is-open'));
-  assert.ok(!pad('s-bruh').classList.contains('is-open'));
-  assert.ok(viewRoot.querySelector('.soundboard').classList.contains('has-drawer'));
+  // The settings button opens the sound's window; the tab itself stays as it was.
+  const tab = viewRoot.querySelector('.soundboard');
+  await harness.openDetail('s-boom');
+  assert.equal(detailPart('.hp-page-title').textContent, 'Vine boom');
+  assert.equal(viewRoot.querySelector('.soundboard'), tab, 'the tab is not repainted');
+  assert.equal(tab.className, 'soundboard');
 });
 
 test('a sound of another guild’s cache state or playback leaves the pads alone', async () => {

@@ -124,10 +124,13 @@ function lufsLabel(lufs) {
 }
 
 export const VOICE_UNKNOWN =
-  "Ta voix n'a pas encore été entendue : parle dans une application (Discord…) ou lance le test";
+  'Ta voix n’a pas encore été entendue : parle dans une application (Discord…) ou lance le test';
 
 export const APO_MISSING_STATUS =
   'Micro LiveChat non installé : « Suivre ma voix » en a besoin, installe-le dans la section « Micro (soundboard) ».';
+
+// Following the voice without the microphone: no voice is learned.
+export const APO_MISSING_VOICE_STATUS = `${APO_MISSING_STATUS} Les sons restent à 0 dB tant qu’il n’est pas installé.`;
 
 export const APO_DISABLED_STATUS =
   'Micro LiveChat désactivé : « Suivre ma voix » en a besoin, réactive-le dans la section « Micro (soundboard) ».';
@@ -138,7 +141,7 @@ export const APO_DISABLED_STATUS =
 // (`undefined` while it is read). A fixed gain needs no voice line.
 export function voiceStatus({ micMode, voiceLufs, micGainDb, apoInstalled, apoDisabled = false }) {
   if (apoInstalled === false) {
-    return APO_MISSING_STATUS;
+    return micMode === 'fixed' ? APO_MISSING_STATUS : APO_MISSING_VOICE_STATUS;
   }
   if (apoInstalled && apoDisabled) {
     return APO_DISABLED_STATUS;

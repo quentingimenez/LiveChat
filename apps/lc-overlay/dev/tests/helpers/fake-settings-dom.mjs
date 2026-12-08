@@ -196,6 +196,14 @@ function fakeClassList(node) {
 // globals, timers that never keep the process alive, and `invoke` as the
 // shell (`(command, args) => answer`). Returns the view and a lookup by id.
 export function installFakeSettingsDom(invoke) {
+  // The listeners of `document` and `window`, for `emitDocument`/`emitWindow`.
+  const documentListeners = {};
+  const windowListeners = {};
+  const listen = (map, type, handler) => (map[type] ||= []).push(handler);
+  const unlisten = (map, type, handler) => {
+    map[type] = (map[type] || []).filter((one) => one !== handler);
+  };
+  const emit = (map, type, event = {}) => [...(map[type] || [])].forEach((handler) => handler({ type, ...event }));
   const view = new FakeNode('main');
   view.className = 'view';
 
@@ -212,8 +220,8 @@ export function installFakeSettingsDom(invoke) {
       node.textContent = String(text);
       return node;
     },
-    addEventListener() {},
-    removeEventListener() {},
+    addEventListener: (type, handler) => listen(documentListeners, type, handler),
+    removeEventListener: (type, handler) => unlisten(documentListeners, type, handler),
     documentElement: new FakeNode('html'),
     head: new FakeNode('head'),
     body: new FakeNode('body'),
@@ -258,8 +266,8 @@ export function installFakeSettingsDom(invoke) {
     }
   };
   globalThis.getComputedStyle = () => ({ paddingLeft: '0', paddingRight: '0', getPropertyValue: () => '' });
-  globalThis.addEventListener = () => {};
-  globalThis.removeEventListener = () => {};
+  globalThis.addEventListener = (type, handler) => listen(windowListeners, type, handler);
+  globalThis.removeEventListener = (type, handler) => unlisten(windowListeners, type, handler);
   globalThis.innerWidth = 1200;
   globalThis.innerHeight = 900;
   globalThis.fetch = async () => ({ ok: true, json: async () => ({}) });
@@ -275,5 +283,10 @@ export function installFakeSettingsDom(invoke) {
   }
 
   globalThis.__TAURI_INTERNALS__ = { transformCallback: () => 0, invoke };
-  return { view, byId: (id) => view.querySelector(`#${id}`) };
+  return {
+    view,
+    byId: (id) => view.querySelector(`#${id}`),
+    emitDocument: (type, event) => emit(documentListeners, type, event),
+    emitWindow: (type, event) => emit(windowListeners, type, event),
+  };
 }

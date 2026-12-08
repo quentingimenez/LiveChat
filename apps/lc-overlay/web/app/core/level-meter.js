@@ -29,6 +29,19 @@ export function step(state, inputDb, dtMs) {
   return { level, peak: previous.peak, peakAgeMs };
 }
 
+// The readout next to a bar: whole dB with the real minus sign, a dash when
+// the bar is at the floor (silence).
+export function meterReadout(db) {
+  if (!Number.isFinite(db) || db <= METER_FLOOR_DB) {
+    return '—';
+  }
+  const whole = Math.round(db);
+  if (whole > 0) {
+    return `+${whole} dB`;
+  }
+  return whole < 0 ? `−${-whole} dB` : '0 dB';
+}
+
 // Width of a bar, in percent: the floor is empty, 0 dBFS full.
 export function meterPercent(db) {
   if (!Number.isFinite(db)) {

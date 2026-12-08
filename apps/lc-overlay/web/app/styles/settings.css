@@ -415,18 +415,33 @@
   cursor: default;
 }
 
-/* Soundboard level meter: a bar per source, from −60 dBFS (empty) to 0
-   (full), with the held peak as a thin mark. */
+/* Soundboard level meter, a panel across the control column: the button on
+   its own line, then one row per source (label in a fixed column, bars of
+   the same width, the dB at their right in tabular figures so it does not
+   jitter), then « Jouer » and the notes. A bar runs from −60 dBFS (empty) to
+   0 (full); the held peak is a thin mark. */
+.settings-meter-panel {
+  flex: 1 1 100%;
+  display: grid;
+  gap: var(--space-2);
+  min-width: 0;
+  max-width: 520px;
+}
+
+.settings-meter-actions {
+  display: flex;
+}
+
 .settings-meter {
-  display: inline-flex;
+  display: grid;
+  grid-template-columns: 88px minmax(0, 1fr) 64px;
   align-items: center;
-  gap: 8px;
+  gap: 10px;
   color: var(--text-soft);
 }
 
 .settings-meter-track {
   position: relative;
-  width: 120px;
   height: 10px;
   overflow: hidden;
   border: 1px solid var(--line);
@@ -451,11 +466,18 @@
   background: var(--amber);
 }
 
-/* « Jouer » next to the bars: a sound of the guild, to compare the levels. */
+.settings-meter-db {
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  white-space: nowrap;
+}
+
+/* « Jouer »: a sound of the guild, to compare the levels. */
 .settings-meter-play {
-  display: inline-flex;
+  display: flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
 }
 
 .settings-meter-play:empty {
@@ -463,8 +485,9 @@
 }
 
 .settings-meter-play > .field {
-  width: auto;
-  max-width: 220px;
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 260px;
 }
 
 /* Display zone summary, next to « Placer sur l’écran ». */

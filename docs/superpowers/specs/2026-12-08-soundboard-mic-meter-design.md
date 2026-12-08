@@ -85,7 +85,7 @@ Volume des sons dans le micro   (•) Suivre ma voix   ( ) Fixe
   [Tester mes niveaux]   Ma voix ▕█████▁▁▏   Soundboard ▕████▁▁▁▏   [▶ Jouer…▾]
 ```
 
-Voix pas encore entendue : « Ta voix n'a pas encore été entendue : parle dans une
+Voix pas encore entendue : « Ta voix n’a pas encore été entendue : parle dans une
 application (Discord…) ou lance le test ». Micro LiveChat non installé : le mode
 « Suivre ma voix » est grisé, avec un renvoi vers la section « Micro (soundboard) ».
 

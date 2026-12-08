@@ -18,7 +18,7 @@
 
 import { h } from '../core/dom.js';
 import { invoke } from '../core/ipc.js';
-import { idleMeter, meterPercent, step } from '../core/level-meter.js';
+import { idleMeter, meterPercent, meterReadout, step } from '../core/level-meter.js';
 import {
   ENGINE_SECTION_TITLE,
   MIC_GAIN_RANGE,
@@ -59,6 +59,8 @@ const METER_POLL_MS = 50;
 // The voice line is read again at most this often while the meter is off.
 const LEVELS_REFRESH_MS = 5000;
 const VOICE_STATUS_ID = 'settings-soundboard-voice-status';
+const METER_BUTTON_ID = 'settings-soundboard-meter';
+const METER_NOTE_ID = 'settings-soundboard-meter-note';
 
 // The last `soundboard_levels_get` answer, and when it was asked for.
 let levels = null;
@@ -94,6 +96,15 @@ subscribeSoundboard((kind) => {
     box.replaceChildren(...playControls());
   }
 });
+
+// A hidden or closed window stops the meter: the microphone is not left
+// open behind the user's back.
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden') {
+    stopMeter();
+  }
+});
+window.addEventListener('pagehide', () => stopMeter());
 
 // Reads the outputs again (on opening the page, and on « Actualiser »).
 export async function loadOutputs() {
@@ -236,22 +247,37 @@ function voiceLine(engine) {
 }
 
 // A hint whose text changes in place (the voice line, the meter's note).
+// `data-text` keeps what it says, so it is written again only on a change.
 function liveHint(id, text) {
   return h(
     'div',
     { class: 'settings-hint-wrap' },
-    h('p', { class: 'settings-hint', id, role: 'status', hidden: text === '' }, text),
+    h('p', { class: 'settings-hint', id, role: 'status', hidden: text === '', 'data-text': text }, text),
   );
 }
 
-function writeVoiceStatus() {
-  const line = shownEngine && document.getElementById(VOICE_STATUS_ID);
-  if (!line) {
+// Writes a text in place, only when it changes: a live region is read out
+// on every write, and the meter polls 20 times a second.
+function writeText(node, text) {
+  if (!node || node.getAttribute('data-text') === text) {
     return;
   }
-  const text = voiceLine(shownEngine);
-  line.replaceChildren(document.createTextNode(text));
-  line.hidden = text === '';
+  node.setAttribute('data-text', text);
+  node.replaceChildren(document.createTextNode(text));
+}
+
+function writeLiveHint(id, text) {
+  const node = document.getElementById(id);
+  writeText(node, text);
+  if (node) {
+    node.hidden = text === '';
+  }
+}
+
+function writeVoiceStatus() {
+  if (shownEngine) {
+    writeLiveHint(VOICE_STATUS_ID, voiceLine(shownEngine));
+  }
 }
 
 // Reads the voice's loudness and the gain applied, meter running or not.
@@ -277,7 +303,25 @@ function paintBars() {
     if (peak) {
       peak.style.left = `${Math.round(meterPercent(bar.peak) * 10) / 10}%`;
     }
+    writeText(document.getElementById(`settings-soundboard-meter-${kind}-db`), meterReadout(bar.level));
   }
+}
+
+function meterButtonLabel() {
+  return meter.starting ? 'Ouverture du micro…' : meter.running ? 'Arrêter' : 'Tester mes niveaux';
+}
+
+// The meter's button, bars and note follow its state in place: no repaint,
+// so the button keeps the keyboard focus and the rest of the page is left
+// alone.
+function syncMeter() {
+  const button = document.getElementById(METER_BUTTON_ID);
+  if (button) {
+    writeText(button, meterButtonLabel());
+    button.setAttribute('aria-busy', String(meter.starting));
+  }
+  paintBars();
+  writeLiveHint(METER_NOTE_ID, meter.running ? meterVoiceNote(meter.voice) : '');
 }
 
 function endPolling() {
@@ -293,7 +337,7 @@ async function stopMeter() {
     return;
   }
   endPolling();
-  repaint();
+  syncMeter();
   try {
     await invoke('soundboard_meter_stop');
   } catch (error) {
@@ -327,7 +371,7 @@ async function pollLevels() {
   if (!next.running) {
     // The shell stopped it (two minutes): nothing to stop here.
     endPolling();
-    repaint();
+    syncMeter();
     return;
   }
   const now = performance.now();
@@ -347,7 +391,7 @@ async function startMeter() {
     return;
   }
   meter.starting = true;
-  repaint();
+  syncMeter();
   let answer = null;
   try {
     answer = await invoke('soundboard_meter_start');
@@ -366,7 +410,7 @@ async function startMeter() {
   } else if (answer) {
     invoke('soundboard_meter_stop').catch(() => {});
   }
-  repaint();
+  syncMeter();
 }
 
 function meterBar(kind, label) {
@@ -375,11 +419,13 @@ function meterBar(kind, label) {
   const peak = h('span', { class: 'settings-meter-peak', id: `settings-soundboard-meter-${kind}-peak` });
   fill.style.width = `${Math.round(meterPercent(bar.level) * 10) / 10}%`;
   peak.style.left = `${Math.round(meterPercent(bar.peak) * 10) / 10}%`;
+  const readout = meterReadout(bar.level);
   return h(
-    'span',
+    'div',
     { class: 'settings-meter' },
     h('span', { class: 'settings-meter-label' }, label),
     h('span', { class: 'settings-meter-track', 'aria-hidden': 'true' }, fill, peak),
+    h('span', { class: 'settings-meter-db', id: `settings-soundboard-meter-${kind}-db`, 'data-text': readout }, readout),
   );
 }
 
@@ -415,25 +461,38 @@ function playControls() {
   ];
 }
 
+// The button on its own line, a row per bar (label, bar, dB), the « Jouer »
+// row, then the note. The button is never `disabled` while the microphone
+// opens (that would drop the focus): a second click is ignored instead.
 function meterRow() {
-  const label = meter.starting ? 'Ouverture du micro…' : meter.running ? 'Arrêter' : 'Tester mes niveaux';
-  return controlRow('Niveaux', [
+  const label = meterButtonLabel();
+  return controlRow(
+    'Niveaux',
     h(
-      'button',
-      {
-        class: 'btn',
-        type: 'button',
-        id: 'settings-soundboard-meter',
-        disabled: meter.starting,
-        onClick: () => (meter.running ? stopMeter() : startMeter()),
-      },
-      label,
+      'div',
+      { class: 'settings-meter-panel' },
+      h(
+        'div',
+        { class: 'settings-meter-actions' },
+        h(
+          'button',
+          {
+            class: 'btn',
+            type: 'button',
+            id: METER_BUTTON_ID,
+            'aria-busy': String(meter.starting),
+            'data-text': label,
+            onClick: () => (meter.running ? stopMeter() : startMeter()),
+          },
+          label,
+        ),
+      ),
+      meterBar('voice', 'Ma voix'),
+      meterBar('sound', 'Soundboard'),
+      h('div', { class: 'settings-meter-play', id: PLAY_BOX_ID }, ...playControls()),
+      liveHint(METER_NOTE_ID, meter.running ? meterVoiceNote(meter.voice) : ''),
     ),
-    meterBar('voice', 'Ma voix'),
-    meterBar('sound', 'Soundboard'),
-    h('span', { class: 'settings-meter-play', id: PLAY_BOX_ID }, ...playControls()),
-    liveHint('settings-soundboard-meter-note', meter.running ? meterVoiceNote(meter.voice) : ''),
-  ]);
+  );
 }
 
 function micRows(engine) {

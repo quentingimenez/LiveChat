@@ -7,7 +7,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { METER_FLOOR_DB, PEAK_HOLD_MS, idleMeter, meterPercent, step } from '../../web/app/core/level-meter.js';
+import { METER_FLOOR_DB, PEAK_HOLD_MS, idleMeter, meterPercent, meterReadout, step } from '../../web/app/core/level-meter.js';
 
 const close = (actual, expected, message) => assert.ok(Math.abs(actual - expected) < 1e-9, `${message}: ${actual} ≠ ${expected}`);
 
@@ -76,4 +76,14 @@ test('a bar is as wide as its level between the floor and 0 dB', () => {
   assert.equal(meterPercent(6), 100, 'clipped at full');
   assert.equal(meterPercent(-90), 0, 'clipped at empty');
   assert.equal(meterPercent(null), 0);
+});
+
+test('the readout next to a bar: whole dB, a dash when silent', () => {
+  assert.equal(meterReadout(-18.4), '−18 dB');
+  assert.equal(meterReadout(-0.3), '0 dB');
+  assert.equal(meterReadout(2), '+2 dB');
+  assert.equal(meterReadout(METER_FLOOR_DB + 0.4), '−60 dB', 'just over the floor still reads');
+  for (const silent of [METER_FLOOR_DB, METER_FLOOR_DB - 10, null, Number.NaN]) {
+    assert.equal(meterReadout(silent), '—', String(silent));
+  }
 });

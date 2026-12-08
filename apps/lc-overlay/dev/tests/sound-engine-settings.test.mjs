@@ -173,7 +173,7 @@ test('a dB value reads with its sign and the real minus', () => {
 test('the voice line: unknown, learned, then the gain applied', () => {
   assert.equal(
     VOICE_UNKNOWN,
-    "Ta voix n'a pas encore été entendue : parle dans une application (Discord…) ou lance le test",
+    'Ta voix n’a pas encore été entendue : parle dans une application (Discord…) ou lance le test',
   );
   assert.equal(voiceStatus({ micMode: 'voice', voiceLufs: null, micGainDb: 0, apoInstalled: true }), VOICE_UNKNOWN);
   assert.equal(
@@ -210,6 +210,12 @@ test('without the LiveChat microphone, the line points to « Micro (soundboard) 
     const missing = voiceStatus({ micMode, voiceLufs: -24, micGainDb: 0, apoInstalled: false });
     assert.match(missing, /non installé/);
     assert.match(missing, /« Micro \(soundboard\) »/);
+    // Following the voice without the microphone: the sounds keep 0 dB.
+    if (micMode === 'voice') {
+      assert.match(missing, /Les sons restent à 0 dB tant qu’il n’est pas installé\./);
+    } else {
+      assert.doesNotMatch(missing, /0 dB/, 'a fixed gain is not stuck at 0 dB');
+    }
     const off = voiceStatus({ micMode, voiceLufs: -24, micGainDb: 0, apoInstalled: true, apoDisabled: true });
     assert.match(off, /désactivé/);
     assert.match(off, /« Micro \(soundboard\) »/);

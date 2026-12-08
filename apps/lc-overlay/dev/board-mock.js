@@ -554,12 +554,14 @@
     }
     const sound = soundboardPlayback.playing.some((item) => !item.paused);
     const offset = settings.soundboard.micOffsetDb || 0;
+    // Following the voice: the voice over the shell's reference for the
+    // sounds (−21 LUFS) plus the offset, at most +12 dB; 0 dB until heard.
     const gain =
       settings.soundboard.micMode === 'fixed'
         ? settings.soundboard.micGainDb
         : meterRun.voiceLufs === null
           ? 0
-          : Math.max(-40, Math.min(12, Math.round(-24 - meterRun.voiceLufs - 6 + offset)));
+          : Math.min(12, Math.round(meterRun.voiceLufs - -21 + offset));
     return {
       running,
       voiceDb: talking ? -22 + 8 * Math.sin(t * 9) * Math.sin(t * 2.3) : null,

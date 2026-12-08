@@ -40,7 +40,7 @@ function soundboardBody() {
   };
 }
 
-const { byId } = installFakeSettingsDom(async (command, args) => {
+const { view, byId, emitDocument, emitWindow } = installFakeSettingsDom(async (command, args) => {
   if (command === 'plugin:event|listen') {
     return 0;
   }
@@ -202,6 +202,7 @@ test('without the LiveChat microphone, « Suivre ma voix » is greyed and says w
 test('the meter opens the microphone only on the click, then polls the levels', async () => {
   await wait(150);
   assert.equal(count('soundboard_meter_start'), 0, 'the microphone opens without a click');
+  assert.equal(textOf(byId('settings-soundboard-meter-voice-db')), '—', 'a silent bar reads a dash');
   levels = { running: true, voiceDb: -30, soundDb: -12, voiceLufs: -24, micGainDb: -6 };
   await fire('settings-soundboard-meter', 'click');
   assert.equal(count('soundboard_meter_start'), 1);
@@ -211,6 +212,8 @@ test('the meter opens the microphone only on the click, then polls the levels', 
   assert.equal(count('soundboard_meter_start'), 1, 'a poll starts the meter again');
   assert.equal(byId('settings-soundboard-meter-voice').style.width, '50%');
   assert.equal(byId('settings-soundboard-meter-sound').style.width, '80%');
+  assert.equal(textOf(byId('settings-soundboard-meter-voice-db')), '−30 dB');
+  assert.equal(textOf(byId('settings-soundboard-meter-sound-db')), '−12 dB');
 
   await fire('settings-soundboard-meter', 'click');
   assert.equal(count('soundboard_meter_stop'), 1, '« Arrêter » does not stop the meter');
@@ -225,8 +228,11 @@ test('the meter stops polling once the shell has stopped it', async () => {
   levels = { running: true, voiceDb: -20, soundDb: null, voiceLufs: -24, micGainDb: -6 };
   await fire('settings-soundboard-meter', 'click');
   await wait(100);
+  const page = view.children[0];
   levels = { ...levels, running: false };
   await wait(100);
+  assert.equal(view.children[0], page, 'the end of the meter repaints the whole page');
+  assert.equal(textOf(byId('settings-soundboard-meter-voice-db')), '—', 'the bars are not emptied');
   const polls = count('soundboard_levels_get');
   await wait(150);
   assert.equal(count('soundboard_levels_get'), polls, 'still polling after the two minutes');
@@ -244,6 +250,69 @@ test('leaving the page stops the meter and its polling', async () => {
   await wait(150);
   assert.equal(count('soundboard_levels_get'), polls, 'still polling after leaving');
   await openPage();
+});
+
+test('the meter button keeps the keyboard focus across start and stop', async () => {
+  levels = { running: true, voiceDb: -20, soundDb: null, voiceLufs: -24, micGainDb: -6 };
+  byId('settings-soundboard-meter').focus();
+  await fire('settings-soundboard-meter', 'click');
+  assert.equal(textOf(byId('settings-soundboard-meter')), 'Arrêter');
+  assert.equal(document.activeElement, byId('settings-soundboard-meter'), 'the focus is lost on start');
+  await fire('settings-soundboard-meter', 'click');
+  assert.equal(textOf(byId('settings-soundboard-meter')), 'Tester mes niveaux');
+  assert.equal(document.activeElement, byId('settings-soundboard-meter'), 'the focus is lost on stop');
+});
+
+test('the voice line is written only when its text changes', async () => {
+  levels = { running: true, voiceDb: -20, soundDb: -20, voiceLufs: -24, micGainDb: -6 };
+  await fire('settings-soundboard-meter', 'click');
+  await wait(60);
+  const line = byId('settings-soundboard-voice-status');
+  const real = line.replaceChildren.bind(line);
+  let writes = 0;
+  line.replaceChildren = (...nodes) => {
+    writes += 1;
+    real(...nodes);
+  };
+  await wait(200);
+  assert.ok(count('soundboard_levels_get') >= 3);
+  assert.equal(writes, 0, 'the same voice line is written again on every poll');
+  levels = { ...levels, micGainDb: -4 };
+  await wait(100);
+  assert.equal(writes, 1, 'a new gain is not written');
+  assert.match(textOf(line), /gain appliqué −4 dB/);
+  await fire('settings-soundboard-meter', 'click');
+});
+
+for (const [name, leave] of [
+  ['the window hidden', () => {
+    document.visibilityState = 'hidden';
+    emitDocument('visibilitychange');
+  }],
+  ['the page hidden for good', () => emitWindow('pagehide', { persisted: false })],
+]) {
+  test(`${name} stops the meter and its polling`, async () => {
+    levels = { running: true, voiceDb: -20, soundDb: null, voiceLufs: -24, micGainDb: -6 };
+    await fire('settings-soundboard-meter', 'click');
+    await wait(100);
+    leave();
+    await wait(0);
+    document.visibilityState = 'visible';
+    assert.equal(count('soundboard_meter_stop'), 1, 'the microphone stays open');
+    const polls = count('soundboard_levels_get');
+    await wait(150);
+    assert.equal(count('soundboard_levels_get'), polls, 'still polling');
+    assert.equal(textOf(byId('settings-soundboard-meter')), 'Tester mes niveaux');
+  });
+}
+
+test('a visible window leaves the meter running', async () => {
+  levels = { running: true, voiceDb: -20, soundDb: null, voiceLufs: -24, micGainDb: -6 };
+  await fire('settings-soundboard-meter', 'click');
+  emitDocument('visibilitychange');
+  await wait(100);
+  assert.equal(count('soundboard_meter_stop'), 0);
+  await fire('settings-soundboard-meter', 'click');
 });
 
 test('the meter says when the voice cannot be measured', async () => {

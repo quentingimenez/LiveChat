@@ -66,9 +66,13 @@ impl CaptureStream {
     pub fn drain(&mut self) {
         loop {
             // SAFETY: a started stream of this thread.
-            let pending = unsafe { self.capture.GetNextPacketSize() };
-            if !matches!(pending, Ok(frames) if frames > 0) {
-                return;
+            match unsafe { self.capture.GetNextPacketSize() } {
+                Ok(0) => return,
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::debug!(error = %error.message(), "micro du vu-mètre illisible");
+                    return;
+                }
             }
             let mut data = std::ptr::null_mut();
             let (mut frames, mut flags) = (0u32, 0u32);

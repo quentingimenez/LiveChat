@@ -648,33 +648,49 @@ pub fn reconfigure(app: &AppHandle<Wry>) {
 }
 
 /// `soundboard_meter_start`: starts the meter, or pushes its deadline back.
-/// Blocking: the first start runs the helper (`helper`) to find the APO's
-/// microphone and opens it.
+/// Blocking: it runs the helper (`helper`) to find the APO's microphone,
+/// before the meter's lock (a helper that hangs never blocks a stop), then
+/// opens it when no stream is open yet. Meant for the user's action, not a
+/// poll: every call runs the helper.
 pub fn meter_start(app: &AppHandle<Wry>, helper: Option<PathBuf>) -> meter::MeterStart {
+    let endpoint = find_voice(helper);
     let voice = app
         .state::<SoundboardState>()
         .meter
-        .start(move || open_voice(helper));
+        .start(move || open_voice(endpoint));
     meter::MeterStart { voice }
 }
 
-/// The microphone the APO is set on, held open for the meter.
+/// The microphone the APO is set on, if it runs ([`meter::voice_endpoint`]).
+#[cfg(windows)]
+fn find_voice(helper: Option<PathBuf>) -> Result<String, meter::MeterVoice> {
+    let view = mic_setup::read_view(helper.as_deref());
+    meter::voice_endpoint(&view).map(str::to_owned)
+}
+
+/// No APO away from Windows.
+#[cfg(not(windows))]
+fn find_voice(_helper: Option<PathBuf>) -> Result<String, meter::MeterVoice> {
+    Err(meter::MeterVoice::ApoMissing)
+}
+
+/// The APO's microphone, held open for the meter.
 #[cfg(windows)]
 fn open_voice(
-    helper: Option<PathBuf>,
+    endpoint: Result<String, meter::MeterVoice>,
 ) -> Result<lc_win_audio::capture::CaptureStream, meter::MeterVoice> {
-    let view = mic_setup::read_view(helper.as_deref());
-    let endpoint = meter::voice_endpoint(&view)?;
-    lc_win_audio::capture::CaptureStream::open(endpoint).map_err(|error| {
+    lc_win_audio::capture::CaptureStream::open(&endpoint?).map_err(|error| {
         tracing::warn!(%error, "micro du vu-mètre impossible à ouvrir");
         meter::MeterVoice::MicFailed
     })
 }
 
-/// No APO away from Windows.
+/// Nothing to open away from Windows.
 #[cfg(not(windows))]
-fn open_voice(_helper: Option<PathBuf>) -> Result<std::convert::Infallible, meter::MeterVoice> {
-    Err(meter::MeterVoice::ApoMissing)
+fn open_voice(
+    endpoint: Result<String, meter::MeterVoice>,
+) -> Result<std::convert::Infallible, meter::MeterVoice> {
+    endpoint.and(Err(meter::MeterVoice::ApoMissing))
 }
 
 /// `soundboard_meter_stop`: ends the meter and closes the microphone.

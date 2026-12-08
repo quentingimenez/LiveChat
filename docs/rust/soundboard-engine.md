@@ -180,8 +180,8 @@ pub fn mix_tap(app: &AppHandle<Wry>) -> Option<lc_audio::tap::MixTap>;
 - `soundboard_outputs_get` **n'est pas dans le contrat** : la section de réglages en a besoin pour
   lister les sorties du casque (liste vide hors Windows).
 - Vu-mètre des réglages (hors contrat aussi) : `soundboard_meter_start` → `{ voice: "ok" |
-  "apo_missing" | "mic_failed" }` ouvre le micro de l'APO (flux de capture vidé toutes les 20 ms)
-  pendant 120 s au plus ; un second appel repousse l'échéance sans rouvrir le micro.
+  "apo_missing" | "apo_disabled" | "mic_failed" }` ouvre le micro de l'APO (flux de capture vidé toutes les 20 ms)
+  pendant 120 s au plus (`apo_disabled` : APO coupée ou à réparer, micro laissé fermé) ; un second appel repousse l'échéance sans rouvrir le micro.
   `soundboard_meter_stop` le referme (l'arrêt de l'app aussi). `soundboard_levels_get` →
   `{ running, voiceDb, soundDb, voiceLufs, micGainDb }` (`null` : silence, inconnu ou muet), même
   quand le vu-mètre ne tourne pas. Aucun autre chemin n'ouvre le micro.

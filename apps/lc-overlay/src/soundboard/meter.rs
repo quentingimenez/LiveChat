@@ -70,6 +70,9 @@ pub enum MeterVoice {
     Ok,
     /// No LiveChat APO on a microphone (or not on Windows): no voice level.
     ApoMissing,
+    /// The APO is there but off (kill switch) or needs a repair: its tap
+    /// carries no voice, so the microphone is not opened.
+    ApoDisabled,
     /// The APO's microphone would not open.
     MicFailed,
 }
@@ -114,9 +117,15 @@ impl Levels {
     }
 }
 
-/// The microphone the meter opens: the one the APO is set on.
+/// The microphone the meter opens: the one the APO is set on, when the
+/// APO runs (off by its kill switch or needing a repair, its tap carries no
+/// voice: the microphone would be opened for nothing).
 pub fn voice_endpoint(view: &MicSetupView) -> Result<&str, MeterVoice> {
-    view.endpoint.as_deref().ok_or(MeterVoice::ApoMissing)
+    let endpoint = view.endpoint.as_deref().ok_or(MeterVoice::ApoMissing)?;
+    if view.disabled || view.needs_repair {
+        return Err(MeterVoice::ApoDisabled);
+    }
+    Ok(endpoint)
 }
 
 /// A capture stream the meter empties.
@@ -209,7 +218,9 @@ impl Meter {
 
     /// Starts the meter, or pushes its deadline back. Without a stream
     /// open, `open` (on the meter's thread) opens the voice's microphone;
-    /// the sounds' level is measured either way.
+    /// the sounds' level is measured either way. `open` must not wait on
+    /// anything slow (the helper runs before): the lock held meanwhile
+    /// blocks [`Meter::stop`] and the app's shutdown.
     pub fn start<S, F>(&self, open: F) -> MeterVoice
     where
         S: Drain,
@@ -390,6 +401,7 @@ mod tests {
         let voices: Vec<_> = [
             MeterVoice::Ok,
             MeterVoice::ApoMissing,
+            MeterVoice::ApoDisabled,
             MeterVoice::MicFailed,
         ]
         .into_iter()
@@ -397,7 +409,12 @@ mod tests {
         .collect();
         assert_eq!(
             voices,
-            [json!("ok"), json!("apo_missing"), json!("mic_failed")]
+            [
+                json!("ok"),
+                json!("apo_missing"),
+                json!("apo_disabled"),
+                json!("mic_failed")
+            ]
         );
     }
 
@@ -440,6 +457,23 @@ mod tests {
             voice_endpoint(&MicSetupView::default()),
             Err(MeterVoice::ApoMissing)
         );
+        // Off or broken: its tap carries no voice, the microphone stays shut.
+        let off = MicSetupView {
+            disabled: true,
+            ..view.clone()
+        };
+        assert_eq!(voice_endpoint(&off), Err(MeterVoice::ApoDisabled));
+        let broken = MicSetupView {
+            needs_repair: true,
+            ..view
+        };
+        assert_eq!(voice_endpoint(&broken), Err(MeterVoice::ApoDisabled));
+        // Without an endpoint, missing says more than disabled.
+        let gone = MicSetupView {
+            disabled: true,
+            ..MicSetupView::default()
+        };
+        assert_eq!(voice_endpoint(&gone), Err(MeterVoice::ApoMissing));
     }
 
     /// A stream that counts its drains and says when it is closed.

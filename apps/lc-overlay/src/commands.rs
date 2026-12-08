@@ -712,7 +712,9 @@ pub fn settings_set(
         let _positioned = windows::position_overlay_without_persisting(&app);
     }
     // Idempotent: the engine takes the same settings again without effect.
-    soundboard::apply_settings(&app, &saved.soundboard);
+    // The latest ones, not `saved`: the voice thread may have saved the
+    // voice's loudness since, and reconfigured the engine with it.
+    soundboard::reconfigure(&app);
     // The recorder starts, stops or restarts only when its own settings
     // changed (`recorder::engine_change`).
     crate::recorder::apply_settings(&app);

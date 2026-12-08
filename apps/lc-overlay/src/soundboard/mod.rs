@@ -16,7 +16,7 @@
 //! (docs/rust/soundboard-engine.md): [`dispatch`] for the hotkeys and the
 //! commands, [`bindings`] for the shortcut reconciler, [`mix_tap`] for the
 //! replay recorder, and the hooks the shell calls ([`init`], [`shutdown`],
-//! [`request_sync`], [`apply_settings`]).
+//! [`request_sync`], [`reconfigure`]).
 
 pub mod cache;
 pub mod devices;
@@ -385,15 +385,6 @@ impl SoundboardState {
         *lock(&self.sound_lufs)
     }
 
-    /// Sends `settings` to the engine against the current sound reference.
-    fn configure(&self, settings: &SoundboardSettings) -> Result<(), PlayError> {
-        let sound_lufs = lock(&self.sound_lufs);
-        self.send(Command::Configure(EngineConfig::from_settings(
-            settings,
-            *sound_lufs,
-        )))
-    }
-
     /// Sends the settings `settings` reads to the engine, read under the
     /// lock of the configurations so that none older reaches it after.
     fn configure_latest(
@@ -624,17 +615,10 @@ pub fn shutdown(app: &AppHandle<Wry>) {
     }
 }
 
-/// New soundboard settings of this device (`settings_set`).
-pub fn apply_settings(app: &AppHandle<Wry>, settings: &SoundboardSettings) {
-    let state = app.state::<SoundboardState>();
-    if let Err(error) = state.configure(settings) {
-        tracing::debug!(code = error.code(), "réglages de soundboard non appliqués");
-    }
-}
-
-/// The engine takes the settings as they are now (the voice thread saved
-/// the voice's loudness).
-fn reconfigure(app: &AppHandle<Wry>) {
+/// The engine takes the settings as they are now (`settings_set`, or the
+/// voice thread saved the voice's loudness): read under the lock of the
+/// configurations, so that an older snapshot never reaches it after.
+pub fn reconfigure(app: &AppHandle<Wry>) {
     let configured = app
         .state::<SoundboardState>()
         .configure_latest(|| app.state::<AppState>().config_snapshot().soundboard);

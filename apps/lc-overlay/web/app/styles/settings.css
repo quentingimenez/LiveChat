@@ -389,6 +389,84 @@
   accent-color: var(--blue);
 }
 
+/* Soundboard: the two ways of setting the sounds in the microphone. */
+.settings-radios {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: var(--space-2) 18px;
+  min-height: var(--control-h);
+  align-items: center;
+}
+
+.settings-radio {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+
+.settings-radio input {
+  margin: 0;
+  accent-color: var(--blue);
+}
+
+.settings-radio:has(input:disabled) {
+  color: var(--text-faint);
+  cursor: default;
+}
+
+/* Soundboard level meter: a bar per source, from −60 dBFS (empty) to 0
+   (full), with the held peak as a thin mark. */
+.settings-meter {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-soft);
+}
+
+.settings-meter-track {
+  position: relative;
+  width: 120px;
+  height: 10px;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-s);
+  background: color-mix(in srgb, var(--slate-800) 55%, transparent);
+}
+
+.settings-meter-fill {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 0;
+  background: var(--green);
+}
+
+.settings-meter-peak {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 2px;
+  margin-left: -1px;
+  background: var(--amber);
+}
+
+/* « Jouer » next to the bars: a sound of the guild, to compare the levels. */
+.settings-meter-play {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.settings-meter-play:empty {
+  display: none;
+}
+
+.settings-meter-play > .field {
+  width: auto;
+  max-width: 220px;
+}
+
 /* Display zone summary, next to « Placer sur l’écran ». */
 .settings-zone {
   flex: none;

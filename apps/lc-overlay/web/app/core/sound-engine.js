@@ -8,14 +8,22 @@
 
 export const ENGINE_SECTION_TITLE = 'Soundboard';
 
-export const VOLUME_MAX = 200;
 export const RELEASE_MAX_MS = 2000;
+
+// The dB bounds of the shell (config.rs). The gains can also be muted
+// (`null`); the offset to the voice cannot.
+export const MIC_GAIN_RANGE = Object.freeze({ min: -40, max: 12 });
+export const MONITOR_GAIN_RANGE = Object.freeze({ min: -40, max: 6 });
+export const OFFSET_RANGE = Object.freeze({ min: -20, max: 12 });
 
 export const DEFAULT_ENGINE = Object.freeze({
   outputId: null,
   monitor: true,
-  micVolume: 100,
-  monitorVolume: 100,
+  micMode: 'voice',
+  micOffsetDb: 0,
+  micGainDb: 0,
+  monitorGainDb: 0,
+  voiceLufs: null,
   mode: 'cut',
   muteVoice: false,
   pushToTalk: false,
@@ -43,6 +51,16 @@ function wholeNumber(value, max, fallback) {
   return Number.isInteger(value) && value >= 0 && value <= max ? value : fallback;
 }
 
+// Whole dB inside `range`, else the fallback.
+function decibels(value, range, fallback) {
+  return Number.isInteger(value) && value >= range.min && value <= range.max ? value : fallback;
+}
+
+// A gain: whole dB inside `range`, or `null` for mute.
+function gain(value, range, fallback) {
+  return value === null ? null : decibels(value, range, fallback);
+}
+
 function text(value) {
   return typeof value === 'string' && value.trim() !== '' ? value : null;
 }
@@ -54,14 +72,102 @@ export function engineSettings(raw) {
   return {
     outputId: text(settings.outputId),
     monitor: typeof settings.monitor === 'boolean' ? settings.monitor : DEFAULT_ENGINE.monitor,
-    micVolume: wholeNumber(settings.micVolume, VOLUME_MAX, DEFAULT_ENGINE.micVolume),
-    monitorVolume: wholeNumber(settings.monitorVolume, VOLUME_MAX, DEFAULT_ENGINE.monitorVolume),
+    // Anything but « fixed » follows the voice, the default.
+    micMode: settings.micMode === 'fixed' ? 'fixed' : DEFAULT_ENGINE.micMode,
+    micOffsetDb: decibels(settings.micOffsetDb, OFFSET_RANGE, DEFAULT_ENGINE.micOffsetDb),
+    micGainDb: gain(settings.micGainDb, MIC_GAIN_RANGE, DEFAULT_ENGINE.micGainDb),
+    monitorGainDb: gain(settings.monitorGainDb, MONITOR_GAIN_RANGE, DEFAULT_ENGINE.monitorGainDb),
+    voiceLufs: Number.isFinite(settings.voiceLufs) ? settings.voiceLufs : null,
     mode: MODE_OPTIONS.some((option) => option.value === settings.mode) ? settings.mode : DEFAULT_ENGINE.mode,
     muteVoice: settings.muteVoice === true,
     pushToTalk: settings.pushToTalk === true,
     pushToTalkKey: text(settings.pushToTalkKey),
     pushToTalkReleaseMs: wholeNumber(settings.pushToTalkReleaseMs, RELEASE_MAX_MS, DEFAULT_ENGINE.pushToTalkReleaseMs),
   };
+}
+
+// Position of a gain slider: 0 is mute, 1 the range's lowest dB, then one
+// position per dB up to its highest.
+export function gainToSlider(db, range) {
+  if (db === null || db === undefined) {
+    return 0;
+  }
+  return Math.min(range.max, Math.max(range.min, Math.round(db))) - range.min + 1;
+}
+
+// The gain of a slider position: `null` (mute) at 0, else whole dB.
+export function sliderToGain(position, range) {
+  if (!(position >= 1)) {
+    return null;
+  }
+  return Math.min(range.max, range.min + Math.round(position) - 1);
+}
+
+// A whole number with its sign, the real minus sign for a negative one.
+function signed(value) {
+  const whole = Math.round(value);
+  if (whole > 0) {
+    return `+${whole}`;
+  }
+  return whole < 0 ? `−${-whole}` : '0';
+}
+
+// « muet », « 0 dB », « +6 dB », « −12 dB ».
+export function dbLabel(db) {
+  return db === null || db === undefined ? 'muet' : `${signed(db)} dB`;
+}
+
+// A loudness: the sign of a negative one only (« −24 LUFS »).
+function lufsLabel(lufs) {
+  const whole = Math.round(lufs);
+  return `${whole < 0 ? `−${-whole}` : whole} LUFS`;
+}
+
+export const VOICE_UNKNOWN =
+  "Ta voix n'a pas encore été entendue : parle dans une application (Discord…) ou lance le test";
+
+export const APO_MISSING_STATUS =
+  'Micro LiveChat non installé : « Suivre ma voix » en a besoin, installe-le dans la section « Micro (soundboard) ».';
+
+export const APO_DISABLED_STATUS =
+  'Micro LiveChat désactivé : « Suivre ma voix » en a besoin, réactive-le dans la section « Micro (soundboard) ».';
+
+// The line under the microphone slider. `apoInstalled`: the LiveChat
+// microphone is there (`null` while its state is read: no warning);
+// `apoDisabled`: it is there but off. `micGainDb`: the gain applied now
+// (`undefined` while it is read). A fixed gain needs no voice line.
+export function voiceStatus({ micMode, voiceLufs, micGainDb, apoInstalled, apoDisabled = false }) {
+  if (apoInstalled === false) {
+    return APO_MISSING_STATUS;
+  }
+  if (apoInstalled && apoDisabled) {
+    return APO_DISABLED_STATUS;
+  }
+  if (micMode === 'fixed') {
+    return '';
+  }
+  if (!Number.isFinite(voiceLufs)) {
+    return VOICE_UNKNOWN;
+  }
+  const voice = `Ta voix : ${lufsLabel(voiceLufs)} (apprise en parlant)`;
+  return micGainDb === undefined ? voice : `${voice} → gain appliqué ${dbLabel(micGainDb)}`;
+}
+
+const METER_VOICE_NOTES = {
+  apo_missing:
+    'Micro LiveChat non installé : seul le niveau de la soundboard est mesuré. Installe-le dans la section « Micro (soundboard) ».',
+  apo_disabled:
+    'Micro LiveChat désactivé : ta voix n’est pas mesurée. Réactive-le dans la section « Micro (soundboard) ».',
+  mic_failed: 'Ton micro n’a pas pu s’ouvrir : seul le niveau de la soundboard est mesuré.',
+};
+
+// Under the meter, why the voice is not measured (`soundboard_meter_start`'s
+// `voice`); nothing when it is.
+export function meterVoiceNote(voice) {
+  if (voice === 'ok') {
+    return '';
+  }
+  return METER_VOICE_NOTES[voice] || METER_VOICE_NOTES.mic_failed;
 }
 
 // The `settings_set` patch of one field.

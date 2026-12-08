@@ -192,6 +192,23 @@ export function soundboardTabCount() {
   return store.access() === 'unavailable' ? 0 : store.lostCount();
 }
 
+// The active guild's sounds, in the board's order, for the « Jouer » list of
+// the settings: `[{ id, label }]`, empty without a guild or before they load
+// (subscribeSoundboard says when they land).
+export function soundboardSounds() {
+  store.ensureLoaded();
+  const { guildId } = soundboardContext();
+  if (!guildId || store.guildId !== guildId || store.access() === 'unavailable') {
+    return [];
+  }
+  return store.soundboard.entries.map((entry) => ({ id: entry.itemId, label: titleOf(entry) }));
+}
+
+// Plays a sound of the active soundboard, a failure said in a toast.
+export function playSoundboardSound(itemId) {
+  return store.play(itemId).then((result) => show(result));
+}
+
 // Reset between node tests: a fresh guild, view options and engine state.
 export function resetSoundboardForTests() {
   viewOptions.search = '';

@@ -31,7 +31,10 @@
 // sur `__mock.mic` (`?mic=missing` : composant absent ; le micro « Refus »
 // simule une invite UAC refusée).
 // Moteur de la soundboard : section `soundboard` des réglages (patch fusionné
-// tel quel) et soundboard_outputs_get (deux sorties, la première par défaut).
+// tel quel) et soundboard_outputs_get (deux sorties, la première par défaut) ;
+// vu-mètre : soundboard_meter_start / _stop et soundboard_levels_get (voix
+// simulée si le micro LiveChat est installé et actif, niveau des sons pendant
+// une lecture).
 // Onglet Soundboard : l'API /overlay/soundboard/* (§7.7 de
 // docs/rust/server-overlay.md) en mémoire, avec ses refus (invité :
 // member_required ; image, vidéo muette ou live : not_audible ; doublons :
@@ -531,6 +534,40 @@
     ],
   };
   const micCopy = () => JSON.parse(JSON.stringify(mic));
+
+  // Level meter of the settings (soundboard_meter_start / _stop /
+  // soundboard_levels_get): two minutes at most, a voice that talks in bursts
+  // when the LiveChat microphone is on, the sounds' level while one plays.
+  // The voice is « learned » once the meter has heard it.
+  const meterRun = { until: 0, voice: null, voiceLufs: null };
+  function meterStart() {
+    meterRun.voice = !mic.installed ? 'apo_missing' : mic.disabled || mic.needsRepair ? 'apo_disabled' : 'ok';
+    meterRun.until = Date.now() + 120000;
+    return { voice: meterRun.voice };
+  }
+  function meterLevels() {
+    const running = Date.now() < meterRun.until;
+    const t = Date.now() / 1000;
+    const talking = running && meterRun.voice === 'ok' && Math.sin(t * 1.3) > -0.2;
+    if (talking) {
+      meterRun.voiceLufs = -24;
+    }
+    const sound = soundboardPlayback.playing.some((item) => !item.paused);
+    const offset = settings.soundboard.micOffsetDb || 0;
+    const gain =
+      settings.soundboard.micMode === 'fixed'
+        ? settings.soundboard.micGainDb
+        : meterRun.voiceLufs === null
+          ? 0
+          : Math.max(-40, Math.min(12, Math.round(-24 - meterRun.voiceLufs - 6 + offset)));
+    return {
+      running,
+      voiceDb: talking ? -22 + 8 * Math.sin(t * 9) * Math.sin(t * 2.3) : null,
+      soundDb: running && sound && gain !== null ? -14 + gain + 4 * Math.sin(t * 7) : null,
+      voiceLufs: meterRun.voiceLufs,
+      micGainDb: gain,
+    };
+  }
   function micRun(payload) {
     const device = mic.devices.find((d) => payload && d.id === payload.endpoint);
     if (!mic.available) {
@@ -2525,6 +2562,13 @@
           return delay(60).then(() =>
             !mic.installed || mic.disabled ? { ok: false, reason: 'mic_idle', readers: 0 } : { ok: true, reason: null, readers: 1 },
           );
+        case 'soundboard_meter_start':
+          return delay(300).then(() => meterStart());
+        case 'soundboard_meter_stop':
+          meterRun.until = 0;
+          return delay(40).then(() => null);
+        case 'soundboard_levels_get':
+          return Promise.resolve(meterLevels());
         case 'settings_preview_layout':
           previewLayouts.push(JSON.parse(JSON.stringify(payload.guildId ? { ...payload.layout, guildId: payload.guildId } : payload.layout)));
           return Promise.resolve(null);

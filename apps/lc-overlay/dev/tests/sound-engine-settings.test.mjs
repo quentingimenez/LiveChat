@@ -21,13 +21,21 @@ import {
   OUTPUT_HINT,
   PTT_HINT,
   PTT_LIMITS_HINT,
+  MIC_GAIN_RANGE,
+  MONITOR_GAIN_RANGE,
+  OFFSET_RANGE,
   RELEASE_MAX_MS,
-  VOLUME_MAX,
+  VOICE_UNKNOWN,
   capturedKey,
+  dbLabel,
   enginePatch,
   engineSettings,
+  gainToSlider,
   keyLabel,
+  meterVoiceNote,
   outputOptions,
+  sliderToGain,
+  voiceStatus,
 } from '../../web/app/core/sound-engine.js';
 
 const read = (path) => readFileSync(new URL(`../../${path}`, import.meta.url), 'utf8');
@@ -45,8 +53,11 @@ test('nothing sent yet: the shell’s defaults', () => {
     {
       outputId: null,
       monitor: true,
-      micVolume: 100,
-      monitorVolume: 100,
+      micMode: 'voice',
+      micOffsetDb: 0,
+      micGainDb: 0,
+      monitorGainDb: 0,
+      voiceLufs: null,
       mode: 'cut',
       muteVoice: false,
       pushToTalk: false,
@@ -60,8 +71,11 @@ test('the settings sent are kept as they are when valid', () => {
   const sent = {
     outputId: HEADPHONES,
     monitor: false,
-    micVolume: 0,
-    monitorVolume: VOLUME_MAX,
+    micMode: 'fixed',
+    micOffsetDb: OFFSET_RANGE.min,
+    micGainDb: MIC_GAIN_RANGE.max,
+    monitorGainDb: MONITOR_GAIN_RANGE.min,
+    voiceLufs: -23.4,
     mode: 'overlap',
     muteVoice: true,
     pushToTalk: true,
@@ -69,14 +83,29 @@ test('the settings sent are kept as they are when valid', () => {
     pushToTalkReleaseMs: RELEASE_MAX_MS,
   };
   assert.deepEqual(engineSettings(sent), sent);
+  // Muted gains are kept muted, not reset to their default.
+  const muted = engineSettings({ micGainDb: null, monitorGainDb: null });
+  assert.equal(muted.micGainDb, null);
+  assert.equal(muted.monitorGainDb, null);
+  for (const [field, range] of [
+    ['micOffsetDb', OFFSET_RANGE],
+    ['micGainDb', MIC_GAIN_RANGE],
+    ['monitorGainDb', MONITOR_GAIN_RANGE],
+  ]) {
+    assert.equal(engineSettings({ [field]: range.min })[field], range.min, `${field} min`);
+    assert.equal(engineSettings({ [field]: range.max })[field], range.max, `${field} max`);
+  }
 });
 
 test('a field missing or out of bounds falls back to its default alone', () => {
   const settings = engineSettings({
     outputId: '   ',
     monitor: 'yes',
-    micVolume: VOLUME_MAX + 1,
-    monitorVolume: 50.5,
+    micMode: 'loud',
+    micOffsetDb: OFFSET_RANGE.max + 1,
+    micGainDb: MIC_GAIN_RANGE.min - 1,
+    monitorGainDb: 1.5,
+    voiceLufs: 'loud',
     mode: 'shuffle',
     muteVoice: 1,
     pushToTalk: 'true',
@@ -84,14 +113,121 @@ test('a field missing or out of bounds falls back to its default alone', () => {
     pushToTalkReleaseMs: -1,
   });
   assert.deepEqual(settings, { ...DEFAULT_ENGINE });
-  assert.equal(engineSettings({ micVolume: VOLUME_MAX }).micVolume, VOLUME_MAX);
+  assert.equal(engineSettings({ micOffsetDb: OFFSET_RANGE.min - 1 }).micOffsetDb, 0);
+  assert.equal(engineSettings({ micOffsetDb: null }).micOffsetDb, 0, 'the offset has no mute');
+  assert.equal(engineSettings({ micGainDb: MIC_GAIN_RANGE.max + 1 }).micGainDb, 0);
+  assert.equal(engineSettings({ monitorGainDb: MONITOR_GAIN_RANGE.max + 1 }).monitorGainDb, 0);
+  assert.equal(engineSettings({ monitorGainDb: MONITOR_GAIN_RANGE.min - 1 }).monitorGainDb, 0);
+  assert.equal(engineSettings({ voiceLufs: Number.NaN }).voiceLufs, null);
+  assert.equal(engineSettings({ voiceLufs: Infinity }).voiceLufs, null);
+  // The old percentages are gone: they are not read any more.
+  assert.equal('micVolume' in engineSettings({ micVolume: 50 }), false);
+  assert.equal('monitorVolume' in engineSettings({ monitorVolume: 50 }), false);
   assert.equal(engineSettings({ pushToTalkReleaseMs: RELEASE_MAX_MS + 1 }).pushToTalkReleaseMs, 300);
 });
 
 test('a change sends its one field under `soundboard`', () => {
-  assert.deepEqual(enginePatch('micVolume', 150), { soundboard: { micVolume: 150 } });
+  assert.deepEqual(enginePatch('micGainDb', -6), { soundboard: { micGainDb: -6 } });
+  assert.deepEqual(enginePatch('monitorGainDb', null), { soundboard: { monitorGainDb: null } });
   assert.deepEqual(enginePatch('outputId', null), { soundboard: { outputId: null } });
   assert.deepEqual(enginePatch('pushToTalkKey', 'F13'), { soundboard: { pushToTalkKey: 'F13' } });
+});
+
+test('the dB ranges are the shell’s', () => {
+  assert.deepEqual({ ...MIC_GAIN_RANGE }, { min: -40, max: 12 });
+  assert.deepEqual({ ...MONITOR_GAIN_RANGE }, { min: -40, max: 6 });
+  assert.deepEqual({ ...OFFSET_RANGE }, { min: -20, max: 12 });
+});
+
+test('a gain slider goes mute, then every dB of its range, and back', () => {
+  for (const range of [MIC_GAIN_RANGE, MONITOR_GAIN_RANGE]) {
+    assert.equal(gainToSlider(null, range), 0, 'mute is the first position');
+    assert.equal(gainToSlider(undefined, range), 0, 'no gain is mute, not NaN');
+    assert.equal(sliderToGain(0, range), null, 'the first position is mute');
+    assert.equal(gainToSlider(range.min, range), 1, 'the lowest gain is the second position');
+    assert.equal(sliderToGain(1, range), range.min);
+    const last = range.max - range.min + 1;
+    assert.equal(gainToSlider(range.max, range), last);
+    assert.equal(sliderToGain(last, range), range.max);
+    for (let db = range.min; db <= range.max; db += 1) {
+      const position = gainToSlider(db, range);
+      assert.equal(sliderToGain(position, range), db, `${db} dB`);
+    }
+    // Positions out of the slider land on its ends.
+    assert.equal(sliderToGain(last + 5, range), range.max);
+    assert.equal(sliderToGain(-3, range), null);
+    assert.equal(gainToSlider(range.max + 9, range), last);
+    assert.equal(gainToSlider(range.min - 9, range), 1, 'a gain under the range is not mute');
+  }
+});
+
+test('a dB value reads with its sign and the real minus', () => {
+  assert.equal(dbLabel(null), 'muet');
+  assert.equal(dbLabel(undefined), 'muet');
+  assert.equal(dbLabel(0), '0 dB');
+  assert.equal(dbLabel(6), '+6 dB');
+  assert.equal(dbLabel(-12), '\u221212 dB');
+  assert.doesNotMatch(dbLabel(-12), /-/, 'a hyphen instead of the minus sign');
+});
+
+test('the voice line: unknown, learned, then the gain applied', () => {
+  assert.equal(
+    VOICE_UNKNOWN,
+    "Ta voix n'a pas encore été entendue : parle dans une application (Discord…) ou lance le test",
+  );
+  assert.equal(voiceStatus({ micMode: 'voice', voiceLufs: null, micGainDb: 0, apoInstalled: true }), VOICE_UNKNOWN);
+  assert.equal(
+    voiceStatus({ micMode: 'voice', voiceLufs: -24, micGainDb: -6, apoInstalled: true }),
+    'Ta voix : \u221224 LUFS (apprise en parlant) \u2192 gain appliqué \u22126 dB',
+  );
+  assert.equal(
+    voiceStatus({ micMode: 'voice', voiceLufs: -23.6, micGainDb: 3, apoInstalled: true }),
+    'Ta voix : \u221224 LUFS (apprise en parlant) \u2192 gain appliqué +3 dB',
+    'the loudness is rounded to the dB',
+  );
+  // No minus sign on a loudness that is not negative.
+  assert.equal(
+    voiceStatus({ micMode: 'voice', voiceLufs: -0.2, micGainDb: undefined, apoInstalled: true }),
+    'Ta voix : 0 LUFS (apprise en parlant)',
+  );
+  assert.equal(
+    voiceStatus({ micMode: 'voice', voiceLufs: 3, micGainDb: undefined, apoInstalled: true }),
+    'Ta voix : 3 LUFS (apprise en parlant)',
+  );
+  // The applied gain not read yet: the voice alone.
+  assert.equal(
+    voiceStatus({ micMode: 'voice', voiceLufs: -24, micGainDb: undefined, apoInstalled: true }),
+    'Ta voix : \u221224 LUFS (apprise en parlant)',
+  );
+  // The microphone state not read yet: the voice line as if installed.
+  assert.equal(voiceStatus({ micMode: 'voice', voiceLufs: null, micGainDb: 0, apoInstalled: null }), VOICE_UNKNOWN);
+  // A fixed gain needs no voice line.
+  assert.equal(voiceStatus({ micMode: 'fixed', voiceLufs: -24, micGainDb: -6, apoInstalled: true }), '');
+});
+
+test('without the LiveChat microphone, the line points to « Micro (soundboard) »', () => {
+  for (const micMode of ['voice', 'fixed']) {
+    const missing = voiceStatus({ micMode, voiceLufs: -24, micGainDb: 0, apoInstalled: false });
+    assert.match(missing, /non installé/);
+    assert.match(missing, /« Micro \(soundboard\) »/);
+    const off = voiceStatus({ micMode, voiceLufs: -24, micGainDb: 0, apoInstalled: true, apoDisabled: true });
+    assert.match(off, /désactivé/);
+    assert.match(off, /« Micro \(soundboard\) »/);
+  }
+});
+
+test('the meter says why the voice is not measured', () => {
+  assert.equal(meterVoiceNote('ok'), '');
+  const notes = ['apo_missing', 'apo_disabled', 'mic_failed', 'unknown', undefined].map(meterVoiceNote);
+  for (const note of notes) {
+    assert.ok(note.trim() !== '');
+  }
+  assert.match(notes[0], /non installé/);
+  assert.match(notes[0], /« Micro \(soundboard\) »/);
+  assert.match(notes[1], /désactivé/);
+  assert.match(notes[1], /« Micro \(soundboard\) »/);
+  assert.equal(new Set(notes.slice(0, 3)).size, 3, 'two reasons read the same');
+  assert.equal(notes[3], notes[2], 'an unknown answer reads as a microphone that failed');
 });
 
 test('the two modes are offered, cut first', () => {

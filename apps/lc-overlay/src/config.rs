@@ -2313,6 +2313,65 @@ mod tests {
     }
 
     #[test]
+    fn every_soundboard_bound_is_read_inclusive() {
+        // (key, lowest accepted, highest accepted)
+        let bounds = [
+            ("micOffsetDb", MIN_OFFSET_DB, MAX_OFFSET_DB),
+            ("micGainDb", MIN_GAIN_DB, MAX_MIC_GAIN_DB),
+            ("monitorGainDb", MIN_GAIN_DB, MAX_MONITOR_GAIN_DB),
+        ];
+        assert_eq!(
+            bounds.map(|(_, min, max)| (min, max)),
+            [(-20, 12), (-40, 12), (-40, 6)]
+        );
+        let read = |settings: &SoundboardSettings, key: &str| match key {
+            "micOffsetDb" => Some(settings.mic_offset_db),
+            "micGainDb" => settings.mic_gain_db,
+            _ => settings.monitor_gain_db,
+        };
+        let defaults = SoundboardSettings::default();
+        for (key, min, max) in bounds {
+            for accepted in [min, max] {
+                let (config, warnings) =
+                    OverlayConfig::from_json_value(&json!({ "soundboard": { key: accepted } }));
+                assert!(warnings.is_empty(), "{key} = {accepted}: {warnings:?}");
+                assert_eq!(read(&config.soundboard, key), Some(accepted), "{key}");
+            }
+            for refused in [min - 1, max + 1] {
+                let (config, warnings) =
+                    OverlayConfig::from_json_value(&json!({ "soundboard": { key: refused } }));
+                assert_eq!(warnings.len(), 1, "{key} = {refused}: {warnings:?}");
+                assert_eq!(read(&config.soundboard, key), read(&defaults, key), "{key}");
+            }
+        }
+        // The learned voice: −70 and 0 LUFS are believable, just past is not.
+        for accepted in [-70.0, 0.0] {
+            let (config, warnings) =
+                OverlayConfig::from_json_value(&json!({ "soundboard": { "voiceLufs": accepted } }));
+            assert!(warnings.is_empty(), "voiceLufs = {accepted}: {warnings:?}");
+            assert_eq!(config.soundboard.voice_lufs, Some(accepted));
+            let mut settings = SoundboardSettings {
+                voice_lufs: Some(accepted),
+                ..SoundboardSettings::default()
+            };
+            settings.normalize();
+            assert_eq!(settings.voice_lufs, Some(accepted), "normalize keeps it");
+        }
+        for refused in [-70.1, 0.1] {
+            let (config, warnings) =
+                OverlayConfig::from_json_value(&json!({ "soundboard": { "voiceLufs": refused } }));
+            assert_eq!(warnings.len(), 1, "voiceLufs = {refused}: {warnings:?}");
+            assert_eq!(config.soundboard.voice_lufs, None);
+            let mut settings = SoundboardSettings {
+                voice_lufs: Some(refused),
+                ..SoundboardSettings::default()
+            };
+            settings.normalize();
+            assert_eq!(settings.voice_lufs, None, "normalize drops {refused}");
+        }
+    }
+
+    #[test]
     fn an_invalid_soundboard_field_keeps_its_default_alone() {
         let (config, warnings) = OverlayConfig::from_json_value(&json!({
             "soundboard": {

@@ -1827,4 +1827,40 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.field, "soundboard");
     }
+
+    #[test]
+    fn every_soundboard_db_bound_is_inclusive() {
+        let base = paired_config();
+        // (key, lowest accepted, highest accepted)
+        let bounds = [
+            ("micOffsetDb", -20, 12),
+            ("micGainDb", -40, 12),
+            ("monitorGainDb", -40, 6),
+        ];
+        for (key, min, max) in bounds {
+            for accepted in [min, max] {
+                let patched = apply_settings_patch(
+                    &base,
+                    &json!({ "soundboard": { key: accepted } }),
+                    &sample_displays(),
+                )
+                .unwrap_or_else(|error| panic!("{key} = {accepted} refused: {error:?}"));
+                let stored = match key {
+                    "micOffsetDb" => Some(patched.soundboard.mic_offset_db),
+                    "micGainDb" => patched.soundboard.mic_gain_db,
+                    _ => patched.soundboard.monitor_gain_db,
+                };
+                assert_eq!(stored, Some(accepted), "{key} = {accepted}");
+            }
+            for refused in [min - 1, max + 1] {
+                let error = apply_settings_patch(
+                    &base,
+                    &json!({ "soundboard": { key: refused } }),
+                    &sample_displays(),
+                )
+                .expect_err(&format!("{key} = {refused} accepted"));
+                assert_eq!(error.field, format!("soundboard.{key}"));
+            }
+        }
+    }
 }

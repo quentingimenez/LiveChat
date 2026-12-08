@@ -921,3 +921,87 @@ fn the_tap_stamps_stay_on_the_clock_under_a_drifting_microphone() {
         ahead / 10_000
     );
 }
+
+/// Ticks every 5 ms from `from` for `ms`, with the APO reading; gives the
+/// levels the engine published after each tick.
+fn levels_while_running(
+    core: &mut Core,
+    ring: &OwnedRing,
+    reader: &mut Reader,
+    from: u64,
+    ms: u64,
+) -> Vec<Option<f32>> {
+    let view = ring.view();
+    let cell = core.sound_level();
+    let mut levels = Vec::new();
+    for now in (from..from + ms).step_by(5) {
+        core.tick(tick(now, Some(view), None));
+        levels.push(cell.load());
+        if (now - from) % 10 == 5 {
+            let mut buf = vec![0.0; 480];
+            process_block(&view, reader, now, &mut buf);
+        }
+    }
+    levels
+}
+
+#[test]
+fn the_level_of_a_sound_counts_the_microphone_gain_and_ends_with_it() {
+    let ring = ring();
+    let mut reader = Reader::claim(&ring.view(), 1, 48_000, 1).unwrap();
+    let mut core = Core::new(
+        Settings {
+            mic_gain: 2.0,
+            ..Settings::default()
+        },
+        QPC,
+    );
+    // 0.5 at gain 2.0 is a full-scale 1.0: 0 dBFS.
+    core.mixer().play("a", clip_of(9_600, |_| 0.5), 1.0);
+    let levels = levels_while_running(&mut core, &ring, &mut reader, 1, 1_500);
+    let heard: Vec<f32> = levels.iter().flatten().copied().collect();
+    assert!(!heard.is_empty(), "a level is published while it plays");
+    for level in &heard {
+        assert!(level.abs() < 0.5, "level {level} dBFS, expected about 0");
+    }
+    assert_eq!(
+        levels.last().copied().flatten(),
+        None,
+        "no level once the sound and its linger are over"
+    );
+    assert!(!core.is_audible(), "nothing audible any more");
+}
+
+#[test]
+fn the_level_is_none_with_a_muted_microphone_gain() {
+    let ring = ring();
+    let mut reader = Reader::claim(&ring.view(), 1, 48_000, 1).unwrap();
+    let mut core = Core::new(
+        Settings {
+            mic_gain: 0.0,
+            ..Settings::default()
+        },
+        QPC,
+    );
+    core.mixer().play("a", clip_of(9_600, |_| 0.5), 1.0);
+    let levels = levels_while_running(&mut core, &ring, &mut reader, 1, 200);
+    assert!(levels.iter().all(Option::is_none), "{levels:?}");
+}
+
+#[test]
+fn the_level_is_none_before_any_sound_and_audibility_follows_the_sound() {
+    let ring = ring();
+    let mut reader = Reader::claim(&ring.view(), 1, 48_000, 1).unwrap();
+    let mut core = Core::new(Settings::default(), QPC);
+    let levels = levels_while_running(&mut core, &ring, &mut reader, 1, 100);
+    assert!(levels.iter().all(Option::is_none));
+    assert!(!core.is_audible());
+    core.mixer().play("a", clip_of(48_000, |_| 0.25), 1.0);
+    core.tick(tick(105, Some(ring.view()), None));
+    assert!(core.is_audible(), "a sound is playing");
+    let level = core.sound_level().load();
+    assert!(
+        level.is_some_and(|db| (db + 12.04).abs() < 0.5),
+        "{level:?}"
+    );
+}

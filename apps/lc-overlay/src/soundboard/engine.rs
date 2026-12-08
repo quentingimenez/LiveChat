@@ -9,6 +9,7 @@
 //! push-to-talk key) sits behind [`Io`], so the loop runs in the Linux tests
 //! with a fake one; the Windows one is [`WinIo`].
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -16,6 +17,7 @@ use std::time::Duration;
 
 use lc_audio::decode::Clip;
 use lc_audio::engine::{Core, MonitorSink, Settings, Tick};
+use lc_audio::levels::LevelCell;
 use lc_audio::loudness::SOUND_MIC_LUFS;
 use lc_audio::mixer::{Mixer, Mode};
 use lc_audio::ptt::PttAction;
@@ -337,6 +339,17 @@ impl<I: Io> Loop<'_, I> {
     }
 }
 
+/// What the mixing thread tells the others about the sounds it sends to the
+/// microphone.
+#[derive(Debug, Default)]
+pub struct Meter {
+    /// Level in dBFS after the microphone gain (see
+    /// [`Core::sound_level`]).
+    pub level: Arc<LevelCell>,
+    /// A sound is audible in the microphone, its linger included.
+    pub audible: AtomicBool,
+}
+
 /// The loop only polls its queue while a sound plays (it never waits for a
 /// command then) or once no one can send; otherwise it blocks on it.
 fn polls_commands(busy: bool, senders_gone: bool) -> bool {
@@ -350,11 +363,14 @@ pub fn run<I: Io>(
     commands: &Receiver<Command>,
     config: EngineConfig,
     shared: &Mutex<Playback>,
+    meter: &Meter,
     publish: &dyn Fn(Playback),
 ) {
     let mode = config.mode();
+    let mut core = Core::new(config.core.clone(), io.qpc_frequency());
+    core.share_sound_level(Arc::clone(&meter.level));
     let mut state = Loop {
-        core: Core::new(config.core.clone(), io.qpc_frequency()),
+        core,
         io,
         config,
         pressed: None,
@@ -391,6 +407,7 @@ pub fn run<I: Io>(
         }
         if let Some(reply) = reply {
             state.shutdown();
+            meter.audible.store(false, Ordering::Relaxed);
             reply.send(()).ok();
             return;
         }
@@ -400,6 +417,9 @@ pub fn run<I: Io>(
         } else {
             state.io.prepare(now_ms, false, None);
         }
+        meter
+            .audible
+            .store(state.core.is_audible(), Ordering::Relaxed);
         let view = Playback::of(state.core.mixer_ref(), state.config.mode());
         *shared.lock().unwrap_or_else(PoisonError::into_inner) = view.clone();
         if let Some(view) = state.throttle.offer(now_ms, view) {
@@ -412,12 +432,14 @@ pub fn run<I: Io>(
         }
     }
     state.shutdown();
+    meter.audible.store(false, Ordering::Relaxed);
 }
 
 /// The mixing thread and its queue.
 pub struct Engine {
     commands: Sender<Command>,
     playback: Arc<Mutex<Playback>>,
+    meter: Arc<Meter>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -433,16 +455,19 @@ impl Engine {
         let (commands, receiver) = mpsc::channel();
         let playback = Arc::new(Mutex::new(Playback::idle(config.mode())));
         let shared = Arc::clone(&playback);
+        let meter = Arc::new(Meter::default());
+        let shared_meter = Arc::clone(&meter);
         let thread = std::thread::Builder::new()
             .name("soundboard-mix".into())
             .spawn(move || {
                 let mut io = make_io();
-                run(&mut io, &receiver, config, &shared, &publish);
+                run(&mut io, &receiver, config, &shared, &shared_meter, &publish);
             })
             .map_err(|error| error.to_string())?;
         Ok(Engine {
             commands,
             playback,
+            meter,
             thread: Some(thread),
         })
     }
@@ -458,6 +483,17 @@ impl Engine {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// The level of the sounds sent to the microphone (dBFS, `None` when
+    /// none is audible there).
+    pub fn sound_level(&self) -> Arc<LevelCell> {
+        Arc::clone(&self.meter.level)
+    }
+
+    /// A sound is audible in the microphone (its linger included).
+    pub fn is_audible(&self) -> bool {
+        self.meter.audible.load(Ordering::Relaxed)
     }
 
     /// Stops the thread: voice unmuted, key released, producer idle.
@@ -923,9 +959,16 @@ mod tests {
         drop(sender);
         let published = Mutex::new(Vec::new());
         let shared = Mutex::new(Playback::idle(SoundboardMode::Cut));
-        run(io, &receiver, config(settings), &shared, &|view| {
-            published.lock().unwrap().push(view);
-        });
+        run(
+            io,
+            &receiver,
+            config(settings),
+            &shared,
+            &Meter::default(),
+            &|view| {
+                published.lock().unwrap().push(view);
+            },
+        );
         published.into_inner().unwrap()
     }
 
@@ -1257,7 +1300,14 @@ mod tests {
         // The fake clock moves only when the loop sleeps: wait for the
         // shutdown in real time between ticks.
         let mut slow = SlowIo(&mut io);
-        run(&mut slow, &receiver, config(settings), &shared, &|_view| {});
+        run(
+            &mut slow,
+            &receiver,
+            config(settings),
+            &shared,
+            &Meter::default(),
+            &|_view| {},
+        );
         answer.recv_timeout(Duration::from_secs(1)).unwrap();
         drop(queued.join().unwrap());
         let f13 = lc_win_audio::keys::scan_code("F13").unwrap();

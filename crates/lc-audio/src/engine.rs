@@ -22,11 +22,13 @@
 //! out, so no block holds the end of one sound and the start of the next.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use lc_mic_ring::{produce, set_gain, set_voice_muted, View};
 
 use crate::drift::DriftController;
 use crate::fill::{FillController, FillReport};
+use crate::levels::{rms_dbfs, LevelCell};
 use crate::mixer::{Mixer, Mode, MAX_GAIN};
 use crate::ptt::{PttAction, PttMachine};
 use crate::stream::{MicResampler, MonitorResampler};
@@ -186,6 +188,10 @@ pub struct Core {
     mixed: Vec<f32>,
     /// The device's frames of the current tick.
     device: Vec<f32>,
+    /// Level of the sounds sent to the microphone (after its gain).
+    sound_level: Arc<LevelCell>,
+    /// A sound is audible in the microphone (its linger included).
+    audible: bool,
 }
 
 /// A gain bounded to `0..=MAX_GAIN` (not finite: 0).
@@ -220,7 +226,27 @@ impl Core {
             block: vec![0.0; RENDER_FRAMES * CHANNELS],
             mixed: Vec::new(),
             device: Vec::new(),
+            sound_level: Arc::new(LevelCell::default()),
+            audible: false,
         }
+    }
+
+    /// The level, in dBFS, of the sounds sent to the microphone, after its
+    /// gain: the RMS of what the last tick mixed. `None` when no sound is
+    /// audible there or the gain is 0.
+    pub fn sound_level(&self) -> Arc<LevelCell> {
+        Arc::clone(&self.sound_level)
+    }
+
+    /// Publishes the level in `cell` instead of in the engine's own.
+    pub fn share_sound_level(&mut self, cell: Arc<LevelCell>) {
+        self.sound_level = cell;
+    }
+
+    /// A sound is audible in the microphone as of the last tick (the end of
+    /// it still leaving included).
+    pub fn is_audible(&self) -> bool {
+        self.audible
     }
 
     pub fn settings(&self) -> &Settings {
@@ -299,6 +325,8 @@ impl Core {
 
         // Audible in the microphone until its end left the resampler.
         let audible = self.mixer.is_active() || now_ms < self.linger_until;
+        self.audible = audible;
+        self.publish_level(audible);
         if let Some(view) = ring.as_ref() {
             set_voice_muted(view, self.settings.mute_voice && audible);
         }
@@ -311,6 +339,18 @@ impl Core {
             self.end_tap_block();
         }
         report
+    }
+
+    /// Stores the level of this tick's mix, after the microphone gain. A
+    /// tick that mixed nothing keeps the last level while audible.
+    fn publish_level(&self, audible: bool) {
+        let gain = bounded(self.settings.mic_gain);
+        if !audible || gain <= 0.0 {
+            self.sound_level.store(None);
+        } else if !self.mixed.is_empty() {
+            let level = rms_dbfs(&self.mixed).map(|dbfs| dbfs + 20.0 * gain.log10());
+            self.sound_level.store(level);
+        }
     }
 
     /// The microphone: tops the ring up with the mix, resampled to its rate.
@@ -559,6 +599,8 @@ impl Core {
             mic.clear();
         }
         self.linger_until = 0;
+        self.audible = false;
+        self.sound_level.store(None);
         self.end_tap_block();
         self.ptt.release_now()
     }

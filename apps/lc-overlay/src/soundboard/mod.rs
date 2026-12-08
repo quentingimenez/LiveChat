@@ -26,6 +26,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use lc_audio::levels::LevelCell;
 use lc_audio::loudness::SOUND_MIC_LUFS;
 use lc_audio::select::{self, Selector};
 use lc_audio::tap::MixTap;
@@ -176,6 +177,20 @@ impl SoundboardState {
             engine: Mutex::new(None),
             sound_lufs: Mutex::new(SOUND_MIC_LUFS),
         }
+    }
+
+    /// The level of the sounds sent to the microphone, in dBFS after its
+    /// gain; empty while none is audible (or without an engine).
+    pub fn sound_level(&self) -> Arc<LevelCell> {
+        match lock(&self.engine).as_ref() {
+            Some(engine) => engine.sound_level(),
+            None => Arc::new(LevelCell::default()),
+        }
+    }
+
+    /// A sound is audible in the microphone, its linger included.
+    pub fn is_audible(&self) -> bool {
+        lock(&self.engine).as_ref().is_some_and(Engine::is_audible)
     }
 
     /// The active guild's soundboard, as of the last sync.
@@ -829,6 +844,33 @@ mod tests {
         ] {
             assert_eq!(state.run(&action), Err(PlayError::NoEngine), "{action:?}");
         }
+    }
+
+    #[test]
+    fn the_state_reports_the_sound_sent_to_the_microphone() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(&dir, &["a"]);
+        assert!(!state.is_audible());
+        assert_eq!(state.sound_level().load(), None);
+        let synced = snapshot(json!([entry("ia", None, "a")]));
+        state.replace_snapshot(Some(synced.clone()));
+        state.cache.track(Some(&synced));
+        let play = SoundboardAction::Play {
+            item_id: "ia".into(),
+        };
+        assert_eq!(state.run(&play), Ok(()));
+        decode_all(&state);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !state.is_audible() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(state.is_audible(), "the sound is audible in the microphone");
+        assert_eq!(state.run(&SoundboardAction::Stop), Ok(()));
+        let engine = lock(&state.engine).take();
+        if let Some(mut engine) = engine {
+            engine.shutdown();
+        }
+        assert!(!state.is_audible(), "nothing once the engine is gone");
     }
 
     #[test]

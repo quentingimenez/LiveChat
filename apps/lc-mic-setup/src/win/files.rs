@@ -126,17 +126,24 @@ fn secure_dir(path: &Path, grants: &[&str]) -> Res<()> {
 
 /// [`secure_dir`] with another owner: unelevated, the tests can only give
 /// the folder to the current user.
+///
+/// The grants are set on the folder alone; what is inside inherits them.
+/// Given with `/T`, icacls would skip the `(OI)(CI)` grants on every file
+/// and leave it without any: unreadable, and the next run's `/setowner`
+/// would fail on it.
 fn secure_dir_for(path: &Path, owner: &str, grants: &[&str]) -> Res<()> {
     remove_link(path)?;
     fs::create_dir_all(path).map_err(|e| format!("create {}: {e}", path.display()))?;
     // No `/C`: with it icacls exits 0 even when it changed nothing.
-    icacls(&["/setowner", owner, "/T", "/Q"], path)?;
-    // `/grant:r` replaces the rights of the SIDs it lists, no others: the
-    // rights a user left on a folder made before us would stay.
+    icacls(&["/setowner", owner, "/Q"], path)?;
+    // Everything inside inherits again, so the owner gets its rights
+    // back on a file an older run left without any; `/grant:r` alone
+    // would keep the rights a user left on what was made before us.
     icacls(&["/reset", "/T", "/Q"], path)?;
+    icacls(&["/setowner", owner, "/T", "/Q"], path)?;
     let mut args = vec!["/inheritance:r", "/grant:r"];
     args.extend_from_slice(grants);
-    args.extend_from_slice(&["/T", "/Q"]);
+    args.push("/Q");
     icacls(&args, path)
 }
 
@@ -581,12 +588,89 @@ mod tests {
         plant_rights(&inside);
         let owner = format!("*{}", current_user_sid());
         secure_dir_for(&dir, &owner, &PARENT_GRANTS).unwrap();
-        let expected = aces(&[("FA", "SY"), ("FA", "BA"), (READ, "BU"), (READ, "LS")]);
-        for path in [&dir, &inside] {
-            let (_, flags, granted) = parts(&sddl(path));
-            assert!(flags.contains('P'), "inheritance cut: {flags}");
-            assert_eq!(granted, expected, "{}", path.display());
+        let grants = [("FA", "SY"), ("FA", "BA"), (READ, "BU"), (READ, "LS")];
+        let (_, flags, granted) = parts(&sddl(&dir));
+        assert!(flags.contains('P'), "inheritance cut: {flags}");
+        assert_eq!(granted, aces(&grants));
+        // What is inside only inherits the folder's grants.
+        let (_, flags, granted) = parts(&sddl(&inside));
+        assert!(!flags.contains('P'), "inheritance kept inside: {flags}");
+        let inherited: Vec<String> = aces(&grants)
+            .into_iter()
+            .map(|ace| ace.replace(";OICI;", ";OICIID;"))
+            .collect();
+        assert_eq!(granted, inherited);
+    }
+
+    /// The grants of `grants` as a file inherits them from its folder.
+    fn inherited(grants: &[(&str, &str)]) -> Vec<String> {
+        aces(grants)
+            .into_iter()
+            .map(|ace| ace.replace(";OICI;", ";ID;"))
+            .collect()
+    }
+
+    /// Empties the DACL of `file`, as the helper's `/grant:r … (OI)(CI)`
+    /// used to: icacls skips such grants on a file, which then has none.
+    fn empty_dacl(file: &Path) {
+        icacls(&["/inheritance:r", "/Q"], file).unwrap();
+        assert!(fs::read(file).is_err(), "{} still readable", file.display());
+    }
+
+    /// Files already in the folder (a log, what an older install left)
+    /// inherit the folder's grants: they stay readable, and the next run
+    /// can set their owner again. Runs unelevated, the folder given to the
+    /// current user.
+    #[test]
+    fn files_already_in_the_folder_inherit_its_grants() {
+        let temp = tempfile::tempdir().unwrap();
+        let _reset = ResetAcl(temp.path());
+        let dir = temp.path().join("LiveChat");
+        let log = dir.join("MicApo").join("setup.log");
+        fs::create_dir_all(log.parent().unwrap()).unwrap();
+        fs::write(&log, b"log").unwrap();
+        let me = current_user_sid();
+        let owner = format!("*{me}");
+        // The owner keeps full control, as the administrators do for real:
+        // the second run sets the owner again.
+        let full = format!("{owner}:(OI)(CI)F");
+        let mut grants = PARENT_GRANTS.to_vec();
+        grants.push(&full);
+        let expected = inherited(&[
+            ("FA", "SY"),
+            ("FA", "BA"),
+            (READ, "BU"),
+            (READ, "LS"),
+            ("FA", &me),
+        ]);
+        for run in ["first", "second"] {
+            secure_dir_for(&dir, &owner, &grants)
+                .unwrap_or_else(|error| panic!("{run} run: {error}"));
+            let (_, _, granted) = parts(&sddl(&log));
+            assert_eq!(granted, expected, "{run} run");
+            assert_eq!(fs::read(&log).unwrap(), b"log", "{run} run");
         }
+    }
+
+    /// A file an older helper left without any grant is repaired, not a
+    /// failure of every later installation.
+    #[test]
+    fn a_file_left_without_grants_is_repaired() {
+        let temp = tempfile::tempdir().unwrap();
+        let _reset = ResetAcl(temp.path());
+        let dir = temp.path().join("LiveChat");
+        let log = dir.join("MicApoSpike").join("apo.log");
+        fs::create_dir_all(log.parent().unwrap()).unwrap();
+        fs::write(&log, b"log").unwrap();
+        empty_dacl(&log);
+        let owner = format!("*{}", current_user_sid());
+        secure_dir_for(&dir, &owner, &PARENT_GRANTS).unwrap();
+        let (_, _, granted) = parts(&sddl(&log));
+        assert_eq!(
+            granted,
+            inherited(&[("FA", "SY"), ("FA", "BA"), (READ, "BU"), (READ, "LS")])
+        );
+        assert_eq!(fs::read(&log).unwrap(), b"log");
     }
 
     /// Elevated (the CI runner), the log folder and its parent get the
@@ -601,6 +685,9 @@ mod tests {
         let dir = parent.join("MicApo");
         fs::create_dir_all(&parent).unwrap();
         plant_rights(&parent);
+        // Left by an older install.
+        let old = parent.join("old.log");
+        fs::write(&old, b"old").unwrap();
         let before = sddl(&parent);
         let result = prepare_data_dir(&dir);
         if super::super::fake::elevated() {
@@ -608,8 +695,13 @@ mod tests {
             let (owner, flags, granted) = parts(&sddl(&parent));
             assert_eq!(owner, "BA");
             assert!(flags.contains('P'), "inheritance cut: {flags}");
-            let expected = aces(&[("FA", "SY"), ("FA", "BA"), (READ, "BU"), (READ, "LS")]);
-            assert_eq!(granted, expected, "before: {before}");
+            let grants = [("FA", "SY"), ("FA", "BA"), (READ, "BU"), (READ, "LS")];
+            assert_eq!(granted, aces(&grants), "before: {before}");
+            let (owner, _, granted) = parts(&sddl(&old));
+            assert_eq!(owner, "BA");
+            assert_eq!(granted, inherited(&grants), "a file inside inherits");
+            // The next run sets the owner again on it.
+            prepare_data_dir(&dir).unwrap();
             let (owner, flags, granted) = parts(&sddl(&dir));
             assert_eq!(owner, "BA");
             assert!(flags.contains('P'), "inheritance cut: {flags}");

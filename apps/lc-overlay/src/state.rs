@@ -113,10 +113,26 @@ impl AppState {
 
     /// Applique une mutation puis persiste le fichier. En cas d'échec d'écriture,
     /// la valeur en mémoire est laissée inchangée (sémantique `saveConfig` legacy).
+    ///
+    /// The loudness of the user's voice is the voice thread's alone
+    /// ([`AppState::set_voice_lufs`]): the live value stays, even when the
+    /// mutation puts back a config built from an earlier snapshot
+    /// (`settings_set`, a remote `device.settings`, a pairing).
     pub fn update_config<F>(&self, mutate: F) -> Result<OverlayConfig, String>
     where
         F: FnOnce(&mut OverlayConfig),
     {
+        self.write_config(|config| {
+            let voice_lufs = config.soundboard.voice_lufs;
+            mutate(config);
+            config.soundboard.voice_lufs = voice_lufs;
+        })
+    }
+
+    fn write_config(
+        &self,
+        mutate: impl FnOnce(&mut OverlayConfig),
+    ) -> Result<OverlayConfig, String> {
         let mut guard = self.lock_config();
         let mut next = guard.clone();
         mutate(&mut next);
@@ -126,15 +142,10 @@ impl AppState {
         Ok(next)
     }
 
-    /// Replaces the settings with `candidate` (`settings_set`), built from
-    /// an earlier snapshot. The loudness of the voice is the voice thread's
-    /// alone: the live value stays, even one written since the snapshot.
-    pub fn replace_settings(&self, candidate: &OverlayConfig) -> Result<OverlayConfig, String> {
-        self.update_config(|config| {
-            let voice_lufs = config.soundboard.voice_lufs;
-            *config = candidate.clone();
-            config.soundboard.voice_lufs = voice_lufs;
-        })
+    /// Saves the loudness of the user's voice (the voice thread only); the
+    /// other writers cannot change it ([`AppState::update_config`]).
+    pub fn set_voice_lufs(&self, lufs: f32) -> Result<OverlayConfig, String> {
+        self.write_config(|config| config.soundboard.voice_lufs = Some(lufs))
     }
 
     pub fn overlay_ready(&self) -> bool {
@@ -642,24 +653,35 @@ mod tests {
     }
 
     #[test]
-    fn replacing_the_settings_keeps_the_voice_learned_meanwhile() {
+    fn a_config_built_from_a_snapshot_keeps_the_voice_learned_meanwhile() {
         let (_dir, store) = temp_store();
         let state = AppState::new(store);
-        // `settings_set` builds its candidate from a snapshot…
+        // `settings_set`, a remote `device.settings` or a pairing build their
+        // config from a snapshot…
         let mut candidate = state.config_snapshot();
         candidate.show_text = false;
         // …while the voice thread saves the voice's loudness.
-        state
-            .update_config(|config| config.soundboard.voice_lufs = Some(-24.0))
-            .expect("voice saved");
-        let saved = state.replace_settings(&candidate).expect("replaced");
+        let voiced = state.set_voice_lufs(-24.0).expect("voice saved");
+        assert_eq!(voiced.soundboard.voice_lufs, Some(-24.0));
+        let saved = state
+            .update_config(|config| *config = candidate.clone())
+            .expect("replaced");
         assert!(!saved.show_text, "the new settings are applied");
         assert_eq!(saved.soundboard.voice_lufs, Some(-24.0));
         assert_eq!(state.config_snapshot().soundboard.voice_lufs, Some(-24.0));
-        // A candidate carrying another value never replaces the live one.
+        // A config carrying another value never replaces the live one…
         candidate.soundboard.voice_lufs = Some(-40.0);
-        let saved = state.replace_settings(&candidate).expect("replaced");
+        let saved = state
+            .update_config(|config| *config = candidate.clone())
+            .expect("replaced");
         assert_eq!(saved.soundboard.voice_lufs, Some(-24.0));
+        // …only the voice thread does, and it reaches the file.
+        state.set_voice_lufs(-31.5).expect("voice saved");
+        let reloaded = AppState::new(ConfigStore::new(state.config_path().to_path_buf()));
+        assert_eq!(
+            reloaded.config_snapshot().soundboard.voice_lufs,
+            Some(-31.5)
+        );
     }
 
     #[test]

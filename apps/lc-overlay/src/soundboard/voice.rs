@@ -109,10 +109,9 @@ impl VoiceTracker {
     /// read at `now_ms`. While a sound of the board is `audible` they keep
     /// the filter going but are not learned.
     pub fn read(&mut self, samples: &[f32], rate: u32, lost: u64, audible: bool, now_ms: u64) {
-        if !(MIN_RATE..=MAX_RATE).contains(&rate) {
-            return;
-        }
-        if samples.is_empty() {
+        // Nothing heard, or samples at a rate out of bounds (a section
+        // written by something else): the level lapses.
+        if samples.is_empty() || !(MIN_RATE..=MAX_RATE).contains(&rate) {
             if self
                 .heard_ms
                 .is_none_or(|heard| now_ms.saturating_sub(heard) >= LEVEL_LAPSE_MS)
@@ -207,12 +206,18 @@ impl VoiceTap {
 }
 
 /// Saves the voice's loudness in the settings (the same lock and file as
-/// `settings_set`), then the microphone gain follows it.
-pub fn save_voice_lufs(app: &AppHandle<Wry>, lufs: f32) {
-    let state = app.state::<AppState>();
-    match state.update_config(|config| config.soundboard.voice_lufs = Some(lufs)) {
-        Ok(saved) => super::apply_settings(app, &saved.soundboard),
-        Err(error) => tracing::warn!(%error, "loudness of the voice not saved"),
+/// `settings_set`), then the microphone gain follows it; gives the value
+/// saved, or `None` when the write failed.
+pub fn save_voice_lufs(app: &AppHandle<Wry>, lufs: f32) -> Option<Option<f32>> {
+    match app.state::<AppState>().set_voice_lufs(lufs) {
+        Ok(saved) => {
+            super::reconfigure(app);
+            Some(saved.soundboard.voice_lufs)
+        }
+        Err(error) => {
+            tracing::warn!(%error, "loudness of the voice not saved");
+            None
+        }
     }
 }
 
@@ -299,6 +304,8 @@ fn run(app: &AppHandle<Wry>, stop: &Stop, level: &LevelCell) {
     let mut link: Option<MicLink> = None;
     let mut tap = VoiceTap::default();
     let mut tracker = VoiceTracker::new();
+    // Only this thread writes it: read once, then kept here.
+    let mut saved = saved_voice_lufs(app);
     loop {
         if link.is_none() {
             match MicLink::open() {
@@ -321,16 +328,18 @@ fn run(app: &AppHandle<Wry>, stop: &Stop, level: &LevelCell) {
             tap.feed(&open.view(), &mut tracker, audible, now_ms());
         }
         level.store(tracker.level());
-        if let Some(lufs) = tracker.pending_save(saved_voice_lufs(app), now_ms()) {
-            save_voice_lufs(app, lufs);
+        if let Some(lufs) = tracker.pending_save(saved, now_ms()) {
+            if let Some(written) = save_voice_lufs(app, lufs) {
+                saved = written;
+            }
         }
         if !stop.wait(POLL) {
             break;
         }
     }
     level.store(None);
-    if let Some(lufs) = tracker.final_save(saved_voice_lufs(app)) {
-        save_voice_lufs(app, lufs);
+    if let Some(lufs) = tracker.final_save(saved) {
+        let _written = save_voice_lufs(app, lufs);
     }
 }
 
@@ -415,6 +424,15 @@ mod tests {
         now += LEVEL_LAPSE_MS;
         tracker.read(&[], RATE, 0, false, now);
         assert_eq!(tracker.level(), None);
+        // Samples at a rate out of bounds (a section written by something
+        // else) are not the voice: the level lapses all the same.
+        speak(&mut tracker, RATE, -30.0, 1, false, &mut now);
+        assert!(tracker.level().is_some());
+        for _ in 0..3 {
+            now += 100;
+            tracker.read(&[0.5; 4_800], 1, 0, false, now);
+        }
+        assert_eq!(tracker.level(), None, "no frozen meter");
     }
 
     #[test]

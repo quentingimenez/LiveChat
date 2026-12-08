@@ -394,6 +394,18 @@ impl SoundboardState {
         )))
     }
 
+    /// Sends the settings `settings` reads to the engine, read under the
+    /// lock of the configurations so that none older reaches it after.
+    fn configure_latest(
+        &self,
+        settings: impl FnOnce() -> SoundboardSettings,
+    ) -> Result<EngineConfig, PlayError> {
+        let sound_lufs = lock(&self.sound_lufs);
+        let config = EngineConfig::from_settings(&settings(), *sound_lufs);
+        self.send(Command::Configure(config.clone()))?;
+        Ok(config)
+    }
+
     /// Reconfigures the engine when the sound reference of the decoded
     /// sounds moved by [`engine::REFERENCE_STEP_DB`] or more since the last
     /// configuration; gives the configuration sent.
@@ -616,6 +628,17 @@ pub fn shutdown(app: &AppHandle<Wry>) {
 pub fn apply_settings(app: &AppHandle<Wry>, settings: &SoundboardSettings) {
     let state = app.state::<SoundboardState>();
     if let Err(error) = state.configure(settings) {
+        tracing::debug!(code = error.code(), "réglages de soundboard non appliqués");
+    }
+}
+
+/// The engine takes the settings as they are now (the voice thread saved
+/// the voice's loudness).
+fn reconfigure(app: &AppHandle<Wry>) {
+    let configured = app
+        .state::<SoundboardState>()
+        .configure_latest(|| app.state::<AppState>().config_snapshot().soundboard);
+    if let Err(error) = configured {
         tracing::debug!(code = error.code(), "réglages de soundboard non appliqués");
     }
 }
@@ -899,6 +922,29 @@ mod tests {
         assert_eq!(state.voice_level().load(), None);
         state.voice_level.store(Some(-31.5));
         assert_eq!(state.voice_level().load(), Some(-31.5));
+    }
+
+    #[test]
+    fn the_latest_settings_reach_the_engine_against_the_current_reference() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(&dir, &[]);
+        *lock(&state.sound_lufs) = -15.0;
+        let settings = SoundboardSettings {
+            voice_lufs: Some(-24.0),
+            ..SoundboardSettings::default()
+        };
+        assert_eq!(
+            state.configure_latest(|| settings.clone()),
+            Ok(EngineConfig::from_settings(&settings, -15.0))
+        );
+        let engine = lock(&state.engine).take();
+        if let Some(mut engine) = engine {
+            engine.shutdown();
+        }
+        assert_eq!(
+            state.configure_latest(|| settings.clone()),
+            Err(PlayError::NoEngine)
+        );
     }
 
     #[test]

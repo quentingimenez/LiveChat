@@ -14,7 +14,7 @@
 // one guild sets on this device.
 
 import { run } from '../core/api.js';
-import { acceleratorFromEvent, ALTGR_HINT, BARE_KEY_MESSAGE, UNSUPPORTED_KEY, UNSUPPORTED_KEY_MESSAGE, cancelsCapture } from '../core/accelerators.js';
+import { acceleratorFromEvent, ALTGR_HINT, typingKeyWarning, UNSUPPORTED_KEY, UNSUPPORTED_KEY_MESSAGE, cancelsCapture } from '../core/accelerators.js';
 import { resizeAvatar } from '../core/avatar.js';
 import { avatarNode, h, icon, markSettingsDirty, registerIcons, resetOnDoubleClick, settingsControlActive, settingsFormDirty, SLIDER_RESET_HINT } from '../core/dom.js';
 import { setDeviceSettings } from '../core/device-settings.js';
@@ -816,7 +816,7 @@ function renderShortcutRow(action, label, accelerator) {
     ? h(
         'p',
         { class: 'settings-hint is-inline settings-shortcut-capture' },
-        'Appuie sur la combinaison… (Échap seul pour annuler)',
+        'Appuie sur une touche ou une combinaison… (Échap seul pour annuler)',
       )
     : null;
   return h(
@@ -1281,9 +1281,9 @@ document.addEventListener('keydown', (event) => {
     notify(UNSUPPORTED_KEY_MESSAGE, true);
     return;
   }
-  if (accelerator === undefined) {
-    notify(BARE_KEY_MESSAGE, true);
-    return;
+  const warning = typingKeyWarning(accelerator);
+  if (warning) {
+    notify(warning);
   }
   const action = shortcutCapture;
   const keyLabel = capturedKeyLabel(event);

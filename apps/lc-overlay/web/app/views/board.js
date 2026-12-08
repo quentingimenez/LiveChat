@@ -5,7 +5,7 @@ import { performAction } from '../core/action-ui.js';
 import { afterNextClick } from '../core/after-click.js';
 import { contextMenuOpen, isEditable, openContextMenu } from '../core/contextmenu.js';
 import { findAction } from '../core/find-shortcut.js';
-import { acceleratorFromEvent, BARE_KEY_MESSAGE, UNSUPPORTED_KEY, UNSUPPORTED_KEY_MESSAGE, cancelsCapture } from '../core/accelerators.js';
+import { acceleratorFromEvent, typingKeyWarning, UNSUPPORTED_KEY, UNSUPPORTED_KEY_MESSAGE, cancelsCapture } from '../core/accelerators.js';
 import { ARTWORK_MESSAGES, artworkExtension, droppedArtworkLink, fetchArtwork, MAX_ARTWORK_BYTES, pickArtworkFile } from '../core/artwork.js';
 import { backToTopBehavior, showsBackToTop } from '../core/back-to-top.js';
 import {
@@ -2854,7 +2854,7 @@ function shortcutControl(item, shortcut) {
         title: 'Annuler',
         onClick: cancelCapture,
       },
-      'Appuie sur la combinaison…',
+      'Appuie sur une touche…',
       h('kbd', null, 'Échap'),
     );
   }
@@ -2905,9 +2905,9 @@ document.addEventListener('keydown', (event) => {
     notify(UNSUPPORTED_KEY_MESSAGE, true);
     return;
   }
-  if (accelerator === undefined) {
-    notify(BARE_KEY_MESSAGE, true);
-    return;
+  const warning = typingKeyWarning(accelerator);
+  if (warning) {
+    notify(warning);
   }
   const keyLabel = capturedKeyLabel(event);
   state.capturing = false;

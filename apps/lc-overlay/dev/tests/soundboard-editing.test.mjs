@@ -30,7 +30,7 @@ after(() => harness.dom.restore());
 const { shell, emit, state, viewRoot, open, settle, settleMany, dialogRoot, pad, section, drawerPart, writes, toastMessages, menuItems } = harness;
 const { closeContextMenu } = await import('../../web/app/core/contextmenu.js');
 const { icon } = await import('../../web/app/core/dom.js');
-const { BARE_KEY_MESSAGE, UNSUPPORTED_KEY_MESSAGE } = await import('../../web/app/core/accelerators.js');
+const { TYPING_KEY_WARNING, UNSUPPORTED_KEY_MESSAGE } = await import('../../web/app/core/accelerators.js');
 const { lostReason, VOLUME_MAX, VOLUME_MIN } = await import('../../web/app/views/soundboard-model.js');
 // The window loads every view before painting: the board registers the
 // shared icons the soundboard draws too.
@@ -327,22 +327,20 @@ test('the shortcut field defines, changes, clears and explains a lost shortcut',
   assert.ok(drawerPart('.sb-shortcut').classList.contains('is-empty'));
 });
 
-test('the capture waits for a real combination and stops when the tab is left', async () => {
+test('the capture waits for a real key and stops when the tab is left', async () => {
   await openDrawer('s-bruh');
   drawerPart('.sb-shortcut').click();
   await settle();
   const recording = drawerPart('.sb-shortcut');
   assert.ok(recording.classList.contains('is-capturing'));
   assert.equal(recording.getAttribute('title'), 'Annuler');
-  assert.match(recording.textContent, /^Appuie sur la combinaison…/);
+  assert.match(recording.textContent, /^Appuie sur une touche…/);
   assert.equal(recording.querySelector('kbd').textContent, 'Échap');
 
   // A lone modifier keeps recording.
   assert.equal(key('Control', 17, { ctrlKey: true }), false, 'the key does not reach the page');
   assert.ok(drawerPart('.sb-shortcut.is-capturing'));
-  // A bare key and a key Windows cannot register are refused, recording goes on.
-  key('a', 65);
-  assert.ok(toastMessages().includes(BARE_KEY_MESSAGE));
+  // A key Windows cannot register is refused, recording goes on.
   key('Dead', 0, { ctrlKey: true });
   assert.ok(toastMessages().includes(UNSUPPORTED_KEY_MESSAGE));
   assert.ok(drawerPart('.sb-shortcut.is-capturing'));
@@ -363,6 +361,47 @@ test('the capture waits for a real combination and stops when the tab is left', 
   await settleMany();
   assert.equal(writes().length, 0, 'nothing was recorded');
   assert.equal(shell.commands.filter((entry) => entry.name === 'soundboard_check_accelerator').length, 0);
+});
+
+test('a key pressed alone is recorded, and a typing key says it is captured everywhere', async () => {
+  shell.answers.set('soundboard_check_accelerator', { ok: true });
+  await openDrawer('s-bruh');
+
+  // A key that types nothing is saved without a word.
+  drawerPart('.sb-shortcut').click();
+  await settle();
+  assert.equal(key('F13', 124), false, 'the key does not reach the page');
+  await settleMany();
+  assert.equal(writes().at(-1).body.accelerator, 'F13');
+  assert.equal(drawerPart('.sb-shortcut').querySelector('kbd').textContent, 'F13');
+  assert.deepEqual(harness.toasts(), []);
+  assert.equal(shell.commands.filter((entry) => entry.name === 'soundboard_check_accelerator').at(-1).payload.accelerator, 'F13');
+
+  // A letter alone is saved too, with a warning that is not an error.
+  drawerPart('.sb-shortcut').click();
+  await settle();
+  key('x', 88);
+  await settleMany();
+  assert.equal(writes().at(-1).body.accelerator, 'X');
+  assert.deepEqual(harness.toasts(), [{ message: TYPING_KEY_WARNING, error: false }]);
+});
+
+test('Escape pressed alone cancels the capture, with a modifier it is recorded', async () => {
+  shell.answers.set('soundboard_check_accelerator', { ok: true });
+  await openDrawer('s-bruh');
+  drawerPart('.sb-shortcut').click();
+  await settle();
+  key('Escape', 27);
+  await settleMany();
+  assert.equal(drawerPart('.sb-shortcut.is-capturing'), null);
+  assert.equal(writes().length, 0);
+  assert.deepEqual(harness.toasts(), []);
+
+  drawerPart('.sb-shortcut').click();
+  await settle();
+  key('Escape', 27, { shiftKey: true });
+  await settleMany();
+  assert.equal(writes().at(-1).body.accelerator, 'Shift+Escape');
 });
 
 test('the character typed for a shortcut is remembered on this computer', async () => {
@@ -750,20 +789,16 @@ test('a capture refusal is said as an error, a success says nothing', async () =
   await openDrawer('s-bruh');
   drawerPart('.sb-shortcut').click();
   await settle();
-  key('a', 65);
-  key('Dead', 0, { ctrlKey: true });
-  assert.deepEqual(harness.toasts(), [
-    { message: BARE_KEY_MESSAGE, error: true },
-    { message: UNSUPPORTED_KEY_MESSAGE, error: true },
-  ]);
+  key('!', 223);
+  assert.deepEqual(harness.toasts(), [{ message: UNSUPPORTED_KEY_MESSAGE, error: true }]);
   key('5', 53, { ctrlKey: true });
   await settleMany();
   assert.equal(writes().at(-1).body.accelerator, 'CommandOrControl+5');
-  assert.equal(harness.toasts().length, 2, 'a saved shortcut adds no toast');
+  assert.equal(harness.toasts().length, 1, 'a saved shortcut adds no toast');
   // A sound played from the drawer says nothing either.
   drawerPart('.sb-drawer-play').click();
   await settleMany();
-  assert.equal(harness.toasts().length, 2);
+  assert.equal(harness.toasts().length, 1);
 });
 
 test('a write that lands after a guild switch says nothing', async () => {

@@ -9,8 +9,11 @@
 // `event.key` is only used to remember the character a punctuation key types
 // (see shortcut-labels.js).
 
-export const BARE_KEY_MESSAGE =
-  'Utilise Ctrl, Alt ou Maj avec une lettre, un chiffre, une touche F, une flèche ou une touche spéciale.';
+// A key pressed alone is a valid global shortcut (like Soundpad), but a key
+// that types a character is then captured in every application: the views say
+// so when one is saved, without refusing it.
+export const TYPING_KEY_WARNING =
+  'Cette touche seule sera captée partout dans Windows tant que le raccourci est actif : tu ne pourras plus la taper ailleurs.';
 
 // global-hotkey has no name for a few Windows virtual keys (the French `!`/`§`
 // key, dead keys, IME keys). The capture cannot produce an accelerator for
@@ -139,6 +142,33 @@ const KEY_LABELS = {
   Quote: "'",
 };
 
+// Names (after the modifiers) of the keys that type a character, or edit the
+// text being typed: letters, digits, punctuation, Space, Enter, Tab, Backspace.
+const TYPING_KEY_NAMES = new Set([
+  'Space',
+  'Enter',
+  'Tab',
+  'Backspace',
+  'Semicolon',
+  'Equal',
+  'Comma',
+  'Minus',
+  'Period',
+  'Slash',
+  'Backquote',
+  'BracketLeft',
+  'Backslash',
+  'BracketRight',
+  'Quote',
+]);
+
+// The warning to show when `accelerator` is one such key pressed alone, else
+// null. A combination ("Ctrl+S") is never one of these names, so a key with a
+// modifier does not warn: it stays usable by itself everywhere.
+export function typingKeyWarning(accelerator) {
+  return /^[A-Z0-9]$/.test(accelerator) || TYPING_KEY_NAMES.has(accelerator) ? TYPING_KEY_WARNING : null;
+}
+
 // Escape pressed alone cancels a capture; with a modifier it is recorded.
 export function cancelsCapture(event) {
   return event.key === 'Escape' && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey;
@@ -162,10 +192,10 @@ function keyNameFromVirtualKey(keyCode) {
   return VK_NAMES[keyCode] || null;
 }
 
-// Converts a keydown event to a Tauri accelerator. Returns null while only
-// modifiers are held, undefined for a bare key (it would capture typing in
-// every application), UNSUPPORTED_KEY when a modifier is held but the key has
-// no name global-hotkey can register.
+// Converts a keydown event to a Tauri accelerator, with or without modifiers.
+// Returns null while there is nothing to record yet (only modifiers held, or
+// Escape alone, which cancels the capture instead) and UNSUPPORTED_KEY when the
+// key has no name global-hotkey can register.
 export function acceleratorFromEvent(event) {
   const key = event.key;
   if (MODIFIER_KEYS.includes(key)) {
@@ -181,8 +211,8 @@ export function acceleratorFromEvent(event) {
   if (event.shiftKey) {
     parts.push('Shift');
   }
-  if (parts.length === 0) {
-    return undefined;
+  if (cancelsCapture(event)) {
+    return null;
   }
   if (key === 'Dead') {
     return UNSUPPORTED_KEY;

@@ -11,6 +11,8 @@ import {
   acceleratorFromEvent,
   acceleratorLabel,
   cancelsCapture,
+  TYPING_KEY_WARNING,
+  typingKeyWarning,
   UNSUPPORTED_KEY,
 } from '../../web/app/core/accelerators.js';
 
@@ -257,7 +259,7 @@ test('cancelsCapture only accepts Escape pressed alone', () => {
   assert.equal(cancelsCapture(keyEvent({})), false);
 });
 
-test('acceleratorFromEvent waits on modifiers and refuses bare keys', () => {
+test('acceleratorFromEvent waits on a lone modifier', () => {
   assert.equal(
     acceleratorFromEvent(keyEvent({ key: 'Control', code: 'ControlLeft', keyCode: 17, ctrlKey: true })),
     null,
@@ -266,17 +268,84 @@ test('acceleratorFromEvent waits on modifiers and refuses bare keys', () => {
     acceleratorFromEvent(keyEvent({ key: 'Meta', code: 'MetaLeft', keyCode: 91, metaKey: true })),
     null,
   );
-  assert.equal(acceleratorFromEvent(keyEvent({})), undefined);
+});
+
+test('acceleratorFromEvent accepts a key pressed alone', () => {
+  // Like Soundpad: a global shortcut does not need a modifier. The accelerator
+  // is the bare key name, which global-hotkey parses as a single-key hotkey.
+  const bare = [
+    [{ key: 'F13', code: 'F13', keyCode: 124 }, 'F13'],
+    [{ key: 'F1', code: 'F1', keyCode: 112 }, 'F1'],
+    [{ key: 'Pause', code: 'Pause', keyCode: 19 }, 'Pause'],
+    [{ key: '5', code: 'Numpad5', keyCode: 101 }, 'num5'],
+    [{ key: '+', code: 'NumpadAdd', keyCode: 107 }, 'NumpadAdd'],
+    [{ key: 's', code: 'KeyS', keyCode: 83 }, 'S'],
+    [{ key: '&', code: 'Digit1', keyCode: 49 }, '1'],
+    [{ key: ' ', code: 'Space', keyCode: 32 }, 'Space'],
+    [{ key: 'ArrowUp', code: 'ArrowUp', keyCode: 38 }, 'ArrowUp'],
+    [{ key: 'Insert', code: 'Insert', keyCode: 45 }, 'Insert'],
+    [{ key: 'MediaPlayPause', code: 'MediaPlayPause', keyCode: 179 }, 'MediaPlayPause'],
+    // AZERTY ":" is VK_OEM_PERIOD, as with a modifier.
+    [{ key: ':', code: 'Period', keyCode: 190 }, 'Period'],
+  ];
+  for (const [overrides, expected] of bare) {
+    assert.equal(acceleratorFromEvent(keyEvent(overrides)), expected, overrides.key);
+  }
+});
+
+test('acceleratorFromEvent keeps Escape alone for cancelling the capture', () => {
+  // Escape pressed alone is never an accelerator: the views cancel the capture
+  // (cancelsCapture), and a caller that asks anyway keeps waiting.
   assert.equal(
     acceleratorFromEvent(keyEvent({ key: 'Escape', code: 'Escape', keyCode: 27 })),
-    undefined,
+    null,
   );
-  // Without a modifier, an unsupported key is a bare key, not a registration
-  // error.
+  assert.equal(
+    acceleratorFromEvent(keyEvent({ ctrlKey: true, key: 'Escape', code: 'Escape', keyCode: 27 })),
+    'CommandOrControl+Escape',
+  );
+});
+
+test('acceleratorFromEvent still refuses a bare key global-hotkey cannot name', () => {
   assert.equal(
     acceleratorFromEvent(keyEvent({ key: '!', code: 'Slash', keyCode: 223 })),
-    undefined,
+    UNSUPPORTED_KEY,
   );
+  assert.equal(
+    acceleratorFromEvent(keyEvent({ key: 'Dead', code: 'BracketRight', keyCode: 221 })),
+    UNSUPPORTED_KEY,
+  );
+  assert.equal(
+    acceleratorFromEvent(keyEvent({ key: 'Unidentified', code: 'Unidentified', keyCode: 0 })),
+    UNSUPPORTED_KEY,
+  );
+});
+
+test('typingKeyWarning warns about a key that types a character, only when alone', () => {
+  // The warning tells the user what the key will do, not just that it is risky.
+  assert.match(TYPING_KEY_WARNING, /captée partout dans Windows/);
+  for (const accelerator of ['S', '1', 'Space', 'Enter', 'Tab', 'Backspace', 'Period', 'Semicolon', 'Quote']) {
+    assert.equal(typingKeyWarning(accelerator), TYPING_KEY_WARNING, accelerator);
+  }
+  // Keys that type nothing, and any combination with a modifier, do not warn.
+  for (const accelerator of [
+    'F13',
+    'Pause',
+    'num5',
+    'NumpadAdd',
+    'ArrowUp',
+    'Insert',
+    'PrintScreen',
+    'MediaPlayPause',
+    'CommandOrControl+S',
+    'Alt+Space',
+    'Shift+1',
+    '',
+    null,
+    undefined,
+  ]) {
+    assert.equal(typingKeyWarning(accelerator), null, String(accelerator));
+  }
 });
 
 test('acceleratorLabel renders a readable accelerator', () => {

@@ -17,7 +17,8 @@ use super::plan::{
 };
 use super::registry::{Registrar, Registry};
 use super::{
-    apply_and_report, checked_accelerator, replace_media_bindings, replace_settings, Session,
+    accelerators_match, apply_and_report, checked_accelerator, replace_media_bindings,
+    replace_settings, Session,
 };
 use crate::config::{MediaBindings, ShortcutSettings};
 use crate::soundboard::{SoundboardAction, SoundboardBinding};
@@ -1325,9 +1326,159 @@ fn an_accelerator_that_does_not_parse_is_an_error_not_a_free_combination() {
     assert!(free.ok);
 }
 
+// --- keys pressed alone -----------------------------------------------------
+
+/// Every key name the capture of the board can produce (accelerators.js).
+fn captured_key_names() -> Vec<String> {
+    let mut names: Vec<String> = [
+        "Backspace",
+        "Tab",
+        "Enter",
+        "Pause",
+        "CapsLock",
+        "Escape",
+        "Space",
+        "PageUp",
+        "PageDown",
+        "End",
+        "Home",
+        "ArrowLeft",
+        "ArrowUp",
+        "ArrowRight",
+        "ArrowDown",
+        "PrintScreen",
+        "Insert",
+        "Delete",
+        "NumpadMultiply",
+        "NumpadAdd",
+        "NumpadSubtract",
+        "NumpadDecimal",
+        "NumpadDivide",
+        "NumLock",
+        "ScrollLock",
+        "AudioVolumeMute",
+        "AudioVolumeDown",
+        "AudioVolumeUp",
+        "MediaTrackNext",
+        "MediaTrackPrevious",
+        "MediaStop",
+        "MediaPlayPause",
+        "Semicolon",
+        "Equal",
+        "Comma",
+        "Minus",
+        "Period",
+        "Slash",
+        "Backquote",
+        "BracketLeft",
+        "Backslash",
+        "BracketRight",
+        "Quote",
+    ]
+    .iter()
+    .map(|name| name.to_string())
+    .collect();
+    names.extend(('A'..='Z').map(String::from));
+    names.extend(('0'..='9').map(String::from));
+    names.extend((0..=9).map(|digit| format!("num{digit}")));
+    names.extend((1..=24).map(|number| format!("F{number}")));
+    names
+}
+
+#[test]
+fn every_key_the_capture_names_is_a_valid_accelerator_alone() {
+    for name in captured_key_names() {
+        assert!(os_id(&name).is_some(), "{name} alone does not parse");
+        let with_modifier = format!("CommandOrControl+{name}");
+        assert!(os_id(&with_modifier).is_some(), "{with_modifier}");
+        assert_ne!(
+            Key::of(&name),
+            Key::of(&with_modifier),
+            "{name} alone is not the combination with Ctrl"
+        );
+        let all = [entry(Source::Shortcut, "Ctrl+1", "stop")];
+        let checked = checked_accelerator(&all, &name, None, None)
+            .unwrap_or_else(|_| panic!("{name} alone is refused"));
+        assert!(checked.ok, "{name} alone is free");
+    }
+}
+
+#[test]
+fn a_key_alone_is_the_same_key_under_its_aliases() {
+    for (left, right) in [
+        ("F13", "f13"),
+        ("A", "KeyA"),
+        ("a", " KeyA "),
+        ("1", "Digit1"),
+    ] {
+        assert_eq!(Key::of(left), Key::of(right), "{left} / {right}");
+        assert!(accelerators_match(left, right), "{left} / {right}");
+    }
+    assert_ne!(Key::of("F13"), Key::of("F14"));
+    assert_ne!(Key::of("A"), Key::of("Alt+A"));
+}
+
+#[test]
+fn a_key_alone_that_does_not_parse_is_still_an_error() {
+    let all = [entry(Source::Shortcut, "Ctrl+1", "stop")];
+    // A modifier on its own is not a key, and neither is an unknown name.
+    for invalid in ["Ctrl", "Shift", "Alt", "Dead", "F25", "ab"] {
+        assert!(
+            checked_accelerator(&all, invalid, None, None).is_err(),
+            "{invalid:?}"
+        );
+    }
+}
+
+#[test]
+fn a_key_alone_is_refused_when_taken_and_registered_once_otherwise() {
+    let all = [entry(Source::SoundboardSound, "F13", "boom")];
+    assert!(
+        !checked_accelerator(&all, "f13", None, None)
+            .expect("parses")
+            .ok
+    );
+    assert!(
+        checked_accelerator(&all, "Ctrl+F13", None, None)
+            .expect("parses")
+            .ok
+    );
+
+    let mut os = FakeOs::taking(&["Pause"]);
+    let mut registry = Registry::default();
+    registry.apply(
+        &mut os,
+        vec![
+            entry(Source::SoundboardSound, "F13", "boom"),
+            entry(Source::SoundboardCategory, "f13", "cat"),
+            entry(Source::MediaBinding, "Pause", "media"),
+            entry(Source::Shortcut, "A", "letter"),
+            entry(Source::SoundboardSound, "Ctrl+A", "chord"),
+        ],
+    );
+    assert!(os.doubles.is_empty(), "registered twice: {:?}", os.doubles);
+    assert!(os.holds("F13") && os.holds("A") && os.holds("Ctrl+A"));
+    assert!(!os.holds("Pause"), "the OS refused it");
+    let mut reported = lost(registry.conflicts());
+    reported.sort_by_key(|(label, _, _)| *label);
+    assert_eq!(
+        reported,
+        vec![
+            ("cat", Reason::Conflict, Some("boom")),
+            ("media", Reason::OsRefused, None),
+        ]
+    );
+}
+
 // --- properties -------------------------------------------------------------
 
-const POOL: [&str; 8] = [
+const POOL: [&str; 14] = [
+    "F13",
+    "f13",
+    "A",
+    "KeyA",
+    "Pause",
+    "Ctrl+Pause",
     "Ctrl+1",
     "Control+1",
     "CommandOrControl+1",

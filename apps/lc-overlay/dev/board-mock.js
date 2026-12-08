@@ -566,9 +566,6 @@
       return false;
     }
     const parts = value.split('+');
-    if (parts.length < 2) {
-      return false;
-    }
     const modifiers = /^(CommandOrControl|Command|Cmd|Control|Ctrl|Alt|Option|Shift|Super|Meta)$/i;
     if (!parts.slice(0, -1).every((part) => modifiers.test(part))) {
       return false;

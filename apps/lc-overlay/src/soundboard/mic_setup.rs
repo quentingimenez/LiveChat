@@ -131,6 +131,16 @@ pub fn status_from_output(code: Option<i32>, stdout: &str) -> Result<Status, Str
     }
 }
 
+/// The helper's message for a run started at `started` (seconds since the
+/// Unix epoch): a failure recorded before it belongs to an earlier run.
+pub fn failure_since(status: &Status, started: u64) -> Option<&str> {
+    status
+        .last_failure
+        .as_ref()
+        .filter(|failure| failure.at >= started)
+        .map(|failure| failure.message.as_str())
+}
+
 /// Payload of `mic_setup_run`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -321,9 +331,11 @@ mod platform {
     };
     use serde_json::Value;
 
+    use lc_mic_setup::status::{unix_now, Status};
+
     use super::{
-        build_view, command_for, reason_for_exit, status_from_output, MicDevice, MicRunResponse,
-        MicSetupView, MicTestResponse, TestTone,
+        build_view, command_for, failure_since, reason_for_exit, status_from_output, MicDevice,
+        MicRunResponse, MicSetupView, MicTestResponse, TestTone,
     };
 
     /// `CREATE_NO_WINDOW`: `status` runs without flashing a console.
@@ -374,27 +386,29 @@ mod platform {
         }
     }
 
+    /// `lc-mic-setup status`, or why it is not available. Blocking.
+    fn read_status(helper: Option<&Path>) -> Result<Status, String> {
+        let helper = helper.ok_or_else(|| "missing_helper".to_owned())?;
+        match std::process::Command::new(helper)
+            .arg("status")
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            Ok(output) => status_from_output(
+                output.status.code(),
+                &String::from_utf8_lossy(&output.stdout),
+            ),
+            Err(error) => {
+                tracing::warn!(%error, "lc-mic-setup status impossible");
+                Err("status_failed".to_owned())
+            }
+        }
+    }
+
     /// The section's view: helper status plus the active microphones.
     /// Blocking (runs the helper).
     pub fn read_view(helper: Option<&Path>) -> MicSetupView {
-        let status = match helper {
-            None => Err("missing_helper".to_owned()),
-            Some(helper) => match std::process::Command::new(helper)
-                .arg("status")
-                .creation_flags(CREATE_NO_WINDOW)
-                .output()
-            {
-                Ok(output) => status_from_output(
-                    output.status.code(),
-                    &String::from_utf8_lossy(&output.stdout),
-                ),
-                Err(error) => {
-                    tracing::warn!(%error, "lc-mic-setup status impossible");
-                    Err("status_failed".to_owned())
-                }
-            },
-        };
-        build_view(status, devices())
+        build_view(read_status(helper), devices())
     }
 
     /// Runs the helper elevated for a `mic_setup_run` payload. Blocking
@@ -416,14 +430,27 @@ mod platform {
             return respond(Some("busy"));
         };
         tracing::info!(args = ?command.to_args(), "lc-mic-setup élevé");
+        let started = unix_now();
         match run_elevated(helper, &command.to_args(), parent) {
             Ok(Elevated::Cancelled) => respond(Some("cancelled")),
             Ok(Elevated::Exited(code)) => {
-                let reason = reason_for_exit(code);
-                if let Some(reason) = reason {
-                    tracing::warn!(code, reason, "lc-mic-setup a échoué");
+                let Some(reason) = reason_for_exit(code) else {
+                    return respond(None);
+                };
+                // The elevated helper's output is lost: it records why it
+                // failed, and `status` reads it back.
+                let status = read_status(Some(helper));
+                let message = status
+                    .as_ref()
+                    .ok()
+                    .and_then(|status| failure_since(status, started))
+                    .unwrap_or("(aucun message du helper)");
+                tracing::warn!(code, reason, message, "lc-mic-setup a échoué");
+                MicRunResponse {
+                    ok: false,
+                    reason: Some(reason.to_owned()),
+                    view: build_view(status, devices()),
                 }
-                respond(reason)
             }
             Err(error) => {
                 tracing::warn!(%error, "lancement élevé de lc-mic-setup impossible");
@@ -826,6 +853,7 @@ mod tests {
                 disabled: false,
                 backup: true,
             }),
+            last_failure: None,
         }
     }
 
@@ -882,6 +910,7 @@ mod tests {
             bundled_version: 2,
             registered: true,
             installed: None,
+            last_failure: None,
         };
         let view = build_view(Ok(orphan), Vec::new());
         assert!(view.orphan && !view.installed && !view.needs_repair);
@@ -889,6 +918,7 @@ mod tests {
             bundled_version: 2,
             registered: false,
             installed: None,
+            last_failure: None,
         };
         let view = build_view(Ok(nothing), Vec::new());
         assert!(view.available && !view.orphan && !view.installed);
@@ -914,6 +944,7 @@ mod tests {
             bundled_version: 2,
             registered: false,
             installed: None,
+            last_failure: None,
         };
         assert_eq!(status_from_output(Some(4), &empty.to_text()), Ok(empty));
         for code in [None, Some(1), Some(3), Some(7)] {
@@ -927,6 +958,27 @@ mod tests {
             status_from_output(Some(0), "garbage"),
             Err("status_failed".to_owned())
         );
+    }
+
+    #[test]
+    fn only_a_failure_of_this_run_is_reported() {
+        use lc_mic_setup::status::LastFailure;
+        let started = 1_765_000_000;
+        let mut status = installed_status(true, Some(2));
+        assert_eq!(failure_since(&status, started), None, "no failure");
+        for (at, reported) in [
+            (started - 60, false),
+            (started - 1, false),
+            (started, true),
+            (started + 3, true),
+        ] {
+            status.last_failure = Some(LastFailure::new(at, "Files: icacls refused"));
+            assert_eq!(
+                failure_since(&status, started),
+                reported.then_some("Files: icacls refused"),
+                "recorded at {at}"
+            );
+        }
     }
 
     #[test]

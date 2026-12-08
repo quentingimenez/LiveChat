@@ -3,7 +3,7 @@
 //! drive the uninstaller's prompt and the overlay's « Réparer » button.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use lc_mic_setup::status::{Installed, Status};
+use lc_mic_setup::status::{Installed, LastFailure, Status};
 use proptest::prelude::*;
 
 const ENDPOINT: &str = "{0.0.1.00000000}.{6e0a2d4c-1b7f-4a39-9c2e-5d8b7f1a0c33}";
@@ -23,6 +23,7 @@ fn status(registered: bool, installed: Option<Installed>) -> Status {
         bundled_version: 3,
         registered,
         installed,
+        last_failure: None,
     }
 }
 
@@ -36,6 +37,7 @@ fn an_installation_reads_back_whole() {
         bundled_version: 0,
         registered: false,
         installed: None,
+        last_failure: None,
     };
     assert_eq!(Status::parse(&nothing.to_text()), Some(nothing));
 }
@@ -111,6 +113,67 @@ fn repair_is_needed_for_a_missing_class_or_an_older_dll() {
     assert!(status(false, Some(installed(Some(3)))).needs_repair());
 }
 
+const ICACLS: &str = "Files: icacls C:\\ProgramData\\LiveChat /setowner *S-1-5-32-544 /T /Q: \
+    2 fichiers correctement traités ; échec du traitement de 1 fichiers";
+
+#[test]
+fn the_last_failure_reads_back_with_its_time_and_whole_message() {
+    let failure = LastFailure::new(1_765_000_000, ICACLS);
+    assert_eq!(
+        failure.to_value(),
+        format!("1765000000 {ICACLS}"),
+        "the registry value"
+    );
+    assert_eq!(
+        LastFailure::from_value(&failure.to_value()),
+        Some(failure.clone())
+    );
+    let mut with = status(false, None);
+    with.last_failure = Some(failure);
+    let text = with.to_text();
+    assert!(
+        text.contains(&format!("last_failure=1765000000 {ICACLS}\n")),
+        "{text}"
+    );
+    assert_eq!(Status::parse(&text), Some(with));
+}
+
+#[test]
+fn a_failure_message_stays_on_one_line() {
+    let failure = LastFailure::new(7, "first\r\nregistered=true\nlast");
+    assert_eq!(failure.message, "first  registered=true last");
+    let mut with = status(false, None);
+    with.last_failure = Some(failure.clone());
+    let parsed = Status::parse(&with.to_text()).unwrap();
+    assert!(!parsed.registered, "no key smuggled onto its own line");
+    assert_eq!(parsed.last_failure, Some(failure));
+}
+
+#[test]
+fn a_malformed_failure_is_refused() {
+    for bad in ["", "x message", "-1 message", " message", "12x message"] {
+        assert_eq!(LastFailure::from_value(bad), None, "{bad:?}");
+    }
+    // The status line is trimmed: `12 ` arrives as `12`.
+    for empty in ["12", "12 "] {
+        assert_eq!(
+            LastFailure::from_value(empty),
+            Some(LastFailure::new(12, "")),
+            "an empty message is still a failure"
+        );
+    }
+    let text = "bundled_version=1\nregistered=false\ninstalled=false\nlast_failure=x y\n";
+    assert_eq!(Status::parse(text), None);
+}
+
+#[test]
+fn a_recorded_failure_alone_is_present_for_the_uninstaller_to_clear_it() {
+    let mut with = status(false, None);
+    with.last_failure = Some(LastFailure::new(1, "Files: ACL"));
+    assert!(with.present());
+    assert!(!with.needs_repair());
+}
+
 fn value() -> impl Strategy<Value = Option<String>> {
     proptest::option::of("[^\r\n]{0,40}".prop_map(|s| s.trim().to_owned()))
 }
@@ -130,13 +193,22 @@ fn any_status() -> impl Strategy<Value = Status> {
             disabled,
             backup,
         });
-    (any::<u32>(), any::<bool>(), proptest::option::of(record)).prop_map(
-        |(bundled_version, registered, installed)| Status {
-            bundled_version,
-            registered,
-            installed,
-        },
+    let failure = (any::<u64>(), "[^\r\n]{0,60}")
+        .prop_map(|(at, message)| LastFailure::new(at, message.trim()));
+    (
+        any::<u32>(),
+        any::<bool>(),
+        proptest::option::of(record),
+        proptest::option::of(failure),
     )
+        .prop_map(
+            |(bundled_version, registered, installed, last_failure)| Status {
+                bundled_version,
+                registered,
+                installed,
+                last_failure,
+            },
+        )
 }
 
 proptest! {

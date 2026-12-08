@@ -16,6 +16,48 @@ pub struct Status {
     pub registered: bool,
     /// Our installation record, if any.
     pub installed: Option<Installed>,
+    /// Why the last elevated command failed, until one succeeds: the
+    /// overlay cannot read the output of a helper it runs elevated.
+    pub last_failure: Option<LastFailure>,
+}
+
+/// Seconds since the Unix epoch: the clock of [`LastFailure::at`], for the
+/// helper that records a failure and the overlay that started the run.
+pub fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// An elevated command's failure, as the helper recorded it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LastFailure {
+    /// When, in seconds since the Unix epoch.
+    pub at: u64,
+    /// What failed, on one line.
+    pub message: String,
+}
+
+impl LastFailure {
+    /// The failure with `message` on one line (line breaks become spaces).
+    pub fn new(at: u64, message: &str) -> LastFailure {
+        LastFailure {
+            at,
+            message: message.replace(['\r', '\n'], " "),
+        }
+    }
+
+    /// `<at> <message>`: the registry value and the `status` line.
+    pub fn to_value(&self) -> String {
+        format!("{} {}", self.at, self.message)
+    }
+
+    /// Reads [`LastFailure::to_value`] back; `<at>` alone is an empty
+    /// message (the `status` line is trimmed).
+    pub fn from_value(value: &str) -> Option<LastFailure> {
+        let (at, message) = value.split_once(' ').unwrap_or((value, ""));
+        Some(LastFailure::new(at.parse().ok()?, message))
+    }
 }
 
 /// The installation record (`HKLM\SOFTWARE\LiveChat\MicApo`).
@@ -36,7 +78,7 @@ pub struct Installed {
 impl Status {
     /// True when something of ours is on this PC.
     pub fn present(&self) -> bool {
-        self.registered || self.installed.is_some()
+        self.registered || self.installed.is_some() || self.last_failure.is_some()
     }
 
     /// True when an installation needs `repair`: the class is not
@@ -68,6 +110,14 @@ impl Status {
             lines.push(format!("disabled={}", installed.disabled));
             lines.push(format!("backup={}", installed.backup));
         }
+        if let Some(failure) = &self.last_failure {
+            // `LastFailure::new` keeps it on one line; one built by hand
+            // with a break is dropped rather than split.
+            let value = failure.to_value();
+            if !value.contains(['\r', '\n']) {
+                lines.push(format!("last_failure={value}"));
+            }
+        }
         let mut text = lines.join("\n");
         text.push('\n');
         text
@@ -79,6 +129,7 @@ impl Status {
         let mut registered = None;
         let mut installed = None;
         let mut record = Installed::default();
+        let mut last_failure = None;
         for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
             let (key, value) = line.split_once('=')?;
             match key {
@@ -90,6 +141,7 @@ impl Status {
                 "dll" => record.dll = Some(value.to_owned()),
                 "disabled" => record.disabled = boolean(value)?,
                 "backup" => record.backup = boolean(value)?,
+                "last_failure" => last_failure = Some(LastFailure::from_value(value)?),
                 _ => {}
             }
         }
@@ -97,6 +149,7 @@ impl Status {
             bundled_version: bundled_version?,
             registered: registered?,
             installed: installed?.then_some(record),
+            last_failure,
         })
     }
 }

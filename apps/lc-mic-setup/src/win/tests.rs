@@ -484,6 +484,73 @@ fn status_reports_what_is_on_this_pc() {
     assert!(!read_status().unwrap().installed.unwrap().backup);
 }
 
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+/// The overlay sees why an elevated command failed: the failure is
+/// recorded with its exit and message, and `status` reports it.
+#[test]
+fn a_failure_is_recorded_with_its_message_for_the_overlay() {
+    let _hklm = Hklm::new();
+    vendor_mic(MIC);
+    let before = now();
+    let mut system = Recorder::new();
+    system.prepare = Err("icacls C:\\ProgramData\\LiveChat /setowner: refused".to_owned());
+    assert_eq!(execute(&mut system, &install(MIC)), Exit::Files);
+    let failure = read_status().unwrap().last_failure.unwrap();
+    assert_eq!(
+        failure.message,
+        "Files: icacls C:\\ProgramData\\LiveChat /setowner: refused"
+    );
+    assert!(failure.at >= before && failure.at <= now(), "{failure:?}");
+    let status = read_status().unwrap();
+    assert!(status.installed.is_none() && !status.registered);
+    assert_eq!(
+        status_exit(&status),
+        Exit::Ok,
+        "the uninstaller clears the record too"
+    );
+}
+
+#[test]
+fn the_next_success_clears_the_failure() {
+    let _hklm = Hklm::new();
+    vendor_mic(MIC);
+    let mut system = Recorder::new();
+    system.restart = Err("Audiosrv down".to_owned());
+    assert_eq!(execute(&mut system, &install(MIC)), Exit::Services);
+    assert!(read_status().unwrap().last_failure.is_some());
+    installed_on(MIC);
+    assert_eq!(read_status().unwrap().last_failure, None);
+}
+
+/// « Nothing installed » is an answer, not a failure: it records nothing,
+/// and an uninstall that finds nothing else clears an old failure.
+#[test]
+fn nothing_installed_records_nothing_and_uninstall_clears_an_old_failure() {
+    let _hklm = Hklm::new();
+    for command in [Command::Repair, Command::Disable, Command::Enable] {
+        assert_eq!(execute(&mut Recorder::new(), &command), Exit::NotInstalled);
+        assert_eq!(read_status().unwrap().last_failure, None, "{command:?}");
+    }
+    vendor_mic(MIC);
+    let mut system = Recorder::new();
+    system.dll = Err((true, "no DLL".to_owned()));
+    assert_eq!(execute(&mut system, &install(MIC)), Exit::MissingDll);
+    assert!(read_status().unwrap().last_failure.is_some());
+    assert_eq!(
+        execute(&mut Recorder::new(), &Command::Uninstall),
+        Exit::NotInstalled
+    );
+    let status = read_status().unwrap();
+    assert_eq!(status.last_failure, None);
+    assert_eq!(status_exit(&status), Exit::NotInstalled);
+}
+
 #[test]
 fn a_leftover_registration_alone_is_reported_present() {
     let _hklm = Hklm::new();

@@ -11,6 +11,7 @@ use lc_mic_ring::install::{
     VALUE_ENDPOINT, VALUE_USER_SID,
 };
 use lc_mic_setup::plan::{Endpoint, Value, COMPOSITE_MFX, DISABLE_SYSFX, MFX, MFX_MODES};
+use lc_mic_setup::status::LastFailure;
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_FILE_NOT_FOUND, ERROR_NOT_ALL_ASSIGNED, HANDLE, LUID,
 };
@@ -416,9 +417,14 @@ pub fn write_ours(values: &[(&str, Option<Value>)]) -> Res<()> {
 }
 
 pub fn delete_ours() -> Res<()> {
-    delete_tree(REGISTRY_KEY)?;
-    // The parent `SOFTWARE\LiveChat` goes too when it is left empty.
-    if let Some(parent) = REGISTRY_KEY.rsplit_once('\\').map(|(parent, _)| parent) {
+    delete_with_empty_parent(REGISTRY_KEY)
+}
+
+/// Deletes the key `path`, and its parent (`SOFTWARE\LiveChat`) when it
+/// is left without values nor subkeys.
+fn delete_with_empty_parent(path: &str) -> Res<()> {
+    delete_tree(path)?;
+    if let Some(parent) = path.rsplit_once('\\').map(|(parent, _)| parent) {
         let empty = open(parent, Mode::Read)?.is_some_and(|key| key.names().is_empty());
         if empty {
             // SAFETY: RegDeleteKeyW refuses a key that still has subkeys.
@@ -426,6 +432,32 @@ pub fn delete_ours() -> Res<()> {
         }
     }
     Ok(())
+}
+
+// ------------------------------------------------------------ last failure
+
+/// Key of the last failure, beside the installation record: a failed first
+/// installation leaves no record, and uninstall deletes the record.
+pub const FAILURE_KEY: &str = r"SOFTWARE\LiveChat\MicApoSetup";
+/// `REG_SZ`: [`LastFailure::to_value`].
+pub const VALUE_LAST_FAILURE: &str = "LastFailure";
+
+/// The recorded failure (`None` without one, or when it does not parse).
+pub fn read_failure() -> Res<Option<LastFailure>> {
+    Ok(open(FAILURE_KEY, Mode::Read)?
+        .and_then(|key| key.get_sz(VALUE_LAST_FAILURE))
+        .and_then(|value| LastFailure::from_value(&value)))
+}
+
+pub fn write_failure(failure: &LastFailure) -> Res<()> {
+    open(FAILURE_KEY, Mode::Write)?
+        .ok_or("LiveChat failure key")?
+        .set(VALUE_LAST_FAILURE, &Value::sz(&failure.to_value()))
+}
+
+/// Deletes the failure, with `SOFTWARE\LiveChat` when left empty.
+pub fn clear_failure() -> Res<()> {
+    delete_with_empty_parent(FAILURE_KEY)
 }
 
 /// A `REG_SZ` value.
@@ -775,6 +807,54 @@ mod tests {
             assert!(read_ours().unwrap().is_none());
             assert!(open(parent, Mode::Read).unwrap().is_some());
         }
+    }
+
+    #[test]
+    fn the_last_failure_reads_back_and_leaves_with_its_empty_parent() {
+        let _hklm = Hklm::new();
+        assert_eq!(read_failure().unwrap(), None);
+        clear_failure().unwrap();
+        let failure = LastFailure::new(1_765_000_000, "Files: icacls refused");
+        write_failure(&failure).unwrap();
+        assert_eq!(read_failure().unwrap(), Some(failure));
+        let replaced = LastFailure::new(1_765_000_001, "Registry: set Backup");
+        write_failure(&replaced).unwrap();
+        assert_eq!(read_failure().unwrap(), Some(replaced), "only the last one");
+
+        clear_failure().unwrap();
+        assert_eq!(read_failure().unwrap(), None);
+        assert!(open(FAILURE_KEY, Mode::Read).unwrap().is_none());
+        let parent = FAILURE_KEY.rsplit_once('\\').unwrap().0;
+        assert!(
+            open(parent, Mode::Read).unwrap().is_none(),
+            "the empty parent goes too"
+        );
+    }
+
+    #[test]
+    fn the_failure_and_the_record_leave_the_parent_to_the_last_one() {
+        let parent = FAILURE_KEY.rsplit_once('\\').unwrap().0;
+        let _hklm = Hklm::new();
+        write_ours(&[(VALUE_APO_VERSION, dword(1))]).unwrap();
+        write_failure(&LastFailure::new(1, "Services: down")).unwrap();
+        clear_failure().unwrap();
+        assert!(read_ours().unwrap().is_some(), "the record stays");
+        write_failure(&LastFailure::new(2, "Services: down")).unwrap();
+        delete_ours().unwrap();
+        assert!(read_failure().unwrap().is_some(), "the failure stays");
+        clear_failure().unwrap();
+        assert!(open(parent, Mode::Read).unwrap().is_none());
+    }
+
+    #[test]
+    fn an_unreadable_failure_value_is_no_failure() {
+        let _hklm = Hklm::new();
+        open(FAILURE_KEY, Mode::Write)
+            .unwrap()
+            .unwrap()
+            .set(VALUE_LAST_FAILURE, &Value::sz("not a failure"))
+            .unwrap();
+        assert_eq!(read_failure().unwrap(), None);
     }
 
     #[test]

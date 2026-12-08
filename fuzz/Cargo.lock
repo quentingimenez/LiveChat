@@ -757,7 +757,7 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
 name = "lc-domain"
-version = "3.27.0"
+version = "3.28.0"
 dependencies = [
  "serde",
  "thiserror",
@@ -767,7 +767,7 @@ dependencies = [
 
 [[package]]
 name = "lc-media"
-version = "3.27.0"
+version = "3.28.0"
 dependencies = [
  "base64 0.22.1",
  "lc-domain",
@@ -788,14 +788,14 @@ dependencies = [
 
 [[package]]
 name = "lc-mic-ring"
-version = "3.27.0"
+version = "3.28.0"
 dependencies = [
  "loom",
 ]
 
 [[package]]
 name = "lc-protocol"
-version = "3.27.0"
+version = "3.28.0"
 dependencies = [
  "serde",
  "serde_json",

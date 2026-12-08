@@ -101,7 +101,6 @@ Conventions appliquées dans tout le module :
 | `DELETE` | `/overlay/media-board/items/{itemId}` | `Authorization: Bearer` | `media_board.rs:delete_item` | `200 {deleted}` |
 | `GET` | `/overlay/soundboard` | `Authorization: Bearer` (membre, `ViewBoard`) | `soundboard.rs:get_soundboard` | `200 {guildId,categories,entries,limits}` (§7.7) |
 | `PUT` | `/overlay/soundboard/entries/{itemId}` | `Authorization: Bearer` (membre, `ViewBoard`, refusé en lecture seule) | `soundboard.rs:put_entry` | `200 {entry}` |
-| `DELETE` | `/overlay/soundboard/entries/{itemId}` | idem | `soundboard.rs:delete_entry` | `200 {itemId,deleted}` |
 | `POST` | `/overlay/soundboard/categories` | idem | `soundboard.rs:create_category` | `201 {category}` |
 | `PATCH` | `/overlay/soundboard/categories/{categoryId}` | idem | `soundboard.rs:update_category` | `200 {category}` |
 | `DELETE` | `/overlay/soundboard/categories/{categoryId}` | idem | `soundboard.rs:delete_category` | `200 {categoryId,deleted:true}` |
@@ -917,13 +916,29 @@ Les échecs d'ingestion (`media_ingestion_failed`, `unsupported_media`,
 
 ### 7.7 Soundboard personnelle (`/overlay/soundboard/*`, `soundboard.rs`)
 
-Chaque membre a sa soundboard, une par guilde : des sons choisis parmi les
-items audio et vidéo du board de sa guilde, rangés en catégories, chacun avec
-son volume (`0..=200` %, 100 par défaut) et un raccourci global facultatif ;
-chaque catégorie peut avoir un raccourci « son aléatoire ». L'overlay les joue
-en local (micro et casque), jamais par la file de la guilde : aucune nouvelle
-`Action`, `ViewBoard` suffit. Comme les favoris, elle est stockée ici et suit
-le membre sur tous ses appareils (tables `soundboard_*`, migration 0031).
+Chaque membre a sa soundboard, une par guilde : **tous** les médias du board de
+sa guilde qui ont un son (un audio, une vidéo avec une piste audio), d'office et
+sans rien ajouter ; un média ajouté au board y apparaît tout seul. Le membre les
+range en catégories, chacun avec son volume (`0..=200` %, 100 par défaut) et un
+raccourci global facultatif ; chaque catégorie peut avoir un raccourci « son
+aléatoire ». L'overlay les joue en local (micro et casque), jamais par la file
+de la guilde : aucune nouvelle `Action`, `ViewBoard` suffit. Comme les favoris,
+ce que le membre a réglé est stocké ici et le suit sur tous ses appareils (tables
+`soundboard_*`, migration 0031).
+
+Un média a un son quand `media_assets.has_audio` vaut `1` (migration 0032) :
+le pipeline l'inscrit quand le fichier devient prêt (toujours pour un audio,
+jamais pour une image, selon la piste audio pour une vidéo), et une passe au
+démarrage sonde une fois les vidéos stockées avant la migration
+(`media::backfill`). Une image, une vidéo muette, un live et une vidéo pas
+encore sondée ne sont **pas** proposés.
+
+Un son que le membre n'a jamais réglé a les valeurs par défaut (sans catégorie,
+100 %, sans raccourci) et vient après ceux qu'il a réglés ou placés, dans
+l'ordre du board (le plus récent d'abord). Régler un son (`PUT`) ne le déplace
+pas : les sons non réglés qui le précèdent gardent aussi leur place. Un son ne
+quitte jamais la soundboard (il n'y a pas de route pour le retirer) : le
+remettre sans catégorie se fait par un `PUT` sans `categoryId`.
 
 - `GET /overlay/soundboard` →
   `{guildId, categories:[{id,name,position,randomAccelerator}],
@@ -931,19 +946,22 @@ le membre sur tous ses appareils (tables `soundboard_*`, migration 0031).
   limits:{entries:500,categories:50}}`, dans l'ordre du membre. `item` résume
   l'item du board : `{title, kind, assetId, durationSec, processing, mediaUrl,
   mediaUrlExpiresAt, artwork:{url,width,height}|null, favorite}` ; `mediaUrl`
-  est signé pour l'appareil appelant exactement comme la liste du board
-  (`null` pour un live), l'overlay met le fichier en cache par `assetId`.
+  est signé pour l'appareil appelant exactement comme la liste du board,
+  l'overlay met le fichier en cache par `assetId`. `position` est le rang du
+  son dans la liste ; `limits` ne borne que les catégories (`{categories:50}`).
 - `PUT /overlay/soundboard/entries/{itemId}` `{categoryId?, volume?,
   accelerator?}` écrit **tous** les réglages du son : un champ absent prend sa
-  valeur par défaut. Un nouveau son va à la fin, un son modifié garde sa
-  place ; seul `PUT …/order` le déplace.
+  valeur par défaut. Le son garde sa place dans la liste, les sons non réglés
+  qui le précèdent aussi (ils reçoivent leur ligne, aux valeurs par défaut) ;
+  seul `PUT …/order` le déplace.
 - `POST …/categories` `{name, randomAccelerator?}` ; `PATCH
   …/categories/{id}` `{name?, randomAccelerator?}` (absent = conservé,
   `randomAccelerator: null` efface) ; `DELETE …/categories/{id}` laisse ses
   sons sans catégorie.
 - `PUT /overlay/soundboard/order` `{categories:[id], entries:[itemId]}` : les
-  deux listes doivent nommer exactement les catégories et les sons du membre,
-  chacun une fois.
+  deux listes doivent nommer exactement les catégories du membre et les sons
+  que `GET` liste (tous ceux du board qui ont un son), chacun une fois. Tous
+  les sons nommés reçoivent leur place.
 - Un nom de catégorie fait 1 à 64 caractères après `trim`, un raccourci aussi ;
   aucun caractère de contrôle. Un raccourci est comparé sans la casse ASCII et
   unique par membre sur les sons et les catégories.
@@ -958,16 +976,17 @@ Erreurs, dans l'ordre des contrôles :
 | `403` | `forbidden` | `ViewBoard` refusé au rôle (ou invités sans board) |
 | `404` | `item_not_found` / `category_not_found` | item hors du board de la guilde, catégorie d'un autre membre ou inconnue |
 | `400` | `invalid_payload` | JSON illisible, volume hors `0..=200`, nom ou raccourci vide, trop long ou avec contrôle, identifiant malformé dans le corps |
-| `422` | `not_audible` | l'item est une image ou un live |
+| `422` | `not_audible` | l'item n'a pas de son : image, vidéo muette, live, vidéo pas encore sondée |
 | `409` | `accelerator_taken` / `category_name_taken` | raccourci ou nom déjà pris chez ce membre |
 | `409` | `order_mismatch` | l'ordre ne nomme pas exactement les catégories et sons du membre |
-| `409` | `soundboard_full` / `soundboard_categories_full` | 500 sons / 50 catégories |
+| `409` | `soundboard_categories_full` | 50 catégories |
 
 Chaque écriture acceptée envoie `soundboard.changed {guildId}` aux appareils
 actifs du membre, et à personne d'autre (`AdminHub::send_to_overlay_clients`,
-appareils lus au moment de l'envoi) ; une suppression sans effet n'envoie rien. Un
-item retiré du board quitte les soundboards par cascade : le `board.changed`
-habituel suffit à l'overlay pour recharger.
+appareils lus au moment de l'envoi) ; une suppression de catégorie sans effet
+n'envoie rien. Un média qui entre au board ou en sort change toutes les
+soundboards de la guilde : le `board.changed` habituel suffit à l'overlay pour
+recharger.
 
 ## 8. Configuration utilisée
 
@@ -1078,10 +1097,11 @@ Soundboard personnelle (`soundboard_tests.rs`, routeur réel avec un hub qui enr
 
 | Test | Couverture |
 |------|------------|
-| `a_member_builds_their_soundboard_and_reads_it_back` | catégorie, sons, réglages par défaut, ordre, URL signée lisible par l'appareil, item retiré du board → son retiré |
+| `a_member_builds_their_soundboard_and_reads_it_back` | tous les sons du board présents d'office aux réglages par défaut, catégorie, réglages, ordre, URL signée lisible par l'appareil, pas de route de retrait, item retiré du board → son retiré |
+| `a_media_joins_the_soundboard_once_it_has_a_sound` | média ajouté au board : présent sans action, en tête ; image, live, vidéo muette ou pas encore sondée absents, présente dès que le verdict est « a un son » |
 | `categories_are_renamed_reordered_and_deleted` | `PATCH` (nom, raccourci effacé), ordre exact, suppression qui laisse les sons sans catégorie |
 | `members_never_see_or_touch_each_others_soundboard` | lecture et écritures isolées par membre, catégorie d'un autre → 404 |
-| `shortcut_conflicts_and_caps_are_refused` | `409 accelerator_taken` entre sons et catégories, sans la casse ; plafonds 500 / 50 à la frontière |
+| `shortcut_conflicts_and_the_category_cap_are_refused` | `409 accelerator_taken` entre sons et catégories, sans la casse ; plafond de 50 catégories à la frontière |
 | `unusable_items_and_payloads_are_refused_before_any_write` | `404`, `422 not_audible`, `400` (volume, nom, raccourci, identifiants), `409 order_mismatch` ; aucune ligne écrite, aucun push |
 | `guests_devices_without_member_and_hidden_boards_are_refused` | `401`, `403 read_only_session`, `403 member_required`, `403 forbidden` (`ViewBoard`) |
 | `every_change_is_pushed_to_the_members_devices_only` | `soundboard.changed` aux appareils actifs du membre seulement, jamais diffusé à la guilde |

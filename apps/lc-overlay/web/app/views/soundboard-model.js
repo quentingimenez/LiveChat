@@ -1,17 +1,18 @@
 // Soundboard tab: pure model, no DOM and no IPC (tested in
 // dev/tests/soundboard-model.test.mjs).
 //
-// The soundboard is the member's own, one per guild, stored by the server
-// (`/overlay/soundboard`, docs/rust/server-overlay.md §7.7): categories, the
-// order of the sounds, and each sound's volume and global shortcut. The sounds
-// are board media (audios, and the sound track of videos) played locally into
-// the microphone by the shell's engine.
+// The soundboard is the member's own, one per guild, served by the server
+// (`/overlay/soundboard`, docs/rust/server-overlay.md §7.7): every board media
+// that has a sound (audios, and the sound track of videos) is in it from the
+// start, and the member sets categories, the order of the sounds, and each
+// sound's volume and global shortcut. The shell's engine plays the sounds
+// locally into the microphone.
 
 export const VOLUME_MIN = 0;
 export const VOLUME_MAX = 200;
 export const VOLUME_DEFAULT = 100;
 export const NAME_MAX_CHARS = 64;
-export const DEFAULT_LIMITS = Object.freeze({ entries: 500, categories: 50 });
+export const DEFAULT_LIMITS = Object.freeze({ categories: 50 });
 
 export const SORT_LABELS = {
   custom: 'Mon ordre',
@@ -30,11 +31,10 @@ export const ERROR_MESSAGES = {
   item_not_found: 'Ce média n’est plus sur le board de la guilde.',
   category_not_found: 'Cette catégorie n’existe plus : la soundboard a été rechargée.',
   invalid_payload: 'Valeur refusée par le serveur : un nom ou un raccourci fait 1 à 64 caractères, un volume va de 0 à 200 %.',
-  not_audible: 'Ce média n’a pas de son à jouer : seuls les audios et les vidéos du board vont dans la soundboard.',
+  not_audible: 'Ce média n’a pas de son à jouer.',
   accelerator_taken: 'Ce raccourci est déjà pris par un autre son ou une catégorie de ta soundboard.',
   category_name_taken: 'Tu as déjà une catégorie qui porte ce nom.',
   order_mismatch: 'La soundboard a changé sur un autre appareil : elle a été rechargée, refais le déplacement.',
-  soundboard_full: 'Ta soundboard est pleine : 500 sons au maximum.',
   soundboard_categories_full: 'Tu as déjà 50 catégories, le maximum.',
 };
 
@@ -49,7 +49,7 @@ const SOUND_MESSAGES = {
   failed: 'Ce son n’a pas pu être téléchargé sur cet appareil : il ne peut pas y être joué.',
 };
 const PICK_MESSAGES = {
-  empty: 'Ta soundboard n’a aucun son : ajoute-en depuis le board.',
+  empty: 'Ta soundboard n’a aucun son : aucun média du board n’a de son.',
   emptyCategory: 'Cette catégorie n’a aucun son.',
   // The soundboard shown has sounds, the engine's copy none yet.
   unknown_item: 'Les sons ne sont pas encore synchronisés sur cet appareil : réessaie dans un instant.',
@@ -96,10 +96,8 @@ export function titleOf(entry) {
 }
 
 function limitsOf(value) {
-  const entries = Number(value && value.entries);
   const categories = Number(value && value.categories);
   return {
-    entries: Number.isInteger(entries) && entries > 0 ? entries : DEFAULT_LIMITS.entries,
     categories: Number.isInteger(categories) && categories > 0 ? categories : DEFAULT_LIMITS.categories,
   };
 }
@@ -303,20 +301,6 @@ export function stepCategory(soundboard, categoryId, delta) {
   const others = soundboard.categories.filter((category) => category.id !== categoryId);
   const before = others[target];
   return { beforeCategoryId: before ? before.id : null };
-}
-
-// Board media that can become a sound: audios and videos (their sound track),
-// not lives, images, nor media already in the soundboard.
-export function addableItems(items, soundboard, search = '') {
-  const present = new Set(soundboard.entries.map((entry) => entry.itemId));
-  const needle = folded(search).trim();
-  return list(items).filter((item) => {
-    const kind = item && item.media && item.media.kind;
-    if ((kind !== 'audio' && kind !== 'video') || present.has(item.id)) {
-      return false;
-    }
-    return !needle || folded(item.title).includes(needle);
-  });
 }
 
 // What the member may do with the tab:

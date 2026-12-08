@@ -1,5 +1,6 @@
-// « Soundboard » tab of the board window: the member's own sounds for the
-// active guild, played into the real microphone by the shell's engine.
+// « Soundboard » tab of the board window: the sounds of the active guild's
+// board (every media with a sound, there from the start), sorted by the member
+// and played into the real microphone by the shell's engine.
 //
 // - Data: views/soundboard-store.js over `/overlay/soundboard` (§7.7 of
 //   docs/rust/server-overlay.md), through `guild_api`.
@@ -28,7 +29,6 @@ import { activeGuild, state } from '../core/state.js';
 import { notify } from '../core/toast.js';
 import { confirmDialog, openDialog } from '../core/ui.js';
 import {
-  addableItems,
   cacheStateOf,
   cacheSummary,
   canReorder,
@@ -195,22 +195,6 @@ function titleOf(entry) {
 
 function entryOf(itemId) {
   return store.soundboard.entries.find((entry) => entry.itemId === itemId) || null;
-}
-
-// --- board integration ---
-
-// Whether a board card can become a sound now (its context menu).
-export function canAddToSoundboard(item) {
-  const kind = item && item.media && item.media.kind;
-  if ((kind !== 'audio' && kind !== 'video') || store.access() !== 'full') {
-    return false;
-  }
-  return !(store.guildId === state.activeGuildId && store.loaded && entryOf(item.id));
-}
-
-export async function addToSoundboard(item) {
-  await store.ensureLoaded();
-  return show(await store.addSound(item.id, null), `« ${item.title || 'Ce média'} » ajouté à ta soundboard.`);
 }
 
 // --- playback ---
@@ -649,25 +633,33 @@ function renderDrawer(access) {
     drawerRow('Catégorie', category),
     editable ? drawerRow('Place', moveButtons(entry)) : null,
     editable
-      ? h(
-          'button',
-          {
-            class: 'btn is-quiet is-danger sb-remove',
-            type: 'button',
-            onClick: async () => {
-              const result = await store.removeSound(entry.itemId);
-              // The sound left the list while the request ran, which closed
-              // the drawer: a refusal brings both back.
-              drawerItemId = result.ok ? null : entry.itemId;
-              show(result, `« ${title} » retiré de ta soundboard.`);
-              repaint();
+      ? entry.categoryId
+        ? h(
+            'button',
+            {
+              class: 'btn is-quiet sb-reset',
+              type: 'button',
+              onClick: () => resetCategory(entry, title),
             },
-          },
-          icon('remove'),
-          'Retirer de la soundboard',
-        )
+            icon('replay'),
+            resetLabel(),
+          )
+        : null
       : h('p', { class: 'hint' }, 'Session en lecture seule : les réglages ne peuvent pas changer sur cet appareil.'),
   );
+}
+
+// --- back to the default section ---
+
+// A sound never leaves the soundboard: every board media with a sound is in
+// it. What can be undone is its category, which puts it back in the default
+// section, the one that holds the sounds sorted into none.
+function resetLabel() {
+  return `Remettre dans « ${UNSORTED_LABEL} »`;
+}
+
+function resetCategory(entry, title) {
+  return store.moveEntry(entry.itemId, { categoryId: null }).then((result) => show(result, `« ${title} » remis dans « ${UNSORTED_LABEL} ».`));
 }
 
 // --- drag and drop ---
@@ -807,14 +799,9 @@ function openPadMenu(event, entry, access) {
     editable
       ? { label: entry.item && entry.item.favorite ? 'Retirer des favoris' : 'Ajouter aux favoris', icon: 'star', onSelect: () => store.toggleFavorite(entry.itemId).then((result) => show(result)) }
       : null,
-    editable ? 'separator' : null,
-    editable
-      ? {
-          label: 'Retirer de la soundboard',
-          icon: 'remove',
-          danger: true,
-          onSelect: () => store.removeSound(entry.itemId).then((result) => show(result, `« ${titleOf(entry)} » retiré de ta soundboard.`)),
-        }
+    editable && entry.categoryId ? 'separator' : null,
+    editable && entry.categoryId
+      ? { label: resetLabel(), icon: 'replay', onSelect: () => resetCategory(entry, titleOf(entry)) }
       : null,
   ]);
 }
@@ -1041,8 +1028,7 @@ function buildContent(access) {
         'div',
         { class: 'empty sb-empty' },
         h('h2', null, 'Ta soundboard est vide'),
-        h('p', null, 'Ajoute des sons du board : ses audios, et la piste son de ses vidéos. Tu les joues ensuite dans ton micro, ou avec un raccourci.'),
-        access === 'full' ? h('button', { class: 'btn is-primary', type: 'button', onClick: openAddDialog }, icon('plus'), 'Ajouter des sons') : null,
+        h('p', null, 'Elle reprend les audios du board et la piste son de ses vidéos : aucun média de la guilde n’en a pour l’instant. Dès qu’il y en a un, il apparaît ici, prêt à être joué dans ton micro ou avec un raccourci.'),
       ),
     ];
   }
@@ -1076,89 +1062,6 @@ function buildContent(access) {
 // its caret while typing.
 function refreshContent() {
   document.querySelector('.sb-body').replaceChildren(...buildContent(store.access()));
-}
-
-// --- add dialog ---
-
-function openAddDialog() {
-  let search = '';
-  let categoryId = '';
-  openDialog((close) => {
-    const listNode = h('ul', { class: 'sb-pick-list' });
-    const paint = () => {
-      const items = addableItems(state.items, store.soundboard, search);
-      listNode.replaceChildren(
-        ...(items.length > 0
-          ? items.map((item) => {
-              const duration = formatDuration(item.media && item.media.durationSec);
-              return h(
-                'li',
-                { class: 'sb-pick', 'data-item-id': item.id },
-                h('span', { class: 'sb-pick-glyph' }, icon(item.media.kind === 'video' ? 'video' : 'audio')),
-                h('span', { class: 'sb-pick-title' }, itemTitle(item)),
-                duration ? h('span', { class: 'meta' }, duration) : null,
-                h(
-                  'button',
-                  {
-                    class: 'btn is-quiet',
-                    type: 'button',
-                    onClick: async (event) => {
-                      const control = event.currentTarget;
-                      control.disabled = true;
-                      const result = await store.addSound(item.id, categoryId || null);
-                      show(result);
-                      if (result.ok) {
-                        paint();
-                      } else {
-                        control.disabled = false;
-                      }
-                    },
-                  },
-                  icon('plus'),
-                  'Ajouter',
-                ),
-              );
-            })
-          : [h('li', { class: 'sb-pick-empty' }, search ? 'Aucun média du board ne correspond.' : 'Tous les audios et vidéos du board sont déjà dans ta soundboard.')]),
-      );
-    };
-    paint();
-    return [
-      h('h2', null, 'Ajouter des sons'),
-      h('p', { class: 'hint' }, 'Les audios du board et la piste son de ses vidéos. Les images et les directs n’ont pas de son à jouer.'),
-      h(
-        'div',
-        { class: 'sb-pick-tools' },
-        h('input', {
-          class: 'field',
-          type: 'search',
-          placeholder: 'Rechercher un média',
-          'aria-label': 'Rechercher un média du board',
-          'data-autofocus': '',
-          onInput: (event) => {
-            search = event.target.value;
-            paint();
-          },
-        }),
-        store.soundboard.categories.length > 0
-          ? h(
-              'select',
-              {
-                class: 'field',
-                'aria-label': 'Catégorie des sons ajoutés',
-                onChange: (event) => {
-                  categoryId = event.target.value;
-                },
-              },
-              h('option', { value: '' }, UNSORTED_LABEL),
-              store.soundboard.categories.map((category) => h('option', { value: category.id }, category.name)),
-            )
-          : null,
-      ),
-      listNode,
-      h('div', { class: 'actions' }, h('button', { class: 'btn', type: 'button', onClick: close }, 'Terminé')),
-    ];
-  }, { width: 'wide' });
 }
 
 // --- toolbar and states ---
@@ -1224,9 +1127,6 @@ function toolbar(access) {
           'Catégorie',
         )
       : null,
-    access === 'full'
-      ? h('button', { class: 'btn is-primary sb-add', type: 'button', onClick: openAddDialog }, icon('plus'), 'Ajouter des sons')
-      : null,
   );
 }
 
@@ -1234,7 +1134,7 @@ function toolbar(access) {
 // how sounds mix, and how full the soundboard is.
 function statusLine() {
   const lostCount = store.lostCount();
-  const { entries, limits } = store.soundboard;
+  const { entries } = store.soundboard;
   return h(
     'div',
     { class: 'sb-status' },
@@ -1246,7 +1146,7 @@ function statusLine() {
           lostCount > 1 ? `${lostCount} raccourcis inactifs` : '1 raccourci inactif',
         )
       : null,
-    h('span', { class: 'sb-count', title: 'Sons dans ta soundboard / maximum' }, `${entries.length} / ${limits.entries} sons`),
+    h('span', { class: 'sb-count', title: 'Médias du board qui ont un son' }, `${entries.length} ${entries.length > 1 ? 'sons' : 'son'}`),
     h('span', { class: 'sb-cache', role: 'status' }, cacheText()),
     h('span', { class: 'sb-toolbar-spacer' }),
     h('span', { class: 'sb-mode' }, modeLabel(transportState(store.playback).mode)),
@@ -1281,7 +1181,7 @@ export function renderSoundboard() {
       { class: 'empty sb-unavailable' },
       h('h2', null, 'Soundboard réservée aux membres'),
       store.errorCode === 'forbidden' ? h('p', null, unavailableMessage(store.errorCode)) : null,
-      h('p', null, 'Les membres y rangent des sons du board pour les jouer dans leur micro. Un admin de la guilde peut te passer membre.'),
+      h('p', null, 'Elle réunit les médias du board qui ont un son, que les membres jouent dans leur micro. Un admin de la guilde peut te passer membre.'),
     );
   }
   if (!store.loaded) {

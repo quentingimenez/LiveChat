@@ -1,45 +1,52 @@
 //! Personal soundboard of the calling member.
 //!
-//! Each member keeps one soundboard: sounds picked from their guild's board,
-//! sorted into categories, each with a volume and an optional global shortcut.
-//! The overlay plays them locally (microphone and headset), never through the
-//! guild queue, so no new right exists: whoever may view the board
-//! (`viewBoard`) has a soundboard. It is stored here so it follows the member
-//! on every device, like favorites.
+//! Each member has one soundboard: every media of their guild's board that has
+//! a sound (an audio, a video with an audio track), sorted into categories,
+//! each with a volume and an optional global shortcut. A sound the member never
+//! set has the defaults and comes after the others, in the board's order, and a
+//! media added to the board shows up by itself. The overlay plays them locally
+//! (microphone and headset), never through the guild queue, so no new right
+//! exists: whoever may view the board (`viewBoard`) has a soundboard. What the
+//! member set is stored here so it follows them on every device, like
+//! favorites.
 //!
 //! | Method | Route | Body | Answer |
 //! |---|---|---|---|
 //! | `GET` | `/overlay/soundboard` | — | `{guildId, categories, entries, limits}` |
 //! | `PUT` | `/overlay/soundboard/entries/{itemId}` | `{categoryId?, volume?, accelerator?}` | `{entry}` |
-//! | `DELETE` | `/overlay/soundboard/entries/{itemId}` | — | `{itemId, deleted}` |
 //! | `POST` | `/overlay/soundboard/categories` | `{name, randomAccelerator?}` | `201 {category}` |
 //! | `PATCH` | `/overlay/soundboard/categories/{categoryId}` | `{name?, randomAccelerator?}` | `{category}` |
 //! | `DELETE` | `/overlay/soundboard/categories/{categoryId}` | — | `{categoryId, deleted: true}` |
 //! | `PUT` | `/overlay/soundboard/order` | `{categories: [id], entries: [itemId]}` | `{updated: true}` |
 //!
 //! `PUT …/entries/{itemId}` writes the whole settings of a sound: a missing
-//! field takes its default (no category, volume 100 %, no shortcut). A new
-//! sound goes last; an edited one keeps its place, which only `PUT …/order`
-//! changes. The order lists must name exactly the member's categories and
-//! sounds, each once. In `PATCH`, a missing field is kept and
-//! `randomAccelerator: null` clears the shortcut.
+//! field takes its default (no category, volume 100 %, no shortcut). A sound
+//! stays where it is listed, the ones before it too; only `PUT …/order` moves
+//! it. The order lists must name exactly the member's categories and the sounds
+//! listed by `GET`, each once. In `PATCH`, a missing field is kept and
+//! `randomAccelerator: null` clears the shortcut. A sound never leaves the
+//! soundboard (to put it back in no category, write it with no `categoryId`);
+//! only its board item's removal takes it.
 //!
 //! Each listed sound carries a summary of its board item, with a media URL
 //! signed for the calling device exactly like the board list
 //! (`mediaUrl`, `mediaUrlExpiresAt`); the overlay caches the file by
-//! `assetId`.
+//! `assetId`. A media is offered once its file is ready and has a sound
+//! (`media_assets.has_audio`): a picture, a silent video and a live are not.
 //!
 //! Errors, in the order they are checked: `401 unauthorized`,
 //! `403 read_only_session` (writes of a guest session, before anything else),
 //! `403 member_required` (device without member, or guest reading),
 //! `403 forbidden` (`viewBoard` refused), `404 item_not_found`,
 //! `404 category_not_found`, `400 invalid_payload`, `422 not_audible` (the
-//! item is a picture or a live), `409 accelerator_taken`,
-//! `409 category_name_taken`, `409 order_mismatch`, `409 soundboard_full`
-//! (500 sounds), `409 soundboard_categories_full` (50 categories).
+//! item has no sound: a picture, a silent video, a live), `409 accelerator_taken`,
+//! `409 category_name_taken`, `409 order_mismatch`,
+//! `409 soundboard_categories_full` (50 categories).
 //!
 //! Every accepted write sends `soundboard.changed` to the member's active
-//! devices, and to no one else; a delete that removed nothing sends nothing.
+//! devices, and to no one else; a category delete that removed nothing sends
+//! nothing. A media that joins or leaves the board changes every soundboard of
+//! the guild with no `soundboard.changed`: `board.changed` is the cue.
 
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
@@ -49,11 +56,11 @@ use axum::Json;
 use lc_db::{CategoryEdit, Db, EntrySettings, SoundboardEntryView, SoundboardRefusal};
 use lc_domain::soundboard::{
     normalize_accelerator, normalize_category_name, SOUNDBOARD_MAX_CATEGORIES,
-    SOUNDBOARD_MAX_ENTRIES, SOUNDBOARD_VOLUME_DEFAULT, SOUNDBOARD_VOLUME_MAX,
+    SOUNDBOARD_VOLUME_DEFAULT, SOUNDBOARD_VOLUME_MAX,
 };
 use lc_domain::{
-    GuildId, GuildMemberId, GuildRole, MediaBoardItemId, MediaKind, SoundboardCategory,
-    SoundboardCategoryId, SoundboardEntry,
+    GuildId, GuildMemberId, GuildRole, MediaBoardItemId, SoundboardCategory, SoundboardCategoryId,
+    SoundboardEntry,
 };
 use lc_protocol::{ServerMessage, SoundboardChangedPayload};
 use serde::{Deserialize, Deserializer};
@@ -152,10 +159,7 @@ pub async fn get_soundboard(State(state): State<AppState>, auth: AuthedOverlayCl
             "guildId": auth.guild_id().as_str(),
             "categories": categories.iter().map(category_json).collect::<Vec<_>>(),
             "entries": entries,
-            "limits": {
-                "entries": SOUNDBOARD_MAX_ENTRIES,
-                "categories": SOUNDBOARD_MAX_CATEGORIES,
-            },
+            "limits": { "categories": SOUNDBOARD_MAX_CATEGORIES },
         }),
     )
 }
@@ -192,32 +196,6 @@ pub async fn put_entry(
         Ok(Err(refusal)) => refused(refusal),
         Err(db_error) => db_failure("overlay_soundboard.put_entry", &db_error),
     }
-}
-
-/// Handler `DELETE /overlay/soundboard/entries/{itemId}`.
-pub async fn delete_entry(
-    State(state): State<AppState>,
-    auth: AuthedOverlayClient,
-    Path(item_id_raw): Path<String>,
-) -> Response {
-    let (db, member_id) = match writer(&state, &auth).await {
-        Ok(caller) => caller,
-        Err(response) => return response,
-    };
-    let Ok(item_id) = item_id_raw.trim().parse::<MediaBoardItemId>() else {
-        return error(StatusCode::NOT_FOUND, "item_not_found");
-    };
-    let deleted = match db.soundboard().delete_entry(member_id, item_id).await {
-        Ok(deleted) => deleted,
-        Err(db_error) => return db_failure("overlay_soundboard.delete_entry", &db_error),
-    };
-    if deleted {
-        push_changed(&state, db, auth.guild_id(), member_id).await;
-    }
-    json_response(
-        StatusCode::OK,
-        json!({ "itemId": item_id.to_canonical(), "deleted": deleted }),
-    )
 }
 
 /// Handler `POST /overlay/soundboard/categories`.
@@ -359,7 +337,7 @@ pub async fn put_order(
     };
     match db
         .soundboard()
-        .reorder(member_id, &categories, &items)
+        .reorder(member_id, &categories, &items, now(&state))
         .await
     {
         Ok(Ok(())) => {
@@ -493,13 +471,7 @@ impl Signer<'_> {
 /// A listed sound with its item summary; `None` when its media URL cannot
 /// be signed.
 fn entry_view_json(view: &SoundboardEntryView, signer: &Signer<'_>) -> Option<Value> {
-    // A live has no file to play (it cannot be added, but its item may have
-    // been replaced since).
-    let media_url = if view.kind == MediaKind::Live {
-        None
-    } else {
-        Some(signer.sign(&view.asset_id.to_canonical())?)
-    };
+    let media_url = signer.sign(&view.asset_id.to_canonical())?;
     let artwork = view.artwork.and_then(|artwork| {
         signer
             .sign(&artwork.asset_id.to_canonical())
@@ -552,7 +524,6 @@ fn refused(refusal: SoundboardRefusal) -> Response {
         SoundboardRefusal::CategoryNotFound => (StatusCode::NOT_FOUND, "category_not_found"),
         SoundboardRefusal::CategoryNameTaken => (StatusCode::CONFLICT, "category_name_taken"),
         SoundboardRefusal::AcceleratorTaken => (StatusCode::CONFLICT, "accelerator_taken"),
-        SoundboardRefusal::EntriesFull => (StatusCode::CONFLICT, "soundboard_full"),
         SoundboardRefusal::CategoriesFull => (StatusCode::CONFLICT, "soundboard_categories_full"),
         SoundboardRefusal::OrderMismatch => (StatusCode::CONFLICT, "order_mismatch"),
     };

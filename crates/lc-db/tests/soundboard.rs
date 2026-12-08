@@ -1,11 +1,15 @@
-//! Members' soundboards (migration 0031, `SoundboardRepository`).
+//! Members' soundboards (migrations 0031 and 0032, `SoundboardRepository`).
 //!
-//! Protects: a soundboard belongs to one member (lists, writes and order never
-//! cross members), only sounds of the member's own guild board with sound can
-//! be added, a shortcut is unique per member across sounds and categories
-//! (without ASCII case), the caps hold exactly at their boundary, and the
-//! cascades: a deleted board item or member takes its sounds, a deleted
-//! category leaves its sounds unsorted.
+//! Protects: a member's soundboard lists every media of their guild's board
+//! that has a sound (an image, a silent video, a live, a media whose sound is
+//! unknown and another guild's media are not offered), a sound nobody set has
+//! the defaults and comes after the others in the board's order, setting a
+//! sound or reordering keeps what the member sees where it was, a soundboard
+//! belongs to one member (settings and order never cross members), a shortcut
+//! is unique per member across sounds and categories (without ASCII case), the
+//! category cap holds exactly at its boundary, and the cascades: a deleted
+//! board item or member takes its sounds, a deleted category leaves its sounds
+//! unsorted.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -15,7 +19,7 @@ use lc_db::{CategoryEdit, Db, EntrySettings, SoundboardRefusal};
 use lc_domain::entities::{GuildMember, MediaAsset, MediaBoardItem};
 use lc_domain::enums::{GuildRole, MediaKind, MediaStatus};
 use lc_domain::ids::{GuildId, GuildMemberId, MediaBoardItemId, SoundboardCategoryId};
-use lc_domain::soundboard::{SOUNDBOARD_MAX_CATEGORIES, SOUNDBOARD_MAX_ENTRIES};
+use lc_domain::soundboard::SOUNDBOARD_MAX_CATEGORIES;
 
 const GUILD: &str = "123456789012345678";
 const OTHER_GUILD: &str = "987654321098765432";
@@ -37,19 +41,58 @@ async fn member(db: &Db, guild_id: &GuildId, name: &str) -> GuildMemberId {
     member.id
 }
 
+/// An asset of `kind` with the sound its kind says: an audio and a video have
+/// one, a picture and a live (no file) do not, or it is not known.
 async fn asset(db: &Db, hash: &str, kind: MediaKind) -> MediaAsset {
     let mut asset = common::sample_asset(hash, common::now());
     asset.kind = kind;
     db.media_assets().insert(&asset).await.unwrap();
+    match kind {
+        MediaKind::Audio | MediaKind::Video => {
+            db.media_assets()
+                .set_has_audio(asset.id, true)
+                .await
+                .unwrap();
+        }
+        MediaKind::Image => {
+            db.media_assets()
+                .set_has_audio(asset.id, false)
+                .await
+                .unwrap();
+        }
+        MediaKind::Live => {}
+    }
     asset
 }
 
-/// A board item of `guild_id` whose media is of `kind`.
-async fn board_item(db: &Db, guild_id: &GuildId, hash: &str, kind: MediaKind) -> MediaBoardItem {
+/// A board item of `guild_id` whose media is of `kind`, added `age` seconds
+/// before the others (the board lists the newest first).
+async fn board_item_aged(
+    db: &Db,
+    guild_id: &GuildId,
+    hash: &str,
+    kind: MediaKind,
+    age: i64,
+) -> MediaBoardItem {
     let asset = asset(db, hash, kind).await;
-    let item = common::sample_board_item(guild_id, asset.id, common::now());
+    let mut item = common::sample_board_item(guild_id, asset.id, common::now());
+    item.created_at = common::date(common::NOW_MS - age * 1_000);
     db.media_board().create(&item).await.unwrap();
     item
+}
+
+/// Same, all added at the same moment (the board then breaks the tie by id).
+async fn board_item(db: &Db, guild_id: &GuildId, hash: &str, kind: MediaKind) -> MediaBoardItem {
+    board_item_aged(db, guild_id, hash, kind, 0).await
+}
+
+/// How many sounds the member set (`soundboard_entries` rows).
+async fn rows(db: &Db, member_id: GuildMemberId) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM soundboard_entries WHERE member_id = ?")
+        .bind(member_id.to_canonical())
+        .fetch_one(db.pool())
+        .await
+        .unwrap()
 }
 
 fn settings(accelerator: Option<&str>) -> EntrySettings<'_> {
@@ -110,32 +153,190 @@ async fn a_soundboard_belongs_to_its_member() {
     let guild = common::guild(GUILD);
     let alice = member(&db, &guild, "Alice").await;
     let bob = member(&db, &guild, "Bob").await;
-    let sound = board_item(&db, &guild, "son", MediaKind::Audio).await;
-    let clip = board_item(&db, &guild, "clip", MediaKind::Video).await;
+    let sound = board_item_aged(&db, &guild, "son", MediaKind::Audio, 1).await;
+    let clip = board_item_aged(&db, &guild, "clip", MediaKind::Video, 2).await;
+    let memes = category(&db, alice, "Memes", None).await.unwrap();
 
-    put(&db, alice, sound.id, settings(None)).await.unwrap();
-    put(&db, alice, clip.id, settings(None)).await.unwrap();
-    put(&db, bob, clip.id, settings(None)).await.unwrap();
-    category(&db, alice, "Memes", None).await.unwrap();
+    // Alice sets her sounds; Bob has the same board and sets one of his own.
+    put(
+        &db,
+        alice,
+        clip.id,
+        EntrySettings {
+            category_id: Some(memes.id),
+            volume_percent: 150,
+            accelerator: Some("Ctrl+1"),
+        },
+    )
+    .await
+    .unwrap();
+    put(&db, bob, sound.id, settings(Some("Ctrl+1")))
+        .await
+        .unwrap();
 
-    assert_eq!(listed_items(&db, alice).await, vec![sound.id, clip.id]);
-    assert_eq!(listed_items(&db, bob).await, vec![clip.id]);
+    let alices = db.soundboard().entries(alice).await.unwrap();
+    let bobs = db.soundboard().entries(bob).await.unwrap();
+    // Alice put the clip in her category; the sound before it stayed as it was.
+    assert_eq!(
+        alices
+            .iter()
+            .map(|view| view.entry.item_id)
+            .collect::<Vec<_>>(),
+        vec![sound.id, clip.id]
+    );
+    assert_eq!(alices[0].entry.accelerator, None);
+    assert_eq!(alices[1].entry.category_id, Some(memes.id));
+    assert_eq!(alices[1].entry.volume_percent, 150);
+    assert_eq!(alices[1].entry.accelerator.as_deref(), Some("Ctrl+1"));
+    // Bob sees none of it, only what he set himself.
+    assert_eq!(
+        bobs.iter()
+            .map(|view| view.entry.item_id)
+            .collect::<Vec<_>>(),
+        vec![sound.id, clip.id]
+    );
+    assert_eq!(bobs[0].entry.accelerator.as_deref(), Some("Ctrl+1"));
+    assert_eq!(bobs[1].entry.category_id, None);
+    assert_eq!(bobs[1].entry.volume_percent, 100);
+    assert_eq!(bobs[1].entry.accelerator, None);
     assert!(listed_categories(&db, bob).await.is_empty());
-
-    // Bob removes his copy of the clip: Alice keeps hers.
-    assert!(db.soundboard().delete_entry(bob, clip.id).await.unwrap());
-    assert!(!db.soundboard().delete_entry(bob, clip.id).await.unwrap());
-    assert_eq!(listed_items(&db, alice).await, vec![sound.id, clip.id]);
-    assert!(listed_items(&db, bob).await.is_empty());
 }
 
 #[tokio::test]
-async fn a_new_sound_goes_last_and_an_edited_one_keeps_its_place() {
+async fn every_board_media_with_a_sound_is_in_the_soundboard_from_the_start() {
+    let db = common::memory_db().await;
+    let guild = common::guild(GUILD);
+    let other_guild = common::guild(OTHER_GUILD);
+    let alice = member(&db, &guild, "Alice").await;
+    let sound = board_item_aged(&db, &guild, "son", MediaKind::Audio, 3).await;
+    let clip = board_item_aged(&db, &guild, "clip", MediaKind::Video, 4).await;
+    // Not offered: a picture, a live, a video without a sound, a video whose
+    // sound is not known yet and another guild's media.
+    board_item_aged(&db, &guild, "image", MediaKind::Image, 1).await;
+    board_item_aged(&db, &guild, "live", MediaKind::Live, 2).await;
+    let silent = board_item_aged(&db, &guild, "muet", MediaKind::Video, 5).await;
+    db.media_assets()
+        .set_has_audio(silent.media_asset_id, false)
+        .await
+        .unwrap();
+    let unknown = board_item_aged(&db, &guild, "inconnu", MediaKind::Video, 6).await;
+    sqlx::query("UPDATE media_assets SET has_audio = NULL WHERE id = ?")
+        .bind(unknown.media_asset_id.to_canonical())
+        .execute(db.pool())
+        .await
+        .unwrap();
+    board_item_aged(&db, &other_guild, "ailleurs", MediaKind::Audio, 0).await;
+
+    let views = db.soundboard().entries(alice).await.unwrap();
+    // The board's order, newest first; nothing was set by the member.
+    assert_eq!(
+        views
+            .iter()
+            .map(|view| view.entry.item_id)
+            .collect::<Vec<_>>(),
+        vec![sound.id, clip.id]
+    );
+    for (rank, view) in views.iter().enumerate() {
+        assert_eq!(view.entry.member_id, alice);
+        assert_eq!(view.entry.position, i64::try_from(rank).unwrap());
+        assert_eq!(view.entry.category_id, None);
+        assert_eq!(view.entry.volume_percent, 100);
+        assert_eq!(view.entry.accelerator, None);
+    }
+    assert_eq!(rows(&db, alice).await, 0, "listing writes nothing");
+
+    // The sound of a media is settled later: the soundboard follows.
+    db.media_assets()
+        .set_has_audio(silent.media_asset_id, true)
+        .await
+        .unwrap();
+    db.media_assets()
+        .set_has_audio(clip.media_asset_id, false)
+        .await
+        .unwrap();
+    assert_eq!(listed_items(&db, alice).await, vec![sound.id, silent.id]);
+    // A member of a guild with no such media has an empty soundboard.
+    let carol = member(&db, &common::guild("111111111111111111"), "Carol").await;
+    assert!(listed_items(&db, carol).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_new_board_media_comes_after_the_sounds_the_member_set() {
     let db = common::memory_db().await;
     let guild = common::guild(GUILD);
     let alice = member(&db, &guild, "Alice").await;
-    let first = board_item(&db, &guild, "un", MediaKind::Audio).await;
-    let second = board_item(&db, &guild, "deux", MediaKind::Audio).await;
+    let old = board_item_aged(&db, &guild, "ancien", MediaKind::Audio, 20).await;
+    let older = board_item_aged(&db, &guild, "plus ancien", MediaKind::Audio, 30).await;
+    put(&db, alice, older.id, settings(Some("Ctrl+O")))
+        .await
+        .unwrap();
+    // Two media added to the board since come after, the newest first. The
+    // sound the member set and the one before it keep their place.
+    let new = board_item_aged(&db, &guild, "nouveau", MediaKind::Audio, 10).await;
+    let newer = board_item_aged(&db, &guild, "plus nouveau", MediaKind::Audio, 5).await;
+
+    assert_eq!(
+        listed_items(&db, alice).await,
+        vec![old.id, older.id, newer.id, new.id]
+    );
+}
+
+#[tokio::test]
+async fn setting_a_sound_keeps_it_and_the_ones_before_it_where_they_were() {
+    let db = common::memory_db().await;
+    let guild = common::guild(GUILD);
+    let alice = member(&db, &guild, "Alice").await;
+    let bob = member(&db, &guild, "Bob").await;
+    let items = [
+        board_item_aged(&db, &guild, "un", MediaKind::Audio, 1)
+            .await
+            .id,
+        board_item_aged(&db, &guild, "deux", MediaKind::Audio, 2)
+            .await
+            .id,
+        board_item_aged(&db, &guild, "trois", MediaKind::Audio, 3)
+            .await
+            .id,
+        board_item_aged(&db, &guild, "quatre", MediaKind::Audio, 4)
+            .await
+            .id,
+    ];
+    assert_eq!(listed_items(&db, alice).await, items);
+
+    // The third sound is set: it does not jump above the two before it, and
+    // the fourth is still unset.
+    put(&db, alice, items[2], settings(Some("Ctrl+3")))
+        .await
+        .unwrap();
+    assert_eq!(listed_items(&db, alice).await, items);
+    assert_eq!(rows(&db, alice).await, 3);
+    let views = db.soundboard().entries(alice).await.unwrap();
+    assert_eq!(views[2].entry.accelerator.as_deref(), Some("Ctrl+3"));
+    for view in [&views[0], &views[1], &views[3]] {
+        assert_eq!(view.entry.accelerator, None);
+        assert_eq!(view.entry.volume_percent, 100);
+        assert_eq!(view.entry.category_id, None);
+    }
+
+    // The first one, already a row, is only edited; the last one is set.
+    put(&db, alice, items[0], settings(None)).await.unwrap();
+    assert_eq!(rows(&db, alice).await, 3);
+    put(&db, alice, items[3], settings(None)).await.unwrap();
+    assert_eq!(rows(&db, alice).await, 4);
+    assert_eq!(listed_items(&db, alice).await, items);
+
+    // Bob's soundboard is untouched.
+    assert_eq!(rows(&db, bob).await, 0);
+    assert_eq!(listed_items(&db, bob).await, items);
+}
+
+#[tokio::test]
+async fn an_edited_sound_keeps_its_place() {
+    let db = common::memory_db().await;
+    let guild = common::guild(GUILD);
+    let alice = member(&db, &guild, "Alice").await;
+    let first = board_item_aged(&db, &guild, "un", MediaKind::Audio, 1).await;
+    let second = board_item_aged(&db, &guild, "deux", MediaKind::Audio, 2).await;
     let memes = category(&db, alice, "Memes", None).await.unwrap();
 
     let created = put(&db, alice, first.id, settings(None)).await.unwrap();
@@ -193,7 +394,7 @@ async fn a_new_sound_goes_last_and_an_edited_one_keeps_its_place() {
 }
 
 #[tokio::test]
-async fn only_audible_items_of_the_members_guild_can_be_added() {
+async fn only_audible_items_of_the_members_guild_can_be_set() {
     let db = common::memory_db().await;
     let guild = common::guild(GUILD);
     let other_guild = common::guild(OTHER_GUILD);
@@ -201,6 +402,17 @@ async fn only_audible_items_of_the_members_guild_can_be_added() {
     let foreign = board_item(&db, &other_guild, "ailleurs", MediaKind::Audio).await;
     let picture = board_item(&db, &guild, "image", MediaKind::Image).await;
     let live = board_item(&db, &guild, "live", MediaKind::Live).await;
+    let silent = board_item(&db, &guild, "muet", MediaKind::Video).await;
+    db.media_assets()
+        .set_has_audio(silent.media_asset_id, false)
+        .await
+        .unwrap();
+    let unknown = board_item(&db, &guild, "inconnu", MediaKind::Video).await;
+    sqlx::query("UPDATE media_assets SET has_audio = NULL WHERE id = ?")
+        .bind(unknown.media_asset_id.to_canonical())
+        .execute(db.pool())
+        .await
+        .unwrap();
     let clip = board_item(&db, &guild, "clip", MediaKind::Video).await;
 
     assert_eq!(
@@ -211,14 +423,13 @@ async fn only_audible_items_of_the_members_guild_can_be_added() {
         put(&db, alice, MediaBoardItemId::new_v4(), settings(None)).await,
         Err(SoundboardRefusal::ItemNotFound)
     );
-    assert_eq!(
-        put(&db, alice, picture.id, settings(None)).await,
-        Err(SoundboardRefusal::NotAudible)
-    );
-    assert_eq!(
-        put(&db, alice, live.id, settings(None)).await,
-        Err(SoundboardRefusal::NotAudible)
-    );
+    for refused in [picture.id, live.id, silent.id, unknown.id] {
+        assert_eq!(
+            put(&db, alice, refused, settings(None)).await,
+            Err(SoundboardRefusal::NotAudible)
+        );
+    }
+    assert_eq!(rows(&db, alice).await, 0, "a refusal writes nothing");
     put(&db, alice, clip.id, settings(None)).await.unwrap();
     assert_eq!(listed_items(&db, alice).await, vec![clip.id]);
 }
@@ -246,7 +457,13 @@ async fn a_sound_only_goes_into_one_of_its_members_categories() {
         .await;
         assert_eq!(refused, Err(SoundboardRefusal::CategoryNotFound));
     }
-    assert!(listed_items(&db, alice).await.is_empty());
+    assert_eq!(rows(&db, alice).await, 0);
+    assert_eq!(
+        db.soundboard().entries(alice).await.unwrap()[0]
+            .entry
+            .category_id,
+        None
+    );
 }
 
 #[tokio::test]
@@ -320,8 +537,8 @@ async fn a_shortcut_is_unique_per_member_across_sounds_and_categories() {
         .unwrap();
     category(&db, bob, "Memes", Some("Ctrl+J")).await.unwrap();
 
-    // A removed sound frees its shortcut.
-    assert!(db.soundboard().delete_entry(alice, first.id).await.unwrap());
+    // A sound written without its shortcut frees it.
+    put(&db, alice, first.id, settings(None)).await.unwrap();
     put(&db, alice, second.id, settings(Some("ctrl+k")))
         .await
         .unwrap();
@@ -343,45 +560,6 @@ async fn a_shortcut_is_unique_per_member_across_sounds_and_categories() {
     put(&db, alice, first.id, settings(Some("Ctrl+J")))
         .await
         .unwrap();
-}
-
-#[tokio::test]
-async fn the_sound_cap_holds_at_its_boundary() {
-    let db = common::memory_db().await;
-    let guild = common::guild(GUILD);
-    let alice = member(&db, &guild, "Alice").await;
-    let bob = member(&db, &guild, "Bob").await;
-    let mut items = Vec::with_capacity(SOUNDBOARD_MAX_ENTRIES + 1);
-    for index in 0..=SOUNDBOARD_MAX_ENTRIES {
-        items.push(board_item(&db, &guild, &format!("son-{index}"), MediaKind::Audio).await);
-    }
-    let (last, filling) = items.split_last().unwrap();
-    for item in filling {
-        put(&db, alice, item.id, settings(None)).await.unwrap();
-    }
-    assert_eq!(listed_items(&db, alice).await.len(), SOUNDBOARD_MAX_ENTRIES);
-
-    assert_eq!(
-        put(&db, alice, last.id, settings(None)).await,
-        Err(SoundboardRefusal::EntriesFull)
-    );
-    // A full soundboard still edits the sounds it holds.
-    put(&db, alice, filling[0].id, settings(Some("Ctrl+1")))
-        .await
-        .unwrap();
-    // The cap is per member.
-    put(&db, bob, last.id, settings(None)).await.unwrap();
-    // One removed sound makes room for one.
-    assert!(db
-        .soundboard()
-        .delete_entry(alice, filling[1].id)
-        .await
-        .unwrap());
-    put(&db, alice, last.id, settings(None)).await.unwrap();
-    assert_eq!(
-        put(&db, alice, filling[1].id, settings(None)).await,
-        Err(SoundboardRefusal::EntriesFull)
-    );
 }
 
 #[tokio::test]
@@ -608,29 +786,40 @@ async fn a_deleted_member_takes_their_soundboard() {
 }
 
 #[tokio::test]
-async fn the_order_must_name_exactly_the_members_sounds_and_categories() {
+async fn the_order_must_name_exactly_the_boards_sounds_and_the_members_categories() {
     let db = common::memory_db().await;
     let guild = common::guild(GUILD);
     let alice = member(&db, &guild, "Alice").await;
     let bob = member(&db, &guild, "Bob").await;
-    let a = board_item(&db, &guild, "a", MediaKind::Audio).await.id;
-    let b = board_item(&db, &guild, "b", MediaKind::Audio).await.id;
-    let c = board_item(&db, &guild, "c", MediaKind::Video).await.id;
-    for item in [a, b, c] {
-        put(&db, alice, item, settings(None)).await.unwrap();
-    }
-    put(&db, bob, a, settings(None)).await.unwrap();
+    let a = board_item_aged(&db, &guild, "a", MediaKind::Audio, 1)
+        .await
+        .id;
+    let b = board_item_aged(&db, &guild, "b", MediaKind::Audio, 2)
+        .await
+        .id;
+    let c = board_item_aged(&db, &guild, "c", MediaKind::Video, 3)
+        .await
+        .id;
+    // Not part of any soundboard: a picture.
+    let picture = board_item_aged(&db, &guild, "image", MediaKind::Image, 4)
+        .await
+        .id;
+    put(&db, alice, a, settings(None)).await.unwrap();
     let x = category(&db, alice, "X", None).await.unwrap().id;
     let y = category(&db, alice, "Y", None).await.unwrap().id;
     let bobs = category(&db, bob, "Z", None).await.unwrap().id;
+    assert_eq!(listed_items(&db, alice).await, vec![a, b, c]);
+    let bobs_before = listed_items(&db, bob).await;
 
-    let refused: [(Vec<SoundboardCategoryId>, Vec<MediaBoardItemId>); 7] = [
+    let refused: [(Vec<SoundboardCategoryId>, Vec<MediaBoardItemId>); 8] = [
         // A sound missing.
         (vec![y, x], vec![c, a]),
         // A sound twice (same length as the set).
         (vec![y, x], vec![c, a, a]),
-        // A sound the member does not have.
+        // A sound the board does not have.
         (vec![y, x], vec![c, a, b, MediaBoardItemId::new_v4()]),
+        // A media that has no sound.
+        (vec![y, x], vec![c, a, b, picture]),
         // A category missing.
         (vec![y], vec![c, a, b]),
         // A category twice.
@@ -643,7 +832,7 @@ async fn the_order_must_name_exactly_the_members_sounds_and_categories() {
     for (categories, items) in refused {
         assert_eq!(
             db.soundboard()
-                .reorder(alice, &categories, &items)
+                .reorder(alice, &categories, &items, common::now())
                 .await
                 .unwrap(),
             Err(SoundboardRefusal::OrderMismatch),
@@ -651,29 +840,80 @@ async fn the_order_must_name_exactly_the_members_sounds_and_categories() {
         );
         assert_eq!(listed_items(&db, alice).await, vec![a, b, c]);
         assert_eq!(listed_categories(&db, alice).await, vec![x, y]);
+        assert_eq!(rows(&db, alice).await, 1, "a refused order writes nothing");
     }
 
+    // Sounds Alice never set are named too: they get their place.
     db.soundboard()
-        .reorder(alice, &[y, x], &[c, a, b])
+        .reorder(alice, &[y, x], &[c, a, b], common::now())
         .await
         .unwrap()
         .unwrap();
     assert_eq!(listed_items(&db, alice).await, vec![c, a, b]);
     assert_eq!(listed_categories(&db, alice).await, vec![y, x]);
+    assert_eq!(rows(&db, alice).await, 3);
+    // What she had set is kept.
+    let views = db.soundboard().entries(alice).await.unwrap();
+    assert_eq!(views[1].entry.item_id, a);
+    assert_eq!(views[1].entry.volume_percent, 100);
     // Bob's order did not move.
-    assert_eq!(listed_items(&db, bob).await, vec![a]);
-    // A new sound still goes last after a reorder.
-    let d = board_item(&db, &guild, "d", MediaKind::Audio).await.id;
-    put(&db, alice, d, settings(None)).await.unwrap();
+    assert_eq!(listed_items(&db, bob).await, bobs_before);
+    assert_eq!(rows(&db, bob).await, 0);
+    // A media added to the board since goes after the order she gave.
+    let d = board_item_aged(&db, &guild, "d", MediaKind::Audio, 0)
+        .await
+        .id;
     assert_eq!(listed_items(&db, alice).await, vec![c, a, b, d]);
 
-    // An empty soundboard accepts the empty order.
-    let carol = member(&db, &guild, "Carol").await;
+    // A guild with no media with a sound has an empty soundboard, which
+    // accepts the empty order.
+    let carol = member(&db, &common::guild("111111111111111111"), "Carol").await;
     db.soundboard()
-        .reorder(carol, &[], &[])
+        .reorder(carol, &[], &[], common::now())
         .await
         .unwrap()
         .unwrap();
+}
+
+#[tokio::test]
+async fn an_order_keeps_what_the_member_set() {
+    let db = common::memory_db().await;
+    let guild = common::guild(GUILD);
+    let alice = member(&db, &guild, "Alice").await;
+    let a = board_item_aged(&db, &guild, "a", MediaKind::Audio, 1)
+        .await
+        .id;
+    let b = board_item_aged(&db, &guild, "b", MediaKind::Audio, 2)
+        .await
+        .id;
+    let memes = category(&db, alice, "Memes", None).await.unwrap();
+    put(
+        &db,
+        alice,
+        b,
+        EntrySettings {
+            category_id: Some(memes.id),
+            volume_percent: 130,
+            accelerator: Some("Ctrl+B"),
+        },
+    )
+    .await
+    .unwrap();
+
+    db.soundboard()
+        .reorder(alice, &[memes.id], &[b, a], common::now())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let views = db.soundboard().entries(alice).await.unwrap();
+    assert_eq!(views[0].entry.item_id, b);
+    assert_eq!(views[0].entry.category_id, Some(memes.id));
+    assert_eq!(views[0].entry.volume_percent, 130);
+    assert_eq!(views[0].entry.accelerator.as_deref(), Some("Ctrl+B"));
+    assert_eq!(views[1].entry.item_id, a);
+    assert_eq!(views[1].entry.category_id, None);
+    assert_eq!(views[1].entry.volume_percent, 100);
 }
 
 #[tokio::test]
@@ -693,11 +933,15 @@ async fn listed_sounds_carry_their_board_item() {
     picture.width = Some(300);
     picture.height = Some(200);
     db.media_assets().insert(&picture).await.unwrap();
+    db.media_assets()
+        .set_has_audio(sound_asset.id, true)
+        .await
+        .unwrap();
     let mut sound = common::sample_board_item(&guild, sound_asset.id, common::now());
     sound.title = Some("Bruit".to_owned());
     sound.artwork_asset_id = Some(picture.id);
     db.media_board().create(&sound).await.unwrap();
-    let clip = board_item(&db, &guild, "clip", MediaKind::Video).await;
+    let clip = board_item_aged(&db, &guild, "clip", MediaKind::Video, 1).await;
     db.media_board()
         .set_favorite(alice, sound.id, true, common::now())
         .await
@@ -707,8 +951,6 @@ async fn listed_sounds_carry_their_board_item() {
         .await
         .unwrap();
 
-    put(&db, alice, sound.id, settings(None)).await.unwrap();
-    put(&db, alice, clip.id, settings(None)).await.unwrap();
     let views = db.soundboard().entries(alice).await.unwrap();
     assert_eq!(views.len(), 2);
 

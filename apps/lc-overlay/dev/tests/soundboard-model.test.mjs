@@ -30,7 +30,6 @@ import {
   SOURCE_LABELS,
   VOLUME_DEFAULT,
   accessOf,
-  addableItems,
   cacheStateOf,
   cacheSummary,
   canReorder,
@@ -83,7 +82,7 @@ const BODY = {
     entry('s-orphan', 'c-gone', 4, { title: 'Orphelin', durationSec: 2 }),
     entry('s-bruh', 'c-m', 1, { title: 'Bruh', durationSec: 1 }),
   ],
-  limits: { entries: 500, categories: 50 },
+  limits: { categories: 50 },
 };
 
 const board = () => normalizeSoundboard(structuredClone(BODY));
@@ -96,7 +95,7 @@ test('the server answer is read in the member order', () => {
   assert.equal(soundboard.guildId, '111');
   assert.deepEqual(soundboard.categories.map((category) => category.id), ['c-m', 'c-b']);
   assert.deepEqual(ids(soundboard.entries), ['s-boom', 's-bruh', 's-door', 's-loose', 's-orphan']);
-  assert.deepEqual(soundboard.limits, { entries: 500, categories: 50 });
+  assert.deepEqual(soundboard.limits, { categories: 50 });
 });
 
 test('a sound whose category is gone is shown unsorted', () => {
@@ -109,9 +108,9 @@ test('a missing or broken answer is an empty soundboard with the server caps', (
     const soundboard = normalizeSoundboard(body);
     assert.deepEqual(soundboard.categories, []);
     assert.deepEqual(soundboard.entries, []);
-    assert.deepEqual(soundboard.limits, { entries: 500, categories: 50 });
+    assert.deepEqual(soundboard.limits, { categories: 50 });
   }
-  assert.deepEqual(normalizeSoundboard({ limits: { entries: 3, categories: 2 } }).limits, { entries: 3, categories: 2 });
+  assert.deepEqual(normalizeSoundboard({ limits: { categories: 2 } }).limits, { categories: 2 });
 });
 
 test('only an object answer is read, whatever fields another value carries', () => {
@@ -119,25 +118,25 @@ test('only an object answer is read, whatever fields another value carries', () 
     guildId: '111',
     categories: [{ id: 'c-1', name: 'Un', position: 0 }],
     entries: [entry('a', 'c-1', 0)],
-    limits: { entries: 3, categories: 2 },
+    limits: { categories: 2 },
   });
   for (const body of ['soundboard', 42, true, callable]) {
     const soundboard = normalizeSoundboard(body);
     assert.equal(soundboard.guildId, null, typeof body);
     assert.deepEqual(soundboard.categories, [], typeof body);
     assert.deepEqual(soundboard.entries, [], typeof body);
-    assert.deepEqual(soundboard.limits, { entries: 500, categories: 50 }, typeof body);
+    assert.deepEqual(soundboard.limits, { categories: 50 }, typeof body);
   }
 });
 
 test('a cap that is not a positive whole number falls back to the server cap', () => {
   for (const bad of [0, -1, 2.5, Number.NaN, Number.POSITIVE_INFINITY, 'abc', null]) {
-    assert.deepEqual(normalizeSoundboard({ limits: { entries: bad, categories: bad } }).limits, { entries: 500, categories: 50 }, String(bad));
+    assert.deepEqual(normalizeSoundboard({ limits: { categories: bad } }).limits, { categories: 50 }, String(bad));
   }
-  // 1 is the smallest cap kept; each cap falls back on its own.
-  assert.deepEqual(normalizeSoundboard({ limits: { entries: 1, categories: 1 } }).limits, { entries: 1, categories: 1 });
-  assert.deepEqual(normalizeSoundboard({ limits: { entries: 0, categories: 7 } }).limits, { entries: 500, categories: 7 });
-  assert.deepEqual(normalizeSoundboard({ limits: { entries: 7, categories: -2 } }).limits, { entries: 7, categories: 50 });
+  // 1 is the smallest cap kept.
+  assert.deepEqual(normalizeSoundboard({ limits: { categories: 1 } }).limits, { categories: 1 });
+  // The soundboard has no cap on its sounds: a stale `entries` cap is not kept.
+  assert.deepEqual(normalizeSoundboard({ limits: { entries: 3, categories: 7 } }).limits, { categories: 7 });
 });
 
 test('a category without id and a sound without media id are dropped', () => {
@@ -402,30 +401,6 @@ test('a volume is a whole percent between 0 and 200', () => {
   assert.equal(formatVolume(150), '150 %');
 });
 
-test('only the board audios and videos that are not sounds yet can be added', () => {
-  const items = [
-    { id: 's-boom', title: 'Vine boom', media: { kind: 'audio' } },
-    { id: 'v-1', title: 'Chat qui tombe', media: { kind: 'video' } },
-    { id: 'i-1', title: 'Stonks', media: { kind: 'image' } },
-    { id: 'l-1', title: 'Lofi en direct', media: { kind: 'live' } },
-    { id: 'a-2', title: 'Sad violin', media: { kind: 'audio' } },
-    { id: 'x', title: 'Sans média' },
-  ];
-  assert.deepEqual(addableItems(items, board()).map((item) => item.id), ['v-1', 'a-2']);
-  assert.deepEqual(addableItems(items, board(), 'CHAT').map((item) => item.id), ['v-1']);
-  assert.deepEqual(addableItems(items, board(), 'violín').map((item) => item.id), ['a-2']);
-  assert.deepEqual(addableItems(null, board()), []);
-});
-
-test('a blank or padded search of the media to add is trimmed', () => {
-  const items = [
-    { id: 'v-1', title: 'Chat qui tombe', media: { kind: 'video' } },
-    { id: 'a-2', title: 'Sad violin', media: { kind: 'audio' } },
-  ];
-  assert.deepEqual(addableItems(items, board(), '   ').map((item) => item.id), ['v-1', 'a-2']);
-  assert.deepEqual(addableItems(items, board(), '  chat  ').map((item) => item.id), ['v-1']);
-});
-
 test('who may use the tab', () => {
   assert.equal(accessOf({ role: 'member' }), 'full');
   assert.equal(accessOf({ role: 'admin', sessionMode: 'normal' }), 'full');
@@ -467,7 +442,6 @@ test('every error of the soundboard API reads in French', () => {
     'accelerator_taken',
     'category_name_taken',
     'order_mismatch',
-    'soundboard_full',
     'soundboard_categories_full',
   ];
   for (const code of codes) {
@@ -475,8 +449,8 @@ test('every error of the soundboard API reads in French', () => {
     assert.equal(message, ERROR_MESSAGES[code], code);
     assert.ok(message.length > 20 && !message.includes(code), `${code}: ${message}`);
   }
-  assert.match(ERROR_MESSAGES.not_audible, /audio|vidéo/);
-  assert.match(ERROR_MESSAGES.soundboard_full, /500/);
+  assert.match(ERROR_MESSAGES.not_audible, /son/);
+  assert.equal(ERROR_MESSAGES.soundboard_full, undefined, 'a soundboard has no cap on its sounds');
   assert.match(ERROR_MESSAGES.soundboard_categories_full, /50/);
 });
 

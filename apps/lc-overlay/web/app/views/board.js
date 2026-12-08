@@ -82,7 +82,6 @@ import { loadItems, refreshQueueAutomatically } from '../data.js';
 import { addDialogOpen, dropOnAddDialog, highlightAddDialog, openAddDialog } from './add-media.js';
 import { openImportDialog } from './import-media.js';
 import { createMediaDetail } from './media-detail.js';
-import { addToSoundboard, canAddToSoundboard } from './soundboard.js';
 import { openSayDialog } from './say.js';
 import { canOpenEditor, openMediaEditor } from './editor/index.js';
 import { openUploadMenu, renderUploadCard, startFileUpload, startLinkRefresh, uploadsForGuild } from './uploads.js';
@@ -131,11 +130,6 @@ function openCardMenu(event, item) {
       : null,
     importTargets(state.guilds, state.activeGuildId).length > 0
       ? { label: 'Ajouter à une autre guilde…', onSelect: () => openImportDialog(menuItemIds(item), leaveSelection) }
-      : null,
-    // Audios and videos become sounds of the member's soundboard (the server
-    // refuses images and lives).
-    canAddToSoundboard(item)
-      ? { label: 'Ajouter à ma soundboard', icon: 'plus', onSelect: () => addToSoundboard({ ...item, title: itemTitle(item) }) }
       : null,
     item.canEdit ? 'separator' : null,
     item.canEdit ? { label: 'Supprimer…', icon: 'remove', danger: true, onSelect: () => openDeleteDialog(item) } : null,

@@ -1,11 +1,13 @@
 //! Personal soundboard of a guild member.
 //!
-//! Each member keeps one soundboard per guild (a member belongs to one guild):
-//! sounds picked from the guild's board, sorted into categories, each with its
-//! own volume and optional global shortcut. The overlay plays them locally,
-//! into the member's microphone and headset, never through the guild queue.
-//! The soundboard is stored on the server so it follows the member on every
-//! device, like favorites.
+//! Each member has one soundboard per guild (a member belongs to one guild): it
+//! holds every media of the guild's board that has a sound, sorted by the
+//! member into categories, each with its own volume and optional global
+//! shortcut. A sound the member never set has the defaults (no category,
+//! [`SOUNDBOARD_VOLUME_DEFAULT`], no shortcut) and comes after the others. The
+//! overlay plays them locally, into the member's microphone and headset, never
+//! through the guild queue. What the member set is stored on the server so it
+//! follows them on every device, like favorites.
 //!
 //! A shortcut is the overlay's accelerator text (`Ctrl+Shift+K`). The overlay
 //! sends it in canonical form; the server only bounds it and compares it
@@ -14,9 +16,6 @@
 use time::UtcDateTime;
 
 use crate::ids::{GuildMemberId, MediaBoardItemId, SoundboardCategoryId};
-
-/// Most sounds a member's soundboard holds.
-pub const SOUNDBOARD_MAX_ENTRIES: usize = 500;
 
 /// Most categories a member's soundboard holds.
 pub const SOUNDBOARD_MAX_CATEGORIES: usize = 50;
@@ -50,7 +49,7 @@ pub struct SoundboardCategory {
     pub created_at: UtcDateTime,
 }
 
-/// A sound of a member's soundboard (`soundboard_entries`).
+/// What a member set on a sound of their soundboard (`soundboard_entries`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SoundboardEntry {
     /// Owner of the soundboard.
@@ -60,13 +59,16 @@ pub struct SoundboardEntry {
     /// Category, `None` when the sound is not sorted (or its category was
     /// deleted).
     pub category_id: Option<SoundboardCategoryId>,
-    /// Rank among the member's sounds (ascending), across categories.
+    /// Rank among the member's sounds (ascending), across categories. A row
+    /// holds where the member put it; a listed sound carries its rank in the
+    /// whole list.
     pub position: i64,
     /// Volume in percent of the original level, `0..=200`.
     pub volume_percent: u16,
     /// Global shortcut that plays the sound.
     pub accelerator: Option<String>,
-    /// Date the sound was added.
+    /// Date the member first set the sound (the board item's, for a sound they
+    /// never set).
     pub created_at: UtcDateTime,
 }
 

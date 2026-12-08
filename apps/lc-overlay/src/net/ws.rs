@@ -1609,7 +1609,8 @@ impl SessionEffects for AppEffects {
         if let Err(error) = events::emit_board_changed(&self.app, &self.guild_id, payload) {
             tracing::debug!(%error, "échec d'émission du changement de board");
         }
-        // A removed item leaves the soundboards with no `soundboard.changed`.
+        // The soundboard is every board media with a sound: an item added,
+        // removed or turned audible reaches it with no `soundboard.changed`.
         crate::soundboard::on_guild_event(&self.app, &self.guild_id);
     }
 

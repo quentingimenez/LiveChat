@@ -756,14 +756,15 @@ supplémentaire. `media_unavailable` reste réservé aux hooks média Phase 5.
 {"v":2,"type":"soundboard.changed","id":"srv-soundboard-changed-0001","ts":1794182400000,"payload":{"guildId":"123456789012345678"}}
 ```
 
-- La soundboard personnelle du membre a changé (son ajouté, modifié ou retiré, catégorie,
-  ordre) : l'overlay relit `GET /overlay/soundboard` (`docs/rust/server-overlay.md` §7.7).
+- La soundboard personnelle du membre a changé (réglage d'un son, catégorie, ordre) :
+  l'overlay relit `GET /overlay/soundboard` (`docs/rust/server-overlay.md` §7.7).
 - Envoyé **seulement** aux sockets des appareils actifs de ce membre dans la guilde, jamais à
   la room entière : la soundboard d'un membre ne regarde pas les autres.
 - Aucun détail du changement dans le payload : la soundboard tient en une lecture, l'overlay
   la relit en entier.
-- Un item retiré du board quitte les soundboards par cascade sans `soundboard.changed` : le
-  `board.changed {change:"deleted"}` diffusé à la guilde suffit pour relire.
+- Un média qui entre au board ou en sort change toutes les soundboards de la guilde sans
+  `soundboard.changed` : le `board.changed` diffusé à la guilde (`added`, `deleted`) suffit
+  pour relire.
 - Un overlay antérieur ne connaît pas ce type : il l'ignore et garde sa session
   (`apps/lc-overlay/src/net/ws.rs`, `unknown_server_message_type`).
 

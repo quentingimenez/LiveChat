@@ -13,9 +13,10 @@
 //  - the search, the favorites chip and the sort filter the sounds, and
 //    dragging is only offered on the member's own order;
 //  - a drop sends the new order, the drawer sends the volume with every
-//    other setting and removes a sound, the shortcut capture is checked by
-//    the shell first;
-//  - the add dialog lists the board's audios and videos and adds one;
+//    other setting and puts a sound back in the default section, the shortcut
+//    capture is checked by the shell first;
+//  - there is no way to add or remove a sound: the soundboard is the board's
+//    sounds;
 //  - `overlay://soundboard-changed` re-reads the soundboard of this guild;
 //  - the router and the header hear each repaint with its kind (a local
 //    choice is 'view'), and a listener that stopped hears nothing more.
@@ -150,6 +151,7 @@ test('a read-only session plays but sees no editing control', async () => {
   assert.ok(drawer);
   assert.equal(drawer.querySelector('.sb-volume').disabled, true);
   assert.equal(drawer.querySelector('.sb-remove'), null);
+  assert.equal(drawer.querySelector('.sb-reset'), null, 'a read-only session cannot change the category');
 });
 
 test('the search, the favorites and the sort filter the sounds and stop the drag', async () => {
@@ -199,7 +201,7 @@ test('a drop sends the new order', async () => {
   assert.deepEqual(pads().map((node) => node.dataset.itemId), ['s-door', 's-boom', 's-bruh', 's-loose']);
 });
 
-test('the drawer sends the volume with every other setting and removes a sound', async () => {
+test('the drawer sends the volume with every other setting and puts a sound back in the default section', async () => {
   await open();
   pad('s-boom').querySelector('.sb-pad-more').click();
   await settle();
@@ -219,11 +221,20 @@ test('the drawer sends the volume with every other setting and removes a sound',
   assert.deepEqual(writes()[1].body, { categoryId: 'c-b', volume: 140, accelerator: 'Ctrl+1' });
   assert.equal(writes()[2].path, '/overlay/soundboard/order');
 
-  drawerPart('.sb-remove').click();
-  await settle();
-  assert.deepEqual(writes().at(-1), { method: 'DELETE', path: '/overlay/soundboard/entries/s-boom', body: null });
-  assert.equal(pad('s-boom'), null);
-  assert.equal(viewRoot.querySelector('.sb-drawer'), null);
+  // The sound never leaves the soundboard: what can be undone is its category.
+  assert.equal(drawerPart('.sb-remove'), null);
+  const reset = drawerPart('.sb-reset');
+  assert.equal(reset.textContent, 'Remettre dans « Sans catégorie »');
+  reset.click();
+  for (let index = 0; index < 4; index += 1) {
+    await settle();
+  }
+  assert.deepEqual(writes()[3], { method: 'PUT', path: '/overlay/soundboard/entries/s-boom', body: { categoryId: null, volume: 140, accelerator: 'Ctrl+1' } });
+  assert.equal(writes()[4].path, '/overlay/soundboard/order');
+  assert.ok(pad('s-boom'), 'the sound is still in the soundboard');
+  assert.equal(section('').querySelectorAll('.sb-pad').at(-1).dataset.itemId, 's-boom', 'it lands at the end of the default section');
+  assert.ok(viewRoot.querySelector('.sb-drawer'), 'the drawer stays on the sound');
+  assert.equal(drawerPart('.sb-reset'), null, 'a sound with no category has nothing to put back');
 });
 
 test('a captured shortcut is checked by the shell before it is saved', async () => {
@@ -257,35 +268,6 @@ test('a captured shortcut is checked by the shell before it is saved', async () 
   await settle();
   assert.equal(writes().length, 1);
   assert.equal(drawerPart('.sb-shortcut.is-capturing'), null);
-});
-
-test('the add dialog lists the board audios and videos and adds one', async () => {
-  await open();
-  viewRoot.querySelector('.sb-add').click();
-  await settle();
-  const dialog = document.getElementById('dialog-root');
-  const rows = dialog.querySelectorAll('.sb-pick');
-  assert.deepEqual(rows.map((node) => node.dataset.itemId), ['v-1', 'a-2']);
-  shell.routes.set('PUT /overlay/soundboard/entries/a-2', httpError(422, 'not_audible'));
-  dialog.querySelector('.sb-pick[data-item-id="a-2"]').querySelector('button').click();
-  for (let index = 0; index < 3; index += 1) {
-    await settle();
-  }
-  assert.ok(toastMessages().some((message) => /audio|vidéo/.test(message)));
-  dialog.querySelector('.sb-pick[data-item-id="v-1"]').querySelector('button').click();
-  for (let index = 0; index < 3; index += 1) {
-    await settle();
-  }
-  assert.deepEqual(writes().at(-1), { method: 'PUT', path: '/overlay/soundboard/entries/v-1', body: { categoryId: null, volume: 100, accelerator: null } });
-});
-
-test('an untitled board media keeps the name the board gives it', async () => {
-  await open();
-  state.items = [...state.items, { id: 'v-2', title: null, media: { kind: 'video', durationSec: 4, sourceUrl: 'https://www.tiktok.com/@x/video/7' } }];
-  viewRoot.querySelector('.sb-add').click();
-  await settle();
-  const row = document.getElementById('dialog-root').querySelector('.sb-pick[data-item-id="v-2"]');
-  assert.equal(row.querySelector('.sb-pick-title').textContent, 'tiktok.com');
 });
 
 test('subscribers hear each repaint with its kind until they stop', async () => {
@@ -328,11 +310,3 @@ test('a server change landing while someone types keeps the search field focused
   assert.equal(document.activeElement, repainted);
 });
 
-test('a board card of an audio or a video can be added, an image cannot', async () => {
-  await open();
-  assert.equal(view.canAddToSoundboard({ id: 'v-1', media: { kind: 'video' } }), true);
-  assert.equal(view.canAddToSoundboard({ id: 's-boom', media: { kind: 'audio' } }), false);
-  assert.equal(view.canAddToSoundboard({ id: 'i-1', media: { kind: 'image' } }), false);
-  await view.addToSoundboard({ id: 'v-1', title: 'Chat qui tombe', media: { kind: 'video' } });
-  assert.deepEqual(writes().at(-1).path, '/overlay/soundboard/entries/v-1');
-});

@@ -1089,6 +1089,7 @@ mod tests {
             // Nothing there: the reading fails.
             storage_path: dir.path().join("missing.mp4"),
             size_bytes: 0,
+            has_audio: true,
             cover: None,
         };
         let config = MediaConfig::default();

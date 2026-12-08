@@ -103,6 +103,9 @@ pub struct NormalizedMedia {
     pub storage_path: PathBuf,
     /// Taille du fichier en octets.
     pub size_bytes: u64,
+    /// `true` si le fichier a un son à jouer : toujours pour un audio, jamais
+    /// pour une image, selon sa piste audio pour une vidéo.
+    pub has_audio: bool,
     /// Embedded cover extracted from an audio file (album art), stored next
     /// to the audio file.
     pub cover: Option<NormalizedCover>,
@@ -819,6 +822,13 @@ fn finalize_with_min_size(
     }
     let is_vertical =
         matches!((width, height), (Some(width), Some(height)) if width > 0 && height > width);
+    // Like the picture above, a video that was not probed is taken to have its
+    // sound: the soundboard then offers it, and the player finds out.
+    let has_audio = match kind {
+        MediaKind::Audio => true,
+        MediaKind::Video => probed.is_none_or(|probed| probed.has_audio),
+        MediaKind::Image | MediaKind::Live => false,
+    };
     Ok(NormalizedMedia {
         kind,
         mime: mime.to_string(),
@@ -829,6 +839,7 @@ fn finalize_with_min_size(
         is_vertical,
         storage_path: output.to_path_buf(),
         size_bytes,
+        has_audio,
         cover: None,
     })
 }
@@ -2411,6 +2422,44 @@ mod tests {
         .unwrap();
         assert_eq!(image.duration_sec, None);
         assert_eq!(image.duration_cs, None);
+    }
+
+    // Ce que protège ce test : le média normalisé dit s'il a un son à jouer (la
+    // soundboard ne propose que ceux-là) : un audio en a toujours un, une image
+    // jamais, une vidéo selon sa piste audio, et une vidéo non sondée est
+    // réputée en avoir une (comme elle est réputée avoir une image).
+    #[test]
+    fn finalize_records_whether_the_media_has_a_sound() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let path = directory.path().join("clip.mp4");
+        std::fs::write(&path, vec![0_u8; 4096]).unwrap();
+        let silent = ProbeInfo {
+            has_audio: false,
+            audio_codec: None,
+            ..probed_video()
+        };
+        let sound_less_audio = ProbeInfo {
+            has_audio: false,
+            ..probed_video()
+        };
+        let cases = [
+            (MediaKind::Video, Some(probed_video()), true),
+            (MediaKind::Video, Some(silent), false),
+            (MediaKind::Video, None, true),
+            // The kind decides for the others, whatever the probe says.
+            (MediaKind::Audio, Some(sound_less_audio), true),
+            (MediaKind::Audio, None, true),
+            (MediaKind::Image, Some(probed_video()), false),
+            (MediaKind::Image, None, false),
+        ];
+        for (kind, probed, expected) in cases {
+            let normalized =
+                finalize(kind, "video/mp4", &path, probed.as_ref(), None, Some(500)).unwrap();
+            assert_eq!(
+                normalized.has_audio, expected,
+                "kind = {kind:?}, probed = {probed:?}"
+            );
+        }
     }
 
     // Ce que protège ce test : la durée exacte traverse `finalize` sans perte

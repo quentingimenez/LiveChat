@@ -179,18 +179,11 @@ export function createSoundboardStore(deps) {
       }
     },
 
-    // `overlay://board-changed`: a board media deleted leaves every soundboard
-    // by cascade, and an edit may rename a sound. Only those re-read.
+    // `overlay://board-changed`: the soundboard is the board's media with a
+    // sound, so a media added, edited or deleted changes it with no
+    // `soundboard.changed`: any change of the guild's board re-reads.
     handleBoardChanged(payload) {
-      if (!payload || payload.guildId !== store.guildId || !store.loaded) {
-        return;
-      }
-      const { itemId, change } = payload;
-      if (!itemId || (change !== 'added' && change !== 'updated' && change !== 'deleted')) {
-        store.reloadSoon();
-        return;
-      }
-      if (change !== 'added' && store.soundboard.entries.some((entry) => entry.itemId === itemId)) {
+      if (payload && payload.guildId === store.guildId && store.loaded) {
         store.reloadSoon();
       }
     },
@@ -281,54 +274,6 @@ export function createSoundboardStore(deps) {
         applyCategoryAnswer(categoryId, answer);
         emit('data');
         return OK;
-      });
-    },
-
-    addSound(itemId, categoryId = null) {
-      return write(async (guildId) => {
-        if (entryOf(itemId)) {
-          // A PUT would reset the settings of the sound already there.
-          return failure('already_added', 'Ce son est déjà dans ta soundboard.');
-        }
-        if (store.soundboard.entries.length >= store.soundboard.limits.entries) {
-          return failure('soundboard_full', ERROR_MESSAGES.soundboard_full);
-        }
-        const answer = await request(guildId, 'PUT', entryPath(itemId), { categoryId: categoryId || null, volume: 100, accelerator: null });
-        if (guildId !== store.guildId) {
-          return GUILD_LEFT;
-        }
-        const added = answer && answer.entry;
-        if (added && added.itemId === itemId && added.item && !entryOf(itemId)) {
-          const known = categoryId && categoryOf(categoryId) ? categoryId : null;
-          store.soundboard.entries.push({ ...added, categoryId: added.categoryId ?? known, position: store.soundboard.entries.length });
-          emit('data');
-        } else {
-          // Without the item summary (title, artwork) the sound cannot be
-          // painted: read the soundboard again.
-          await store.load(guildId);
-        }
-        return OK;
-      });
-    },
-
-    removeSound(itemId) {
-      return write(async (guildId) => {
-        const index = store.soundboard.entries.findIndex((entry) => entry.itemId === itemId);
-        if (index === -1) {
-          return OK;
-        }
-        const [removed] = store.soundboard.entries.splice(index, 1);
-        emit('data');
-        try {
-          await request(guildId, 'DELETE', entryPath(itemId));
-          return guildId === store.guildId ? OK : GUILD_LEFT;
-        } catch (error) {
-          if (guildId === store.guildId && !entryOf(itemId)) {
-            store.soundboard.entries.splice(Math.min(index, store.soundboard.entries.length), 0, removed);
-            emit('data');
-          }
-          throw error;
-        }
       });
     },
 

@@ -1027,3 +1027,60 @@ async fn migration_0031_ajoute_la_soundboard_sans_toucher_au_board() {
         .unwrap();
     assert!(violations.is_empty(), "PRAGMA foreign_key_check non vide");
 }
+
+#[tokio::test]
+async fn migration_0032_settles_the_sound_of_audios_and_images_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("livechat.db");
+
+    // Base au schéma 0031 : un média de chaque sorte, prêt, et un audio en cours.
+    let pool = pool_at_version(&dir, 31).await;
+    for (id, kind, status) in [
+        ("audio-0032", "AUDIO", "READY"),
+        ("image-0032", "IMAGE", "READY"),
+        ("video-0032", "VIDEO", "READY"),
+        ("audio-en-cours-0032", "AUDIO", "PROCESSING"),
+        ("audio-echec-0032", "AUDIO", "FAILED"),
+    ] {
+        sqlx::query(
+            "INSERT INTO media_assets ( \
+                id, source_hash, source_url, kind, mime, storage_path, size_bytes, status, \
+                last_accessed_at, expires_at, created_at \
+             ) VALUES (?1, ?1, 'https://example.test/x', ?2, 'application/octet-stream', \
+                'media/x', 10, ?3, ?4, ?4, ?4)",
+        )
+        .bind(id)
+        .bind(kind)
+        .bind(status)
+        .bind(common::NOW_MS)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    pool.close().await;
+
+    // Ouvre la même base avec les migrations embarquées : seule 0032 manque.
+    let db = Db::open(&path, &DbConfig::default()).await.unwrap();
+    for (id, expected) in [
+        ("audio-0032", Some(1)),
+        ("image-0032", Some(0)),
+        // A video waits for the probe; a media not ready waits for its end.
+        ("video-0032", None),
+        ("audio-en-cours-0032", None),
+        ("audio-echec-0032", None),
+    ] {
+        let has_audio: Option<i64> =
+            sqlx::query_scalar("SELECT has_audio FROM media_assets WHERE id = ?")
+                .bind(id)
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(has_audio, expected, "{id}");
+    }
+
+    // The column only holds a verdict: 0, 1 or nothing.
+    let refused = sqlx::query("UPDATE media_assets SET has_audio = 2 WHERE id = 'video-0032'")
+        .execute(db.pool())
+        .await;
+    assert!(refused.is_err(), "CHECK (has_audio IN (0, 1))");
+}

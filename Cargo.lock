@@ -2799,7 +2799,7 @@ dependencies = [
 
 [[package]]
 name = "lc-overlay"
-version = "3.36.0"
+version = "3.36.1"
 dependencies = [
  "base64 0.22.1",
  "claxon",

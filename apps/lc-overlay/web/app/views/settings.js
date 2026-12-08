@@ -295,9 +295,23 @@ async function sendSettings(patch, options = {}) {
   }
 }
 
-export async function applyPatch(patch) {
+// A focused control is not repainted under the user. `revealsRows` is for a
+// switch that shows or hides other rows: the click leaves the focus on it, yet
+// the page must follow at once, so it is repainted and the focus put back on
+// the new switch.
+export async function applyPatch(patch, { revealsRows = false } = {}) {
   await sendSettings(patch);
-  if (settingsShown() && !settingsControlActive()) {
+  if (!settingsShown()) {
+    return;
+  }
+  if (revealsRows) {
+    const focusedId = document.activeElement && document.activeElement.id;
+    renderView();
+    const focused = focusedId ? document.getElementById(focusedId) : null;
+    if (focused) {
+      focused.focus({ preventScroll: true });
+    }
+  } else if (!settingsControlActive()) {
     renderView();
   }
 }

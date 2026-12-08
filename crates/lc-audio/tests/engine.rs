@@ -1130,6 +1130,18 @@ fn run_preview(
     headphones: bool,
     voice: f32,
     ms: u64,
+    at_ms: impl FnMut(u64, &mut Core),
+) -> PreviewRun {
+    run_preview_every(core, headphones, voice, ms, 5, at_ms)
+}
+
+/// [`run_preview`] with headphones that play by `period_ms` periods.
+fn run_preview_every(
+    core: &mut Core,
+    headphones: bool,
+    voice: f32,
+    ms: u64,
+    period_ms: u64,
     mut at_ms: impl FnMut(u64, &mut Core),
 ) -> PreviewRun {
     let ring = ring();
@@ -1157,7 +1169,9 @@ fn run_preview(
             process_block(&view, &mut reader, now, &mut buf);
             run.mic.extend_from_slice(&buf);
         }
-        device.advance(now);
+        if (now - 1) % period_ms == 0 {
+            device.advance(now);
+        }
         let monitor = headphones.then_some(&mut device as &mut dyn MonitorSink);
         let report = core.tick(tick(now, Some(view), monitor));
         run.ptt.extend(report.ptt);
@@ -1348,4 +1362,61 @@ fn a_preview_outliving_a_real_sound_ends_and_the_engine_rests() {
     // Then the engine rests.
     assert!(!run.busy_at_end, "busy after the preview");
     assert!(!core.is_audible());
+}
+
+#[test]
+fn a_real_sound_starting_and_ending_leaves_no_hole_in_the_preview() {
+    // The sounds are not monitored: the headphones carry the preview alone.
+    // Headphones taking 20 ms at a time ask for more than the ring's lead.
+    for (start, period) in [
+        (101u64, 5),
+        (106, 5),
+        (246, 5),
+        (401, 5),
+        (101, 20),
+        (106, 20),
+    ] {
+        let mut core = Core::new(
+            Settings {
+                monitor: false,
+                ..Settings::default()
+            },
+            QPC,
+        );
+        core.preview().play("p", clip_of(48_000, tone), 1.0);
+        let frames = 9_600;
+        let run = run_preview_every(&mut core, true, 0.0, 1_600, period, |now, core| {
+            if now == start {
+                core.mixer().play("a", clip_of(frames, ramp), 1.0);
+            }
+        });
+        let (first, last) = span(&run.left, 0.01);
+        let preview = &run.left[first..=last];
+        // Whole and without a hole: no silence put in, no frame dropped
+        // (a hole of a few frames is the tone crossing zero).
+        assert!(
+            (preview.len() as i64 - 48_000).abs() <= 20,
+            "start {start} every {period} ms: {} frames of a 48 000-frame preview",
+            preview.len()
+        );
+        assert!(
+            longest_hole(preview) < 4,
+            "start {start} every {period} ms: a hole of {} frames",
+            longest_hole(preview)
+        );
+        // The microphone and the tap stay exact.
+        let expected: Vec<f32> = (0..frames).map(ramp).collect();
+        let played: Vec<f32> = run.mic.iter().copied().filter(|&x| x != 0.0).collect();
+        assert_eq!(
+            played, expected,
+            "start {start} every {period} ms: the microphone"
+        );
+        let tapped: Vec<f32> = run.tapped.iter().copied().filter(|&x| x != 0.0).collect();
+        let stereo: Vec<f32> = expected.iter().flat_map(|&x| [x, x]).collect();
+        assert_eq!(tapped, stereo, "start {start} every {period} ms: the tap");
+        assert!(
+            !run.busy_at_end,
+            "start {start} every {period} ms: busy at the end"
+        );
+    }
 }

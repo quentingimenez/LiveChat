@@ -202,8 +202,11 @@ pub fn mix_tap(app: &AppHandle<Wry>) -> Option<lc_audio::tap::MixTap>;
   dans `Playback`. Son niveau compte dans `soundDb` comme s'il allait au micro (mélange envoyé au
   micro + aperçu, au gain du micro borné), et il compte comme audible (sa fuite du casque vers le
   micro n'est pas apprise comme la voix). Un vrai son et un aperçu peuvent jouer ensemble : le vrai
-  va au micro comme d'habitude. Tant qu'un aperçu joue seul, le casque (ou l'horloge) donne le
-  rythme ; le moteur se rendort quand ni son ni aperçu ne joue.
+  va au micro comme d'habitude. Tant qu'un aperçu joue seul, ou survit au vrai son, le casque (ou
+  l'horloge) donne le rythme ; un vrai son qui commence ou finit pendant un aperçu n'y met aucun
+  trou (l'avance du casque se remplit des trames suivantes de l'aperçu, et ses trames en attente
+  sortent avant que le casque ne reprenne le rythme). Le moteur se rendort quand ni son ni aperçu
+  ne joue.
 
 ### Réglages (`settings_get` / `settings_set`, section `soundboard`)
 

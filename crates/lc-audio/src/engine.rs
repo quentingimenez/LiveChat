@@ -350,15 +350,18 @@ impl Core {
             report.mic = Some(fill);
         }
         // The microphone sets the pace while a sound goes to it, and until
-        // the headphones played what it sent them; a preview alone moves
-        // with the headphones, or the clock.
+        // the headphones played what it sent them; a preview alone, or one
+        // that outlives the sound, moves with the headphones, or the clock
+        // (its frames already queued go out first: nothing is dropped).
+        let previewing = self.preview.is_active();
         let mic_paced = mic_paced
             && (self.mixer.is_active()
                 || now_ms < self.linger_until
-                || self.monitor.as_ref().is_some_and(|monitor| monitor.primed));
+                || (!previewing && self.monitor.as_ref().is_some_and(|monitor| monitor.primed)));
         self.preview_mixed.clear();
-        if mic_paced {
-            // The previews move on with what the microphone took.
+        if mic_paced && monitor.is_none() {
+            // No headphones: the previews move on with what the microphone
+            // took (with headphones, `tick_monitor` renders them).
             let Core {
                 preview,
                 preview_mixed,
@@ -509,14 +512,6 @@ impl Core {
         device.resize(want * channels, 0.0);
         let mut underrun = false;
         if mic_paced {
-            // The mix made for the microphone, at the microphone's pace, and
-            // the previews of the same frames.
-            monitor.fifo.extend(
-                mixed
-                    .iter()
-                    .zip(preview_mixed.iter())
-                    .map(|(&sound, &preview)| sound * sound_gain + preview * gain),
-            );
             if !monitor.primed && !mixed.is_empty() {
                 // Bring the buffer to its level once the device took what
                 // it asks for now: the sound starts a little later in the
@@ -525,13 +520,39 @@ impl Core {
                 // for it, or every tick would add silence before it.
                 let target = (MONITOR_LEAD_MS * RATE / 1000) as usize;
                 let asked = want * RATE as usize / rate as usize;
-                let pad = (target + asked).saturating_sub(monitor.fifo_frames());
-                for _ in 0..pad * CHANNELS {
-                    monitor.fifo.push_front(0.0);
+                let pad =
+                    (target + asked).saturating_sub(monitor.fifo_frames() + mixed.len() / CHANNELS);
+                if preview.is_active() {
+                    // A preview playing fills the lead with its next frames,
+                    // after those queued: it goes on without a hole.
+                    let mut left = pad;
+                    while left > 0 {
+                        let frames = left.min(RENDER_FRAMES);
+                        let chunk = &mut preview_block[..frames * CHANNELS];
+                        preview.render(chunk);
+                        monitor
+                            .fifo
+                            .extend(chunk.iter().map(|&preview| preview * gain));
+                        left -= frames;
+                    }
+                } else {
+                    for _ in 0..pad * CHANNELS {
+                        monitor.fifo.push_front(0.0);
+                    }
                 }
                 monitor.primed = true;
                 monitor.drift.reset();
             }
+            // The mix made for the microphone, at the microphone's pace, and
+            // the previews of as many frames.
+            preview_mixed.resize(mixed.len(), 0.0);
+            preview.render(preview_mixed);
+            monitor.fifo.extend(
+                mixed
+                    .iter()
+                    .zip(preview_mixed.iter())
+                    .map(|(&sound, &preview)| sound * sound_gain + preview * gain),
+            );
             if monitor.primed {
                 let written = monitor.resampler.fill(&mut monitor.fifo, device);
                 if written < want {

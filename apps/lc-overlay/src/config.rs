@@ -246,10 +246,19 @@ impl ShortcutSettings {
     }
 }
 
-/// Highest volume of the soundboard in the microphone and the headphones (%).
-pub const MAX_SOUNDBOARD_VOLUME: u32 = 200;
-/// Volume of the soundboard by default (%).
-pub const DEFAULT_SOUNDBOARD_VOLUME: u32 = 100;
+/// Quietest gain of the soundboard (dB); below it the field is `None` (muted).
+pub const MIN_GAIN_DB: i32 = -40;
+/// Loudest fixed gain of the soundboard in the microphone (dB).
+pub const MAX_MIC_GAIN_DB: i32 = 12;
+/// Loudest gain of the soundboard in the headphones (dB).
+pub const MAX_MONITOR_GAIN_DB: i32 = 6;
+/// Lowest offset of the sounds under the voice (dB).
+pub const MIN_OFFSET_DB: i32 = -20;
+/// Highest offset of the sounds over the voice (dB).
+pub const MAX_OFFSET_DB: i32 = 12;
+/// Quietest and loudest voice loudness that is believable (LUFS).
+pub const MIN_VOICE_LUFS: f32 = -70.0;
+pub const MAX_VOICE_LUFS: f32 = 0.0;
 /// Longest the push-to-talk key stays down after the last sound (ms).
 pub const MAX_PTT_RELEASE_MS: u32 = 2_000;
 /// How long the push-to-talk key stays down after the last sound by default.
@@ -266,19 +275,47 @@ pub enum SoundboardMode {
     Overlap,
 }
 
+/// How the sounds are leveled in the microphone.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MicLevelMode {
+    /// They follow the loudness of the user's voice.
+    #[default]
+    Voice,
+    /// They play at a fixed gain.
+    Fixed,
+}
+
+/// The gain in dB that an old volume in percent stood for (`0` is muted,
+/// `None`), bounded to the microphone gain range.
+pub fn percent_to_db(percent: u32) -> Option<i32> {
+    if percent == 0 {
+        return None;
+    }
+    let db = (20.0 * (f64::from(percent) / 100.0).log10()).round() as i32;
+    Some(db.clamp(MIN_GAIN_DB, MAX_MIC_GAIN_DB))
+}
+
 /// The soundboard engine on this device (`soundboard` section of the
 /// settings): where the sounds go and how they play.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct SoundboardSettings {
     /// Output the sounds are monitored on (`None`: the default output).
     pub output_id: Option<String>,
     /// The sounds play in the headphones too.
     pub monitor: bool,
-    /// Volume of the sounds in the microphone (`0..=200` %).
-    pub mic_volume: u32,
-    /// Volume of the sounds in the headphones (`0..=200` %).
-    pub monitor_volume: u32,
+    /// How the sounds are leveled in the microphone.
+    pub mic_mode: MicLevelMode,
+    /// In voice mode: the sounds sit this far from the voice (dB).
+    pub mic_offset_db: i32,
+    /// In fixed mode: gain of the sounds in the microphone (dB, `None`: muted).
+    pub mic_gain_db: Option<i32>,
+    /// Gain of the sounds in the headphones (dB, `None`: muted).
+    pub monitor_gain_db: Option<i32>,
+    /// Loudness of the user's voice (LUFS), measured and written by the
+    /// voice thread only; `None` until it is known.
+    pub voice_lufs: Option<f32>,
     pub mode: SoundboardMode,
     /// The user's voice is muted while a sound plays.
     pub mute_voice: bool,
@@ -295,8 +332,11 @@ impl Default for SoundboardSettings {
         Self {
             output_id: None,
             monitor: true,
-            mic_volume: DEFAULT_SOUNDBOARD_VOLUME,
-            monitor_volume: DEFAULT_SOUNDBOARD_VOLUME,
+            mic_mode: MicLevelMode::Voice,
+            mic_offset_db: 0,
+            mic_gain_db: Some(0),
+            monitor_gain_db: Some(0),
+            voice_lufs: None,
             mode: SoundboardMode::Cut,
             mute_voice: false,
             push_to_talk: false,
@@ -310,8 +350,16 @@ impl SoundboardSettings {
     /// Volumes and delay in their bounds, an unknown key dropped.
     pub fn normalize(&mut self) {
         self.output_id = normalized_shortcut(self.output_id.take());
-        self.mic_volume = self.mic_volume.min(MAX_SOUNDBOARD_VOLUME);
-        self.monitor_volume = self.monitor_volume.min(MAX_SOUNDBOARD_VOLUME);
+        self.mic_offset_db = self.mic_offset_db.clamp(MIN_OFFSET_DB, MAX_OFFSET_DB);
+        self.mic_gain_db = self
+            .mic_gain_db
+            .map(|db| db.clamp(MIN_GAIN_DB, MAX_MIC_GAIN_DB));
+        self.monitor_gain_db = self
+            .monitor_gain_db
+            .map(|db| db.clamp(MIN_GAIN_DB, MAX_MONITOR_GAIN_DB));
+        self.voice_lufs = self
+            .voice_lufs
+            .filter(|lufs| (MIN_VOICE_LUFS..=MAX_VOICE_LUFS).contains(lufs));
         self.push_to_talk_release_ms = self.push_to_talk_release_ms.min(MAX_PTT_RELEASE_MS);
         self.push_to_talk_key = normalized_shortcut(self.push_to_talk_key.take())
             .filter(|code| lc_win_audio::keys::scan_code(code).is_some());
@@ -1097,11 +1145,94 @@ fn soundboard_settings_field(
             })
         }
     };
+    let mic_mode = match object.get("micMode") {
+        None => defaults.mic_mode,
+        Some(value) => serde_json::from_value::<MicLevelMode>(value.clone()).unwrap_or_else(|_| {
+            warnings.push(format!(
+                "champ soundboard.micMode ignoré (attendu: voice ou fixed, reçu: {value})"
+            ));
+            defaults.mic_mode
+        }),
+    };
+    let mic_offset_db = match object.get("micOffsetDb") {
+        None => defaults.mic_offset_db,
+        Some(value) => match value
+            .as_i64()
+            .filter(|db| (i64::from(MIN_OFFSET_DB)..=i64::from(MAX_OFFSET_DB)).contains(db))
+        {
+            Some(db) => db as i32,
+            None => {
+                warnings.push(format!(
+                    "champ soundboard.micOffsetDb ignoré (attendu: entier entre {MIN_OFFSET_DB} et {MAX_OFFSET_DB}, reçu: {value})"
+                ));
+                defaults.mic_offset_db
+            }
+        },
+    };
+    // A gain in dB (`null`: muted); an old volume in percent stands in for
+    // it when the dB field is absent, and the next save drops it.
+    let mut gain = |key: &str, legacy: &str, max: i32, default: Option<i32>| match object.get(key) {
+        Some(Value::Null) => None,
+        Some(value) => match value
+            .as_i64()
+            .filter(|db| (i64::from(MIN_GAIN_DB)..=i64::from(max)).contains(db))
+        {
+            Some(db) => Some(db as i32),
+            None => {
+                warnings.push(format!(
+                    "champ soundboard.{key} ignoré (attendu: entier entre {MIN_GAIN_DB} et {max} ou null, reçu: {value})"
+                ));
+                default
+            }
+        },
+        None => match object.get(legacy) {
+            None => default,
+            Some(value) => match value.as_u64().and_then(|number| u32::try_from(number).ok()) {
+                Some(percent) => percent_to_db(percent).map(|db| db.min(max)),
+                None => {
+                    warnings.push(format!(
+                        "champ soundboard.{legacy} ignoré (attendu: entier, reçu: {value})"
+                    ));
+                    default
+                }
+            },
+        },
+    };
+    let mic_gain_db = gain(
+        "micGainDb",
+        "micVolume",
+        MAX_MIC_GAIN_DB,
+        defaults.mic_gain_db,
+    );
+    let monitor_gain_db = gain(
+        "monitorGainDb",
+        "monitorVolume",
+        MAX_MONITOR_GAIN_DB,
+        defaults.monitor_gain_db,
+    );
+    let voice_lufs = match object.get("voiceLufs") {
+        None | Some(Value::Null) => None,
+        Some(value) => match value
+            .as_f64()
+            .filter(|lufs| (f64::from(MIN_VOICE_LUFS)..=f64::from(MAX_VOICE_LUFS)).contains(lufs))
+        {
+            Some(lufs) => Some(lufs as f32),
+            None => {
+                warnings.push(format!(
+                    "champ soundboard.voiceLufs ignoré (attendu: nombre entre {MIN_VOICE_LUFS} et {MAX_VOICE_LUFS}, reçu: {value})"
+                ));
+                None
+            }
+        },
+    };
     SoundboardSettings {
         output_id: string_field(object, "outputId", warnings),
         monitor: bool_field(object, "monitor", defaults.monitor, warnings),
-        mic_volume: number("micVolume", defaults.mic_volume, warnings),
-        monitor_volume: number("monitorVolume", defaults.monitor_volume, warnings),
+        mic_mode,
+        mic_offset_db,
+        mic_gain_db,
+        monitor_gain_db,
+        voice_lufs,
         mode,
         mute_voice: bool_field(object, "muteVoice", defaults.mute_voice, warnings),
         push_to_talk: bool_field(object, "pushToTalk", defaults.push_to_talk, warnings),
@@ -2071,10 +2202,14 @@ mod tests {
         assert!(warnings.is_empty(), "warnings: {warnings:?}");
         let settings = &config.soundboard;
         assert_eq!(settings, &SoundboardSettings::default());
-        // Monitoring on, both volumes at 100 %, nothing that touches the
+        // Monitoring on, the sounds follow the voice, nothing that touches the
         // user's voice or keyboard until they ask.
         assert!(settings.monitor);
-        assert_eq!((settings.mic_volume, settings.monitor_volume), (100, 100));
+        assert_eq!(settings.mic_mode, MicLevelMode::Voice);
+        assert_eq!(settings.mic_offset_db, 0);
+        assert_eq!(settings.mic_gain_db, Some(0));
+        assert_eq!(settings.monitor_gain_db, Some(0));
+        assert_eq!(settings.voice_lufs, None);
         assert_eq!(settings.mode, SoundboardMode::Cut);
         assert!(!settings.mute_voice && !settings.push_to_talk);
         assert_eq!(settings.push_to_talk_release_ms, 300);
@@ -2086,8 +2221,11 @@ mod tests {
             "soundboard": {
                 "outputId": "  {0.0.0.00000000}.{headphones}  ",
                 "monitor": false,
-                "micVolume": 250,
-                "monitorVolume": 40,
+                "micMode": "fixed",
+                "micOffsetDb": -20,
+                "micGainDb": 12,
+                "monitorGainDb": -40,
+                "voiceLufs": -23.5,
                 "mode": "overlap",
                 "muteVoice": true,
                 "pushToTalk": true,
@@ -2099,8 +2237,11 @@ mod tests {
         let expected = SoundboardSettings {
             output_id: Some("{0.0.0.00000000}.{headphones}".to_string()),
             monitor: false,
-            mic_volume: MAX_SOUNDBOARD_VOLUME,
-            monitor_volume: 40,
+            mic_mode: MicLevelMode::Fixed,
+            mic_offset_db: MIN_OFFSET_DB,
+            mic_gain_db: Some(MAX_MIC_GAIN_DB),
+            monitor_gain_db: Some(MIN_GAIN_DB),
+            voice_lufs: Some(-23.5),
             mode: SoundboardMode::Overlap,
             mute_voice: true,
             push_to_talk: true,
@@ -2110,42 +2251,111 @@ mod tests {
         assert_eq!(config.soundboard, expected);
         assert!(!config.extra.contains_key("soundboard"));
         let saved = serde_json::to_value(&config).expect("serializable config");
-        assert_eq!(saved["soundboard"]["micVolume"], 200);
+        assert_eq!(saved["soundboard"]["micGainDb"], 12);
+        assert_eq!(saved["soundboard"]["micMode"], "fixed");
         assert_eq!(saved["soundboard"]["mode"], "overlap");
         assert_eq!(saved["soundboard"]["pushToTalkKey"], "KeyV");
         let (reloaded, warnings) = OverlayConfig::from_json_value(&saved);
         assert!(warnings.is_empty(), "warnings: {warnings:?}");
         assert_eq!(reloaded.soundboard, expected);
+        // A muted gain is written as null and read back as muted.
+        let muted = json!({ "soundboard": { "micGainDb": null, "monitorGainDb": null } });
+        let (config, warnings) = OverlayConfig::from_json_value(&muted);
+        assert!(warnings.is_empty(), "warnings: {warnings:?}");
+        assert_eq!(config.soundboard.mic_gain_db, None);
+        assert_eq!(config.soundboard.monitor_gain_db, None);
+        let saved = serde_json::to_value(&config).expect("serializable config");
+        let (reloaded, _) = OverlayConfig::from_json_value(&saved);
+        assert_eq!(reloaded.soundboard.mic_gain_db, None);
+    }
+
+    #[test]
+    fn old_percent_settings_are_converted_once() {
+        let (config, warnings) = OverlayConfig::from_json_value(&json!({
+            "soundboard": { "micVolume": 200, "monitorVolume": 50 }
+        }));
+        assert!(warnings.is_empty(), "warnings: {warnings:?}");
+        assert_eq!(config.soundboard.mic_gain_db, Some(6));
+        assert_eq!(config.soundboard.monitor_gain_db, Some(-6));
+        let (config, _) = OverlayConfig::from_json_value(&json!({
+            "soundboard": { "micVolume": 0, "monitorVolume": 0 }
+        }));
+        assert_eq!(config.soundboard.mic_gain_db, None);
+        assert_eq!(config.soundboard.monitor_gain_db, None);
+        // 100 % was no change; the headphones cannot go past their ceiling.
+        let (config, _) = OverlayConfig::from_json_value(&json!({
+            "soundboard": { "micVolume": 100, "monitorVolume": 1000 }
+        }));
+        assert_eq!(config.soundboard.mic_gain_db, Some(0));
+        assert_eq!(config.soundboard.monitor_gain_db, Some(MAX_MONITOR_GAIN_DB));
+        // The new field wins over the old one.
+        let (config, _) = OverlayConfig::from_json_value(&json!({
+            "soundboard": { "micVolume": 200, "micGainDb": -3 }
+        }));
+        assert_eq!(config.soundboard.mic_gain_db, Some(-3));
+        // Saved again, the file only has the new fields.
+        let saved = serde_json::to_value(&config).expect("serializable config");
+        assert!(saved["soundboard"].get("micVolume").is_none());
+        assert!(saved["soundboard"].get("monitorVolume").is_none());
+        let (reloaded, warnings) = OverlayConfig::from_json_value(&saved);
+        assert!(warnings.is_empty(), "warnings: {warnings:?}");
+        assert_eq!(reloaded.soundboard, config.soundboard);
+    }
+
+    #[test]
+    fn percent_to_db_follows_the_decibel_scale() {
+        assert_eq!(percent_to_db(0), None);
+        assert_eq!(percent_to_db(100), Some(0));
+        assert_eq!(percent_to_db(200), Some(6));
+        assert_eq!(percent_to_db(50), Some(-6));
+        assert_eq!(percent_to_db(1), Some(MIN_GAIN_DB));
+        assert_eq!(percent_to_db(10_000), Some(MAX_MIC_GAIN_DB));
     }
 
     #[test]
     fn an_invalid_soundboard_field_keeps_its_default_alone() {
         let (config, warnings) = OverlayConfig::from_json_value(&json!({
             "soundboard": {
-                "micVolume": "loud",
+                "micMode": "loud",
+                "micOffsetDb": 13,
+                "micGainDb": "loud",
                 "mode": "shuffle",
-                "monitorVolume": -3,
+                "monitorGainDb": 7,
+                "voiceLufs": 5,
                 "pushToTalkKey": "MediaPlayPause",
                 "muteVoice": true
             }
         }));
         let settings = &config.soundboard;
-        assert_eq!(settings.mic_volume, DEFAULT_SOUNDBOARD_VOLUME);
-        assert_eq!(settings.monitor_volume, DEFAULT_SOUNDBOARD_VOLUME);
+        let defaults = SoundboardSettings::default();
+        assert_eq!(settings.mic_mode, defaults.mic_mode);
+        assert_eq!(settings.mic_offset_db, defaults.mic_offset_db);
+        assert_eq!(settings.mic_gain_db, defaults.mic_gain_db);
+        assert_eq!(settings.monitor_gain_db, defaults.monitor_gain_db);
+        assert_eq!(settings.voice_lufs, None);
         assert_eq!(settings.mode, SoundboardMode::Cut);
         // A key the push-to-talk cannot press is dropped.
         assert_eq!(settings.push_to_talk_key, None);
         assert!(settings.mute_voice, "the valid field is kept");
         for field in [
-            "soundboard.micVolume",
+            "soundboard.micMode",
+            "soundboard.micOffsetDb",
+            "soundboard.micGainDb",
             "soundboard.mode",
-            "soundboard.monitorVolume",
+            "soundboard.monitorGainDb",
+            "soundboard.voiceLufs",
         ] {
             assert!(
                 warnings.iter().any(|warning| warning.contains(field)),
                 "{field} missing from {warnings:?}"
             );
         }
+        let (config, warnings) = OverlayConfig::from_json_value(&json!({
+            "soundboard": { "micGainDb": 2.5, "micVolume": "loud", "monitorGainDb": -41 }
+        }));
+        assert_eq!(config.soundboard.mic_gain_db, Some(0));
+        assert_eq!(config.soundboard.monitor_gain_db, Some(0));
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
         let (config, warnings) = OverlayConfig::from_json_value(&json!({ "soundboard": 3 }));
         assert_eq!(config.soundboard, SoundboardSettings::default());
         assert_eq!(warnings.len(), 1, "{warnings:?}");

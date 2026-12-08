@@ -47,8 +47,10 @@ pub struct EngineConfig {
     pub ptt_key: Option<ScanKey>,
 }
 
-fn gain_of(volume: u32) -> f32 {
-    volume as f32 / 100.0
+/// Linear gain of a gain in dB (`None`: muted).
+// Bridge until the voice policy replaces it.
+fn gain_of(db: Option<i32>) -> f32 {
+    db.map_or(0.0, |db| 10f32.powf(db as f32 / 20.0))
 }
 
 impl EngineConfig {
@@ -64,8 +66,8 @@ impl EngineConfig {
                     SoundboardMode::Cut => Mode::Cut,
                     SoundboardMode::Overlap => Mode::Overlap,
                 },
-                mic_gain: gain_of(settings.mic_volume),
-                monitor_gain: gain_of(settings.monitor_volume),
+                mic_gain: gain_of(settings.mic_gain_db),
+                monitor_gain: gain_of(settings.monitor_gain_db),
                 mute_voice: settings.mute_voice,
                 ptt: ptt_key.is_some(),
                 ptt_release_ms: u64::from(settings.push_to_talk_release_ms),
@@ -894,13 +896,14 @@ mod tests {
         let settings = SoundboardSettings {
             output_id: Some("out".into()),
             monitor: false,
-            mic_volume: 150,
-            monitor_volume: 50,
+            mic_gain_db: Some(6),
+            monitor_gain_db: Some(-6),
             mode: SoundboardMode::Overlap,
             mute_voice: true,
             push_to_talk: true,
             push_to_talk_key: Some("KeyV".into()),
             push_to_talk_release_ms: 250,
+            ..SoundboardSettings::default()
         };
         let config = EngineConfig::from_settings(&settings);
         assert_eq!(config.core.mode, Mode::Overlap);
@@ -911,8 +914,8 @@ mod tests {
             (cut.core.mode, cut.mode()),
             (Mode::Cut, SoundboardMode::Cut)
         );
-        assert!((config.core.mic_gain - 1.5).abs() < 1e-6);
-        assert!((config.core.monitor_gain - 0.5).abs() < 1e-6);
+        assert!((config.core.mic_gain - 1.995_262_3).abs() < 1e-4);
+        assert!((config.core.monitor_gain - 0.501_187_2).abs() < 1e-4);
         assert!(config.core.mute_voice && config.core.ptt);
         assert_eq!(config.core.ptt_release_ms, 250);
         assert_eq!(config.ptt_key, lc_win_audio::keys::scan_code("KeyV"));

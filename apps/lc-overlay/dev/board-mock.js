@@ -201,8 +201,11 @@
     soundboard: {
       outputId: null,
       monitor: true,
-      micVolume: 100,
-      monitorVolume: 80,
+      micMode: 'voice',
+      micOffsetDb: 0,
+      micGainDb: 0,
+      monitorGainDb: -2,
+      voiceLufs: null,
       mode: 'cut',
       muteVoice: false,
       pushToTalk: true,

@@ -178,7 +178,7 @@ fn the_microphone_gain_goes_to_the_apo() {
         ..Settings::default()
     });
     core.tick(tick(2, Some(ring.view()), None));
-    assert_eq!(snapshot(&ring.view(), 2).gain, 2.0, "bounded to 200 %");
+    assert_eq!(snapshot(&ring.view(), 2).gain, 4.0, "bounded to 400 %");
 }
 
 #[test]
@@ -1004,4 +1004,98 @@ fn the_level_is_none_before_any_sound_and_audibility_follows_the_sound() {
         level.is_some_and(|db| (db + 12.04).abs() < 0.5),
         "{level:?}"
     );
+}
+
+#[test]
+fn the_microphone_gain_reaches_plus_12_db_in_the_ring_and_the_level() {
+    let ring = ring();
+    let mut reader = Reader::claim(&ring.view(), 1, 48_000, 1).unwrap();
+    let gain = 10f32.powf(12.0 / 20.0);
+    let mut core = Core::new(
+        Settings {
+            mic_gain: gain,
+            ..Settings::default()
+        },
+        QPC,
+    );
+    // 0.25 is -12 dBFS; +12 dB brings it back to 0.
+    core.mixer().play("a", clip_of(9_600, |_| 0.25), 1.0);
+    let levels = levels_while_running(&mut core, &ring, &mut reader, 1, 100);
+    let heard: Vec<f32> = levels.iter().flatten().copied().collect();
+    assert!(!heard.is_empty());
+    for level in &heard {
+        assert!(level.abs() < 0.1, "level {level} dBFS, expected about 0");
+    }
+    let sent = snapshot(&ring.view(), 100).gain;
+    assert!((sent - gain).abs() < 1e-3, "ring gain {sent}");
+}
+
+#[test]
+fn the_microphone_gain_is_bounded_to_the_apos_maximum() {
+    let ring = ring();
+    let mut reader = Reader::claim(&ring.view(), 1, 48_000, 1).unwrap();
+    let mut core = Core::new(
+        Settings {
+            mic_gain: 10.0,
+            ..Settings::default()
+        },
+        QPC,
+    );
+    core.mixer().play("a", clip_of(9_600, |_| 0.1), 1.0);
+    let levels = levels_while_running(&mut core, &ring, &mut reader, 1, 100);
+    assert_eq!(snapshot(&ring.view(), 100).gain, 4.0);
+    // 0.1 * 4.0 = 0.4: -7.96 dBFS, not 0.1 * 10.
+    let last = levels.iter().flatten().last().copied().unwrap();
+    assert!((last + 7.96).abs() < 0.1, "{last}");
+}
+
+#[test]
+fn the_monitor_gain_stays_bounded_to_plus_6_db() {
+    let mut levels = Vec::new();
+    for gain in [2.0f32, 4.0] {
+        let mut device = Device::new(48_000, 2, 0.0);
+        let mut core = Core::new(
+            Settings {
+                monitor_gain: gain,
+                ..Settings::default()
+            },
+            QPC,
+        );
+        core.mixer().play("a", clip_of(48_000, |_| 0.1), 1.0);
+        for now in (1..600).step_by(5) {
+            device.advance(now);
+            core.tick(tick(now, None, Some(&mut device)));
+        }
+        let left = device.left();
+        levels.push(rms(middle(&left[..24_000.min(left.len())])));
+    }
+    assert!((levels[0] - 0.2).abs() < 0.01, "{levels:?}");
+    assert!((levels[1] - levels[0]).abs() < 1e-4, "{levels:?}");
+}
+
+#[test]
+fn a_tick_that_mixes_nothing_keeps_the_level_while_a_sound_is_audible() {
+    let ring = ring();
+    let mut reader = Reader::claim(&ring.view(), 1, 48_000, 1).unwrap();
+    let mut core = Core::new(Settings::default(), QPC);
+    core.mixer().play("a", clip_of(48_000, |_| 0.5), 1.0);
+    let view = ring.view();
+    let cell = core.sound_level();
+    let mut kept = 0;
+    for now in (1..400).step_by(5) {
+        core.tick(tick(now, Some(view), None));
+        let before = cell.load();
+        // The same instant again: the ring is full, nothing is rendered.
+        core.tick(tick(now, Some(view), None));
+        if before.is_some() && cell.load() == before {
+            kept += 1;
+        }
+        assert!(core.is_audible());
+        assert!(cell.load().is_some(), "level lost at {now} ms");
+        if (now - 1) % 10 == 5 {
+            let mut buf = vec![0.0; 480];
+            process_block(&view, &mut reader, now, &mut buf);
+        }
+    }
+    assert!(kept > 10, "only {kept} unchanged levels");
 }

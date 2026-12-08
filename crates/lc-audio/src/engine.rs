@@ -24,7 +24,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use lc_mic_ring::{produce, set_gain, set_voice_muted, View};
+use lc_mic_ring::{produce, set_gain, set_voice_muted, View, MAX_GAIN as MIC_MAX_GAIN};
 
 use crate::drift::DriftController;
 use crate::fill::{FillController, FillReport};
@@ -194,13 +194,23 @@ pub struct Core {
     audible: bool,
 }
 
-/// A gain bounded to `0..=MAX_GAIN` (not finite: 0).
-fn bounded(gain: f32) -> f32 {
+/// A gain bounded to `0..=max` (not finite: 0).
+fn bounded_to(gain: f32, max: f32) -> f32 {
     if gain.is_finite() {
-        gain.clamp(0.0, MAX_GAIN)
+        gain.clamp(0.0, max)
     } else {
         0.0
     }
+}
+
+/// The microphone gain, up to the APO's bound (+12 dB).
+fn bounded_mic(gain: f32) -> f32 {
+    bounded_to(gain, MIC_MAX_GAIN)
+}
+
+/// The headphones' gain, up to the mixer's bound (+6 dB).
+fn bounded_monitor(gain: f32) -> f32 {
+    bounded_to(gain, MAX_GAIN)
 }
 
 /// Renders the next `block.len() / 2` frames and keeps a copy for the tap.
@@ -301,7 +311,7 @@ impl Core {
 
         let mut mic_paced = false;
         if let Some(view) = ring.as_ref() {
-            set_gain(view, bounded(self.settings.mic_gain));
+            set_gain(view, bounded_mic(self.settings.mic_gain));
             let fill = self.tick_ring(view, now_ms);
             mic_paced = fill.rate.is_some();
             report.mic = Some(fill);
@@ -344,7 +354,7 @@ impl Core {
     /// Stores the level of this tick's mix, after the microphone gain. A
     /// tick that mixed nothing keeps the last level while audible.
     fn publish_level(&self, audible: bool) {
-        let gain = bounded(self.settings.mic_gain);
+        let gain = bounded_mic(self.settings.mic_gain);
         if !audible || gain <= 0.0 {
             self.sound_level.store(None);
         } else if !self.mixed.is_empty() {
@@ -433,7 +443,7 @@ impl Core {
         } = self;
         let monitor = monitor.as_mut()?;
         let (rate, channels) = format;
-        let gain = bounded(settings.monitor_gain);
+        let gain = bounded_monitor(settings.monitor_gain);
         let want = sink.writable();
         device.clear();
         device.resize(want * channels, 0.0);

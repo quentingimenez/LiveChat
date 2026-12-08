@@ -4,17 +4,21 @@
 //! is estimated from silence or from less than 20 s of speech; the gates
 //! leave the silences and the background noise between phrases out;
 //! uncounted blocks never enter the window; the window forgets speech
-//! older than about 3 minutes; a sound normalised by the server reaches
-//! the microphone at `SOUND_MIC_LUFS`; `rms_dbfs` reads full scale as
-//! 0 dBFS and nothing from silence.
+//! older than about 3 minutes; the integrated loudness of a whole signal
+//! needs no minimum; a sound normalised by the server reaches the
+//! microphone 3 dB lower when it was stereo than when it was mono, near
+//! `SOUND_MIC_LUFS`, exactly as `MicResampler` sends it; `rms_dbfs` reads
+//! full scale as 0 dBFS and nothing from silence.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod common;
 
 use common::{channel, fixture};
-use lc_audio::decode::decode_file;
+use lc_audio::decode::{decode_file, Clip};
 use lc_audio::levels::{rms_dbfs, LevelCell};
-use lc_audio::loudness::{KWeighting, VoiceLoudness, SOUND_MIC_LUFS};
+use lc_audio::loudness::{
+    integrated_lufs, mic_loudness, KWeighting, VoiceLoudness, SOUND_MIC_LUFS,
+};
 use lc_audio::stream::MicResampler;
 use lc_audio::RATE;
 
@@ -197,38 +201,76 @@ fn the_window_forgets_speech_older_than_180_s() {
 }
 
 #[test]
-fn normalized_fixture_reaches_the_mic_at_sound_mic_lufs() {
-    // A mono MP3 made the way the server makes media, decoded like a board
-    // sound (48 kHz stereo, both sides equal).
-    let clip = decode_file(&fixture("tone-440-mono-44k1.mp3")).expect("fixture decodes");
-    const LOOPS: usize = 30;
+fn integrated_lufs_of_a_1khz_sine_reads_minus_23() {
+    let lufs = integrated_lufs(&sine(48_000, 0.1, 30.0), 48_000).expect("a reading");
+    assert_near(lufs, -23.0, 0.2, "30 s of 1 kHz sine, peak 0.1");
+    // No 20 s minimum: one second is enough.
+    let short = integrated_lufs(&sine(44_100, 0.1, 1.0), 44_100).expect("1 s");
+    assert_near(short, -23.0, 0.2, "1 s at 44.1 kHz");
+}
 
-    // The server's loudnorm measures the file's one channel: normalise it
-    // to −18 LUFS the same way.
-    let mono = channel(clip.samples(), 0);
-    let mut file = VoiceLoudness::new(RATE);
-    for _ in 0..LOOPS {
-        file.push(&mono, true);
-    }
-    let file_lufs = file.estimate().expect("the file's loudness");
-    let gain = 10f32.powf((-18.0 - file_lufs) / 20.0);
-    let normalized: Vec<f32> = clip.samples().iter().map(|&x| x * gain).collect();
+#[test]
+fn integrated_lufs_of_silence_is_none() {
+    assert_eq!(integrated_lufs(&[], 48_000), None);
+    assert_eq!(integrated_lufs(&vec![0.0; 48_000 * 5], 48_000), None);
+}
 
-    // The engine's path to the ring: the stereo mix through `MicResampler`
-    // at the ring's rate (48 kHz), mono out.
+/// The mono fixture, made the way the server makes media, decoded like a
+/// board sound: 48 kHz stereo, both sides equal.
+fn tone_clip() -> Clip {
+    decode_file(&fixture("tone-440-mono-44k1.mp3")).expect("fixture decodes")
+}
+
+/// `clip` times `gain` in dB.
+fn scaled(clip: &Clip, gain_db: f32) -> Clip {
+    let gain = 10f32.powf(gain_db / 20.0);
+    Clip::from_stereo(clip.samples().iter().map(|&x| x * gain).collect())
+}
+
+#[test]
+fn mono_sound_normalised_to_minus_18_reaches_the_mic_at_minus_18() {
+    let clip = tone_clip();
+    // `loudnorm` reads a mono file on its one channel.
+    let file = integrated_lufs(&channel(clip.samples(), 0), RATE).expect("the file");
+    let normalized = scaled(&clip, -18.0 - file);
+    let lufs = mic_loudness(&normalized).expect("the mic's loudness");
+    assert_near(lufs, -18.0, 0.5, "normalised mono sound in the mic");
+}
+
+#[test]
+fn correlated_stereo_normalised_to_minus_18_reaches_the_mic_near_sound_mic_lufs() {
+    let clip = tone_clip();
+    // A stereo file is read on both channels: each block's power is the sum
+    // of the two sides', twice one side's when they are equal.
+    let side = integrated_lufs(&channel(clip.samples(), 0), RATE).expect("one side");
+    let stereo = side + 10.0 * 2f32.log10();
+    let normalized = scaled(&clip, -18.0 - stereo);
+    let lufs = mic_loudness(&normalized).expect("the mic's loudness");
+    assert_near(lufs, -21.0, 0.5, "normalised stereo sound in the mic");
+    assert_near(lufs, SOUND_MIC_LUFS, 0.5, "the fallback");
+}
+
+#[test]
+fn mic_loudness_is_what_the_mic_resampler_sends() {
+    // Left and right differ, so the downmix matters.
+    let clip = decode_file(&fixture("tone-440L-1000R-48k.m4a")).expect("fixture decodes");
     let mut mic = MicResampler::new(RATE).expect("48 kHz ring");
-    let mut meter = VoiceLoudness::new(RATE);
-    let mut out = Vec::new();
-    for _ in 0..LOOPS {
-        mic.push(&normalized);
-        out.clear();
-        while let Some(sample) = mic.pop() {
-            out.push(sample);
-        }
-        meter.push(&out, true);
+    mic.push(clip.samples());
+    let mut sent = Vec::new();
+    while let Some(sample) = mic.pop() {
+        sent.push(sample);
     }
-    let lufs = meter.estimate().expect("the mic's loudness");
-    assert_near(lufs, SOUND_MIC_LUFS, 0.5, "normalised sound in the mic");
+    let expected = integrated_lufs(&sent, RATE).expect("the ring's loudness");
+    let lufs = mic_loudness(&clip).expect("the mic's loudness");
+    assert_near(lufs, expected, 0.01, "mic_loudness against MicResampler");
+}
+
+#[test]
+fn mic_loudness_of_silence_is_none() {
+    assert_eq!(
+        mic_loudness(&Clip::from_stereo(vec![0.0; 48_000 * 2])),
+        None
+    );
 }
 
 #[test]

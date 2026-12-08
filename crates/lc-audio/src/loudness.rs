@@ -7,29 +7,27 @@
 //! the last ~3 minutes of speech that pass the absolute gate (−70 LUFS);
 //! its estimate applies the relative gate (−10 LU below their mean) and
 //! averages what is left, so silences and background noise between
-//! phrases do not lower it.
+//! phrases do not lower it. [`integrated_lufs`] measures a whole signal
+//! the same way, and [`mic_loudness`] a board sound as the microphone gets
+//! it.
 
 use std::collections::VecDeque;
 
-/// Loudness, read by [`VoiceLoudness`], of a sound normalised by the
-/// server (−18 LUFS integrated) as the engine sends it to the microphone.
-///
-/// Measured by the test `normalized_fixture_reaches_the_mic_at_sound_mic_lufs`
-/// (`tests/loudness.rs`): the mono fixture `tone-440-mono-44k1.mp3`,
-/// brought to −18 LUFS on its one channel as `loudnorm` measures a mono
-/// file, decoded to 48 kHz stereo (both sides equal), then sent through
-/// [`crate::stream::MicResampler`] (mono mix `(L + R) / 2`) at 48 kHz, read
-/// −18.0 (rounded to 0.1). A stereo file whose two sides are equal is
-/// measured by `loudnorm` on both channels, 3 dB above one of them, and
-/// would reach the microphone near −21.
-pub const SOUND_MIC_LUFS: f32 = -18.0;
+use crate::decode::Clip;
+use crate::stream::downmix;
+use crate::RATE;
+
+/// Loudness of a board sound in the microphone when it was not measured
+/// ([`mic_loudness`]): a correlated stereo sound normalised by the server
+/// to −18 LUFS (read on both channels) reaches the mono microphone
+/// (`(L + R) / 2`) near −21 LUFS; a mono one reaches it at −18.
+pub const SOUND_MIC_LUFS: f32 = -21.0;
 
 /// Offset of the BS.1770 loudness formula.
 const LUFS_OFFSET: f64 = -0.691;
 /// Blocks quieter than this are not speech.
 const ABSOLUTE_GATE_LUFS: f64 = -70.0;
-/// Blocks this far below the mean of the window are left out of the
-/// estimate.
+/// Blocks this far below the mean of the gated blocks are left out.
 const RELATIVE_GATE_LU: f64 = -10.0;
 /// Step between two blocks.
 const HOP_SECONDS: f64 = 0.1;
@@ -43,6 +41,39 @@ const MIN_SPEECH_SECONDS: f32 = 20.0;
 /// Loudness of a mean square of K-weighted samples.
 fn lufs(mean_square: f64) -> f64 {
     LUFS_OFFSET + 10.0 * mean_square.log10()
+}
+
+/// Loudness of blocks that passed the absolute gate (their mean squares),
+/// after the relative gate; `None` without blocks.
+fn gated_lufs(blocks: impl Iterator<Item = f64> + Clone) -> Option<f32> {
+    let sum_count = |(sum, count): (f64, usize), mean_square: f64| (sum + mean_square, count + 1);
+    let (sum, count) = blocks.clone().fold((0.0, 0), sum_count);
+    if count == 0 {
+        return None;
+    }
+    let gate = lufs(sum / count as f64) + RELATIVE_GATE_LU;
+    let (sum, count) = blocks
+        .filter(|&mean_square| lufs(mean_square) > gate)
+        .fold((0.0, 0), sum_count);
+    (count > 0).then(|| lufs(sum / count as f64) as f32)
+}
+
+/// BS.1770 integrated loudness of the whole of `mono` at `rate` Hz, in
+/// LUFS: both gates, no minimum length; `None` when no block passes the
+/// absolute gate (silence, or less than 400 ms).
+pub fn integrated_lufs(mono: &[f32], rate: u32) -> Option<f32> {
+    let mut blocks = Blocks::new(rate);
+    let mut gated = Vec::new();
+    blocks.push(mono, true, |mean_square| gated.push(mean_square));
+    gated_lufs(gated.into_iter())
+}
+
+/// Loudness of `clip` (48 kHz stereo) as the microphone gets it: the mono
+/// mix [`crate::stream::MicResampler`] sends, measured by
+/// [`integrated_lufs`].
+pub fn mic_loudness(clip: &Clip) -> Option<f32> {
+    let mono: Vec<f32> = downmix(clip.samples()).collect();
+    integrated_lufs(&mono, RATE)
 }
 
 /// One second-order section, transposed direct form II.
@@ -114,10 +145,9 @@ impl KWeighting {
     }
 }
 
-/// Loudness of the voice over a sliding window of about 3 minutes of
-/// speech.
+/// K-weighted mono cut into 400 ms blocks every 100 ms.
 #[derive(Debug, Clone)]
-pub struct VoiceLoudness {
+struct Blocks {
     filter: KWeighting,
     /// Samples in one hop (100 ms).
     hop: usize,
@@ -128,42 +158,37 @@ pub struct VoiceLoudness {
     counted: bool,
     /// The last hops: sum of squares and whether all were counted.
     hops: VecDeque<(f64, bool)>,
-    /// Mean squares of the counted blocks that passed the absolute gate,
-    /// oldest first.
-    window: VecDeque<f64>,
 }
 
-impl VoiceLoudness {
-    /// An empty window for mono samples at `rate` Hz.
-    pub fn new(rate: u32) -> VoiceLoudness {
-        let hop = ((f64::from(rate) * HOP_SECONDS).round() as usize).max(1);
-        VoiceLoudness {
+impl Blocks {
+    fn new(rate: u32) -> Blocks {
+        Blocks {
             filter: KWeighting::new(rate),
-            hop,
+            hop: ((f64::from(rate) * HOP_SECONDS).round() as usize).max(1),
             sum: 0.0,
             filled: 0,
             counted: true,
             hops: VecDeque::with_capacity(BLOCK_HOPS),
-            window: VecDeque::with_capacity(WINDOW_BLOCKS),
         }
     }
 
-    /// Filters `mono`. Blocks made only of samples pushed with `counted`
-    /// enter the window; the others are filtered (the filter stays
-    /// continuous) but left out.
-    pub fn push(&mut self, mono: &[f32], counted: bool) {
+    /// Filters `mono`; `gated` gets the mean square of every block made
+    /// only of counted samples that passes the absolute gate.
+    fn push(&mut self, mono: &[f32], counted: bool, mut gated: impl FnMut(f64)) {
         for &x in mono {
             let y = f64::from(self.filter.process(x));
             self.sum += y * y;
             self.filled += 1;
             self.counted &= counted;
             if self.filled == self.hop {
-                self.end_hop();
+                if let Some(mean_square) = self.end_hop() {
+                    gated(mean_square);
+                }
             }
         }
     }
 
-    fn end_hop(&mut self) {
+    fn end_hop(&mut self) -> Option<f64> {
         if self.hops.len() == BLOCK_HOPS {
             self.hops.pop_front();
         }
@@ -172,16 +197,44 @@ impl VoiceLoudness {
         self.filled = 0;
         self.counted = true;
         if self.hops.len() < BLOCK_HOPS || !self.hops.iter().all(|&(_, counted)| counted) {
-            return;
+            return None;
         }
         let sum: f64 = self.hops.iter().map(|&(sum, _)| sum).sum();
         let mean_square = sum / (BLOCK_HOPS * self.hop) as f64;
-        if lufs(mean_square) > ABSOLUTE_GATE_LUFS {
-            if self.window.len() == WINDOW_BLOCKS {
-                self.window.pop_front();
-            }
-            self.window.push_back(mean_square);
+        (lufs(mean_square) > ABSOLUTE_GATE_LUFS).then_some(mean_square)
+    }
+}
+
+/// Loudness of the voice over a sliding window of about 3 minutes of
+/// speech.
+#[derive(Debug, Clone)]
+pub struct VoiceLoudness {
+    blocks: Blocks,
+    /// Mean squares of the counted blocks that passed the absolute gate,
+    /// oldest first.
+    window: VecDeque<f64>,
+}
+
+impl VoiceLoudness {
+    /// An empty window for mono samples at `rate` Hz.
+    pub fn new(rate: u32) -> VoiceLoudness {
+        VoiceLoudness {
+            blocks: Blocks::new(rate),
+            window: VecDeque::with_capacity(WINDOW_BLOCKS),
         }
+    }
+
+    /// Filters `mono`. Blocks made only of samples pushed with `counted`
+    /// enter the window; the others are filtered (the filter stays
+    /// continuous) but left out.
+    pub fn push(&mut self, mono: &[f32], counted: bool) {
+        let window = &mut self.window;
+        self.blocks.push(mono, counted, |mean_square| {
+            if window.len() == WINDOW_BLOCKS {
+                window.pop_front();
+            }
+            window.push_back(mean_square);
+        });
     }
 
     /// The loudness of the voice in LUFS, `None` before 20 s of speech.
@@ -189,14 +242,7 @@ impl VoiceLoudness {
         if self.speech_seconds() < MIN_SPEECH_SECONDS {
             return None;
         }
-        let mean = self.window.iter().sum::<f64>() / self.window.len() as f64;
-        let gate = lufs(mean) + RELATIVE_GATE_LU;
-        let (sum, count) = self
-            .window
-            .iter()
-            .filter(|&&mean_square| lufs(mean_square) > gate)
-            .fold((0.0, 0usize), |(sum, count), &ms| (sum + ms, count + 1));
-        (count > 0).then(|| lufs(sum / count as f64) as f32)
+        gated_lufs(self.window.iter().copied())
     }
 
     /// Speech in the window, in seconds (one hop per block).

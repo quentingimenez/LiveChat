@@ -29,6 +29,16 @@ fn check_rate(rate: u32) -> Result<(), String> {
     }
 }
 
+/// Interleaved stereo to mono, `(left + right) / 2`: what the microphone
+/// gets of the mix.
+pub(crate) fn downmix(stereo: &[f32]) -> impl Iterator<Item = f32> + '_ {
+    stereo
+        .as_chunks::<CHANNELS>()
+        .0
+        .iter()
+        .map(|frame| (frame[0] + frame[1]) * 0.5)
+}
+
 /// 48 kHz stereo to mono at the ring's rate.
 pub struct MicResampler {
     rate: u32,
@@ -70,11 +80,7 @@ impl MicResampler {
     /// Converts interleaved stereo frames at 48 kHz; the result waits for
     /// [`MicResampler::pop`].
     pub fn push(&mut self, stereo: &[f32]) {
-        let mono = stereo
-            .as_chunks::<CHANNELS>()
-            .0
-            .iter()
-            .map(|frame| (frame[0] + frame[1]) * 0.5);
+        let mono = downmix(stereo);
         let Some(resampler) = self.resampler.as_mut() else {
             self.out.extend(mono);
             return;

@@ -1312,3 +1312,40 @@ fn a_real_sound_during_a_preview_still_reaches_the_microphone_and_the_tap_alone(
     let peak = run.left.iter().fold(0.0f32, |peak, x| peak.max(x.abs()));
     assert!(peak > 0.6, "peak {peak}");
 }
+
+/// Last index of a sample of `samples` above `floor`, if any.
+fn last_above(samples: &[f32], floor: f32) -> Option<usize> {
+    samples.iter().rposition(|x| x.abs() > floor)
+}
+
+#[test]
+fn a_preview_outliving_a_real_sound_ends_and_the_engine_rests() {
+    let mut core = Core::new(Settings::default(), QPC);
+    core.preview().play("p", clip_of(48_000, tone), 1.0);
+    let frames = 9_600;
+    let run = run_preview(&mut core, true, 0.0, 1_600, |now, core| {
+        if now == 101 {
+            core.mixer().play("a", clip_of(frames, ramp), 1.0);
+        }
+    });
+    // The microphone got the sound, and nothing after it.
+    let end = last_above(&run.mic, 0.0).expect("the sound reached the microphone");
+    let played: Vec<f32> = run.mic[..=end]
+        .iter()
+        .copied()
+        .filter(|&x| x != 0.0)
+        .collect();
+    let expected: Vec<f32> = (0..frames).map(ramp).collect();
+    assert_eq!(played, expected);
+    assert!(run.mic[end + 1..].iter().all(|&x| x == 0.0));
+    // The preview played to its end in the headphones: about its second.
+    let (first, last) = span(&run.left, 0.01);
+    let heard = last - first + 1;
+    assert!(
+        (heard as i64 - 48_000).abs() < 4_800,
+        "{heard} frames of a 48 000-frame preview"
+    );
+    // Then the engine rests.
+    assert!(!run.busy_at_end, "busy after the preview");
+    assert!(!core.is_audible());
+}

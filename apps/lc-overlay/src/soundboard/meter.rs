@@ -400,6 +400,15 @@ mod tests {
     }
 
     #[test]
+    fn a_renewal_by_a_clock_behind_never_shortens_the_lease() {
+        let mut session = MeterSession::default();
+        session.start(1_000);
+        assert!(session.renew(500), "still running");
+        assert!(!session.expired(2_999), "the lease moved back");
+        assert!(session.expired(3_000));
+    }
+
+    #[test]
     fn renewing_never_starts_a_stopped_or_expired_meter() {
         let mut session = MeterSession::default();
         assert!(!session.renew(5), "a meter never started");

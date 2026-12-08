@@ -6,27 +6,38 @@
 
 [![CI Rust](https://github.com/quentingimenez/LiveChat/actions/workflows/rust.yml/badge.svg)](https://github.com/quentingimenez/LiveChat/actions/workflows/rust.yml)
 
-LiveChat affiche des médias en direct sur un stream : une vidéo, une image ou un
-texte envoyé depuis Discord, le navigateur ou la board apparaît par-dessus le jeu,
-dans un overlay transparent posé sur l'écran du streamer.
+LiveChat partage des médias entre les membres d'un serveur Discord. Une vidéo,
+une image, un son, un texte ou un direct envoyé depuis Discord, le navigateur, le
+téléphone ou la board s'affiche au même moment chez tous ceux qui ont l'overlay :
+une fenêtre transparente posée par-dessus le jeu ou le bureau, sur chaque PC.
+
+L'overlay embarque aussi une **soundboard** qui joue les sons du serveur dans le
+micro — les autres les entendent dans Discord ou en jeu, sans câble audio virtuel —,
+un **enregistreur de replay** et un **éditeur de montage**.
 
 ```mermaid
 flowchart LR
   discord[Discord<br/>commandes slash] --> server
-  extension[Extension navigateur] -->|POST /ingest| server
+  extension[Extension navigateur<br/>YouTube, TikTok, X, Twitch] -->|POST /ingest| server
   shortcut[Raccourci iOS] -->|POST /ingest/file| server
   android[App Android] -->|POST /ingest, /ingest/file| server
-  board[Board de l'overlay<br/>médias, file, upload] -->|API REST| server
-  server[lc-server<br/>Rust, bot Discord + API] -->|WebSocket v2| overlay[lc-overlay<br/>Tauri 2, Windows]
+  board[Board de l'overlay<br/>médias, file, upload, soundboard] -->|API REST| server
+  server[lc-server<br/>Rust, bot Discord + API] -->|WebSocket v2| overlay[lc-overlay<br/>Tauri 2, Windows<br/>un par membre]
+  overlay -->|sons de la soundboard| mic[Micro Windows<br/>lu par Discord et les jeux]
 ```
 
 ## Aperçu
 
 **La board** — la fenêtre de contrôle de l'overlay : bibliothèque de médias du
-serveur Discord (avec vignettes), barre « en direct » et file d'attente, rail des
-guildes, réglages et appairage.
+serveur Discord (vidéos, images, sons, directs), média en cours et file d'attente,
+rail des serveurs.
 
-[![La board de l'overlay LiveChat : bibliothèque de médias, file d'attente et rail des guildes](docs/screenshots/board.png)](docs/screenshots/board.png)
+[![La board de l'overlay LiveChat : bibliothèque de médias, média en cours et rail des serveurs](docs/screenshots/board.png)](docs/screenshots/board.png)
+
+**La soundboard** — les sons de la board rangés par catégories, chacun avec son
+raccourci clavier global ; un clic ou une touche le joue dans le micro.
+
+[![La soundboard de LiveChat : sons rangés par catégories avec leurs raccourcis clavier](docs/screenshots/soundboard.png)](docs/screenshots/soundboard.png)
 
 **L'affichage des médias** — le média posé par-dessus le jeu : cadre vidéo,
 auteur, légende et compte à rebours ; tout le reste de l'écran reste transparent.
@@ -34,33 +45,76 @@ auteur, légende et compte à rebours ; tout le reste de l'écran reste transpar
 [![L'overlay LiveChat affichant une vidéo par-dessus le jeu, avec auteur et légende](docs/screenshots/overlay.png)](docs/screenshots/overlay.png)
 
 *Captures réalisées avec le harnais de développement de l'overlay
-([`apps/lc-overlay/dev/`](apps/lc-overlay/dev)) — données de démonstration.*
+([`apps/lc-overlay/dev/`](apps/lc-overlay/dev), `board-mock.html?media`) — données
+de démonstration.*
 
 ## Fonctionnalités
 
-- **Overlay Windows** : rendu transparent par-dessus le jeu, zone d'affichage placée
-  depuis la board, volume et pause par serveur, mises à jour automatiques signées
-  annoncées en haut de la board.
-- **Board** (fenêtre de l'overlay) : bibliothèque de médias par serveur Discord
-  (favoris, filtres, raccourcis), file d'attente, uploads locaux, éditeur image et
-  audio/vidéo, sélection multiple (jouer, favori, copier les liens ou les médias vers
-  un autre serveur, supprimer), « Jouer une fois » sans ajouter à la board, « Faire
-  dire un texte » synthétisé côté serveur, réglages de l'appareil et du serveur,
-  appairage par code, profil.
-- **Serveur** : bot Discord (commandes slash), ingestion YouTube, TikTok et X
-  (yt-dlp + ffmpeg, volume normalisé), URLs média signées, droits par rôle, base
-  SQLite, WebSocket v2 avec heartbeat, endpoint `/health` pour la supervision.
+### Envoyer un média
+
+- **Depuis Discord** : `/msg` affiche un lien, un fichier ou un texte, `/dire` fait
+  lire un texte par une voix de synthèse (côté serveur), `/cmsg` et `/cdire` font
+  de même sans dire qui l'envoie, `/media-add` ajoute un média à la board.
+- **Depuis le navigateur** : extension Chromium et Firefox, avec un bouton sur
+  YouTube, TikTok, X et Twitch, un menu contextuel et une popup pour ajouter un texte.
+- **Depuis le téléphone** : menu Partager de l'iPhone (Raccourci) ou d'Android
+  (app), pour jouer un média tout de suite ou l'ajouter à la board.
+- **Depuis la board** : un lien, un fichier local, ou « Dire » pour un texte lu.
+- **Sources** : vidéos YouTube, TikTok et X, tweets affichés en carte, toute page
+  qui déclare un média (Open Graph), et les directs TikTok, YouTube et Twitch,
+  relayés tant qu'ils durent (voir [`docs/directs-live.md`](docs/directs-live.md)).
+  Le serveur convertit avec yt-dlp et ffmpeg et normalise le volume ; un média
+  commence à jouer pendant sa conversion.
+
+### L'overlay (Windows)
+
+- Affichage transparent par-dessus le jeu ou le bureau, dans une zone placée depuis
+  la board ; les bandes noires des vidéos sont masquées.
+- Le même média au même moment chez tous les membres connectés ; arrêt chez soi ou
+  pour tout le serveur, pause partagée, volume et son coupé par serveur.
+- Mises à jour automatiques signées, annoncées en haut de la board.
+
+### La board
+
+- Bibliothèque de médias par serveur Discord : recherche, favoris, filtres, fenêtre
+  de détail d'un média, sélection multiple (jouer, favori, copier les liens ou les
+  médias vers un autre serveur, supprimer).
+- File d'attente et historique, « Jouer une fois » sans ajouter à la board, uploads
+  locaux.
+- Éditeur d'image et d'audio/vidéo, montage multi-pistes.
+- Raccourcis clavier globaux, une seule touche possible.
+- Réglages de l'appareil et du serveur, appairage par code, profil.
+
+### La soundboard
+
+- Chaque média sonore de la board (un son, ou une vidéo qui a une piste audio) y
+  apparaît, rangé par catégories, avec son volume (jusqu'à 200 %).
+- **Joué dans le micro** : un effet audio Windows (APO) posé sur le micro mélange
+  les sons à la voix. Discord et les jeux lisent le micro comme avant ; sans
+  overlay actif, le micro passe tel quel. Aussi dans le casque, au choix.
+- Un raccourci global par son, un raccourci « aléatoire » par catégorie ; un son
+  coupe le précédent ou se superpose ; la touche de push-to-talk peut être tenue
+  pendant le son.
+- Détails : [`docs/rust/soundboard-mic.md`](docs/rust/soundboard-mic.md) (le micro)
+  et [`docs/rust/soundboard-engine.md`](docs/rust/soundboard-engine.md) (le moteur).
+
+### L'enregistreur de replay
+
+- Éteint par défaut. Une fois activé, il garde en mémoire les dernières secondes
+  du micro, de la soundboard et de chaque application qui joue du son, une piste
+  chacune.
+- « Sauver le replay » (bouton ou raccourci) ouvre ces pistes dans l'éditeur de
+  montage ; le résultat rejoint la board. Rien n'est écrit sur le disque ni envoyé
+  avant. Détails : [`docs/rust/soundboard-recorder.md`](docs/rust/soundboard-recorder.md).
+
+### Le serveur et la console d'administration
+
+- **Serveur** : bot Discord (commandes slash), conversion des médias, URLs média
+  signées, droits par rôle, base SQLite, WebSocket v2 avec heartbeat, endpoint
+  `/health` pour la supervision.
 - **Console d'administration** (servie sur `/admin/`) : santé du serveur, guildes et
   membres, appareils overlay et ingestion, codes d'appairage, cache média, droits par
   rôle, journal d'activité ; connexion par secret ou compte Discord.
-- **Extension navigateur** (Chromium + Firefox) : envoi en un clic depuis YouTube, TikTok et X (bouton
-  in-page, menu contextuel, popup avec texte) et appairage par code.
-- **Raccourci iOS** : envoi depuis le menu Partage de l'iPhone, pour jouer un
-  média ou l'ajouter à la board (voir
-  [`docs/ios-share-shortcut.md`](docs/ios-share-shortcut.md)).
-- **App Android** : « Partager → LiveChat » depuis TikTok, YouTube ou la galerie,
-  sans quitter l'app, pour jouer un média ou l'ajouter à la board ; appairage par
-  QR code (voir [`docs/android-share.md`](docs/android-share.md)).
 
 ## Installation
 
@@ -71,6 +125,10 @@ Installeur `LiveChat_<version>_x64-setup.exe` de la
 installation par utilisateur dans `%LOCALAPPDATA%`, sans droits admin.
 L'appairage avec un serveur Discord se fait depuis la board, avec un code
 `/pair-code` tapé sur Discord ou une invitation créée par un admin.
+
+Le composant micro de la soundboard s'installe à part, depuis **Paramètres →
+Micro (soundboard)** : il demande l'accord administrateur et redémarre le son
+quelques secondes. La désinstallation de l'overlay le retire.
 
 ### Serveur
 
@@ -113,14 +171,18 @@ installation, mise à jour, limites et révocation dans
 | Dossier | Rôle |
 | --- | --- |
 | [`apps/lc-server`](apps/lc-server) | Serveur : bot Discord, API overlay et ingestion, WebSocket v2, console d'administration embarquée |
-| [`apps/lc-overlay`](apps/lc-overlay) | Overlay desktop Tauri 2 (Windows) : affichage des médias et board |
+| [`apps/lc-overlay`](apps/lc-overlay) | Overlay desktop Tauri 2 (Windows) : affichage des médias, board, soundboard, enregistreur de replay |
+| [`apps/lc-mic-setup`](apps/lc-mic-setup) | Assistant lancé en administrateur qui installe, répare, désactive ou retire le composant micro de la soundboard |
 | [`apps/lc-admin-web`](apps/lc-admin-web) | Console d'administration (Preact + TypeScript), compilée par Vite et embarquée dans le serveur, servie sur `/admin/` |
-| [`crates/`](crates) | Bibliothèques partagées : protocole (`lc-protocol`), domaine, base SQLite (`lc-db`), pipeline média yt-dlp + ffmpeg (`lc-media`), lecture (`lc-playback`), Discord (`lc-discord`) |
-| [`extension/`](extension) | Extension navigateur MV3 (Chromium + Firefox) qui envoie des liens (YouTube, TikTok, X) vers `/ingest` |
+| [`crates/`](crates) | Bibliothèques : protocole (`lc-protocol`), domaine (`lc-domain`), base SQLite (`lc-db`), pipeline média yt-dlp + ffmpeg (`lc-media`), lecture (`lc-playback`), Discord (`lc-discord`) ; côté overlay, moteur audio de la soundboard (`lc-audio`), enregistreur de replay (`lc-recorder`), appels audio Windows (`lc-win-audio`), effet audio du micro (`lc-mic-apo`) et sa mémoire partagée (`lc-mic-ring`) |
+| [`extension/`](extension) | Extension navigateur MV3 (Chromium + Firefox) qui envoie des liens (YouTube, TikTok, X, directs Twitch) vers `/ingest` |
 | [`android/`](android) | App Android (Kotlin) : cibles du menu Partager qui envoient liens et fichiers vers `/ingest` |
+| [`ios/`](ios) | Raccourcis iOS signés du menu Partage (lien, photo, vidéo) |
 | [`deploy/`](deploy) | Dockerfile de production et Docker Compose du serveur |
 | [`docs/`](docs) | Documentation technique (`docs/rust/`) et charte graphique (`docs/brand/`) |
-| [`xtask/`](xtask) | Outillage du workspace (harnais de parité, etc.) |
+| [`scripts/`](scripts) | Release ([`release.ps1`](scripts/release.ps1)), scripts de CI, baseline de mutation |
+| [`fuzz/`](fuzz) | Cibles cargo-fuzz (pages HTML, en-têtes et URLs de médias, trames du protocole, anneau du micro), lancées par le nightly |
+| [`xtask/`](xtask) | Outillage du workspace : `cargo xtask verify`, harnais de parité, etc. |
 
 ## Développement
 
@@ -148,12 +210,20 @@ construction (l'image Docker fournit `dist/`). La console a aussi ses tests unit
 (`npm test` dans `apps/lc-admin-web`) et des tests E2E Playwright contre le vrai
 serveur (`npm run e2e`).
 
-Overlay en local, sans clé de signature des mises à jour :
+Overlay en local, sous Windows, sans clé de signature des mises à jour.
+`build-mic.ps1` construit le composant micro de la soundboard et le second
+`--config` l'embarque dans l'installeur, comme en CI :
 
-```bash
+```powershell
+powershell -ExecutionPolicy Bypass -File apps/lc-overlay/scripts/build-mic.ps1
 cd apps/lc-overlay
-cargo tauri build --config tauri.unsigned.conf.json
+cargo tauri build --config tauri.unsigned.conf.json --config tauri.mic.conf.json
 ```
+
+Le code audio Windows (`lc-win-audio`, `lc-mic-apo`, `lc-mic-setup`) est derrière
+`cfg(windows)` : la CI le vérifie sur un runner Windows. Le moteur de la soundboard
+(`lc-audio`) et l'enregistreur (`lc-recorder`) n'ont pas de code OS et se testent
+aussi sous Linux.
 
 La board peut aussi tourner dans un navigateur, sans Tauri ni serveur, avec le harnais
 `apps/lc-overlay/dev/board-mock.html` (voir [`apps/lc-overlay/dev/README.md`](apps/lc-overlay/dev/README.md)).

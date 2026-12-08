@@ -71,7 +71,7 @@ Le raccourci apparaît ensuite dans le menu de partage iOS :
 - **LiveChat Video** pour une vidéo ;
 - **LiveChat Lien** pour une URL. Depuis YouTube ou TikTok, utilise
   **Partager → LiveChat Lien** (ou **Copier le lien**, puis partage le lien).
-  Le média est téléchargé puis joué immédiatement sur le stream.
+  Le média est téléchargé puis joué immédiatement sur les overlays du serveur.
 
 Pour ajouter un fichier au board au lieu de le jouer, ajoute
 `&saveToBoard=true&title=Mon%20titre` à l'URL de `LiveChat Photo` ou

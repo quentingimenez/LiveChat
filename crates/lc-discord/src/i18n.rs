@@ -202,9 +202,12 @@ strings! {
     ),
 
     send_name: ("msg", "send"),
-    send_description: ("Envoyer du contenu sur le stream", "Send content to stream"),
+    send_description: (
+        "Afficher un lien, un média ou un texte sur les overlays du serveur",
+        "Show a link, media or text on the server's overlays"
+    ),
     send_option_url: ("lien", "link"),
-    send_option_url_description: ("Lien du contenu sur le stream", "Link to the content to display"),
+    send_option_url_description: ("Lien du contenu à afficher", "Link to the content to display"),
     send_option_text: ("texte", "text"),
     send_option_text_description: ("Texte à afficher", "Text to display"),
     send_option_media: ("média", "media"),
@@ -234,11 +237,11 @@ strings! {
 
     hide_send_name: ("cmsg", "hsend"),
     hide_send_description: (
-        "Envoyer du contenu sur le stream (mais caché 😈)",
-        "Send content to stream (hidden 😈)"
+        "Afficher un lien, un média ou un texte sur les overlays du serveur (mais caché 😈)",
+        "Show a link, media or text on the server's overlays (hidden 😈)"
     ),
     hide_send_option_url: ("lien", "link"),
-    hide_send_option_url_description: ("Lien du contenu sur le stream", "Link to the content to display"),
+    hide_send_option_url_description: ("Lien du contenu à afficher", "Link to the content to display"),
     hide_send_option_text: ("texte", "text"),
     hide_send_option_text_description: ("Texte à afficher", "Text to display"),
     hide_send_option_media: ("média", "media"),

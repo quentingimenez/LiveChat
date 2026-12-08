@@ -7,12 +7,13 @@
 //! converts it or the file is on its way (a network failure is retried at
 //! the next sync), and `failed` when the file cannot be had or decoded.
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 
 use lc_audio::decode::{decode_file, Clip};
+use lc_audio::loudness::mic_loudness;
 use serde::Serialize;
 use tokio::io::AsyncWriteExt as _;
 
@@ -278,6 +279,10 @@ struct Inner {
     /// A download task runs.
     downloader: bool,
     clips: ClipLru,
+    /// Loudness each decoded asset reaches the microphone at (LUFS),
+    /// measured once on the decoding thread; kept when its clip leaves
+    /// memory. A silent asset has none.
+    loudness: HashMap<String, f32>,
     jobs: VecDeque<Job>,
     stopped: bool,
 }
@@ -305,6 +310,7 @@ impl Cache {
                 downloading: None,
                 downloader: false,
                 clips: ClipLru::new(clip_budget),
+                loudness: HashMap::new(),
                 jobs: VecDeque::new(),
                 stopped: false,
             }),
@@ -390,6 +396,20 @@ impl Cache {
             })
             .collect();
         CacheView { items }
+    }
+
+    /// Loudness in the microphone of the last sync's sounds that were
+    /// decoded (LUFS), one per asset.
+    pub fn sound_loudness(&self) -> Vec<f32> {
+        let inner = self.lock();
+        let mut seen = HashSet::new();
+        inner
+            .items
+            .iter()
+            .filter_map(|item| item.asset_id.as_deref())
+            .filter(|asset_id| seen.insert(*asset_id))
+            .filter_map(|asset_id| inner.loudness.get(asset_id).copied())
+            .collect()
     }
 
     /// `true` when the caller must start the download task (none runs).
@@ -555,8 +575,12 @@ impl Cache {
         let path = self.path_of(&asset_id)?;
         match decode_file(&path) {
             Ok(clip) => {
+                let lufs = mic_loudness(&clip);
                 let clip = Arc::new(clip);
                 let mut inner = self.lock();
+                if let Some(lufs) = lufs {
+                    inner.loudness.insert(asset_id.clone(), lufs);
+                }
                 let fits = inner.clips.has_room(clip_bytes(&clip));
                 if play.is_some() || fits {
                     inner.clips.insert(&asset_id, Arc::clone(&clip));

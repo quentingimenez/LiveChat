@@ -26,6 +26,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use lc_audio::loudness::SOUND_MIC_LUFS;
 use lc_audio::select::{self, Selector};
 use lc_audio::tap::MixTap;
 use tauri::{AppHandle, Emitter, EventTarget, Manager, Wry};
@@ -145,6 +146,9 @@ pub struct SoundboardState {
     pruned: AtomicBool,
     cache: Arc<Cache>,
     engine: Mutex<Option<Engine>>,
+    /// The sound reference the engine was last configured with (LUFS,
+    /// [`engine::sound_reference`]); held while a `Configure` goes out.
+    sound_lufs: Mutex<f32>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -170,6 +174,7 @@ impl SoundboardState {
             pruned: AtomicBool::new(false),
             cache: Arc::new(Cache::new(dir, CLIP_BUDGET_BYTES)),
             engine: Mutex::new(None),
+            sound_lufs: Mutex::new(SOUND_MIC_LUFS),
         }
     }
 
@@ -346,6 +351,45 @@ impl SoundboardState {
         }
     }
 
+    /// The sound reference the engine was last configured with.
+    fn sound_lufs(&self) -> f32 {
+        *lock(&self.sound_lufs)
+    }
+
+    /// Sends `settings` to the engine against the current sound reference.
+    fn configure(&self, settings: &SoundboardSettings) -> Result<(), PlayError> {
+        let sound_lufs = lock(&self.sound_lufs);
+        self.send(Command::Configure(EngineConfig::from_settings(
+            settings,
+            *sound_lufs,
+        )))
+    }
+
+    /// Reconfigures the engine when the sound reference of the decoded
+    /// sounds moved by [`engine::REFERENCE_STEP_DB`] or more since the last
+    /// configuration; gives the configuration sent.
+    fn follow_reference(
+        &self,
+        settings: impl FnOnce() -> SoundboardSettings,
+    ) -> Option<EngineConfig> {
+        let mut sound_lufs = lock(&self.sound_lufs);
+        let reference = engine::sound_reference(&self.cache.sound_loudness());
+        if !engine::reference_moved(*sound_lufs, reference) {
+            return None;
+        }
+        let config = EngineConfig::from_settings(&settings(), reference);
+        match self.send(Command::Configure(config.clone())) {
+            Ok(()) => {
+                *sound_lufs = reference;
+                Some(config)
+            }
+            Err(error) => {
+                tracing::debug!(code = error.code(), "référence des sons non appliquée");
+                None
+            }
+        }
+    }
+
     pub fn playback(&self) -> Playback {
         let playback = lock(&self.engine).as_ref().map(Engine::playback);
         playback.unwrap_or_else(|| Playback::idle(crate::config::SoundboardMode::Cut))
@@ -489,7 +533,7 @@ fn emit_changed(app: &AppHandle<Wry>, guild_id: &str) {
 pub fn init(app: &AppHandle<Wry>) {
     let state = app.state::<SoundboardState>();
     let settings = app.state::<AppState>().config_snapshot().soundboard;
-    let config = EngineConfig::from_settings(&settings);
+    let config = EngineConfig::from_settings(&settings, state.sound_lufs());
     let publisher = app.clone();
     let publish = move |playback: Playback| {
         emit_to_board(&publisher, EVENT_SOUNDBOARD_PLAYBACK, playback);
@@ -508,12 +552,13 @@ pub fn init(app: &AppHandle<Wry>) {
         .name("soundboard-decode".into())
         .spawn(move || {
             while let Some(job) = cache.wait_job() {
+                let state = decoder.state::<SoundboardState>();
                 if let Some(delivery) = cache.process(job) {
-                    let state = decoder.state::<SoundboardState>();
                     if state.deliver(delivery) {
                         emit_cache(&decoder, state.cache_view());
                     }
                 }
+                follow_reference(&decoder);
             }
         });
     if let Err(error) = spawned {
@@ -536,9 +581,15 @@ pub fn shutdown(app: &AppHandle<Wry>) {
 /// New soundboard settings of this device (`settings_set`).
 pub fn apply_settings(app: &AppHandle<Wry>, settings: &SoundboardSettings) {
     let state = app.state::<SoundboardState>();
-    if let Err(error) = state.send(Command::Configure(EngineConfig::from_settings(settings))) {
+    if let Err(error) = state.configure(settings) {
         tracing::debug!(code = error.code(), "réglages de soundboard non appliqués");
     }
+}
+
+/// The microphone gain follows the loudness of the sounds decoded.
+fn follow_reference(app: &AppHandle<Wry>) {
+    app.state::<SoundboardState>()
+        .follow_reference(|| app.state::<AppState>().config_snapshot().soundboard);
 }
 
 /// The guilds changed: a new active guild gets its soundboard.
@@ -621,6 +672,8 @@ fn keep_if_same_guild(app: &AppHandle<Wry>, guild_id: Option<&str>) {
 fn apply_snapshot(app: &AppHandle<Wry>, guild_id: Option<&str>, snapshot: Option<Snapshot>) {
     let state = app.state::<SoundboardState>();
     let applied = state.apply(guild_id, snapshot);
+    // Sounds that left (or came back) move the reference too.
+    follow_reference(app);
     emit_cache(app, state.cache_view());
     start_downloads(app);
     if let Some(removed) = applied.forget {
@@ -703,7 +756,7 @@ mod tests {
         let state = SoundboardState::with_cache_dir(dir.path().to_path_buf());
         let engine = Engine::start(
             engine::NullIo::new,
-            EngineConfig::from_settings(&SoundboardSettings::default()),
+            EngineConfig::from_settings(&SoundboardSettings::default(), SOUND_MIC_LUFS),
             |_playback| {},
         )
         .unwrap();
@@ -801,6 +854,53 @@ mod tests {
             })
             .collect();
         assert_eq!(gains, [Some(0.5)]);
+    }
+
+    #[test]
+    fn a_decoded_sound_moves_the_microphone_reference_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(&dir, &["a"]);
+        let settings = SoundboardSettings {
+            voice_lufs: Some(-24.0),
+            ..SoundboardSettings::default()
+        };
+        assert_eq!(state.sound_lufs(), SOUND_MIC_LUFS);
+        // Nothing measured yet: the fallback stays, nothing is sent.
+        assert_eq!(state.follow_reference(|| settings.clone()), None);
+        let synced = snapshot(json!([entry("ia", None, "a")]));
+        state.replace_snapshot(Some(synced.clone()));
+        state.cache.track(Some(&synced));
+        decode_all(&state);
+        // The fixture, a tone at -6 dBFS, reaches the microphone far louder
+        // than the fallback: the gain follows it.
+        let clip = lc_audio::decode::decode_file(&dir.path().join("a.media")).unwrap();
+        let measured = lc_audio::loudness::mic_loudness(&clip).unwrap();
+        assert!(measured > SOUND_MIC_LUFS + 5.0, "{measured} LUFS");
+        let sent = state
+            .follow_reference(|| settings.clone())
+            .expect("a Configure for the new reference");
+        assert_eq!(state.sound_lufs(), measured);
+        assert_eq!(sent, EngineConfig::from_settings(&settings, measured));
+        assert!(sent.core.mic_gain < 1.0, "the loud sound comes down");
+        // The same sounds again: no second Configure.
+        decode_all(&state);
+        assert_eq!(state.follow_reference(|| settings.clone()), None);
+        // The sound leaves the soundboard: back to the fallback.
+        let empty = snapshot(json!([]));
+        state.replace_snapshot(Some(empty.clone()));
+        state.cache.track(Some(&empty));
+        assert_eq!(
+            state.follow_reference(|| settings.clone()),
+            Some(EngineConfig::from_settings(&settings, SOUND_MIC_LUFS))
+        );
+        // Without an engine nothing is sent, and the reference waits.
+        let engine = lock(&state.engine).take();
+        if let Some(mut engine) = engine {
+            engine.shutdown();
+        }
+        state.cache.track(Some(&synced));
+        assert_eq!(state.follow_reference(|| settings.clone()), None);
+        assert_eq!(state.sound_lufs(), SOUND_MIC_LUFS);
     }
 
     #[test]

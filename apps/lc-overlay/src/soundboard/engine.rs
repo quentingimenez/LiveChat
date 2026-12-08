@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use lc_audio::decode::Clip;
 use lc_audio::engine::{Core, MonitorSink, Settings, Tick};
+use lc_audio::loudness::SOUND_MIC_LUFS;
 use lc_audio::mixer::{Mixer, Mode};
 use lc_audio::ptt::PttAction;
 use lc_audio::tap::TapWriter;
@@ -23,7 +24,7 @@ use lc_mic_ring::View;
 use lc_win_audio::keys::ScanKey;
 use serde::Serialize;
 
-use crate::config::{SoundboardMode, SoundboardSettings};
+use crate::config::{MicLevelMode, SoundboardMode, SoundboardSettings, MAX_MIC_GAIN_DB};
 
 /// Time between two ticks while a sound plays.
 pub const TICK: Duration = Duration::from_millis(2);
@@ -47,14 +48,51 @@ pub struct EngineConfig {
     pub ptt_key: Option<ScanKey>,
 }
 
+/// Smallest move of the sound reference (dB) that reconfigures the engine.
+pub const REFERENCE_STEP_DB: f32 = 0.5;
+
 /// Linear gain of a gain in dB (`None`: muted).
-// Bridge until the voice policy replaces it.
-fn gain_of(db: Option<i32>) -> f32 {
-    db.map_or(0.0, |db| 10f32.powf(db as f32 / 20.0))
+pub fn db_to_gain(db: Option<f32>) -> f32 {
+    db.map_or(0.0, |db| 10f32.powf(db / 20.0))
+}
+
+/// Loudness the board's sounds reach the microphone at (LUFS): the median
+/// of the clips measured ([`lc_audio::loudness::mic_loudness`]), or
+/// [`SOUND_MIC_LUFS`] before any is.
+pub fn sound_reference(measured: &[f32]) -> f32 {
+    let mut sorted = measured.to_vec();
+    sorted.sort_by(f32::total_cmp);
+    let middle = sorted.len() / 2;
+    match sorted.len() {
+        0 => SOUND_MIC_LUFS,
+        len if len % 2 == 1 => sorted[middle],
+        _ => (sorted[middle - 1] + sorted[middle]) / 2.0,
+    }
+}
+
+/// The reference moved from `old` to `new` enough to reconfigure the engine.
+pub fn reference_moved(old: f32, new: f32) -> bool {
+    (new - old).abs() >= REFERENCE_STEP_DB
+}
+
+/// Gain of the sounds in the microphone (dB, `None`: muted), against
+/// sounds that reach it at `sound_lufs`. Voice mode puts them `offset` dB
+/// from the user's voice, at most [`MAX_MIC_GAIN_DB`], and leaves them
+/// alone (0 dB) while the voice is unknown; fixed mode plays them at its
+/// own gain, whatever the voice.
+pub fn mic_gain_db(settings: &SoundboardSettings, sound_lufs: f32) -> Option<f32> {
+    match settings.mic_mode {
+        MicLevelMode::Voice => Some(settings.voice_lufs.map_or(0.0, |voice| {
+            (voice - sound_lufs + settings.mic_offset_db as f32).min(MAX_MIC_GAIN_DB as f32)
+        })),
+        MicLevelMode::Fixed => settings.mic_gain_db.map(|db| db as f32),
+    }
 }
 
 impl EngineConfig {
-    pub fn from_settings(settings: &SoundboardSettings) -> EngineConfig {
+    /// The engine's settings for `settings`, the board's sounds reaching
+    /// the microphone at `sound_lufs` ([`sound_reference`]).
+    pub fn from_settings(settings: &SoundboardSettings, sound_lufs: f32) -> EngineConfig {
         let ptt_key = settings
             .push_to_talk_key
             .as_deref()
@@ -66,8 +104,8 @@ impl EngineConfig {
                     SoundboardMode::Cut => Mode::Cut,
                     SoundboardMode::Overlap => Mode::Overlap,
                 },
-                mic_gain: gain_of(settings.mic_gain_db),
-                monitor_gain: gain_of(settings.monitor_gain_db),
+                mic_gain: db_to_gain(mic_gain_db(settings, sound_lufs)),
+                monitor_gain: db_to_gain(settings.monitor_gain_db.map(|db| db as f32)),
                 mute_voice: settings.mute_voice,
                 ptt: ptt_key.is_some(),
                 ptt_release_ms: u64::from(settings.push_to_talk_release_ms),
@@ -869,7 +907,7 @@ mod tests {
     }
 
     fn config(settings: SoundboardSettings) -> EngineConfig {
-        EngineConfig::from_settings(&settings)
+        EngineConfig::from_settings(&settings, SOUND_MIC_LUFS)
     }
 
     /// Runs the loop on `io` until the commands run out and it idles.
@@ -891,11 +929,117 @@ mod tests {
         published.into_inner().unwrap()
     }
 
+    fn voice(voice_lufs: Option<f32>, offset_db: i32) -> SoundboardSettings {
+        SoundboardSettings {
+            mic_mode: MicLevelMode::Voice,
+            voice_lufs,
+            mic_offset_db: offset_db,
+            ..SoundboardSettings::default()
+        }
+    }
+
+    fn fixed(voice_lufs: Option<f32>, gain_db: Option<i32>) -> SoundboardSettings {
+        SoundboardSettings {
+            mic_mode: MicLevelMode::Fixed,
+            voice_lufs,
+            mic_gain_db: gain_db,
+            ..SoundboardSettings::default()
+        }
+    }
+
+    fn assert_db(actual: Option<f32>, expected: f32) {
+        let actual = actual.expect("a gain, not muted");
+        assert!(
+            (actual - expected).abs() < 1e-4,
+            "{actual} dB, expected {expected} dB"
+        );
+    }
+
+    #[test]
+    fn voice_mode_without_voice_is_0_db() {
+        for offset in [-20, 0, 6, 12] {
+            assert_db(mic_gain_db(&voice(None, offset), -18.0), 0.0);
+        }
+    }
+
+    #[test]
+    fn voice_mode_follows_the_voice() {
+        // A voice of -24 LUFS and sounds that reach the microphone at
+        // -19.5: the sounds come down 4.5 dB to sit at the voice.
+        assert_db(mic_gain_db(&voice(Some(-24.0), 0), -19.5), -4.5);
+        // The offset puts them that much over it.
+        assert_db(mic_gain_db(&voice(Some(-24.0), 6), -19.5), 1.5);
+        assert_db(mic_gain_db(&voice(Some(-24.0), -10), -19.5), -14.5);
+        // Louder sounds come down further.
+        assert_db(mic_gain_db(&voice(Some(-24.0), 0), -12.0), -12.0);
+    }
+
+    #[test]
+    fn voice_mode_is_capped_at_12_db() {
+        assert_db(mic_gain_db(&voice(Some(-5.0), 12), -21.0), 12.0);
+        // Just under the cap is left alone.
+        assert_db(mic_gain_db(&voice(Some(-21.0), 11), -21.0), 11.0);
+        // Even with very quiet sounds.
+        assert_db(mic_gain_db(&voice(Some(-10.0), 0), -40.0), 12.0);
+    }
+
+    #[test]
+    fn fixed_mode_ignores_the_voice() {
+        assert_db(mic_gain_db(&fixed(Some(-40.0), Some(-6)), -21.0), -6.0);
+        assert_db(mic_gain_db(&fixed(None, Some(12)), -10.0), 12.0);
+        assert_eq!(mic_gain_db(&fixed(Some(-24.0), None), -21.0), None);
+        let muted = EngineConfig::from_settings(&fixed(Some(-24.0), None), -21.0);
+        assert_eq!(muted.core.mic_gain, 0.0);
+    }
+
+    #[test]
+    fn db_to_gain_is_linear_and_none_is_silence() {
+        assert_eq!(db_to_gain(Some(0.0)), 1.0);
+        assert!((db_to_gain(Some(12.0)) - 3.981_071_7).abs() < 1e-4);
+        assert!((db_to_gain(Some(-6.0)) - 0.501_187_2).abs() < 1e-4);
+        assert_eq!(db_to_gain(None), 0.0);
+    }
+
+    #[test]
+    fn the_microphone_gain_follows_the_sound_reference() {
+        // The same voice against two references: the gain moves with it.
+        let settings = voice(Some(-24.0), 0);
+        let quiet = EngineConfig::from_settings(&settings, -18.0);
+        assert!((quiet.core.mic_gain - 0.501_187_2).abs() < 1e-4);
+        let loud = EngineConfig::from_settings(&settings, -30.0);
+        assert!((loud.core.mic_gain - 1.995_262_3).abs() < 1e-4);
+        // The headphones do not follow the voice.
+        assert_eq!(quiet.core.monitor_gain, 1.0);
+        assert_eq!(loud.core.monitor_gain, 1.0);
+    }
+
+    #[test]
+    fn the_sound_reference_is_the_median_of_the_measured_sounds() {
+        assert_eq!(sound_reference(&[]), SOUND_MIC_LUFS);
+        assert_eq!(sound_reference(&[-18.0, -21.0, -24.0]), -21.0);
+        assert_eq!(sound_reference(&[-24.0, -18.0, -21.0]), -21.0);
+        assert_eq!(sound_reference(&[-18.0, -21.0]), -19.5);
+        assert_eq!(sound_reference(&[-30.0]), -30.0);
+        // One loud outlier does not drag it.
+        assert_eq!(sound_reference(&[-21.0, -20.0, -3.0]), -20.0);
+    }
+
+    #[test]
+    fn only_a_reference_move_of_half_a_db_reconfigures() {
+        assert!(!reference_moved(-21.0, -21.0));
+        assert!(!reference_moved(-21.0, -20.75));
+        assert!(!reference_moved(-21.0, -21.25));
+        assert!(reference_moved(-21.0, -20.5));
+        assert!(reference_moved(-21.0, -21.5));
+        assert!(reference_moved(-21.0, -9.7));
+    }
+
     #[test]
     fn the_settings_become_the_engines() {
         let settings = SoundboardSettings {
             output_id: Some("out".into()),
             monitor: false,
+            mic_mode: MicLevelMode::Fixed,
             mic_gain_db: Some(6),
             monitor_gain_db: Some(-6),
             mode: SoundboardMode::Overlap,
@@ -905,11 +1049,11 @@ mod tests {
             push_to_talk_release_ms: 250,
             ..SoundboardSettings::default()
         };
-        let config = EngineConfig::from_settings(&settings);
+        let config = EngineConfig::from_settings(&settings, SOUND_MIC_LUFS);
         assert_eq!(config.core.mode, Mode::Overlap);
         // The board is told the mode it chose.
         assert_eq!(config.mode(), SoundboardMode::Overlap);
-        let cut = EngineConfig::from_settings(&SoundboardSettings::default());
+        let cut = EngineConfig::from_settings(&SoundboardSettings::default(), SOUND_MIC_LUFS);
         assert_eq!(
             (cut.core.mode, cut.mode()),
             (Mode::Cut, SoundboardMode::Cut)
@@ -923,11 +1067,14 @@ mod tests {
         assert_eq!(config.output_id.as_deref(), Some("out"));
         // No key, or push-to-talk off: nothing is pressed.
         for (push_to_talk, key) in [(true, None), (false, Some("KeyV".to_string()))] {
-            let config = EngineConfig::from_settings(&SoundboardSettings {
-                push_to_talk,
-                push_to_talk_key: key,
-                ..SoundboardSettings::default()
-            });
+            let config = EngineConfig::from_settings(
+                &SoundboardSettings {
+                    push_to_talk,
+                    push_to_talk_key: key,
+                    ..SoundboardSettings::default()
+                },
+                SOUND_MIC_LUFS,
+            );
             assert!(!config.core.ptt);
             assert_eq!(config.ptt_key, None);
         }

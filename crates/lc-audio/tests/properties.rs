@@ -10,6 +10,8 @@
 //!   yield finite samples within `[-1, 1]`.
 //! - Selector: in every scope, each cycle of draws plays every candidate
 //!   once, never the same sound twice in a row, only current candidates.
+//! - Levels: scaling a signal by `g` moves its `rms_dbfs` by `20·log10(g)`;
+//!   a `LevelCell` gives back what it was given, `None` included.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod common;
@@ -19,6 +21,7 @@ use std::sync::Arc;
 
 use common::{clip_of, fixture};
 use lc_audio::decode::{decode_bytes, Clip};
+use lc_audio::levels::{rms_dbfs, LevelCell};
 use lc_audio::mixer::{Mixer, Mode, MAX_VOICES};
 use lc_audio::select::Selector;
 use proptest::prelude::*;
@@ -215,6 +218,38 @@ proptest! {
         for _ in 0..kept.len() * 2 {
             let drawn = selector.random(None, &kept).unwrap();
             prop_assert!(kept.contains(&drawn), "{} left the soundboard", drawn);
+        }
+    }
+
+    #[test]
+    fn a_gain_moves_rms_dbfs_by_its_decibels(
+        samples in prop::collection::vec(-1.0f32..1.0, 1..500),
+        gain in 0.05f32..20.0,
+    ) {
+        let Some(level) = rms_dbfs(&samples) else {
+            return Ok(());
+        };
+        prop_assume!(level > -60.0);
+        let scaled: Vec<f32> = samples.iter().map(|&x| x * gain).collect();
+        let moved = rms_dbfs(&scaled).unwrap();
+        let expected = 20.0 * gain.log10();
+        prop_assert!(
+            (moved - level - expected).abs() < 0.01,
+            "{} dBFS × {} gave {} dBFS", level, gain, moved
+        );
+    }
+
+    #[test]
+    fn a_level_cell_gives_back_what_it_was_given(
+        values in prop::collection::vec(
+            prop::option::of(any::<f32>().prop_filter("a level", |v| !v.is_nan())),
+            1..20,
+        ),
+    ) {
+        let cell = LevelCell::default();
+        for value in values {
+            cell.store(value);
+            prop_assert_eq!(cell.load(), value);
         }
     }
 }

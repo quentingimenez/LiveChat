@@ -1,7 +1,8 @@
 //! Loudness of the user's voice (BS.1770) and block levels.
 //!
 //! Protects: a 1 kHz sine reads its textbook loudness at any rate; nothing
-//! is estimated from silence or from less than 20 s of speech; the gates
+//! is estimated from silence, from a signal under the −70 LUFS absolute gate
+//! or from less than 20 s of speech; the gates
 //! leave the silences and the background noise between phrases out;
 //! uncounted blocks never enter the window; the window forgets speech
 //! older than about 3 minutes; the integrated loudness of a whole signal
@@ -96,7 +97,11 @@ fn k_weighting_lifts_the_highs_and_cuts_the_lows() {
         let high = gain_db(rate, 10_000.0);
         let low = gain_db(rate, 20.0);
         assert!((high - 4.0).abs() < 0.3, "{rate} Hz: +{high} dB at 10 kHz");
-        assert!(low < -3.0, "{rate} Hz: {low} dB at 20 Hz");
+        // The ~38 Hz high-pass (Q 0.5) is about −13 dB at 20 Hz.
+        assert!(
+            (-14.5..-10.0).contains(&low),
+            "{rate} Hz: {low} dB at 20 Hz"
+        );
     }
 }
 
@@ -109,6 +114,26 @@ fn silence_gives_no_estimate() {
 }
 
 #[test]
+fn a_signal_below_the_absolute_gate_gives_no_reading() {
+    // Not silence: a 1 kHz sine near −103 LUFS, every block under −70.
+    let faint = sine(48_000, 1e-5, 30.0);
+    assert!(faint.iter().any(|&x| x != 0.0));
+    assert_eq!(integrated_lufs(&faint, 48_000), None);
+    assert_eq!(estimate_of(48_000, &faint), None);
+    let mut meter = VoiceLoudness::new(48_000);
+    push_all(&mut meter, 48_000, &faint, true);
+    assert_eq!(
+        meter.speech_seconds(),
+        0.0,
+        "faint blocks counted as speech"
+    );
+    // Just above the gate, the same tone is read.
+    let lufs = integrated_lufs(&sine(48_000, amplitude(-68.0), 30.0), 48_000)
+        .expect("−68 LUFS is above the gate");
+    assert_near(lufs, -68.0, 0.2, "sine at −68 LUFS");
+}
+
+#[test]
 fn less_than_20_s_of_speech_gives_none() {
     assert_eq!(estimate_of(48_000, &sine(48_000, 0.1, 19.0)), None);
     let lufs = estimate_of(48_000, &sine(48_000, 0.1, 21.0)).expect("21 s is enough");
@@ -118,7 +143,10 @@ fn less_than_20_s_of_speech_gives_none() {
 #[test]
 fn silences_between_phrases_do_not_lower_the_estimate() {
     let continuous = estimate_of(48_000, &sine(48_000, 0.1, 30.0)).expect("continuous");
-    // 30 s of sine in phrases of 6 s, each followed by 6 s of silence.
+    // 30 s of sine in phrases of 6 s, each followed by 6 s of silence. Six
+    // seconds keep the few 400 ms blocks that straddle a phrase's edge (part
+    // tone, part silence) a small share of the blocks, and five phrases give
+    // 30 s of speech, past the 20 s minimum.
     let phrase = sine(48_000, 0.1, 6.0);
     let pause = vec![0.0; phrase.len()];
     let mut meter = VoiceLoudness::new(48_000);

@@ -9,6 +9,8 @@
 //! - [`cache`]: its files on this device, downloaded once, decoded ahead.
 //! - [`engine`]: the mixing thread (microphone ring, headphones,
 //!   push-to-talk).
+//! - [`voice`]: the thread that learns the loudness of the user's voice
+//!   from the microphone APO's tap.
 //!
 //! This module is the soundboard's interface for the rest of the overlay
 //! (docs/rust/soundboard-engine.md): [`dispatch`] for the hotkeys and the
@@ -21,6 +23,7 @@ pub mod devices;
 pub mod engine;
 pub mod mic_setup;
 pub mod sync;
+pub mod voice;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -150,6 +153,9 @@ pub struct SoundboardState {
     /// The sound reference the engine was last configured with (LUFS,
     /// [`engine::sound_reference`]); held while a `Configure` goes out.
     sound_lufs: Mutex<f32>,
+    /// The level of the user's voice in the microphone, from [`voice`].
+    voice_level: Arc<LevelCell>,
+    voice: Mutex<Option<voice::VoiceThread>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -176,6 +182,8 @@ impl SoundboardState {
             cache: Arc::new(Cache::new(dir, CLIP_BUDGET_BYTES)),
             engine: Mutex::new(None),
             sound_lufs: Mutex::new(SOUND_MIC_LUFS),
+            voice_level: Arc::new(LevelCell::default()),
+            voice: Mutex::new(None),
         }
     }
 
@@ -186,6 +194,12 @@ impl SoundboardState {
             Some(engine) => engine.sound_level(),
             None => Arc::new(LevelCell::default()),
         }
+    }
+
+    /// The level of the user's voice in the microphone, in dBFS (the last
+    /// 100 ms of the APO's tap); empty while the microphone is not in use.
+    pub fn voice_level(&self) -> Arc<LevelCell> {
+        Arc::clone(&self.voice_level)
     }
 
     /// A sound is audible in the microphone, its linger included.
@@ -579,13 +593,18 @@ pub fn init(app: &AppHandle<Wry>) {
     if let Err(error) = spawned {
         tracing::warn!(%error, "fil de décodage de la soundboard impossible");
     }
+    *lock(&state.voice) = voice::start(app, state.voice_level());
     request_sync(app);
 }
 
-/// Stops the engine (voice back, key released) and the decoding thread
-/// (`RunEvent::Exit`).
+/// Stops the voice thread (its last estimate saved), the engine (voice
+/// back, key released) and the decoding thread (`RunEvent::Exit`).
 pub fn shutdown(app: &AppHandle<Wry>) {
     let state = app.state::<SoundboardState>();
+    let voice = lock(&state.voice).take();
+    if let Some(voice) = voice {
+        voice.stop();
+    }
     state.cache.stop();
     let engine = lock(&state.engine).take();
     if let Some(mut engine) = engine {
@@ -871,6 +890,15 @@ mod tests {
             engine.shutdown();
         }
         assert!(!state.is_audible(), "nothing once the engine is gone");
+    }
+
+    #[test]
+    fn the_voice_level_is_the_cell_the_voice_thread_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = SoundboardState::with_cache_dir(dir.path().to_path_buf());
+        assert_eq!(state.voice_level().load(), None);
+        state.voice_level.store(Some(-31.5));
+        assert_eq!(state.voice_level().load(), Some(-31.5));
     }
 
     #[test]

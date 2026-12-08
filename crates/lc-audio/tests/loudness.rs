@@ -201,6 +201,38 @@ fn the_window_forgets_speech_older_than_180_s() {
 }
 
 #[test]
+fn a_new_rate_keeps_the_window_and_filters_at_that_rate() {
+    let mut meter = VoiceLoudness::new(48_000);
+    push_all(
+        &mut meter,
+        48_000,
+        &sine(48_000, amplitude(-30.0), 30.0),
+        true,
+    );
+    let learned = meter.speech_seconds();
+    meter.set_rate(16_000);
+    // What was learned at 48 kHz stays.
+    assert_eq!(meter.speech_seconds(), learned);
+    assert_near(
+        meter.estimate().expect("kept"),
+        -30.0,
+        0.3,
+        "after set_rate",
+    );
+    // The filter and the blocks now follow 16 kHz: the same tone reads the
+    // same loudness, and 200 s of it replace the window.
+    push_all(
+        &mut meter,
+        16_000,
+        &sine(16_000, amplitude(-20.0), 200.0),
+        true,
+    );
+    let lufs = meter.estimate().expect("an estimate");
+    assert_near(lufs, -20.0, 0.3, "200 s at −20 at 16 kHz");
+    assert_near(meter.speech_seconds(), 180.0, 0.01, "one block per 100 ms");
+}
+
+#[test]
 fn integrated_lufs_of_a_1khz_sine_reads_minus_23() {
     let lufs = integrated_lufs(&sine(48_000, 0.1, 30.0), 48_000).expect("a reading");
     assert_near(lufs, -23.0, 0.2, "30 s of 1 kHz sine, peak 0.1");

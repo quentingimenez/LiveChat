@@ -237,6 +237,12 @@ impl VoiceLoudness {
         });
     }
 
+    /// The samples now come at `rate` Hz, or after a gap: the filter and
+    /// the block being cut start again, the window stays.
+    pub fn set_rate(&mut self, rate: u32) {
+        self.blocks = Blocks::new(rate);
+    }
+
     /// The loudness of the voice in LUFS, `None` before 20 s of speech.
     pub fn estimate(&self) -> Option<f32> {
         if self.speech_seconds() < MIN_SPEECH_SECONDS {

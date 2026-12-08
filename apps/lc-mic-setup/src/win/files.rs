@@ -610,11 +610,56 @@ mod tests {
             .collect()
     }
 
-    /// Empties the DACL of `file`, as the helper's `/grant:r … (OI)(CI)`
-    /// used to: icacls skips such grants on a file, which then has none.
+    /// Leaves `file` with an empty, protected DACL, as the helper's
+    /// `/grant:r … (OI)(CI)` used to: icacls skips such grants on a file.
+    /// Set directly: `/inheritance:r` alone keeps the explicit ACEs a file
+    /// may get when it is created (the CI runner's temporary folder).
     fn empty_dacl(file: &Path) {
-        icacls(&["/inheritance:r", "/Q"], file).unwrap();
-        assert!(fs::read(file).is_err(), "{} still readable", file.display());
+        use windows::Win32::Security::Authorization::{SetNamedSecurityInfoW, SE_FILE_OBJECT};
+        use windows::Win32::Security::{
+            InitializeAcl, ACL, ACL_REVISION, DACL_SECURITY_INFORMATION,
+            PROTECTED_DACL_SECURITY_INFORMATION,
+        };
+
+        let mut acl = ACL::default();
+        let size = u32::try_from(std::mem::size_of::<ACL>()).unwrap();
+        // SAFETY: `acl` is a writable ACL header of `size` bytes, enough
+        // for an ACL without any ACE; it lives for both calls.
+        unsafe {
+            InitializeAcl(&mut acl, size, ACL_REVISION).unwrap();
+            SetNamedSecurityInfoW(
+                &HSTRING::from(file.as_os_str()),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                None,
+                None,
+                Some(&acl),
+                None,
+            )
+            .ok()
+            .unwrap();
+        }
+        let (_, flags, granted) = parts(&sddl(file));
+        assert!(
+            flags.contains('P') && granted.is_empty(),
+            "{flags} {granted:?}"
+        );
+    }
+
+    /// How SDDL writes `sid` (`LA` for the built-in administrator the CI
+    /// runner uses, the full SID otherwise): read off a probe file.
+    fn sddl_sid(sid: &str) -> String {
+        let temp = tempfile::tempdir().unwrap();
+        let probe = temp.path().join("probe");
+        fs::write(&probe, b"").unwrap();
+        let grant = format!("*{sid}:F");
+        icacls(&["/inheritance:r", "/grant:r", &grant, "/Q"], &probe).unwrap();
+        let (_, _, granted) = parts(&sddl(&probe));
+        let ace = granted.first().unwrap_or_else(|| panic!("{granted:?}"));
+        let alias = ace.trim_end_matches(')').rsplit(';').next().unwrap();
+        // Back to inherited rights, so the folder can go.
+        icacls(&["/reset", "/Q"], &probe).unwrap();
+        alias.to_owned()
     }
 
     /// Files already in the folder (a log, what an older install left)
@@ -636,12 +681,13 @@ mod tests {
         let full = format!("{owner}:(OI)(CI)F");
         let mut grants = PARENT_GRANTS.to_vec();
         grants.push(&full);
+        let alias = sddl_sid(&me);
         let expected = inherited(&[
             ("FA", "SY"),
             ("FA", "BA"),
             (READ, "BU"),
             (READ, "LS"),
-            ("FA", &me),
+            ("FA", &alias),
         ]);
         for run in ["first", "second"] {
             secure_dir_for(&dir, &owner, &grants)

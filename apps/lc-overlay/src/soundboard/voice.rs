@@ -147,9 +147,7 @@ impl VoiceTracker {
 
     /// The estimate to save now, rounded to 0.1, against the `saved` one:
     /// the first at once, then after a change of 0.5 dB and a minute.
-    // The plan's name: "what to save", not a conversion.
-    #[allow(clippy::wrong_self_convention)]
-    pub fn to_save(&mut self, saved: Option<f32>, now_ms: u64) -> Option<f32> {
+    pub fn pending_save(&mut self, saved: Option<f32>, now_ms: u64) -> Option<f32> {
         self.saves.due(self.estimate(), saved, now_ms)
     }
 
@@ -323,7 +321,7 @@ fn run(app: &AppHandle<Wry>, stop: &Stop, level: &LevelCell) {
             tap.feed(&open.view(), &mut tracker, audible, now_ms());
         }
         level.store(tracker.level());
-        if let Some(lufs) = tracker.to_save(saved_voice_lufs(app), now_ms()) {
+        if let Some(lufs) = tracker.pending_save(saved_voice_lufs(app), now_ms()) {
             save_voice_lufs(app, lufs);
         }
         if !stop.wait(POLL) {
@@ -424,24 +422,28 @@ mod tests {
         let mut tracker = VoiceTracker::new();
         let mut now = 0;
         speak(&mut tracker, RATE, -30.0, 10, false, &mut now);
-        assert_eq!(tracker.to_save(None, now), None, "10 s is not enough");
+        assert_eq!(tracker.pending_save(None, now), None, "10 s is not enough");
         speak(&mut tracker, RATE, -30.0, 15, false, &mut now);
-        let first = tracker.to_save(None, now);
+        let first = tracker.pending_save(None, now);
         assert_near(first, -30.0, 0.3, "the first estimate, at once");
         let saved = first.unwrap_or_default();
         assert!(is_rounded(saved), "{saved}");
-        assert_eq!(tracker.to_save(Some(saved), now), None, "already saved");
+        assert_eq!(
+            tracker.pending_save(Some(saved), now),
+            None,
+            "already saved"
+        );
         // The voice gets louder: the estimate moves at once, the save waits
         // for a minute after the last.
         speak(&mut tracker, RATE, -20.0, 20, false, &mut now);
         let moved = tracker.estimate().unwrap_or_default();
         assert!(moved - saved >= 0.5, "{moved} moved from {saved}");
-        assert_eq!(tracker.to_save(Some(saved), now), None, "20 s after");
+        assert_eq!(tracker.pending_save(Some(saved), now), None, "20 s after");
         speak(&mut tracker, RATE, -20.0, 41, false, &mut now);
-        let second = tracker.to_save(Some(saved), now).expect("61 s after");
+        let second = tracker.pending_save(Some(saved), now).expect("61 s after");
         assert!(is_rounded(second), "{second}");
         assert_near(tracker.estimate(), second, 0.05, "the estimate, rounded");
-        assert_eq!(tracker.to_save(Some(second), now), None);
+        assert_eq!(tracker.pending_save(Some(second), now), None);
     }
 
     #[test]
@@ -451,9 +453,12 @@ mod tests {
         speak(&mut tracker, RATE, -30.0, 25, false, &mut now);
         let estimate = rounded(tracker.estimate().expect("an estimate"));
         // Within 0.5 dB of what the last session saved: nothing to write.
-        assert_eq!(tracker.to_save(Some(estimate + 0.4), now), None);
+        assert_eq!(tracker.pending_save(Some(estimate + 0.4), now), None);
         // Further away: the first estimate replaces it at once.
-        assert_eq!(tracker.to_save(Some(estimate + 2.0), now), Some(estimate));
+        assert_eq!(
+            tracker.pending_save(Some(estimate + 2.0), now),
+            Some(estimate)
+        );
     }
 
     #[test]

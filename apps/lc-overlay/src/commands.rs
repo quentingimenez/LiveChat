@@ -668,7 +668,7 @@ pub fn settings_set(
         }
     }
 
-    if let Err(error) = state.update_config(|config| *config = candidate.clone()) {
+    if let Err(error) = state.replace_settings(&candidate) {
         if autostart_changed {
             if let Err(rollback) = crate::device_settings::set_autostart(&app, previous_autostart) {
                 tracing::warn!(%rollback, "restauration du démarrage automatique impossible");

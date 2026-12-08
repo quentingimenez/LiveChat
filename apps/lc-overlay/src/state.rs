@@ -126,6 +126,17 @@ impl AppState {
         Ok(next)
     }
 
+    /// Replaces the settings with `candidate` (`settings_set`), built from
+    /// an earlier snapshot. The loudness of the voice is the voice thread's
+    /// alone: the live value stays, even one written since the snapshot.
+    pub fn replace_settings(&self, candidate: &OverlayConfig) -> Result<OverlayConfig, String> {
+        self.update_config(|config| {
+            let voice_lufs = config.soundboard.voice_lufs;
+            *config = candidate.clone();
+            config.soundboard.voice_lufs = voice_lufs;
+        })
+    }
+
     pub fn overlay_ready(&self) -> bool {
         self.overlay_ready.load(Ordering::SeqCst)
     }
@@ -628,6 +639,27 @@ mod tests {
             Some("http://localhost:3000/")
         );
         assert!(!state.config_snapshot().show_text);
+    }
+
+    #[test]
+    fn replacing_the_settings_keeps_the_voice_learned_meanwhile() {
+        let (_dir, store) = temp_store();
+        let state = AppState::new(store);
+        // `settings_set` builds its candidate from a snapshot…
+        let mut candidate = state.config_snapshot();
+        candidate.show_text = false;
+        // …while the voice thread saves the voice's loudness.
+        state
+            .update_config(|config| config.soundboard.voice_lufs = Some(-24.0))
+            .expect("voice saved");
+        let saved = state.replace_settings(&candidate).expect("replaced");
+        assert!(!saved.show_text, "the new settings are applied");
+        assert_eq!(saved.soundboard.voice_lufs, Some(-24.0));
+        assert_eq!(state.config_snapshot().soundboard.voice_lufs, Some(-24.0));
+        // A candidate carrying another value never replaces the live one.
+        candidate.soundboard.voice_lufs = Some(-40.0);
+        let saved = state.replace_settings(&candidate).expect("replaced");
+        assert_eq!(saved.soundboard.voice_lufs, Some(-24.0));
     }
 
     #[test]

@@ -41,7 +41,10 @@ ce soit lui-même, et garder un réglage fixe pour qui ne veut pas suivre la voi
 - Demander à l'utilisateur de mesurer sa voix.
 - Enregistrer la voix : seul un chiffre (son volume) est gardé.
 - Ouvrir le micro en fond : l'apprentissage ne lit que ce qu'une application a déjà
-  ouvert. Seul le test du vu-mètre, lancé à la main, ouvre le micro s'il est fermé.
+  ouvert. Seule exception, voulue par l'utilisateur pour régler vite : tant que la page
+  des paramètres est affichée et visible, le vu-mètre tourne et ouvre le micro s'il est
+  fermé ; il le referme dès que la page est quittée, cachée ou que la page ne donne plus
+  signe de vie.
 - Gêner l'enregistreur de replay ou faire « pomper » les sons.
 
 ## Approches envisagées
@@ -82,21 +85,28 @@ disparaissent ; un ancien réglage en % est converti une fois à la lecture.
 Volume des sons dans le micro   (•) Suivre ma voix   ( ) Fixe
   Sons par rapport à ma voix    ──────●──── 0 dB
   Ta voix : −24 LUFS (apprise en parlant) → gain appliqué −6 dB
-  [Tester mes niveaux]   Ma voix ▕█████▁▁▏   Soundboard ▕████▁▁▁▏   [▶ Jouer…▾]
+  Ma voix ▕█████▁▁▏ −18 dB   Soundboard ▕████▁▁▁▏ −20 dB   [▶ Jouer…▾]
 ```
 
-Voix pas encore entendue : « Ta voix n’a pas encore été entendue : parle dans une
-application (Discord…) ou lance le test ». Micro LiveChat non installé : le mode
+Voix pas encore entendue : « Ta voix n’a pas encore été entendue : parle, cette page
+écoute ton micro ». Micro LiveChat non installé : le mode
 « Suivre ma voix » est grisé, avec un renvoi vers la section « Micro (soundboard) ».
 
-**Vu-mètre.** Démarre sur « Tester mes niveaux » ; si aucune application n'a le micro,
-l'overlay l'ouvre (capture WASAPI partagée, `lc-win-audio`) et jette ce qu'il lit, pour
-que l'APO tourne. Arrêt sur « Arrêter », en quittant la page, ou au bout de 2 minutes.
+**Vu-mètre.** Pas de bouton : il démarre tout seul quand la page des paramètres est
+affichée et visible ; si aucune application n'a le micro, l'overlay l'ouvre (capture
+WASAPI partagée, `lc-win-audio`) et jette ce qu'il lit, pour que l'APO tourne. Il
+s'arrête en quittant la page, quand la fenêtre est cachée ou réduite, et côté overlay
+quand la page ne l'a pas relancé depuis 2 s (bail renouvelé par chaque lecture des
+niveaux) : une page plantée ou fermée ne laisse jamais le micro ouvert.
 Le fil de mixage range le niveau de ce qu'il envoie au micro (gain appliqué) dans des
 atomiques ; pas de seconde copie du mix. Un événement `soundboard:levels`
 `{ voiceDb, soundDb }` part ~20 fois par seconde ; la page applique la balistique
-(montée immédiate, descente ~20 dB/s, crête retenue 1 s). Liste des sons et bouton
-« Jouer » à côté, pour comparer sans quitter la page (mon choix).
+(montée immédiate, descente ~20 dB/s, crête retenue 1 s). Liste des sons de la guilde
+active et bouton « Jouer » à côté, pour comparer sans quitter la page : ce son de test est
+un **aperçu** (décision de l'utilisateur) — il joue seulement dans le casque, même si
+« Écouter dans le casque » est coupé, n'est jamais envoyé au micro ni à l'enregistreur,
+n'appuie pas sur le push-to-talk, mais la barre « Soundboard » montre le niveau qu'il
+aurait dans le micro (gain appliqué).
 
 ## Tests (le test d'abord)
 

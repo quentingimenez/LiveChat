@@ -76,8 +76,11 @@ function loadLayout() {
   );
 }
 
+// Switches that show or hide rows of the section.
+const REVEALS_ROWS = new Set(['monitor', 'pushToTalk']);
+
 function save(field, value) {
-  applyPatch(enginePatch(field, value));
+  return applyPatch(enginePatch(field, value), { revealsRows: REVEALS_ROWS.has(field) });
 }
 
 function toggle(id, checked, field) {

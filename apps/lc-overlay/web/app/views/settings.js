@@ -32,7 +32,7 @@ import { notify } from '../core/toast.js';
 import { currentUpdateStatus, setUpdateStatus } from '../core/update-status.js';
 import { applyGuilds } from '../data.js';
 import { renderHeader } from './header.js';
-import { loadMicSetup, renderMicSetup } from './mic-settings.js';
+import { forgetMicPick, loadMicSetup, renderMicSetup } from './mic-settings.js';
 import { renderSoundEngine } from './sound-engine-settings.js';
 import { renderRecorder } from './recorder-settings.js';
 import { renderRail, selectGuild } from './rail.js';
@@ -159,6 +159,7 @@ function scheduleBackPlacement() {
 // ------------------------------------------------------------------ navigation
 
 export function openSettings() {
+  forgetMicPick();
   state.page = 'settings';
   renderRail();
   renderHeader();

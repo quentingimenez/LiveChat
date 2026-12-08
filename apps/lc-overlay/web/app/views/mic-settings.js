@@ -26,6 +26,12 @@ function repaint() {
   }
 }
 
+// A microphone picked in the list but not applied does not outlive the visit:
+// the page opens on the one the component is on.
+export function forgetMicPick() {
+  micSelected = null;
+}
+
 // Reads the shell's view again (on opening the page, and after a change).
 export async function loadMicSetup() {
   if (micLoading) {

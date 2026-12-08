@@ -13,13 +13,17 @@
 //!   headphones ([`render_devices`], [`RenderStream`]), the push-to-talk
 //!   key pressed by scan code ([`send_key`], [`key_down`]), the QPC clock,
 //!   MMCSS and a high-resolution timer for the mixing thread
-//!   ([`qpc_now`], [`MmcssScope`], [`HiResTimer`]).
+//!   ([`qpc_now`], [`MmcssScope`], [`HiResTimer`]), and a capture stream
+//!   that holds a microphone open for the level meter
+//!   ([`capture::CaptureStream`]).
 //! - Windows only, for the replay recorder: the audio sessions of the
 //!   outputs and the processes behind them ([`render_sessions`],
 //!   [`processes`], [`process_path`]), and [`ProcessLoopback`], the capture
 //!   of one process tree stamped by the performance counter.
 
 pub mod args;
+#[cfg(windows)]
+pub mod capture;
 pub mod keys;
 
 #[cfg(windows)]

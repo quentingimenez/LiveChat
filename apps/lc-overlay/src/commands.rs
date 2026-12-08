@@ -125,6 +125,9 @@ const COMMAND_MATRIX: &[(&str, &[&str])] = &[
             "soundboard_playback_get",
             "soundboard_cache_get",
             "soundboard_outputs_get",
+            "soundboard_meter_start",
+            "soundboard_meter_stop",
+            "soundboard_levels_get",
             "soundboard_check_accelerator",
             "shortcut_conflicts_get",
             "recorder_status",
@@ -917,6 +920,46 @@ pub async fn soundboard_outputs_get(
     tauri::async_runtime::spawn_blocking(soundboard::outputs)
         .await
         .map_err(|error| error.to_string())
+}
+
+/// `soundboard_meter_start` — starts the level meter of the settings (or
+/// pushes its deadline back) and holds the APO's microphone open while it
+/// runs. Async: the first start runs the helper and opens the microphone.
+#[tauri::command]
+pub async fn soundboard_meter_start(
+    window: WebviewWindow<Wry>,
+    app: AppHandle<Wry>,
+) -> Result<soundboard::meter::MeterStart, String> {
+    ensure_allowed(&window, "soundboard_meter_start")?;
+    let helper = mic_setup::find_helper(app.path().resource_dir().ok().as_deref());
+    tauri::async_runtime::spawn_blocking(move || soundboard::meter_start(&app, helper))
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// `soundboard_meter_stop` — ends the meter and closes the microphone.
+/// Async: it waits for the meter's thread (and a start in progress).
+#[tauri::command]
+pub async fn soundboard_meter_stop(
+    window: WebviewWindow<Wry>,
+    app: AppHandle<Wry>,
+) -> Result<(), String> {
+    ensure_allowed(&window, "soundboard_meter_stop")?;
+    tauri::async_runtime::spawn_blocking(move || soundboard::meter_stop(&app))
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// `soundboard_levels_get` — the voice and sound levels now, the voice's
+/// learned loudness and the gain applied to the sounds (meter running or
+/// not).
+#[tauri::command]
+pub fn soundboard_levels_get(
+    window: WebviewWindow<Wry>,
+    app: AppHandle<Wry>,
+) -> Result<soundboard::meter::Levels, String> {
+    ensure_allowed(&window, "soundboard_levels_get")?;
+    Ok(soundboard::levels(&app))
 }
 
 /// `soundboard_check_accelerator` input of the soundboard tab.
@@ -2748,7 +2791,7 @@ mod tests {
     }
 
     /// Every command of the soundboard engine (contract of P4).
-    const SOUNDBOARD_COMMANDS: [&str; 10] = [
+    const SOUNDBOARD_COMMANDS: [&str; 13] = [
         "soundboard_play",
         "soundboard_stop",
         "soundboard_pause_toggle",
@@ -2759,6 +2802,9 @@ mod tests {
         "soundboard_playback_get",
         "soundboard_cache_get",
         "soundboard_outputs_get",
+        "soundboard_meter_start",
+        "soundboard_meter_stop",
+        "soundboard_levels_get",
     ];
 
     #[test]

@@ -249,6 +249,9 @@ test('the shell commands of the section and the soundboard are the board’s', (
     'soundboard_playback_get',
     'soundboard_cache_get',
     'soundboard_outputs_get',
+    'soundboard_meter_start',
+    'soundboard_meter_stop',
+    'soundboard_levels_get',
   ]) {
     assert.match(board, new RegExp(`"${command}",`), `${command} is missing from the board's IPC matrix`);
     assert.doesNotMatch(overlay, new RegExp(`"${command}"`), `${command} is open to the overlay window`);

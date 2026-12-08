@@ -11,16 +11,20 @@
 //!   push-to-talk).
 //! - [`voice`]: the thread that learns the loudness of the user's voice
 //!   from the microphone APO's tap.
+//! - [`meter`]: the level meter of the settings, which holds the APO's
+//!   microphone open while it runs.
 //!
 //! This module is the soundboard's interface for the rest of the overlay
 //! (docs/rust/soundboard-engine.md): [`dispatch`] for the hotkeys and the
 //! commands, [`bindings`] for the shortcut reconciler, [`mix_tap`] for the
 //! replay recorder, and the hooks the shell calls ([`init`], [`shutdown`],
-//! [`request_sync`], [`reconfigure`]).
+//! [`request_sync`], [`reconfigure`], [`meter_start`], [`meter_stop`],
+//! [`levels`]).
 
 pub mod cache;
 pub mod devices;
 pub mod engine;
+pub mod meter;
 pub mod mic_setup;
 pub mod sync;
 pub mod voice;
@@ -156,6 +160,8 @@ pub struct SoundboardState {
     /// The level of the user's voice in the microphone, from [`voice`].
     voice_level: Arc<LevelCell>,
     voice: Mutex<Option<voice::VoiceThread>>,
+    /// The level meter of the settings.
+    meter: meter::Meter,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -184,6 +190,7 @@ impl SoundboardState {
             sound_lufs: Mutex::new(SOUND_MIC_LUFS),
             voice_level: Arc::new(LevelCell::default()),
             voice: Mutex::new(None),
+            meter: meter::Meter::new(),
         }
     }
 
@@ -200,6 +207,17 @@ impl SoundboardState {
     /// 100 ms of the APO's tap); empty while the microphone is not in use.
     pub fn voice_level(&self) -> Arc<LevelCell> {
         Arc::clone(&self.voice_level)
+    }
+
+    /// The meter's levels now, for `settings` (the device's).
+    pub fn levels(&self, settings: &SoundboardSettings) -> meter::Levels {
+        meter::Levels::new(
+            self.meter.running(),
+            self.voice_level.load(),
+            self.sound_level().load(),
+            settings,
+            self.sound_lufs(),
+        )
     }
 
     /// A sound is audible in the microphone, its linger included.
@@ -600,10 +618,12 @@ pub fn init(app: &AppHandle<Wry>) {
     request_sync(app);
 }
 
-/// Stops the voice thread (its last estimate saved), the engine (voice
-/// back, key released) and the decoding thread (`RunEvent::Exit`).
+/// Stops the meter (microphone closed), the voice thread (its last
+/// estimate saved), the engine (voice back, key released) and the decoding
+/// thread (`RunEvent::Exit`).
 pub fn shutdown(app: &AppHandle<Wry>) {
     let state = app.state::<SoundboardState>();
+    state.meter.stop();
     let voice = lock(&state.voice).take();
     if let Some(voice) = voice {
         voice.stop();
@@ -625,6 +645,47 @@ pub fn reconfigure(app: &AppHandle<Wry>) {
     if let Err(error) = configured {
         tracing::debug!(code = error.code(), "réglages de soundboard non appliqués");
     }
+}
+
+/// `soundboard_meter_start`: starts the meter, or pushes its deadline back.
+/// Blocking: the first start runs the helper (`helper`) to find the APO's
+/// microphone and opens it.
+pub fn meter_start(app: &AppHandle<Wry>, helper: Option<PathBuf>) -> meter::MeterStart {
+    let voice = app
+        .state::<SoundboardState>()
+        .meter
+        .start(move || open_voice(helper));
+    meter::MeterStart { voice }
+}
+
+/// The microphone the APO is set on, held open for the meter.
+#[cfg(windows)]
+fn open_voice(
+    helper: Option<PathBuf>,
+) -> Result<lc_win_audio::capture::CaptureStream, meter::MeterVoice> {
+    let view = mic_setup::read_view(helper.as_deref());
+    let endpoint = meter::voice_endpoint(&view)?;
+    lc_win_audio::capture::CaptureStream::open(endpoint).map_err(|error| {
+        tracing::warn!(%error, "micro du vu-mètre impossible à ouvrir");
+        meter::MeterVoice::MicFailed
+    })
+}
+
+/// No APO away from Windows.
+#[cfg(not(windows))]
+fn open_voice(_helper: Option<PathBuf>) -> Result<std::convert::Infallible, meter::MeterVoice> {
+    Err(meter::MeterVoice::ApoMissing)
+}
+
+/// `soundboard_meter_stop`: ends the meter and closes the microphone.
+pub fn meter_stop(app: &AppHandle<Wry>) {
+    app.state::<SoundboardState>().meter.stop();
+}
+
+/// `soundboard_levels_get`: the levels now, the meter running or not.
+pub fn levels(app: &AppHandle<Wry>) -> meter::Levels {
+    let settings = app.state::<AppState>().config_snapshot().soundboard;
+    app.state::<SoundboardState>().levels(&settings)
 }
 
 /// The microphone gain follows the loudness of the sounds decoded.
@@ -906,6 +967,37 @@ mod tests {
         assert_eq!(state.voice_level().load(), None);
         state.voice_level.store(Some(-31.5));
         assert_eq!(state.voice_level().load(), Some(-31.5));
+    }
+
+    #[test]
+    fn the_meter_levels_read_the_voice_the_sounds_and_the_gain_applied() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = SoundboardState::with_cache_dir(dir.path().to_path_buf());
+        *lock(&state.sound_lufs) = -15.0;
+        state.voice_level.store(Some(-31.5));
+        let settings = SoundboardSettings {
+            voice_lufs: Some(-24.0),
+            ..SoundboardSettings::default()
+        };
+        // No meter running, no engine: the levels anyway.
+        assert_eq!(
+            state.levels(&settings),
+            meter::Levels {
+                running: false,
+                voice_db: Some(-31.5),
+                sound_db: None,
+                voice_lufs: Some(-24.0),
+                mic_gain_db: engine::mic_gain_db(&settings, -15.0),
+            }
+        );
+        assert_eq!(state.levels(&settings).mic_gain_db, Some(-9.0));
+        let voice = state
+            .meter
+            .start(|| Err::<std::convert::Infallible, _>(meter::MeterVoice::ApoMissing));
+        assert_eq!(voice, meter::MeterVoice::ApoMissing);
+        assert!(state.levels(&settings).running);
+        state.meter.stop();
+        assert!(!state.levels(&settings).running);
     }
 
     #[test]

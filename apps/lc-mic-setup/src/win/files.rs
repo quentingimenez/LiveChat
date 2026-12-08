@@ -652,9 +652,12 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let probe = temp.path().join("probe");
         fs::write(&probe, b"").unwrap();
+        // Emptied first: the runner's new files keep explicit ACEs.
+        empty_dacl(&probe);
         let grant = format!("*{sid}:F");
-        icacls(&["/inheritance:r", "/grant:r", &grant, "/Q"], &probe).unwrap();
+        icacls(&["/grant:r", &grant, "/Q"], &probe).unwrap();
         let (_, _, granted) = parts(&sddl(&probe));
+        assert_eq!(granted.len(), 1, "{granted:?}");
         let ace = granted.first().unwrap_or_else(|| panic!("{granted:?}"));
         let alias = ace.trim_end_matches(')').rsplit(';').next().unwrap();
         // Back to inherited rights, so the folder can go.

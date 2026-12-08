@@ -310,6 +310,17 @@ impl Core {
         &self.preview
     }
 
+    /// A preview plays, or its end still waits for the headphones (no sound
+    /// is mixed then): the caller keeps them open, monitoring on or off.
+    pub fn preview_pending(&self) -> bool {
+        self.preview.is_active()
+            || (!self.mixer.is_active()
+                && self
+                    .monitor
+                    .as_ref()
+                    .is_some_and(|monitor| !monitor.fifo.is_empty()))
+    }
+
     /// The headphones' drift correction (input consumed per output frame ×
     /// `1 + c`): about how far the microphone's clock runs from theirs once
     /// it settled; `None` without headphones.

@@ -314,8 +314,9 @@ impl<I: Io> Loop<'_, I> {
 
     /// One tick; `true` while something is left to do.
     fn tick(&mut self, now_ms: u64) -> bool {
-        // The headphones while the sounds go there, and for a preview.
-        let monitor = (self.config.monitor || self.core.preview_ref().is_active())
+        // The headphones while the sounds go there, and for a preview (to
+        // its last frame).
+        let monitor = (self.config.monitor || self.core.preview_pending())
             .then_some(self.config.output_id.as_deref());
         self.io.prepare(now_ms, true, monitor);
         let now_qpc = self.io.now_qpc();
@@ -1230,6 +1231,38 @@ mod tests {
         // Not a sound of the board: the board's playback never shows it.
         assert!(published.iter().all(|view| view.playing.is_empty()));
         assert!(io.now < 400, "the loop ticked until {} ms", io.now);
+    }
+
+    #[test]
+    fn an_unmonitored_preview_is_heard_to_its_last_frame() {
+        // Monitoring on or off, the headphones get the same preview: the
+        // end still queued when it stops playing goes out too.
+        let heard = |monitor: bool| {
+            let mut io = FakeIo::new(true);
+            let headphones = Arc::clone(&io.headphones.written);
+            drive(
+                &mut io,
+                SoundboardSettings {
+                    monitor,
+                    ..SoundboardSettings::default()
+                },
+                vec![Command::Preview {
+                    item_id: "a".into(),
+                    clip: clip(203, 0.25),
+                    gain: 1.0,
+                }],
+            );
+            let loud = headphones
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|sample| (**sample - 0.25).abs() < 1e-3)
+                .count();
+            loud
+        };
+        let (on, off) = (heard(true), heard(false));
+        assert!(on >= 203 * 48 * 2 - 10, "{on} samples monitored");
+        assert_eq!(off, on, "unmonitored, the end of the preview is lost");
     }
 
     #[test]

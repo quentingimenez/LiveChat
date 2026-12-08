@@ -923,10 +923,11 @@ pub async fn soundboard_outputs_get(
 }
 
 /// `soundboard_meter_start` — starts the level meter of the settings (or
-/// pushes its deadline back) and holds the APO's microphone open while it
-/// runs. Async: it runs the helper, and the first start opens the
-/// microphone. The board calls it on the user's action, never on a poll:
-/// each call runs the helper (`soundboard_levels_get` is the one to poll).
+/// renews its 2 s lease) and holds the APO's microphone open while it runs;
+/// an APO now missing or off closes the stream and is answered. Async: it
+/// runs the helper, and the first start opens the microphone. The board
+/// calls it when the settings page shows, never on a poll: each call runs
+/// the helper (`soundboard_levels_get`, polled, renews the lease).
 #[tauri::command]
 pub async fn soundboard_meter_start(
     window: WebviewWindow<Wry>,
@@ -954,7 +955,7 @@ pub async fn soundboard_meter_stop(
 
 /// `soundboard_levels_get` — the voice and sound levels now, the voice's
 /// learned loudness and the gain applied to the sounds (meter running or
-/// not).
+/// not); renews the lease of a running meter, never starts one.
 #[tauri::command]
 pub fn soundboard_levels_get(
     window: WebviewWindow<Wry>,

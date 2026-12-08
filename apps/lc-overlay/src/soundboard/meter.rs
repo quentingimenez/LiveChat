@@ -1,14 +1,16 @@
-//! The level meter of the soundboard settings: for at most
-//! [`METER_TIMEOUT_MS`] after `soundboard_meter_start`, the overlay holds
-//! the microphone open (a capture stream it empties every
-//! [`DRAIN_PERIOD`], reading nothing of it) so that the APO's tap carries
-//! the user's voice to the voice thread while the board shows the levels.
+//! The level meter of the settings: while the settings page keeps renewing
+//! it (a lease of [`METER_LEASE_MS`], renewed by `soundboard_meter_start`
+//! and by every `soundboard_levels_get`), the overlay holds the microphone
+//! open (a capture stream it empties every [`DRAIN_PERIOD`], reading
+//! nothing of it) so that the APO's tap carries the user's voice to the
+//! voice thread while the board shows the levels.
 //!
-//! - [`MeterSession`] (pure): when the test started, when it ends.
+//! - [`MeterSession`] (pure): when the lease was last taken or renewed.
 //! - [`Meter`]: the session and the thread that holds the stream. Only one
-//!   meter at a time: a second start pushes the deadline back and keeps the
-//!   stream open. The stream closes on `soundboard_meter_stop`, at the
-//!   deadline and at shutdown; nothing else opens the microphone.
+//!   meter at a time: a second start renews the lease and keeps the stream
+//!   open, unless the APO went off meanwhile (the stream then closes). The
+//!   stream closes on `soundboard_meter_stop`, when the lease runs out and
+//!   at shutdown; nothing else opens the microphone.
 //! - [`Levels`]: what `soundboard_levels_get` gives.
 
 use std::sync::mpsc;
@@ -22,38 +24,50 @@ use super::engine::mic_gain_db;
 use super::mic_setup::MicSetupView;
 use crate::config::SoundboardSettings;
 
-/// How long a meter runs without a new start (ms).
-pub const METER_TIMEOUT_MS: u64 = 120_000;
+/// How long a meter runs without being renewed (ms): a page that stopped
+/// polling (closed, hidden, crashed) never leaves the microphone open longer.
+pub const METER_LEASE_MS: u64 = 2_000;
 /// How often the stream is emptied.
 pub const DRAIN_PERIOD: Duration = Duration::from_millis(20);
 
 /// One run of the meter, by the clock of its [`Meter`] (ms).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MeterSession {
-    started_ms: Option<u64>,
+    /// When the lease was last taken or renewed.
+    renewed_ms: Option<u64>,
 }
 
 impl MeterSession {
-    /// Starts the run at `now_ms`, or pushes its deadline back.
+    /// Starts the run at `now_ms`, or renews its lease.
     pub fn start(&mut self, now_ms: u64) {
-        self.started_ms = Some(now_ms);
+        self.renewed_ms = Some(now_ms);
+    }
+
+    /// Renews the lease of a running meter at `now_ms`; a stopped or
+    /// expired one stays so (`false`).
+    pub fn renew(&mut self, now_ms: u64) -> bool {
+        if !self.running(now_ms) {
+            return false;
+        }
+        self.renewed_ms = self.renewed_ms.map(|renewed| renewed.max(now_ms));
+        true
     }
 
     /// Ends the run (again: no effect).
     pub fn stop(&mut self) {
-        self.started_ms = None;
+        self.renewed_ms = None;
     }
 
     /// A run was started and not stopped (expired or not).
     pub fn started(&self) -> bool {
-        self.started_ms.is_some()
+        self.renewed_ms.is_some()
     }
 
-    /// The run reached [`METER_TIMEOUT_MS`] at `now_ms` (a stopped one
-    /// never does).
+    /// [`METER_LEASE_MS`] went by at `now_ms` since the last start or
+    /// renewal (a stopped run never expires).
     pub fn expired(&self, now_ms: u64) -> bool {
-        self.started_ms
-            .is_some_and(|started| now_ms.saturating_sub(started) >= METER_TIMEOUT_MS)
+        self.renewed_ms
+            .is_some_and(|renewed| now_ms.saturating_sub(renewed) >= METER_LEASE_MS)
     }
 
     /// Started and not expired at `now_ms`.
@@ -147,12 +161,15 @@ impl Drain for std::convert::Infallible {
 }
 
 /// The meter's clock (ms, monotonic).
-type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
+pub(super) type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 
 struct Run {
     session: MeterSession,
     /// A thread holds the stream open.
     capturing: bool,
+    /// The holding thread is to close the stream, the run going on (the
+    /// APO went off).
+    release: bool,
 }
 
 struct Shared {
@@ -192,12 +209,13 @@ impl Meter {
         }))
     }
 
-    fn with_clock(clock: Clock) -> Meter {
+    pub(super) fn with_clock(clock: Clock) -> Meter {
         Meter {
             shared: Arc::new(Shared {
                 run: Mutex::new(Run {
                     session: MeterSession::default(),
                     capturing: false,
+                    release: false,
                 }),
                 wake: Condvar::new(),
                 clock,
@@ -216,12 +234,21 @@ impl Meter {
         self.shared.run().session.running(now)
     }
 
-    /// Starts the meter, or pushes its deadline back. Without a stream
-    /// open, `open` (on the meter's thread) opens the voice's microphone;
-    /// the sounds' level is measured either way. `open` must not wait on
-    /// anything slow (the helper runs before): the lock held meanwhile
-    /// blocks [`Meter::stop`] and the app's shutdown.
-    pub fn start<S, F>(&self, open: F) -> MeterVoice
+    /// Renews the lease of a running meter (`soundboard_levels_get`); a
+    /// stopped or expired one stays so (`false`).
+    pub fn renew(&self) -> bool {
+        let now = self.shared.now_ms();
+        self.shared.run().session.renew(now)
+    }
+
+    /// Starts the meter, or renews its lease. `off` is the voice's status
+    /// read just before (`Some`: the APO is missing or off): a stream still
+    /// open closes and the meter runs on for the sounds alone. Without a
+    /// stream open, `open` (on the meter's thread) opens the voice's
+    /// microphone; the sounds' level is measured either way. `open` must not
+    /// wait on anything slow (the helper runs before): the lock held
+    /// meanwhile blocks [`Meter::stop`] and the app's shutdown.
+    pub fn start<S, F>(&self, off: Option<MeterVoice>, open: F) -> MeterVoice
     where
         S: Drain,
         F: FnOnce() -> Result<S, MeterVoice> + Send + 'static,
@@ -232,12 +259,26 @@ impl Meter {
             let now = self.shared.now_ms();
             run.session.start(now);
             if run.capturing {
-                return MeterVoice::Ok;
+                let Some(voice) = off else {
+                    return MeterVoice::Ok;
+                };
+                // The APO went off: the stream closes, the run goes on.
+                run.release = true;
+                drop(run);
+                self.shared.wake.notify_all();
+                if let Some(holding) = thread.take() {
+                    let _joined = holding.join();
+                }
+                return voice;
             }
         }
-        // A thread that saw the deadline go is on its way out.
+        // A thread that saw the lease run out is on its way out.
         if let Some(ended) = thread.take() {
             let _joined = ended.join();
+        }
+        if let Some(voice) = off {
+            // Nothing to open.
+            return voice;
         }
         let (opened, outcome) = mpsc::sync_channel(1);
         let shared = Arc::clone(&self.shared);
@@ -292,11 +333,21 @@ fn hold<S: Drain>(
             return;
         }
     };
-    shared.run().capturing = true;
+    {
+        let mut run = shared.run();
+        run.capturing = true;
+        run.release = false;
+    }
     let _sent = opened.send(Ok(()));
     loop {
         {
             let mut run = shared.run();
+            if run.release {
+                // The run goes on without the microphone.
+                run.release = false;
+                run.capturing = false;
+                break;
+            }
             if !run.session.running(shared.now_ms()) {
                 run.session.stop();
                 run.capturing = false;
@@ -321,27 +372,46 @@ mod tests {
     use crate::config::MicLevelMode;
 
     #[test]
-    fn a_meter_session_expires_at_120_s_not_before() {
+    fn a_meter_lease_ends_2_s_after_the_last_start_or_renewal() {
+        assert_eq!(METER_LEASE_MS, 2_000);
         let mut session = MeterSession::default();
         assert!(!session.started() && !session.expired(u64::MAX));
         session.start(1_000);
         assert!(session.running(1_000));
-        assert!(!session.expired(1_000 + METER_TIMEOUT_MS - 1));
-        assert!(session.running(1_000 + METER_TIMEOUT_MS - 1));
-        assert!(session.expired(1_000 + METER_TIMEOUT_MS));
-        assert!(!session.running(1_000 + METER_TIMEOUT_MS));
-        assert_eq!(METER_TIMEOUT_MS, 120_000);
-        // A clock behind the start is not past the deadline.
+        assert!(!session.expired(2_999), "expired at 1 999 ms");
+        assert!(session.running(2_999));
+        assert!(session.expired(3_000), "still running at 2 000 ms");
+        assert!(!session.running(3_000));
+        // A clock behind the start is not past the lease.
         assert!(!session.expired(0));
+        // A renewal moves the end of the lease to 2 000 ms after it.
+        let mut session = MeterSession::default();
+        session.start(1_000);
+        assert!(session.renew(2_500));
+        assert!(
+            !session.expired(4_499),
+            "expired 1 999 ms after the renewal"
+        );
+        assert!(session.expired(4_500), "running 2 000 ms after the renewal");
+        // So does a second start.
+        session.start(10_000);
+        assert!(session.running(11_999));
+        assert!(session.expired(12_000));
     }
 
     #[test]
-    fn a_second_start_pushes_the_meter_deadline_back() {
+    fn renewing_never_starts_a_stopped_or_expired_meter() {
         let mut session = MeterSession::default();
+        assert!(!session.renew(5), "a meter never started");
+        assert!(!session.started());
         session.start(0);
-        session.start(100_000);
-        assert!(session.running(100_000 + METER_TIMEOUT_MS - 1));
-        assert!(session.expired(100_000 + METER_TIMEOUT_MS));
+        assert!(!session.renew(METER_LEASE_MS), "a lease that ran out");
+        assert!(session.expired(METER_LEASE_MS));
+        assert!(session.expired(METER_LEASE_MS + 1));
+        session.start(10_000);
+        session.stop();
+        assert!(!session.renew(10_001), "a stopped meter");
+        assert_eq!(session, MeterSession::default());
     }
 
     #[test]
@@ -352,7 +422,7 @@ mod tests {
         assert_eq!(session, MeterSession::default());
         session.stop();
         assert_eq!(session, MeterSession::default());
-        assert!(!session.running(5) && !session.expired(5 + METER_TIMEOUT_MS));
+        assert!(!session.running(5) && !session.expired(5 + METER_LEASE_MS));
     }
 
     #[test]
@@ -544,7 +614,7 @@ mod tests {
         let (meter, _now) = manual_meter();
         let probe = Probe::new();
         assert!(!meter.running());
-        assert_eq!(meter.start(probe.open()), MeterVoice::Ok);
+        assert_eq!(meter.start(None, probe.open()), MeterVoice::Ok);
         assert!(meter.running());
         eventually("the stream is emptied", || {
             probe.drains.load(Ordering::SeqCst) >= 2
@@ -560,17 +630,17 @@ mod tests {
     }
 
     #[test]
-    fn a_second_meter_start_keeps_the_stream_and_its_deadline_moves() {
+    fn a_second_meter_start_keeps_the_stream_and_renews_the_lease() {
         let (meter, now) = manual_meter();
         let probe = Probe::new();
-        assert_eq!(meter.start(probe.open()), MeterVoice::Ok);
-        now.store(100_000, Ordering::SeqCst);
+        assert_eq!(meter.start(None, probe.open()), MeterVoice::Ok);
+        now.store(1_000, Ordering::SeqCst);
         let unused = Probe::new();
-        assert_eq!(meter.start(unused.open()), MeterVoice::Ok);
+        assert_eq!(meter.start(None, unused.open()), MeterVoice::Ok);
         assert_eq!(unused.opens.load(Ordering::SeqCst), 0, "a second stream");
         assert_eq!(probe.opens.load(Ordering::SeqCst), 1);
-        // Past the first deadline, before the second.
-        now.store(METER_TIMEOUT_MS + 50_000, Ordering::SeqCst);
+        // Past the first lease, before the second.
+        now.store(METER_LEASE_MS + 500, Ordering::SeqCst);
         std::thread::sleep(DRAIN_PERIOD * 3);
         assert!(meter.running());
         assert!(!probe.closed.load(Ordering::SeqCst));
@@ -579,43 +649,103 @@ mod tests {
     }
 
     #[test]
-    fn the_meter_closes_the_stream_at_its_deadline() {
+    fn a_renewed_meter_keeps_the_stream_until_the_renewals_stop() {
         let (meter, now) = manual_meter();
         let probe = Probe::new();
-        assert_eq!(meter.start(probe.open()), MeterVoice::Ok);
-        now.store(METER_TIMEOUT_MS - 1, Ordering::SeqCst);
+        assert_eq!(meter.start(None, probe.open()), MeterVoice::Ok);
+        for at in [1_500, 3_000, 4_500] {
+            now.store(at, Ordering::SeqCst);
+            assert!(meter.renew(), "renewed at {at} ms");
+        }
+        now.store(4_500 + METER_LEASE_MS - 1, Ordering::SeqCst);
+        std::thread::sleep(DRAIN_PERIOD * 3);
+        assert!(meter.running());
+        assert!(!probe.closed.load(Ordering::SeqCst), "closed while renewed");
+        now.store(4_500 + METER_LEASE_MS, Ordering::SeqCst);
+        eventually("closed once the renewals stopped", || {
+            probe.closed.load(Ordering::SeqCst)
+        });
+        assert!(!meter.running());
+        assert!(!meter.renew(), "a renewal does not start it again");
+        assert!(!meter.running());
+        assert_eq!(probe.opens.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_meter_never_started_is_not_renewed_into_running() {
+        let (meter, _now) = manual_meter();
+        assert!(!meter.renew());
+        assert!(!meter.running());
+    }
+
+    #[test]
+    fn the_meter_closes_the_stream_when_its_lease_runs_out() {
+        let (meter, now) = manual_meter();
+        let probe = Probe::new();
+        assert_eq!(meter.start(None, probe.open()), MeterVoice::Ok);
+        now.store(METER_LEASE_MS - 1, Ordering::SeqCst);
         std::thread::sleep(DRAIN_PERIOD * 3);
         assert!(
             !probe.closed.load(Ordering::SeqCst),
             "closed before its time"
         );
-        now.store(METER_TIMEOUT_MS, Ordering::SeqCst);
-        eventually("closed at the deadline", || {
+        now.store(METER_LEASE_MS, Ordering::SeqCst);
+        eventually("closed at the end of the lease", || {
             probe.closed.load(Ordering::SeqCst)
         });
         assert!(!meter.running());
-        // A start after the deadline opens the microphone again.
+        // A start after the lease opens the microphone again.
         let again = Probe::new();
-        assert_eq!(meter.start(again.open()), MeterVoice::Ok);
+        assert_eq!(meter.start(None, again.open()), MeterVoice::Ok);
         assert_eq!(again.opens.load(Ordering::SeqCst), 1);
         meter.stop();
         assert!(again.closed.load(Ordering::SeqCst));
     }
 
     #[test]
+    fn a_restart_with_the_apo_now_off_closes_the_stream_and_says_so() {
+        for off in [MeterVoice::ApoDisabled, MeterVoice::ApoMissing] {
+            let (meter, now) = manual_meter();
+            let probe = Probe::new();
+            assert_eq!(meter.start(None, probe.open()), MeterVoice::Ok);
+            now.store(1_000, Ordering::SeqCst);
+            let unused = Probe::new();
+            assert_eq!(meter.start(Some(off), unused.open()), off);
+            assert!(
+                probe.closed.load(Ordering::SeqCst),
+                "{off:?}: the stream stays open"
+            );
+            assert_eq!(unused.opens.load(Ordering::SeqCst), 0);
+            // The meter runs on for the sounds, its lease renewed.
+            now.store(METER_LEASE_MS + 500, Ordering::SeqCst);
+            assert!(meter.running(), "{off:?}: the run ended");
+            // The APO back on: the next start opens the microphone again.
+            let again = Probe::new();
+            assert_eq!(meter.start(None, again.open()), MeterVoice::Ok);
+            assert_eq!(again.opens.load(Ordering::SeqCst), 1);
+            meter.stop();
+            assert!(again.closed.load(Ordering::SeqCst));
+        }
+    }
+
+    #[test]
     fn a_meter_without_microphone_still_runs_for_the_sounds() {
         let (meter, now) = manual_meter();
-        let voice = meter.start(|| Err::<std::convert::Infallible, _>(MeterVoice::ApoMissing));
+        let voice = meter.start(Some(MeterVoice::ApoMissing), || {
+            Err::<std::convert::Infallible, _>(MeterVoice::ApoMissing)
+        });
         assert_eq!(voice, MeterVoice::ApoMissing);
         assert!(meter.running());
-        let voice = meter.start(|| Err::<std::convert::Infallible, _>(MeterVoice::MicFailed));
+        let voice = meter.start(None, || {
+            Err::<std::convert::Infallible, _>(MeterVoice::MicFailed)
+        });
         assert_eq!(voice, MeterVoice::MicFailed, "a second start tries again");
-        now.store(METER_TIMEOUT_MS, Ordering::SeqCst);
+        now.store(METER_LEASE_MS, Ordering::SeqCst);
         assert!(!meter.running());
         // The microphone installed meanwhile opens at the next start.
-        now.store(METER_TIMEOUT_MS + 1, Ordering::SeqCst);
+        now.store(METER_LEASE_MS + 1, Ordering::SeqCst);
         let probe = Probe::new();
-        assert_eq!(meter.start(probe.open()), MeterVoice::Ok);
+        assert_eq!(meter.start(None, probe.open()), MeterVoice::Ok);
         meter.stop();
         assert!(probe.closed.load(Ordering::SeqCst));
         assert!(!meter.running());

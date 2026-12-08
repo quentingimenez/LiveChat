@@ -536,17 +536,23 @@
   const micCopy = () => JSON.parse(JSON.stringify(mic));
 
   // Level meter of the settings (soundboard_meter_start / _stop /
-  // soundboard_levels_get): two minutes at most, a voice that talks in bursts
-  // when the LiveChat microphone is on, the sounds' level while one plays.
-  // The voice is « learned » once the meter has heard it.
+  // soundboard_levels_get): like the shell, a 2 s lease that the start and
+  // every poll of a running meter renew (a poll never starts it), a voice
+  // that talks in bursts when the LiveChat microphone is on, the sounds'
+  // level while one plays. The voice is « learned » once the meter has heard
+  // it.
+  const METER_LEASE_MS = 2000;
   const meterRun = { until: 0, voice: null, voiceLufs: null };
   function meterStart() {
     meterRun.voice = !mic.installed ? 'apo_missing' : mic.disabled || mic.needsRepair ? 'apo_disabled' : 'ok';
-    meterRun.until = Date.now() + 120000;
+    meterRun.until = Date.now() + METER_LEASE_MS;
     return { voice: meterRun.voice };
   }
   function meterLevels() {
     const running = Date.now() < meterRun.until;
+    if (running) {
+      meterRun.until = Date.now() + METER_LEASE_MS;
+    }
     const t = Date.now() / 1000;
     const talking = running && meterRun.voice === 'ok' && Math.sin(t * 1.3) > -0.2;
     if (talking) {

@@ -209,10 +209,11 @@ impl SoundboardState {
         Arc::clone(&self.voice_level)
     }
 
-    /// The meter's levels now, for `settings` (the device's).
+    /// The meter's levels now, for `settings` (the device's). Renews the
+    /// lease of a running meter: the page polling keeps it running.
     pub fn levels(&self, settings: &SoundboardSettings) -> meter::Levels {
         meter::Levels::new(
-            self.meter.running(),
+            self.meter.renew(),
             self.voice_level.load(),
             self.sound_level().load(),
             settings,
@@ -647,17 +648,19 @@ pub fn reconfigure(app: &AppHandle<Wry>) {
     }
 }
 
-/// `soundboard_meter_start`: starts the meter, or pushes its deadline back.
+/// `soundboard_meter_start`: starts the meter, or renews its lease.
 /// Blocking: it runs the helper (`helper`) to find the APO's microphone,
 /// before the meter's lock (a helper that hangs never blocks a stop), then
-/// opens it when no stream is open yet. Meant for the user's action, not a
-/// poll: every call runs the helper.
+/// opens it when no stream is open yet, or closes the one open when the APO
+/// is now missing or off. Called when the settings page shows, not on its
+/// poll: every call runs the helper (`soundboard_levels_get` renews).
 pub fn meter_start(app: &AppHandle<Wry>, helper: Option<PathBuf>) -> meter::MeterStart {
     let endpoint = find_voice(helper);
+    let off = endpoint.as_ref().err().copied();
     let voice = app
         .state::<SoundboardState>()
         .meter
-        .start(move || open_voice(endpoint));
+        .start(off, move || open_voice(endpoint));
     meter::MeterStart { voice }
 }
 
@@ -698,7 +701,8 @@ pub fn meter_stop(app: &AppHandle<Wry>) {
     app.state::<SoundboardState>().meter.stop();
 }
 
-/// `soundboard_levels_get`: the levels now, the meter running or not.
+/// `soundboard_levels_get`: the levels now, the meter running or not; it
+/// renews the lease of a running meter.
 pub fn levels(app: &AppHandle<Wry>) -> meter::Levels {
     let settings = app.state::<AppState>().config_snapshot().soundboard;
     app.state::<SoundboardState>().levels(&settings)
@@ -1007,13 +1011,43 @@ mod tests {
             }
         );
         assert_eq!(state.levels(&settings).mic_gain_db, Some(-9.0));
-        let voice = state
-            .meter
-            .start(|| Err::<std::convert::Infallible, _>(meter::MeterVoice::ApoMissing));
+        let voice = state.meter.start(Some(meter::MeterVoice::ApoMissing), || {
+            Err::<std::convert::Infallible, _>(meter::MeterVoice::ApoMissing)
+        });
         assert_eq!(voice, meter::MeterVoice::ApoMissing);
         assert!(state.levels(&settings).running);
         state.meter.stop();
         assert!(!state.levels(&settings).running);
+    }
+
+    #[test]
+    fn the_levels_renew_a_running_meter_and_never_start_one() {
+        use std::sync::atomic::AtomicU64;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = SoundboardState::with_cache_dir(dir.path().to_path_buf());
+        let now = Arc::new(AtomicU64::new(0));
+        let clock = Arc::clone(&now);
+        state.meter = meter::Meter::with_clock(Arc::new(move || clock.load(Ordering::SeqCst)));
+        let settings = SoundboardSettings::default();
+        // Stopped: a poll does not start it.
+        assert!(!state.levels(&settings).running);
+        assert!(!state.meter.running(), "a poll started the meter");
+        state.meter.start(Some(meter::MeterVoice::ApoMissing), || {
+            Err::<std::convert::Infallible, _>(meter::MeterVoice::ApoMissing)
+        });
+        // Polled every 1.5 s, it outlives its first lease.
+        for at in [1_500, 3_000, 4_500] {
+            now.store(at, Ordering::SeqCst);
+            assert!(state.levels(&settings).running, "stopped at {at} ms");
+        }
+        // Not polled for 2 s: it stops, and a later poll does not revive it.
+        now.store(4_500 + meter::METER_LEASE_MS, Ordering::SeqCst);
+        assert!(!state.meter.running());
+        assert!(!state.levels(&settings).running);
+        now.store(4_500 + meter::METER_LEASE_MS + 10, Ordering::SeqCst);
+        assert!(!state.meter.running(), "a late poll started it again");
+        state.meter.stop();
     }
 
     #[test]

@@ -181,11 +181,16 @@ pub fn mix_tap(app: &AppHandle<Wry>) -> Option<lc_audio::tap::MixTap>;
   lister les sorties du casque (liste vide hors Windows).
 - Vu-mètre des réglages (hors contrat aussi) : `soundboard_meter_start` → `{ voice: "ok" |
   "apo_missing" | "apo_disabled" | "mic_failed" }` ouvre le micro de l'APO (flux de capture vidé
-  toutes les 20 ms) pendant 120 s au plus (`apo_disabled` : APO coupée ou à réparer, micro laissé
-  fermé) ; un second appel repousse l'échéance sans rouvrir le micro.
-  `soundboard_meter_stop` le referme (l'arrêt de l'app aussi). `soundboard_levels_get` →
-  `{ running, voiceDb, soundDb, voiceLufs, micGainDb }` (`null` : silence, inconnu ou muet), même
-  quand le vu-mètre ne tourne pas. Aucun autre chemin n'ouvre le micro.
+  toutes les 20 ms) tant que son **bail de 2 s** (`METER_LEASE_MS`) est renouvelé
+  (`apo_disabled` : APO coupée ou à réparer, micro laissé fermé). La page l'appelle quand elle
+  s'affiche ; un second appel renouvelle le bail sans rouvrir le micro, mais si l'APO est
+  désormais absente ou coupée, il referme le flux ouvert et répond ce statut (le vu-mètre continue
+  pour les sons). Chaque `soundboard_levels_get` renouvelle le bail d'un vu-mètre qui tourne
+  (jamais il n'en démarre un) : une page qui ne lit plus les niveaux depuis 2 s (fermée, cachée,
+  plantée) referme le micro. `soundboard_meter_stop` le referme aussitôt (l'arrêt de l'app aussi).
+  `soundboard_levels_get` → `{ running, voiceDb, soundDb, voiceLufs, micGainDb }` (`null` :
+  silence, inconnu ou muet), même quand le vu-mètre ne tourne pas. Aucun autre chemin n'ouvre le
+  micro.
 
 ### Réglages (`settings_get` / `settings_set`, section `soundboard`)
 

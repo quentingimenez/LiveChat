@@ -1658,6 +1658,7 @@ mod tests {
                     is_vertical: false,
                     storage_path: media,
                     size_bytes: 9,
+                    has_audio: true,
                     cover: cover.map(|storage_path| transcode::NormalizedCover {
                         mime: "image/jpeg".to_owned(),
                         width: Some(1),

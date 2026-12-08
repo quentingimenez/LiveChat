@@ -1,9 +1,11 @@
 //! Personal soundboard routes (`soundboard`), through the full router.
 //!
-//! Protects: each member reads and writes only their own soundboard; the
-//! guards answer before anything is written (guest, overlay without member,
-//! board hidden by the rights, item of another guild, media without sound,
-//! malformed payload); shortcut, name, order and cap conflicts are 409; the
+//! Protects: a soundboard holds every board media with a sound from the start
+//! (a picture, a silent video, a live and another guild's media are not
+//! offered), each member reads and writes only their own settings; the guards
+//! answer before anything is written (guest, overlay without member, board
+//! hidden by the rights, item of another guild, media without sound, malformed
+//! payload); shortcut, name, order and category cap conflicts are 409; the
 //! listed sounds carry a media URL signed for the calling device; every write
 //! that changes something pushes `soundboard.changed` to that member's
 //! devices only, and a refused write pushes nothing.
@@ -14,9 +16,8 @@ use std::sync::Arc;
 
 use axum::http::{Method, StatusCode};
 use axum::Router;
-use lc_db::EntrySettings;
 use lc_domain::rights::{Action, RightsRole, Surface};
-use lc_domain::soundboard::{SOUNDBOARD_MAX_CATEGORIES, SOUNDBOARD_MAX_ENTRIES};
+use lc_domain::soundboard::SOUNDBOARD_MAX_CATEGORIES;
 use lc_domain::{
     GuildId, GuildMemberId, GuildRole, MediaAsset, MediaAssetId, MediaBoardItem, MediaBoardItemId,
     MediaKind, MediaStatus, OverlayClient, OverlayClientId, OverlaySessionMode,
@@ -139,11 +140,36 @@ impl Fixture {
             created_at: fixed_now(),
         };
         self.harness.db.media_assets().insert(&asset).await.unwrap();
+        // What the pipeline records when the file is ready.
+        match kind {
+            MediaKind::Audio | MediaKind::Video => self
+                .harness
+                .db
+                .media_assets()
+                .set_has_audio(asset.id, true)
+                .await
+                .unwrap(),
+            MediaKind::Image => self
+                .harness
+                .db
+                .media_assets()
+                .set_has_audio(asset.id, false)
+                .await
+                .unwrap(),
+            MediaKind::Live => false,
+        };
         asset
     }
 
-    /// A board item of `guild_id` showing a new asset of `kind`.
-    async fn item_in(&self, guild_id: &GuildId, name: &str, kind: MediaKind) -> MediaBoardItem {
+    /// A board item of `guild_id` showing a new asset of `kind`, added `age`
+    /// seconds ago (the board lists the newest first).
+    async fn item_aged_in(
+        &self,
+        guild_id: &GuildId,
+        name: &str,
+        kind: MediaKind,
+        age: i64,
+    ) -> MediaBoardItem {
         let media = self.asset(name, kind).await;
         let item = MediaBoardItem {
             id: MediaBoardItemId::new_v4(),
@@ -153,7 +179,7 @@ impl Fixture {
             message: None,
             created_by_discord_user_id: None,
             created_by_name: Some("Alice".to_owned()),
-            created_at: fixed_now(),
+            created_at: fixed_now() - Duration::seconds(age),
             artwork_asset_id: None,
             artwork_on_overlay: false,
             display_duration_sec: None,
@@ -164,9 +190,19 @@ impl Fixture {
         item
     }
 
+    async fn item_in(&self, guild_id: &GuildId, name: &str, kind: MediaKind) -> MediaBoardItem {
+        self.item_aged_in(guild_id, name, kind, 0).await
+    }
+
     async fn item(&self, name: &str, kind: MediaKind) -> MediaBoardItem {
         let guild_id = self.harness.guild_id.clone();
         self.item_in(&guild_id, name, kind).await
+    }
+
+    /// An item of the harness guild, added `age` seconds ago.
+    async fn item_aged(&self, name: &str, kind: MediaKind, age: i64) -> MediaBoardItem {
+        let guild_id = self.harness.guild_id.clone();
+        self.item_aged_in(&guild_id, name, kind, age).await
     }
 
     /// Number of `soundboard.changed` pushes recorded so far.
@@ -204,8 +240,8 @@ fn item_ids(soundboard: &Value) -> Vec<String> {
 async fn a_member_builds_their_soundboard_and_reads_it_back() {
     let fixture = Fixture::new().await;
     let alice = fixture.join(GuildRole::Member, "Alice").await;
-    let sound = fixture.item("son.mp3", MediaKind::Audio).await;
-    let clip = fixture.item("clip.mp4", MediaKind::Video).await;
+    let sound = fixture.item_aged("son.mp3", MediaKind::Audio, 1).await;
+    let clip = fixture.item_aged("clip.mp4", MediaKind::Video, 2).await;
     fixture
         .harness
         .db
@@ -214,14 +250,25 @@ async fn a_member_builds_their_soundboard_and_reads_it_back() {
         .await
         .unwrap();
 
-    let empty = fixture.soundboard(&alice.token).await;
-    assert_eq!(empty["categories"], json!([]));
-    assert_eq!(empty["entries"], json!([]));
-    assert_eq!(empty["guildId"], fixture.harness.guild_id.as_str());
+    // Nothing was added: every board media with a sound is already there, at
+    // the defaults, in the board's order.
+    let start = fixture.soundboard(&alice.token).await;
+    assert_eq!(start["categories"], json!([]));
+    assert_eq!(start["guildId"], fixture.harness.guild_id.as_str());
     assert_eq!(
-        empty["limits"],
-        json!({"entries": SOUNDBOARD_MAX_ENTRIES, "categories": SOUNDBOARD_MAX_CATEGORIES})
+        start["limits"],
+        json!({"categories": SOUNDBOARD_MAX_CATEGORIES})
     );
+    assert_eq!(
+        item_ids(&start),
+        vec![sound.id.to_canonical(), clip.id.to_canonical()]
+    );
+    for (rank, entry) in start["entries"].as_array().unwrap().iter().enumerate() {
+        assert_eq!(entry["position"], rank);
+        assert_eq!(entry["categoryId"], Value::Null);
+        assert_eq!(entry["volume"], 100);
+        assert_eq!(entry["accelerator"], Value::Null);
+    }
 
     let (status, body) = fixture
         .call(
@@ -237,7 +284,7 @@ async fn a_member_builds_their_soundboard_and_reads_it_back() {
     assert_eq!(body["category"]["position"], 0);
     assert_eq!(body["category"]["randomAccelerator"], "Ctrl+Shift+R");
 
-    // A sound added with no settings plays at 100 %, unsorted, no shortcut.
+    // A sound written with no settings plays at 100 %, unsorted, no shortcut.
     let (status, body) = fixture
         .call(
             Method::PUT,
@@ -314,22 +361,28 @@ async fn a_member_builds_their_soundboard_and_reads_it_back() {
     let (status, _) = call_app(&fixture.app, Method::GET, path_and_query, None, &[], None).await;
     assert_eq!(status, StatusCode::OK, "the signed URL plays");
 
-    // Removing a sound: once, then nothing left to remove.
-    let (status, body) = fixture
+    // A sound never leaves the soundboard: there is no route to remove one.
+    let (status, _) = fixture
         .call(Method::DELETE, &entry_uri(sound.id), &alice.token, None)
         .await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+    // Writing it back with no category puts it in the default section.
+    let (status, body) = fixture
+        .call(
+            Method::PUT,
+            &entry_uri(clip.id),
+            &alice.token,
+            Some(json!({"volume": 175, "accelerator": "Ctrl+1"})),
+        )
+        .await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["entry"]["categoryId"], Value::Null);
     assert_eq!(
-        body,
-        json!({"itemId": sound.id.to_canonical(), "deleted": true})
+        fixture.soundboard(&alice.token).await["entries"][1]["categoryId"],
+        Value::Null
     );
-    let (status, body) = fixture
-        .call(Method::DELETE, &entry_uri(sound.id), &alice.token, None)
-        .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["deleted"], false);
 
-    // A deleted board item leaves the soundboard.
+    // A deleted board item leaves the soundboard, the other stays.
     let (status, body) = fixture
         .call(
             Method::DELETE,
@@ -339,7 +392,65 @@ async fn a_member_builds_their_soundboard_and_reads_it_back() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(fixture.soundboard(&alice.token).await["entries"], json!([]));
+    assert_eq!(
+        item_ids(&fixture.soundboard(&alice.token).await),
+        vec![sound.id.to_canonical()]
+    );
+}
+
+#[tokio::test]
+async fn a_media_joins_the_soundboard_once_it_has_a_sound() {
+    let fixture = Fixture::new().await;
+    let alice = fixture.join(GuildRole::Member, "Alice").await;
+    let old = fixture.item_aged("ancien.mp3", MediaKind::Audio, 10).await;
+    assert_eq!(
+        item_ids(&fixture.soundboard(&alice.token).await),
+        vec![old.id.to_canonical()]
+    );
+
+    // Added to the board later: there, with no action from the member, first
+    // (the newest) since the member set nothing.
+    let new = fixture.item_aged("nouveau.mp3", MediaKind::Audio, 5).await;
+    // Not offered: a picture, a live, and a video whose sound is not known yet
+    // or that has none.
+    fixture.item_aged("image.png", MediaKind::Image, 4).await;
+    fixture.item_aged("live", MediaKind::Live, 3).await;
+    let silent = fixture.item_aged("muet.mp4", MediaKind::Video, 2).await;
+    fixture
+        .harness
+        .db
+        .media_assets()
+        .set_has_audio(silent.media_asset_id, false)
+        .await
+        .unwrap();
+    let unknown = fixture.item_aged("inconnu.mp4", MediaKind::Video, 1).await;
+    sqlx::query("UPDATE media_assets SET has_audio = NULL WHERE id = ?")
+        .bind(unknown.media_asset_id.to_canonical())
+        .execute(fixture.harness.db.pool())
+        .await
+        .unwrap();
+    assert_eq!(
+        item_ids(&fixture.soundboard(&alice.token).await),
+        vec![new.id.to_canonical(), old.id.to_canonical()]
+    );
+
+    // The probe settles the video: it joins.
+    fixture
+        .harness
+        .db
+        .media_assets()
+        .set_has_audio(unknown.media_asset_id, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        item_ids(&fixture.soundboard(&alice.token).await),
+        vec![
+            unknown.id.to_canonical(),
+            new.id.to_canonical(),
+            old.id.to_canonical()
+        ]
+    );
+    assert_eq!(fixture.pushes(), 0, "nothing was written");
 }
 
 #[tokio::test]
@@ -511,9 +622,12 @@ async fn members_never_see_or_touch_each_others_soundboard() {
         .await;
     assert_eq!(status, StatusCode::OK);
 
+    // Bob has the same media, with none of Alice's settings.
     let bobs_board = fixture.soundboard(&bob.token).await;
     assert_eq!(bobs_board["categories"], json!([]));
-    assert_eq!(bobs_board["entries"], json!([]));
+    assert_eq!(item_ids(&bobs_board), vec![sound.id.to_canonical()]);
+    assert_eq!(bobs_board["entries"][0]["categoryId"], Value::Null);
+    assert_eq!(bobs_board["entries"][0]["accelerator"], Value::Null);
 
     // Bob cannot use, rename or delete Alice's category.
     let (status, body) = fixture
@@ -561,24 +675,21 @@ async fn members_never_see_or_touch_each_others_soundboard() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    // Bob removing his copy leaves Alice's.
-    let (status, _) = fixture
-        .call(Method::DELETE, &entry_uri(sound.id), &bob.token, None)
-        .await;
-    assert_eq!(status, StatusCode::OK);
 
     let alices_board = fixture.soundboard(&alice.token).await;
     assert_eq!(item_ids(&alices_board), vec![sound.id.to_canonical()]);
     assert_eq!(alices_board["entries"][0]["categoryId"], alices.as_str());
+    assert_eq!(alices_board["entries"][0]["accelerator"], "Ctrl+K");
+    assert_eq!(alices_board["entries"][0]["volume"], 100);
     assert_eq!(alices_board["categories"][0]["name"], "Memes");
 }
 
 #[tokio::test]
-async fn shortcut_conflicts_and_caps_are_refused() {
+async fn shortcut_conflicts_and_the_category_cap_are_refused() {
     let fixture = Fixture::new().await;
     let alice = fixture.join(GuildRole::Member, "Alice").await;
-    let first = fixture.item("un.mp3", MediaKind::Audio).await;
-    let second = fixture.item("deux.mp3", MediaKind::Audio).await;
+    let first = fixture.item_aged("un.mp3", MediaKind::Audio, 1).await;
+    let second = fixture.item_aged("deux.mp3", MediaKind::Audio, 2).await;
     let (status, _) = fixture
         .call(
             Method::PUT,
@@ -630,11 +741,12 @@ async fn shortcut_conflicts_and_caps_are_refused() {
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(body["error"], "accelerator_taken");
     assert_eq!(
-        item_ids(&fixture.soundboard(&alice.token).await),
-        vec![first.id.to_canonical()]
+        fixture.soundboard(&alice.token).await["entries"][1]["accelerator"],
+        Value::Null,
+        "the refused sound kept no shortcut"
     );
 
-    // Caps: the soundboard is filled directly, the route answers 409.
+    // Cap: the categories are created directly, the route answers 409.
     let soundboard = fixture.harness.db.soundboard();
     for index in 1..SOUNDBOARD_MAX_CATEGORIES {
         soundboard
@@ -643,6 +755,7 @@ async fn shortcut_conflicts_and_caps_are_refused() {
             .unwrap()
             .unwrap();
     }
+    let pushes = fixture.pushes();
     let (status, body) = fixture
         .call(
             Method::POST,
@@ -653,36 +766,6 @@ async fn shortcut_conflicts_and_caps_are_refused() {
         .await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(body["error"], "soundboard_categories_full");
-    for index in 1..SOUNDBOARD_MAX_ENTRIES {
-        let item = fixture
-            .item(&format!("plein-{index}.mp3"), MediaKind::Audio)
-            .await;
-        soundboard
-            .put_entry(
-                alice.member_id,
-                item.id,
-                EntrySettings {
-                    category_id: None,
-                    volume_percent: 100,
-                    accelerator: None,
-                },
-                fixed_now(),
-            )
-            .await
-            .unwrap()
-            .unwrap();
-    }
-    let pushes = fixture.pushes();
-    let (status, body) = fixture
-        .call(
-            Method::PUT,
-            &entry_uri(second.id),
-            &alice.token,
-            Some(json!({})),
-        )
-        .await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(body["error"], "soundboard_full");
     assert_eq!(fixture.pushes(), pushes, "a refused write pushes nothing");
 }
 
@@ -693,6 +776,14 @@ async fn unusable_items_and_payloads_are_refused_before_any_write() {
     let sound = fixture.item("son.mp3", MediaKind::Audio).await;
     let picture = fixture.item("image.png", MediaKind::Image).await;
     let live = fixture.item("live", MediaKind::Live).await;
+    let silent = fixture.item("muet.mp4", MediaKind::Video).await;
+    fixture
+        .harness
+        .db
+        .media_assets()
+        .set_has_audio(silent.media_asset_id, false)
+        .await
+        .unwrap();
     let other_guild = fixture.harness.second_guild("Ailleurs").await;
     let foreign = fixture
         .item_in(&other_guild, "ailleurs.mp3", MediaKind::Audio)
@@ -721,6 +812,11 @@ async fn unusable_items_and_payloads_are_refused_before_any_write() {
         ),
         (
             entry_uri(live.id),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "not_audible",
+        ),
+        (
+            entry_uri(silent.id),
             StatusCode::UNPROCESSABLE_ENTITY,
             "not_audible",
         ),
@@ -858,8 +954,7 @@ async fn guests_devices_without_member_and_hidden_boards_are_refused() {
         let entry = entry_uri(sound.id);
         let category = category_uri(&lc_domain::SoundboardCategoryId::new_v4().to_canonical());
         vec![
-            (Method::PUT, entry.clone(), token.clone(), Some(json!({}))),
-            (Method::DELETE, entry, token.clone(), None),
+            (Method::PUT, entry, token.clone(), Some(json!({}))),
             (
                 Method::POST,
                 "/overlay/soundboard/categories".to_owned(),
@@ -1000,7 +1095,6 @@ async fn every_change_is_pushed_to_the_members_devices_only() {
             Some(json!({"categories": [memes], "entries": [sound.id]})),
         ),
         (Method::DELETE, category_uri(&memes), None),
-        (Method::DELETE, entry_uri(sound.id), None),
     ];
     for (method, uri, payload) in writes {
         let (status, body) = fixture
@@ -1011,12 +1105,13 @@ async fn every_change_is_pushed_to_the_members_devices_only() {
     // GET and a delete that removes nothing push nothing.
     fixture.soundboard(&alice.token).await;
     let (status, _) = fixture
-        .call(Method::DELETE, &entry_uri(sound.id), &alice.token, None)
+        .call(Method::DELETE, &category_uri(&memes), &alice.token, None)
         .await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status, StatusCode::NOT_FOUND);
 
+    // The category creation and the four writes: one push each.
     let pushes = fixture.hub.targeted();
-    assert_eq!(pushes.len(), 6, "one push per change: {pushes:?}");
+    assert_eq!(pushes.len(), 5, "one push per change: {pushes:?}");
     for (guild_id, mut clients, message) in pushes {
         assert_eq!(guild_id, fixture.harness.guild_id);
         clients.sort();

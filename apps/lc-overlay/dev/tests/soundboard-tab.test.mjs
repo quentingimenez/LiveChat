@@ -12,9 +12,8 @@
 //    soundboard change does not repaint the header;
 //  - the router shows the soundboard on its tab, and a soundboard change
 //    repaints the view only while that tab is shown;
-//  - the board's card menu offers "Ajouter à ma soundboard" for an audio or
-//    a video the member does not have yet (not for an image, a sound already
-//    there, or a guest), and adds it under the name the board gives it.
+//  - the board's card menu has no soundboard entry: every board media with a
+//    sound is in the soundboard already.
 //
 // The modules run for real over helpers/fake-editor-dom.mjs.
 
@@ -47,7 +46,7 @@ function soundboardBody() {
         item: { title: 'Vine boom', kind: 'audio', assetId: 'a-s-boom', durationSec: 3, processing: false, favorite: false },
       },
     ],
-    limits: { entries: 500, categories: 50 },
+    limits: { categories: 50 },
   };
 }
 
@@ -292,37 +291,20 @@ test('without a guild, a soundboard push leaves the view alone', async () => {
 
 // --- Board card menu -------------------------------------------------------------
 
-test('the card menu adds an audio or a video to the soundboard, under its board name', async () => {
-  // Read the soundboard first: s-boom is already one of its sounds.
+test('the card menu has no soundboard entry: every board sound is in the soundboard already', async () => {
   setTab('soundboard');
   await settle();
   setTab('board');
   await settle();
-  assert.ok(openMenu('a-2').includes('Ajouter à ma soundboard'), 'an audio can be added');
-  assert.ok(!openMenu('i-1').includes('Ajouter à ma soundboard'), 'an image cannot');
-  assert.ok(!openMenu('s-boom').includes('Ajouter à ma soundboard'), 'a sound already there is not offered again');
+  for (const id of ['a-2', 'i-1', 's-boom', 'v-1']) {
+    const labels = openMenu(id);
+    assert.ok(!labels.some((label) => /soundboard/i.test(label)), `${id}: ${labels.join(' | ')}`);
+  }
+  assert.equal(calls.filter((call) => call.method !== 'GET').length, 0);
 
-  openMenu('v-1');
-  const add = menuButtons().find((entry) => entry.label === 'Ajouter à ma soundboard').node;
-  assert.equal(add.firstElementChild.tagName, 'SVG', 'the entry has its icon');
-  add.click();
-  await settle();
-  const put = calls.find((call) => call.method === 'PUT');
-  assert.deepEqual(put, {
-    method: 'PUT',
-    path: '/overlay/soundboard/entries/v-1',
-    body: { categoryId: null, volume: 100, accelerator: null },
-  });
-  // The untitled video keeps the name the board shows for it.
-  assert.ok(
-    dom.toasts().some((entry) => entry.message === '« tiktok.com » ajouté à ta soundboard.'),
-    JSON.stringify(dom.toasts()),
-  );
-});
-
-test('a guest’s card menu offers no soundboard', async () => {
   setGuild({ role: 'guest', guestMode: true });
   renderView();
   await settle();
-  assert.ok(!openMenu('a-2').includes('Ajouter à ma soundboard'));
+  assert.ok(!openMenu('a-2').some((label) => /soundboard/i.test(label)));
 });
+

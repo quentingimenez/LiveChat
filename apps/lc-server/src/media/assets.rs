@@ -69,6 +69,9 @@ pub struct ReadyAsset {
     /// Black borders the players hide, read on the stored file by the caller
     /// (`None`: the whole picture is shown, or it is not a video).
     pub crop: Option<VideoCrop>,
+    /// Le fichier a un son à jouer (`media_assets.has_audio`) : la soundboard
+    /// des membres ne propose que ces médias.
+    pub has_audio: bool,
     /// Chemin absolu du fichier normalisé.
     pub storage_path: String,
     /// Taille du fichier en octets.
@@ -109,6 +112,7 @@ impl ReadyAsset {
             height: normalized.height.map(i64::from),
             is_vertical: normalized.is_vertical,
             crop: None,
+            has_audio: normalized.has_audio,
             storage_path: normalized.storage_path.to_string_lossy().into_owned(),
             size_bytes: i64::try_from(normalized.size_bytes).unwrap_or(i64::MAX),
         }
@@ -322,7 +326,7 @@ pub async fn mark_ready(
             SET source_url = ?, source_title = COALESCE(?, source_title), kind = ?, mime = ?, \
                 duration_sec = ?, duration_cs = ?, width = ?, height = ?, is_vertical = ?, \
                 crop_top = ?, crop_right = ?, crop_bottom = ?, crop_left = ?, \
-                storage_path = ?, \
+                has_audio = ?, storage_path = ?, \
                 size_bytes = ?, status = 'READY', error = NULL, last_accessed_at = ?, \
                 expires_at = MAX(expires_at, ?) \
           WHERE id = ?",
@@ -340,6 +344,7 @@ pub async fn mark_ready(
     .bind(crop_right)
     .bind(crop_bottom)
     .bind(crop_left)
+    .bind(i64::from(ready.has_audio))
     .bind(ready.storage_path.as_str())
     .bind(ready.size_bytes)
     .bind(datetime_to_ms(now))
@@ -863,6 +868,7 @@ mod tests {
                 is_vertical: false,
                 storage_path: file,
                 size_bytes: 1_234,
+                has_audio: true,
                 cover: None,
             },
         }
@@ -965,6 +971,43 @@ mod tests {
 
         assert_eq!(asset.duration_cs, Some(601));
         assert_eq!(asset.duration_sec, Some(7));
+    }
+
+    /// A media is born with its sound unknown and becomes `READY` with the
+    /// pipeline's verdict, silent or not: the soundboard offers only the media
+    /// that have a sound.
+    #[tokio::test]
+    async fn a_ready_media_records_whether_it_has_a_sound() {
+        let (_dir, db) = database().await;
+        let source = source("https://example.com/clip.mp4");
+        let now = test_now();
+        let processing = begin_processing(&db, &source, now, cache_ttl(&config()))
+            .await
+            .expect("ligne PROCESSING");
+        assert_eq!(
+            db.media_assets().has_audio(processing.id).await.unwrap(),
+            None
+        );
+
+        let mut input = ingested("https://example.com/clip.mp4", PathBuf::from("/tmp/v.mp4"));
+        input.normalized.has_audio = false;
+        assert!(!ReadyAsset::from_ingested(&input).has_audio);
+        input.normalized.has_audio = true;
+        let mut ready = ReadyAsset::from_ingested(&input);
+        assert!(
+            ready.has_audio,
+            "the verdict of the pipeline is carried over"
+        );
+        for has_audio in [false, true, false] {
+            ready.has_audio = has_audio;
+            mark_ready(&db, processing.id, &ready, now, cache_ttl(&config()))
+                .await
+                .expect("ligne READY");
+            assert_eq!(
+                db.media_assets().has_audio(processing.id).await.unwrap(),
+                Some(has_audio)
+            );
+        }
     }
 
     /// The crop read on the stored file replaces the one read on the first
@@ -1411,6 +1454,7 @@ mod tests {
             height: None,
             is_vertical: false,
             crop: None,
+            has_audio: true,
             storage_path: path.to_string_lossy().into_owned(),
             size_bytes: 5,
         };
@@ -1466,6 +1510,7 @@ mod tests {
             height: None,
             is_vertical: false,
             crop: None,
+            has_audio: true,
             storage_path: path.to_string_lossy().into_owned(),
             size_bytes: 5,
         };
@@ -1550,6 +1595,7 @@ mod tests {
             height: None,
             is_vertical: false,
             crop: None,
+            has_audio: true,
             storage_path: path.to_string_lossy().into_owned(),
             size_bytes: 5,
         };

@@ -786,7 +786,7 @@
   gap: var(--space-1);
 }
 
-.btn.sb-remove {
+.btn.sb-reset {
   align-self: flex-start;
 }
 
@@ -797,61 +797,10 @@
 }
 
 /* --- dialogs ------------------------------------------------------------ */
-.sb-pick-tools {
-  display: flex;
-  gap: var(--space-2);
-  margin: var(--space-3) 0;
-}
-
-.sb-pick-tools .field[type='search'] {
-  flex: 1;
-}
-
-.sb-pick-list,
 .sb-lost-list {
   margin: 0;
   padding: 0;
   list-style: none;
-}
-
-.sb-pick {
-  display: flex;
-  align-items: center;
-  gap: var(--space-3);
-  min-height: 44px;
-  padding: 4px 0;
-  border-bottom: 1px solid var(--line);
-}
-
-.sb-pick-glyph {
-  display: grid;
-  flex: none;
-  place-items: center;
-  width: 30px;
-  height: 30px;
-  border-radius: var(--radius-s);
-  background: var(--slate-700);
-  color: var(--text-soft);
-}
-
-.sb-pick-glyph svg {
-  width: 16px;
-  height: 16px;
-}
-
-.sb-pick-title {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  color: var(--text);
-  white-space: nowrap;
-  text-overflow: ellipsis;
-}
-
-.sb-pick-empty {
-  padding: var(--space-5) 0;
-  color: var(--text-faint);
-  text-align: center;
 }
 
 .sb-lost-list li {

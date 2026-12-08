@@ -146,15 +146,6 @@ async function walkStates(visit) {
   await visit('lost shortcuts dialog');
   dialogRoot().querySelector('.actions').querySelector('button').click();
 
-  viewRoot.querySelector('.sb-add').click();
-  await settle();
-  await visit('add dialog');
-  const search = dialogRoot().querySelector('.sb-pick-tools').querySelector('input');
-  search.value = 'zzz';
-  search.dispatch('input');
-  await visit('add dialog without result');
-  dialogRoot().replaceChildren();
-
   viewRoot.querySelector('.sb-new-category').click();
   await settle();
   await visit('new category');
@@ -198,7 +189,7 @@ async function walkStates(visit) {
   await visit('refresh failed');
 
   shell.routes.clear();
-  shell.body = () => ({ guildId: '111', categories: [], entries: [], limits: { entries: 500, categories: 50 } });
+  shell.body = () => ({ guildId: '111', categories: [], entries: [], limits: { categories: 50 } });
   await open();
   await visit('empty soundboard');
 
@@ -376,21 +367,18 @@ test('a member refused by the server is told why, a guest is told who may use it
 // --- Empty and filtered -------------------------------------------------------------
 
 test('an empty soundboard invites the member to add sounds', async () => {
-  shell.body = () => ({ guildId: '111', categories: [], entries: [], limits: { entries: 500, categories: 50 } });
+  shell.body = () => ({ guildId: '111', categories: [], entries: [], limits: { categories: 50 } });
   await open();
   const empty = viewRoot.querySelector('.sb-empty');
   assert.equal(empty.querySelector('h2').textContent, 'Ta soundboard est vide');
-  assert.match(empty.querySelector('p').textContent, /micro/);
-  const add = empty.querySelector('button');
-  assert.equal(add.textContent, 'Ajouter des sons');
-  add.click();
-  await settle();
-  assert.ok(dialogRoot().querySelector('.sb-pick-list'), 'the add dialog opens');
-  dialogRoot().replaceChildren();
+  assert.match(empty.querySelector('p').textContent, /aucun média de la guilde/);
+  assert.match(empty.querySelector('p').textContent, /apparaît ici/);
+  // Nothing to add: the soundboard fills itself from the board.
+  assert.equal(empty.querySelector('button'), null);
 
   await open({ guestMode: true });
   assert.ok(viewRoot.querySelector('.sb-empty'));
-  assert.equal(viewRoot.querySelector('.sb-empty').querySelector('button'), null, 'a read-only session cannot add');
+  assert.equal(viewRoot.querySelector('.sb-empty').querySelector('button'), null);
 });
 
 test('a search without result offers to show everything again', async () => {
@@ -507,11 +495,22 @@ test('an engine refusal of a transport button is a toast', async () => {
 
 // --- Status line -----------------------------------------------------------------------
 
+test('the sound count is singular for one sound and has no cap', async () => {
+  shell.body = () => {
+    const body = soundboardBody();
+    return { ...body, entries: body.entries.slice(0, 1) };
+  };
+  await open();
+  const count = viewRoot.querySelector('.sb-count');
+  assert.equal(count.textContent, '1 son');
+  assert.ok(!count.textContent.includes('/'), 'no cap shown');
+});
+
 test('the status line counts sounds, downloads, failures and lost shortcuts', async () => {
   await open();
   const count = viewRoot.querySelector('.sb-count');
-  assert.equal(count.textContent, '4 / 500 sons');
-  assert.equal(count.getAttribute('title'), 'Sons dans ta soundboard / maximum');
+  assert.equal(count.textContent, '4 sons');
+  assert.equal(count.getAttribute('title'), 'Médias du board qui ont un son');
   const cache = viewRoot.querySelector('.sb-cache');
   assert.equal(cache.getAttribute('role'), 'status');
   assert.equal(cache.textContent, '');
@@ -649,14 +648,6 @@ test('the tab reads the engine state again when another guild opens it', async (
   assert.equal(reads(), before + 1);
 });
 
-test('a sound added from the board says so, under its name', async () => {
-  await open();
-  await view.addToSoundboard({ id: 'a-2', title: 'Sad violin', media: { kind: 'audio' } });
-  assert.ok(toastMessages().includes('« Sad violin » ajouté à ta soundboard.'));
-  await view.addToSoundboard({ id: 'v-1', title: '', media: { kind: 'video' } });
-  assert.ok(toastMessages().includes('« Ce média » ajouté à ta soundboard.'));
-});
-
 // --- Structure of every state -----------------------------------------------------
 
 // The nodes this view draws: the tab and its dialogs (the menus are drawn by
@@ -719,7 +710,7 @@ test('every box and every drawn mark is styled', async () => {
   assert.deepEqual([...bare], []);
 });
 
-test('every menu entry has its icon, and the destructive one stands apart', async () => {
+test('every menu entry has its icon, and the destructive one of a category stands apart', async () => {
   shell.body = richBody;
   await open();
   const check = (label) => {
@@ -730,8 +721,14 @@ test('every menu entry has its icon, and the destructive one stands apart', asyn
       assert.equal(item.firstElementChild.tagName, 'SVG', `${label}: « ${item.textContent} » has an icon`);
     }
     const danger = items.filter((node) => classesOf(node).includes('is-danger'));
-    assert.equal(danger.length, 1, `${label}: one destructive entry`);
-    assert.equal(children[children.indexOf(danger[0]) - 1].getAttribute('role'), 'separator', `${label}: a separator before it`);
+    if (label === 'sound menu') {
+      // A sound is never removed: its last entry only puts it back in the default section.
+      assert.equal(danger.length, 0, `${label}: nothing destructive`);
+      assert.equal(items.at(-1).textContent, 'Remettre dans « Sans catégorie »');
+    } else {
+      assert.equal(danger.length, 1, `${label}: one destructive entry`);
+      assert.equal(children[children.indexOf(danger[0]) - 1].getAttribute('role'), 'separator', `${label}: a separator before it`);
+    }
     closeContextMenu();
   };
   pad('s-bruh').dispatch('contextmenu', { clientX: 10, clientY: 10 });
@@ -743,7 +740,7 @@ test('every menu entry has its icon, and the destructive one stands apart', asyn
   }
 });
 
-test('the fields of the toolbar and of the add dialog say what they look for', async () => {
+test('the fields of the toolbar say what they look for', async () => {
   await open();
   const search = viewRoot.querySelector('.sb-search');
   assert.equal(search.placeholder, 'Rechercher');
@@ -762,22 +759,6 @@ test('the fields of the toolbar and of the add dialog say what they look for', a
   sort.dispatch('change');
   assert.deepEqual(pads().map((node) => node.dataset.itemId), ['s-bruh', 's-boom', 's-door', 's-loose'], 'sorted by title in each section');
 
-  viewRoot.querySelector('.sb-add').click();
-  await settle();
-  const tools = dialogRoot().querySelector('.sb-pick-tools');
-  const pick = tools.querySelector('input');
-  assert.equal(pick.placeholder, 'Rechercher un média');
-  assert.equal(pick.getAttribute('aria-label'), 'Rechercher un média du board');
-  assert.deepEqual(
-    tools.querySelector('select').querySelectorAll('option').map((node) => [node.value, node.textContent]),
-    [
-      ['', 'Sans catégorie'],
-      ['c-m', 'Mèmes'],
-      ['c-b', 'Bruitages'],
-    ],
-    'the unsorted choice sends no category',
-  );
-  dialogRoot().replaceChildren();
 });
 
 test('the active favorites filter survives a repaint', async () => {

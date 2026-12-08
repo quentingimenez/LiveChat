@@ -621,3 +621,81 @@ async fn a_crop_column_beyond_a_whole_side_is_refused() {
         assert!(DbError::from(error).is_check_violation(), "{column}");
     }
 }
+
+/// Whether a media has a sound is unknown (`None`) until the pipeline or the
+/// startup probe says; `set_has_audio` writes it and a purged media is ignored.
+#[tokio::test]
+async fn la_presence_d_audio_est_inconnue_puis_enregistree() {
+    let (db, _dir) = common::temp_db().await;
+    let repo = db.media_assets();
+    let video = common::sample_asset("hash-audio-inconnu", common::now());
+    repo.insert(&video).await.unwrap();
+
+    assert_eq!(repo.has_audio(video.id).await.unwrap(), None);
+    assert!(repo.set_has_audio(video.id, true).await.unwrap());
+    assert_eq!(repo.has_audio(video.id).await.unwrap(), Some(true));
+    assert!(repo.set_has_audio(video.id, false).await.unwrap());
+    assert_eq!(repo.has_audio(video.id).await.unwrap(), Some(false));
+
+    let gone = MediaAssetId::new_v4();
+    assert!(!repo.set_has_audio(gone, true).await.unwrap());
+    assert_eq!(repo.has_audio(gone).await.unwrap(), None);
+}
+
+/// Le rattrapage de l'audio ne voit que les vidéos READY sans verdict, dans
+/// l'ordre des identifiants, page par page, et chaque verdict les en retire.
+#[tokio::test]
+async fn le_rattrapage_de_l_audio_ne_voit_que_les_videos_sans_verdict() {
+    let (db, _dir) = common::temp_db().await;
+    let repo = db.media_assets();
+    let now = common::now();
+
+    let mut videos = Vec::new();
+    for index in 0..3 {
+        let video = common::sample_asset(&format!("hash-video-{index}"), now);
+        repo.insert(&video).await.unwrap();
+        videos.push(video.id);
+    }
+    videos.sort();
+    // Not a candidate: already settled, a sound, a picture, not ready.
+    let mut settled = common::sample_asset("hash-video-tranchee", now);
+    settled.kind = MediaKind::Video;
+    repo.insert(&settled).await.unwrap();
+    repo.set_has_audio(settled.id, false).await.unwrap();
+    let mut audio = common::sample_asset("hash-son", now);
+    audio.kind = MediaKind::Audio;
+    repo.insert(&audio).await.unwrap();
+    let mut image = common::sample_asset("hash-image", now);
+    image.kind = MediaKind::Image;
+    repo.insert(&image).await.unwrap();
+    let mut processing = common::sample_asset("hash-en-cours", now);
+    processing.status = MediaStatus::Processing;
+    repo.insert(&processing).await.unwrap();
+
+    let ids = |assets: Vec<lc_domain::MediaAsset>| -> Vec<MediaAssetId> {
+        assets.into_iter().map(|asset| asset.id).collect()
+    };
+    // `audio` and `image` are inserted with no verdict, but the migration
+    // only settles rows that exist when it runs: the repository lists the
+    // videos only.
+    assert_eq!(repo.count_unknown_audio().await.unwrap(), 3);
+    let first = ids(repo.list_unknown_audio_after(None, 2).await.unwrap());
+    assert_eq!(first, videos[..2], "dans l'ordre des identifiants");
+    let second = ids(repo
+        .list_unknown_audio_after(Some(first[1]), 2)
+        .await
+        .unwrap());
+    assert_eq!(second, videos[2..]);
+    assert!(repo
+        .list_unknown_audio_after(Some(videos[2]), 2)
+        .await
+        .unwrap()
+        .is_empty());
+
+    repo.set_has_audio(videos[0], true).await.unwrap();
+    assert_eq!(repo.count_unknown_audio().await.unwrap(), 2);
+    assert_eq!(
+        ids(repo.list_unknown_audio_after(None, 5).await.unwrap()),
+        videos[1..]
+    );
+}

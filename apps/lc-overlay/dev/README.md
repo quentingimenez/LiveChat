@@ -152,7 +152,7 @@ Options de l'URL :
 | `?multitrack` | Ouvre l'éditeur sur trois pistes WAV synthétisées d'un même enregistrement (« Micro », « Discord », « Jeu ») avec `openMontageFromFiles` : pistes nommées à 0 s, envois, aperçu mixé, volume et solo par piste, formes d'onde. `__mock.openMultitrack()` fait la même chose depuis la console. |
 | `?autoupdate=off` | Désactive l'installation automatique (`autoUpdate: false`) : avec `?update=downloading` ou `?update=ready`, la board affiche le bandeau de mise à jour. Dans le navigateur, l'installation échoue (pas d'installeur) et l'erreur reste dans le bandeau. |
 | `?readonly` | Session en lecture seule (invitation) d'un membre : l'onglet Soundboard se lit et joue ses sons, ses écritures répondent `403 read_only_session`. Avec `?role=guest`, l'onglet explique qu'il est réservé aux membres (`403 member_required`). |
-| `?soundboard=empty` | La soundboard de « Les Sardines » commence vide (état d'accueil de l'onglet). |
+| `?soundboard=empty` | Aucun média du board de « Les Sardines » n'a de son : la soundboard est vide (état d'accueil de l'onglet). |
 
 Depuis la console :
 
@@ -201,9 +201,12 @@ Soundboard (onglet Soundboard) :
 
 - `/overlay/soundboard/*` suit le §7.7 de `docs/rust/server-overlay.md` : lecture,
   `PUT entries/{itemId}` (tous les réglages, absent = défaut), catégories,
-  `PUT order`, en mémoire par guilde. Les refus du serveur sont simulés :
+  `PUT order`, en mémoire par guilde. La soundboard est implicite : tout média
+  sonore du board y est (une image, une vidéo muette — « Sans titre » — et les
+  lives en sont exclus), les nouveaux arrivent à la suite, sans catégorie ; il
+  n'y a ni ajout ni retrait. Les refus du serveur sont simulés :
   `member_required` pour un invité, `read_only_session` avec `?readonly`,
-  `not_audible` pour une image ou un live, `accelerator_taken`,
+  `not_audible` pour une image, une vidéo muette ou un live, `accelerator_taken`,
   `category_name_taken`, `order_mismatch`. Chaque écriture émet ensuite
   `overlay://soundboard-changed`, `overlay://shortcut-conflicts` et
   `overlay://soundboard-cache`, comme le shell après sa synchro.
@@ -212,8 +215,7 @@ Soundboard (onglet Soundboard) :
   `soundboard_next`, `soundboard_previous`, `soundboard_random` (comme le
   shell : `unknown_item` sans son où piocher, `not_cached` quand aucun n'est
   prêt sur l'appareil) ; la lecture émet `overlay://soundboard-playback` dix fois par seconde. « Sad violin » est
-  en téléchargement, « Ah shit, here we go again » en échec ; un son ajouté
-  passe de `pending` à `ready` en 2,5 s.
+  en téléchargement, « Ah shit, here we go again » en échec.
 - Raccourcis : `soundboard_check_accelerator` compare aux raccourcis de
   l'appareil, aux raccourcis de média du board et à la soundboard ;
   `shortcut_conflicts_get` signale le raccourci de « Fanfare… », pris par le

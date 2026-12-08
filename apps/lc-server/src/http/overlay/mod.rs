@@ -434,7 +434,7 @@ pub fn router() -> Router<AppState> {
         .route("/overlay/soundboard", get(soundboard::get_soundboard))
         .route(
             "/overlay/soundboard/entries/{item_id}",
-            axum::routing::put(soundboard::put_entry).delete(soundboard::delete_entry),
+            axum::routing::put(soundboard::put_entry),
         )
         .route(
             "/overlay/soundboard/categories",

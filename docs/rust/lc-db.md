@@ -125,7 +125,7 @@ Accesseurs de repositories (chacun `Clone`) :
 | `overlay_clients()` | `OverlayClientsRepository` | `create`, `get`, `get_by_token_hash`, `list_by_guild`, `touch_last_seen`, `revoke`, `update_mode` |
 | `ingest_clients()` | `IngestClientsRepository` | `create`, `get`, `get_by_token_hash`, `list`, `list_by_guild`, `touch_last_seen`, `revoke` |
 | `pairing_codes()` | `PairingCodesRepository` | `create`, `get`, `consume`, `revoke`, `delete_expired`, `list`, `list_by_guild` |
-| `soundboard()` | `SoundboardRepository` | `categories`, `entries` (sons + résumé de l'item du board), `put_entry`, `delete_entry`, `create_category`, `update_category`, `delete_category`, `reorder` |
+| `soundboard()` | `SoundboardRepository` | `categories`, `entries` (tous les sons du board + résumé de l'item), `put_entry`, `create_category`, `update_category`, `delete_category`, `reorder` |
 
 Conventions de signatures :
 
@@ -232,22 +232,38 @@ legacy. `upsert` remplace la ligne complète ; `set_busy_until` et
 `update_settings` ne touchent qu'à leurs colonnes et **créent** la ligne si
 besoin.
 
-### Soundboard personnelle (migration 0031)
+### Soundboard personnelle (migrations 0031 et 0032)
 
 Chaque membre a une soundboard (une par guilde, puisqu'un membre appartient à
 une guilde) : `soundboard_categories` et `soundboard_entries`, deux tables
-`STRICT`. Un son part avec son membre et avec son item du board (`ON DELETE
-CASCADE`) ; une catégorie supprimée laisse ses sons sans catégorie (`ON DELETE
-SET NULL`). Le volume est un pourcentage `0..=200` (100 par défaut).
+`STRICT`. Elle contient **tous les médias du board de la guilde qui ont un
+son** (`media_assets.has_audio = 1`, migration 0032 : 1 un son, 0 aucun, `NULL`
+inconnu — média pas prêt, live, vidéo antérieure pas encore sondée), que le
+membre y ait touché ou non. Une ligne `soundboard_entries` n'enregistre que ce
+que le membre a réglé sur un son (catégorie, volume, raccourci) et sa place ;
+un son sans ligne a les valeurs par défaut et vient après ceux qui en ont une,
+dans l'ordre du board (`created_at` décroissant). Un son part avec son membre
+et avec son item du board (`ON DELETE CASCADE`) ; une catégorie supprimée
+laisse ses sons sans catégorie (`ON DELETE SET NULL`). Le volume est un
+pourcentage `0..=200` (100 par défaut). `entries` numérote `position` d'après le
+rang dans la liste. Rien ne retire un son de la soundboard : il n'y a plus de
+`delete_entry`, ni de plafond de sons.
 
 Les écritures ouvrent `BEGIN IMMEDIATE` : les contrôles dont elles dépendent
-(item sur le board de la guilde du membre et audio ou vidéo, catégorie du
-membre, raccourci libre dans les deux tables, plafonds de 500 sons et 50
-catégories) sont lus sous le verrou d'écriture, donc deux écritures
-concurrentes du même membre ne peuvent pas les passer toutes les deux. Un
-refus n'est pas une erreur : il revient comme `Ok(Err(SoundboardRefusal))`
-(`ItemNotFound`, `NotAudible`, `CategoryNotFound`, `CategoryNameTaken`,
-`AcceleratorTaken`, `EntriesFull`, `CategoriesFull`, `OrderMismatch`).
+(item sur le board de la guilde du membre et ayant un son, catégorie du membre,
+raccourci libre dans les deux tables, plafond de 50 catégories) sont lus sous le
+verrou d'écriture, donc deux écritures concurrentes du même membre ne peuvent
+pas les passer toutes les deux. `put_entry` d'un son sans ligne crée aussi, aux
+valeurs par défaut, la ligne des sons sans ligne qui le précèdent dans la liste,
+pour qu'il garde sa place ; `reorder` exige exactement les catégories du membre
+et les sons que `entries` liste, et donne une ligne à chacun. Un refus n'est pas
+une erreur : il revient comme `Ok(Err(SoundboardRefusal))` (`ItemNotFound`,
+`NotAudible`, `CategoryNotFound`, `CategoryNameTaken`, `AcceleratorTaken`,
+`CategoriesFull`, `OrderMismatch`).
+
+`media_assets().has_audio` / `set_has_audio` lisent et écrivent le verdict ;
+`list_unknown_audio_after` et `count_unknown_audio` servent la passe de
+rattrapage du serveur (vidéos `READY` sans verdict, curseur par identifiant).
 
 Un raccourci (texte d'accélérateur de l'overlay) est comparé sans la casse
 ASCII (`COLLATE NOCASE`) et unique par membre sur les sons **et** les
@@ -335,15 +351,19 @@ tous les chemins). Les plans des deux sélections, des deux suppressions et de
 - `pairing_codes.rs` — normalisation MAJUSCULES, `consume` unique, consommation
   concurrente (un seul gagnant), expiration, codes permanents, révocation,
   purge ;
-- `soundboard.rs` — soundboard propre à chaque membre (listes, écritures et
-  ordre ne se croisent jamais), seuls les items audio/vidéo du board de la
-  guilde du membre, raccourci unique par membre sur sons et catégories sans
-  la casse ASCII, plafonds épinglés à leur limite exacte (500 sons, 50
-  catégories), cascades (item du board, membre) et `SET NULL` (catégorie),
-  ordre refusé s'il ne nomme pas exactement les sons et catégories du membre,
-  résumé de l'item (titre, média, prêt, image prête, favori du membre) ;
-  `migration.rs` couvre la montée 0030 → 0031 (tables `STRICT`, index
-  partiels, `CHECK`, cascades) ;
+- `soundboard.rs` — soundboard propre à chaque membre : tous les médias du board
+  de sa guilde qui ont un son sont là d'office (image, vidéo muette ou pas
+  encore sondée, live et autre guilde absents), aux valeurs par défaut et dans
+  l'ordre du board ; régler un son ou l'ordre garde ce que le membre voit à sa
+  place ; réglages et ordre ne se croisent jamais entre membres ; raccourci
+  unique par membre sur sons et catégories sans la casse ASCII, plafond de 50
+  catégories épinglé à sa limite exacte, cascades (item du board, membre) et
+  `SET NULL` (catégorie), ordre refusé s'il ne nomme pas exactement les sons de
+  la liste et les catégories du membre, résumé de l'item (titre, média, prêt,
+  image prête, favori du membre) ; `migration.rs` couvre la montée 0030 → 0031
+  (tables `STRICT`, index partiels, `CHECK`, cascades) et 0031 → 0032 (verdict
+  d'audio des audios et des images, vidéos laissées au rattrapage) ;
+  `media_assets.rs` couvre `has_audio` et les pages du rattrapage ;
 - `read_only.rs` — `Db::connect("file:…?mode=ro")` : lecture OK, config
   effective `create_if_missing`/`create_parent_dirs`/`run_migrations = false`,
   `journal_mode` inchangé (pas de bascule WAL), écriture refusée (`readonly`),

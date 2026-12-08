@@ -1,11 +1,19 @@
 //! Repository of the members' soundboards (`soundboard_categories`,
 //! `soundboard_entries`, migration 0031).
 //!
+//! A member's soundboard holds every media of their guild's board that has a
+//! sound (`media_assets.has_audio`, migration 0032), whether or not they ever
+//! touched it. A `soundboard_entries` row only records what the member set on
+//! a sound (category, volume, shortcut) and where they put it; a sound with no
+//! row has the defaults (no category, 100 %, no shortcut) and comes after the
+//! ones with a row, in the board's order (newest first). Nothing leaves the
+//! soundboard but the board item itself.
+//!
 //! Every write runs in a `BEGIN IMMEDIATE` transaction: the checks a write
 //! depends on (the item is on the member's board and has sound, the category
-//! is the member's, a shortcut is free in both tables, the caps) are read
-//! under the SQLite write lock, so two concurrent writes of the same member
-//! cannot both pass them.
+//! is the member's, a shortcut is free in both tables, the category cap) are
+//! read under the SQLite write lock, so two concurrent writes of the same
+//! member cannot both pass them.
 //!
 //! A write the member's soundboard cannot take is not an error: it comes back
 //! as a [`SoundboardRefusal`] inside `Ok`, for the caller to answer.
@@ -13,7 +21,7 @@
 use lc_domain::enums::{MediaKind, MediaStatus};
 use lc_domain::ids::{GuildMemberId, MediaAssetId, MediaBoardItemId, SoundboardCategoryId};
 use lc_domain::soundboard::{
-    SoundboardCategory, SoundboardEntry, SOUNDBOARD_MAX_CATEGORIES, SOUNDBOARD_MAX_ENTRIES,
+    SoundboardCategory, SoundboardEntry, SOUNDBOARD_MAX_CATEGORIES, SOUNDBOARD_VOLUME_DEFAULT,
 };
 use sqlx::{SqliteConnection, SqlitePool};
 use time::UtcDateTime;
@@ -32,7 +40,8 @@ const CATEGORY_COLUMNS: &str = "id, member_id, name, position, random_accelerato
 pub enum SoundboardRefusal {
     /// The item is not on the board of the member's guild.
     ItemNotFound,
-    /// The item's media has no sound to play (picture, live).
+    /// The item's media has no sound to play (picture, silent video, live, or
+    /// not known yet).
     NotAudible,
     /// The category does not exist in the member's soundboard.
     CategoryNotFound,
@@ -40,12 +49,11 @@ pub enum SoundboardRefusal {
     CategoryNameTaken,
     /// Another sound or category of the member already uses this shortcut.
     AcceleratorTaken,
-    /// The soundboard already holds [`lc_domain::soundboard::SOUNDBOARD_MAX_ENTRIES`] sounds.
-    EntriesFull,
     /// The soundboard already holds
     /// [`lc_domain::soundboard::SOUNDBOARD_MAX_CATEGORIES`] categories.
     CategoriesFull,
-    /// The order given is not exactly the member's categories and sounds.
+    /// The order given is not exactly the member's categories and the sounds
+    /// of the board.
     OrderMismatch,
 }
 
@@ -236,37 +244,51 @@ impl SoundboardRepository {
     }
 
     /// The member's sounds, in their order, with their board item.
+    ///
+    /// Every board media of the member's guild that has a sound is listed: the
+    /// ones the member placed or set first, by `position`, then the others in
+    /// the board's order. `entry.position` is the rank in this list.
     pub async fn entries(&self, member_id: GuildMemberId) -> DbResult<Vec<SoundboardEntryView>> {
-        let rows: Vec<EntryViewRow> = sqlx::query_as(
-            "SELECT e.member_id, e.item_id, e.category_id, e.position, e.volume, \
-                    e.accelerator, e.created_at, \
+        let rows: Vec<EntryViewRow> = sqlx::query_as(&format!(
+            "SELECT m.id AS member_id, b.id AS item_id, e.category_id, \
+                    COALESCE(e.position, 0) AS position, \
+                    COALESCE(e.volume, {SOUNDBOARD_VOLUME_DEFAULT}) AS volume, \
+                    e.accelerator, COALESCE(e.created_at, b.created_at) AS created_at, \
                     b.title, a.id AS asset_id, a.kind, a.duration_sec, a.status, \
                     art.id AS art_id, art.width AS art_width, art.height AS art_height, \
                     EXISTS (SELECT 1 FROM media_board_favorites f \
-                             WHERE f.member_id = e.member_id AND f.item_id = e.item_id) \
-                        AS favorite \
-               FROM soundboard_entries e \
-               JOIN media_board_items b ON b.id = e.item_id \
-               JOIN media_assets a ON a.id = b.media_asset_id \
+                             WHERE f.member_id = m.id AND f.item_id = b.id) AS favorite \
+               FROM guild_members m \
+               JOIN media_board_items b ON b.guild_id = m.guild_id \
+               JOIN media_assets a ON a.id = b.media_asset_id AND a.has_audio = 1 \
+               LEFT JOIN soundboard_entries e ON e.member_id = m.id AND e.item_id = b.id \
                LEFT JOIN media_assets art \
                       ON art.id = b.artwork_asset_id AND art.status = ?2 \
-              WHERE e.member_id = ?1 \
-              ORDER BY e.position, e.created_at, e.item_id",
-        )
+              WHERE m.id = ?1 \
+              ORDER BY e.item_id IS NULL, e.position, e.created_at, b.created_at DESC, b.id"
+        ))
         .bind(member_id.to_canonical())
         .bind(MediaStatus::Ready.as_db_str())
         .fetch_all(&self.pool)
         .await?;
-        rows.into_iter().map(EntryViewRow::into_view).collect()
+        rows.into_iter()
+            .zip(0_i64..)
+            .map(|(row, rank)| {
+                let mut view = row.into_view()?;
+                view.entry.position = rank;
+                Ok(view)
+            })
+            .collect()
     }
 
-    /// Adds a board item to the member's soundboard, or rewrites its settings.
+    /// Writes the settings of a sound of the member's soundboard.
     ///
-    /// A new sound goes after the last one; an existing one keeps its place.
-    /// Refusals, in this order: [`SoundboardRefusal::ItemNotFound`],
+    /// A sound the member never set gets its row here. To keep it where it
+    /// was, the unset sounds before it in the board's order get theirs too,
+    /// with the defaults, after the member's last one; an edited sound keeps
+    /// its place. Refusals, in this order: [`SoundboardRefusal::ItemNotFound`],
     /// [`SoundboardRefusal::NotAudible`], [`SoundboardRefusal::CategoryNotFound`],
-    /// [`SoundboardRefusal::AcceleratorTaken`], [`SoundboardRefusal::EntriesFull`]
-    /// (a new sound only).
+    /// [`SoundboardRefusal::AcceleratorTaken`].
     pub async fn put_entry(
         &self,
         member_id: GuildMemberId,
@@ -277,8 +299,8 @@ impl SoundboardRepository {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let member = member_id.to_canonical();
         let item = item_id.to_canonical();
-        let kind: Option<String> = sqlx::query_scalar(
-            "SELECT a.kind FROM media_board_items b \
+        let has_audio: Option<Option<i64>> = sqlx::query_scalar(
+            "SELECT a.has_audio FROM media_board_items b \
                JOIN media_assets a ON a.id = b.media_asset_id \
                JOIN guild_members m ON m.guild_id = b.guild_id \
               WHERE b.id = ? AND m.id = ?",
@@ -287,11 +309,10 @@ impl SoundboardRepository {
         .bind(&member)
         .fetch_optional(&mut *tx)
         .await?;
-        let Some(kind) = kind else {
+        let Some(has_audio) = has_audio else {
             return Ok(Err(SoundboardRefusal::ItemNotFound));
         };
-        let kind = decode("media_assets", "kind", &kind, MediaKind::from_db_str)?;
-        if !matches!(kind, MediaKind::Audio | MediaKind::Video) {
+        if has_audio != Some(1) {
             return Ok(Err(SoundboardRefusal::NotAudible));
         }
         if let Some(category_id) = settings.category_id {
@@ -318,30 +339,29 @@ impl SoundboardRepository {
         .await?
         .rows_affected();
         if updated == 0 {
-            let count: i64 =
-                sqlx::query_scalar("SELECT COUNT(*) FROM soundboard_entries WHERE member_id = ?")
-                    .bind(&member)
-                    .fetch_one(&mut *tx)
-                    .await?;
-            if usize::try_from(count).unwrap_or(usize::MAX) >= SOUNDBOARD_MAX_ENTRIES {
-                return Ok(Err(SoundboardRefusal::EntriesFull));
+            // The sounds the member never set, in the board's order, up to this one.
+            let unset = unset_items(&mut tx, member_id).await?;
+            let upto = unset
+                .iter()
+                .position(|candidate| *candidate == item)
+                .map_or(unset.len(), |index| index + 1);
+            for candidate in &unset[..upto] {
+                let own = *candidate == item;
+                insert_entry(
+                    &mut tx,
+                    &member,
+                    candidate,
+                    own.then_some(&category).and_then(Option::as_deref),
+                    if own {
+                        i64::from(settings.volume_percent)
+                    } else {
+                        i64::from(SOUNDBOARD_VOLUME_DEFAULT)
+                    },
+                    own.then_some(settings.accelerator).flatten(),
+                    now,
+                )
+                .await?;
             }
-            sqlx::query(
-                "INSERT INTO soundboard_entries \
-                    (member_id, item_id, category_id, position, volume, accelerator, created_at) \
-                 VALUES (?1, ?2, ?3, \
-                    (SELECT COALESCE(MAX(position) + 1, 0) FROM soundboard_entries \
-                      WHERE member_id = ?1), \
-                    ?4, ?5, ?6)",
-            )
-            .bind(&member)
-            .bind(&item)
-            .bind(&category)
-            .bind(i64::from(settings.volume_percent))
-            .bind(settings.accelerator)
-            .bind(to_ms(now))
-            .execute(&mut *tx)
-            .await?;
         }
         let row: EntryRow = sqlx::query_as(
             "SELECT member_id, item_id, category_id, position, volume, accelerator, created_at \
@@ -353,21 +373,6 @@ impl SoundboardRepository {
         .await?;
         tx.commit().await?;
         Ok(Ok(row.into_entity()?))
-    }
-
-    /// Removes a sound; `false` when the member did not have it.
-    pub async fn delete_entry(
-        &self,
-        member_id: GuildMemberId,
-        item_id: MediaBoardItemId,
-    ) -> DbResult<bool> {
-        let result =
-            sqlx::query("DELETE FROM soundboard_entries WHERE member_id = ? AND item_id = ?")
-                .bind(member_id.to_canonical())
-                .bind(item_id.to_canonical())
-                .execute(&self.pool)
-                .await?;
-        Ok(result.rows_affected() > 0)
     }
 
     /// Creates a category after the member's last one.
@@ -488,14 +493,17 @@ impl SoundboardRepository {
 
     /// Puts the member's categories and sounds in the order given.
     ///
-    /// Each list must hold exactly the member's categories (sounds), each
-    /// once: anything else is [`SoundboardRefusal::OrderMismatch`] and nothing
-    /// moves.
+    /// `categories` must hold exactly the member's categories and `items`
+    /// exactly the sounds [`Self::entries`] lists, each once: anything else is
+    /// [`SoundboardRefusal::OrderMismatch`] and nothing moves. Every sound
+    /// listed ends up with a row, the defaults for the ones the member never
+    /// set.
     pub async fn reorder(
         &self,
         member_id: GuildMemberId,
         categories: &[SoundboardCategoryId],
         items: &[MediaBoardItemId],
+        now: UtcDateTime,
     ) -> SoundboardResult<()> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let member = member_id.to_canonical();
@@ -506,11 +514,15 @@ impl SoundboardRepository {
                 .bind(&member)
                 .fetch_all(&mut *tx)
                 .await?;
-        let existing_items: Vec<String> =
-            sqlx::query_scalar("SELECT item_id FROM soundboard_entries WHERE member_id = ?")
-                .bind(&member)
-                .fetch_all(&mut *tx)
-                .await?;
+        let existing_items: Vec<String> = sqlx::query_scalar(
+            "SELECT b.id FROM guild_members m \
+               JOIN media_board_items b ON b.guild_id = m.guild_id \
+               JOIN media_assets a ON a.id = b.media_asset_id AND a.has_audio = 1 \
+              WHERE m.id = ?",
+        )
+        .bind(&member)
+        .fetch_all(&mut *tx)
+        .await?;
         if !same_members(&categories, existing_categories) || !same_members(&items, existing_items)
         {
             return Ok(Err(SoundboardRefusal::OrderMismatch));
@@ -524,11 +536,16 @@ impl SoundboardRepository {
         }
         for (position, id) in items.iter().enumerate() {
             sqlx::query(
-                "UPDATE soundboard_entries SET position = ? WHERE member_id = ? AND item_id = ?",
+                "INSERT INTO soundboard_entries \
+                    (member_id, item_id, category_id, position, volume, accelerator, created_at) \
+                 VALUES (?1, ?2, NULL, ?3, ?4, NULL, ?5) \
+                 ON CONFLICT (member_id, item_id) DO UPDATE SET position = excluded.position",
             )
-            .bind(i64::try_from(position).unwrap_or(i64::MAX))
             .bind(&member)
             .bind(id)
+            .bind(i64::try_from(position).unwrap_or(i64::MAX))
+            .bind(i64::from(SOUNDBOARD_VOLUME_DEFAULT))
+            .bind(to_ms(now))
             .execute(&mut *tx)
             .await?;
         }
@@ -544,6 +561,55 @@ fn same_members(given: &[String], mut existing: Vec<String>) -> bool {
     given.sort_unstable();
     existing.sort_unstable();
     given == existing
+}
+
+/// The board items of the member's guild with a sound that the member never
+/// set (no row), in the board's order (newest first).
+async fn unset_items(
+    connection: &mut SqliteConnection,
+    member_id: GuildMemberId,
+) -> DbResult<Vec<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT b.id FROM guild_members m \
+           JOIN media_board_items b ON b.guild_id = m.guild_id \
+           JOIN media_assets a ON a.id = b.media_asset_id AND a.has_audio = 1 \
+          WHERE m.id = ?1 \
+            AND NOT EXISTS (SELECT 1 FROM soundboard_entries e \
+                             WHERE e.member_id = m.id AND e.item_id = b.id) \
+          ORDER BY b.created_at DESC, b.id",
+    )
+    .bind(member_id.to_canonical())
+    .fetch_all(&mut *connection)
+    .await?)
+}
+
+/// Adds a row for `item` after the member's last one.
+async fn insert_entry(
+    connection: &mut SqliteConnection,
+    member: &str,
+    item: &str,
+    category: Option<&str>,
+    volume: i64,
+    accelerator: Option<&str>,
+    now: UtcDateTime,
+) -> DbResult<()> {
+    sqlx::query(
+        "INSERT INTO soundboard_entries \
+            (member_id, item_id, category_id, position, volume, accelerator, created_at) \
+         VALUES (?1, ?2, ?3, \
+            (SELECT COALESCE(MAX(position) + 1, 0) FROM soundboard_entries \
+              WHERE member_id = ?1), \
+            ?4, ?5, ?6)",
+    )
+    .bind(member)
+    .bind(item)
+    .bind(category)
+    .bind(volume)
+    .bind(accelerator)
+    .bind(to_ms(now))
+    .execute(&mut *connection)
+    .await?;
+    Ok(())
 }
 
 /// The member's category `category_id`, if it is theirs.

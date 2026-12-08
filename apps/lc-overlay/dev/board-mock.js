@@ -34,13 +34,14 @@
 // tel quel) et soundboard_outputs_get (deux sorties, la première par défaut).
 // Onglet Soundboard : l'API /overlay/soundboard/* (§7.7 de
 // docs/rust/server-overlay.md) en mémoire, avec ses refus (invité :
-// member_required ; image ou live : not_audible ; doublons : 409), les
+// member_required ; image, vidéo muette ou live : not_audible ; doublons :
+// 409 ; pas de route de retrait : tout média sonore du board y est), les
 // commandes du moteur (soundboard_play… : lecture simulée, progression
 // 10 fois par seconde ; « Sad violin » en téléchargement, « Ah shit… » en
 // échec) et des raccourcis (soundboard_check_accelerator,
 // shortcut_conflicts_get : « Fanfare… » perd le sien contre le raccourci de
 // board de « Chat qui tombe »). `?readonly` : session en lecture seule d'un
-// membre ; `?soundboard=empty` : soundboard vide. Console :
+// membre ; `?soundboard=empty` : aucun média sonore sur le board. Console :
 // `__mock.soundboard.cache(itemId, état)`, `.refuse(raccourci)`,
 // `.mode('overlap')`, `.changed()`.
 // Enregistreur de replay : recorder_status / recorder_save / recorder_take_replay
@@ -789,11 +790,25 @@
   // engine (P4) and shortcuts (P5). One soundboard per guild for the member,
   // in memory; every accepted write emits `overlay://soundboard-changed`, as
   // the shell relays it once its own sync is done.
-  const SOUNDBOARD_LIMITS = { entries: 500, categories: 50 };
+  // The soundboard is implicit: every board media of the guild with a sound is
+  // in it, new ones included. `board.entries` only keeps what the member set
+  // (category, volume, shortcut) and the place; the others follow in board
+  // order with the defaults. « Nope » is an image and the untitled video is
+  // silent: neither is in the soundboard.
+  const SOUNDBOARD_LIMITS = { categories: 50 };
+  const SILENT_ITEMS = new Set(['item-6']);
   const soundboards = new Map();
   let nextSoundboardCategory = 1;
   // `?soundboard=empty` : la soundboard de « Les Sardines » commence vide.
+  // (nothing audible on the board, so nothing in the soundboard).
   const emptySoundboard = new URLSearchParams(location.search).get('soundboard') === 'empty';
+
+  function isAudible(item) {
+    if (emptySoundboard || !item.media) {
+      return false;
+    }
+    return item.media.kind === 'audio' || (item.media.kind === 'video' && !SILENT_ITEMS.has(item.id));
+  }
 
   function soundboardOf(guildId) {
     const key = guildId || '111';
@@ -814,8 +829,8 @@
                 // « Fanfare… » takes the board shortcut of « Chat qui tombe »:
                 // the shell cannot register it (lost shortcut).
                 { itemId: 'item-7', categoryId: 'sc-fx', position: 3, volume: 140, accelerator: 'CommandOrControl+Shift+1' },
-                { itemId: 'item-3', categoryId: 'sc-fx', position: 4, volume: 100, accelerator: null },
-                { itemId: 'item-9', categoryId: null, position: 5, volume: 60, accelerator: null },
+                // « Directed by… » has no row: it comes last, in no category.
+                { itemId: 'item-9', categoryId: null, position: 4, volume: 60, accelerator: null },
               ],
             }
           : { categories: [], entries: [] },
@@ -842,6 +857,20 @@
     return items.find((item) => item.id === itemId && (item.guildId || '111') === (guildId || '111')) || null;
   }
 
+  // What the soundboard holds, in order: the member's rows by position, then
+  // the audible board media with no row, in board order (the server's list).
+  function soundboardList(guildId) {
+    const board = soundboardOf(guildId);
+    const audible = items.filter((item) => (item.guildId || '111') === (guildId || '111') && isAudible(item));
+    const ids = new Set(audible.map((item) => item.id));
+    const rows = board.entries.filter((entry) => ids.has(entry.itemId)).sort((left, right) => left.position - right.position);
+    const known = new Set(rows.map((entry) => entry.itemId));
+    const fresh = audible
+      .filter((item) => !known.has(item.id))
+      .map((item) => ({ itemId: item.id, categoryId: null, position: 0, volume: 100, accelerator: null }));
+    return rows.concat(fresh).map((entry, position) => ({ ...entry, position }));
+  }
+
   function soundboardEntry(guildId, entry) {
     const item = boardItem(guildId, entry.itemId);
     return item ? { ...entry, item: soundboardItem(item) } : null;
@@ -852,7 +881,7 @@
     return {
       guildId: guildId || '111',
       categories: board.categories.map((category) => ({ ...category })),
-      entries: board.entries.map((entry) => soundboardEntry(guildId, entry)).filter(Boolean),
+      entries: soundboardList(guildId).map((entry) => soundboardEntry(guildId, entry)).filter(Boolean),
       limits: { ...SOUNDBOARD_LIMITS },
     };
   }
@@ -903,18 +932,9 @@
     const entryPath = /^\/overlay\/soundboard\/entries\/([^/]+)$/.exec(path);
     if (entryPath) {
       const itemId = decodeURIComponent(entryPath[1]);
-      const index = board.entries.findIndex((entry) => entry.itemId === itemId);
-      if (method === 'DELETE') {
-        if (index < 0) {
-          return done({ itemId, deleted: false });
-        }
-        board.entries.splice(index, 1);
-        board.entries.forEach((entry, position) => {
-          entry.position = position;
-        });
-        delete soundboardCacheStates[itemId];
-        soundboardChanged(guildId);
-        return done({ itemId, deleted: true });
+      if (method !== 'PUT') {
+        // A sound cannot leave the soundboard: there is no DELETE route.
+        return refuse(405, 'method_not_allowed');
       }
       if (method === 'PUT') {
         const item = boardItem(guildId, itemId);
@@ -930,30 +950,30 @@
         if (!Number.isInteger(volume) || volume < 0 || volume > 200 || (body.accelerator && accelerator === null)) {
           return refuse(400, 'invalid_payload');
         }
-        if (item.media.kind !== 'audio' && item.media.kind !== 'video') {
+        if (!isAudible(item)) {
           return refuse(422, 'not_audible');
         }
         if (accelerator && acceleratorTakenInSoundboard(board, accelerator, { itemId })) {
           return refuse(409, 'accelerator_taken');
         }
-        if (index < 0 && board.entries.length >= SOUNDBOARD_LIMITS.entries) {
-          return refuse(409, 'soundboard_full');
+        // Setting a sound that has no row yet also gives a row to the ones
+        // before it, so the visible order does not move.
+        const list = soundboardList(guildId);
+        const rank = list.findIndex((value) => value.itemId === itemId);
+        if (rank < 0) {
+          return refuse(404, 'item_not_found');
         }
-        const entry = index >= 0 ? board.entries[index] : { itemId, position: board.entries.length };
-        Object.assign(entry, { categoryId, volume, accelerator });
-        if (index < 0) {
-          board.entries.push(entry);
-          // A new sound is downloaded by the engine first.
-          soundboardCacheStates[itemId] = 'pending';
-          setTimeout(() => {
-            if (soundboardCacheStates[itemId] === 'pending') {
-              soundboardCacheStates[itemId] = 'ready';
-              emit('overlay://soundboard-cache', soundboardCache());
+        if (!board.entries.some((row) => row.itemId === itemId)) {
+          for (const value of list.slice(0, rank + 1)) {
+            if (!board.entries.some((row) => row.itemId === value.itemId)) {
+              board.entries.push({ ...value });
             }
-          }, 2500);
+          }
         }
+        const entry = board.entries.find((row) => row.itemId === itemId);
+        Object.assign(entry, { categoryId, volume, accelerator });
         soundboardChanged(guildId);
-        return done({ entry: soundboardEntry(guildId, entry) });
+        return done({ entry: soundboardEntry(guildId, { ...entry, position: rank }) });
       }
     }
     if (path === '/overlay/soundboard/categories' && method === 'POST') {
@@ -1019,17 +1039,21 @@
       const entries = Array.isArray(body.entries) ? body.entries : null;
       const sameSet = (names, ids) =>
         names && names.length === ids.length && new Set(names).size === names.length && names.every((name) => ids.includes(name));
-      if (!sameSet(categories, board.categories.map((value) => value.id)) || !sameSet(entries, board.entries.map((value) => value.itemId))) {
+      const listed = soundboardList(guildId);
+      if (!sameSet(categories, board.categories.map((value) => value.id)) || !sameSet(entries, listed.map((value) => value.itemId))) {
         return refuse(409, 'order_mismatch');
       }
       board.categories.sort((left, right) => categories.indexOf(left.id) - categories.indexOf(right.id));
       board.categories.forEach((value, position) => {
         value.position = position;
       });
-      board.entries.sort((left, right) => entries.indexOf(left.itemId) - entries.indexOf(right.itemId));
-      board.entries.forEach((value, position) => {
-        value.position = position;
-      });
+      // Every sound of the order gets a row, as the server does.
+      board.entries = entries.map((itemId, position) => ({
+        ...(listed.find((value) => value.itemId === itemId) || {}),
+        ...(board.entries.find((row) => row.itemId === itemId) || {}),
+        itemId,
+        position,
+      }));
       soundboardChanged(guildId);
       return done({ updated: true });
     }
@@ -1041,7 +1065,7 @@
   const soundboardCacheStates = emptySoundboard ? {} : { 'item-9': 'pending', 'item-5': 'failed' };
 
   function soundboardCache() {
-    const entries = soundboardOf(guilds.activeGuildId).entries;
+    const entries = soundboardList(guilds.activeGuildId);
     return { items: Object.fromEntries(entries.map((entry) => [entry.itemId, soundboardCacheStates[entry.itemId] || 'ready'])) };
   }
 
@@ -1074,7 +1098,7 @@
   }
 
   function activeSoundboardEntries() {
-    return soundboardOf(guilds.activeGuildId).entries;
+    return soundboardList(guilds.activeGuildId);
   }
 
   function startSound(itemId) {

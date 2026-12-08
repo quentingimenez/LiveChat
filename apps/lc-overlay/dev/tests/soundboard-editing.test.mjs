@@ -1,24 +1,23 @@
 // Soundboard tab — editing: the drawer of a sound, the shortcut capture, the
-// menus of a sound and of a category, and the dialogs (lost shortcuts, add
-// sounds, category name).
+// menus of a sound and of a category, and the dialogs (lost shortcuts,
+// category name).
 //
 // What this file protects, over views/soundboard.js and a recorder in place
 // of the shell (helpers/soundboard-harness.mjs):
 //  - the drawer names the sound and what it is, plays it, shows the volume
 //    while it moves and saves it when released (a double click puts the
 //    default back), moves it to another category or one step up or down,
-//    toggles the board favorite, and removes it (a refusal keeps it open);
+//    toggles the board favorite, and puts it back in the default section (a
+//    refusal keeps it where it was); a sound is never removed;
 //  - Escape closes the drawer, but not over a menu, a dialog or another tab;
 //  - the shortcut field: define, change, clear, lost (with its reason), and
 //    read-only; the capture ignores lone modifiers, refuses bare and
 //    unsupported keys, stops when the tab is left, and remembers the
 //    character the member typed for this computer;
 //  - the lost shortcuts dialog names each shortcut and opens its sound;
-//  - the add dialog searches the board, adds into the chosen category, says
-//    why its list is empty, and keeps a refused row usable;
 //  - a category is created, renamed, given or cleared a random shortcut,
 //    moved and deleted from its menu; a sound's menu plays, opens, favorites
-//    and removes it; a read-only session only plays and opens.
+//    it and puts it back in the default section; a read-only session only plays and opens.
 
 import assert from 'node:assert/strict';
 import { after, beforeEach, test } from 'node:test';
@@ -250,21 +249,31 @@ test('the favorite button toggles the board favorite', async () => {
   assert.equal(pad('s-boom').querySelector('.sb-pad-fav'), null);
 });
 
-test('a refused removal keeps the drawer, an accepted one says so', async () => {
+test('a refused reset keeps the sound in its category, an accepted one says so', async () => {
   await openDrawer('s-boom');
-  shell.routes.set('DELETE /overlay/soundboard/entries/s-boom', httpError(500, 'internal'));
-  const remove = drawerPart('.sb-remove');
-  assert.equal(remove.textContent, 'Retirer de la soundboard');
-  remove.click();
+  shell.routes.set('PUT /overlay/soundboard/entries/s-boom', httpError(500, 'internal'));
+  const reset = drawerPart('.sb-reset');
+  assert.equal(reset.textContent, 'Remettre dans « Sans catégorie »');
+  reset.click();
   await settleMany();
   assert.ok(viewRoot.querySelector('.sb-drawer'), 'the drawer stays');
-  assert.ok(pad('s-boom'), 'the sound is back');
+  assert.ok(section('c-m').querySelector('.sb-pad[data-item-id="s-boom"]'), 'the sound is back in its category');
   assert.equal(toastMessages().length, 1);
   shell.routes.clear();
-  drawerPart('.sb-remove').click();
+  drawerPart('.sb-reset').click();
   await settleMany();
-  assert.equal(viewRoot.querySelector('.sb-drawer'), null);
-  assert.ok(toastMessages().includes('« Vine boom » retiré de ta soundboard.'));
+  assert.ok(viewRoot.querySelector('.sb-drawer'), 'the drawer stays on the sound');
+  assert.equal(section('').querySelectorAll('.sb-pad').at(-1).dataset.itemId, 's-boom');
+  assert.equal(drawerPart('.sb-reset'), null, 'a sound with no category has nothing to put back');
+  assert.ok(toastMessages().includes('« Vine boom » remis dans « Sans catégorie ».'));
+});
+
+test('a sound has no way out of the soundboard', async () => {
+  await openDrawer('s-boom');
+  assert.equal(drawerPart('.sb-remove'), null);
+  assert.equal(viewRoot.querySelector('.sb-add'), null);
+  pad('s-boom').dispatch('contextmenu', { clientX: 5, clientY: 5 });
+  assert.ok(!labels().some((label) => /Retirer de la soundboard|Ajouter à ma soundboard/.test(label)), labels().join(' | '));
 });
 
 test('Escape closes the drawer, but not over a menu, a dialog or another tab', async () => {
@@ -479,87 +488,6 @@ test('the lost shortcuts dialog names each shortcut, says why and opens its soun
   assert.equal(dialog().querySelector('.sb-lost-list').querySelector('button'), null, 'read-only: nothing to change');
 });
 
-// --- Add dialog ------------------------------------------------------------------------
-
-test('the add dialog searches the board and adds into the chosen category', async () => {
-  await open();
-  viewRoot.querySelector('.sb-add').click();
-  await settle();
-  assert.ok(dialog().classList.contains('is-wide'));
-  assert.equal(dialog().querySelector('h2').textContent, 'Ajouter des sons');
-  assert.match(dialog().querySelector('.hint').textContent, /images/);
-  const rows = () => dialog().querySelectorAll('.sb-pick');
-  assert.deepEqual(
-    rows().map((row) => [row.dataset.itemId, row.querySelector('.sb-pick-title').textContent, row.querySelector('.meta').textContent]),
-    [
-      ['v-1', 'Chat qui tombe', '0:06'],
-      ['a-2', 'Sad violin', '0:09'],
-    ],
-  );
-  assert.deepEqual(iconsIn(rows()[0].querySelector('.sb-pick-glyph')), [iconPath('video')]);
-  assert.deepEqual(iconsIn(rows()[1].querySelector('.sb-pick-glyph')), [iconPath('audio')]);
-
-  const [search, category] = [dialog().querySelector('.sb-pick-tools').querySelector('input'), dialog().querySelector('.sb-pick-tools').querySelector('select')];
-  assert.equal(search.getAttribute('aria-label'), 'Rechercher un média du board');
-  assert.equal(category.getAttribute('aria-label'), 'Catégorie des sons ajoutés');
-  assert.deepEqual(category.querySelectorAll('option').map((node) => [node.value, node.textContent]), [
-    ['', 'Sans catégorie'],
-    ['c-m', 'Mèmes'],
-    ['c-b', 'Bruitages'],
-  ]);
-  search.value = 'violin';
-  search.dispatch('input');
-  assert.deepEqual(rows().map((row) => row.dataset.itemId), ['a-2']);
-  search.value = 'zzz';
-  search.dispatch('input');
-  assert.equal(dialog().querySelector('.sb-pick-empty').textContent, 'Aucun média du board ne correspond.');
-  search.value = '';
-  search.dispatch('input');
-
-  category.value = 'c-b';
-  category.dispatch('change');
-  shell.routes.set('PUT /overlay/soundboard/entries/a-2', (body) => ({
-    ok: true,
-    status: 200,
-    body: { entry: { itemId: 'a-2', categoryId: body.categoryId, position: 4, volume: 100, accelerator: null, item: { title: 'Sad violin', kind: 'audio', durationSec: 9 } } },
-  }));
-  dialog().querySelector('.sb-pick[data-item-id="a-2"]').querySelector('button').click();
-  await settleMany();
-  assert.deepEqual(writes().at(-1), { method: 'PUT', path: '/overlay/soundboard/entries/a-2', body: { categoryId: 'c-b', volume: 100, accelerator: null } });
-  assert.deepEqual(rows().map((row) => row.dataset.itemId), ['v-1'], 'an added sound leaves the list');
-
-  const done = dialog().querySelector('.actions').querySelector('button');
-  assert.equal(done.textContent, 'Terminé');
-  done.click();
-  assert.equal(dialogRoot().children.length, 0);
-});
-
-test('a row of the add dialog waits for the server and stays usable after a refusal', async () => {
-  await open();
-  viewRoot.querySelector('.sb-add').click();
-  await settle();
-  const answer = held();
-  shell.routes.set('PUT /overlay/soundboard/entries/v-1', () => answer.promise);
-  const button = dialog().querySelector('.sb-pick[data-item-id="v-1"]').querySelector('button');
-  assert.equal(button.textContent, 'Ajouter');
-  button.click();
-  await settle();
-  assert.equal(button.disabled, true, 'one click, one request');
-  answer.release(httpError(422, 'not_audible'));
-  await settleMany();
-  assert.equal(button.disabled, false);
-  assert.ok(dialog().querySelector('.sb-pick[data-item-id="v-1"]'), 'the row stays');
-});
-
-test('the add dialog says when there is nothing left to add, and offers no category without any', async () => {
-  shell.body = () => ({ ...soundboardBody(), categories: [], entries: soundboardBody().entries.map((entry) => ({ ...entry, categoryId: null })) });
-  await open({ items: [{ id: 's-boom', title: 'Vine boom', media: { kind: 'audio', durationSec: 3 } }, { id: 'i-1', title: 'Stonks', media: { kind: 'image' } }] });
-  viewRoot.querySelector('.sb-add').click();
-  await settle();
-  assert.equal(dialog().querySelector('.sb-pick-empty').textContent, 'Tous les audios et vidéos du board sont déjà dans ta soundboard.');
-  assert.equal(dialog().querySelector('.sb-pick-tools').querySelector('select'), null);
-});
-
 // --- Categories ----------------------------------------------------------------------
 
 test('a new category is named in a dialog that stays open on a refusal', async () => {
@@ -684,13 +612,12 @@ test('a category gets a random shortcut checked by the shell', async () => {
 
 // --- Sound menu ---------------------------------------------------------------------------
 
-test('the menu of a sound plays, opens, favorites and removes it', async () => {
+test('the menu of a sound plays, opens, favorites and puts it back in the default section', async () => {
   await open();
   const menu = (id) => pad(id).dispatch('contextmenu', { clientX: 5, clientY: 5 });
   menu('s-boom');
   assert.equal(document.body.querySelector('.ctx-menu').querySelector('.ctx-heading').textContent, 'Vine boom');
-  assert.deepEqual(labels(), ['Jouer dans le micro', 'Réglages du son', 'Retirer des favoris', 'Retirer de la soundboard']);
-  assert.ok(menuItems().at(-1).node.classList.contains('is-danger'));
+  assert.deepEqual(labels(), ['Jouer dans le micro', 'Réglages du son', 'Retirer des favoris', 'Remettre dans « Sans catégorie »']);
   assert.ok(document.body.querySelector('.ctx-menu').querySelector('.ctx-sep'));
   choose('Jouer dans le micro');
   await settle();
@@ -708,11 +635,20 @@ test('the menu of a sound plays, opens, favorites and removes it', async () => {
   assert.equal(drawerPart('h2').textContent, 'Bruh');
 
   menu('s-door');
-  choose('Retirer de la soundboard');
+  choose('Remettre dans « Sans catégorie »');
   await settleMany();
-  assert.deepEqual(writes().at(-1), { method: 'DELETE', path: '/overlay/soundboard/entries/s-door', body: null });
-  assert.ok(toastMessages().includes('« Porte qui grince » retiré de ta soundboard.'));
-  assert.equal(pad('s-door'), null);
+  assert.deepEqual(writes().filter((call) => call.path === '/overlay/soundboard/entries/s-door').at(-1), {
+    method: 'PUT',
+    path: '/overlay/soundboard/entries/s-door',
+    body: { categoryId: null, volume: 100, accelerator: null },
+  });
+  assert.ok(toastMessages().includes('« Porte qui grince » remis dans « Sans catégorie ».'));
+  assert.ok(pad('s-door'), 'the sound stays in the soundboard');
+
+  // A sound with no category has nothing to put back.
+  menu('s-loose');
+  assert.deepEqual(labels(), ['Jouer dans le micro', 'Réglages du son', 'Ajouter aux favoris']);
+  assert.equal(document.body.querySelector('.ctx-menu').querySelector('.ctx-sep'), null);
 });
 
 test('a read-only sound menu only plays and opens', async () => {
@@ -926,13 +862,14 @@ test('the search field gets its caret back after a repaint', async () => {
   assert.equal(drawerPart('.sb-volume').selectionStart, undefined);
 });
 
-test('a focused setting that leaves with its drawer breaks nothing', async () => {
+test('a focused button that leaves with its category breaks nothing', async () => {
   await openDrawer('s-boom');
-  drawerPart('.sb-favorite').focus();
-  drawerPart('.sb-remove').click();
+  drawerPart('.sb-reset').focus();
+  drawerPart('.sb-reset').click();
   await settleMany();
-  assert.equal(viewRoot.querySelector('.sb-drawer'), null);
-  assert.ok(harness.toastMessages().includes('« Vine boom » retiré de ta soundboard.'));
+  assert.equal(drawerPart('.sb-reset'), null, 'the button left with the category');
+  assert.ok(viewRoot.querySelector('.sb-drawer'), 'the drawer stays on the sound');
+  assert.ok(harness.toastMessages().includes('« Vine boom » remis dans « Sans catégorie ».'));
 });
 
 test('a sound without a title of its own takes its board name', async () => {
@@ -955,16 +892,6 @@ test('a sound without a title of its own takes its board name', async () => {
   assert.equal(name('s-door'), 'example.com');
   assert.equal(name('s-boom'), 'Vine boom', 'its own title wins over the board name');
   assert.ok(name('s-loose').length > 0, 'a sound out of the board still has a name');
-});
-
-test('a board card can be added unless it is already in this guild’s soundboard', async () => {
-  await open();
-  assert.equal(harness.view.canAddToSoundboard(null), false);
-  assert.equal(harness.view.canAddToSoundboard({ id: 'x' }), false);
-  assert.equal(harness.view.canAddToSoundboard({ id: 's-boom', media: { kind: 'audio' } }), false);
-  // Another guild opened: the soundboard held is not its own yet.
-  state.activeGuildId = '222';
-  assert.equal(harness.view.canAddToSoundboard({ id: 's-boom', media: { kind: 'audio' } }), true);
 });
 
 test('a board change re-reads the soundboard of the open tab', async () => {

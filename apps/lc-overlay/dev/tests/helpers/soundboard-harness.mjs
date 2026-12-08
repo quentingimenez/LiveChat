@@ -44,7 +44,7 @@ export function soundboardBody() {
       sound('s-door', 'c-b', 2, 'Porte qui grince', { durationSec: 4 }),
       sound('s-loose', null, 3, 'Éclat de rire', { kind: 'video' }),
     ],
-    limits: { entries: 500, categories: 50 },
+    limits: { categories: 50 },
   };
 }
 

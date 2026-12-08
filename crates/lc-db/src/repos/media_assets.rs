@@ -342,6 +342,64 @@ impl MediaAssetsRepository {
         Ok(result.rows_affected() > 0)
     }
 
+    /// Whether the media has a sound to play (migration 0032): `None` while
+    /// unknown (still processing, a live, a video not probed yet or a purged
+    /// media).
+    pub async fn has_audio(&self, id: MediaAssetId) -> DbResult<Option<bool>> {
+        let value: Option<Option<i64>> =
+            sqlx::query_scalar("SELECT has_audio FROM media_assets WHERE id = ?")
+                .bind(id.to_canonical())
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(value.flatten().map(|value| value != 0))
+    }
+
+    /// Records whether the media has a sound to play.
+    ///
+    /// Returns `false` when the media no longer exists (purged meanwhile): the
+    /// caller ignores it.
+    pub async fn set_has_audio(&self, id: MediaAssetId, has_audio: bool) -> DbResult<bool> {
+        let result = sqlx::query("UPDATE media_assets SET has_audio = ? WHERE id = ?")
+            .bind(to_bool(has_audio))
+            .bind(id.to_canonical())
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Ready videos whose sound is still unknown (`has_audio IS NULL`),
+    /// strictly after `after` by identifier, at most `limit`: pages of the
+    /// startup probe.
+    ///
+    /// A video the probe cannot settle stays `NULL`; the cursor moves past it
+    /// so it never starves the ones after.
+    pub async fn list_unknown_audio_after(
+        &self,
+        after: Option<MediaAssetId>,
+        limit: i64,
+    ) -> DbResult<Vec<MediaAsset>> {
+        let rows = sqlx::query_as::<_, MediaAssetRow>(
+            "SELECT * FROM media_assets WHERE has_audio IS NULL AND status = 'READY' \
+             AND kind = 'VIDEO' AND id > ? ORDER BY id ASC LIMIT ?",
+        )
+        .bind(after.map(MediaAssetId::to_canonical).unwrap_or_default())
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(MediaAssetRow::into_entity).collect()
+    }
+
+    /// Number of ready videos whose sound is still unknown.
+    pub async fn count_unknown_audio(&self) -> DbResult<i64> {
+        let (count,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM media_assets WHERE has_audio IS NULL \
+             AND status = 'READY' AND kind = 'VIDEO'",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(count)
+    }
+
     /// Records what a check of a live's platform said, and when.
     ///
     /// Only a `LIVE` asset carries a status: returns `false` when the id names

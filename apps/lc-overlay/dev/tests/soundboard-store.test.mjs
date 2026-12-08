@@ -20,14 +20,14 @@
 //  - a shortcut is checked by `soundboard_check_accelerator` before the PUT, a
 //    refusal or a failed check sends nothing, and `409 accelerator_taken` reads
 //    in French; a category's random shortcut follows the same path;
-//  - adding (422 not_audible, already there, full), removing, the categories
-//    (name rules, 409, cap) and the order (`PUT …/order`, then a re-read when
+//  - the categories (name rules, 409, cap) and the order (`PUT …/order`, then a re-read when
 //    the server refuses it);
 //  - a read-only session writes nothing and only plays; a server refusal
 //    turns the tab read-only;
 //  - the engine commands and their refusals;
 //  - `overlay://soundboard-changed` and `overlay://board-changed` re-read the
-//    soundboard once, only for this guild and only when it matters, with the
+//    soundboard once, only for this guild, whatever the board change (the
+//    soundboard is the board's sounds, so a new media appears on its own), with the
 //    injected timers or the default ones; a re-read armed for a guild never
 //    runs for it once the guild was left;
 //  - playback, cache and conflict pushes reach the listeners, an unknown
@@ -63,7 +63,7 @@ function soundboardBody(guildId = '111') {
       sound('s-bruh', 'c-m', 1, { title: 'Bruh' }),
       sound('s-door', 'c-b', 2, { title: 'Porte' }),
     ],
-    limits: { entries: 500, categories: 50 },
+    limits: { categories: 50 },
   };
 }
 
@@ -197,7 +197,7 @@ function otherGuildBody() {
     guildId: '222',
     categories: [{ id: 'c-m', name: 'Autres mèmes', position: 0, randomAccelerator: null }],
     entries: [sound('s-door', 'c-m', 0, { volume: 60, title: 'Autre porte' })],
-    limits: { entries: 500, categories: 50 },
+    limits: { categories: 50 },
   };
 }
 
@@ -379,59 +379,6 @@ test('the random shortcut of a category follows the same check', async () => {
   assert.deepEqual(env.writes().at(-1).body, { randomAccelerator: null });
 });
 
-test('adding a sound of the board', async () => {
-  const env = await loaded({
-    routes: {
-      'PUT /overlay/soundboard/entries/v-1': (body) => ({
-        entry: { itemId: 'v-1', categoryId: body.categoryId, position: 3, volume: 100, accelerator: null, item: { title: 'Chat qui tombe', kind: 'video', durationSec: 6, favorite: false } },
-      }),
-    },
-  });
-  const result = await env.store.addSound('v-1', 'c-b');
-  assert.equal(result.ok, true);
-  assert.deepEqual(env.writes(), [
-    { guildId: '111', method: 'PUT', path: '/overlay/soundboard/entries/v-1', body: { categoryId: 'c-b', volume: 100, accelerator: null } },
-  ]);
-  assert.equal(entryOf(env.store, 'v-1').categoryId, 'c-b');
-});
-
-test('adding without a usable answer re-reads the soundboard', async () => {
-  const env = await loaded();
-  assert.equal((await env.store.addSound('v-1')).ok, true);
-  assert.deepEqual(env.writes()[0].body, { categoryId: null, volume: 100, accelerator: null });
-  assert.equal(env.gets().length, 1);
-});
-
-test('a sound already there, a silent media or a full soundboard is refused', async () => {
-  const env = await loaded({ routes: { 'PUT /overlay/soundboard/entries/i-1': httpError(422, 'not_audible') } });
-  // Already a sound: a PUT would reset its settings, so nothing is sent.
-  const twice = await env.store.addSound('s-boom');
-  assert.equal(twice.ok, false);
-  assert.equal(env.writes().length, 0);
-  assert.equal(entryOf(env.store, 's-boom').volume, 80);
-
-  const silent = await env.store.addSound('i-1');
-  assert.equal(silent.message, ERROR_MESSAGES.not_audible);
-  assert.equal(entryOf(env.store, 'i-1'), undefined);
-
-  env.store.soundboard.limits.entries = 3;
-  const full = await env.store.addSound('v-2');
-  assert.equal(full.code, 'soundboard_full');
-  assert.equal(env.writes().length, 1);
-});
-
-test('removing a sound, and putting it back when the server refuses', async () => {
-  const env = await loaded();
-  assert.equal((await env.store.removeSound('s-bruh')).ok, true);
-  assert.deepEqual(env.writes()[0], { guildId: '111', method: 'DELETE', path: '/overlay/soundboard/entries/s-bruh', body: null });
-  assert.equal(entryOf(env.store, 's-bruh'), undefined);
-
-  env.routes.set('DELETE /overlay/soundboard/entries/s-boom', httpError(503, 'unavailable'));
-  const refused = await env.store.removeSound('s-boom');
-  assert.equal(refused.ok, false);
-  assert.deepEqual(env.store.soundboard.entries.map((value) => value.itemId), ['s-boom', 's-door']);
-});
-
 test('creating, renaming and deleting a category', async () => {
   const env = await loaded({
     routes: {
@@ -515,7 +462,7 @@ test('a move that finishes after a guild switch sends the order of its own guild
     guildId: '222',
     categories: [{ id: 'c-z', name: 'Autre', position: 0, randomAccelerator: null }],
     entries: [sound('x-1', 'c-z', 0)],
-    limits: { entries: 500, categories: 50 },
+    limits: { categories: 50 },
   };
   const env = await loaded({
     routes: {
@@ -560,8 +507,6 @@ test('a read-only session writes nothing but still plays', async () => {
     env.store.setVolume('s-boom', 10),
     env.store.setShortcut('s-boom', 'Ctrl+5'),
     env.store.setCategoryShortcut('c-m', 'Ctrl+6'),
-    env.store.addSound('v-1'),
-    env.store.removeSound('s-boom'),
     env.store.createCategory('X'),
     env.store.renameCategory('c-m', 'Y'),
     env.store.deleteCategory('c-m'),
@@ -581,9 +526,9 @@ test('a read-only session writes nothing but still plays', async () => {
 });
 
 test('a write the server refuses as read-only turns the tab read-only', async () => {
-  const env = await loaded({ routes: { 'DELETE /overlay/soundboard/entries/s-boom': httpError(403, 'read_only_session') } });
+  const env = await loaded({ routes: { 'PUT /overlay/soundboard/entries/s-boom': httpError(403, 'read_only_session') } });
   assert.equal(env.store.access(), 'full');
-  await env.store.removeSound('s-boom');
+  await env.store.setVolume('s-boom', 10);
   assert.equal(env.store.access(), 'readonly');
   assert.ok(env.events.includes('data'));
 });
@@ -665,23 +610,65 @@ test('a soundboard change of this guild re-reads it once', async () => {
   assert.equal(env.gets().length, 1);
 });
 
-test('a board change re-reads the soundboard only when one of its sounds moved', async () => {
+test('every change of the guild board re-reads the soundboard, which is the board’s sounds', async () => {
+  // A media added, edited, deleted, moved or turned audible changes the
+  // soundboard with no `soundboard.changed`: whatever the change, it re-reads.
+  const changes = [
+    { guildId: '111', itemId: 'v-9', change: 'added' },
+    { guildId: '111', itemId: 'v-9', change: 'deleted' },
+    { guildId: '111', itemId: 'v-9', change: 'updated' },
+    { guildId: '111', itemId: 's-boom', change: 'deleted' },
+    { guildId: '111', itemId: 's-bruh', change: 'updated' },
+    { guildId: '111', itemId: 'v-9', change: 'moved' },
+    { guildId: '111', change: 'updated' },
+    { guildId: '111' },
+  ];
+  for (const payload of changes) {
+    const env = await loaded();
+    env.store.handleBoardChanged(payload);
+    await env.runTimers();
+    assert.equal(env.gets().length, 1, JSON.stringify(payload));
+  }
+});
+
+test('a burst of board changes re-reads the soundboard once', async () => {
   const env = await loaded();
-  env.store.handleBoardChanged({ guildId: '111', itemId: 'v-9', change: 'added' });
-  env.store.handleBoardChanged({ guildId: '111', itemId: 'v-9', change: 'deleted' });
-  env.store.handleBoardChanged({ guildId: '999', itemId: 's-boom', change: 'deleted' });
-  await env.runTimers();
-  assert.equal(env.gets().length, 0);
-  env.store.handleBoardChanged({ guildId: '111', itemId: 's-boom', change: 'deleted' });
+  for (const itemId of ['v-1', 'v-2', 'v-3']) {
+    env.store.handleBoardChanged({ guildId: '111', itemId, change: 'added' });
+  }
   await env.runTimers();
   assert.equal(env.gets().length, 1);
-  env.store.handleBoardChanged({ guildId: '111', itemId: 's-bruh', change: 'updated' });
-  await env.runTimers();
-  assert.equal(env.gets().length, 2);
-  // A hint without detail re-reads too.
-  env.store.handleBoardChanged({ guildId: '111' });
-  await env.runTimers();
-  assert.equal(env.gets().length, 3);
+});
+
+test('a board change of another guild, or without a guild, re-reads nothing', async () => {
+  for (const payload of [{ guildId: '999', itemId: 's-boom', change: 'deleted' }, null, {}, { guildId: '' }]) {
+    const env = await loaded();
+    env.store.handleBoardChanged(payload);
+    await env.runTimers();
+    assert.equal(env.gets().length, 0, JSON.stringify(payload));
+  }
+});
+
+test('a sound has no remove route: the soundboard only holds the board’s sounds', async () => {
+  const env = await loaded();
+  assert.equal(env.store.addSound, undefined);
+  assert.equal(env.store.removeSound, undefined);
+  assert.equal(env.store.soundboard.limits.entries, undefined);
+});
+
+test('a board change while the first read is still running does not ask for a second one', async () => {
+  const read = held();
+  const env = harness({ routes: { 'GET /overlay/soundboard': read.route } });
+  const loading = env.store.ensureLoaded();
+  assert.ok(await sent(read));
+  env.store.handleBoardChanged({ guildId: '111', itemId: 'v-1', change: 'added' });
+  // Not awaited: a second read would wait for the held one.
+  env.runTimers();
+  await new Promise((resolve) => setImmediate(resolve));
+  const reads = env.gets().length;
+  read.resolve(soundboardBody('111'));
+  await loading;
+  assert.equal(reads, 1, 'only the first read is on its way');
 });
 
 test('a board change before the first read does nothing', async () => {
@@ -926,21 +913,6 @@ test('a soundboard change of another guild, or without a guild, re-reads nothing
   assert.equal(env.gets().length, 1);
 });
 
-test('a board change re-reads on a missing item or an unknown kind, never on an addition or an unrelated update', async () => {
-  const cases = [
-    [{ guildId: '111', change: 'updated' }, 1],
-    [{ guildId: '111', itemId: 'v-9', change: 'moved' }, 1],
-    [{ guildId: '111', itemId: 'v-9', change: 'updated' }, 0],
-    [{ guildId: '111', itemId: 's-boom', change: 'added' }, 0],
-  ];
-  for (const [payload, expected] of cases) {
-    const env = await loaded();
-    env.store.handleBoardChanged(payload);
-    await env.runTimers();
-    assert.equal(env.gets().length, expected, JSON.stringify(payload));
-  }
-});
-
 test('a sound or a category that is not in the soundboard is refused without a request', async () => {
   const body = soundboardBody('111');
   // A sound whose board summary is missing cannot carry a favorite.
@@ -1126,70 +1098,6 @@ test("the server's copy of a category wins, and an answer about another one is i
   assert.equal(categoryOf(env.store, 'c-m').name, 'Mèmes');
 });
 
-test('a sound already there is refused with its own code and message', async () => {
-  const env = await loaded();
-  const twice = await env.store.addSound('s-boom', 'c-b');
-  assert.equal(twice.code, 'already_added');
-  assert.match(twice.message, /déjà/);
-  assert.equal(env.calls.length, 0);
-});
-
-test('an added sound goes to the category asked for when the answer omits it, unsorted when that category is unknown', async () => {
-  const added = (itemId) => ({ entry: { itemId, position: 9, volume: 100, accelerator: null, item: { title: 'Nouveau', kind: 'audio', durationSec: 1, favorite: false } } });
-  const env = await loaded({
-    routes: {
-      'PUT /overlay/soundboard/entries/v-1': () => added('v-1'),
-      'PUT /overlay/soundboard/entries/v-2': () => added('v-2'),
-    },
-  });
-  assert.equal((await env.store.addSound('v-1', 'c-b')).ok, true);
-  assert.equal(entryOf(env.store, 'v-1').categoryId, 'c-b');
-  assert.equal((await env.store.addSound('v-2', 'c-ghost')).ok, true);
-  assert.equal(entryOf(env.store, 'v-2').categoryId, null);
-  assert.deepEqual(env.events, ['data', 'data']);
-  assert.equal(env.gets().length, 0);
-});
-
-test('an add answered about another sound re-reads instead of adding it', async () => {
-  const env = await loaded({
-    routes: {
-      'PUT /overlay/soundboard/entries/v-1': () => ({ entry: { itemId: 'v-other', categoryId: null, position: 3, volume: 100, accelerator: null, item: { title: 'Autre' } } }),
-    },
-  });
-  assert.equal((await env.store.addSound('v-1')).ok, true);
-  assert.equal(entryOf(env.store, 'v-other'), undefined);
-  assert.equal(env.gets().length, 1);
-});
-
-test('removing a sound that is not there sends nothing', async () => {
-  const env = await loaded();
-  assert.deepEqual(await env.store.removeSound('ghost'), { ok: true });
-  assert.deepEqual(env.calls, []);
-  assert.deepEqual(env.events, []);
-  assert.deepEqual(itemIds(env.store), ['s-boom', 's-bruh', 's-door']);
-});
-
-test('a removal repaints at once, and again when the server refuses it', async () => {
-  const env = await loaded({ routes: { 'DELETE /overlay/soundboard/entries/s-boom': httpError(503, 'unavailable') } });
-  assert.equal((await env.store.removeSound('s-bruh')).ok, true);
-  assert.deepEqual(env.events, ['data']);
-  env.events.length = 0;
-  assert.equal((await env.store.removeSound('s-boom')).ok, false);
-  assert.deepEqual(env.events, ['data', 'data']);
-});
-
-test('a refused removal never doubles a sound that a re-read brought back', async () => {
-  const removal = held();
-  const env = await loaded({ routes: { 'DELETE /overlay/soundboard/entries/s-bruh': removal.route } });
-  const pending = env.store.removeSound('s-bruh');
-  assert.ok(await sent(removal));
-  // A soundboard.changed re-read lands while the removal runs.
-  await env.store.load('111');
-  removal.reject(httpError(503, 'unavailable'));
-  assert.equal((await pending).ok, false);
-  assert.deepEqual(itemIds(env.store), ['s-boom', 's-bruh', 's-door']);
-});
-
 test('a bad category name is refused with its code, without a request', async () => {
   const env = await loaded();
   for (const result of [await env.store.createCategory('   '), await env.store.renameCategory('c-m', '')]) {
@@ -1321,17 +1229,17 @@ test('a write is refused for a device without member, and before the first read 
   assert.deepEqual(await guest.store.setVolume('s-boom', 10), { ok: false, code: 'member_required', message: ERROR_MESSAGES.member_required });
   const read = held();
   const env = harness({ routes: { 'GET /overlay/soundboard': read.route } });
-  const before = await env.store.removeSound('s-boom');
+  const before = await env.store.setVolume('s-boom', 10);
   assert.equal(before.code, 'not_loaded');
   assert.ok(before.message);
   const loading = env.store.ensureLoaded();
-  const during = await env.store.removeSound('s-boom');
+  const during = await env.store.setVolume('s-boom', 10);
   assert.equal(during.code, 'not_loaded');
   assert.ok(during.message);
   assert.equal(env.writes().length, 0);
   read.resolve(soundboardBody('111'));
   await loading;
-  assert.equal((await env.store.removeSound('s-boom')).ok, true);
+  assert.equal((await env.store.setVolume('s-boom', 10)).ok, true);
 });
 
 test('a read-only refusal repaints the tab even when the write guessed nothing', async () => {
@@ -1362,13 +1270,6 @@ test('every write that lands after a guild switch reports it and leaves the new 
       run: (store) => store.setCategoryShortcut('c-m', 'Ctrl+Alt+X'),
       answer: { category: { id: 'c-m', name: 'Mèmes', position: 0, randomAccelerator: 'Ctrl+Alt+X' } },
     },
-    {
-      name: 'add',
-      route: 'PUT /overlay/soundboard/entries/v-1',
-      run: (store) => store.addSound('v-1', 'c-m'),
-      answer: { entry: { itemId: 'v-1', categoryId: 'c-m', position: 3, volume: 100, accelerator: null, item: { title: 'Nouveau', kind: 'audio', durationSec: 1, favorite: false } } },
-    },
-    { name: 'remove', route: 'DELETE /overlay/soundboard/entries/s-bruh', run: (store) => store.removeSound('s-bruh'), answer: { itemId: 's-bruh', deleted: true } },
     {
       name: 'create category',
       route: 'POST /overlay/soundboard/categories',

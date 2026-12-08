@@ -20,7 +20,7 @@ use lc_mic_ring::install::{
 };
 use lc_mic_setup::cli::{parse_endpoint, Command, EndpointId, Exit};
 use lc_mic_setup::plan::{self, Backup};
-use lc_mic_setup::status::{self, Status};
+use lc_mic_setup::status::{self, unix_now, LastFailure, Status};
 
 use registry::{dword, sz, Res};
 
@@ -114,6 +114,20 @@ fn execute(system: &mut impl System, command: &Command) -> Exit {
         Command::Disable => set_disabled(system, true),
         Command::Enable => set_disabled(system, false),
     };
+    // The overlay runs the command elevated and sees only its exit code:
+    // the failure goes where `status` reads it, until a command succeeds.
+    // « Nothing installed » is an answer, not a failure.
+    let recorded = match &result {
+        Ok(()) => registry::clear_failure(),
+        Err(failure) if failure.exit == Exit::NotInstalled => Ok(()),
+        Err(failure) => registry::write_failure(&LastFailure::new(
+            unix_now(),
+            &format!("{:?}: {}", failure.exit, failure.message),
+        )),
+    };
+    if let Err(message) = recorded {
+        system.log(&format!("last failure not recorded: {message}"));
+    }
     match result {
         Ok(()) => Exit::Ok,
         Err(failure) => {
@@ -226,6 +240,9 @@ fn uninstall(system: &mut impl System) -> Step<()> {
     let registered = registry::com_registered().map_err(fail(Exit::Registry))?;
     if installed.is_none() && !registered {
         let _notes = system.delete_dlls(None);
+        // A failure left by an installation that never went through is
+        // all the uninstaller came for.
+        registry::clear_failure().map_err(fail(Exit::Registry))?;
         return Err(fail(Exit::NotInstalled)(
             "the microphone APO is not installed".to_owned(),
         ));
@@ -280,6 +297,7 @@ fn read_status() -> Res<Status> {
             disabled: i.disabled,
             backup: i.backup.is_some_and(|b| Backup::from_text(&b).is_some()),
         }),
+        last_failure: registry::read_failure()?,
     })
 }
 

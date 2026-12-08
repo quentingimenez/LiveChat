@@ -133,7 +133,7 @@ impl CommandKey {
         matches!(self, Self::HideSend | Self::HideTalk)
     }
 
-    /// `true` pour les commandes qui envoient du contenu sur le stream.
+    /// `true` pour les commandes qui envoient du contenu sur les overlays.
     pub const fn is_media_command(self) -> bool {
         matches!(
             self,
@@ -675,6 +675,51 @@ mod tests {
                     command.name_for(Lang::En)
                 );
             }
+        }
+    }
+
+    /// Every description shown by Discord, command and options, in both
+    /// languages.
+    fn shown_descriptions() -> Vec<(String, &'static str)> {
+        let mut shown = Vec::new();
+        for command in COMMANDS {
+            let name = command.name_for(Lang::En);
+            for lang in [Lang::Fr, Lang::En] {
+                shown.push((format!("/{name} ({lang})"), command.description.get(lang)));
+                for option in command.options {
+                    let option_name = option.name.get(Lang::En);
+                    shown.push((
+                        format!("/{name} {option_name} ({lang})"),
+                        option.description.get(lang),
+                    ));
+                }
+            }
+        }
+        shown
+    }
+
+    /// LiveChat shows media on the overlays of the server's members: it has
+    /// nothing to do with a stream any more, and its commands must not say so.
+    #[test]
+    fn no_description_speaks_of_a_stream() {
+        for (place, text) in shown_descriptions() {
+            assert!(
+                !text.to_lowercase().contains("stream"),
+                "{place} still speaks of a stream: {text:?}"
+            );
+        }
+    }
+
+    /// Discord rejects the whole bulk registration when one description is
+    /// empty or longer than 100 characters.
+    #[test]
+    fn descriptions_fit_the_discord_limit() {
+        for (place, text) in shown_descriptions() {
+            let length = text.chars().count();
+            assert!(
+                (1..=100).contains(&length),
+                "{place} has {length} characters: {text:?}"
+            );
         }
     }
 

@@ -288,7 +288,19 @@ struct Inner {
     /// memory. A silent asset has none.
     loudness: HashMap<String, f32>,
     jobs: VecDeque<Job>,
+    /// The job the decoding thread took is a play (or a preview)...
+    play_in_flight: bool,
+    /// ...that a [`Cache::cancel_plays`] cancelled since.
+    in_flight_cancelled: bool,
     stopped: bool,
+}
+
+impl Inner {
+    /// The play being processed was cancelled (once: the flag is spent).
+    fn take_cancelled(&mut self) -> bool {
+        self.play_in_flight = false;
+        std::mem::take(&mut self.in_flight_cancelled)
+    }
 }
 
 /// The cache, shared by the sync, the commands and the decoding thread.
@@ -316,6 +328,8 @@ impl Cache {
                 clips: ClipLru::new(clip_budget),
                 loudness: HashMap::new(),
                 jobs: VecDeque::new(),
+                play_in_flight: false,
+                in_flight_cancelled: false,
                 stopped: false,
             }),
             wake: Condvar::new(),
@@ -532,6 +546,8 @@ impl Cache {
                 return None;
             }
             if let Some(job) = inner.jobs.pop_front() {
+                inner.play_in_flight = matches!(job, Job::Play { .. });
+                inner.in_flight_cancelled = false;
                 return Some(job);
             }
             inner = self
@@ -545,6 +561,15 @@ impl Cache {
     #[cfg(test)]
     pub fn take_jobs(&self) -> Vec<Job> {
         self.lock().jobs.drain(..).collect()
+    }
+
+    /// Forgets the plays and previews waiting for their decoding, the one
+    /// being decoded included (`soundboard_stop`): their clips are still
+    /// kept, nothing plays.
+    pub fn cancel_plays(&self) {
+        let mut inner = self.lock();
+        inner.jobs.retain(|job| !matches!(job, Job::Play { .. }));
+        inner.in_flight_cancelled = inner.play_in_flight;
     }
 
     /// Ends [`Cache::wait_job`].
@@ -567,6 +592,7 @@ impl Cache {
         {
             let mut inner = self.lock();
             if let Some(clip) = inner.clips.get(&asset_id) {
+                let play = play.filter(|_| !inner.take_cancelled());
                 return play.map(|(item_id, gain, preview)| Delivery::Play {
                     item_id,
                     clip,
@@ -592,6 +618,7 @@ impl Cache {
                 if play.is_some() || fits {
                     inner.clips.insert(&asset_id, Arc::clone(&clip));
                 }
+                let play = play.filter(|_| !inner.take_cancelled());
                 drop(inner);
                 play.map(|(item_id, gain, preview)| Delivery::Play {
                     item_id,
@@ -1186,6 +1213,56 @@ mod tests {
             cache.process(again),
             Some(Delivery::Play { preview: true, .. })
         ));
+        cache.stop();
+    }
+
+    #[test]
+    fn a_cancel_drops_the_plays_waiting_for_their_decoding() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::new(dir.path().to_path_buf(), CLIP_BUDGET_BYTES);
+        std::fs::write(dir.path().join("tone.media"), fixture()).unwrap();
+        cache.track(Some(&snapshot(json!([entry(
+            "i",
+            Some("tone"),
+            Some("https://x/1"),
+            false
+        )]))));
+        // One being decoded, two waiting: a play and a preview.
+        assert!(matches!(
+            cache.lookup("i", "tone", 1.0, false),
+            Lookup::Queued
+        ));
+        let decoding = cache.wait_job().unwrap();
+        assert!(matches!(decoding, Job::Play { .. }));
+        assert!(matches!(
+            cache.lookup("i", "tone", 1.0, false),
+            Lookup::Queued
+        ));
+        assert!(matches!(
+            cache.lookup("i", "tone", 1.0, true),
+            Lookup::Queued
+        ));
+        cache.cancel_plays();
+        let left = cache.take_jobs();
+        assert!(
+            left.iter().all(|job| matches!(job, Job::Preload { .. })),
+            "{left:?}"
+        );
+        // The decoding ends: the clip is kept, nothing plays.
+        assert!(cache.process(decoding).is_none(), "a cancelled play");
+        assert!(matches!(
+            cache.lookup("i", "tone", 1.0, false),
+            Lookup::Clip(_)
+        ));
+        // A play asked after the cancel goes through.
+        cache.lookup("i", "missing", 1.0, false);
+        let after = Job::Play {
+            item_id: "i".into(),
+            asset_id: "tone".into(),
+            gain: 1.0,
+            preview: false,
+        };
+        assert!(cache.process(after).is_some());
         cache.stop();
     }
 

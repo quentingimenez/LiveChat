@@ -367,7 +367,11 @@ impl SoundboardState {
     /// Runs an action; never waits on audio.
     pub fn run(&self, action: &SoundboardAction) -> Result<(), PlayError> {
         match action {
-            SoundboardAction::Stop => return self.send(Command::Stop),
+            SoundboardAction::Stop => {
+                // A sound still decoding does not start after the stop.
+                self.cache.cancel_plays();
+                return self.send(Command::Stop);
+            }
             SoundboardAction::PauseToggle => return self.send(Command::PauseToggle),
             SoundboardAction::Replay => return self.send(Command::Replay),
             _ => {}
@@ -1027,6 +1031,40 @@ mod tests {
             engine.shutdown();
         }
         assert_eq!(state.run(&preview("ia")), Err(PlayError::NoEngine));
+    }
+
+    #[test]
+    fn a_stop_cancels_the_sounds_still_decoding() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(&dir, &["a"]);
+        let synced = snapshot(json!([entry("ia", None, "a")]));
+        state.replace_snapshot(Some(synced.clone()));
+        state.cache.track(Some(&synced));
+        // A play and a preview wait for the decoding; the stop comes first.
+        let play = SoundboardAction::Play {
+            item_id: "ia".into(),
+        };
+        let preview = SoundboardAction::Preview {
+            item_id: "ia".into(),
+        };
+        assert_eq!(state.run(&play), Ok(()));
+        assert_eq!(state.run(&preview), Ok(()));
+        assert_eq!(state.run(&SoundboardAction::Stop), Ok(()));
+        decode_all(&state);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            state.playback().playing.is_empty(),
+            "{:?}",
+            state.playback()
+        );
+        assert!(!state.is_audible(), "a sound played after the stop");
+        // Decoded now: the next play plays.
+        assert_eq!(state.run(&play), Ok(()));
+        assert_eq!(playing(&state), ["ia"]);
+        let engine = lock(&state.engine).take();
+        if let Some(mut engine) = engine {
+            engine.shutdown();
+        }
     }
 
     #[test]

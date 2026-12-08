@@ -176,6 +176,8 @@ pub fn mix_tap(app: &AppHandle<Wry>) -> Option<lc_audio::tap::MixTap>;
 | `soundboard_outputs_get` | `{}` | `{ outputs: [{ id, name, default }] }` |
 
 - `Playback = { playing: [{ itemId, positionMs, durationMs, paused }], mode: "cut" | "overlap" }`.
+- `soundboard_stop` annule aussi les sons et aperçus demandés qui attendent encore leur décodage :
+  aucun ne démarre après l'arrêt (le son décodé reste en mémoire pour la prochaine lecture).
 - `overlay://soundboard-playback` (`Playback`), `overlay://soundboard-cache` (même charge que
   `soundboard_cache_get`), `overlay://soundboard-changed` (`{ guildId }`).
 - `soundboard_outputs_get` **n'est pas dans le contrat** : la section de réglages en a besoin pour

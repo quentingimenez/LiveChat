@@ -3,11 +3,15 @@
 // voice, « Fixe » the gain), the dB sliders saved in dB (mute at the first
 // position), the voice line read from `soundboard_levels_get` on opening, the
 // « Suivre ma voix » mode greyed without the LiveChat microphone, and the live
-// level meter: started only by the user's click (`soundboard_meter_start`
-// opens the microphone), then polled through `soundboard_levels_get` while it
-// runs, stopped by « Arrêter », by the shell (`running: false`) and by leaving
-// the page (`soundboard_meter_stop`). Also the « Jouer » list of the active
-// guild's sounds, to compare levels without leaving the page.
+// level meter, which has no button: it runs while the settings page is shown
+// and visible. One `soundboard_meter_start` (it opens the microphone) when the
+// page is entered or the window shows again, never from the 50 ms poll of
+// `soundboard_levels_get` nor from a repaint; `soundboard_meter_stop` as soon
+// as the page is left, the window hidden or the page put away, also when the
+// start answers after that; a start whose voice cannot be measured keeps
+// polling (the sound bar works) and is not tried again by the polls. Also the
+// « ▶ Jouer » list of the active guild's sounds, a preview heard in the
+// headphones only (`soundboard_preview`, never `soundboard_play`).
 
 import assert from 'node:assert/strict';
 import { beforeEach, test } from 'node:test';
@@ -20,6 +24,10 @@ let deviceSettings;
 let micView;
 let levels;
 let meterVoice;
+// When set, `soundboard_meter_start` answers only once this promise settles.
+let startGate;
+// When set, `soundboard_meter_start` fails.
+let startFails;
 const commands = [];
 const INSTALLED = Object.freeze({ available: true, installed: true, disabled: false, endpoint: 'mic', endpointName: 'Micro', devices: [] });
 
@@ -67,8 +75,17 @@ const { view, byId, emitDocument, emitWindow } = installFakeSettingsDom(async (c
       return micView;
     case 'soundboard_levels_get':
       return levels;
-    case 'soundboard_meter_start':
-      return { voice: meterVoice };
+    case 'soundboard_meter_start': {
+      const voice = meterVoice;
+      if (startGate) {
+        await startGate;
+      }
+      if (startFails) {
+        throw new Error('helper_failed');
+      }
+      commands.push({ name: 'soundboard_meter_start:answered' });
+      return { voice };
+    }
     case 'soundboard_playback_get':
       return { playing: [], mode: 'cut' };
     case 'soundboard_cache_get':
@@ -84,7 +101,9 @@ const { state } = await import('../../web/app/core/state.js');
 const { renderView } = await import('../../web/app/views/view.js');
 const { loadDeviceSettings } = await import('../../web/app/views/settings.js');
 const { loadMicSetup } = await import('../../web/app/views/mic-settings.js');
-const { MIC_GAIN_RANGE, gainToSlider } = await import('../../web/app/core/sound-engine.js');
+const { METER_START_FAILED, MIC_GAIN_RANGE, PREVIEW_NOTE, gainToSlider, meterVoiceNote } = await import(
+  '../../web/app/core/sound-engine.js'
+);
 
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const count = (name) => commands.filter((call) => call.name === name).length;
@@ -115,20 +134,37 @@ async function openPage() {
   await wait(10);
 }
 
+// Leaving the page the way the header and the rail do: the page changes,
+// then the view is painted again.
+function leavePage() {
+  state.page = 'guild';
+  renderView();
+}
+
+function setVisibility(visibility) {
+  document.visibilityState = visibility;
+  emitDocument('visibilitychange');
+}
+
+const RUNNING = Object.freeze({ running: true, voiceDb: null, soundDb: null, voiceLufs: -24, micGainDb: -6 });
+
 beforeEach(async () => {
-  // A meter left running by a test is stopped by leaving the page.
+  // The meter of the previous test is stopped by leaving the page.
   if (state.page === 'settings') {
-    state.page = 'guild';
-    await wait(120);
+    leavePage();
   }
+  document.visibilityState = 'visible';
+  startGate = null;
+  startFails = false;
+  await wait(80);
   deviceSettings = { soundboard: { monitor: false, micMode: 'voice', micOffsetDb: 0, micGainDb: 0, voiceLufs: null } };
   micView = { ...INSTALLED };
-  levels = { running: false, voiceDb: null, soundDb: null, voiceLufs: -24, micGainDb: -6 };
+  levels = { ...RUNNING };
   meterVoice = 'ok';
   state.guilds = [];
   state.activeGuildId = null;
-  await openPage();
   commands.length = 0;
+  await openPage();
 });
 
 test('« Suivre ma voix » shows the offset to the voice and the voice line', async () => {
@@ -199,34 +235,196 @@ test('without the LiveChat microphone, « Suivre ma voix » is greyed and says w
   assert.equal(byId('settings-soundboard-mic-mode-voice').disabled, false);
 });
 
-test('the meter opens the microphone only on the click, then polls the levels', async () => {
-  await wait(150);
-  assert.equal(count('soundboard_meter_start'), 0, 'the microphone opens without a click');
-  assert.equal(textOf(byId('settings-soundboard-meter-voice-db')), '—', 'a silent bar reads a dash');
-  levels = { running: true, voiceDb: -30, soundDb: -12, voiceLufs: -24, micGainDb: -6 };
-  await fire('settings-soundboard-meter', 'click');
-  assert.equal(count('soundboard_meter_start'), 1);
-  assert.equal(textOf(byId('settings-soundboard-meter')), 'Arrêter');
-  await wait(200);
-  assert.ok(count('soundboard_levels_get') >= 2, `${count('soundboard_levels_get')} polls`);
+test('the meter has no button: no « Tester mes niveaux » nor « Arrêter »', () => {
+  assert.equal(byId('settings-soundboard-meter'), null, 'the meter button is still painted');
+  const panel = view.querySelector('.settings-meter-panel');
+  assert.ok(panel, 'no meter panel');
+  assert.equal(panel.querySelectorAll('button').length, 0, 'a button in the meter panel');
+  assert.doesNotMatch(textOf(panel), /Tester mes niveaux|Arrêter|Ouverture du micro/);
+  assert.doesNotMatch(textOf(view), /Tester mes niveaux/);
+});
+
+test('entering the settings page starts the meter once, repaints do not start it again', async () => {
+  assert.equal(count('soundboard_meter_start'), 1, 'the meter does not start on entering the page');
+  renderView();
+  renderView();
+  await loadDeviceSettings();
+  await wait(60);
+  assert.equal(count('soundboard_meter_start'), 1, 'a repaint starts the meter again');
+});
+
+test('50 polls of the levels never call soundboard_meter_start', async () => {
+  levels = { ...RUNNING, voiceDb: -30, soundDb: -12 };
+  const deadline = Date.now() + 6000;
+  while (count('soundboard_levels_get') < 50 && Date.now() < deadline) {
+    await wait(50);
+  }
+  assert.ok(count('soundboard_levels_get') >= 50, `${count('soundboard_levels_get')} polls in 6 s`);
   assert.equal(count('soundboard_meter_start'), 1, 'a poll starts the meter again');
   assert.equal(byId('settings-soundboard-meter-voice').style.width, '50%');
   assert.equal(byId('settings-soundboard-meter-sound').style.width, '80%');
   assert.equal(textOf(byId('settings-soundboard-meter-voice-db')), '−30 dB');
   assert.equal(textOf(byId('settings-soundboard-meter-sound-db')), '−12 dB');
-
-  await fire('settings-soundboard-meter', 'click');
-  assert.equal(count('soundboard_meter_stop'), 1, '« Arrêter » does not stop the meter');
-  assert.equal(textOf(byId('settings-soundboard-meter')), 'Tester mes niveaux');
-  await wait(60);
-  const polls = count('soundboard_levels_get');
-  await wait(150);
-  assert.equal(count('soundboard_levels_get'), polls, 'still polling after « Arrêter »');
 });
 
+test('leaving the page stops the meter at once, before any poll', async () => {
+  await wait(100);
+  assert.equal(count('soundboard_meter_stop'), 0);
+  leavePage();
+  await wait(0);
+  assert.equal(count('soundboard_meter_stop'), 1, 'the microphone stays open after leaving');
+  const polls = count('soundboard_levels_get');
+  await wait(150);
+  assert.equal(count('soundboard_levels_get'), polls, 'still polling after leaving');
+  assert.equal(count('soundboard_meter_stop'), 1, 'stopped twice');
+});
+
+test('the window hidden stops the meter, shown again restarts it once', async () => {
+  await wait(60);
+  setVisibility('hidden');
+  await wait(0);
+  assert.equal(count('soundboard_meter_stop'), 1, 'the microphone stays open behind a hidden window');
+  assert.equal(textOf(byId('settings-soundboard-meter-note')), '', 'a note is left under a stopped meter');
+  const polls = count('soundboard_levels_get');
+  await wait(150);
+  assert.equal(count('soundboard_levels_get'), polls, 'still polling while hidden');
+  assert.equal(count('soundboard_meter_start'), 1, 'started while hidden');
+
+  setVisibility('visible');
+  setVisibility('visible');
+  await wait(100);
+  assert.equal(count('soundboard_meter_start'), 2, 'shown again: not started exactly once more');
+  assert.ok(count('soundboard_levels_get') > polls, 'not polling again once shown');
+});
+
+test('the window shown again elsewhere than the settings page starts nothing', async () => {
+  leavePage();
+  setVisibility('hidden');
+  setVisibility('visible');
+  await wait(60);
+  assert.equal(count('soundboard_meter_start'), 1);
+});
+
+test('the page put away (pagehide) stops the meter and its polling', async () => {
+  await wait(60);
+  emitWindow('pagehide', { persisted: false });
+  await wait(0);
+  assert.equal(count('soundboard_meter_stop'), 1, 'the microphone stays open');
+  const polls = count('soundboard_levels_get');
+  await wait(150);
+  assert.equal(count('soundboard_levels_get'), polls, 'still polling');
+});
+
+for (const [name, away] of [
+  ['the page left', leavePage],
+  ['the window hidden', () => setVisibility('hidden')],
+]) {
+  test(`a start answering after ${name} closes the microphone again`, async () => {
+    leavePage();
+    await wait(60);
+    let open;
+    startGate = new Promise((resolve) => {
+      open = resolve;
+    });
+    commands.length = 0;
+    await openPage();
+    assert.equal(count('soundboard_meter_start'), 1);
+    away();
+    await wait(0);
+    open();
+    await wait(20);
+    const answered = commands.findIndex((call) => call.name === 'soundboard_meter_start:answered');
+    const stopped = commands.findLastIndex((call) => call.name === 'soundboard_meter_stop');
+    assert.ok(answered >= 0, 'the start never answered');
+    assert.ok(stopped > answered, 'no soundboard_meter_stop after the late start answer');
+    await wait(150);
+    assert.equal(count('soundboard_levels_get'), 0, 'polling after a late start answer');
+  });
+}
+
+test('back on the page before the start answers, the meter runs and stays open', async () => {
+  leavePage();
+  await wait(60);
+  let open;
+  startGate = new Promise((resolve) => {
+    open = resolve;
+  });
+  commands.length = 0;
+  await openPage();
+  leavePage();
+  await openPage();
+  startGate = null;
+  open();
+  await wait(150);
+  assert.equal(count('soundboard_meter_stop'), 0, 'the microphone is closed though the page is shown');
+  assert.ok(count('soundboard_levels_get') >= 2, 'not polling once back on the page');
+});
+
+test('the note says why the voice is not measured as soon as the start answers, no repaint needed', async () => {
+  leavePage();
+  await wait(60);
+  let open;
+  startGate = new Promise((resolve) => {
+    open = resolve;
+  });
+  meterVoice = 'apo_disabled';
+  await openPage();
+  assert.equal(textOf(byId('settings-soundboard-meter-note')), '');
+  open();
+  await wait(5);
+  assert.equal(textOf(byId('settings-soundboard-meter-note')), meterVoiceNote('apo_disabled'));
+});
+
+test('a failed start says so under the meter, polls nothing and is not tried again', async () => {
+  leavePage();
+  await wait(60);
+  startFails = true;
+  commands.length = 0;
+  await openPage();
+  await wait(60);
+  const reads = count('soundboard_levels_get');
+  await wait(150);
+  assert.equal(count('soundboard_meter_start'), 1, 'the failed start is tried again');
+  assert.equal(count('soundboard_levels_get'), reads, 'polling without a meter');
+  assert.equal(textOf(byId('settings-soundboard-meter-note')), METER_START_FAILED);
+  renderView();
+  assert.equal(textOf(byId('settings-soundboard-meter-note')), METER_START_FAILED, 'a repaint drops the note');
+
+  startFails = false;
+  setVisibility('hidden');
+  setVisibility('visible');
+  await wait(60);
+  assert.equal(count('soundboard_meter_start'), 2, 'shown again: not tried again');
+  assert.equal(textOf(byId('settings-soundboard-meter-note')), '', 'the failure is still said once started');
+});
+
+test('the page changed without a paint of the view: the next poll stops the meter', async () => {
+  await wait(60);
+  state.page = 'guild';
+  await wait(120);
+  assert.equal(count('soundboard_meter_stop'), 1, 'the microphone stays open');
+  const polls = count('soundboard_levels_get');
+  await wait(150);
+  assert.equal(count('soundboard_levels_get'), polls, 'still polling');
+});
+
+for (const voice of ['apo_missing', 'apo_disabled', 'mic_failed']) {
+  test(`a start answering ${voice} keeps polling, says why and is not tried again`, async () => {
+    leavePage();
+    await wait(60);
+    meterVoice = voice;
+    levels = { ...RUNNING, voiceDb: null, soundDb: -12, voiceLufs: null, micGainDb: 0 };
+    commands.length = 0;
+    await openPage();
+    await wait(300);
+    assert.equal(count('soundboard_meter_start'), 1, 'the polls try the start again');
+    assert.ok(count('soundboard_levels_get') >= 3, `${count('soundboard_levels_get')} polls`);
+    assert.equal(textOf(byId('settings-soundboard-meter-sound-db')), '−12 dB', 'the sound bar does not move');
+    assert.match(textOf(byId('settings-soundboard-meter-note')), /micro/i, 'the note does not say why');
+  });
+}
+
 test('the meter stops polling once the shell has stopped it', async () => {
-  levels = { running: true, voiceDb: -20, soundDb: null, voiceLufs: -24, micGainDb: -6 };
-  await fire('settings-soundboard-meter', 'click');
   await wait(100);
   const page = view.children[0];
   levels = { ...levels, running: false };
@@ -235,37 +433,12 @@ test('the meter stops polling once the shell has stopped it', async () => {
   assert.equal(textOf(byId('settings-soundboard-meter-voice-db')), '—', 'the bars are not emptied');
   const polls = count('soundboard_levels_get');
   await wait(150);
-  assert.equal(count('soundboard_levels_get'), polls, 'still polling after the two minutes');
-  assert.equal(textOf(byId('settings-soundboard-meter')), 'Tester mes niveaux');
-});
-
-test('leaving the page stops the meter and its polling', async () => {
-  levels = { running: true, voiceDb: -20, soundDb: null, voiceLufs: -24, micGainDb: -6 };
-  await fire('settings-soundboard-meter', 'click');
-  await wait(100);
-  state.page = 'guild';
-  await wait(120);
-  assert.equal(count('soundboard_meter_stop'), 1, 'the microphone stays open after leaving');
-  const polls = count('soundboard_levels_get');
-  await wait(150);
-  assert.equal(count('soundboard_levels_get'), polls, 'still polling after leaving');
-  await openPage();
-});
-
-test('the meter button keeps the keyboard focus across start and stop', async () => {
-  levels = { running: true, voiceDb: -20, soundDb: null, voiceLufs: -24, micGainDb: -6 };
-  byId('settings-soundboard-meter').focus();
-  await fire('settings-soundboard-meter', 'click');
-  assert.equal(textOf(byId('settings-soundboard-meter')), 'Arrêter');
-  assert.equal(document.activeElement, byId('settings-soundboard-meter'), 'the focus is lost on start');
-  await fire('settings-soundboard-meter', 'click');
-  assert.equal(textOf(byId('settings-soundboard-meter')), 'Tester mes niveaux');
-  assert.equal(document.activeElement, byId('settings-soundboard-meter'), 'the focus is lost on stop');
+  assert.equal(count('soundboard_levels_get'), polls, 'still polling after the shell stopped');
+  assert.equal(count('soundboard_meter_start'), 1, 'a poll starts the meter again');
 });
 
 test('the voice line is written only when its text changes', async () => {
-  levels = { running: true, voiceDb: -20, soundDb: -20, voiceLufs: -24, micGainDb: -6 };
-  await fire('settings-soundboard-meter', 'click');
+  levels = { ...RUNNING, voiceDb: -20, soundDb: -20 };
   await wait(60);
   const line = byId('settings-soundboard-voice-status');
   const real = line.replaceChildren.bind(line);
@@ -281,49 +454,16 @@ test('the voice line is written only when its text changes', async () => {
   await wait(100);
   assert.equal(writes, 1, 'a new gain is not written');
   assert.match(textOf(line), /gain appliqué −4 dB/);
-  await fire('settings-soundboard-meter', 'click');
 });
 
-for (const [name, leave] of [
-  ['the window hidden', () => {
-    document.visibilityState = 'hidden';
-    emitDocument('visibilitychange');
-  }],
-  ['the page hidden for good', () => emitWindow('pagehide', { persisted: false })],
-]) {
-  test(`${name} stops the meter and its polling`, async () => {
-    levels = { running: true, voiceDb: -20, soundDb: null, voiceLufs: -24, micGainDb: -6 };
-    await fire('settings-soundboard-meter', 'click');
-    await wait(100);
-    leave();
-    await wait(0);
-    document.visibilityState = 'visible';
-    assert.equal(count('soundboard_meter_stop'), 1, 'the microphone stays open');
-    const polls = count('soundboard_levels_get');
-    await wait(150);
-    assert.equal(count('soundboard_levels_get'), polls, 'still polling');
-    assert.equal(textOf(byId('settings-soundboard-meter')), 'Tester mes niveaux');
-  });
-}
-
 test('a visible window leaves the meter running', async () => {
-  levels = { running: true, voiceDb: -20, soundDb: null, voiceLufs: -24, micGainDb: -6 };
-  await fire('settings-soundboard-meter', 'click');
   emitDocument('visibilitychange');
   await wait(100);
   assert.equal(count('soundboard_meter_stop'), 0);
-  await fire('settings-soundboard-meter', 'click');
+  assert.equal(count('soundboard_meter_start'), 1);
 });
 
-test('the meter says when the voice cannot be measured', async () => {
-  meterVoice = 'apo_disabled';
-  levels = { running: true, voiceDb: null, soundDb: -12, voiceLufs: null, micGainDb: 0 };
-  await fire('settings-soundboard-meter', 'click');
-  assert.match(textOf(byId('settings-soundboard-meter-note')), /désactivé.*« Micro \(soundboard\) »/);
-  await fire('settings-soundboard-meter', 'click');
-});
-
-test('« Jouer » plays a sound of the active guild', async () => {
+test('« ▶ Jouer » previews a sound of the active guild, never plays it', async () => {
   assert.equal(byId('settings-soundboard-play'), null, 'no guild: no sound to play');
   state.guilds = [
     {
@@ -343,10 +483,18 @@ test('« Jouer » plays a sound of the active guild', async () => {
       ['s-bruh', 'Bruh'],
     ],
   );
+  assert.equal(textOf(byId('settings-soundboard-play')), '▶ Jouer');
+  assert.equal(PREVIEW_NOTE, 'Le son de test ne part que dans ton casque ; la barre montre son niveau dans le micro.');
+  const note = byId('settings-soundboard-play-box').querySelector('.settings-meter-play-note');
+  assert.ok(note, 'no note under the picker');
+  assert.equal(note.tagName, 'P');
+  assert.ok(note.classList.contains('settings-hint'), 'the note is not a hint');
+  assert.equal(textOf(note), PREVIEW_NOTE);
   await fire('settings-soundboard-play-sound', 'change', { value: 's-bruh' });
   await fire('settings-soundboard-play', 'click');
   assert.deepEqual(
-    commands.filter((call) => call.name === 'soundboard_play').map((call) => call.payload),
+    commands.filter((call) => call.name === 'soundboard_preview').map((call) => call.payload),
     [{ itemId: 's-bruh' }],
   );
+  assert.equal(count('soundboard_play'), 0, 'the test sound goes to the microphone');
 });

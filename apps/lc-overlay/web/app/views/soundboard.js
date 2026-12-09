@@ -209,6 +209,12 @@ export function playSoundboardSound(itemId) {
   return store.play(itemId).then((result) => show(result));
 }
 
+// Previews a sound in the headphones only (the settings' test sound), a
+// failure said in a toast.
+export function previewSoundboardSound(itemId) {
+  return store.preview(itemId).then((result) => show(result));
+}
+
 // Reset between node tests: a fresh guild, view options and engine state.
 export function resetSoundboardForTests() {
   viewOptions.search = '';

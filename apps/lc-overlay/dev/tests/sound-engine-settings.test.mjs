@@ -173,7 +173,7 @@ test('a dB value reads with its sign and the real minus', () => {
 test('the voice line: unknown, learned, then the gain applied', () => {
   assert.equal(
     VOICE_UNKNOWN,
-    'Ta voix n’a pas encore été entendue : parle dans une application (Discord…) ou lance le test',
+    'Ta voix n’a pas encore été entendue : parle, cette page écoute ton micro',
   );
   assert.equal(voiceStatus({ micMode: 'voice', voiceLufs: null, micGainDb: 0, apoInstalled: true }), VOICE_UNKNOWN);
   assert.equal(

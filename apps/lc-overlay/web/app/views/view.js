@@ -11,6 +11,7 @@ import { openJoinDialog } from './join.js';
 import { renderGuildSettings } from './guild-settings.js';
 import { renderQueue } from './queue.js';
 import { mountSettingsNav, renderSettings } from './settings.js';
+import { followMeterPage } from './sound-engine-settings.js';
 import { closeSoundboardDetail, renderSoundboard, subscribeSoundboard } from './soundboard.js';
 
 // Identity of the view currently in #view. Repainting the same view keeps its
@@ -81,6 +82,8 @@ export function renderView() {
   const keepScroll = viewScrollToKeep({ previousView, nextView, scrollTop });
   view.scrollTop = keepScroll;
   paintedView = nextView;
+  // Entering or leaving the settings page starts or stops the level meter.
+  followMeterPage();
 }
 
 // The soundboard repaints itself when its data or a local choice (drawer,

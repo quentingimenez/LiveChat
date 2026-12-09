@@ -411,6 +411,11 @@ export function createSoundboardStore(deps) {
       return run('soundboard_play', { itemId }, { failed: cacheStateOf(store.cache, itemId) === 'failed' });
     },
 
+    // The settings' test sound: heard in the headphones only.
+    preview(itemId) {
+      return run('soundboard_preview', { itemId }, { failed: cacheStateOf(store.cache, itemId) === 'failed' });
+    },
+
     transport(action) {
       const name = TRANSPORT_COMMANDS[action];
       if (!name) {

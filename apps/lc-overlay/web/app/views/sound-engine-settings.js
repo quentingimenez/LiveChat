@@ -10,17 +10,20 @@
 // key capture and the meter, and saves through `settings_set` like the rest of
 // the page.
 //
-// The meter opens the microphone (`soundboard_meter_start`): only on the
-// user's click, never on a poll. While it runs, `soundboard_levels_get` is
-// polled every 50 ms; the polling ends with « Arrêter », when the shell says
-// the meter stopped (after two minutes) and when the page is left, which also
-// stops the meter.
+// The meter has no button: it runs while the settings page is shown and
+// visible. One `soundboard_meter_start` (it opens the microphone if no
+// application has it) when the page is entered or the window shows again,
+// never from a poll or a repaint; then `soundboard_levels_get` is polled
+// every 50 ms, which renews the shell's 2 s lease. Leaving the page, hiding
+// the window or putting the page away stops it (`soundboard_meter_stop`) at
+// once; the polling also ends when the shell says the meter stopped.
 
 import { h } from '../core/dom.js';
 import { invoke } from '../core/ipc.js';
 import { idleMeter, meterPercent, meterReadout, step } from '../core/level-meter.js';
 import {
   ENGINE_SECTION_TITLE,
+  METER_START_FAILED,
   MIC_GAIN_RANGE,
   MONITOR_GAIN_RANGE,
   MODE_OPTIONS,
@@ -38,14 +41,14 @@ import {
   keyLabel,
   meterVoiceNote,
   outputOptions,
+  PREVIEW_NOTE,
   sliderToGain,
   voiceStatus,
 } from '../core/sound-engine.js';
 import { state } from '../core/state.js';
-import { notify } from '../core/toast.js';
 import { micApoState } from './mic-settings.js';
 import { applyPatch, controlRow, debounce, hint, rangeControl, section, switchRow } from './settings.js';
-import { playSoundboardSound, soundboardSounds, subscribeSoundboard } from './soundboard.js';
+import { previewSoundboardSound, soundboardSounds, subscribeSoundboard } from './soundboard.js';
 import { renderView } from './view.js';
 
 let outputs = null;
@@ -59,7 +62,6 @@ const METER_POLL_MS = 50;
 // The voice line is read again at most this often while the meter is off.
 const LEVELS_REFRESH_MS = 5000;
 const VOICE_STATUS_ID = 'settings-soundboard-voice-status';
-const METER_BUTTON_ID = 'settings-soundboard-meter';
 const METER_NOTE_ID = 'settings-soundboard-meter-note';
 
 // The last `soundboard_levels_get` answer, and when it was asked for.
@@ -68,6 +70,11 @@ let levelsAskedAt = null;
 // The engine settings last painted: the voice line is written in place.
 let shownEngine = null;
 const meter = {
+  // The page is shown and visible: the meter is wanted. Set once per entry,
+  // so a repaint or a poll never starts it again.
+  shown: false,
+  // The last `soundboard_meter_start` of this entry failed.
+  failed: false,
   running: false,
   starting: false,
   // `soundboard_meter_start`'s `voice`: whether the voice is measured.
@@ -97,14 +104,14 @@ subscribeSoundboard((kind) => {
   }
 });
 
-// A hidden or closed window stops the meter: the microphone is not left
-// open behind the user's back.
-document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'hidden') {
-    stopMeter();
-  }
+// A hidden window stops the meter, shown again on the settings page it
+// starts again; a page put away stops it: the microphone is not left open
+// behind the user's back.
+document.addEventListener('visibilitychange', () => followMeterPage());
+window.addEventListener('pagehide', () => {
+  meter.shown = false;
+  stopMeter();
 });
-window.addEventListener('pagehide', () => stopMeter());
 
 // Reads the outputs again (on opening the page, and on « Actualiser »).
 export async function loadOutputs() {
@@ -307,21 +314,19 @@ function paintBars() {
   }
 }
 
-function meterButtonLabel() {
-  return meter.starting ? 'Ouverture du micro…' : meter.running ? 'Arrêter' : 'Tester mes niveaux';
+// What the note under the meter says: why the voice is not measured, or
+// that the meter could not start.
+function meterNote() {
+  if (meter.running) {
+    return meterVoiceNote(meter.voice);
+  }
+  return meter.failed ? METER_START_FAILED : '';
 }
 
-// The meter's button, bars and note follow its state in place: no repaint,
-// so the button keeps the keyboard focus and the rest of the page is left
-// alone.
+// The meter's bars and note follow its state in place: no repaint.
 function syncMeter() {
-  const button = document.getElementById(METER_BUTTON_ID);
-  if (button) {
-    writeText(button, meterButtonLabel());
-    button.setAttribute('aria-busy', String(meter.starting));
-  }
   paintBars();
-  writeLiveHint(METER_NOTE_ID, meter.running ? meterVoiceNote(meter.voice) : '');
+  writeLiveHint(METER_NOTE_ID, meterNote());
 }
 
 function endPolling() {
@@ -332,7 +337,10 @@ function endPolling() {
   meter.bars = { voice: idleMeter(), sound: idleMeter() };
 }
 
+// Ends the polling and closes the microphone. A start still waiting for its
+// answer closes it when the answer lands (see `startMeter`).
 async function stopMeter() {
+  meter.failed = false;
   if (!meter.running) {
     return;
   }
@@ -341,14 +349,28 @@ async function stopMeter() {
   try {
     await invoke('soundboard_meter_stop');
   } catch (error) {
-    console.warn('Arrêt du test des niveaux impossible :', error);
+    console.warn('Arrêt du vu-mètre impossible :', error);
+  }
+}
+
+// Starts or stops the meter as the page and the window are shown or not:
+// after each paint of the view (the page changed, or not) and on a change of
+// the window's visibility. It starts once per entry, never on a repaint.
+export function followMeterPage() {
+  const shown = state.page === 'settings' && document.visibilityState === 'visible';
+  if (shown && !meter.shown) {
+    meter.shown = true;
+    startMeter();
+  } else if (!shown && meter.shown) {
+    meter.shown = false;
+    stopMeter();
   }
 }
 
 async function pollLevels() {
   if (state.page !== 'settings') {
-    // The page was left: the microphone is closed again.
-    stopMeter();
+    // The page was left without a paint of the view.
+    followMeterPage();
     return;
   }
   if (meter.polling) {
@@ -369,7 +391,8 @@ async function pollLevels() {
   levels = next;
   levelsAskedAt = Date.now();
   if (!next.running) {
-    // The shell stopped it (two minutes): nothing to stop here.
+    // The shell stopped it (its lease ran out): never started again from
+    // here, only on the next entry or when the window shows again.
     endPolling();
     syncMeter();
     return;
@@ -385,32 +408,44 @@ async function pollLevels() {
   writeVoiceStatus();
 }
 
-// The user's click: opens the microphone for the meter, then polls.
+// Opens the microphone for the meter, then polls. A voice that cannot be
+// measured (`apo_missing`, `apo_disabled`, `mic_failed`) still polls: the
+// sound bar works, the note says why.
 async function startMeter() {
   if (meter.running || meter.starting) {
     return;
   }
   meter.starting = true;
-  syncMeter();
+  meter.failed = false;
   let answer = null;
   try {
     answer = await invoke('soundboard_meter_start');
   } catch (error) {
-    notify('Le test des niveaux n’a pas pu démarrer.', true);
-    console.warn('Test des niveaux impossible :', error);
+    console.warn('Vu-mètre impossible :', error);
   } finally {
     meter.starting = false;
   }
-  if (answer && state.page === 'settings') {
-    meter.running = true;
-    meter.voice = answer.voice;
-    meter.bars = { voice: idleMeter(), sound: idleMeter() };
-    meter.lastAt = performance.now();
-    meter.timer = setInterval(pollLevels, METER_POLL_MS);
-  } else if (answer) {
-    invoke('soundboard_meter_stop').catch(() => {});
+  if (!answer) {
+    // Said under the meter; tried again on the next entry or when the
+    // window shows again, never from here.
+    meter.failed = meter.shown;
+    syncMeter();
+    return;
   }
+  if (!meter.shown) {
+    // The page was left or hidden while the microphone opened. Left and
+    // entered again meanwhile, this start serves the new entry.
+    invoke('soundboard_meter_stop').catch(() => {});
+    return;
+  }
+  meter.running = true;
+  meter.voice = answer.voice;
+  meter.bars = { voice: idleMeter(), sound: idleMeter() };
+  meter.lastAt = performance.now();
+  meter.timer = setInterval(pollLevels, METER_POLL_MS);
   syncMeter();
+  // The first levels at once: the voice line does not wait for the timer.
+  pollLevels();
 }
 
 function meterBar(kind, label) {
@@ -455,42 +490,24 @@ function playControls() {
     select,
     h(
       'button',
-      { class: 'btn', type: 'button', id: 'settings-soundboard-play', onClick: () => playPick && playSoundboardSound(playPick) },
+      { class: 'btn', type: 'button', id: 'settings-soundboard-play', onClick: () => playPick && previewSoundboardSound(playPick) },
       '\u25b6 Jouer',
     ),
+    h('p', { class: 'settings-hint settings-meter-play-note' }, PREVIEW_NOTE),
   ];
 }
 
-// The button on its own line, a row per bar (label, bar, dB), the « Jouer »
-// row, then the note. The button is never `disabled` while the microphone
-// opens (that would drop the focus): a second click is ignored instead.
+// A row per bar (label, bar, dB), the « Jouer » row, then the note.
 function meterRow() {
-  const label = meterButtonLabel();
   return controlRow(
     'Niveaux',
     h(
       'div',
       { class: 'settings-meter-panel' },
-      h(
-        'div',
-        { class: 'settings-meter-actions' },
-        h(
-          'button',
-          {
-            class: 'btn',
-            type: 'button',
-            id: METER_BUTTON_ID,
-            'aria-busy': String(meter.starting),
-            'data-text': label,
-            onClick: () => (meter.running ? stopMeter() : startMeter()),
-          },
-          label,
-        ),
-      ),
       meterBar('voice', 'Ma voix'),
       meterBar('sound', 'Soundboard'),
       h('div', { class: 'settings-meter-play', id: PLAY_BOX_ID }, ...playControls()),
-      liveHint(METER_NOTE_ID, meter.running ? meterVoiceNote(meter.voice) : ''),
+      liveHint(METER_NOTE_ID, meterNote()),
     ),
   );
 }

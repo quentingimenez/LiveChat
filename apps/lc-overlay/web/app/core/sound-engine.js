@@ -123,8 +123,10 @@ function lufsLabel(lufs) {
   return `${whole < 0 ? `−${-whole}` : whole} LUFS`;
 }
 
-export const VOICE_UNKNOWN =
-  'Ta voix n’a pas encore été entendue : parle dans une application (Discord…) ou lance le test';
+export const VOICE_UNKNOWN = 'Ta voix n’a pas encore été entendue : parle, cette page écoute ton micro';
+
+// Under the « Jouer » list: the test sound is a preview.
+export const PREVIEW_NOTE = 'Le son de test ne part que dans ton casque ; la barre montre son niveau dans le micro.';
 
 export const APO_MISSING_STATUS =
   'Micro LiveChat non installé : « Suivre ma voix » en a besoin, installe-le dans la section « Micro (soundboard) ».';
@@ -163,6 +165,9 @@ const METER_VOICE_NOTES = {
     'Micro LiveChat désactivé : ta voix n’est pas mesurée. Réactive-le dans la section « Micro (soundboard) ».',
   mic_failed: 'Ton micro n’a pas pu s’ouvrir : seul le niveau de la soundboard est mesuré.',
 };
+
+// Under the meter when `soundboard_meter_start` failed: nothing is measured.
+export const METER_START_FAILED = 'Le vu-mètre n’a pas pu démarrer : reviens sur cette page pour réessayer.';
 
 // Under the meter, why the voice is not measured (`soundboard_meter_start`'s
 // `voice`); nothing when it is.

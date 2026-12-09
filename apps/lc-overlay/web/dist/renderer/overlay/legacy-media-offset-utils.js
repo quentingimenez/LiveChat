@@ -1,4 +1,3 @@
-import { planSeek } from '../../../app/core/progressive-window.js';
 export function createOverlayLegacyMediaOffsetUtils(options) {
     const { getStartOffsetSec, logWarning } = options;
     function applyMediaStartOffset(element, startOffsetSec) {
@@ -31,9 +30,6 @@ export function createOverlayLegacyMediaOffsetUtils(options) {
         });
     }
     return {
-        applyMediaStartOffset,
-        // `overlay.js` is a classic script: it reaches the ESM helpers through
-        // this object rather than an import (see index.js).
-        planSeek
+        applyMediaStartOffset
     };
 }

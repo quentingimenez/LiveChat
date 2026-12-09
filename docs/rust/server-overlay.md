@@ -286,6 +286,20 @@ sig = HMAC-SHA256(MEDIA_URL_SECRET, "assetId|clientId|exp")
   progressif grandissant n'a pas de taille connue (`Accept-Ranges: none`), donc
   un `Range` ne peut pas y chercher : la route ouvre une nouvelle sortie à
   `startCs` (ou remuxe une fenêtre du fichier pour un asset `READY`) ;
+- l'overlay lit ces fenêtres lui-même (`fetch`) et les ajoute toutes à un seul
+  tampon Media Source, chacune à sa position absolue
+  (`apps/lc-overlay/web/app/core/progressive-player.js`). L'élément `<video>`
+  ne change jamais de source : une position déjà reçue rejoue sans requête, une
+  autre ouvre une fenêtre pendant que la dernière image reste affichée. Quand le
+  navigateur manque de place, il oublie la partie la plus éloignée de la tête de
+  lecture, redemandée si on y revient. L'overlay coupe une fenêtre dont il n'a
+  plus besoin (seek ailleurs, données déjà reçues devant elle, média arrêté), ce
+  qui arrête sa sortie côté serveur. Fenêtre refusée (`503`, erreur réseau ou
+  réponse sans média) : la même est redemandée 5 fois à 1 s d'intervalle, puis
+  le flux est lu depuis son début ; un flux coupé après avoir apporté du média
+  reprend là où il s'est arrêté. Un fichier complet (asset devenu `READY`,
+  servi par `cs == 0`) n'est pas fragmenté : l'élément le lit alors
+  directement, à la position en cours ;
 - **liaison à la lecture en cours (AUD-A2-004)** : une signature valide ne suffit
   plus ; le handler exige qu'un `playback_jobs` de la guilde du client référence
   l'asset (n'importe quel statut), sinon `403 {"error":"forbidden"}`. Parité

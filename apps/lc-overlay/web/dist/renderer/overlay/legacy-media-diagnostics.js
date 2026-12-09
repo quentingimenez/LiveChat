@@ -98,6 +98,8 @@ export function createOverlayLegacyMediaDiagnosticsUtils(options) {
     }
     return {
         probeMediaHttpStatus,
-        attachMediaDiagnostics
+        attachMediaDiagnostics,
+        // The progressive player reports its refused windows the same way.
+        logWarning
     };
 }

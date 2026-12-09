@@ -1,27 +1,25 @@
-// `overlay.js` is a classic script: it reads its helpers from `window` and
-// registers its shared handlers during bootstrap. This test loads it in a
-// `node:vm` context with small fakes to pin the progressive window branch of
-// `onSeek`: a seek outside the buffered window loads a new window, adopts its
-// base position and clears the pending refused-window retry.
+// Where a shared seek goes. A media still being received goes through its
+// progressive player, which keeps the picture and what it received: the
+// element never gets a new source (that blanked the picture). A ready media
+// moves its own position. The real `web/overlay.js` runs here, with its
+// rendering modules replaced.
 
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import vm from 'node:vm';
 
-import { planSeek, windowUrl } from '../../web/app/core/progressive-window.js';
 import { createOverlayLegacyPlaybackUtils } from '../../web/dist/renderer/overlay/legacy-playback-utils.js';
 
-const OVERLAY_SOURCE = readFileSync(new URL('../../web/overlay.js', import.meta.url), 'utf8');
+const source = readFileSync(new URL('../../web/overlay.js', import.meta.url), 'utf8');
 const MEDIA_URL = 'https://api.test/overlay/media/asset-1?clientId=client-1&exp=1735689600&sig=signature';
 
 class FakeElement {
-  constructor() {
-    this.srcHistory = [];
-    this.currentTime = 0;
+  constructor(src) {
+    this.srcHistory = [src];
+    this.time = 0;
+    this.timeWrites = [];
     this.paused = false;
     this.loadCalls = 0;
-    this.playCalls = 0;
   }
 
   set src(value) {
@@ -32,8 +30,13 @@ class FakeElement {
     return this.srcHistory[this.srcHistory.length - 1];
   }
 
-  get currentSrc() {
-    return this.src || '';
+  get currentTime() {
+    return this.time;
+  }
+
+  set currentTime(value) {
+    this.time = value;
+    this.timeWrites.push(value);
   }
 
   load() {
@@ -41,167 +44,191 @@ class FakeElement {
   }
 
   play() {
-    this.playCalls += 1;
+    this.paused = false;
     return Promise.resolve();
   }
 
-  pause() {}
+  pause() {
+    this.paused = true;
+  }
 }
 
-// Load overlay.js with inert stubs for every helper it does not exercise here.
-// The bootstrap stub keeps the options object, which exposes the registered
-// `onSeek` and the overlays' state.
-function loadOverlay(state) {
-  const noop = () => {};
-  const clearedTimers = [];
-  const seekCountdowns = [];
-  const resumed = [];
-  const playbackStates = [];
-  const errors = [];
-  const runtime = { options: null };
-
-  const sandbox = {
-    console: {
-      debug: noop,
-      error: (...args) => errors.push(args),
-      log: noop,
-      warn: noop,
+function fakePlayer() {
+  return {
+    seeks: [],
+    seek(positionSec) {
+      this.seeks.push(positionSec);
     },
-    document: {},
-    HTMLElement: class HTMLElement {},
-    setTimeout: (callback, delayMs) => setTimeout(callback, delayMs),
   };
+}
 
-  Object.assign(sandbox, {
-    __overlayLegacyUtils: {},
-    __overlayLegacyMediaDomUtils: {},
-    __overlayLegacyMediaFrameUtils: {},
-    __overlayLegacyMediaFrameLayoutUtils: {},
-    __overlayLegacyMediaRenderUtils: {},
-    __overlayLegacyPlayFlowUtils: {},
-    __overlayLegacyCountdownUtils: {},
-    __overlayLegacyPlaybackUtils: createOverlayLegacyPlaybackUtils(),
-    __overlayLegacyPlaybackSessionUtils: {},
-    __overlayLegacyOverlayResetUtils: {},
-    __overlayLegacyDiagnosticsUtils: {},
-    __overlayLegacyInlineVideoUtils: {},
-    __overlayLegacyTextUtils: {},
-    __overlayLegacyTwitterWidgetsUtils: {},
-    __overlayLegacyTweetCardPlaybackUtils: {},
-    __overlayLegacyTweetCardUtils: {},
-    __overlayLegacyTweetCardRendererUtils: {},
-    __overlayLegacyMediaOffsetUtils: { planSeek },
-    __overlayLegacyBootstrapUtils: {
-      applyOverlayLayout: noop,
-      bootstrapOverlay: async (options) => {
-        runtime.options = options;
-      },
-    },
-    __overlayLegacyRuntimeInputsUtils: {
-      createRuntimeInputs: () => ({
-        nodes: { mediaLayer: null, overlayRoot: null },
-        state,
-        constants: {},
-      }),
-    },
-    __overlayLegacyRuntimeMediaFrameHandlersUtils: {
-      createRuntimeMediaFrameHandlers: () => ({
-        clearMediaHeaderLayoutRaf: noop,
-        ensureMediaFrame: () => null,
-        resetMediaFrameState: noop,
-        scheduleMediaHeaderLayout: noop,
-      }),
-    },
+// Starts overlay.js on `state` and returns its seek handler with what the
+// countdown received.
+function startOverlay(state) {
+  const calls = [];
+  let handlers = null;
+  const modules = {
+    __overlayLegacyRuntimeInputsUtils: { createRuntimeInputs: () => ({ nodes: {}, state, constants: {} }) },
+    __overlayLegacyRuntimeMediaFrameHandlersUtils: { createRuntimeMediaFrameHandlers: () => ({}) },
     __overlayLegacyRuntimePlaybackCountdownHandlersUtils: {
       createRuntimePlaybackCountdownHandlers: () => ({
-        clearCountdown: noop,
-        clearOverlay: noop,
-        getRemainingCountdownMs: () => null,
-        pauseCountdown: noop,
-        resumeCountdown: () => resumed.push(true),
-        seekCountdown: (remainingMs) => seekCountdowns.push(remainingMs),
-        setPlaybackState: (playbackState) => playbackStates.push(playbackState),
-        startCountdown: noop,
-        startPlaybackSession: noop,
+        pauseCountdown: () => calls.push('pauseCountdown'),
+        resumeCountdown: () => calls.push('resumeCountdown'),
+        seekCountdown: (remainingMs) => calls.push(`seekCountdown:${remainingMs}`),
+        setPlaybackState: (value) => calls.push(`state:${value}`),
       }),
     },
-    __overlayLegacyRuntimeRenderHandlersUtils: {
-      createRuntimeRenderHandlers: () => ({
-        ensureTwitterWidgets: noop,
-        onPlay: async () => {},
-        onSettings: noop,
-        relayoutActiveMedia: () => false,
-      }),
+    __overlayLegacyRuntimeRenderHandlersUtils: { createRuntimeRenderHandlers: () => ({}) },
+    __overlayLegacyBootstrapUtils: {
+      bootstrapOverlay: async (params) => {
+        handlers = params;
+      },
     },
-    __overlayCreatePlacementEditor: () => ({
-      start: noop,
-      stop: noop,
-      syncLayout: noop,
-    }),
-    livechatOverlay: {
-      finishPlacement: noop,
-      getConfig: async () => ({}),
-      onPause: noop,
-      onPlacement: noop,
-      onPlay: noop,
-      onSeek: noop,
-      onSettings: noop,
-      onStop: noop,
-      rendererReady: noop,
-      reportError: noop,
-      reportPlaybackState: noop,
-      reportPlaybackStop: noop,
-      requestGuildPause: noop,
-    },
-    clearTimeout: (timeoutId) => clearedTimers.push(timeoutId),
-  });
-
-  const context = vm.createContext(sandbox);
-  sandbox.window = sandbox;
-  vm.runInContext(OVERLAY_SOURCE, context, { filename: 'overlay.js' });
-
-  assert.ok(runtime.options, 'overlay.js bootstrapped');
-  return { ...runtime.options, errors, clearedTimers, seekCountdowns, resumed, playbackStates };
+    __overlayLegacyPlaybackUtils: createOverlayLegacyPlaybackUtils(),
+    __overlayLegacyMediaOffsetUtils: {},
+    __overlayCreatePlacementEditor: () => ({}),
+    livechatOverlay: { onPlacement() {} },
+  };
+  const run = new Function('window', 'document', 'HTMLElement', source);
+  run(modules, {}, class HTMLElement {});
+  return { calls, onSeek: handlers.onSeek };
 }
 
-test('onSeek_loads_a_progressive_window_and_clears_the_pending_retry', async () => {
-  const element = new FakeElement();
+// Runs `body` with the warnings of the page collected.
+function withWarnings(body) {
+  const warnings = [];
+  const original = console.warn;
+  console.warn = (...args) => warnings.push(args);
+  try {
+    body();
+  } finally {
+    console.warn = original;
+  }
+  return warnings;
+}
+
+function seekPayload(positionMs) {
+  return { guildId: 'guild-1', positionMs, remainingMs: 12345, paused: false };
+}
+
+test('a progressive seek goes to its player and keeps the source', () => {
+  const element = new FakeElement('blob:player-1');
+  const player = fakePlayer();
   const state = {
     activeGuildId: 'guild-1',
     activePlayableElement: element,
     guildPaused: false,
-    progressive: { url: MEDIA_URL, baseSec: 10, attempt: 3, targetSec: 10, retryTimer: 77 },
+    progressive: { url: MEDIA_URL, baseSec: 10, player },
   };
-  const previousProgressive = state.progressive;
+  const { calls, onSeek } = startOverlay(state);
 
-  const overlay = loadOverlay(state);
-  await Promise.resolve();
-  assert.deepEqual(overlay.errors, []);
+  onSeek(seekPayload(18500));
 
-  overlay.onSeek({ guildId: 'guild-1', positionMs: 18500, remainingMs: 12345, paused: false });
-
-  // The stream has no byte ranges: the position is reached by loading a new
-  // window that begins there.
-  assert.equal(element.src, windowUrl(MEDIA_URL, 1850));
-  assert.equal(element.loadCalls, 1);
-  assert.deepEqual({ ...state.progressive }, {
-    url: MEDIA_URL,
-    baseSec: 18.5,
-    attempt: 0,
-    targetSec: 18.5,
-  });
-  // The window change supersedes the refused-window retry that was waiting.
-  assert.deepEqual(overlay.clearedTimers, [77]);
-  assert.equal(previousProgressive.retryTimer, null);
+  // The element keeps its source and its last picture: no reload.
+  assert.deepEqual(element.srcHistory, ['blob:player-1'], 'a new source would blank the picture');
+  assert.equal(element.loadCalls, 0);
+  assert.deepEqual(player.seeks, [18.5]);
+  assert.deepEqual(element.timeWrites, [], 'the player moves the position itself');
   // The countdown adopts the shared remaining time and the play resumes.
-  assert.deepEqual(overlay.seekCountdowns, [12345]);
-  assert.equal(overlay.resumed.length, 1);
-  assert.deepEqual(overlay.playbackStates, ['playing']);
+  assert.deepEqual(calls, ['seekCountdown:12345', 'resumeCountdown', 'state:playing']);
 });
 
-test('onSeek_for_another_job_leaves_the_progressive_media_alone', async () => {
-  const element = new FakeElement();
-  const progressive = { url: MEDIA_URL, baseSec: 10, attempt: 3, targetSec: 10, retryTimer: 77 };
+test('a ready media moves to the position', () => {
+  const element = new FakeElement(MEDIA_URL);
+  const state = { activeGuildId: 'guild-1', activePlayableElement: element, guildPaused: false, progressive: null };
+  const { onSeek } = startOverlay(state);
+
+  onSeek(seekPayload(18500));
+  onSeek(seekPayload(0));
+
+  assert.deepEqual(element.timeWrites, [18.5, 0]);
+  assert.deepEqual(element.srcHistory, [MEDIA_URL]);
+});
+
+test('a position that is not one moves nothing', () => {
+  const element = new FakeElement(MEDIA_URL);
+  const player = fakePlayer();
+  const ready = { activeGuildId: 'guild-1', activePlayableElement: element, guildPaused: false, progressive: null };
+  const { calls, onSeek } = startOverlay(ready);
+
+  onSeek(seekPayload(-1));
+  onSeek(seekPayload(undefined));
+  onSeek(seekPayload(Number.NaN));
+
+  assert.deepEqual(element.timeWrites, []);
+  // The shared remaining time still applies.
+  assert.equal(calls.filter((call) => call === 'seekCountdown:12345').length, 3);
+
+  const progressive = {
+    activeGuildId: 'guild-1',
+    activePlayableElement: element,
+    guildPaused: false,
+    progressive: { url: MEDIA_URL, baseSec: 0, player },
+  };
+  startOverlay(progressive).onSeek(seekPayload(-1));
+  assert.deepEqual(player.seeks, []);
+});
+
+test('a seek without a media on screen only moves the countdown', () => {
+  const player = fakePlayer();
+  const state = {
+    activeGuildId: 'guild-1',
+    activePlayableElement: null,
+    guildPaused: false,
+    progressive: { url: MEDIA_URL, baseSec: 0, player },
+  };
+  const { calls, onSeek } = startOverlay(state);
+
+  onSeek(seekPayload(18500));
+
+  assert.deepEqual(player.seeks, []);
+  assert.deepEqual(calls, ['seekCountdown:12345', 'resumeCountdown', 'state:playing']);
+});
+
+test('a progressive stream without player stays where it is', () => {
+  // Without Media Source Extensions the stream plays as a plain source: it
+  // cannot seek (the browser would jump back to its start).
+  const element = new FakeElement(MEDIA_URL);
+  const state = {
+    activeGuildId: 'guild-1',
+    activePlayableElement: element,
+    guildPaused: false,
+    progressive: { url: MEDIA_URL, baseSec: 0, player: null },
+  };
+  const { onSeek } = startOverlay(state);
+
+  const warnings = withWarnings(() => onSeek(seekPayload(18500)));
+
+  assert.deepEqual(element.timeWrites, []);
+  assert.deepEqual(element.srcHistory, [MEDIA_URL]);
+  assert.deepEqual(warnings, []);
+});
+
+test('a seek the media refuses is logged and the play goes on', () => {
+  const failure = new Error('InvalidStateError');
+  const player = {
+    seek() {
+      throw failure;
+    },
+  };
+  const state = {
+    activeGuildId: 'guild-1',
+    activePlayableElement: new FakeElement('blob:player-1'),
+    guildPaused: false,
+    progressive: { url: MEDIA_URL, baseSec: 0, player },
+  };
+  const { calls, onSeek } = startOverlay(state);
+
+  const warnings = withWarnings(() => onSeek(seekPayload(18500)));
+
+  assert.deepEqual(warnings, [['Overlay seek failed:', failure]]);
+  assert.deepEqual(calls, ['seekCountdown:12345', 'resumeCountdown', 'state:playing']);
+});
+
+test('a seek for another job leaves the progressive media alone', () => {
+  const element = new FakeElement('blob:player-1');
+  const player = fakePlayer();
+  const progressive = { url: MEDIA_URL, baseSec: 10, player };
   const state = {
     activeGuildId: 'guild-1',
     activePlayableElement: element,
@@ -209,19 +236,13 @@ test('onSeek_for_another_job_leaves_the_progressive_media_alone', async () => {
     guildPaused: false,
     progressive,
   };
-  const before = { ...progressive };
-  const { src } = element;
+  const { calls, onSeek } = startOverlay(state);
 
-  const overlay = loadOverlay(state);
-  await Promise.resolve();
-  overlay.onSeek({ guildId: 'guild-1', jobId: 'a', positionMs: 18500, remainingMs: 1, paused: true });
+  onSeek({ guildId: 'guild-1', jobId: 'a', positionMs: 18500, remainingMs: 1, paused: true });
 
-  // The window being loaded again keeps its pending retry.
-  assert.equal(element.src, src);
-  assert.equal(element.loadCalls, 0);
+  assert.deepEqual(player.seeks, []);
   assert.equal(state.progressive, progressive);
-  assert.deepEqual(progressive, before);
-  assert.deepEqual(overlay.clearedTimers, []);
-  assert.deepEqual(overlay.seekCountdowns, []);
+  assert.deepEqual(element.timeWrites, []);
+  assert.deepEqual(calls, []);
   assert.equal(state.guildPaused, false);
 });

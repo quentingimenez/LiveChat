@@ -66,9 +66,9 @@ export function createOverlayLegacyPlaybackUtils() {
     // playing (autoplay refused, guild pause) or whose duration is not known
     // yet (metadata pending, live stream) gives nothing: the wall-clock
     // countdown keeps running there. So does a media still being received
-    // (`progressive`): its element plays a growing stream and only knows the
-    // part received so far, so its `duration` is the end of that part, not
-    // the end of the media.
+    // (`progressive`): its element only knows the duration rounded up to the
+    // second (or, without Media Source, the part received so far), not the
+    // end of the media.
     function getMediaRemainingMs(playableElement, progressive) {
         if (progressive) {
             return null;

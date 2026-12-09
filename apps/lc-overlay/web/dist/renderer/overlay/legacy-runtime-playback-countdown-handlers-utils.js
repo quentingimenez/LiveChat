@@ -29,8 +29,8 @@ export function createOverlayLegacyRuntimePlaybackCountdownHandlersUtils() {
         }
         // The countdown recalculates itself on the element it shows, so it ends
         // with the media instead of with the rounded job duration. Read at each
-        // call: the element exists only while a media plays, and a seek can
-        // replace the progressive window.
+        // call: the element exists only while a media plays, and a progressive
+        // media can be handed over to its complete file.
         function getMediaRemainingMs() {
             return params.playbackUtils.getMediaRemainingMs(params.state.activePlayableElement, params.state.progressive);
         }

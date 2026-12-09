@@ -266,41 +266,18 @@
     const element = state.activePlayableElement;
     const positionMs = Number(payload?.positionMs);
     if (element && Number.isFinite(positionMs) && positionMs >= 0) {
-      const plan = overlayLegacyMediaOffsetUtils.planSeek(
-        { progressive: state.progressive, element },
-        positionMs,
-      );
-      // A pending refused-window retry must not reload the source over the seek
-      // that is being applied now.
-      const progressive = state.progressive;
-      if (progressive && progressive.retryTimer !== null && progressive.retryTimer !== undefined) {
-        window.clearTimeout(progressive.retryTimer);
-        progressive.retryTimer = null;
-      }
-      if (plan.kind === 'window') {
-        // A growing stream has no byte ranges: a position outside what it has
-        // buffered is reached by loading a new window that begins there.
-        state.progressive = {
-          url: progressive.url,
-          baseSec: plan.baseSec,
-          attempt: 0,
-          targetSec: positionMs / 1000,
-        };
-        try {
-          element.src = plan.url;
-          element.load();
-        } catch (error) {
-          console.warn('Overlay seek failed:', error);
-        }
-      } else {
+      const targetSec = positionMs / 1000;
+      try {
         if (state.progressive) {
-          state.progressive.targetSec = positionMs / 1000;
+          // A media still being received: its player plays what it already
+          // holds at once, and fetches the rest while the picture stays. A
+          // stream without that player cannot seek.
+          state.progressive.player?.seek(targetSec);
+        } else {
+          element.currentTime = targetSec;
         }
-        try {
-          element.currentTime = plan.currentTime;
-        } catch (error) {
-          console.warn('Overlay seek failed:', error);
-        }
+      } catch (error) {
+        console.warn('Overlay seek failed:', error);
       }
     }
     const remainingMs = Number(payload?.remainingMs);

@@ -2,17 +2,26 @@
  * Progressive media windows.
  *
  * A media still being downloaded and normalized is served by a growing stream
- * that begins at `startCs` (centiseconds). It has no byte ranges: the player can
- * only seek inside what it has already buffered, so any other position is
- * reached by loading a new window at that position.
+ * that begins at `startCs` (centiseconds). It has no byte ranges: a position
+ * the overlay has not received is reached by asking for a new window that
+ * begins there.
+ *
+ * The overlay keeps what it received (see `progressive-player.js`): every
+ * window is appended to the same Media Source buffer on one absolute timeline,
+ * so a position received once is played again without a new request, until
+ * the browser drops it to make room. These helpers decide which window, if
+ * any, the player needs next.
  *
  * Pure ES module: no DOM global is touched at import time, so the Node unit
  * tests can load it directly.
  */
 
-// The stream keeps growing while the player reads it: a target this close past
-// the last buffered byte is considered reachable.
+// The stream keeps growing while the player reads it: a position this close
+// past the last received data is considered reached by the window feeding it.
 const WINDOW_END_TOLERANCE_SEC = 0.25;
+
+// Data reaching this close to the end of the media reaches the end.
+export const MEDIA_END_TOLERANCE_SEC = 0.125;
 
 /**
  * Return `url` with its `startCs` query parameter set to the integer
@@ -45,47 +54,69 @@ export function windowUrl(url, startCs) {
 }
 
 /**
- * Whether `targetSec` (an absolute media position) lies inside a buffered range
- * of `element`, whose content starts at `baseSec`. A target before the window
- * base, or past every buffered range, needs a new window.
+ * The received range holding `sec` (absolute media position), or `null`.
+ * A position just past the end of a range counts: the window feeding it is
+ * about to append it.
  *
- * @param {{ buffered?: TimeRanges }} element
- * @param {number} targetSec
- * @param {number} baseSec
- * @returns {boolean}
+ * @param {TimeRanges | null} buffered `null` before any data
+ * @param {number} sec
+ * @returns {{ startSec: number, endSec: number } | null}
  */
-export function isPlayable(element, targetSec, baseSec) {
-  const buffered = element && element.buffered;
-  if (!buffered || typeof buffered.length !== 'number') {
-    return false;
-  }
-  const relativeSec = Number(targetSec) - Number(baseSec);
-  if (!Number.isFinite(relativeSec) || relativeSec < 0) {
-    return false;
-  }
-  try {
-    for (let index = 0; index < buffered.length; index += 1) {
-      const startSec = Number(buffered.start(index));
-      const endSec = Number(buffered.end(index));
-      if (relativeSec >= startSec && relativeSec <= endSec + WINDOW_END_TOLERANCE_SEC) {
-        return true;
-      }
+export function bufferedRangeAt(buffered, sec) {
+  for (let index = 0; index < (buffered?.length ?? 0); index += 1) {
+    const startSec = buffered.start(index);
+    const endSec = buffered.end(index);
+    if (sec >= startSec && sec <= endSec + WINDOW_END_TOLERANCE_SEC) {
+      return { startSec, endSec };
     }
-  } catch {
-    return false;
   }
-  return false;
+  return null;
 }
 
 /**
- * Absolute media position of the element: the window base plus its own time.
+ * What the player must fetch so that the playback position can play on.
  *
- * @param {{ currentTime: number }} element
- * @param {number} baseSec
- * @returns {number}
+ * - `keep`: the window being fetched (or waiting for its retry) feeds the
+ *   position, nothing changes;
+ * - `start`: fetch the window that begins at `startCs`, replacing the current
+ *   one. It begins where the received data around the position stops, or at
+ *   the position itself when it was never received (or was dropped). After
+ *   every window was refused (`fallback`), only the stream from its start can
+ *   be fetched;
+ * - `none`: everything from the position to the end of the media is received;
+ *   a window still being fetched elsewhere is stopped.
+ *
+ * @param {{
+ *   buffered: TimeRanges | null,
+ *   positionSec: number,
+ *   endSec: number,
+ *   active: { frontierSec: number } | null,
+ *   fallback: boolean,
+ * }} input `positionSec` is at least 0; `endSec` is the end of the media
+ *   (`Infinity` when unknown);
+ *   `active.frontierSec` is where the current window appends next.
+ * @returns {{ kind: 'keep' } | { kind: 'none' } | { kind: 'start', startCs: number }}
  */
-export function mediaPosition(element, baseSec) {
-  return Number(baseSec) + Number(element.currentTime);
+export function planFetch({ buffered, positionSec, endSec, active, fallback }) {
+  const range = bufferedRangeAt(buffered, positionSec);
+  const needSec = range === null ? positionSec : range.endSec >= endSec - MEDIA_END_TOLERANCE_SEC ? null : range.endSec;
+  if (active) {
+    const frontier = active.frontierSec;
+    // The stream from its start reaches any later position, slowly.
+    const feeds =
+      needSec !== null &&
+      (fallback ? frontier <= needSec + WINDOW_END_TOLERANCE_SEC : Math.abs(frontier - needSec) <= WINDOW_END_TOLERANCE_SEC);
+    if (feeds) {
+      return { kind: 'keep' };
+    }
+  }
+  if (needSec === null) {
+    return { kind: 'none' };
+  }
+  // Rounded down: the window overlaps what was received instead of leaving
+  // a gap the player would stop at.
+  const startCs = fallback ? 0 : Math.floor(needSec * 100);
+  return { kind: 'start', startCs };
 }
 
 /**
@@ -97,11 +128,8 @@ export function mediaPosition(element, baseSec) {
  * @returns {number | null}
  */
 export function progressiveBaseSec(mediaPayload) {
-  const startCs = mediaPayload && typeof mediaPayload === 'object' ? mediaPayload.progressiveStartCs : undefined;
-  if (typeof startCs !== 'number' || !Number.isFinite(startCs) || startCs < 0) {
-    return null;
-  }
-  return startCs / 100;
+  const startCs = mediaPayload?.progressiveStartCs;
+  return Number.isFinite(startCs) && startCs >= 0 ? startCs / 100 : null;
 }
 
 /**
@@ -113,83 +141,4 @@ export function progressiveBaseSec(mediaPayload) {
  */
 export function nextWindowRetry(attempt) {
   return Number.isInteger(attempt) && attempt >= 1 && attempt <= 5 ? 1000 : null;
-}
-
-/**
- * Positive `startCs` carried by a source URL, or 0 when it has none.
- *
- * @param {string | undefined | null} url
- * @returns {number}
- */
-function positiveWindowStartCs(url) {
-  if (typeof url !== 'string' || url === '') {
-    return 0;
-  }
-  try {
-    const value = Number(new URL(url).searchParams.get('startCs'));
-    return Number.isInteger(value) && value > 0 ? value : 0;
-  } catch {
-    return 0;
-  }
-}
-
-/**
- * Absolute position the fallback stream still has to reach, or `null` while it
- * cannot be reached yet (and when the fallback does not apply).
- *
- * The fallback plays the stream from its start when every window was refused.
- * It must seek to the wanted position once that position is buffered, without
- * pausing while it waits. `progressive.targetSec` is read on every call: a seek
- * during the fallback updates it. A source carrying a positive `startCs` is a
- * new window, not the fallback stream; seeking there would apply an absolute
- * position on a window-relative timeline.
- *
- * @param {{ fallback?: boolean, targetSec?: number } | null | undefined} progressive
- * @param {{ buffered?: TimeRanges, currentSrc?: string, src?: string } | null | undefined} element
- * @returns {number | null}
- */
-export function fallbackSeekTarget(progressive, element) {
-  if (!progressive || typeof progressive !== 'object' || progressive.fallback !== true) {
-    return null;
-  }
-  const targetSec = Number(progressive.targetSec);
-  if (!Number.isFinite(targetSec) || targetSec <= 0) {
-    return null;
-  }
-  const currentSrc =
-    element && typeof element.currentSrc === 'string' && element.currentSrc !== ''
-      ? element.currentSrc
-      : element && element.src;
-  if (positiveWindowStartCs(currentSrc) > 0) {
-    return null;
-  }
-  if (!isPlayable(element, targetSec, 0)) {
-    return null;
-  }
-  return targetSec;
-}
-
-/**
- * How the overlay applies a shared seek position on a progressive media.
- *
- * @param {{ progressive: { url: string, baseSec: number } | null, element: { buffered?: TimeRanges } | null }} playback
- * @param {number} positionMs absolute media position
- * @returns {{ kind: 'seek', currentTime: number } | { kind: 'window', url: string, baseSec: number }}
- */
-export function planSeek({ progressive, element }, positionMs) {
-  const targetSec = positionMs / 1000;
-  if (!progressive) {
-    return { kind: 'seek', currentTime: targetSec };
-  }
-  const baseSec = Number(progressive.baseSec);
-  const windowBaseSec = Number.isFinite(baseSec) ? baseSec : 0;
-  if (isPlayable(element, targetSec, windowBaseSec)) {
-    return { kind: 'seek', currentTime: targetSec - windowBaseSec };
-  }
-  const startCs = Math.round(positionMs / 10);
-  return {
-    kind: 'window',
-    url: windowUrl(progressive.url, startCs),
-    baseSec: startCs / 100,
-  };
 }

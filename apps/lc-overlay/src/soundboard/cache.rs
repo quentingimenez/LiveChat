@@ -1280,7 +1280,6 @@ mod tests {
             Lookup::Clip(_)
         ));
         // A play asked after the cancel goes through.
-        cache.lookup("i", "missing", 1.0, false);
         let after = Job::Play {
             item_id: "i".into(),
             asset_id: "tone".into(),

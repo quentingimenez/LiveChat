@@ -15,7 +15,8 @@
 //! no output at all, sounds still move on and end; the tap gets every mixed
 //! block, stamped; a shutdown leaves the microphone as the APO would
 //! without the overlay. A preview reaches the headphones only (even when
-//! the sounds are not monitored), never the ring, the tap, the voice's mute
+//! the sounds are not monitored, at its own gain even when the headphones'
+//! is muted), never the ring, the tap, the voice's mute
 //! or push-to-talk, and publishes the level a real sound would. The level
 //! is the one of the mono mix the microphone gets: silent for a clip whose
 //! sides cancel out, the ring's own for a left-only clip, previews alike.
@@ -1301,7 +1302,7 @@ fn previewing(settings: Settings) -> Core {
 #[test]
 fn a_preview_reaches_the_headphones_and_never_the_microphone_nor_the_tap() {
     let mut core = previewing(Settings {
-        monitor_gain: 0.5,
+        preview_gain: 0.5,
         mute_voice: true,
         ptt: true,
         ..Settings::default()
@@ -1364,6 +1365,39 @@ fn a_preview_is_heard_when_the_sounds_are_not_monitored() {
         "{} frames of the preview",
         last - first + 1
     );
+}
+
+#[test]
+fn a_preview_plays_at_its_own_gain_and_the_sounds_at_the_headphones() {
+    // Muted headphones: the sounds are silent there, a preview is heard at
+    // the preview gain.
+    let settings = Settings {
+        monitor_gain: 0.0,
+        preview_gain: 1.0,
+        ..Settings::default()
+    };
+    let mut core = previewing(settings.clone());
+    let run = run_preview(&mut core, true, 0.0, 600, |_, _| {});
+    let (first, last) = span(&run.left, 0.01);
+    let heard = rms(middle(&run.left[first..=last]));
+    // A 1 kHz tone at 0.5: an RMS of 0.354.
+    assert!((heard - 0.354).abs() < 0.01, "the preview at {heard}");
+    let mut core = Core::new(settings, QPC);
+    core.mixer().play("a", clip_of(9_600, tone), 1.0);
+    let run = run_preview(&mut core, true, 0.0, 600, |_, _| {});
+    assert!(
+        run.left.iter().all(|&x| x == 0.0),
+        "a sound reached muted headphones"
+    );
+    // The preview gain is bounded like the headphones' (+6 dB).
+    let mut core = previewing(Settings {
+        preview_gain: 8.0,
+        ..Settings::default()
+    });
+    let run = run_preview(&mut core, true, 0.0, 600, |_, _| {});
+    let (first, last) = span(&run.left, 0.01);
+    let loud = rms(middle(&run.left[first..=last]));
+    assert!((loud - 0.707).abs() < 0.02, "the preview at {loud}");
 }
 
 /// The median of the levels published while something was heard (the

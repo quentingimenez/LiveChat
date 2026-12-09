@@ -108,6 +108,8 @@ impl EngineConfig {
                 },
                 mic_gain: db_to_gain(mic_gain_db(settings, sound_lufs)),
                 monitor_gain: db_to_gain(settings.monitor_gain_db.map(|db| db as f32)),
+                // Muted headphones silence the sounds, not the previews.
+                preview_gain: db_to_gain(Some(settings.monitor_gain_db.unwrap_or(0) as f32)),
                 monitor: settings.monitor,
                 mute_voice: settings.mute_voice,
                 ptt: ptt_key.is_some(),
@@ -1071,6 +1073,34 @@ mod tests {
         // The headphones do not follow the voice.
         assert_eq!(quiet.core.monitor_gain, 1.0);
         assert_eq!(loud.core.monitor_gain, 1.0);
+    }
+
+    #[test]
+    fn a_preview_is_heard_at_0_db_when_the_headphones_are_muted() {
+        // Muted headphones silence the sounds there, not the previews: the
+        // settings' « ▶ Jouer » is still heard, at 0 dB.
+        let muted = SoundboardSettings {
+            monitor_gain_db: None,
+            ..SoundboardSettings::default()
+        };
+        let config = EngineConfig::from_settings(&muted, SOUND_MIC_LUFS);
+        assert_eq!(config.core.monitor_gain, 0.0);
+        assert_eq!(config.core.preview_gain, 1.0);
+        // Otherwise a preview plays at the headphones' gain.
+        for db in [-6, 0, 6] {
+            let config = EngineConfig::from_settings(
+                &SoundboardSettings {
+                    monitor_gain_db: Some(db),
+                    ..SoundboardSettings::default()
+                },
+                SOUND_MIC_LUFS,
+            );
+            assert_eq!(
+                config.core.preview_gain, config.core.monitor_gain,
+                "{db} dB"
+            );
+            assert_eq!(config.core.preview_gain, db_to_gain(Some(db as f32)));
+        }
     }
 
     #[test]

@@ -272,8 +272,9 @@ pub fn mix_tap(app: &AppHandle<Wry>) -> Option<lc_audio::tap::MixTap>;
 - Aperçu (`soundboard_preview`, hors contrat : le son de test des réglages) : un son du
   soundboard actif, trouvé comme pour `soundboard_play` (mêmes erreurs, même cache), joué dans un
   mélangeur à part (un aperçu à la fois : un nouveau remplace le précédent ; `soundboard_stop`
-  l'arrête aussi). Il va **dans le casque seulement**, au volume du casque, même si « Écouter dans
-  le casque » est coupé (la sortie est ouverte le temps de l'aperçu, la choisie ou celle par
+  l'arrête aussi). Il va **dans le casque seulement**, au volume du casque (à 0 dB quand ce
+  volume est muet : `monitorGainDb` à `null` coupe les sons, pas l'aperçu, qui a son propre gain
+  `preview_gain` dans `lc-audio`), même si « Écouter dans le casque » est coupé (la sortie est ouverte le temps de l'aperçu, la choisie ou celle par
   défaut). Il ne va **jamais** dans l'anneau du micro, jamais dans la prise de l'enregistreur
   (`mix_tap`), n'appuie jamais sur le push-to-talk et ne coupe jamais la voix ; il n'apparaît pas
   dans `Playback`. Son niveau compte dans `soundDb` comme s'il allait au micro (mélange envoyé au

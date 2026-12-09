@@ -79,6 +79,8 @@ pub struct Settings {
     pub mic_gain: f32,
     /// Gain of the sounds in the headphones (`0..=2`).
     pub monitor_gain: f32,
+    /// Gain of the previews in the headphones (`0..=2`).
+    pub preview_gain: f32,
     /// The sounds go to the headphones too (previews always do).
     pub monitor: bool,
     /// Mutes the voice while a sound is audible.
@@ -95,6 +97,7 @@ impl Default for Settings {
             mode: Mode::Cut,
             mic_gain: 1.0,
             monitor_gain: 1.0,
+            preview_gain: 1.0,
             monitor: true,
             mute_voice: false,
             ptt: false,
@@ -513,9 +516,14 @@ impl Core {
         } = self;
         let monitor = monitor.as_mut()?;
         let (rate, channels) = format;
-        let gain = bounded_monitor(settings.monitor_gain);
-        // The sounds when they are monitored; the previews always.
-        let sound_gain = if settings.monitor { gain } else { 0.0 };
+        // The sounds when they are monitored, at the headphones' gain; the
+        // previews always, at theirs.
+        let sound_gain = if settings.monitor {
+            bounded_monitor(settings.monitor_gain)
+        } else {
+            0.0
+        };
+        let preview_gain = bounded_monitor(settings.preview_gain);
         let want = sink.writable();
         device.clear();
         device.resize(want * channels, 0.0);
@@ -541,7 +549,7 @@ impl Core {
                         preview.render(chunk);
                         monitor
                             .fifo
-                            .extend(chunk.iter().map(|&preview| preview * gain));
+                            .extend(chunk.iter().map(|&preview| preview * preview_gain));
                         left -= frames;
                     }
                 } else {
@@ -560,7 +568,7 @@ impl Core {
                 mixed
                     .iter()
                     .zip(preview_mixed.iter())
-                    .map(|(&sound, &preview)| sound * sound_gain + preview * gain),
+                    .map(|(&sound, &preview)| sound * sound_gain + preview * preview_gain),
             );
             if monitor.primed {
                 let written = monitor.resampler.fill(&mut monitor.fifo, device);
@@ -616,7 +624,7 @@ impl Core {
                         block
                             .iter()
                             .zip(preview_block.iter())
-                            .map(|(&sound, &preview)| sound * sound_gain + preview * gain),
+                            .map(|(&sound, &preview)| sound * sound_gain + preview * preview_gain),
                     );
                 } else if !monitor.fifo.is_empty() {
                     // The end of the sound: flush it.

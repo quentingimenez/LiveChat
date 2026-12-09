@@ -1150,6 +1150,19 @@ mod tests {
             .all(|d| d.name == UNKNOWN_MIC_NAME && !d.default));
     }
 
+    /// The status comes from another process: a microphone it names twice,
+    /// whatever the case, is one row.
+    #[test]
+    fn a_microphone_the_status_names_twice_is_listed_once() {
+        let mut status = status_on(&[MV7]);
+        status.endpoints.push(MV7.to_owned());
+        let view = build_view(Ok(status), Vec::new());
+        assert_eq!(
+            rows(&view),
+            vec![row(&MV7.to_ascii_lowercase(), true, false, true)]
+        );
+    }
+
     #[test]
     fn repair_and_orphans_come_from_the_status() {
         let mut older = status_on(&[MV7]);

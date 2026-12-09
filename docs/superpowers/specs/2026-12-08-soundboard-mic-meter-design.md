@@ -102,8 +102,8 @@ s'arrête en quittant la page, quand la fenêtre est cachée ou réduite, et cô
 quand la page ne l'a pas relancé depuis 2 s (bail renouvelé par chaque lecture des
 niveaux) : une page plantée ou fermée ne laisse jamais le micro ouvert.
 Le fil de mixage range le niveau de ce qu'il envoie au micro (gain appliqué) dans des
-atomiques ; pas de seconde copie du mix. Un événement `soundboard:levels`
-`{ voiceDb, soundDb }` part ~20 fois par seconde ; la page applique la balistique
+atomiques ; pas de seconde copie du mix. La page les lit toutes les 50 ms
+(`soundboard_levels_get`, `{ voiceDb, soundDb }`) et applique la balistique
 (montée immédiate, descente ~20 dB/s, crête retenue 1 s). Liste des sons de la guilde
 active et bouton « Jouer » à côté, pour comparer sans quitter la page : ce son de test est
 un **aperçu** (décision de l'utilisateur) — il joue seulement dans le casque, même si
@@ -116,7 +116,7 @@ aurait dans le micro (gain appliqué).
 - Rust, pur : volume BS.1770 d'un signal connu (sinus 1 kHz à −20 dBFS ≈ −20 LUFS ;
   silence → aucune estimation ; parole hachée de silences = même volume que sans les
   silences), seuil des 20 s, fenêtre glissante, formule du gain et ses bornes, mode
-  fixe qui ignore la voix, conversion d'un ancien réglage en %, lecture des réglages
+  fixe qui ignore la voix, anciens réglages en % ignorés, lecture des réglages
   invalides.
 - Rust : niveau publié par le moteur pendant un son puis retombé ; le lecteur de voix
   et l'enregistreur lisent la même copie sans se gêner.

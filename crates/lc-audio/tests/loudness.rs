@@ -3,10 +3,14 @@
 //! Protects: a 1 kHz sine reads its textbook loudness at any rate; nothing
 //! is estimated from silence, from a signal under the −70 LUFS absolute gate
 //! or from less than 20 s of speech; the microphone's noise alone (−65 to
-//! −50 LUFS) is never learned, and an open silent microphone leaves the
-//! estimate alone; speech is learned at its own loudness over noise, sparse
-//! (5 %) or quiet (−45 LUFS); the gates
-//! leave the silences and the background noise between phrases out;
+//! −50 LUFS) is never learned, nor a steady noise that starts after a quiet
+//! stretch, and an open silent microphone leaves the estimate alone; the
+//! noise floor is the third quietest block of the last 10 s; a
+//! phrase is learned only once a pause ends it, up to 15 s, and a new
+//! stream drops the phrase it cut while a sound of the board neither ends
+//! nor drops one; speech is learned at its own loudness over noise, sparse
+//! (5 %) or quiet (−45 LUFS), and once a steady noise was dropped; the
+//! gates leave the silences and the background noise between phrases out;
 //! uncounted blocks never enter the window; the window forgets speech
 //! older than about 3 minutes; the integrated loudness of a whole signal
 //! needs no minimum; a sound normalised by the server reaches the
@@ -21,7 +25,7 @@ use common::{channel, fixture};
 use lc_audio::decode::{decode_file, Clip};
 use lc_audio::levels::{rms_dbfs, LevelCell};
 use lc_audio::loudness::{
-    integrated_lufs, mic_loudness, KWeighting, VoiceLoudness, SOUND_MIC_LUFS,
+    integrated_lufs, mic_loudness, KWeighting, NoiseFloor, VoiceLoudness, SOUND_MIC_LUFS,
 };
 use lc_audio::stream::MicResampler;
 use lc_audio::RATE;
@@ -40,6 +44,21 @@ fn sine(rate: u32, amplitude: f32, seconds: f32) -> Vec<f32> {
             amplitude * (std::f64::consts::TAU * 1000.0 * t).sin() as f32
         })
         .collect()
+}
+
+/// `seconds` of the same sine spoken: phrases of at most 10 s, each followed
+/// by a 0.5 s pause (silence), since a phrase is learned only once a pause
+/// ends it. The few blocks across a phrase's edge read it a little low.
+fn talk(rate: u32, amplitude: f32, seconds: f32) -> Vec<f32> {
+    let tone = sine(rate, amplitude, seconds);
+    let phrase = rate as usize * 10;
+    let pause = rate as usize / 2;
+    let mut spoken = Vec::with_capacity(tone.len() + (tone.len() / phrase + 1) * pause);
+    for words in tone.chunks(phrase) {
+        spoken.extend_from_slice(words);
+        spoken.extend(std::iter::repeat_n(0.0, pause));
+    }
+    spoken
 }
 
 /// Pushes `samples` in 10 ms pieces, the way the voice thread reads them.
@@ -64,14 +83,14 @@ fn assert_near(value: f32, expected: f32, tolerance: f32, what: &str) {
 
 #[test]
 fn sine_1khz_at_minus_20_dbfs_peak_reads_minus_23_lufs() {
-    let lufs = estimate_of(48_000, &sine(48_000, 0.1, 30.0)).expect("an estimate");
+    let lufs = estimate_of(48_000, &talk(48_000, 0.1, 30.0)).expect("an estimate");
     assert_near(lufs, -23.0, 0.2, "1 kHz sine, peak 0.1, 48 kHz");
 }
 
 #[test]
 fn same_reading_at_44100_and_48000() {
-    let at_48 = estimate_of(48_000, &sine(48_000, 0.1, 30.0)).expect("48 kHz");
-    let at_44 = estimate_of(44_100, &sine(44_100, 0.1, 30.0)).expect("44.1 kHz");
+    let at_48 = estimate_of(48_000, &talk(48_000, 0.1, 30.0)).expect("48 kHz");
+    let at_44 = estimate_of(44_100, &talk(44_100, 0.1, 30.0)).expect("44.1 kHz");
     assert!(
         (at_48 - at_44).abs() < 0.1,
         "44.1 kHz reads {at_44}, 48 kHz reads {at_48}"
@@ -138,14 +157,14 @@ fn a_signal_below_the_absolute_gate_gives_no_reading() {
 
 #[test]
 fn less_than_20_s_of_speech_gives_none() {
-    assert_eq!(estimate_of(48_000, &sine(48_000, 0.1, 19.0)), None);
-    let lufs = estimate_of(48_000, &sine(48_000, 0.1, 21.0)).expect("21 s is enough");
+    assert_eq!(estimate_of(48_000, &talk(48_000, 0.1, 19.0)), None);
+    let lufs = estimate_of(48_000, &talk(48_000, 0.1, 21.0)).expect("21 s is enough");
     assert_near(lufs, -23.0, 0.2, "21 s of sine");
 }
 
 #[test]
 fn silences_between_phrases_do_not_lower_the_estimate() {
-    let continuous = estimate_of(48_000, &sine(48_000, 0.1, 30.0)).expect("continuous");
+    let continuous = integrated_lufs(&sine(48_000, 0.1, 30.0), 48_000).expect("continuous");
     // 30 s of sine in phrases of 6 s, each followed by 6 s of silence. Six
     // seconds keep the few 400 ms blocks that straddle a phrase's edge (part
     // tone, part silence) a small share of the blocks, and five phrases give
@@ -169,7 +188,7 @@ fn silences_between_phrases_do_not_lower_the_estimate() {
 
 #[test]
 fn background_noise_between_phrases_is_left_out() {
-    let continuous = estimate_of(48_000, &sine(48_000, 0.1, 30.0)).expect("continuous");
+    let continuous = integrated_lufs(&sine(48_000, 0.1, 30.0), 48_000).expect("continuous");
     // White noise around −50 LUFS: above the absolute gate, far below the
     // voice.
     let mut seed = 0x2545_f491_u32;
@@ -219,7 +238,7 @@ fn over(phrase: &[f32], noise: &[f32]) -> Vec<f32> {
 
 /// Pushes `periods` periods of `period_s` seconds, each a `phrase_s` second
 /// phrase of 1 kHz sine at `speech` LUFS over noise at `noise_lufs`, then
-/// that noise alone.
+/// that noise alone; `seed` picks other noise.
 fn phrases_over_noise(
     meter: &mut VoiceLoudness,
     speech: f32,
@@ -227,9 +246,15 @@ fn phrases_over_noise(
     phrase_s: f32,
     period_s: f32,
     periods: u32,
+    seed: u32,
 ) {
     for period in 0..periods {
-        let hiss = noise(48_000, noise_lufs, period_s, 0x9e37_79b9 ^ period);
+        let hiss = noise(
+            48_000,
+            noise_lufs,
+            period_s,
+            0x9e37_79b9 ^ (period + seed * 1_000),
+        );
         let phrase = sine(48_000, amplitude(speech), phrase_s);
         let (under, rest) = hiss.split_at(phrase.len());
         push_all(meter, 48_000, &over(&phrase, under), true);
@@ -261,7 +286,7 @@ fn sparse_speech_over_noise_is_learned_at_its_own_loudness() {
     // read the voice about 12 dB low when it is 20 dB over the noise.
     for speech in [-25.0, -35.0] {
         let mut meter = VoiceLoudness::new(48_000);
-        phrases_over_noise(&mut meter, speech, -55.0, 3.0, 60.0, 8);
+        phrases_over_noise(&mut meter, speech, -55.0, 3.0, 60.0, 8, 0);
         let lufs = meter.estimate().expect("8 phrases of 3 s are enough");
         assert_near(lufs, speech, 1.0, "5 % of speech over −55 LUFS of noise");
     }
@@ -271,29 +296,163 @@ fn sparse_speech_over_noise_is_learned_at_its_own_loudness() {
 fn a_quiet_speaker_over_a_quiet_microphone_is_learned() {
     // −45 LUFS of speech over −75 LUFS of noise, half the time.
     let mut meter = VoiceLoudness::new(48_000);
-    phrases_over_noise(&mut meter, -45.0, -75.0, 3.0, 6.0, 10);
+    phrases_over_noise(&mut meter, -45.0, -75.0, 3.0, 6.0, 10, 0);
     let lufs = meter.estimate().expect("30 s of speech");
     assert_near(lufs, -45.0, 1.0, "a quiet speaker");
 }
 
 #[test]
-fn a_quiet_speaker_who_does_not_pause_is_still_learned() {
-    // 22 s of −45 LUFS without a pause, after 10 s of −75 LUFS of noise:
-    // from the 10th second on the recent blocks are all speech, but the
-    // floor only rises 1 dB/s, so the whole phrase is learned.
+fn a_quiet_speaker_with_normal_pauses_is_learned() {
+    // −45 LUFS of speech over −75 LUFS of noise, phrases of 2 to 8 s with
+    // pauses of 0.5 to 1 s.
+    let mut meter = VoiceLoudness::new(48_000);
+    let turns = [
+        (2.0, 0.5),
+        (8.0, 0.7),
+        (5.0, 1.0),
+        (3.0, 0.5),
+        (7.0, 0.6),
+        (4.0, 0.8),
+        (6.0, 0.5),
+    ];
+    for (turn, (phrase_s, pause_s)) in (0u32..).zip(turns) {
+        phrases_over_noise(
+            &mut meter,
+            -45.0,
+            -75.0,
+            phrase_s,
+            phrase_s + pause_s,
+            1,
+            turn,
+        );
+    }
+    let lufs = meter.estimate().expect("35 s of speech");
+    assert_near(lufs, -45.0, 1.0, "a quiet speaker with short pauses");
+}
+
+#[test]
+fn a_quiet_speaker_who_pauses_briefly_is_learned() {
+    // Phrases of 7 s with pauses of 0.7 s: four quiet blocks in each pause,
+    // about five in any 10 s, enough to hold the floor down.
+    let mut meter = VoiceLoudness::new(48_000);
+    phrases_over_noise(&mut meter, -45.0, -75.0, 7.0, 7.7, 8, 0);
+    let lufs = meter.estimate().expect("56 s of speech");
+    assert_near(lufs, -45.0, 1.0, "a quiet speaker with brief pauses");
+}
+
+#[test]
+fn a_steady_noise_that_starts_after_a_quiet_stretch_is_never_learned() {
+    // A fan, an air conditioner or a game that starts after a quiet moment:
+    // no pause ever ends it, so none of it is a phrase.
+    for lufs in [-55.0, -47.0, -45.0] {
+        let mut meter = VoiceLoudness::new(48_000);
+        push_all(&mut meter, 48_000, &noise(48_000, -75.0, 10.0, 11), true);
+        push_all(&mut meter, 48_000, &noise(48_000, lufs, 60.0, 13), true);
+        assert_eq!(meter.estimate(), None, "60 s of noise at {lufs} LUFS");
+        assert_eq!(
+            meter.speech_seconds(),
+            0.0,
+            "noise at {lufs} LUFS counted as speech"
+        );
+    }
+}
+
+#[test]
+fn speech_is_learned_once_a_steady_noise_was_dropped() {
+    // The fan of the test above keeps going, and the user speaks over it.
     let mut meter = VoiceLoudness::new(48_000);
     push_all(&mut meter, 48_000, &noise(48_000, -75.0, 10.0, 11), true);
-    let hiss = noise(48_000, -75.0, 22.0, 13);
-    let phrase = sine(48_000, amplitude(-45.0), 22.0);
-    push_all(&mut meter, 48_000, &over(&phrase, &hiss), true);
-    let lufs = meter.estimate().expect("22 s of speech");
-    assert_near(lufs, -45.0, 0.5, "a quiet speaker without a pause");
+    push_all(&mut meter, 48_000, &noise(48_000, -47.0, 60.0, 13), true);
+    phrases_over_noise(&mut meter, -25.0, -47.0, 3.0, 6.0, 10, 0);
+    let lufs = meter.estimate().expect("30 s of speech over the fan");
+    assert_near(lufs, -25.0, 1.0, "speech over a steady noise");
+    // The fan stops, and the user speaks in a quiet room.
+    let mut meter = VoiceLoudness::new(48_000);
+    push_all(&mut meter, 48_000, &noise(48_000, -75.0, 10.0, 11), true);
+    push_all(&mut meter, 48_000, &noise(48_000, -47.0, 60.0, 13), true);
+    phrases_over_noise(&mut meter, -35.0, -75.0, 3.0, 6.0, 10, 0);
+    let lufs = meter.estimate().expect("30 s of speech after the fan");
+    assert_near(lufs, -35.0, 1.0, "speech after a steady noise");
+}
+
+#[test]
+fn the_floor_is_the_third_quietest_block_of_the_last_10_s() {
+    // Three quiet blocks among the last 100 hold the floor at their level;
+    // once one leaves the 10 s, the floor starts rising (0.1 dB a block).
+    let mut floor = NoiseFloor::new();
+    for _ in 0..3 {
+        floor.push(-65.0);
+    }
+    for _ in 0..97 {
+        floor.push(-45.0);
+    }
+    assert_eq!(floor.floor(), Some(-65.0), "three quiet blocks in 10 s");
+    floor.push(-45.0);
+    let risen = floor.floor().expect("a floor");
+    assert!(
+        (risen - -64.9).abs() < 1e-9,
+        "two quiet blocks in 10 s: {risen}"
+    );
+}
+
+#[test]
+fn a_phrase_is_learned_only_once_a_pause_ends_it() {
+    let mut meter = VoiceLoudness::new(48_000);
+    push_all(&mut meter, 48_000, &vec![0.0; 48_000], true);
+    push_all(&mut meter, 48_000, &sine(48_000, 0.1, 10.0), true);
+    assert_eq!(meter.speech_seconds(), 0.0, "learned before a pause");
+    push_all(&mut meter, 48_000, &vec![0.0; 48_000], true);
+    // 100 hops of tone are in 103 blocks: 3 cross each edge of the phrase.
+    assert_near(meter.speech_seconds(), 10.3, 0.01, "the phrase, once ended");
+}
+
+#[test]
+fn the_longest_phrase_learned_is_15_s() {
+    // 147 hops of tone are in 150 blocks, 148 in 151.
+    for (seconds, learned) in [(14.7, 15.0), (14.8, 0.0)] {
+        let mut meter = VoiceLoudness::new(48_000);
+        push_all(&mut meter, 48_000, &vec![0.0; 48_000], true);
+        push_all(&mut meter, 48_000, &sine(48_000, 0.1, seconds), true);
+        push_all(&mut meter, 48_000, &vec![0.0; 48_000], true);
+        assert_near(
+            meter.speech_seconds(),
+            learned,
+            0.01,
+            &format!("a phrase of {seconds} s"),
+        );
+    }
+}
+
+#[test]
+fn a_new_stream_drops_the_phrase_it_cut() {
+    let mut meter = VoiceLoudness::new(48_000);
+    push_all(&mut meter, 48_000, &vec![0.0; 48_000], true);
+    push_all(&mut meter, 48_000, &sine(48_000, 0.1, 10.0), true);
+    meter.set_rate(48_000);
+    push_all(&mut meter, 48_000, &vec![0.0; 48_000], true);
+    assert_eq!(meter.speech_seconds(), 0.0, "a phrase whose end was lost");
+}
+
+#[test]
+fn a_sound_over_a_phrase_neither_ends_nor_drops_it() {
+    // A sound of the board starts in the middle of a phrase (its blocks are
+    // not counted), the voice goes on after it, then pauses.
+    let mut meter = VoiceLoudness::new(48_000);
+    push_all(&mut meter, 48_000, &vec![0.0; 48_000], true);
+    push_all(&mut meter, 48_000, &sine(48_000, 0.1, 5.0), true);
+    push_all(&mut meter, 48_000, &vec![0.0; 48_000 * 5], false);
+    push_all(&mut meter, 48_000, &sine(48_000, 0.1, 5.0), true);
+    assert_eq!(meter.speech_seconds(), 0.0, "the sound ended the phrase");
+    push_all(&mut meter, 48_000, &vec![0.0; 48_000], true);
+    // The blocks made only of counted samples: 50 in the first part (none
+    // across the sound's edges), 47 + 3 in the second.
+    assert_near(meter.speech_seconds(), 10.0, 0.01, "the whole phrase");
 }
 
 #[test]
 fn an_open_silent_microphone_leaves_the_estimate_alone() {
     let mut meter = VoiceLoudness::new(48_000);
-    phrases_over_noise(&mut meter, -30.0, -50.0, 3.0, 6.0, 10);
+    phrases_over_noise(&mut meter, -30.0, -50.0, 3.0, 6.0, 10, 0);
     let learned = meter.estimate().expect("30 s of speech");
     let speech = meter.speech_seconds();
     // 20 s with the microphone open and nobody speaking.
@@ -308,18 +467,19 @@ fn uncounted_blocks_are_left_out() {
     push_all(
         &mut meter,
         48_000,
-        &sine(48_000, amplitude(-23.0), 30.0),
+        &talk(48_000, amplitude(-23.0), 30.0),
         true,
     );
+    let learned = meter.speech_seconds();
     push_all(
         &mut meter,
         48_000,
-        &sine(48_000, amplitude(-13.0), 30.0),
+        &talk(48_000, amplitude(-13.0), 30.0),
         false,
     );
     let lufs = meter.estimate().expect("an estimate");
     assert_near(lufs, -23.0, 0.2, "after 30 s of louder uncounted blocks");
-    assert!(meter.speech_seconds() < 30.0);
+    assert_eq!(meter.speech_seconds(), learned, "uncounted blocks learned");
 }
 
 #[test]
@@ -328,13 +488,13 @@ fn the_window_forgets_speech_older_than_180_s() {
     push_all(
         &mut meter,
         48_000,
-        &sine(48_000, amplitude(-30.0), 200.0),
+        &talk(48_000, amplitude(-30.0), 200.0),
         true,
     );
     push_all(
         &mut meter,
         48_000,
-        &sine(48_000, amplitude(-20.0), 200.0),
+        &talk(48_000, amplitude(-20.0), 200.0),
         true,
     );
     let lufs = meter.estimate().expect("an estimate");
@@ -348,7 +508,7 @@ fn a_new_rate_keeps_the_window_and_filters_at_that_rate() {
     push_all(
         &mut meter,
         48_000,
-        &sine(48_000, amplitude(-30.0), 30.0),
+        &talk(48_000, amplitude(-30.0), 30.0),
         true,
     );
     let learned = meter.speech_seconds();
@@ -366,7 +526,7 @@ fn a_new_rate_keeps_the_window_and_filters_at_that_rate() {
     push_all(
         &mut meter,
         16_000,
-        &sine(16_000, amplitude(-20.0), 200.0),
+        &talk(16_000, amplitude(-20.0), 200.0),
         true,
     );
     let lufs = meter.estimate().expect("an estimate");

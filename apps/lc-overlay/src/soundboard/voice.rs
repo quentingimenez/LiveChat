@@ -357,7 +357,9 @@ mod tests {
     }
 
     /// The voice, as the tap gives it: `seconds` of a 1 kHz sine at `lufs`
-    /// at `rate`, read every 100 ms from `*now` on.
+    /// at `rate`, read every 100 ms from `*now` on, in phrases of 9.5 s,
+    /// each followed by a 0.5 s pause, the last 0.5 s a pause too (a phrase
+    /// is learned only once a pause ends it).
     fn speak(
         tracker: &mut VoiceTracker,
         rate: u32,
@@ -366,14 +368,47 @@ mod tests {
         audible: bool,
         now: &mut u64,
     ) {
+        let reads = seconds * 10;
+        let pause = |read: u32| read % 100 >= 95 || read + 5 >= reads;
+        sine_reads(tracker, rate, lufs, reads, pause, audible, now);
+    }
+
+    /// The same sine with no pause: only its level is read.
+    fn tone(
+        tracker: &mut VoiceTracker,
+        rate: u32,
+        lufs: f32,
+        seconds: u32,
+        audible: bool,
+        now: &mut u64,
+    ) {
+        sine_reads(tracker, rate, lufs, seconds * 10, |_| false, audible, now);
+    }
+
+    /// `reads` reads of 100 ms of a 1 kHz sine at `lufs`, silence for the
+    /// reads `pause` picks.
+    fn sine_reads(
+        tracker: &mut VoiceTracker,
+        rate: u32,
+        lufs: f32,
+        reads: u32,
+        pause: impl Fn(u32) -> bool,
+        audible: bool,
+        now: &mut u64,
+    ) {
         let peak = amplitude(lufs);
         let read = (rate / 10) as usize;
         let mut i = 0u64;
-        for _ in 0..seconds * 10 {
+        for index in 0..reads {
             let samples: Vec<f32> = (0..read)
                 .map(|k| {
                     let t = (i + k as u64) as f64 / f64::from(rate);
-                    peak * (std::f64::consts::TAU * 1000.0 * t).sin() as f32
+                    let sample = peak * (std::f64::consts::TAU * 1000.0 * t).sin() as f32;
+                    if pause(index) {
+                        0.0
+                    } else {
+                        sample
+                    }
                 })
                 .collect();
             i += read as u64;
@@ -409,13 +444,13 @@ mod tests {
         let mut tracker = VoiceTracker::new();
         let mut now = 0;
         assert_eq!(tracker.level(), None);
-        speak(&mut tracker, RATE, -30.0, 1, false, &mut now);
+        tone(&mut tracker, RATE, -30.0, 1, false, &mut now);
         let quiet = tracker.level().expect("a level");
         // A sine of peak `a` has an RMS of a/√2.
         let expected = 20.0 * (amplitude(-30.0) / 2f32.sqrt()).log10();
         assert_near(Some(quiet), expected, 0.1, "level of the voice");
         // Audible or not, the level is the microphone's.
-        speak(&mut tracker, RATE, -10.0, 1, true, &mut now);
+        tone(&mut tracker, RATE, -10.0, 1, true, &mut now);
         assert_near(tracker.level(), quiet + 20.0, 0.1, "20 dB louder");
         // Reads without samples: the level lapses.
         now += 100;
@@ -426,7 +461,7 @@ mod tests {
         assert_eq!(tracker.level(), None);
         // Samples at a rate out of bounds (a section written by something
         // else) are not the voice: the level lapses all the same.
-        speak(&mut tracker, RATE, -30.0, 1, false, &mut now);
+        tone(&mut tracker, RATE, -30.0, 1, false, &mut now);
         assert!(tracker.level().is_some());
         for _ in 0..3 {
             now += 100;

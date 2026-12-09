@@ -13,8 +13,10 @@
 //! - Levels: scaling a signal by `g` moves its `rms_dbfs` by `20·log10(g)`;
 //!   a `LevelCell` gives back what it was given, `None` included.
 //! - Noise floor: whatever the blocks, it stays within `−70..=−50` LUFS and
-//!   rises by at most 0.1 dB a block; a steady level up to −50 LUFS is never
-//!   speech; speech starts just over 10 dB above the floor and over −60.
+//!   rises by at most 0.1 dB a block; a steady level up to −40 LUFS is never
+//!   speech; speech starts just over 10 dB above the floor.
+//! - Voice: a steady tone of any level after any quiet stretch is never
+//!   learned, not even once a pause ends it.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod common;
@@ -25,7 +27,7 @@ use std::sync::Arc;
 use common::{clip_of, fixture};
 use lc_audio::decode::{decode_bytes, Clip};
 use lc_audio::levels::{rms_dbfs, LevelCell};
-use lc_audio::loudness::NoiseFloor;
+use lc_audio::loudness::{NoiseFloor, VoiceLoudness};
 use lc_audio::mixer::{Mixer, Mode, MAX_VOICES};
 use lc_audio::select::Selector;
 use proptest::prelude::*;
@@ -268,8 +270,8 @@ proptest! {
     }
 
     #[test]
-    fn a_steady_level_up_to_minus_50_is_never_speech(
-        level in prop_oneof![-150.0f64..=-50.0, Just(f64::NEG_INFINITY)],
+    fn a_steady_level_up_to_minus_40_is_never_speech(
+        level in prop_oneof![-150.0f64..=-40.0, Just(f64::NEG_INFINITY)],
         blocks in 1usize..300,
     ) {
         let mut floor = NoiseFloor::new();
@@ -280,7 +282,7 @@ proptest! {
     }
 
     #[test]
-    fn speech_starts_10_db_over_the_floor_and_over_minus_60(
+    fn speech_starts_just_over_10_db_above_the_floor(
         level in -70.0f64..=-50.0,
         blocks in 1usize..200,
     ) {
@@ -288,7 +290,7 @@ proptest! {
         for _ in 0..blocks {
             floor.push(level);
         }
-        let gate = (level + 10.0).max(-60.0);
+        let gate = level + 10.0;
         prop_assert!(!floor.is_speech(gate), "{} LUFS over a {} floor", gate, level);
         prop_assert!(floor.is_speech(gate + 1e-6), "{} LUFS over a {} floor", gate, level);
     }
@@ -305,5 +307,35 @@ proptest! {
             cell.store(value);
             prop_assert_eq!(cell.load(), value);
         }
+    }
+}
+
+// Each case measures a minute of sound: fewer cases.
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
+
+    #[test]
+    fn a_steady_tone_after_a_quiet_stretch_is_never_learned(
+        quiet in -90.0f32..=-60.0,
+        quiet_s in 1u32..=15,
+        steady in -60.0f32..=0.0,
+    ) {
+        // At 8 kHz (a 1 kHz tone is still well inside) to keep it quick.
+        const RATE: u32 = 8_000;
+        let tone = |lufs: f32, seconds: u32| -> Vec<f32> {
+            let peak = 0.1 * 10f32.powf((lufs + 23.0) / 20.0);
+            (0..RATE * seconds)
+                .map(|i| {
+                    let turns = (i % (RATE / 1000)) as f32 * 1000.0 / RATE as f32;
+                    peak * (std::f32::consts::TAU * turns).sin()
+                })
+                .collect()
+        };
+        let mut meter = VoiceLoudness::new(RATE);
+        meter.push(&tone(quiet, quiet_s), true);
+        meter.push(&tone(steady, 60), true);
+        meter.push(&tone(quiet, 2), true);
+        prop_assert_eq!(meter.speech_seconds(), 0.0, "{} LUFS after {} LUFS", steady, quiet);
+        prop_assert_eq!(meter.estimate(), None);
     }
 }

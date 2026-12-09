@@ -4,14 +4,16 @@
 //! The voice is K-weighted ([`KWeighting`]), cut into blocks of 400 ms
 //! every 100 ms, and each block's loudness is
 //! `−0.691 + 10·log10(mean square)`. [`VoiceLoudness`] keeps the blocks of
-//! the last ~3 minutes of speech: a block is speech when it stands 10 dB
-//! over the microphone's noise floor ([`NoiseFloor`]) and over −60 LUFS,
-//! and passes the absolute gate (−70 LUFS); its estimate applies the
-//! relative gate (−10 LU below their mean) and averages what is left, so
-//! an open microphone nobody speaks into teaches it nothing, and silences
-//! and background noise between phrases do not lower it. [`integrated_lufs`] measures a whole signal
-//! the same way, and [`mic_loudness`] a board sound as the microphone gets
-//! it.
+//! the last ~3 minutes of speech. A block is speech when it stands 10 dB
+//! over the microphone's noise floor ([`NoiseFloor`]), which also puts it
+//! over the absolute gate (−70 LUFS). A phrase, a run of speech blocks, is
+//! kept only once a pause (a block that is not speech) ends it, and only
+//! up to 15 s: a steady noise never pauses, so it is never learned. The
+//! estimate applies the relative gate (−10 LU below the mean of the kept
+//! blocks) and averages what is left, so an open microphone nobody speaks
+//! into teaches it nothing, and silences and background noise between
+//! phrases do not lower it. [`integrated_lufs`] measures a whole signal the
+//! same way, and [`mic_loudness`] a board sound as the microphone gets it.
 
 use std::collections::VecDeque;
 
@@ -41,18 +43,25 @@ const WINDOW_BLOCKS: usize = 1800;
 const MIN_SPEECH_SECONDS: f32 = 20.0;
 /// Blocks the noise floor is read from: the last 10 s.
 const FLOOR_BLOCKS: usize = 100;
-/// A block is speech this far over the noise floor...
+/// The noise floor is the block of this rank among them, quietest first
+/// (0): the third, so that a click or a dropout of 200 ms does not move it,
+/// while a pause of 0.7 s in 10 s of talk is enough to read it.
+const FLOOR_RANK: usize = 2;
+/// A block is speech this far over the noise floor (so over −60 LUFS at
+/// the lowest floor, above the absolute gate).
 const SPEECH_OVER_FLOOR_DB: f64 = 10.0;
-/// ...and over this.
-const SPEECH_MIN_LUFS: f64 = -60.0;
-/// Fastest rise of the noise floor, per block (1 dB/s): a phrase longer
-/// than 10 s does not become the floor at once.
+/// Fastest rise of the noise floor, per block (1 dB/s): the floor does not
+/// jump to a noise that just started.
 const FLOOR_RISE_DB: f64 = 0.1;
-/// Highest noise floor: a steady level louder than this is a voice that
-/// does not pause, not a microphone's noise.
+/// Highest noise floor: speech louder than −40 LUFS is always speech,
+/// however little the user pauses. A noise louder than that never lets a
+/// phrase end, so nothing is learned over it.
 const FLOOR_MAX_LUFS: f64 = -50.0;
 /// Lowest noise floor (digital silence reads −∞).
 const FLOOR_MIN_LUFS: f64 = -70.0;
+/// Longest phrase kept: 15 s of speech blocks without a pause. A longer run
+/// is a steady noise (or a voice that never pauses), dropped whole.
+const PHRASE_BLOCKS: usize = 150;
 
 /// Loudness of a mean square of K-weighted samples.
 fn lufs(mean_square: f64) -> f64 {
@@ -89,9 +98,9 @@ pub fn integrated_lufs(mono: &[f32], rate: u32) -> Option<f32> {
 }
 
 /// The microphone's noise floor, from the loudness of its recent blocks:
-/// the 10th percentile of the last 10 s, bounded to `−70..=−50` LUFS. It
-/// falls at once and rises by at most 1 dB/s, so a long phrase does not
-/// become the floor. No allocation after [`NoiseFloor::new`].
+/// the third quietest of the last 10 s, bounded to `−70..=−50` LUFS. It
+/// falls at once and rises by at most 1 dB/s. No allocation after
+/// [`NoiseFloor::new`].
 #[derive(Debug, Clone)]
 pub struct NoiseFloor {
     /// Loudness of the last blocks, a ring of [`FLOOR_BLOCKS`].
@@ -132,7 +141,8 @@ impl NoiseFloor {
         self.len = (self.len + 1).min(FLOOR_BLOCKS);
         let mut sorted = self.recent;
         let recent = &mut sorted[..self.len];
-        let (_, low, _) = recent.select_nth_unstable_by((self.len - 1) / 10, f64::total_cmp);
+        let rank = FLOOR_RANK.min(self.len - 1);
+        let (_, low, _) = recent.select_nth_unstable_by(rank, f64::total_cmp);
         let target = low.clamp(FLOOR_MIN_LUFS, FLOOR_MAX_LUFS);
         self.floor = Some(match self.floor {
             Some(floor) if target > floor => (floor + FLOOR_RISE_DB).min(target),
@@ -141,11 +151,28 @@ impl NoiseFloor {
     }
 
     /// A block of `block_lufs` is speech: 10 dB over the floor (the lowest
-    /// before the first block) and over −60 LUFS.
+    /// before the first block).
     pub fn is_speech(&self, block_lufs: f64) -> bool {
-        let floor = self.floor.unwrap_or(FLOOR_MIN_LUFS);
-        block_lufs > (floor + SPEECH_OVER_FLOOR_DB).max(SPEECH_MIN_LUFS)
+        speech_over(self.floor.unwrap_or(FLOOR_MIN_LUFS), block_lufs)
     }
+}
+
+/// A block of `block_lufs` is speech over a noise floor of `floor`.
+fn speech_over(floor: f64, block_lufs: f64) -> bool {
+    block_lufs > floor + SPEECH_OVER_FLOOR_DB
+}
+
+/// Where [`VoiceLoudness`] is in the run of speech blocks.
+#[derive(Debug, Clone, Copy)]
+enum Run {
+    /// Between phrases.
+    Pause,
+    /// In a phrase that began over a noise floor of `floor`: its blocks are
+    /// judged against that floor, which a steady noise cannot raise.
+    Phrase { floor: f64 },
+    /// A run longer than [`PHRASE_BLOCKS`]: dropped, until a block is not
+    /// speech over the floor now.
+    Dropped,
 }
 
 /// Loudness of `clip` (48 kHz stereo) as the microphone gets it: the mono
@@ -291,8 +318,11 @@ pub struct VoiceLoudness {
     blocks: Blocks,
     /// The noise floor, read from every counted block.
     floor: NoiseFloor,
-    /// Mean squares of the counted blocks that were speech and passed the
-    /// absolute gate, oldest first.
+    run: Run,
+    /// Mean squares of the blocks of the phrase being heard, waiting for a
+    /// pause; at most [`PHRASE_BLOCKS`], allocated once.
+    phrase: Vec<f64>,
+    /// Mean squares of the blocks of the phrases kept, oldest first.
     window: VecDeque<f64>,
 }
 
@@ -302,36 +332,66 @@ impl VoiceLoudness {
         VoiceLoudness {
             blocks: Blocks::new(rate),
             floor: NoiseFloor::new(),
+            run: Run::Pause,
+            phrase: Vec::with_capacity(PHRASE_BLOCKS),
             window: VecDeque::with_capacity(WINDOW_BLOCKS),
         }
     }
 
     /// Filters `mono`. Blocks made only of samples pushed with `counted`
-    /// move the noise floor, and enter the window when they are speech;
-    /// the others are filtered (the filter stays continuous) but left out.
+    /// move the noise floor and the phrase; the others are filtered (the
+    /// filter stays continuous) but left out, and neither end nor drop the
+    /// phrase they fall in.
     pub fn push(&mut self, mono: &[f32], counted: bool) {
         let VoiceLoudness {
             blocks,
             floor,
+            run,
+            phrase,
             window,
         } = self;
         blocks.push(mono, counted, |mean_square| {
             let loudness = lufs(mean_square);
             floor.push(loudness);
-            if loudness <= ABSOLUTE_GATE_LUFS || !floor.is_speech(loudness) {
-                return;
-            }
-            if window.len() == WINDOW_BLOCKS {
-                window.pop_front();
-            }
-            window.push_back(mean_square);
+            *run = match *run {
+                Run::Pause if floor.is_speech(loudness) => {
+                    phrase.push(mean_square);
+                    Run::Phrase {
+                        floor: floor.floor().unwrap_or(FLOOR_MIN_LUFS),
+                    }
+                }
+                Run::Pause => Run::Pause,
+                Run::Phrase { floor: began } if speech_over(began, loudness) => {
+                    if phrase.len() == PHRASE_BLOCKS {
+                        phrase.clear();
+                        Run::Dropped
+                    } else {
+                        phrase.push(mean_square);
+                        Run::Phrase { floor: began }
+                    }
+                }
+                Run::Phrase { .. } => {
+                    for kept in phrase.drain(..) {
+                        if window.len() == WINDOW_BLOCKS {
+                            window.pop_front();
+                        }
+                        window.push_back(kept);
+                    }
+                    Run::Pause
+                }
+                Run::Dropped if floor.is_speech(loudness) => Run::Dropped,
+                Run::Dropped => Run::Pause,
+            };
         });
     }
 
     /// The samples now come at `rate` Hz, or after a gap: the filter and
-    /// the block being cut start again, the window and the floor stay.
+    /// the block being cut start again, and the phrase they cut is dropped
+    /// (its end was not heard); the window and the floor stay.
     pub fn set_rate(&mut self, rate: u32) {
         self.blocks = Blocks::new(rate);
+        self.phrase.clear();
+        self.run = Run::Pause;
     }
 
     /// The loudness of the voice in LUFS, `None` before 20 s of speech.

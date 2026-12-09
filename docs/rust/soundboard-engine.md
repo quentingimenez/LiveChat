@@ -153,15 +153,26 @@ réglage par son. Ce gain se choisit de deux façons (`soundboard.micMode`).
 - Volume selon BS.1770 : filtre K, blocs de 400 ms (pas de 100 ms), porte absolue −70 LUFS et
   porte relative −10 LU (silences et bruit de fond écartés), sur une fenêtre glissante des
   180 dernières secondes de parole. L'estimation n'est publiée qu'après 20 s de parole cumulée.
-- **Porte de parole** (`NoiseFloor`), avant les deux portes BS.1770 : un bloc n'entre dans la
-  fenêtre (et ne compte dans les 20 s) que s'il dépasse de plus de 10 dB le bruit de fond du
-  micro **et** −60 LUFS. Le bruit de fond est le 10ᵉ centile du volume des blocs des 10
-  dernières secondes, borné à `−70..=−50` LUFS : il descend aussitôt et monte d'au plus
-  1 dB/s, pour qu'une longue phrase ne devienne pas le fond. Un micro ouvert où personne ne
-  parle (la page des réglages lue en silence, un push-to-talk au repos) n'apprend donc rien,
-  et une parole rare (5 %) n'est plus tirée vers le bruit. Au-dessus de −50 LUFS, un niveau
-  stable est pris pour une voix qui ne s'arrête pas : un bruit plus fort que ça passe la
-  porte de parole, et seule la porte relative l'écarte.
+- **Porte de parole** (`NoiseFloor`), avant les deux portes BS.1770 : un bloc est de la parole
+  s'il dépasse de plus de 10 dB le bruit de fond du micro (donc au moins −60 LUFS, au-dessus
+  de la porte absolue). Le bruit de fond est le 3ᵉ bloc le plus calme des 10 dernières
+  secondes, borné à `−70..=−50` LUFS : un clic ou une coupure de 200 ms ne le bouge pas, une
+  pause de 0,7 s dans 10 s de parole suffit à le lire. Il descend aussitôt et monte d'au plus
+  1 dB/s. Grâce à la borne de −50, une voix plus forte que −40 LUFS reste de la parole même
+  sans presque aucune pause.
+- **Une phrase n'est retenue qu'une fois suivie d'une pause.** Les blocs de parole d'une
+  phrase attendent, jugés contre le bruit de fond du début de la phrase ; un bloc qui n'est
+  pas de la parole (une pause) les fait entrer dans la fenêtre. Une suite de plus de 15 s sans
+  pause est jetée en entier : c'est un bruit stable (ventilateur, climatisation, jeu), même
+  s'il démarre après un moment calme, ou une voix qui ne s'arrête jamais. Un micro ouvert où
+  personne ne parle (la page des réglages lue en silence, un push-to-talk au repos) n'apprend
+  donc rien, et une parole rare (5 %) n'est pas tirée vers le bruit. Un trou dans le flux
+  (`set_rate`) jette la phrase qu'il coupe ; un son du board qui joue au milieu d'une phrase
+  ne la coupe pas.
+- Limites : un bruit plus fort que −40 LUFS ne laisse jamais une phrase finir, rien n'est
+  appris par-dessus (le mode « Fixe » reste là pour ça) ; un bruit bref qui dépasse de 10 dB
+  le fond (clavier, clics de souris) peut être retenu comme une phrase, et seule la porte
+  relative l'écarte quand la parole domine la fenêtre.
 - Les blocs où un son du board est audible dans le micro (sa fin comprise) ou où un aperçu
   joue dans le casque sont sautés : la fuite du son vers le micro n'est pas prise pour la voix.
   Ils font quand même tourner le filtre.

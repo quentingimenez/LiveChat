@@ -212,7 +212,8 @@ réglé dans Windows, l'indicateur de micro de Windows et un ami qui écoute sur
     un ancien réglage en % est ignoré : « Suivre ma voix » à 0 dB.
 11. Ouvrir les réglages et rester silencieux une minute, micro ouvert → l'estimation de la
     voix ne change pas (pas de « Ta voix » sans estimation déjà apprise).
-12. Discord en vocal en push-to-talk, sans appuyer, plusieurs minutes → l'estimation de la
-    voix ne change pas.
+12. Discord en vocal en push-to-talk, sans appuyer, plusieurs minutes, en jouant et en tapant
+    au clavier, puis avec un ventilateur allumé près du micro → l'estimation de la voix ne
+    change pas.
 13. Jouer un son stéréo large (côtés très différents) → la barre « Soundboard » suit ce
     qu'un ami entend sur Discord, pas plus fort.

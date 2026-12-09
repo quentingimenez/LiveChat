@@ -64,7 +64,9 @@ ce soit lui-même, et garder un réglage fixe pour qui ne veut pas suivre la voi
 tant que la section partagée existe. Il calcule le volume selon BS.1770 (filtre K,
 blocs de 400 ms, porte absolue −70 LUFS et porte relative −10 LU, ce qui écarte les
 silences et le bruit de fond) sur une fenêtre glissante des ~3 dernières minutes de
-parole. L'estimation n'est publiée qu'après ~20 s de parole cumulée. Elle est
+parole. Une phrase n'est retenue qu'une fois suivie d'une pause, et jusqu'à 15 s : un
+bruit stable, qui ne s'arrête jamais, n'est pas pris pour la voix. L'estimation n'est
+publiée qu'après ~20 s de parole cumulée. Elle est
 enregistrée dans les réglages (`soundboard.voiceLufs`, au plus une fois par minute et
 à l'arrêt) pour être connue dès le démarrage suivant.
 

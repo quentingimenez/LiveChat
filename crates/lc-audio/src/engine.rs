@@ -284,6 +284,13 @@ impl Core {
         self.audible
     }
 
+    /// The gain the engine hands to the ring (the APO) for the sounds, and
+    /// that the level counts: the setting bounded to `0..=`[`MIC_MAX_GAIN`]
+    /// (+12 dB), 0 when it is not a number.
+    pub fn mic_gain(&self) -> f32 {
+        bounded_mic(self.settings.mic_gain)
+    }
+
     pub fn settings(&self) -> &Settings {
         &self.settings
     }
@@ -358,7 +365,7 @@ impl Core {
 
         let mut mic_paced = false;
         if let Some(view) = ring.as_ref() {
-            set_gain(view, bounded_mic(self.settings.mic_gain));
+            set_gain(view, self.mic_gain());
             let fill = self.tick_ring(view, now_ms);
             mic_paced = fill.rate.is_some();
             report.mic = Some(fill);
@@ -423,7 +430,7 @@ impl Core {
     /// gets them (mono, `(L + R) / 2`), after its gain. A tick that mixed
     /// nothing keeps the last level while audible.
     fn publish_level(&self, audible: bool) {
-        let gain = bounded_mic(self.settings.mic_gain);
+        let gain = self.mic_gain();
         if !audible || gain <= 0.0 {
             self.sound_level.store(None);
         } else if !self.mixed.is_empty() || !self.preview_mixed.is_empty() {

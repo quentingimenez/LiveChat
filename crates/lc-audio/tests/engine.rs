@@ -1046,12 +1046,29 @@ fn the_microphone_gain_is_bounded_to_the_apos_maximum() {
         },
         QPC,
     );
+    // The engine hands the ring +12 dB at most itself, before the ring's
+    // own bound.
+    assert_eq!(core.mic_gain(), 4.0);
     core.mixer().play("a", clip_of(9_600, |_| 0.1), 1.0);
     let levels = levels_while_running(&mut core, &ring, &mut reader, 1, 100);
     assert_eq!(snapshot(&ring.view(), 100).gain, 4.0);
     // 0.1 * 4.0 = 0.4: -7.96 dBFS, not 0.1 * 10.
     let last = levels.iter().flatten().last().copied().unwrap();
     assert!((last + 7.96).abs() < 0.1, "{last}");
+    // Below 0 or not a number: silence.
+    for gain in [-1.0, f32::NAN, f32::NEG_INFINITY] {
+        core.set_settings(Settings {
+            mic_gain: gain,
+            ..Settings::default()
+        });
+        assert_eq!(core.mic_gain(), 0.0, "{gain}");
+    }
+    // Inside the bounds, the gain as it is.
+    core.set_settings(Settings {
+        mic_gain: 3.9,
+        ..Settings::default()
+    });
+    assert_eq!(core.mic_gain(), 3.9);
 }
 
 #[test]

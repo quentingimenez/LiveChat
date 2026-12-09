@@ -181,3 +181,30 @@ l'APO ou de l'assistant (elle demande l'accord administrateur et redémarre le s
 | Chrome WebRTC, OBS, enregistreur vocal | Soundboard entendue |
 | Veille puis réveil, débranchement puis rebranchement | Micro intact, l'APO reprend |
 | `{b3f8fa53-0004-438e-9003-51a46e139bfc},9` | Relever tout `Properties` avant et après un cycle sur un micro inutilisé, pour attribuer cette valeur (voir le rapport P0) |
+
+### Volume des sons dans le micro et vu-mètre
+
+Ce que les tests ne peuvent pas exécuter : une vraie voix apprise par l'APO, le volume du micro
+réglé dans Windows, l'indicateur de micro de Windows et un ami qui écoute sur Discord. À refaire
+à la main à chaque changement du gain, de la voix apprise, du vu-mètre ou des aperçus (voir
+[`soundboard-engine.md`](soundboard-engine.md), « Volume des sons dans le micro »), en mode
+« Suivre ma voix » sauf mention contraire :
+
+1. Discord en vocal sur le micro équipé, parler une minute → « Ta voix : … LUFS » apparaît
+   dans les réglages (après environ 20 s de parole) et le gain appliqué suit
+   (voix − référence des sons + écart).
+2. Baisser le volume du micro dans Windows, puis parler quelques minutes → l'estimation baisse
+   et le gain appliqué monte d'autant (au plus +12 dB).
+3. Passer en mode « Fixe », puis parler ou changer le volume du micro → le gain appliqué reste
+   le réglage fixe.
+4. Aucune application sur le micro, ouvrir les réglages → l'indicateur de micro de Windows
+   s'allume ; quitter la page → il s'éteint.
+5. Sur la page des réglages, réduire le tableau → l'indicateur s'éteint en 2 s environ ;
+   restaurer le tableau → le vu-mètre revient (au focus) et l'indicateur se rallume.
+6. Sur la page des réglages, cacher le tableau dans la zone de notification → l'indicateur
+   s'éteint.
+7. « ▶ Jouer » avec « Écouter dans le casque » coupé, Discord en vocal → le son s'entend dans
+   le casque, un ami sur Discord n'entend rien, la barre « Soundboard » bouge.
+8. Un vrai son joue pendant un aperçu → l'ami n'entend que le vrai son.
+9. L'enregistreur de replay actif pendant tous ces essais → le replay sauvegardé a ses pistes
+   A1 et A2, et aucune ne contient d'aperçu.

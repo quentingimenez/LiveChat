@@ -124,6 +124,66 @@ les tests.
   `overlay://soundboard-cache`) ; aléatoire, suivant et précédent ne choisissent que des sons
   prêts.
 
+## Volume des sons dans le micro
+
+Le serveur normalise déjà chaque son (−18 LUFS) : un seul gain du micro suffit pour tous, pas de
+réglage par son. Ce gain se choisit de deux façons (`soundboard.micMode`).
+
+### Le gain (`soundboard/engine.rs`, `mic_gain_db`)
+
+- **Suivre ma voix** (`"voice"`, défaut) : `gain = voix − référence des sons + écart`, en dB, au
+  plus +12 dB (`MAX_MIC_GAIN_DB`, le maximum de l'APO). L'écart (`micOffsetDb`) va de −20 à
+  +12 dB, 0 par défaut. Tant que la voix est inconnue (`voiceLufs` à `null`), le gain est 0 dB.
+- **Référence des sons** (`sound_reference`) : la médiane du volume dans le micro
+  (`lc_audio::loudness::mic_loudness`, le mélange mono que reçoit l'APO) des sons décodés de la
+  synchro en cours, un par fichier ; −21 LUFS (`SOUND_MIC_LUFS`) tant qu'aucun n'est mesuré. Le
+  moteur n'est reconfiguré que quand elle bouge d'au moins 0,5 dB (`REFERENCE_STEP_DB`).
+- **Fixe** (`"fixed"`) : le gain est le réglage (`micGainDb`), de −40 à +12 dB par pas de 1 dB,
+  ou `null` pour muet ; la voix est ignorée.
+- Le casque garde son propre gain (`monitorGainDb`), de −40 à +6 dB ou `null` pour muet.
+- En dernier recours, `lc-audio` borne encore le gain du micro à ×4 (+12 dB, `bounded_mic`) et
+  celui du casque à ×2 (+6 dB) : un réglage hors bornes ne passe jamais à l'APO.
+
+### La voix apprise (`soundboard/voice.rs`, `lc_audio::loudness`)
+
+- Un fil de l'overlay lit toutes les 100 ms la copie de la voix propre que l'APO écrit
+  (`read_tap`, à côté de l'enregistreur, sans rien lui prendre), **seulement quand la section
+  de l'APO existe**, c'est-à-dire quand une application a déjà ouvert le micro. Il n'ouvre
+  jamais le micro.
+- Volume selon BS.1770 : filtre K, blocs de 400 ms (pas de 100 ms), porte absolue −70 LUFS et
+  porte relative −10 LU (silences et bruit de fond écartés), sur une fenêtre glissante des
+  180 dernières secondes de blocs. L'estimation n'est publiée qu'après 20 s de parole cumulée.
+- Les blocs où un son du board est audible dans le micro (sa fin comprise) ou où un aperçu
+  joue dans le casque sont sautés : la fuite du son vers le micro n'est pas prise pour la voix.
+  Ils font quand même tourner le filtre.
+- Enregistrement dans `soundboard.voiceLufs` (arrondi au dixième) : la première estimation tout
+  de suite, puis quand elle a bougé d'au moins 0,5 dB et au plus une fois par minute, et à
+  l'arrêt de l'overlay si elle diffère encore. Chaque enregistrement recalcule le gain ; la
+  valeur sert dès le démarrage suivant.
+- Seul ce chiffre est gardé : aucun échantillon ne survit au bloc de 400 ms mesuré, rien
+  n'est écrit sur disque.
+
+### Le micro n'est ouvert que par le vu-mètre
+
+- Rien d'autre que le vu-mètre n'ouvre le micro : l'apprentissage de la voix et le moteur ne
+  font que lire ou écrire la section qu'une application a déjà ouverte.
+- Le vu-mètre ne tourne que tant que la page des paramètres est affichée et visible ; il
+  ouvre le micro si aucune application ne l'a (pour que l'APO tourne) et jette ce qu'il lit.
+- Il s'arrête en quittant la page, et côté overlay dès que son **bail de 2 s** n'est plus
+  renouvelé (page fermée, cachée ou plantée). Tableau caché dans la zone de notification ou
+  réduit : le prochain `soundboard_levels_get` l'arrête et referme le micro, sans attendre la
+  page. Tableau revenu (focus ou page de nouveau visible) : la page relance le vu-mètre, qui
+  rouvre le micro. Détails dans les commandes, plus bas.
+
+### Les aperçus
+
+« ▶ Jouer » dans les réglages lance un **aperçu** (`soundboard_preview`) :
+
+- il atteint le casque, au volume du casque, même si « Écouter dans le casque » est coupé ;
+- la barre « Soundboard » du vu-mètre montre son niveau tel qu'il serait dans le micro ;
+- il n'atteint jamais l'anneau du micro ni la prise de l'enregistreur (`mix_tap`), n'appuie
+  jamais sur le push-to-talk et ne coupe jamais la voix.
+
 ## Interface pour les autres phases
 
 ### Rust (`apps/lc-overlay/src/soundboard/mod.rs`)
@@ -220,7 +280,11 @@ pub fn mix_tap(app: &AppHandle<Wry>) -> Option<lc_audio::tap::MixTap>;
 |---|---|---|
 | `outputId` | `null` (sortie par défaut) | id WASAPI ou `null` |
 | `monitor` | `true` | écouter dans le casque |
-| `micVolume`, `monitorVolume` | `100` | entiers `0..=200` (%) |
+| `micMode` | `"voice"` | `"voice"` (suivre ma voix) ou `"fixed"` |
+| `micOffsetDb` | `0` | entier `-20..=12` (dB par rapport à la voix) |
+| `micGainDb` | `0` | entier `-40..=12` (dB, mode fixe) ou `null` (muet) |
+| `monitorGainDb` | `0` | entier `-40..=6` (dB) ou `null` (muet) |
+| `voiceLufs` | `null` | nombre `-70..=0` (LUFS, appris, jamais réglé à la main) ou `null` |
 | `mode` | `"cut"` | `"cut"` ou `"overlap"` |
 | `muteVoice` | `false` | voix coupée tant qu'un son joue |
 | `pushToTalk` | `false` | |
@@ -228,7 +292,11 @@ pub fn mix_tap(app: &AppHandle<Wry>) -> Option<lc_audio::tap::MixTap>;
 | `pushToTalkReleaseMs` | `300` | `0..=2000` |
 
 Un patch invalide est refusé en entier ; un champ invalide du fichier de configuration garde sa
-valeur par défaut seul, avec un avertissement. La touche du push-to-talk est enregistrée par sa
+valeur par défaut seul, avec un avertissement. `settings_set` refuse `voiceLufs` : seul
+l'apprentissage l'écrit. Les anciens `micVolume` / `monitorVolume` (en %) sont convertis une
+fois à la lecture, quand le champ en dB manque : `0` devient muet (`null`), sinon
+`20 log10(% / 100)` arrondi et borné (100 % → 0 dB, 200 % → +6 dB) ; la sauvegarde suivante
+ne garde que les champs en dB. La touche du push-to-talk est enregistrée par sa
 place (`KeyboardEvent.code`, pressée par scan code) et affichée comme la disposition du clavier
 l'imprime (`navigator.keyboard.getLayoutMap()` : la touche A d'un clavier AZERTY se lit « A »,
 pas « Q ») ; sans cette carte, par son caractère sur un clavier américain.

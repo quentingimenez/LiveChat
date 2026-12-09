@@ -16,12 +16,14 @@
 //! block, stamped; a shutdown leaves the microphone as the APO would
 //! without the overlay. A preview reaches the headphones only (even when
 //! the sounds are not monitored), never the ring, the tap, the voice's mute
-//! or push-to-talk, and publishes the level a real sound would.
+//! or push-to-talk, and publishes the level a real sound would. The level
+//! is the one of the mono mix the microphone gets: silent for a clip whose
+//! sides cancel out, the ring's own for a left-only clip, previews alike.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod common;
 
-use common::{clip_of, middle, power, rms};
+use common::{clip_of, middle, power, rms, stereo_clip_of};
 use lc_audio::drift::MAX_CORRECTION;
 use lc_audio::engine::{Core, MonitorSink, Settings, Tick};
 use lc_audio::ptt::PttAction;
@@ -1100,6 +1102,72 @@ fn a_tick_that_mixes_nothing_keeps_the_level_while_a_sound_is_audible() {
         }
     }
     assert!(kept > 10, "only {kept} unchanged levels");
+}
+
+/// Plays `clip` with the APO reading for 600 ms: the levels published
+/// after each tick and what the microphone got.
+fn level_and_microphone(
+    clip: std::sync::Arc<lc_audio::decode::Clip>,
+) -> (Vec<Option<f32>>, Vec<f32>) {
+    let ring = ring();
+    let view = ring.view();
+    let mut reader = Reader::claim(&view, 1, 48_000, 1).unwrap();
+    let mut core = Core::new(Settings::default(), QPC);
+    core.mixer().play("a", clip, 1.0);
+    let cell = core.sound_level();
+    let (mut levels, mut mic) = (Vec::new(), Vec::new());
+    for now in (1..600).step_by(5) {
+        core.tick(tick(now, Some(view), None));
+        levels.push(cell.load());
+        if (now - 1) % 10 == 5 {
+            let mut buf = vec![0.0; 480];
+            process_block(&view, &mut reader, now, &mut buf);
+            mic.extend_from_slice(&buf);
+        }
+    }
+    (levels, mic)
+}
+
+#[test]
+fn a_clip_whose_sides_cancel_out_shows_no_level_as_the_microphone_gets_none() {
+    let clip = stereo_clip_of(9_600, tone, |i| -tone(i));
+    let (levels, mic) = level_and_microphone(clip);
+    assert!(
+        mic.iter().all(|&x| x.abs() < 1e-6),
+        "the microphone got something"
+    );
+    assert!(
+        levels.iter().all(Option::is_none),
+        "a level for a silent microphone: {levels:?}"
+    );
+}
+
+#[test]
+fn a_left_only_clip_shows_the_level_the_microphone_gets() {
+    let clip = stereo_clip_of(19_200, tone, |_| 0.0);
+    let (levels, mic) = level_and_microphone(clip.clone());
+    let (first, last) = span(&mic, 0.01);
+    let ring_dbfs = 20.0 * rms(middle(&mic[first..=last])).log10() as f32;
+    // Half the left side: a 1 kHz tone at 0.25, −15.05 dBFS (not −12.04,
+    // the stereo pair's).
+    assert!(
+        (ring_dbfs + 15.05).abs() < 0.1,
+        "the ring at {ring_dbfs} dBFS"
+    );
+    let shown = median_level(&levels);
+    assert!(
+        (shown - ring_dbfs).abs() < 0.1,
+        "the bar at {shown} dBFS, the ring at {ring_dbfs}"
+    );
+    // A preview of the same clip shows the same level.
+    let mut core = Core::new(Settings::default(), QPC);
+    core.preview().play("p", clip, 1.0);
+    let run = run_preview(&mut core, true, 0.0, 600, |_, _| {});
+    let previewed = median_level(&run.levels);
+    assert!(
+        (previewed - ring_dbfs).abs() < 0.1,
+        "the preview at {previewed} dBFS, the ring at {ring_dbfs}"
+    );
 }
 
 /// What a run with the APO reading, headphones and the tap gave.

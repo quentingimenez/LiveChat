@@ -66,3 +66,18 @@ pub fn clip_of(frames: usize, f: impl Fn(usize) -> f32) -> Arc<Clip> {
     }
     Arc::new(Clip::from_stereo(samples))
 }
+
+/// A clip whose left and right samples of frame `i` are `left(i)` and
+/// `right(i)`.
+pub fn stereo_clip_of(
+    frames: usize,
+    left: impl Fn(usize) -> f32,
+    right: impl Fn(usize) -> f32,
+) -> Arc<Clip> {
+    let mut samples = Vec::with_capacity(frames * 2);
+    for i in 0..frames {
+        samples.push(left(i));
+        samples.push(right(i));
+    }
+    Arc::new(Clip::from_stereo(samples))
+}

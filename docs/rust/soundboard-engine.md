@@ -265,8 +265,10 @@ pub fn mix_tap(app: &AppHandle<Wry>) -> Option<lc_audio::tap::MixTap>;
   `soundboard_meter_start` ne lance ni le helper ni le micro (erreur) ; le tableau revenu, le
   prochain `soundboard_meter_start` rouvre le micro. `soundboard_meter_stop` le referme aussitôt (l'arrêt de l'app aussi).
   `soundboard_levels_get` → `{ running, voiceDb, soundDb, voiceLufs, micGainDb }` (`null` :
-  silence, inconnu ou muet), même quand le vu-mètre ne tourne pas. Aucun autre chemin n'ouvre le
-  micro.
+  silence, inconnu ou muet), même quand le vu-mètre ne tourne pas. `soundDb` est le niveau RMS
+  du mélange **mono** `(G + D) / 2` que reçoit le micro, trame par trame, au gain du micro : un
+  son stéréo large s'y lit comme l'entendent les amis, et un son dont les deux côtés s'annulent
+  n'y montre rien. Aucun autre chemin n'ouvre le micro.
 - Aperçu (`soundboard_preview`, hors contrat : le son de test des réglages) : un son du
   soundboard actif, trouvé comme pour `soundboard_play` (mêmes erreurs, même cache), joué dans un
   mélangeur à part (un aperçu à la fois : un nouveau remplace le précédent ; `soundboard_stop`

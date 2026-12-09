@@ -36,7 +36,7 @@ use lc_mic_ring::{produce, set_gain, set_voice_muted, View, MAX_GAIN as MIC_MAX_
 
 use crate::drift::DriftController;
 use crate::fill::{FillController, FillReport};
-use crate::levels::{sum_rms_dbfs, LevelCell};
+use crate::levels::{mic_rms_dbfs, LevelCell};
 use crate::mixer::{Mixer, Mode, MAX_GAIN};
 use crate::ptt::{PttAction, PttMachine};
 use crate::stream::{MicResampler, MonitorResampler};
@@ -263,8 +263,8 @@ impl Core {
     }
 
     /// The level, in dBFS, of the sounds sent to the microphone, after its
-    /// gain: the RMS of what the last tick mixed, previews included as if
-    /// they were sent there. `None` when nothing is audible or the gain is 0.
+    /// gain: the RMS of the mono mix of what the last tick mixed, previews
+    /// included as if they were sent there. `None` when nothing is audible or the gain is 0.
     pub fn sound_level(&self) -> Arc<LevelCell> {
         Arc::clone(&self.sound_level)
     }
@@ -418,15 +418,15 @@ impl Core {
         report
     }
 
-    /// Stores the level of this tick's mix and previews, after the
-    /// microphone gain. A tick that mixed nothing keeps the last level while
-    /// audible.
+    /// Stores the level of this tick's mix and previews as the microphone
+    /// gets them (mono, `(L + R) / 2`), after its gain. A tick that mixed
+    /// nothing keeps the last level while audible.
     fn publish_level(&self, audible: bool) {
         let gain = bounded_mic(self.settings.mic_gain);
         if !audible || gain <= 0.0 {
             self.sound_level.store(None);
         } else if !self.mixed.is_empty() || !self.preview_mixed.is_empty() {
-            let level = sum_rms_dbfs(&self.mixed, &self.preview_mixed)
+            let level = mic_rms_dbfs(&self.mixed, &self.preview_mixed)
                 .map(|dbfs| dbfs + 20.0 * gain.log10());
             self.sound_level.store(level);
         }

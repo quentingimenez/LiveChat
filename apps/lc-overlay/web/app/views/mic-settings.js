@@ -145,7 +145,7 @@ export function micApoState() {
   return {
     installed: Boolean(micView.available && micView.installed),
     disabled: Boolean(micView.disabled || micView.needsRepair),
-    endpoint: typeof micView.endpoint === 'string' ? micView.endpoint : null,
+    endpoint: micView.endpoint ?? null,
   };
 }
 

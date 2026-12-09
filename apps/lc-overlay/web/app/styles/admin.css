@@ -280,7 +280,7 @@
   flex: none;
   color: var(--text-faint);
   font-size: var(--text-xs);
-  line-height: 1.2;
+  --leading: 1.2;
 }
 
 /* ---------------------------------------------------------- code creation */
@@ -635,7 +635,7 @@
     flex: none;
     color: var(--text-faint);
     font-size: var(--text-xs);
-    line-height: 1.2;
+    --leading: 1.2;
   }
 
   .line-main .list-cell::before,

@@ -66,30 +66,6 @@
   margin: 0 0 var(--space-1) calc(-1 * var(--space-3));
 }
 
-/* Wide board: the centred 880 px column leaves enough room on its left for the
-   button. Pin it there while the page scrolls; the transform, not the flow,
-   moves it, so the page layout stays fixed. At the minimum window size no
-   class is applied and it keeps its ordinary in-flow position. */
-.settings-back.is-in-margin {
-  position: sticky;
-  top: 12px;
-  z-index: 3;
-  margin-left: 0;
-  background: var(--slate-800);
-  transform: translateX(calc(-100% - 12px));
-  transition: transform 120ms ease;
-}
-
-.settings-back.is-in-margin:hover {
-  background: var(--slate-600);
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .settings-back.is-in-margin {
-    transition: none;
-  }
-}
-
 /* From the guild settings, a quiet way back to the device ones. Its padding is
    pulled back like « Retour », so its label lines up with the heading. */
 .settings-device-link {
@@ -110,8 +86,161 @@
   font-weight: 600;
 }
 
+/* --------------------------------------------------------------- catégories */
+/* One link per section of the page, kept out of the scrolled view
+   (views/settings.js, mountSettingsNav): a scroll never moves it, and nothing
+   of it sticks. Narrow board: a bar above the view, over the page column.
+   Wide board (`is-in-margin`, core/settings-nav.js): a list left of the page,
+   placed by the script when the page or the board size changes. */
+.settings-nav-host {
+  flex: none;
+  /* The view's side padding and scrollbar gutter: the bar lines up with the
+     page column. */
+  overflow: hidden;
+  scrollbar-gutter: stable;
+  padding: 0 24px;
+}
+
+.settings-nav-host > .settings-nav {
+  max-width: 880px;
+  margin: 0 auto;
+}
+
+.settings-nav-host.is-in-margin {
+  position: absolute;
+  z-index: 2;
+  width: 180px;
+  overflow: visible;
+  padding: 0;
+}
+
+.settings-nav {
+  padding: var(--space-2) 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.settings-nav-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+}
+
+.settings-nav-link {
+  flex: none;
+  padding: 5px 10px;
+  border-radius: var(--radius-s);
+  color: var(--text-soft);
+  font-size: var(--text-sm);
+  text-decoration: none;
+}
+
+.settings-nav-link:hover {
+  background: var(--slate-700);
+  color: var(--text);
+}
+
+.settings-nav-link[aria-current='true'] {
+  background: var(--slate-600);
+  color: var(--text);
+  font-weight: 600;
+}
+
+/* The page head scrolls away: in the margin the list keeps a way out of the
+   page above the categories (« Retour », « Paramètres de cet appareil ») and
+   the save note below them. In the top bar the page head shows both. */
+.settings-nav-head,
+.settings-nav-foot {
+  display: none;
+}
+
+.settings-nav.is-in-margin {
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+/* The list clips what overflows it: the ring goes inside the item. */
+.settings-nav-link:focus-visible,
+.settings-nav-head:focus-visible {
+  outline-offset: -2px;
+}
+
+.settings-nav.is-in-margin .settings-nav-list {
+  max-height: calc(100vh - 220px);
+  flex-direction: column;
+  flex-wrap: nowrap;
+  overflow-x: hidden;
+  overflow-y: auto;
+}
+
+.settings-nav-head .icon {
+  flex: none;
+}
+
+.settings-nav-head-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Same left edge and padding as the categories, set apart by a rule. */
+.settings-nav.is-in-margin .settings-nav-head {
+  display: flex;
+  align-items: center;
+  /* One line: a label too long for the column ends with an ellipsis. */
+  white-space: nowrap;
+  text-align: left;
+  justify-content: flex-start;
+  gap: var(--space-1);
+  margin: 0 0 var(--space-2);
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--line);
+  border-radius: var(--radius-s) var(--radius-s) 0 0;
+  color: var(--text-soft);
+  font-size: var(--text-sm);
+}
+
+.settings-nav.is-in-margin .settings-nav-head:hover {
+  color: var(--text);
+}
+
+/* The save note, set apart from the categories like the head. */
+.settings-nav.is-in-margin .settings-nav-foot {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: var(--space-2) 0 0;
+  padding: var(--space-2) 10px 0;
+  border-top: 1px solid var(--line);
+  color: var(--text-faint);
+  font-size: var(--text-xs);
+}
+
+.settings-nav-foot::before {
+  content: '';
+  flex: none;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--green);
+}
+
+/* The sidebar holds them: the page head would repeat them. */
+.settings.has-margin-nav > .settings-back {
+  display: none;
+}
+
+.settings.has-margin-nav > .settings-head > .settings-tag {
+  display: none;
+}
+
+.settings.has-margin-nav > .settings-head > .settings-device-link {
+  display: none;
+}
+
 /* ------------------------------------------------------------------- sections */
 .settings-section {
+  scroll-margin-top: var(--space-4);
   margin-bottom: var(--settings-gap);
   padding: var(--space-4) var(--space-5);
   border: 1px solid var(--line);
@@ -177,7 +306,7 @@
 
 /* On that line, the label text is centred on a 32 px control. */
 .settings-label {
-  padding-top: calc((var(--control-h) - var(--leading-base) * 1em) / 2);
+  padding-top: calc((var(--control-h) - round(nearest, calc(var(--leading) * 1em), 1px)) / 2);
   color: var(--text-soft);
   text-wrap: pretty;
 }
@@ -338,7 +467,7 @@
   height: auto;
   min-height: var(--control-h);
   padding: 4px 8px;
-  line-height: 1.2;
+  --leading: 1.2;
 }
 
 /* L’encart réunit la zone et son alignement, sans casser le rythme des lignes :
@@ -416,7 +545,7 @@
   margin: 0;
   color: var(--text-faint);
   font-size: var(--text-xs);
-  line-height: var(--leading-base);
+  --leading: var(--leading-base);
   text-wrap: pretty;
 }
 

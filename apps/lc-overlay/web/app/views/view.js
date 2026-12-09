@@ -10,7 +10,7 @@ import { closeDetail, renderBoard } from './board.js';
 import { openJoinDialog } from './join.js';
 import { renderGuildSettings } from './guild-settings.js';
 import { renderQueue } from './queue.js';
-import { renderSettings } from './settings.js';
+import { mountSettingsNav, renderSettings } from './settings.js';
 import { closeSoundboardDetail, renderSoundboard, subscribeSoundboard } from './soundboard.js';
 
 // Identity of the view currently in #view. Repainting the same view keeps its
@@ -74,6 +74,8 @@ export function renderView() {
   } else {
     view.replaceChildren(renderBoard());
   }
+  // The settings pages' category sidebar sits outside the view.
+  mountSettingsNav();
   // The 62ch measure is a fallback: the sentences that fit stay on one line.
   fitSingleLineDescriptions(view);
   const keepScroll = viewScrollToKeep({ previousView, nextView, scrollTop });

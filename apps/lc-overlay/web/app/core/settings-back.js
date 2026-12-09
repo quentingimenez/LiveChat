@@ -1,8 +1,9 @@
-// Placement of the settings page's « Retour » button.
+// Left margin of the settings pages.
 //
 // The settings column is at most 880 px wide and centred in the view. On a
-// wide board the left margin is large enough to pin the button there while the
-// page scrolls; at the minimum window size it must stay in the flow, as before.
+// wide board the left margin is large enough to hold the category sidebar,
+// headed by « Retour » (core/settings-nav.js); at the minimum window size
+// both stay in the flow.
 
 export const SETTINGS_COLUMN_WIDTH = 880;
 export const SETTINGS_BACK_GAP = 12;

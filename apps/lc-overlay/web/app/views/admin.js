@@ -1328,7 +1328,7 @@ export function renderServerSettings() {
     h(
       'div',
       { class: 'form' },
-      h('label', { for: 'set-name' }, 'Nom de la guilde'),
+      h('label', { for: 'set-name' }, 'Nom'),
       name,
       h('label', { for: 'set-default' }, 'Durée par défaut (secondes)'),
       defaultTime,
@@ -1340,7 +1340,7 @@ export function renderServerSettings() {
       h('label', { for: 'set-guests' }, 'Invités'),
       h('label', { class: 'switch' }, guests, 'Peuvent consulter le board'),
     ),
-    h('div', { class: 'row form-actions' }, h('button', { class: 'btn', type: 'button', onClick: save }, 'Enregistrer les réglages')),
+    h('div', { class: 'row form-actions' }, h('button', { class: 'btn', type: 'button', onClick: save }, 'Enregistrer')),
     discord,
   );
 }

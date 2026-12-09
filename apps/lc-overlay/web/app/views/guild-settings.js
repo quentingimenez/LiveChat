@@ -6,7 +6,7 @@
 // (`settings_placement_start` with `guildId`), its alignment previewed live.
 
 import { api } from '../core/api.js';
-import { h } from '../core/dom.js';
+import { h, icon } from '../core/dom.js';
 import { formatBoardUsage, formatBytes } from '../core/format.js';
 import { activeGuild, can, state } from '../core/state.js';
 import { DEFAULT_VOLUME_PERCENT } from '../core/sound.js';
@@ -37,6 +37,7 @@ import {
   previewLayout,
   rangeControl,
   section,
+  sectionNav,
   selectedDisplay,
   startPlacement,
   switchRow,
@@ -112,7 +113,7 @@ function renderDisplay(settings, guildId) {
   text.value = textChoice;
 
   return section(
-    'Affichage sur cet appareil',
+    'Affichage',
     controlRow('Zone d’affichage', zoneControls),
     // Back to the device layout: a named action.
     hasOwnLayout && !placing
@@ -148,9 +149,9 @@ function renderSound(settings, guild) {
     onChange: (event) => patchGuild(guildId, { mediaMuted: event.target.checked }),
   });
   return section(
-    'Son sur cet appareil',
+    'Son',
     controlRow(
-      'Volume de la guilde',
+      'Volume',
       [
         ...rangeControl({
           id: 'guild-settings-volume',
@@ -166,7 +167,7 @@ function renderSound(settings, guild) {
       'guild-settings-volume',
     ),
     switchRow('Son coupé', mediaMute, 'guild-settings-media-mute'),
-    switchRow('Couper cette guilde sur cet appareil', mute, 'guild-settings-mute'),
+    switchRow('Couper la guilde', mute, 'guild-settings-mute'),
   );
 }
 
@@ -229,7 +230,7 @@ function renderBoardSettings() {
   // the quota field right below is where that limit is chosen.
   const usage = (mediaBoard && formatBoardUsage(mediaBoard, { requireMax: false })) || 'inconnue';
   return section(
-    'Board de la guilde',
+    'Board',
     // What the board holds right now, then what the quota below changes.
     h('p', { class: 'settings-hint is-summary' }, `Occupation : ${usage}.`),
     h(
@@ -243,7 +244,7 @@ function renderBoardSettings() {
     // like the « Placer sur l’écran » button next to the display zone.
     controlRow(
       'Quota propre (Go)',
-      [quota, h('button', { class: 'btn', type: 'button', onClick: save }, 'Enregistrer le board'), hint('Vide = quota du serveur.')],
+      [quota, h('button', { class: 'btn', type: 'button', onClick: save }, 'Enregistrer'), hint('Vide = quota du serveur.')],
       'set-board-quota',
     ),
     // Destructive action, set apart from the form above it.
@@ -357,11 +358,17 @@ export function renderGuildSettings() {
       queueMicrotask(loadDeviceSettings);
     }
   }
+  // Order: what this device sets for the guild, then what the guild sets on
+  // the server.
+  const sections = [
+    ...deviceSections,
+    can('manageSettings') ? section('Serveur', h('p', { class: 'settings-hint is-lead' }, 'Pour toute la guilde, sur tous les appareils.'), renderServerSettings()) : null,
+    can('manageSettings') ? renderBoardSettings() : null,
+    can('purgeGuild') ? renderDangerZone() : null,
+  ];
   return h(
     'div',
     { class: 'settings' },
-    // Order: what this device sets for the guild, then what the guild sets on
-    // the server.
     h(
       'div',
       { class: 'settings-head' },
@@ -373,9 +380,20 @@ export function renderGuildSettings() {
         'Paramètres de cet appareil',
       ),
     ),
-    deviceSections,
-    can('manageSettings') ? section('Serveur de la guilde', h('p', { class: 'settings-hint is-lead' }, 'Pour toute la guilde, sur tous les appareils.'), renderServerSettings()) : null,
-    can('manageSettings') ? renderBoardSettings() : null,
-    can('purgeGuild') ? renderDangerZone() : null,
+    sectionNav(sections, {
+      head: h(
+        'button',
+        {
+          class: 'btn is-quiet settings-nav-head',
+          type: 'button',
+          title: 'Paramètres de cet appareil',
+          onClick: openSettings,
+        },
+        icon('settings'),
+        // One line of the 180 px column: the full name is the tooltip.
+        h('span', { class: 'settings-nav-head-label' }, 'Paramètres généraux'),
+      ),
+    }),
+    sections,
   );
 }

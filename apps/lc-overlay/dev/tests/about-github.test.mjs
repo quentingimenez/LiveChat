@@ -18,7 +18,7 @@ const repository = read('src/repository.rs');
 
 function renderAbout() {
   const start = settings.indexOf('function renderAbout(settings)');
-  const end = settings.indexOf('// « Retour » is a sibling', start);
+  const end = settings.indexOf('function settingsBack(', start);
   assert.ok(start >= 0, 'renderAbout is missing from settings.js');
   assert.ok(end > start, 'renderAbout has no end marker');
   return settings.slice(start, end);

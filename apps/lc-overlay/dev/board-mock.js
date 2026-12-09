@@ -544,12 +544,20 @@
   // it.
   const METER_LEASE_MS = 2000;
   const meterRun = { until: 0, voice: null, voiceLufs: null, previewUntil: 0 };
+  // Like the shell, a hidden or minimised board refuses the start and ends
+  // the meter on its next poll.
   function meterStart() {
+    if (document.hidden) {
+      return Promise.reject('tableau caché ou réduit : vu-mètre non démarré');
+    }
     meterRun.voice = !mic.installed ? 'apo_missing' : mic.disabled || mic.needsRepair ? 'apo_disabled' : 'ok';
     meterRun.until = Date.now() + METER_LEASE_MS;
-    return { voice: meterRun.voice };
+    return Promise.resolve({ voice: meterRun.voice });
   }
   function meterLevels() {
+    if (document.hidden) {
+      meterRun.until = 0;
+    }
     const running = Date.now() < meterRun.until;
     if (running) {
       meterRun.until = Date.now() + METER_LEASE_MS;
@@ -2589,7 +2597,7 @@
             !mic.installed || mic.disabled ? { ok: false, reason: 'mic_idle', readers: 0 } : { ok: true, reason: null, readers: 1 },
           );
         case 'soundboard_meter_start':
-          return delay(300).then(() => meterStart());
+          return delay(300).then(meterStart);
         case 'soundboard_meter_stop':
           meterRun.until = 0;
           return delay(40).then(() => null);

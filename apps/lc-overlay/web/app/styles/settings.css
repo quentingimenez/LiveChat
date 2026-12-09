@@ -415,10 +415,10 @@
   cursor: default;
 }
 
-/* Soundboard level meter, a panel across the control column: the button on
-   its own line, then one row per source (label in a fixed column, bars of
-   the same width, the dB at their right in tabular figures so it does not
-   jitter), then « Jouer » and the notes. A bar runs from −60 dBFS (empty) to
+/* Soundboard level meter, a panel across the control column: one row per
+   source (label in a fixed column, bars of the same width, the dB at their
+   right in tabular figures so it does not jitter), then « Jouer » with the
+   preview note on its own line, then the meter's note. A bar runs from −60 dBFS (empty) to
    0 (full); the held peak is a thin mark. */
 .settings-meter-panel {
   flex: 1 1 100%;
@@ -471,13 +471,10 @@
 /* « Jouer »: a sound of the guild, to compare the levels. */
 .settings-meter-play {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   min-width: 0;
-}
-
-.settings-meter-play {
-  flex-wrap: wrap;
 }
 
 /* The preview note under the list, on its own line. */

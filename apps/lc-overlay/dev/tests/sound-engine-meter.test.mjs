@@ -81,7 +81,8 @@ const { view, byId, emitDocument, emitWindow } = installFakeSettingsDom(async (c
         await startGate;
       }
       if (startFails) {
-        throw new Error('helper_failed');
+        // What the shell answers while the board is hidden or minimised.
+        throw 'tableau caché ou réduit : vu-mètre non démarré';
       }
       commands.push({ name: 'soundboard_meter_start:answered' });
       return { voice };
@@ -99,9 +100,9 @@ const { view, byId, emitDocument, emitWindow } = installFakeSettingsDom(async (c
 
 const { state } = await import('../../web/app/core/state.js');
 const { renderView } = await import('../../web/app/views/view.js');
-const { loadDeviceSettings } = await import('../../web/app/views/settings.js');
+const { loadDeviceSettings, openSettings } = await import('../../web/app/views/settings.js');
 const { loadMicSetup } = await import('../../web/app/views/mic-settings.js');
-const { METER_START_FAILED, MIC_GAIN_RANGE, PREVIEW_NOTE, gainToSlider, meterVoiceNote } = await import(
+const { METER_START_FAILED, MIC_GAIN_RANGE, PREVIEW_NOTE, VOICE_UNKNOWN, VOICE_UNKNOWN_IDLE, gainToSlider, meterVoiceNote } = await import(
   '../../web/app/core/sound-engine.js'
 );
 
@@ -435,6 +436,117 @@ test('the meter stops polling once the shell has stopped it', async () => {
   await wait(150);
   assert.equal(count('soundboard_levels_get'), polls, 'still polling after the shell stopped');
   assert.equal(count('soundboard_meter_start'), 1, 'a poll starts the meter again');
+  renderView();
+  renderView();
+  await wait(60);
+  assert.equal(count('soundboard_meter_start'), 1, 'a repaint starts the meter the shell ended');
+});
+
+// The shell ends the meter while the board is hidden or minimised, and
+// WebView2 may not say so (no `visibilitychange` on a minimise): the window's
+// focus brings it back.
+async function shellEndsMeter() {
+  await wait(60);
+  levels = { ...RUNNING, running: false };
+  await wait(100);
+  const polls = count('soundboard_levels_get');
+  await wait(100);
+  assert.equal(count('soundboard_levels_get'), polls, 'still polling after the shell ended the meter');
+  levels = { ...RUNNING };
+}
+
+test('the shell ended the meter: the window focused starts it exactly once', async () => {
+  await shellEndsMeter();
+  emitWindow('focus');
+  await wait(60);
+  assert.equal(count('soundboard_meter_start'), 2, 'the focus does not start the meter again once');
+  assert.ok(count('soundboard_levels_get') > 0);
+  const polls = count('soundboard_levels_get');
+  await wait(100);
+  assert.ok(count('soundboard_levels_get') > polls, 'not polling once restarted');
+  emitWindow('focus');
+  await wait(60);
+  assert.equal(count('soundboard_meter_start'), 2, 'a second focus starts it again');
+});
+
+test('the window focused with the meter running starts nothing', async () => {
+  await wait(60);
+  emitWindow('focus');
+  emitWindow('focus');
+  await wait(60);
+  assert.equal(count('soundboard_meter_start'), 1);
+  assert.equal(count('soundboard_meter_stop'), 0);
+});
+
+test('the window focused elsewhere than the settings page starts nothing', async () => {
+  await shellEndsMeter();
+  leavePage();
+  emitWindow('focus');
+  await wait(60);
+  assert.equal(count('soundboard_meter_start'), 1);
+});
+
+test('the shell ended the meter: the window shown again starts it once', async () => {
+  await shellEndsMeter();
+  setVisibility('visible');
+  await wait(60);
+  assert.equal(count('soundboard_meter_start'), 2);
+});
+
+test('the shell ended the meter, the page left and entered without a paint: the entry starts it', async () => {
+  await shellEndsMeter();
+  state.page = 'guild';
+  openSettings();
+  await wait(60);
+  assert.equal(count('soundboard_meter_start'), 2, 'the entry does not start the meter');
+});
+
+test('a start refused while minimised is not retried by polls, the focus retries it once', async () => {
+  leavePage();
+  await wait(60);
+  startFails = true;
+  commands.length = 0;
+  await openPage();
+  await wait(200);
+  assert.equal(count('soundboard_meter_start'), 1, 'retried without a focus');
+  startFails = false;
+  emitWindow('focus');
+  await wait(60);
+  assert.equal(count('soundboard_meter_start'), 2, 'the focus does not retry the start once');
+  emitWindow('focus');
+  await wait(60);
+  assert.equal(count('soundboard_meter_start'), 2, 'a focus with the meter running starts it again');
+});
+
+test('the voice line says the page listens only while the meter hears the microphone', async () => {
+  leavePage();
+  await wait(60);
+  levels = { ...RUNNING, voiceLufs: null, micGainDb: 0 };
+  await openPage();
+  await wait(60);
+  assert.equal(textOf(byId('settings-soundboard-voice-status')), VOICE_UNKNOWN);
+
+  leavePage();
+  await wait(60);
+  meterVoice = 'mic_failed';
+  await openPage();
+  await wait(60);
+  assert.equal(textOf(byId('settings-soundboard-voice-status')), VOICE_UNKNOWN_IDLE, 'an unmeasured voice: the page claims to listen');
+
+  leavePage();
+  await wait(60);
+  meterVoice = 'ok';
+  startFails = true;
+  await openPage();
+  await wait(60);
+  assert.equal(textOf(byId('settings-soundboard-voice-status')), VOICE_UNKNOWN_IDLE, 'a failed start: the page claims to listen');
+  renderView();
+  assert.equal(textOf(byId('settings-soundboard-voice-status')), VOICE_UNKNOWN_IDLE, 'a repaint: the page claims to listen');
+
+  startFails = false;
+  emitWindow('focus');
+  await wait(60);
+  assert.equal(textOf(byId('settings-soundboard-voice-status')), VOICE_UNKNOWN, 'started again: the page does not ask to speak');
 });
 
 test('the voice line is written only when its text changes', async () => {

@@ -125,6 +125,10 @@ function lufsLabel(lufs) {
 
 export const VOICE_UNKNOWN = 'Ta voix n’a pas encore été entendue : parle, cette page écoute ton micro';
 
+// The same while the page does not hear the microphone (the meter could not
+// start, the voice is not measured, the shell ended the meter).
+export const VOICE_UNKNOWN_IDLE = 'Ta voix n’a pas encore été entendue.';
+
 // Under the « Jouer » list: the test sound is a preview.
 export const PREVIEW_NOTE = 'Le son de test ne part que dans ton casque ; la barre montre son niveau dans le micro.';
 
@@ -140,8 +144,10 @@ export const APO_DISABLED_STATUS =
 // The line under the microphone slider. `apoInstalled`: the LiveChat
 // microphone is there (`null` while its state is read: no warning);
 // `apoDisabled`: it is there but off. `micGainDb`: the gain applied now
-// (`undefined` while it is read). A fixed gain needs no voice line.
-export function voiceStatus({ micMode, voiceLufs, micGainDb, apoInstalled, apoDisabled = false }) {
+// (`undefined` while it is read). `listening`: the page's meter hears the
+// microphone, so an unknown voice can be asked to speak. A fixed gain needs
+// no voice line.
+export function voiceStatus({ micMode, voiceLufs, micGainDb, apoInstalled, apoDisabled = false, listening = true }) {
   if (apoInstalled === false) {
     return micMode === 'fixed' ? APO_MISSING_STATUS : APO_MISSING_VOICE_STATUS;
   }
@@ -152,7 +158,7 @@ export function voiceStatus({ micMode, voiceLufs, micGainDb, apoInstalled, apoDi
     return '';
   }
   if (!Number.isFinite(voiceLufs)) {
-    return VOICE_UNKNOWN;
+    return listening ? VOICE_UNKNOWN : VOICE_UNKNOWN_IDLE;
   }
   const voice = `Ta voix : ${lufsLabel(voiceLufs)} (apprise en parlant)`;
   return micGainDb === undefined ? voice : `${voice} → gain appliqué ${dbLabel(micGainDb)}`;

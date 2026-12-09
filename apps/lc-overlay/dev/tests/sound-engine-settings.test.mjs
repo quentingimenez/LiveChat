@@ -26,6 +26,7 @@ import {
   OFFSET_RANGE,
   RELEASE_MAX_MS,
   VOICE_UNKNOWN,
+  VOICE_UNKNOWN_IDLE,
   capturedKey,
   dbLabel,
   enginePatch,
@@ -205,6 +206,23 @@ test('the voice line: unknown, learned, then the gain applied', () => {
   assert.equal(voiceStatus({ micMode: 'fixed', voiceLufs: -24, micGainDb: -6, apoInstalled: true }), '');
 });
 
+test('the voice line says the page listens only while it does', () => {
+  assert.equal(VOICE_UNKNOWN_IDLE, 'Ta voix n’a pas encore été entendue.');
+  assert.equal(
+    voiceStatus({ micMode: 'voice', voiceLufs: null, micGainDb: 0, apoInstalled: true, listening: false }),
+    VOICE_UNKNOWN_IDLE,
+  );
+  assert.equal(
+    voiceStatus({ micMode: 'voice', voiceLufs: null, micGainDb: 0, apoInstalled: true, listening: true }),
+    VOICE_UNKNOWN,
+  );
+  // A learned voice reads the same, the page listening or not.
+  assert.equal(
+    voiceStatus({ micMode: 'voice', voiceLufs: -24, micGainDb: -6, apoInstalled: true, listening: false }),
+    voiceStatus({ micMode: 'voice', voiceLufs: -24, micGainDb: -6, apoInstalled: true, listening: true }),
+  );
+});
+
 test('without the LiveChat microphone, the line points to « Micro (soundboard) »', () => {
   for (const micMode of ['voice', 'fixed']) {
     const missing = voiceStatus({ micMode, voiceLufs: -24, micGainDb: 0, apoInstalled: false });
@@ -366,7 +384,9 @@ test('settings.js only imports the section and calls it after the microphone', (
   const settings = read('web/app/views/settings.js');
   const imports = settings.match(/sound-engine/g) || [];
   assert.equal(imports.length, 1, 'one import');
-  assert.match(settings, /import \{ renderSoundEngine \} from '\.\/sound-engine-settings\.js';/);
+  // The section, and the meter's start on an entry (`openSettings`).
+  assert.match(settings, /import \{ followMeterPage, renderSoundEngine \} from '\.\/sound-engine-settings\.js';/);
+  assert.match(settings, /loadMicSetup\(\);\s*\/\/[^\n]*\n\s*followMeterPage\('entry'\);/, 'an entry does not start the meter');
   assert.match(settings, /renderMicSetup\(\),\s*renderSoundEngine\(settings\),/, 'not after « Micro (soundboard) »');
 });
 

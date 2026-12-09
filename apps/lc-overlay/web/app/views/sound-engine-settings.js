@@ -10,13 +10,16 @@
 // key capture and the meter, and saves through `settings_set` like the rest of
 // the page.
 //
-// The meter has no button: it runs while the settings page is shown and
-// visible. One `soundboard_meter_start` (it opens the microphone if no
-// application has it) when the page is entered or the window shows again,
-// never from a poll or a repaint; then `soundboard_levels_get` is polled
-// every 50 ms, which renews the shell's 2 s lease. Leaving the page, hiding
-// the window or putting the page away stops it (`soundboard_meter_stop`) at
-// once; the polling also ends when the shell says the meter stopped.
+// The meter has no button: it runs while the settings page shows it and the
+// window is visible. One `soundboard_meter_start` (it opens the microphone
+// if no application has it) when the page is entered or the window shows
+// again, never from a poll or a repaint; then `soundboard_levels_get` is
+// polled every 50 ms, which renews the shell's 2 s lease. Leaving the page,
+// hiding the window or putting the page away stops it (`soundboard_meter_stop`)
+// at once. The shell ends it while the board is hidden or minimised (and
+// refuses to start it then), which WebView2 may not report: a meter the
+// shell ended, or a start it refused, waits for the window's focus, its
+// showing again or a new entry, never a poll or a repaint.
 
 import { h } from '../core/dom.js';
 import { invoke } from '../core/ipc.js';
@@ -75,6 +78,9 @@ const meter = {
   shown: false,
   // The last `soundboard_meter_start` of this entry failed.
   failed: false,
+  // Wanted but not running: the shell ended it or refused to start it. It
+  // starts again on the window's focus, its showing again or an entry.
+  idle: false,
   running: false,
   starting: false,
   // `soundboard_meter_start`'s `voice`: whether the voice is measured.
@@ -107,7 +113,9 @@ subscribeSoundboard((kind) => {
 // A hidden window stops the meter, shown again on the settings page it
 // starts again; a page put away stops it: the microphone is not left open
 // behind the user's back.
-document.addEventListener('visibilitychange', () => followMeterPage());
+document.addEventListener('visibilitychange', () => followMeterPage('visibility'));
+// A restored window may say nothing but its focus (WebView2, minimised).
+window.addEventListener('focus', () => followMeterPage('focus'));
 window.addEventListener('pagehide', () => {
   meter.shown = false;
   stopMeter();
@@ -250,6 +258,7 @@ function voiceLine(engine) {
     micGainDb: levels ? levels.micGainDb : undefined,
     apoInstalled: apo ? apo.installed : null,
     apoDisabled: apo ? apo.disabled : false,
+    listening: meterListens(),
   });
 }
 
@@ -323,10 +332,17 @@ function meterNote() {
   return meter.failed ? METER_START_FAILED : '';
 }
 
-// The meter's bars and note follow its state in place: no repaint.
+// Whether the page hears the microphone now, or is about to.
+function meterListens() {
+  return !(meter.failed || meter.idle || (meter.running && meter.voice !== 'ok'));
+}
+
+// The meter's bars, note and the voice line follow its state in place: no
+// repaint.
 function syncMeter() {
   paintBars();
   writeLiveHint(METER_NOTE_ID, meterNote());
+  writeVoiceStatus();
 }
 
 function endPolling() {
@@ -353,17 +369,28 @@ async function stopMeter() {
   }
 }
 
-// Starts or stops the meter as the page and the window are shown or not:
-// after each paint of the view (the page changed, or not) and on a change of
-// the window's visibility. It starts once per entry, never on a repaint.
-export function followMeterPage() {
-  const shown = state.page === 'settings' && document.visibilityState === 'visible';
-  if (shown && !meter.shown) {
+// Starts or stops the meter as its panel and the window are shown or not.
+// `trigger`: `paint` after each paint of the view (the page changed, or
+// not), `entry` when the settings are opened, `visibility` and `focus` from
+// the window. It starts once per entry, the panel painted; a meter the
+// shell ended or refused starts again on anything but a paint.
+export function followMeterPage(trigger = 'paint') {
+  const shown =
+    state.page === 'settings' &&
+    document.visibilityState === 'visible' &&
+    document.querySelector('#view .settings-meter-panel') !== null;
+  if (!shown) {
+    if (meter.shown) {
+      meter.shown = false;
+      meter.idle = false;
+      stopMeter();
+    }
+    return;
+  }
+  if (!meter.shown || (meter.idle && trigger !== 'paint')) {
     meter.shown = true;
+    meter.idle = false;
     startMeter();
-  } else if (!shown && meter.shown) {
-    meter.shown = false;
-    stopMeter();
   }
 }
 
@@ -391,9 +418,11 @@ async function pollLevels() {
   levels = next;
   levelsAskedAt = Date.now();
   if (!next.running) {
-    // The shell stopped it (its lease ran out): never started again from
-    // here, only on the next entry or when the window shows again.
+    // The shell ended it (board hidden or minimised, or its lease ran out):
+    // never started again from here nor by a repaint, only by the window's
+    // focus, its showing again or an entry.
     endPolling();
+    meter.idle = true;
     syncMeter();
     return;
   }
@@ -426,9 +455,10 @@ async function startMeter() {
     meter.starting = false;
   }
   if (!answer) {
-    // Said under the meter; tried again on the next entry or when the
-    // window shows again, never from here.
+    // Said under the meter; tried again on the window's focus, its showing
+    // again or an entry, never from here nor by a repaint.
     meter.failed = meter.shown;
+    meter.idle = meter.shown;
     syncMeter();
     return;
   }

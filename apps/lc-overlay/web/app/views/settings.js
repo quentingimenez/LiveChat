@@ -34,7 +34,7 @@ import { currentUpdateStatus, setUpdateStatus } from '../core/update-status.js';
 import { applyGuilds } from '../data.js';
 import { renderHeader } from './header.js';
 import { forgetMicPick, loadMicSetup, renderMicSetup } from './mic-settings.js';
-import { renderSoundEngine } from './sound-engine-settings.js';
+import { followMeterPage, renderSoundEngine } from './sound-engine-settings.js';
 import { renderRecorder } from './recorder-settings.js';
 import { renderRail, selectGuild } from './rail.js';
 import { renderView } from './view.js';
@@ -315,6 +315,8 @@ export function openSettings() {
   loadShortcutConflicts();
   // Microphones come and go: read the soundboard microphone state again.
   loadMicSetup();
+  // An entry starts the level meter again, even one the shell ended.
+  followMeterPage('entry');
 }
 
 // The shell pushes the list again whenever it changes.

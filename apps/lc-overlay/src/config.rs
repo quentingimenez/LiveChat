@@ -286,16 +286,6 @@ pub enum MicLevelMode {
     Fixed,
 }
 
-/// The gain in dB that an old volume in percent stood for (`0` is muted,
-/// `None`), bounded to the microphone gain range.
-pub fn percent_to_db(percent: u32) -> Option<i32> {
-    if percent == 0 {
-        return None;
-    }
-    let db = (20.0 * (f64::from(percent) / 100.0).log10()).round() as i32;
-    Some(db.clamp(MIN_GAIN_DB, MAX_MIC_GAIN_DB))
-}
-
 /// The soundboard engine on this device (`soundboard` section of the
 /// settings): where the sounds go and how they play.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1169,9 +1159,8 @@ fn soundboard_settings_field(
             }
         },
     };
-    // A gain in dB (`null`: muted); an old volume in percent stands in for
-    // it when the dB field is absent, and the next save drops it.
-    let mut gain = |key: &str, legacy: &str, max: i32, default: Option<i32>| match object.get(key) {
+    // A gain in dB (`null`: muted).
+    let mut gain = |key: &str, max: i32, default: Option<i32>| match object.get(key) {
         Some(Value::Null) => None,
         Some(value) => match value
             .as_i64()
@@ -1185,28 +1174,11 @@ fn soundboard_settings_field(
                 default
             }
         },
-        None => match object.get(legacy) {
-            None => default,
-            Some(value) => match value.as_u64().and_then(|number| u32::try_from(number).ok()) {
-                Some(percent) => percent_to_db(percent).map(|db| db.min(max)),
-                None => {
-                    warnings.push(format!(
-                        "champ soundboard.{legacy} ignoré (attendu: entier, reçu: {value})"
-                    ));
-                    default
-                }
-            },
-        },
+        None => default,
     };
-    let mic_gain_db = gain(
-        "micGainDb",
-        "micVolume",
-        MAX_MIC_GAIN_DB,
-        defaults.mic_gain_db,
-    );
+    let mic_gain_db = gain("micGainDb", MAX_MIC_GAIN_DB, defaults.mic_gain_db);
     let monitor_gain_db = gain(
         "monitorGainDb",
-        "monitorVolume",
         MAX_MONITOR_GAIN_DB,
         defaults.monitor_gain_db,
     );
@@ -2270,46 +2242,30 @@ mod tests {
     }
 
     #[test]
-    fn old_percent_settings_are_converted_once() {
+    fn old_percent_settings_are_ignored() {
+        // Everyone moves to « Suivre ma voix »: the old % volumes are unknown
+        // keys, ignored like any other, and the defaults apply.
         let (config, warnings) = OverlayConfig::from_json_value(&json!({
-            "soundboard": { "micVolume": 200, "monitorVolume": 50 }
+            "soundboard": { "micVolume": 0, "monitorVolume": 150 }
         }));
         assert!(warnings.is_empty(), "warnings: {warnings:?}");
-        assert_eq!(config.soundboard.mic_gain_db, Some(6));
-        assert_eq!(config.soundboard.monitor_gain_db, Some(-6));
-        let (config, _) = OverlayConfig::from_json_value(&json!({
-            "soundboard": { "micVolume": 0, "monitorVolume": 0 }
-        }));
-        assert_eq!(config.soundboard.mic_gain_db, None);
-        assert_eq!(config.soundboard.monitor_gain_db, None);
-        // 100 % was no change; the headphones cannot go past their ceiling.
-        let (config, _) = OverlayConfig::from_json_value(&json!({
-            "soundboard": { "micVolume": 100, "monitorVolume": 1000 }
-        }));
+        assert_eq!(config.soundboard, SoundboardSettings::default());
+        assert_eq!(config.soundboard.mic_mode, MicLevelMode::Voice);
         assert_eq!(config.soundboard.mic_gain_db, Some(0));
-        assert_eq!(config.soundboard.monitor_gain_db, Some(MAX_MONITOR_GAIN_DB));
-        // The new field wins over the old one.
+        assert_eq!(config.soundboard.monitor_gain_db, Some(0));
+        // Next to the new fields, they change nothing either.
         let (config, _) = OverlayConfig::from_json_value(&json!({
-            "soundboard": { "micVolume": 200, "micGainDb": -3 }
+            "soundboard": { "micVolume": 200, "micGainDb": -3, "monitorVolume": 0 }
         }));
         assert_eq!(config.soundboard.mic_gain_db, Some(-3));
-        // Saved again, the file only has the new fields.
+        assert_eq!(config.soundboard.monitor_gain_db, Some(0));
+        // Saved again, the file has no old key.
         let saved = serde_json::to_value(&config).expect("serializable config");
         assert!(saved["soundboard"].get("micVolume").is_none());
         assert!(saved["soundboard"].get("monitorVolume").is_none());
         let (reloaded, warnings) = OverlayConfig::from_json_value(&saved);
         assert!(warnings.is_empty(), "warnings: {warnings:?}");
         assert_eq!(reloaded.soundboard, config.soundboard);
-    }
-
-    #[test]
-    fn percent_to_db_follows_the_decibel_scale() {
-        assert_eq!(percent_to_db(0), None);
-        assert_eq!(percent_to_db(100), Some(0));
-        assert_eq!(percent_to_db(200), Some(6));
-        assert_eq!(percent_to_db(50), Some(-6));
-        assert_eq!(percent_to_db(1), Some(MIN_GAIN_DB));
-        assert_eq!(percent_to_db(10_000), Some(MAX_MIC_GAIN_DB));
     }
 
     #[test]

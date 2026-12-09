@@ -311,11 +311,10 @@ pub fn mix_tap(app: &AppHandle<Wry>) -> Option<lc_audio::tap::MixTap>;
 
 Un patch invalide est refusé en entier ; un champ invalide du fichier de configuration garde sa
 valeur par défaut seul, avec un avertissement. `settings_set` refuse `voiceLufs` : seul
-l'apprentissage l'écrit. Les anciens `micVolume` / `monitorVolume` (en %) sont convertis une
-fois à la lecture, quand le champ en dB manque : `0` devient muet (`null`), sinon
-`20 log10(% / 100)` arrondi et borné (100 % → 0 dB, 200 % → +6 dB) ; la sauvegarde suivante
-ne garde que les champs en dB. La touche du push-to-talk est enregistrée par sa
-place (`KeyboardEvent.code`, pressée par scan code) et affichée comme la disposition du clavier
+l'apprentissage l'écrit. Les anciens `micVolume` / `monitorVolume` (en %) sont des clés
+inconnues, ignorées comme les autres : les valeurs par défaut s'appliquent (« Suivre ma voix »
+à 0 dB), et la sauvegarde suivante ne les écrit pas. La touche du push-to-talk est enregistrée
+par sa place (`KeyboardEvent.code`, pressée par scan code) et affichée comme la disposition du clavier
 l'imprime (`navigator.keyboard.getLayoutMap()` : la touche A d'un clavier AZERTY se lit « A »,
 pas « Q ») ; sans cette carte, par son caractère sur un clavier américain.
 

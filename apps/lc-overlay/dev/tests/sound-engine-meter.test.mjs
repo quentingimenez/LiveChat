@@ -684,6 +684,13 @@ test('the same microphone state read again, or read only once the meter ran, sta
   await wait(80);
   assert.equal(count('soundboard_meter_start'), 1, 'an unchanged state starts the meter again');
   assert.equal(count('soundboard_meter_stop'), 0);
+  // A state that cannot be read is no change either.
+  micFails = true;
+  await loadMicSetup();
+  await wait(80);
+  micFails = false;
+  assert.equal(count('soundboard_meter_start'), 1, 'an unreadable state starts the meter again');
+  assert.equal(count('soundboard_meter_stop'), 0);
   // The state could not be read when the meter started: learning it later is
   // no change.
   leavePage();
@@ -699,6 +706,62 @@ test('the same microphone state read again, or read only once the meter ran, sta
   await wait(80);
   assert.equal(count('soundboard_meter_start'), 1, 'a state learned late starts the meter again');
   assert.equal(count('soundboard_meter_stop'), 0);
+});
+
+// A meter the shell refused waits for the window's focus, its showing again
+// or an entry: a microphone change is none of these.
+test('a meter that could not start is not started again by a microphone change', async () => {
+  leavePage();
+  await wait(60);
+  startFails = true;
+  commands.length = 0;
+  state.page = 'guild';
+  openSettings();
+  await wait(120);
+  assert.equal(count('soundboard_meter_start'), 1);
+  startFails = false;
+  micView = { ...INSTALLED, disabled: true };
+  await loadMicSetup();
+  await wait(120);
+  assert.equal(count('soundboard_meter_start'), 1, 'a microphone change starts a refused meter');
+});
+
+// A change during a start is seen by the first poll after it, with no paint
+// then: the meter starts again, and that poll asks for no levels once it
+// stopped the meter (the stopped meter's answer, `running: false`, would end
+// the new one).
+test('a microphone change during a start starts the meter again from the next poll', async (t) => {
+  await wait(60);
+  commands.length = 0;
+  let open;
+  startGate = new Promise((resolve) => {
+    open = resolve;
+  });
+  t.after(() => open());
+  micView = { ...INSTALLED, disabled: true };
+  meterVoice = 'apo_disabled';
+  await loadMicSetup();
+  await wait(30);
+  assert.equal(count('soundboard_meter_stop'), 1);
+  assert.equal(count('soundboard_meter_start'), 1, 'turned off: not started again');
+  // Moved while that start waits: the paint finds the meter starting.
+  micView = { ...INSTALLED, endpoint: 'other-mic', endpointName: 'Autre micro' };
+  meterVoice = 'ok';
+  await loadMicSetup();
+  await wait(30);
+  assert.equal(count('soundboard_meter_start'), 1, 'started during a start');
+  commands.length = 0;
+  startGate = null;
+  open();
+  await wait(120);
+  assert.equal(count('soundboard_meter_stop'), 1, 'the move is not seen once started');
+  assert.equal(count('soundboard_meter_start'), 1);
+  const order = commands.map((call) => call.name);
+  const stop = order.indexOf('soundboard_meter_stop');
+  const answered = order.indexOf('soundboard_meter_start:answered', stop);
+  assert.ok(answered > stop, 'not started again after the stop');
+  assert.ok(!order.slice(stop, answered).includes('soundboard_levels_get'), 'levels asked once the meter was stopped');
+  assert.equal(textOf(byId('settings-soundboard-meter-note')), '');
 });
 
 test('the voice line says the page listens only while the meter hears the microphone', async () => {

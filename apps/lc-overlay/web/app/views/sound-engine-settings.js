@@ -353,6 +353,18 @@ function endPolling() {
   meter.bars = { voice: idleMeter(), sound: idleMeter() };
 }
 
+// The last `soundboard_meter_stop` sent, settled once the shell has run it.
+// The shell runs a stop and a start side by side, so a start waits for it:
+// a stop landing after the start would close the meter it opened.
+let lastStop = Promise.resolve();
+
+function sendStop() {
+  lastStop = invoke('soundboard_meter_stop').catch((error) => {
+    console.warn('Arrêt du vu-mètre impossible :', error);
+  });
+  return lastStop;
+}
+
 // Ends the polling and closes the microphone. A start still waiting for its
 // answer closes it when the answer lands (see `startMeter`).
 async function stopMeter() {
@@ -362,11 +374,7 @@ async function stopMeter() {
   }
   endPolling();
   syncMeter();
-  try {
-    await invoke('soundboard_meter_stop');
-  } catch (error) {
-    console.warn('Arrêt du vu-mètre impossible :', error);
-  }
+  await sendStop();
 }
 
 // Starts or stops the meter as its panel and the window are shown or not.
@@ -448,6 +456,7 @@ async function startMeter() {
   meter.failed = false;
   let answer = null;
   try {
+    await lastStop;
     answer = await invoke('soundboard_meter_start');
   } catch (error) {
     console.warn('Vu-mètre impossible :', error);
@@ -462,10 +471,17 @@ async function startMeter() {
     syncMeter();
     return;
   }
+  if (answer.voice === 'off_screen') {
+    // The board is hidden or minimised: the shell opened nothing. Not a
+    // failure, no note; started again like an ended meter.
+    meter.idle = meter.shown;
+    syncMeter();
+    return;
+  }
   if (!meter.shown) {
     // The page was left or hidden while the microphone opened. Left and
     // entered again meanwhile, this start serves the new entry.
-    invoke('soundboard_meter_stop').catch(() => {});
+    sendStop();
     return;
   }
   meter.running = true;

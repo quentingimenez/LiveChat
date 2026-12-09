@@ -26,8 +26,13 @@ let levels;
 let meterVoice;
 // When set, `soundboard_meter_start` answers only once this promise settles.
 let startGate;
-// When set, `soundboard_meter_start` fails.
+// When set, `soundboard_meter_start` fails: a real error of the shell.
 let startFails;
+// When set, `soundboard_meter_start` answers what the shell does while the
+// board is hidden or minimised: nothing opened, `{ voice: 'off_screen' }`.
+let startOffScreen;
+// When set, `soundboard_meter_stop` answers only once this promise settles.
+let stopGate;
 const commands = [];
 const INSTALLED = Object.freeze({ available: true, installed: true, disabled: false, endpoint: 'mic', endpointName: 'Micro', devices: [] });
 
@@ -81,12 +86,17 @@ const { view, byId, emitDocument, emitWindow } = installFakeSettingsDom(async (c
         await startGate;
       }
       if (startFails) {
-        // What the shell answers while the board is hidden or minimised.
-        throw 'tableau caché ou réduit : vu-mètre non démarré';
+        throw 'spawn_blocking: le vu-mètre n’a pas pu démarrer';
       }
       commands.push({ name: 'soundboard_meter_start:answered' });
-      return { voice };
+      return { voice: startOffScreen ? 'off_screen' : voice };
     }
+    case 'soundboard_meter_stop':
+      if (stopGate) {
+        await stopGate;
+      }
+      commands.push({ name: 'soundboard_meter_stop:answered' });
+      return {};
     case 'soundboard_playback_get':
       return { playing: [], mode: 'cut' };
     case 'soundboard_cache_get':
@@ -157,6 +167,8 @@ beforeEach(async () => {
   document.visibilityState = 'visible';
   startGate = null;
   startFails = false;
+  startOffScreen = false;
+  stopGate = null;
   await wait(80);
   deviceSettings = { soundboard: { monitor: false, micMode: 'voice', micOffsetDb: 0, micGainDb: 0, voiceLufs: null } };
   micView = { ...INSTALLED };
@@ -388,6 +400,8 @@ test('a failed start says so under the meter, polls nothing and is not tried aga
   assert.equal(count('soundboard_meter_start'), 1, 'the failed start is tried again');
   assert.equal(count('soundboard_levels_get'), reads, 'polling without a meter');
   assert.equal(textOf(byId('settings-soundboard-meter-note')), METER_START_FAILED);
+  // The focus and the window shown again retry it: the note asks for nothing.
+  assert.doesNotMatch(METER_START_FAILED, /reviens|page|réessaie/i);
   renderView();
   assert.equal(textOf(byId('settings-soundboard-meter-note')), METER_START_FAILED, 'a repaint drops the note');
 
@@ -501,21 +515,94 @@ test('the shell ended the meter, the page left and entered without a paint: the 
   assert.equal(count('soundboard_meter_start'), 2, 'the entry does not start the meter');
 });
 
-test('a start refused while minimised is not retried by polls, the focus retries it once', async () => {
+test('a start answered off_screen says nothing, polls nothing, and the focus starts it again once', async () => {
   leavePage();
   await wait(60);
-  startFails = true;
+  startOffScreen = true;
   commands.length = 0;
   await openPage();
+  await wait(60);
+  const reads = count('soundboard_levels_get');
   await wait(200);
   assert.equal(count('soundboard_meter_start'), 1, 'retried without a focus');
-  startFails = false;
+  assert.equal(count('soundboard_levels_get'), reads, 'polling a meter the shell did not start');
+  assert.equal(textOf(byId('settings-soundboard-meter-note')), '', 'off screen is said as a failure');
+  assert.equal(count('soundboard_meter_stop'), 0, 'a stop for a meter that never opened');
+  startOffScreen = false;
   emitWindow('focus');
   await wait(60);
-  assert.equal(count('soundboard_meter_start'), 2, 'the focus does not retry the start once');
+  assert.equal(count('soundboard_meter_start'), 2, 'the focus does not start the meter again once');
+  const polls = count('soundboard_levels_get');
+  await wait(100);
+  assert.ok(count('soundboard_levels_get') > polls, 'not polling once started');
   emitWindow('focus');
   await wait(60);
   assert.equal(count('soundboard_meter_start'), 2, 'a focus with the meter running starts it again');
+});
+
+test('a start answered off_screen: the window shown again starts it once', async () => {
+  leavePage();
+  await wait(60);
+  startOffScreen = true;
+  commands.length = 0;
+  await openPage();
+  await wait(60);
+  startOffScreen = false;
+  setVisibility('visible');
+  setVisibility('visible');
+  await wait(60);
+  assert.equal(count('soundboard_meter_start'), 2);
+});
+
+// A leave and a quick return: the shell runs a stop and a start side by side,
+// so a stop that lands last would close the meter the page just started.
+test('a start waits until the shell has the stop sent before it', async () => {
+  await wait(60);
+  let release;
+  stopGate = new Promise((resolve) => {
+    release = resolve;
+  });
+  leavePage();
+  assert.equal(count('soundboard_meter_stop'), 1);
+  state.page = 'settings';
+  renderView();
+  await wait(30);
+  assert.equal(count('soundboard_meter_start'), 1, 'the start crosses the stop still in flight');
+  release();
+  await wait(60);
+  assert.equal(count('soundboard_meter_start'), 2, 'no start once the stop is done');
+  const order = commands.map((call) => call.name);
+  assert.ok(order.indexOf('soundboard_meter_stop:answered') < order.lastIndexOf('soundboard_meter_start'));
+  const polls = count('soundboard_levels_get');
+  await wait(100);
+  assert.ok(count('soundboard_levels_get') > polls, 'not polling once started');
+});
+
+test('a start waits for the stop sent after a late start answer too', async () => {
+  leavePage();
+  await wait(60);
+  commands.length = 0;
+  let open;
+  startGate = new Promise((resolve) => {
+    open = resolve;
+  });
+  await openPage();
+  leavePage();
+  let release;
+  stopGate = new Promise((resolve) => {
+    release = resolve;
+  });
+  open();
+  await wait(10);
+  assert.equal(count('soundboard_meter_stop'), 1, 'the late answer sends no stop');
+  startGate = null;
+  state.page = 'settings';
+  renderView();
+  await wait(30);
+  assert.equal(count('soundboard_meter_start'), 1, 'the start crosses the late stop still in flight');
+  release();
+  await wait(60);
+  assert.equal(count('soundboard_meter_start'), 2);
 });
 
 test('the voice line says the page listens only while the meter hears the microphone', async () => {

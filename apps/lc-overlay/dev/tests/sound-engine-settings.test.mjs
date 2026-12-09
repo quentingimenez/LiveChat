@@ -121,9 +121,8 @@ test('a field missing or out of bounds falls back to its default alone', () => {
   assert.equal(engineSettings({ monitorGainDb: MONITOR_GAIN_RANGE.min - 1 }).monitorGainDb, 0);
   assert.equal(engineSettings({ voiceLufs: Number.NaN }).voiceLufs, null);
   assert.equal(engineSettings({ voiceLufs: Infinity }).voiceLufs, null);
-  // The old percentages are gone: they are not read any more.
-  assert.equal('micVolume' in engineSettings({ micVolume: 50 }), false);
-  assert.equal('monitorVolume' in engineSettings({ monitorVolume: 50 }), false);
+  // A key the page does not know is not read.
+  assert.deepEqual(Object.keys(engineSettings({ unknownVolume: 50 })), Object.keys(DEFAULT_ENGINE));
   assert.equal(engineSettings({ pushToTalkReleaseMs: RELEASE_MAX_MS + 1 }).pushToTalkReleaseMs, 300);
 });
 

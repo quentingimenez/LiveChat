@@ -173,7 +173,8 @@ const METER_VOICE_NOTES = {
 };
 
 // Under the meter when `soundboard_meter_start` failed: nothing is measured.
-export const METER_START_FAILED = 'Le vu-mètre n’a pas pu démarrer : reviens sur cette page pour réessayer.';
+// The window's focus or its showing again tries it again.
+export const METER_START_FAILED = 'Le vu-mètre n’a pas pu démarrer.';
 
 // Under the meter, why the voice is not measured (`soundboard_meter_start`'s
 // `voice`); nothing when it is.

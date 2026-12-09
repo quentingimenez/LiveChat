@@ -253,6 +253,8 @@ pub enum Delivery {
         gain: f32,
         /// A preview of the settings, not a sound of the board.
         preview: bool,
+        /// The cancels made before it was decoded ([`Cache::unless_cancelled`]).
+        cancels: u64,
     },
     /// The file could not be decoded: it was deleted.
     Failed { asset_id: String },
@@ -292,6 +294,8 @@ struct Inner {
     play_in_flight: bool,
     /// ...that a [`Cache::cancel_plays`] cancelled since.
     in_flight_cancelled: bool,
+    /// [`Cache::cancel_plays`] calls so far.
+    cancels: u64,
     stopped: bool,
 }
 
@@ -330,6 +334,7 @@ impl Cache {
                 jobs: VecDeque::new(),
                 play_in_flight: false,
                 in_flight_cancelled: false,
+                cancels: 0,
                 stopped: false,
             }),
             wake: Condvar::new(),
@@ -567,9 +572,25 @@ impl Cache {
     /// being decoded included (`soundboard_stop`): their clips are still
     /// kept, nothing plays.
     pub fn cancel_plays(&self) {
+        self.cancel_plays_then(|| ());
+    }
+
+    /// [`Cache::cancel_plays`], then `then` (the stop sent to the engine),
+    /// under the lock [`Cache::unless_cancelled`] takes: a clip decoded
+    /// just before is either handed over before both, or never.
+    pub fn cancel_plays_then<R>(&self, then: impl FnOnce() -> R) -> R {
         let mut inner = self.lock();
         inner.jobs.retain(|job| !matches!(job, Job::Play { .. }));
         inner.in_flight_cancelled = inner.play_in_flight;
+        inner.cancels += 1;
+        then()
+    }
+
+    /// Runs `send` (the clip handed to the engine) unless a cancel came
+    /// since the delivery stamped `cancels`; `None` when one did.
+    pub fn unless_cancelled<R>(&self, cancels: u64, send: impl FnOnce() -> R) -> Option<R> {
+        let inner = self.lock();
+        (inner.cancels == cancels).then(send)
     }
 
     /// Ends [`Cache::wait_job`].
@@ -598,6 +619,7 @@ impl Cache {
                     clip,
                     gain,
                     preview,
+                    cancels: inner.cancels,
                 });
             }
             // A preload never pushes a clip out; a file gone is no job.
@@ -619,12 +641,14 @@ impl Cache {
                     inner.clips.insert(&asset_id, Arc::clone(&clip));
                 }
                 let play = play.filter(|_| !inner.take_cancelled());
+                let cancels = inner.cancels;
                 drop(inner);
                 play.map(|(item_id, gain, preview)| Delivery::Play {
                     item_id,
                     clip,
                     gain,
                     preview,
+                    cancels,
                 })
             }
             Err(error) => {
@@ -1147,6 +1171,7 @@ mod tests {
             clip,
             gain,
             preview,
+            ..
         }) = cache.process(job)
         else {
             panic!("no play");

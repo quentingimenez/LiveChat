@@ -401,9 +401,9 @@ impl SoundboardState {
     pub fn run(&self, action: &SoundboardAction) -> Result<(), PlayError> {
         match action {
             SoundboardAction::Stop => {
-                // A sound still decoding does not start after the stop.
-                self.cache.cancel_plays();
-                return self.send(Command::Stop);
+                // A sound still decoding, or decoded and not handed over
+                // yet, does not start after the stop.
+                return self.cache.cancel_plays_then(|| self.send(Command::Stop));
             }
             SoundboardAction::PauseToggle => return self.send(Command::PauseToggle),
             SoundboardAction::Replay => return self.send(Command::Replay),
@@ -432,9 +432,15 @@ impl SoundboardState {
                 clip,
                 gain,
                 preview,
+                cancels,
             } => {
-                if let Err(error) = self.send(start_command(item_id, clip, gain, preview)) {
-                    tracing::debug!(code = error.code(), "son décodé non joué");
+                let sent = self.cache.unless_cancelled(cancels, || {
+                    self.send(start_command(item_id, clip, gain, preview))
+                });
+                match sent {
+                    Some(Ok(())) => {}
+                    Some(Err(error)) => tracing::debug!(code = error.code(), "son décodé non joué"),
+                    None => tracing::debug!("son décodé arrêté avant de jouer"),
                 }
                 false
             }
@@ -1093,6 +1099,54 @@ mod tests {
         );
         assert!(!state.is_audible(), "a sound played after the stop");
         // Decoded now: the next play plays.
+        assert_eq!(state.run(&play), Ok(()));
+        assert_eq!(playing(&state), ["ia"]);
+        let engine = lock(&state.engine).take();
+        if let Some(mut engine) = engine {
+            engine.shutdown();
+        }
+    }
+
+    #[test]
+    fn a_stop_between_a_decoding_and_its_delivery_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(&dir, &["a", "b"]);
+        let synced = snapshot(json!([entry("ia", None, "a"), entry("ib", None, "b")]));
+        state.replace_snapshot(Some(synced.clone()));
+        state.cache.track(Some(&synced));
+        let play = SoundboardAction::Play {
+            item_id: "ia".into(),
+        };
+        let preview = SoundboardAction::Preview {
+            item_id: "ib".into(),
+        };
+        for action in [&play, &preview] {
+            assert_eq!(state.run(action), Ok(()));
+            // The preloads the sync queued are left out: the clip is decoded
+            // for the play alone.
+            let decoded: Vec<Delivery> = state
+                .cache
+                .take_jobs()
+                .into_iter()
+                .filter(|job| matches!(job, cache::Job::Play { .. }))
+                .filter_map(|job| state.cache.process(job))
+                .collect();
+            // Decoded and not cancelled yet; then the stop, before the
+            // decoding thread hands the clip over.
+            assert_eq!(decoded.len(), 1, "{action:?}");
+            assert_eq!(state.run(&SoundboardAction::Stop), Ok(()));
+            for delivery in decoded {
+                state.deliver(delivery);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(
+                state.playback().playing.is_empty(),
+                "{action:?}: {:?}",
+                state.playback()
+            );
+            assert!(!state.is_audible(), "{action:?} started after the stop");
+        }
+        // A play after the stop plays.
         assert_eq!(state.run(&play), Ok(()));
         assert_eq!(playing(&state), ["ia"]);
         let engine = lock(&state.engine).take();

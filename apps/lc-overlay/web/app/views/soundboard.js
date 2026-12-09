@@ -204,11 +204,6 @@ export function soundboardSounds() {
   return store.soundboard.entries.map((entry) => ({ id: entry.itemId, label: titleOf(entry) }));
 }
 
-// Plays a sound of the active soundboard, a failure said in a toast.
-export function playSoundboardSound(itemId) {
-  return store.play(itemId).then((result) => show(result));
-}
-
 // Previews a sound in the headphones only (the settings' test sound), a
 // failure said in a toast.
 export function previewSoundboardSound(itemId) {

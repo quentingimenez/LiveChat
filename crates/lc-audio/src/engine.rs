@@ -375,7 +375,7 @@ impl Core {
         // headphones do, or the clock: what the microphone sent them and is
         // still queued goes out first, padded to a step, so nothing is
         // dropped.
-        let mic_paced = mic_paced && (self.mixer.is_active() || now_ms < self.linger_until);
+        let mic_paced = mic_paced && self.sending(now_ms);
         self.preview_mixed.clear();
         let monitored = match monitor {
             Some(sink) => self.tick_monitor(sink, mic_paced, elapsed_ms),
@@ -408,7 +408,7 @@ impl Core {
         }
 
         // Audible in the microphone until its end left the resampler.
-        let audible = self.mixer.is_active() || now_ms < self.linger_until;
+        let audible = self.sending(now_ms);
         let previewing = self.preview.is_active();
         self.audible = audible || previewing;
         self.publish_level(audible || previewing);
@@ -440,6 +440,12 @@ impl Core {
         }
     }
 
+    /// A sound goes to the microphone at `now_ms`: it plays, or its end is
+    /// still leaving (the ring gets [`MIC_LINGER_MS`] of silence after it).
+    fn sending(&self, now_ms: u64) -> bool {
+        self.mixer.is_active() || now_ms < self.linger_until
+    }
+
     /// The microphone: tops the ring up with the mix, resampled to its rate.
     fn tick_ring(&mut self, view: &View<'_>, now_ms: u64) -> FillReport {
         if self.fill.rate().is_none() {
@@ -453,7 +459,7 @@ impl Core {
             Some(_) => {}
             None => self.mic = None,
         }
-        let playing = self.mic.is_some() && (self.mixer.is_active() || now_ms < self.linger_until);
+        let playing = self.mic.is_some() && self.sending(now_ms);
         let Core {
             mixer,
             mic,
@@ -720,9 +726,8 @@ impl Core {
     /// told the APO the sound ended, so stopping there leaves no producer
     /// marked playing over an empty ring.
     pub fn is_busy(&self, now_ms: u64) -> bool {
-        self.mixer.is_active()
+        self.sending(now_ms)
             || self.preview.is_active()
-            || now_ms < self.linger_until
             || self.ptt.is_pressed()
             || self
                 .monitor

@@ -1170,6 +1170,39 @@ fn a_left_only_clip_shows_the_level_the_microphone_gets() {
     );
 }
 
+#[test]
+fn a_preview_moves_on_with_the_microphone_when_the_headphones_cannot_be_served() {
+    let ring = ring();
+    let view = ring.view();
+    let mut reader = Reader::claim(&view, 1, 48_000, 1).unwrap();
+    // A device with no channel: no resampler can serve it.
+    let mut device = Device::new(48_000, 0, 0.0);
+    let mut core = Core::new(Settings::default(), QPC);
+    // A real sound of 1 s sets the microphone's pace; a preview of 200 ms
+    // plays meanwhile.
+    core.mixer().play("a", clip_of(48_000, tone), 1.0);
+    core.preview().play("p", clip_of(9_600, tone), 1.0);
+    let cell = core.sound_level();
+    let mut levels = Vec::new();
+    for now in (1..500).step_by(5) {
+        if (now - 1) % 10 == 5 {
+            let mut buf = vec![0.0; 480];
+            process_block(&view, &mut reader, now, &mut buf);
+        }
+        core.tick(tick(now, Some(view), Some(&mut device)));
+        levels.push(cell.load());
+    }
+    assert!(core.mixer_ref().is_active(), "the real sound ended early");
+    assert!(
+        !core.preview_ref().is_active(),
+        "the preview waited for the real sound"
+    );
+    // While both played, the level counted the preview: the two tones add
+    // up in phase, 6 dB over the real sound alone (−9.03 dBFS).
+    let both = median_level(&levels[..30]);
+    assert!((both + 3.01).abs() < 0.3, "both at {both} dBFS");
+}
+
 /// What a run with the APO reading, headphones and the tap gave.
 struct PreviewRun {
     /// What the APO gave (the voice and what the ring added).

@@ -370,9 +370,14 @@ impl Core {
                 || now_ms < self.linger_until
                 || (!previewing && self.monitor.as_ref().is_some_and(|monitor| monitor.primed)));
         self.preview_mixed.clear();
-        if mic_paced && monitor.is_none() {
-            // No headphones: the previews move on with what the microphone
-            // took (with headphones, `tick_monitor` renders them).
+        let monitored = match monitor {
+            Some(sink) => self.tick_monitor(sink, mic_paced, elapsed_ms),
+            None => None,
+        };
+        if mic_paced && monitored.is_none() {
+            // No headphones, or none whose format can be served: the
+            // previews move on with what the microphone took (with
+            // headphones, `tick_monitor` renders them).
             let Core {
                 preview,
                 preview_mixed,
@@ -382,10 +387,6 @@ impl Core {
             preview_mixed.resize(mixed.len(), 0.0);
             preview.render(preview_mixed);
         }
-        let monitored = match monitor {
-            Some(sink) => self.tick_monitor(sink, mic_paced, elapsed_ms),
-            None => None,
-        };
         match monitored {
             Some((frames, underrun)) => {
                 report.monitor_frames = frames;

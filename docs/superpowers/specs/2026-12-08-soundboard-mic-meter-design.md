@@ -77,7 +77,8 @@ gain est le réglage, comme aujourd'hui.
 `"voice"` | `"fixed"` ; `soundboard.micOffsetDb` : entier −20…+12 ; `soundboard.micGainDb` :
 entier −40…+12 ou `null` pour muet ; `soundboard.monitorGainDb` : pareil, jusqu'à +6 ;
 `soundboard.voiceLufs` : nombre ou `null`. Les anciens `micVolume` / `monitorVolume` en %
-disparaissent ; un ancien réglage en % est converti une fois à la lecture.
+disparaissent et sont ignorés (décision de l'utilisateur) : tout le monde passe en
+« Suivre ma voix » à 0 dB, sans conversion.
 
 **Page.** Section Soundboard :
 

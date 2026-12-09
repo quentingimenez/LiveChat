@@ -18,7 +18,7 @@ use common::{
     TestRegistry, CLSID,
 };
 use lc_mic_ring::install::APO_VERSION;
-use lc_mic_ring::{produce, snapshot, PRODUCER_TIMEOUT_MS};
+use lc_mic_ring::{beat, produce, snapshot, PRODUCER_TIMEOUT_MS};
 use windows::Win32::Foundation::{
     CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, HMODULE, S_FALSE, S_OK,
 };
@@ -307,9 +307,9 @@ fn a_playing_producer_is_mixed_into_every_channel_until_it_dies() {
         .map(|i| if i % 2 == 0 { 0.1 } else { -0.1 })
         .collect();
     let mut output = vec![0f32; 960];
-    let produced = produce(&view, common::now_ms(), 4_800, true, || 0.25);
-    assert_eq!(produced.rate, Some(48_000));
-    assert!(produced.written >= 480);
+    let fed = common::feed(&view, 4_800, true, || 0.25);
+    assert!(fed.rates.contains(&48_000), "{:?}", fed.rates);
+    assert!(fed.written >= 480);
     apo.process(&input, &mut output, 2, BUFFER_VALID);
     for (frame_in, frame_out) in input.chunks(2).zip(output.chunks(2)) {
         for (i, o) in frame_in.iter().zip(frame_out) {
@@ -324,11 +324,53 @@ fn a_playing_producer_is_mixed_into_every_channel_until_it_dies() {
 }
 
 #[test]
+fn two_streams_at_different_rates_each_hear_their_own_ring() {
+    // A 48 kHz stereo stream and a 16 kHz mono one, as two microphones (or
+    // two processing modes) give them: each mixes what was made for it.
+    let _serial = serial();
+    let (fast, section) = locked_float(2, 480);
+    let slow = Apo::plain(&apo_factory());
+    slow.initialize();
+    assert_eq!(slow.lock(&float(16_000, 1), 160), S_OK);
+    let view = section.view();
+    let live: Vec<_> = beat(&view, common::now_ms())
+        .into_iter()
+        .flatten()
+        .collect();
+    let made = |rate: u32| if rate == 16_000 { 0.5 } else { 0.25 };
+    for rate in [16_000, 48_000] {
+        assert!(
+            live.iter().any(|slot| slot.rate == rate),
+            "{rate} Hz not live"
+        );
+    }
+    for slot in live {
+        assert!(produce(&view, slot, 4_800, true, || made(slot.rate)) >= 160);
+    }
+    let mut fast_out = [0f32; 960];
+    fast.process(&[0f32; 960], &mut fast_out, 2, BUFFER_VALID);
+    let mut slow_out = [0f32; 160];
+    slow.process(&[0f32; 160], &mut slow_out, 1, BUFFER_VALID);
+    assert!(
+        fast_out.iter().all(|&s| (s - 0.25).abs() < 1e-6),
+        "48 kHz: {:?}",
+        &fast_out[..4]
+    );
+    assert!(
+        slow_out.iter().all(|&s| (s - 0.5).abs() < 1e-6),
+        "16 kHz: {:?}",
+        &slow_out[..4]
+    );
+    assert_eq!(slow.unlock(), S_OK);
+    assert_eq!(fast.unlock(), S_OK);
+}
+
+#[test]
 fn silent_input_buffers_still_carry_the_soundboard() {
     let _serial = serial();
     let (apo, section) = locked_float(1, 480);
     let view = section.view();
-    produce(&view, common::now_ms(), 4_800, true, || 0.5);
+    common::feed(&view, 4_800, true, || 0.5);
     let garbage = vec![0.75f32; 480];
     let mut output = vec![3.0f32; 480];
     let out = apo.process(&garbage, &mut output, 1, BUFFER_SILENT);
@@ -348,7 +390,7 @@ fn integer_streams_pass_through_untouched_even_while_playing() {
     let view = section.view();
     let apo = Apo::plain(&apo_factory());
     assert_eq!(apo.lock(&pcm16(48_000, 2), 480), S_OK);
-    produce(&view, common::now_ms(), 4_800, true, || 0.5);
+    common::feed(&view, 4_800, true, || 0.5);
     let input: Vec<u8> = (0..480 * 4).map(|i| (i * 7 % 251) as u8).collect();
     let mut output = vec![0u8; 480 * 4];
     let out = apo.process_raw(input.as_ptr(), output.as_mut_ptr(), 480, BUFFER_VALID);
@@ -362,7 +404,7 @@ fn integer_streams_pass_through_untouched_even_while_playing() {
 fn nothing_is_written_past_the_locked_buffers() {
     let _serial = serial();
     let (apo, section) = locked_float(2, 480);
-    produce(&section.view(), common::now_ms(), 4_800, true, || 0.5);
+    common::feed(&section.view(), 4_800, true, || 0.5);
     let input = vec![0.1f32; 2 * 600];
     let mut output = vec![7.0f32; 2 * 600];
     let out = apo.process_raw(
@@ -384,7 +426,7 @@ fn nothing_is_written_past_the_locked_buffers() {
 fn in_place_buffers_are_processed() {
     let _serial = serial();
     let (apo, section) = locked_float(2, 480);
-    produce(&section.view(), common::now_ms(), 4_800, true, || 0.25);
+    common::feed(&section.view(), 4_800, true, || 0.25);
     let mut buf = vec![0.5f32; 960];
     let ptr = buf.as_mut_ptr();
     apo.process_raw(ptr.cast_const().cast(), ptr.cast(), 480, BUFFER_VALID);
@@ -498,8 +540,8 @@ fn the_kill_switch_passes_the_microphone_through() {
     let apo = Apo::plain(&apo_factory());
     apo.initialize();
     assert_eq!(apo.lock(&float(48_000, 1), 480), S_OK);
-    let produced = produce(&section.view(), common::now_ms(), 4_800, true, || 0.5);
-    assert_eq!(produced.readers, 0, "a disabled stream claims no slot");
+    let fed = common::feed(&section.view(), 4_800, true, || 0.5);
+    assert!(fed.rates.is_empty(), "a disabled stream claims no slot");
     apo.process(&input, &mut output, 1, BUFFER_VALID);
     assert_eq!(bits(&output), bits(&input));
     assert_eq!(apo.unlock(), S_OK);
@@ -507,7 +549,7 @@ fn the_kill_switch_passes_the_microphone_through() {
     // Switched back on (0, as the overlay's « Réactiver » writes it).
     serial.registry.set_disabled(Some(0));
     let (apo, section) = locked_float(1, 480);
-    produce(&section.view(), common::now_ms(), 4_800, true, || 0.5);
+    common::feed(&section.view(), 4_800, true, || 0.5);
     apo.process(&input, &mut output, 1, BUFFER_VALID);
     assert!(
         output.iter().all(|&s| (s - 0.6).abs() < 1e-6),

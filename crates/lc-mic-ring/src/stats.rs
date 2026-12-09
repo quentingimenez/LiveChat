@@ -20,20 +20,21 @@ pub struct ReaderStats {
     pub underrun_frames: u64,
     /// Frames passed because the producer had stopped beating.
     pub stale_frames: u64,
-    /// Frames passed because the ring runs at another rate.
-    pub mismatch_frames: u64,
     /// Peak of the clean microphone (mono average) in the last block.
     pub peak_in: f32,
     /// Peak of the output in the last block.
     pub peak_out: f32,
+    /// How far the producer wrote this slot's ring.
+    pub write_pos: u64,
+    /// How far the reader read it.
+    pub read_pos: u64,
+    /// The producer plays into this slot.
+    pub playing: bool,
 }
 
 /// State of the whole section.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Snapshot {
-    pub ring_rate: u32,
-    pub write_pos: u64,
-    pub producer_playing: bool,
     pub voice_muted: bool,
     pub gain: f32,
     /// Slot whose reader writes the tap.
@@ -56,16 +57,15 @@ pub fn snapshot(view: &View<'_>, now_ms: u64) -> Snapshot {
             played_frames: slot.played_frames.load(Ordering::Relaxed),
             underrun_frames: slot.underrun_frames.load(Ordering::Relaxed),
             stale_frames: slot.stale_frames.load(Ordering::Relaxed),
-            mismatch_frames: slot.mismatch_frames.load(Ordering::Relaxed),
             peak_in: f32::from_bits(slot.peak_in_bits.load(Ordering::Relaxed)),
             peak_out: f32::from_bits(slot.peak_out_bits.load(Ordering::Relaxed)),
+            write_pos: slot.write_pos.load(Ordering::Relaxed),
+            read_pos: slot.read_pos.load(Ordering::Relaxed),
+            playing: slot.playing.load(Ordering::Relaxed) & STATE_PLAYING != 0,
         };
     }
     let owner = h.tap_owner.load(Ordering::Relaxed);
     Snapshot {
-        ring_rate: h.ring_rate.load(Ordering::Relaxed),
-        write_pos: h.write_pos.load(Ordering::Relaxed),
-        producer_playing: h.producer_state.load(Ordering::Relaxed) == STATE_PLAYING,
         voice_muted: h.voice_muted.load(Ordering::Relaxed) != 0,
         gain: sanitize_gain(f32::from_bits(h.gain_bits.load(Ordering::Relaxed))),
         tap_owner: usize::try_from(owner)

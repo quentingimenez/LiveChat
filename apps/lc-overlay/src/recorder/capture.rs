@@ -20,7 +20,7 @@ use lc_recorder::{
 };
 use lc_win_audio::{
     default_capture_endpoint, now_ms, process_path, processes, qpc_frequency, qpc_now,
-    render_sessions, soundboard_endpoint, MicCapture, MicLink, ProcessLoopback,
+    render_sessions, MicCapture, MicLink, ProcessLoopback,
 };
 
 use super::sources::{
@@ -174,7 +174,9 @@ fn microphone(shared: &Arc<Shared>) {
             checked = Some(Instant::now());
             let wanted = mic_source(
                 default_capture_endpoint().as_deref(),
-                soundboard_endpoint().as_deref(),
+                // No record names the soundboard's microphones since each
+                // has its own ring: lane A1 takes the default's packets.
+                None,
             );
             let open = |id: &str, record| start_mic(shared, id, record);
             if let Err(error) = holder.follow(wanted, now_ms(), open, &mut restart) {

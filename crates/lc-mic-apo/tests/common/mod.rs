@@ -11,7 +11,7 @@ use lc_mic_apo::config::{TEST_SECTION_ENV, TEST_SECTION_PREFIX};
 use lc_mic_ring::atomic::AtomicU32 as RingCell;
 use lc_mic_ring::install::{APO_CLSID_U128, REGISTRY_KEY, VALUE_DISABLED, VALUE_USER_SID};
 use lc_mic_ring::{
-    Header, View, RING_OFFSET, RING_SAMPLES, SECTION_BYTES, TAP_OFFSET, TAP_SAMPLES,
+    Header, View, RINGS_SAMPLES, RING_OFFSET, SECTION_BYTES, TAP_OFFSET, TAP_SAMPLES,
 };
 use windows::Win32::Foundation::{CloseHandle, HANDLE, S_FALSE, S_OK};
 use windows::Win32::Media::Audio::Apo::{
@@ -374,7 +374,10 @@ impl ProducerSection {
         unsafe {
             View::new(
                 &*start.cast::<Header>(),
-                std::slice::from_raw_parts(start.add(RING_OFFSET).cast::<RingCell>(), RING_SAMPLES),
+                std::slice::from_raw_parts(
+                    start.add(RING_OFFSET).cast::<RingCell>(),
+                    RINGS_SAMPLES,
+                ),
                 std::slice::from_raw_parts(start.add(TAP_OFFSET).cast::<RingCell>(), TAP_SAMPLES),
             )
         }
@@ -393,6 +396,28 @@ impl Drop for ProducerSection {
 /// Milliseconds on the clock the APO uses (GetTickCount64).
 pub fn now_ms() -> u64 {
     unsafe { windows::Win32::System::SystemInformation::GetTickCount64() }
+}
+
+/// What [`feed`] did.
+pub struct Fed {
+    /// Samples written, every reader's together.
+    pub written: u64,
+    /// The rates of the live readers it fed.
+    pub rates: Vec<u32>,
+}
+
+/// The overlay's producer: beats, then tops every live reader's ring up to
+/// `target` samples with `next()`.
+pub fn feed(view: &View<'_>, target: u64, playing: bool, mut next: impl FnMut() -> f32) -> Fed {
+    let mut fed = Fed {
+        written: 0,
+        rates: Vec::new(),
+    };
+    for slot in lc_mic_ring::beat(view, now_ms()).into_iter().flatten() {
+        fed.written += lc_mic_ring::produce(view, slot, target, playing, &mut next);
+        fed.rates.push(slot.rate);
+    }
+    fed
 }
 
 // ------------------------------------------------------- the test registry

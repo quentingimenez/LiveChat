@@ -96,9 +96,11 @@ pub const USAGE: &str =
     "usage: lc-mic-setup install --endpoint <capture endpoint id> [--endpoint <id>...] --sid <user SID>
        lc-mic-setup uninstall | repair | status | disable | enable";
 
-/// Most microphones one `install` takes: as many as the shared ring has
-/// reader slots, so every one of them can carry the soundboard at once.
-pub const MAX_ENDPOINTS: usize = lc_mic_ring::MAX_READERS;
+/// Most microphones one `install` takes: the shared section has a reader
+/// slot for two processing modes of each (an application in communications
+/// mode beside another in default mode), so every one of them can carry the
+/// soundboard at once.
+pub const MAX_ENDPOINTS: usize = lc_mic_ring::MAX_READERS / 2;
 
 /// Parses the arguments after the program name.
 pub fn parse_args(args: &[String]) -> Result<Command, String> {

@@ -11,9 +11,10 @@
 //!   slot per APO instance) and [`process_block`], which never panics, never
 //!   allocates and leaves the microphone untouched when the ring is empty or
 //!   the producer is dead;
-//! - the producer side run by the overlay: [`produce`], [`set_voice_muted`],
-//!   [`set_gain`], and [`read_tap`], which reads the clean microphone (before
-//!   any injection) for the recorder;
+//! - the producer side run by the overlay: [`beat`], which lists the live
+//!   readers, [`produce`], which feeds one of them its own ring at its own
+//!   sample rate, [`set_voice_muted`], [`set_gain`], and [`read_tap`], which
+//!   reads the clean microphone (before any injection) for the recorder;
 //! - the name and security descriptor of the section ([`SECTION_NAME`],
 //!   [`section_sddl`]);
 //! - the names the APO, its setup helper and the overlay share about the
@@ -21,7 +22,7 @@
 //!
 //! Findings of the P0 spike (`docs/rust/poc-mic-apo-report.md`) that shape
 //! it: one MFX instance per processing mode reads the ring, so a slot per
-//! reader with its own position; counters that tell real underruns from
+//! reader with its own ring and position; counters that tell real underruns from
 //! silence and from a dead producer; a transparent default.
 #![cfg_attr(
     not(test),
@@ -46,9 +47,12 @@ pub use layout::{header_layout, header_size};
 pub use layout::{
     Field, Header, LayoutError, OwnedRing, ReaderSlot, View, HEADER_BYTES, LAYOUT_VERSION, MAGIC,
     MAX_CHANNELS, MAX_GAIN, MAX_RATE, MAX_READERS, MAX_SAMPLE, MIN_RATE, PRODUCER_TIMEOUT_MS,
-    RAMP_MS, READER_TIMEOUT_MS, RING_OFFSET, RING_SAMPLES, SECTION_BYTES, TAP_OFFSET, TAP_SAMPLES,
+    RAMP_MS, READER_TIMEOUT_MS, RINGS_SAMPLES, RING_OFFSET, RING_SAMPLES, SECTION_BYTES,
+    TAP_OFFSET, TAP_SAMPLES,
 };
-pub use producer::{produce, read_tap, set_gain, set_voice_muted, Produced, TapRead};
+pub use producer::{
+    beat, produce, read_tap, set_gain, set_voice_muted, LiveSlot, LiveSlots, TapRead,
+};
 pub use reader::{process_block, Block, Reader};
 pub use security::{is_valid_sid, section_sddl, SECTION_NAME};
 pub use stats::{snapshot, ReaderStats, Snapshot};

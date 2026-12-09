@@ -16,10 +16,16 @@ use sha2::{Digest, Sha256};
 
 /// `(APO_VERSION, hash)`: add a line when bumping the version; never edit
 /// the hash of a released version.
-const PINS: &[(u32, &str)] = &[(
-    1,
-    "e0291fa7640f713c6b32224920c85942fe651fa0e4ed7a62a4bbb77261f11405",
-)];
+const PINS: &[(u32, &str)] = &[
+    (
+        1,
+        "e0291fa7640f713c6b32224920c85942fe651fa0e4ed7a62a4bbb77261f11405",
+    ),
+    (
+        2,
+        "8c621c179ea46d426a5b24a4c85d92b0be8f30a9760492a3f4f7b8883995b235",
+    ),
+];
 
 /// Files of `lc-mic-ring` the DLL is built from (the producer and the stats
 /// are overlay-side only).

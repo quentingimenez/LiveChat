@@ -152,9 +152,9 @@ Une restauration complète de Properties est à écarter : elle remettrait des h
 
 | Étape | Changement |
 |---|---|
-| P1 `lc-mic-ring` | Un seul lecteur par mode (MFX) ; garder les slots de lecteurs pour un repli SFX. Séparer les compteurs de manque (vrai manque, vidange, producteur mort) |
+| P1 `lc-mic-ring` | Un seul lecteur par mode (MFX) ; garder les slots de lecteurs pour un repli SFX. Séparer les compteurs de manque (vrai manque, vidange, producteur mort). Suivi : avec plusieurs micros, les lecteurs ont des fréquences différentes ; la disposition 2 donne un anneau à chaque slot ([`soundboard-mic.md`](soundboard-mic.md)) |
 | P2 `lc-mic-apo` | Slot **MFX** (clés `{d04e05a6-…},6` et modes `{d3993a3f-…},6`) ; objet COM **agrégeable** écrit à la main, sans `#[implement]` ; ne jamais échouer à la création ; handle de section gardé ouvert ; mode transparent au démarrage |
-| P2 `lc-mic-setup` | Mise à jour de la DLL : redémarrer **Audiosrv seul**, avec relance de ses dépendants (`net stop /y` les laisse arrêtés). Redémarrer AudioEndpointBuilder seulement quand les clés du point de capture changent : ce redémarrage a fait disparaître tous les périphériques de lecture de l'utilisateur jusqu'à la relance de Voicemeeter et de Sonar |
+| P2 `lc-mic-setup` | Mise à jour de la DLL : redémarrer **Audiosrv seul**, avec relance de ses dépendants (`net stop /y` les laisse arrêtés). Ne pas redémarrer AudioEndpointBuilder : ce redémarrage a fait disparaître tous les périphériques de lecture de l'utilisateur jusqu'à la relance de Voicemeeter et de Sonar. Suivi : Audiosrv seul suffit aussi quand les clés du point de capture changent (mesuré, voir « Pourquoi Audiosrv seul » dans [`soundboard-mic.md`](soundboard-mic.md)) |
 | P2, matrice manuelle | Micro matériel ; RAW ; Chrome WebRTC, OBS, Enregistreur Windows ; veille ; Smart App Control actif (signature) |
 
 Les changements P2 sont repris dans [`soundboard-mic.md`](soundboard-mic.md), avec la matrice

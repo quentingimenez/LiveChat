@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use common::{factory, float, pcm16, Apo, ProducerSection};
 use lc_mic_ring::{
-    header_layout, produce, set_gain, set_voice_muted, Reader, MAX_READERS, PRODUCER_TIMEOUT_MS,
+    header_layout, set_gain, set_voice_muted, Reader, MAX_READERS, PRODUCER_TIMEOUT_MS,
     READER_TIMEOUT_MS,
 };
 use windows::Win32::Foundation::S_OK;
@@ -102,7 +102,7 @@ fn the_real_time_path_never_allocates() {
     );
 
     let mut playing = |apo: &Apo| {
-        produce(&view, common::now_ms(), 4_800, true, || 0.2);
+        common::feed(&view, 4_800, true, || 0.2);
         allocations(1, || {
             run(apo);
         })

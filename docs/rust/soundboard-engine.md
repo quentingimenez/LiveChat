@@ -38,9 +38,15 @@ Tout tourne en `f32` stéréo entrelacé à 48 kHz (`lc_audio::RATE`, `CHANNELS`
   pause et reprise passent par un fondu de 5 ms (`FADE_FRAMES`) ; un son démarre tel quel. Gain
   par son jusqu'à 200 %, sortie toujours finie et dans `[-1, 1]`. Les fondus se calculent sur des
   compteurs de trames : le mixage ne dépend pas du découpage des rendus.
-- **Remplissage du micro** (`fill.rs`, `FillController`) : garde l'anneau environ 30 ms en avance
-  sur l'APO (marge qui grandit après un manque, 120 ms au plus). C'est **l'horloge du micro qui
-  donne le rythme** : on écrit ce que l'APO a consommé.
+- **Remplissage du micro** (`fill.rs`, `FillController`) : un par lecteur de l'APO (un micro
+  équipé dans un mode de traitement), qui garde l'anneau de ce lecteur environ 30 ms en avance
+  (marge qui grandit après un manque, 120 ms au plus, et repart de 30 ms pour un nouveau
+  lecteur). C'est **l'horloge du micro qui donne le rythme** : on écrit ce que l'APO a consommé.
+  Le mixage est rendu une fois, à la demande du lecteur le plus gourmand, et rééchantillonné
+  vers la fréquence de chaque lecteur (`MicResampler`) : tous reçoivent le même son. Un lecteur
+  en retard (horloge plus lente, flux qui ne lit plus) garde au plus `MAX_BACKLOG_MS` (240 ms)
+  de mixage en attente, le plus ancien part au-delà ; la fin d'un son attend le plus lent
+  (`MIC_LINGER_MS` plus l'écart entre les files).
 - **Casque** (`drift.rs`, `stream.rs`) : le casque a sa propre horloge. Le mixage rendu pour le
   micro alimente aussi un tampon du casque, rééchantillonné vers le format de la sortie ; le
   `DriftController` corrige le rapport de rééchantillonnage (±0,2 % au plus) pour que ce tampon ne
@@ -365,7 +371,9 @@ sans cette carte, par son caractère sur un clavier américain.
 ## Tests
 
 - `crates/lc-audio/tests/` : un fichier par pièce (`decode.rs`, `mixer.rs`, `fill.rs`, `drift.rs`,
-  `engine.rs`, `tap.rs`, `ptt.rs`, `select.rs`, `properties.rs` pour les bornes), chacun avec son en-tête « Protects ». Le cœur
+  `engine.rs`, `tap.rs`, `ptt.rs`, `select.rs`, `properties.rs` pour les bornes,
+  `microphones.rs` pour plusieurs lecteurs à des fréquences différentes), chacun avec son
+  en-tête « Protects ». Le cœur
   est testé avec un vrai anneau (`OwnedRing` lu par `process_block`, comme l'APO), un modèle de
   casque à sa propre horloge et la prise de l'enregistreur.
 - `crates/lc-audio/tests/fixtures/` : fichiers de référence faits par ffmpeg comme le serveur

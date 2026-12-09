@@ -12,8 +12,8 @@ use std::sync::{Mutex, PoisonError};
 use lc_mic_ring::atomic::AtomicU32;
 use lc_mic_ring::install::{REGISTRY_KEY, VALUE_DISABLED, VALUE_USER_SID};
 use lc_mic_ring::{
-    section_sddl, Header, View, RING_OFFSET, RING_SAMPLES, SECTION_BYTES, SECTION_NAME, TAP_OFFSET,
-    TAP_SAMPLES,
+    section_sddl, Header, View, RINGS_SAMPLES, RING_OFFSET, SECTION_BYTES, SECTION_NAME,
+    TAP_OFFSET, TAP_SAMPLES,
 };
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, LocalFree, ERROR_ALREADY_EXISTS, HLOCAL, INVALID_HANDLE_VALUE,
@@ -207,10 +207,10 @@ fn view_at(base: usize) -> View<'static> {
     // sound, and zeroed memory is a valid value of every field.
     unsafe {
         let header = &*(start as *const Header);
-        let ring =
-            std::slice::from_raw_parts(start.add(RING_OFFSET) as *const AtomicU32, RING_SAMPLES);
+        let rings =
+            std::slice::from_raw_parts(start.add(RING_OFFSET) as *const AtomicU32, RINGS_SAMPLES);
         let tap =
             std::slice::from_raw_parts(start.add(TAP_OFFSET) as *const AtomicU32, TAP_SAMPLES);
-        View::new(header, ring, tap)
+        View::new(header, rings, tap)
     }
 }

@@ -30,14 +30,25 @@ dans `lc-win-audio`, `lc-mic-apo` et l'assistant.
 - **Agrégation** : le moteur audio crée l'APO agrégé. `#[implement]` de windows-rs refuse
   l'agrégation, et un refus fait échouer l'ouverture du micro dans l'application : l'objet COM
   est écrit à la main (`com.rs`) et accepte toujours d'être agrégé.
-- **Section partagée** `Global\LiveChat.MicRing.v1` : créée par l'APO (LocalService) au premier
+- **Section partagée** `Global\LiveChat.MicRing.v2` : créée par l'APO (LocalService) au premier
   flux ouvert, handle gardé ouvert pour toute la vie d'audiodg. La SDDL donne la lecture et
   l'écriture au seul utilisateur enregistré à l'installation, et un label d'intégrité moyenne
-  refuse les processus en basse intégrité.
+  refuse les processus en basse intégrité. Le nom porte la version de la disposition
+  (`LAYOUT_VERSION`) : l'APO d'une version précédente crée l'ancienne section, que l'overlay ne
+  trouve pas, et la section de réglages demande « Réparer ».
 - **Plusieurs micros** : chaque micro équipé ouvert par une application a sa propre instance
-  de l'APO dans audiodg, qui prend un slot de lecteur de la même section. L'assistant accepte
-  au plus `MAX_ENDPOINTS` micros, autant que l'anneau a de slots (`MAX_READERS`) : chacun peut
-  recevoir la soundboard en même temps.
+  de l'APO dans audiodg, une par mode de traitement (une application en mode communication à
+  côté d'une autre en mode par défaut) ; chaque instance prend un slot de lecteur de la même
+  section. L'assistant accepte au plus `MAX_ENDPOINTS` micros (4), la moitié des slots
+  (`MAX_READERS`, 8) : chacun peut recevoir la soundboard dans deux modes à la fois.
+- **Un anneau par lecteur**, au format de son flux (48 kHz, 44,1 kHz, 16 kHz…) : l'overlay
+  rend le mixage une fois et le rééchantillonne pour chaque lecteur (« Remplissage du micro »
+  dans [`soundboard-engine.md`](soundboard-engine.md)). L'APO lit son anneau et l'ajoute à la
+  voix, sans filtre ni conversion dans le fil temps réel d'audiodg. La version 1 n'avait qu'un
+  anneau, à la fréquence de son premier lecteur : un micro à une autre fréquence ne recevait
+  rien. Une instance qui prend un slot n'est servie qu'une fois son format écrit, et rien de
+  ce que l'overlay écrivait pour l'instance précédente ne lui parvient, même en pleine
+  écriture (modèles loom de `lc-mic-ring`).
 - **Micro intact par défaut** : sans producteur vivant (battement de plus de 250 ms), si le
   format n'est pas du float, si le slot ne peut pas être pris, ou si l'interrupteur `Disabled`
   est posé, le micro passe bit pour bit.
@@ -134,10 +145,11 @@ Dans **Paramètres**, après « Son » :
   quittant la page.
 - **Composant** : Réparer, Désactiver ou Réactiver, Tout retirer. Chaque action demande
   l'accord administrateur et redémarre le son.
-- **Son de test** : un carillon de 0,7 s (−10 dBFS) écrit dans l'anneau, entendu par toute
-  application qui lit un micro équipé. Si aucune application n'utilise de micro équipé, la
-  section le dit ; si le micro se ferme pendant le carillon, il s'arrête. Un seul son de test
-  ou une seule action à la fois.
+- **Son de test** : un carillon de 0,7 s (−10 dBFS) écrit dans l'anneau de chaque lecteur, à
+  sa fréquence, entendu par toute application qui lit un micro équipé. Si aucune application
+  n'utilise de micro équipé, la section le dit ; le carillon s'arrête pour un micro qu'une
+  application ferme pendant qu'il joue, pas pour les autres. Un seul son de test ou une seule
+  action à la fois.
 
 L'assistant est cherché dans le dossier `mic/` des ressources de l'installeur, puis à côté de
 l'exécutable (build de développement : `cargo build -p lc-mic-setup -p lc-mic-apo` met les deux
@@ -206,7 +218,8 @@ change. Sur un autre système, ou sans assistant, il ne dit rien.
     et lancent des programmes par `ShellExecuteExW` (le verbe `open` à la place de `runas`) en
     vérifiant qu'aucune fenêtre d'erreur n'apparaît ;
   - ceux de l'overlay jouent le son de test dans une `LocalSection` lue comme audiodg la lit
-    (jamais dans le vrai micro), et lisent l'état avec un assistant simulé.
+    (jamais dans le vrai micro), par un lecteur puis par deux à 48 et 16 kHz à la fois, et
+    lisent l'état avec un assistant simulé.
 - `overlay-tauri` : construit le composant, l'embarque, vérifie après installation que
   l'assistant tourne sur un Windows propre (`status` → 4) et que le dossier `mic/` disparaît à
   la désinstallation. Le job **tests JS de l'overlay** couvre la section et le bandeau
@@ -227,6 +240,8 @@ de l'assistant (elle demande l'accord administrateur et redémarre le son) :
 |---|---|
 | Cocher un micro matériel, Appliquer | Une invite UAC, son coupé environ 2 s, aucun périphérique de lecture perdu, état « Équipé : … » |
 | Cocher deux micros, Appliquer | Une seule invite et une seule coupure ; le carillon s'entend dans les deux |
+| Deux applications sur deux micros équipés, l'un à 48 kHz, l'autre à 16 kHz (casque Bluetooth en mains libres) | Un son entier dans les deux, à la bonne hauteur, sans trou |
+| Overlay mis à jour, composant de la version précédente installé | « Le composant micro n'est pas à jour » ; Réparer rend la soundboard |
 | Décocher un des deux, Appliquer | Ce micro retrouve ses valeurs d'origine, l'autre garde la soundboard |
 | Son de test, Discord ouvert sur un micro équipé | Le carillon s'entend dans le test micro de Discord |
 | Son de test, aucune application sur un micro équipé | Message « Aucune application n'utilise le micro » |

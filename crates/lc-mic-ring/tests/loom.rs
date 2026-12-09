@@ -9,6 +9,9 @@
 //!   nothing or the whole published block, in order, and never counts an
 //!   underrun for samples it could not see yet.
 //! - Two readers running at once: only one writes the clean-microphone tap.
+//! - A new reader claiming a slot while the producer beats or writes for
+//!   the former one: it is listed only with its own rate and fresh start,
+//!   and never hears nor gets "playing" from what was made for the former.
 #![cfg(loom)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -16,7 +19,7 @@ use loom::sync::Arc;
 use loom::thread;
 
 use lc_mic_ring::{
-    process_block, produce, read_tap, snapshot, Block, OwnedRing, Reader, MAX_READERS,
+    beat, process_block, produce, read_tap, snapshot, Block, OwnedRing, Reader, MAX_READERS,
 };
 
 const RATE: u32 = 48_000;
@@ -103,15 +106,98 @@ fn two_instances_never_share_a_stale_slot() {
 }
 
 #[test]
+fn a_beat_lists_a_new_reader_only_with_its_own_rate_and_a_fresh_start() {
+    model(|| {
+        let owned = ring();
+        let view = owned.view();
+        let former = Reader::claim(&view, 1, RATE, 1).unwrap();
+        let index = former.slot();
+        let slot = beat(&view, 1)[index].unwrap();
+        assert_eq!(produce(&view, slot, 2, true, || 0.5), 2);
+        former.release(&view);
+        let claimer = {
+            let owned = owned.clone();
+            thread::spawn(move || Reader::claim(&owned.view(), 1, 16_000, 1).unwrap())
+        };
+        // The former reader is gone: whatever the beat lists in its slot is
+        // the new one, already as it claimed it.
+        let producer = {
+            let owned = owned.clone();
+            thread::spawn(move || {
+                let view = owned.view();
+                let listed = beat(&view, 1)[index];
+                (listed, snapshot(&view, 1).readers[index].playing)
+            })
+        };
+        let (listed, playing) = producer.join().unwrap();
+        let reader = claimer.join().unwrap();
+        assert_eq!(reader.slot(), index);
+        if let Some(listed) = listed {
+            assert_eq!(listed.rate, 16_000, "listed with its former reader's rate");
+            assert!(!playing, "listed before its fresh start");
+        }
+    });
+}
+
+#[test]
+fn a_new_reader_gets_nothing_a_late_producer_made_for_the_former_one() {
+    model(|| {
+        let owned = ring();
+        let view = owned.view();
+        let former = Reader::claim(&view, 1, RATE, 1).unwrap();
+        let index = former.slot();
+        let slot = beat(&view, 1)[index].unwrap();
+        // The producer tops the former reader's ring up while it leaves and
+        // a new reader takes its slot.
+        let producer = {
+            let owned = owned.clone();
+            thread::spawn(move || produce(&owned.view(), slot, 2, true, || -0.5))
+        };
+        let claimer = {
+            let owned = owned.clone();
+            thread::spawn(move || {
+                let view = owned.view();
+                former.release(&view);
+                Reader::claim(&view, 1, 16_000, 1).unwrap()
+            })
+        };
+        producer.join().unwrap();
+        let mut reader = claimer.join().unwrap();
+        assert_eq!(reader.slot(), index);
+        assert!(
+            !snapshot(&view, 1).readers[index].playing,
+            "playing for the new reader"
+        );
+        // The producer then tops the new reader up: it hears that whole, and
+        // nothing made for the former one (negative samples).
+        let mine = beat(&view, 1)[index].unwrap();
+        assert_eq!(mine.rate, 16_000);
+        assert_eq!(produce(&view, mine, 2, true, || 0.25), 2);
+        let mut buf = [0.0f32; 2];
+        let block = process_block(&view, &mut reader, 1, &mut buf);
+        assert_eq!(
+            block,
+            Block::Mixed { injected: 2 },
+            "the new reader's own samples"
+        );
+        assert!(
+            buf.iter().all(|&s| s >= 0.0),
+            "the former reader's samples: {buf:?}"
+        );
+    });
+}
+
+#[test]
 fn a_reader_sees_a_published_block_whole_or_not_at_all() {
     model(|| {
         let owned = ring();
         let mut reader = Reader::claim(&owned.view(), 1, RATE, 1).unwrap();
+        let slot = beat(&owned.view(), 2)[reader.slot()].unwrap();
         let producer = {
             let owned = owned.clone();
             thread::spawn(move || {
                 let mut next = 0.0f32;
-                produce(&owned.view(), 2, 2, true, || {
+                produce(&owned.view(), slot, 2, true, || {
                     next += 1.0;
                     next
                 })
@@ -120,11 +206,11 @@ fn a_reader_sees_a_published_block_whole_or_not_at_all() {
         let view = owned.view();
         let mut buf = [0.0f32; 2];
         let block = process_block(&view, &mut reader, 2, &mut buf);
-        let produced = producer.join().unwrap();
-        assert_eq!(produced.written, 2);
+        let written = producer.join().unwrap();
+        assert_eq!(written, 2);
         match block {
             Block::Mixed { injected: 2 } => assert_eq!(buf, [1.0, 2.0]),
-            Block::Mixed { injected: 0 } | Block::Pass | Block::Mismatch => {
+            Block::Mixed { injected: 0 } | Block::Pass => {
                 assert_eq!(buf, [0.0, 0.0]);
             }
             other => panic!("unexpected {other:?}"),

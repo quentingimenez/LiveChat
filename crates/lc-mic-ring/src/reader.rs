@@ -4,8 +4,8 @@
 //! lock. Every value read from the section is hostile (see `layout`).
 
 use crate::layout::{
-    ReaderSlot, View, MAX_CHANNELS, MAX_GAIN, MAX_RATE, MAX_SAMPLE, MIN_RATE, PRODUCER_TIMEOUT_MS,
-    RAMP_MS, STATE_PLAYING,
+    ReaderSlot, View, LEASE_CLAIMING, MAX_CHANNELS, MAX_GAIN, MAX_RATE, MAX_SAMPLE, MIN_RATE,
+    PLAYING_CLAIM, PRODUCER_TIMEOUT_MS, RAMP_MS, STATE_PLAYING,
 };
 use crate::sync::Ordering;
 
@@ -18,8 +18,6 @@ pub enum Block {
     Pass,
     /// The producer stopped beating: the microphone passed.
     Stale,
-    /// The ring runs at another sample rate than this reader.
-    Mismatch,
     /// Mixed with the ring; `injected` frames carried producer samples.
     Mixed { injected: u32 },
 }
@@ -78,13 +76,16 @@ impl Reader {
     /// Claims a free (or stale) slot for a stream of `rate` Hz and
     /// `channels` channels, lowest index first. `None` when the format is
     /// unsupported or every slot is held by a live reader. The reader starts
-    /// at the current write position: it never replays older samples.
+    /// a ring ahead of the slot's write position, with the producer idle
+    /// there: it never hears what was written for a former reader, even by
+    /// a producer still writing for it.
     pub fn claim(view: &View<'_>, now_ms: u64, rate: u32, channels: u32) -> Option<Reader> {
         if !supported(rate, channels) {
             return None;
         }
         let h = view.header;
-        let mut lease = h.next_lease.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        let mut lease =
+            h.next_lease.fetch_add(1, Ordering::Relaxed).wrapping_add(1) & !LEASE_CLAIMING;
         if lease == 0 {
             lease = 1;
         }
@@ -100,7 +101,12 @@ impl Reader {
             slot.heartbeat_ms.store(now_ms, Ordering::Release);
             if slot
                 .lease
-                .compare_exchange(current, lease, Ordering::AcqRel, Ordering::Acquire)
+                .compare_exchange(
+                    current,
+                    lease | LEASE_CLAIMING,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
                 .is_ok()
             {
                 slot.rate.store(rate, Ordering::Relaxed);
@@ -111,14 +117,25 @@ impl Reader {
                     &slot.played_frames,
                     &slot.underrun_frames,
                     &slot.stale_frames,
-                    &slot.mismatch_frames,
                 ] {
                     counter.store(0, Ordering::Relaxed);
                 }
                 slot.peak_in_bits.store(0, Ordering::Relaxed);
                 slot.peak_out_bits.store(0, Ordering::Relaxed);
-                slot.read_pos
-                    .store(h.write_pos.load(Ordering::Acquire), Ordering::Release);
+                // A producer still writing for the former reader publishes
+                // nothing from here on: the claim count and the write
+                // position both move under it (see `produce`).
+                slot.playing.fetch_add(PLAYING_CLAIM, Ordering::AcqRel);
+                slot.playing.fetch_and(!STATE_PLAYING, Ordering::AcqRel);
+                let len = view.ring(index).len() as u64;
+                let start = slot
+                    .write_pos
+                    .fetch_add(len, Ordering::AcqRel)
+                    .wrapping_add(len);
+                slot.read_pos.store(start, Ordering::Release);
+                // The format and the fresh start first, then the lease: a
+                // producer that finds the lease (`beat`) finds them too.
+                slot.lease.store(lease, Ordering::Release);
                 let ramp = (u64::from(rate).saturating_mul(u64::from(RAMP_MS)) / 1000).max(1);
                 let ramp = u32::try_from(ramp).unwrap_or(u32::MAX);
                 return Some(Reader {
@@ -265,7 +282,7 @@ enum Plan {
     },
 }
 
-fn plan(view: &View<'_>, reader: &Reader, slot: &ReaderSlot, now_ms: u64, frames: u64) -> Plan {
+fn plan(view: &View<'_>, slot: &ReaderSlot, len: u64, now_ms: u64, frames: u64) -> Plan {
     let h = view.header;
     let beat = h.producer_heartbeat_ms.load(Ordering::Acquire);
     if beat == 0 {
@@ -275,16 +292,11 @@ fn plan(view: &View<'_>, reader: &Reader, slot: &ReaderSlot, now_ms: u64, frames
         slot.stale_frames.fetch_add(frames, Ordering::Relaxed);
         return Plan::Pass(Block::Stale);
     }
-    if h.ring_rate.load(Ordering::Acquire) != reader.rate {
-        slot.mismatch_frames.fetch_add(frames, Ordering::Relaxed);
-        return Plan::Pass(Block::Mismatch);
-    }
     // State before position: a producer publishes its samples before it
     // says it is playing, so "playing" never meets an unpublished start.
-    let playing = h.producer_state.load(Ordering::Acquire) == STATE_PLAYING;
-    let write = h.write_pos.load(Ordering::Acquire);
+    let playing = slot.playing.load(Ordering::Acquire) & STATE_PLAYING != 0;
+    let write = slot.write_pos.load(Ordering::Acquire);
     let mut read = slot.read_pos.load(Ordering::Relaxed);
-    let len = view.ring.len() as u64;
     // Ahead of the producer (garbage) or more than a whole ring behind (its
     // samples are overwritten): skip to live, never replay.
     if write.checked_sub(read).is_none_or(|behind| behind > len) {
@@ -328,8 +340,10 @@ pub fn process_block(view: &View<'_>, reader: &mut Reader, now_ms: u64, buf: &mu
         .store(peak_in(buf, channels).to_bits(), Ordering::Relaxed);
     write_tap(view, reader, now_ms, buf, channels);
 
+    let ring = view.ring(reader.slot);
+    let len = ring.len() as u64;
     let (read, available, muted, gain_target, playing, verdict) =
-        match plan(view, reader, slot, now_ms, frames_u64) {
+        match plan(view, slot, len, now_ms, frames_u64) {
             Plan::Pass(block) => (0, 0, false, reader.gain, false, block),
             Plan::Mix {
                 read,
@@ -347,7 +361,6 @@ pub fn process_block(view: &View<'_>, reader: &mut Reader, now_ms: u64, buf: &mu
             ),
         };
     let injected = available.min(frames_u64);
-    let len = view.ring.len() as u64;
     let mut peak_out = 0.0f32;
     let mut pos = read;
     for (index, frame) in buf.chunks_exact_mut(channels).enumerate() {
@@ -356,7 +369,7 @@ pub fn process_block(view: &View<'_>, reader: &mut Reader, now_ms: u64, buf: &mu
         let carries = (index as u64) < injected;
         let sample = if carries {
             pos.checked_rem(len)
-                .and_then(|i| view.ring.get(i as usize))
+                .and_then(|i| ring.get(i as usize))
                 .map_or(0.0, |cell| {
                     sanitize_sample(f32::from_bits(cell.load(Ordering::Relaxed)))
                 })

@@ -1223,7 +1223,7 @@ mod tests {
         assert!((2..=4).contains(&published.len()), "{published:?}");
         // Idle at the end, with the producer told so.
         let view = io.ring.as_ref().unwrap().view();
-        assert!(!snapshot(&view, io.now).producer_playing);
+        assert!(!snapshot(&view, io.now).readers.iter().any(|r| r.playing));
         assert!(io.now < 400, "the loop ticked until {} ms", io.now);
         assert!(io.keys.lock().unwrap().is_empty(), "push-to-talk is off");
     }
@@ -1271,7 +1271,7 @@ mod tests {
         assert!(keys.lock().unwrap().is_empty(), "push-to-talk pressed");
         let view = io.ring.as_ref().unwrap().view();
         let state = snapshot(&view, io.now);
-        assert!(!state.voice_muted && !state.producer_playing);
+        assert!(!state.voice_muted && !state.readers.iter().any(|reader| reader.playing));
         // Not a sound of the board: the board's playback never shows it.
         assert!(published.iter().all(|view| view.playing.is_empty()));
         assert!(io.now < 400, "the loop ticked until {} ms", io.now);
@@ -1493,7 +1493,7 @@ mod tests {
         let view = io.ring.as_ref().unwrap().view();
         let state = snapshot(&view, io.now);
         assert!(!state.voice_muted, "the voice is back");
-        assert!(!state.producer_playing);
+        assert!(!state.readers.iter().any(|r| r.playing));
         assert!(!io.opened.last().unwrap().1, "the ring is let go");
     }
 
@@ -1521,7 +1521,7 @@ mod tests {
             let pressed = self.io.keys.lock().unwrap().iter().any(|(_, down)| *down);
             let ring = self.io.ring.as_ref().unwrap();
             let state = snapshot(&ring.view(), self.io.now);
-            if pressed && state.voice_muted && state.producer_playing {
+            if pressed && state.voice_muted && state.readers.iter().any(|reader| reader.playing) {
                 if let Some((sender, reply)) = self.shutdown.take() {
                     sender.send(Command::Shutdown(reply)).unwrap();
                     self.sent_at = Some(self.io.now);
@@ -1658,7 +1658,7 @@ mod tests {
         assert_eq!(io.now, 1, "no tick");
         assert!(io.opened.iter().all(|(_, mic, monitor)| !mic && !monitor));
         let view = io.ring.as_ref().unwrap().view();
-        assert!(!snapshot(&view, 1).producer_playing);
+        assert!(!snapshot(&view, 1).readers.iter().any(|r| r.playing));
     }
 
     /// What the board waits on when it presses pause or play: the engine

@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU32 as Counter, Ordering};
 
 use lc_mic_ring::atomic::AtomicU32;
 use lc_mic_ring::{
-    Header, LayoutError, View, RING_OFFSET, RING_SAMPLES, SECTION_BYTES, SECTION_NAME, TAP_OFFSET,
+    Header, LayoutError, View, RINGS_SAMPLES, RING_OFFSET, SECTION_BYTES, SECTION_NAME, TAP_OFFSET,
     TAP_SAMPLES,
 };
 use windows::core::HSTRING;
@@ -129,7 +129,7 @@ unsafe fn view_at<'a>(base: *mut c_void) -> View<'a> {
     unsafe {
         View::new(
             &*start.cast::<Header>(),
-            std::slice::from_raw_parts(start.add(RING_OFFSET).cast::<AtomicU32>(), RING_SAMPLES),
+            std::slice::from_raw_parts(start.add(RING_OFFSET).cast::<AtomicU32>(), RINGS_SAMPLES),
             std::slice::from_raw_parts(start.add(TAP_OFFSET).cast::<AtomicU32>(), TAP_SAMPLES),
         )
     }

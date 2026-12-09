@@ -1,16 +1,20 @@
 //! Behaviour of the mic ring as seen by its two sides: the APO readers
 //! (`Reader`, `process_block`) inside audiodg and the overlay producer
-//! (`produce`, `read_tap`). Protects the guarantees the microphone relies on:
-//! an empty or dead ring never alters the voice, samples arrive in order and
-//! exactly once per reader, counters tell real underruns from silence, slots
-//! and the tap have a single owner, and the layout shared by two binaries of
-//! different versions stays pinned.
+//! (`beat`, `produce`, `read_tap`). Protects the guarantees the microphone
+//! relies on: an empty or dead ring never alters the voice, every reader gets
+//! the samples made for it, at its own rate, in order and exactly once,
+//! whatever the other readers run at and whatever order they came in; a new
+//! reader never hears what was made for the former one; counters tell real
+//! underruns from silence, slots and the tap have a single owner, and the
+//! layout shared by two binaries of different versions stays pinned.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::cell::RefCell;
+
 use lc_mic_ring::{
-    header_layout, is_valid_sid, process_block, produce, read_tap, section_sddl, set_gain,
-    set_voice_muted, snapshot, Block, Field, LayoutError, OwnedRing, Reader, View, LAYOUT_VERSION,
-    MAX_READERS, PRODUCER_TIMEOUT_MS, RAMP_MS, READER_TIMEOUT_MS, SECTION_NAME,
+    beat, header_layout, is_valid_sid, process_block, produce, read_tap, section_sddl, set_gain,
+    set_voice_muted, snapshot, Block, Field, LayoutError, LiveSlot, OwnedRing, Reader, View,
+    LAYOUT_VERSION, MAX_READERS, PRODUCER_TIMEOUT_MS, RAMP_MS, READER_TIMEOUT_MS, SECTION_NAME,
 };
 
 const RATE: u32 = 48_000;
@@ -33,6 +37,33 @@ fn counter() -> impl FnMut() -> f32 {
 
 fn close(a: f32, b: f32) -> bool {
     (a - b).abs() < 1e-6
+}
+
+/// Beats, then tops every live reader's ring up with `next()`, slot after
+/// slot; returns the samples written in all.
+fn feed(
+    view: &View<'_>,
+    now_ms: u64,
+    target: u64,
+    playing: bool,
+    mut next: impl FnMut() -> f32,
+) -> u64 {
+    beat(view, now_ms)
+        .into_iter()
+        .flatten()
+        .map(|slot| produce(view, slot, target, playing, &mut next))
+        .sum()
+}
+
+/// The live slot `beat` finds for `reader`.
+fn live(view: &View<'_>, now_ms: u64, reader: &Reader) -> LiveSlot {
+    beat(view, now_ms)[reader.slot()].expect("the reader is live")
+}
+
+/// Samples written for `slot`'s reader and not read yet.
+fn queued(view: &View<'_>, slot: usize) -> u64 {
+    let stats = snapshot(view, 0).readers[slot];
+    stats.write_pos - stats.read_pos
 }
 
 /// The atomic named `name` in the header (`slot: None`) or in a reader
@@ -65,7 +96,7 @@ fn empty_ring_passes_the_microphone_bit_for_bit() {
     );
     assert_eq!(buf.map(f32::to_bits), input.map(f32::to_bits));
     // A live producer with nothing queued and an unmuted voice.
-    produce(&view, 1_001, 0, false, counter());
+    feed(&view, 1_001, 0, false, counter());
     let mut buf = input;
     assert_eq!(
         process_block(&view, &mut reader, 1_002, &mut buf),
@@ -89,9 +120,9 @@ fn injected_samples_follow_the_producer_in_order_on_every_channel() {
     let owned = ring(64, 64);
     let view = owned.view();
     let mut reader = Reader::claim(&view, 1_000, RATE, 2).unwrap();
-    let produced = produce(&view, 1_000, 5, true, counter());
-    assert_eq!(produced.written, 5);
-    assert_eq!(produced.rate, Some(RATE));
+    let slot = live(&view, 1_000, &reader);
+    assert_eq!(slot.rate, RATE);
+    assert_eq!(produce(&view, slot, 5, true, counter()), 5);
     let mut buf = [0.5f32; 6];
     assert_eq!(
         process_block(&view, &mut reader, 1_001, &mut buf),
@@ -116,36 +147,34 @@ fn producer_keeps_the_target_ahead_of_the_lead_reader_and_no_further() {
     let owned = ring(64, 64);
     let view = owned.view();
     let mut reader = Reader::claim(&view, 1_000, RATE, 1).unwrap();
-    assert_eq!(produce(&view, 1_000, 8, true, counter()).written, 8);
+    assert_eq!(feed(&view, 1_000, 8, true, counter()), 8);
     // Already 8 ahead: nothing more.
-    assert_eq!(produce(&view, 1_001, 8, true, counter()).written, 0);
+    assert_eq!(feed(&view, 1_001, 8, true, counter()), 0);
     let mut buf = [0.0f32; 3];
     process_block(&view, &mut reader, 1_002, &mut buf);
-    assert_eq!(produce(&view, 1_003, 8, true, counter()).written, 3);
+    assert_eq!(feed(&view, 1_003, 8, true, counter()), 3);
 }
 
 #[test]
 fn producer_never_queues_more_than_half_the_ring() {
     let owned = ring(64, 64);
     let view = owned.view();
-    let _reader = Reader::claim(&view, 1_000, RATE, 1).unwrap();
-    assert_eq!(produce(&view, 1_000, 1_000, true, counter()).written, 32);
-    assert_eq!(snapshot(&view, 1_000).write_pos, 32);
+    let reader = Reader::claim(&view, 1_000, RATE, 1).unwrap();
+    assert_eq!(feed(&view, 1_000, 1_000, true, counter()), 32);
+    assert_eq!(queued(&view, reader.slot()), 32);
 }
 
 #[test]
 fn producer_without_a_live_reader_writes_nothing() {
     let owned = ring(64, 64);
     let view = owned.view();
-    let produced = produce(&view, 1_000, 8, true, counter());
-    assert_eq!(
-        (produced.written, produced.rate, produced.readers),
-        (0, None, 0)
-    );
+    assert_eq!(beat(&view, 1_000), [None; MAX_READERS]);
+    assert_eq!(feed(&view, 1_000, 8, true, counter()), 0);
     let _reader = Reader::claim(&view, 1_000, RATE, 1).unwrap();
     // The reader stopped beating long ago.
     let later = 1_000 + READER_TIMEOUT_MS + 1;
-    assert_eq!(produce(&view, later, 8, true, counter()).written, 0);
+    assert_eq!(beat(&view, later), [None; MAX_READERS]);
+    assert_eq!(feed(&view, later, 8, true, counter()), 0);
 }
 
 #[test]
@@ -153,8 +182,8 @@ fn idle_producer_lets_queued_samples_play_out_without_underruns() {
     let owned = ring(64, 64);
     let view = owned.view();
     let mut reader = Reader::claim(&view, 1_000, RATE, 1).unwrap();
-    produce(&view, 1_000, 2, true, counter());
-    produce(&view, 1_001, 2, false, counter());
+    feed(&view, 1_000, 2, true, counter());
+    feed(&view, 1_001, 2, false, counter());
     let mut buf = [0.0f32; 4];
     assert_eq!(
         process_block(&view, &mut reader, 1_002, &mut buf),
@@ -170,7 +199,7 @@ fn underruns_count_missing_frames_only_while_playing() {
     let owned = ring(64, 64);
     let view = owned.view();
     let mut reader = Reader::claim(&view, 1_000, RATE, 1).unwrap();
-    produce(&view, 1_000, 3, true, counter());
+    feed(&view, 1_000, 3, true, counter());
     let mut buf = [0.0f32; 5];
     process_block(&view, &mut reader, 1_001, &mut buf);
     let stats = snapshot(&view, 1_001).readers[reader.slot()];
@@ -201,7 +230,7 @@ fn dead_producer_passes_the_voice_and_counts_stale_frames() {
     let owned = ring(64, 64);
     let view = owned.view();
     let mut reader = Reader::claim(&view, 1_000, RATE, 1).unwrap();
-    produce(&view, 1_000, 8, true, || 0.9);
+    feed(&view, 1_000, 8, true, || 0.9);
     let dead = 1_000 + PRODUCER_TIMEOUT_MS + 1;
     let mut buf = [0.1f32; 4];
     assert_eq!(
@@ -215,7 +244,7 @@ fn dead_producer_passes_the_voice_and_counts_stale_frames() {
     let owned = ring(64, 64);
     let view = owned.view();
     let mut reader = Reader::claim(&view, 1_000, RATE, 1).unwrap();
-    produce(&view, 1_000, 1, true, || 0.9);
+    feed(&view, 1_000, 1, true, || 0.9);
     let mut buf = [0.0f32; 1];
     assert_eq!(
         process_block(&view, &mut reader, 1_000 + PRODUCER_TIMEOUT_MS, &mut buf),
@@ -233,7 +262,7 @@ fn muted_voice_comes_back_after_the_producer_dies() {
     // Long enough to finish the ramp down while the producer is alive.
     let mut now = 1_000;
     for _ in 0..4 {
-        produce(&view, now, 0, false, counter());
+        feed(&view, now, 0, false, counter());
         let mut buf = vec![0.5f32; ramp];
         process_block(&view, &mut reader, now, &mut buf);
         now += 10;
@@ -271,7 +300,7 @@ fn voice_mute_ramps_down_monotonically_over_the_ramp_length() {
     let owned = ring(4096, 64);
     let view = owned.view();
     let mut reader = Reader::claim(&view, 1_000, RATE, 1).unwrap();
-    produce(&view, 1_000, 0, false, counter());
+    feed(&view, 1_000, 0, false, counter());
     set_voice_muted(&view, true);
     let ramp = (RATE * RAMP_MS / 1000) as usize;
     let mut buf = vec![1.0f32; ramp + 4];
@@ -293,10 +322,10 @@ fn gain_scales_the_injection_and_is_bounded() {
     set_gain(&view, 0.5);
     // A gain change ramps like the voice; let it settle first.
     let ramp = (RATE * RAMP_MS / 1000) as usize;
-    produce(&view, 1_000, ramp as u64 + 4, true, || 0.0);
+    feed(&view, 1_000, ramp as u64 + 4, true, || 0.0);
     let mut settle = vec![0.0f32; ramp + 4];
     process_block(&view, &mut reader, 1_001, &mut settle);
-    produce(&view, 1_002, 2, true, || 0.8);
+    feed(&view, 1_002, 2, true, || 0.8);
     let mut buf = [0.0f32; 2];
     process_block(&view, &mut reader, 1_003, &mut buf);
     assert!(close(buf[0], 0.4) && close(buf[1], 0.4), "{buf:?}");
@@ -317,16 +346,17 @@ fn hostile_ring_samples_are_bounded_before_the_gain() {
     let view = owned.view();
     let mut reader = Reader::claim(&view, 1_000, RATE, 1).unwrap();
     set_gain(&view, 0.25);
-    produce(&view, 1_000, 0, false, counter());
+    feed(&view, 1_000, 0, false, counter());
     let ramp = (RATE * RAMP_MS / 1000) as usize;
     let mut settle = vec![0.0f32; ramp];
     process_block(&view, &mut reader, 1_001, &mut settle);
-    let start = snapshot(&view, 1_001).write_pos;
-    produce(&view, 1_002, 5, true, || 0.0);
+    let start = snapshot(&view, 1_001).readers[reader.slot()].write_pos;
+    feed(&view, 1_002, 5, true, || 0.0);
     let hostile = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 10.0, -10.0];
+    let ring = view.ring(reader.slot());
     for (offset, sample) in hostile.iter().enumerate() {
-        let index = (start as usize + offset) % view.ring().len();
-        view.ring()[index].store(sample.to_bits(), std::sync::atomic::Ordering::Relaxed);
+        let index = (start as usize + offset) % ring.len();
+        ring[index].store(sample.to_bits(), std::sync::atomic::Ordering::Relaxed);
     }
     let mut buf = [0.5f32; 5];
     assert_eq!(
@@ -337,24 +367,78 @@ fn hostile_ring_samples_are_bounded_before_the_gain() {
     assert!(buf.iter().zip(want).all(|(x, w)| close(*x, w)), "{buf:?}");
 }
 
+/// Producer output for the reader at `rate`: its samples tell which ring
+/// they came from (positive at 48 kHz, negative otherwise) and their order
+/// (exact in `f32`, never 0, within `MAX_SAMPLE`).
+fn tagged(rate: u32) -> impl FnMut() -> f32 {
+    let sign = if rate == RATE { 1.0 } else { -1.0 };
+    let mut k = 0u32;
+    move || {
+        k += 1;
+        sign * ((k % 2_000) + 1) as f32 / 1024.0
+    }
+}
+
+/// The first sample where `heard` differs from `want`, if any.
+fn first_difference(heard: &[f32], want: &[f32]) -> Option<(usize, f32, f32)> {
+    let differs = heard
+        .iter()
+        .zip(want)
+        .position(|(a, b)| a.to_bits() != b.to_bits());
+    differs.map(|i| (i, heard[i], want[i]))
+}
+
 #[test]
-fn rate_mismatch_passes_through_and_is_counted() {
-    let owned = ring(64, 64);
-    let view = owned.view();
-    let _first = Reader::claim(&view, 1_000, RATE, 1).unwrap();
-    let mut other = Reader::claim(&view, 1_000, 44_100, 1).unwrap();
-    // The ring follows the lowest live slot (48 kHz).
-    assert_eq!(produce(&view, 1_000, 4, true, || 0.9).rate, Some(RATE));
-    let mut buf = [0.1f32; 3];
-    assert_eq!(
-        process_block(&view, &mut other, 1_001, &mut buf),
-        Block::Mismatch
-    );
-    assert_eq!(buf, [0.1; 3]);
-    assert_eq!(
-        snapshot(&view, 1_001).readers[other.slot()].mismatch_frames,
-        3
-    );
+fn readers_at_different_rates_each_get_their_whole_stream_in_both_orders() {
+    // A 48 kHz stream and a 16 kHz one, claimed in either order, each
+    // consuming 10 ms blocks of its own size: each gets every sample made
+    // for it, in order, once, and nothing made for the other.
+    for rates in [[48_000u32, 16_000], [16_000, 48_000]] {
+        let owned = ring(4096, 64);
+        let view = owned.view();
+        let mut readers: Vec<Reader> = rates
+            .iter()
+            .map(|&rate| Reader::claim(&view, 1_000, rate, 1).unwrap())
+            .collect();
+        let mut sources: Vec<_> = rates.iter().map(|&rate| tagged(rate)).collect();
+        let mut made = [0u64; 2];
+        let mut heard: [Vec<f32>; 2] = [Vec::new(), Vec::new()];
+        for step in 0..50u64 {
+            let now = 1_000 + step * 10;
+            let slots = beat(&view, now);
+            for (i, reader) in readers.iter().enumerate() {
+                let slot = slots[reader.slot()].unwrap();
+                assert_eq!(slot.rate, rates[i]);
+                // 30 ms ahead at the reader's own rate.
+                let target = u64::from(rates[i]) * 30 / 1000;
+                made[i] += produce(&view, slot, target, true, &mut sources[i]);
+            }
+            for (i, reader) in readers.iter_mut().enumerate() {
+                let mut buf = vec![0.0f32; rates[i] as usize / 100];
+                assert!(matches!(
+                    process_block(&view, reader, now + 5, &mut buf),
+                    Block::Mixed { .. }
+                ));
+                heard[i].extend_from_slice(&buf);
+            }
+        }
+        for (i, reader) in readers.iter().enumerate() {
+            let mut source = tagged(rates[i]);
+            let want: Vec<f32> = (0..heard[i].len()).map(|_| source()).collect();
+            assert_eq!(
+                first_difference(&heard[i], &want),
+                None,
+                "{rates:?}: reader at {} Hz (index, heard, made)",
+                rates[i]
+            );
+            // All made but what is still queued: the lead less the last block.
+            let queued = u64::from(rates[i]) * 20 / 1000;
+            assert_eq!(made[i], heard[i].len() as u64 + queued, "{rates:?}");
+            let stats = snapshot(&view, 1_500).readers[reader.slot()];
+            assert_eq!(stats.underrun_frames, 0, "{rates:?}");
+            assert_eq!(stats.played_frames, heard[i].len() as u64);
+        }
+    }
 }
 
 #[test]
@@ -364,7 +448,9 @@ fn two_readers_each_receive_every_sample() {
     let mut a = Reader::claim(&view, 1_000, RATE, 1).unwrap();
     let mut b = Reader::claim(&view, 1_000, RATE, 1).unwrap();
     assert_ne!(a.slot(), b.slot());
-    produce(&view, 1_000, 4, true, counter());
+    for slot in beat(&view, 1_000).into_iter().flatten() {
+        assert_eq!(produce(&view, slot, 4, true, counter()), 4);
+    }
     let mut ba = [0.0f32; 4];
     let mut bb = [0.0f32; 4];
     process_block(&view, &mut a, 1_001, &mut ba);
@@ -374,22 +460,49 @@ fn two_readers_each_receive_every_sample() {
 }
 
 #[test]
-fn a_reader_that_fell_a_whole_ring_behind_skips_to_live() {
+fn a_slow_reader_never_holds_back_a_fast_one() {
+    // One reader stops reading: its ring fills up to half and stops there,
+    // while the other keeps getting all it asks for.
     let owned = ring(16, 64);
     let view = owned.view();
-    let mut lead = Reader::claim(&view, 1_000, RATE, 1).unwrap();
-    let mut late = Reader::claim(&view, 1_000, RATE, 1).unwrap();
+    let mut fast = Reader::claim(&view, 1_000, RATE, 1).unwrap();
+    let mut stuck = Reader::claim(&view, 1_000, RATE, 1).unwrap();
     let mut src = counter();
     for t in 0..10 {
-        produce(&view, 1_000 + t, 8, true, &mut src);
+        let now = 1_000 + t;
+        let slots = beat(&view, now);
+        produce(&view, slots[stuck.slot()].unwrap(), 8, true, || 0.5);
+        produce(&view, slots[fast.slot()].unwrap(), 8, true, &mut src);
         let mut buf = [0.0f32; 8];
-        process_block(&view, &mut lead, 1_000 + t, &mut buf);
+        assert_eq!(
+            process_block(&view, &mut fast, now, &mut buf),
+            Block::Mixed { injected: 8 }
+        );
+        let want: Vec<f32> = (1..=8).map(|k| (t * 8 + k) as f32 / 100.0).collect();
+        assert_eq!(buf.to_vec(), want);
     }
-    // `late` never read: 80 samples behind a 16-sample ring.
-    produce(&view, 1_011, 8, true, &mut src);
+    assert_eq!(queued(&view, stuck.slot()), 8);
     let mut buf = [0.0f32; 8];
     assert_eq!(
-        process_block(&view, &mut late, 1_011, &mut buf),
+        process_block(&view, &mut stuck, 1_010, &mut buf),
+        Block::Mixed { injected: 8 }
+    );
+    assert_eq!(buf, [0.5; 8]);
+}
+
+#[test]
+fn a_read_position_more_than_a_ring_behind_skips_to_live() {
+    // Only a hostile section (or a producer of another layout) can put a
+    // reader that far behind: its samples are overwritten, never replayed.
+    let owned = ring(16, 64);
+    let view = owned.view();
+    let mut reader = Reader::claim(&view, 1_000, RATE, 1).unwrap();
+    feed(&view, 1_000, 8, true, counter());
+    let start = snapshot(&view, 1_000).readers[reader.slot()].read_pos;
+    field(&view, "write_pos", Some(reader.slot())).store(start + 17);
+    let mut buf = [0.0f32; 8];
+    assert_eq!(
+        process_block(&view, &mut reader, 1_001, &mut buf),
         Block::Mixed { injected: 0 }
     );
     assert_eq!(buf, [0.0; 8], "stale samples replayed");
@@ -401,17 +514,24 @@ fn a_reader_exactly_one_ring_behind_still_gets_every_sample() {
     // there, so nothing is skipped.
     let owned = ring(16, 64);
     let view = owned.view();
-    let mut lead = Reader::claim(&view, 1_000, RATE, 1).unwrap();
-    let mut late = Reader::claim(&view, 1_000, RATE, 1).unwrap();
+    let mut reader = Reader::claim(&view, 1_000, RATE, 1).unwrap();
+    let slot = live(&view, 1_000, &reader);
+    let start = snapshot(&view, 1_000).readers[reader.slot()].read_pos;
     let mut src = counter();
-    for t in 0..2 {
-        produce(&view, 1_000 + t, 8, true, &mut src);
-        let mut buf = [0.0f32; 8];
-        process_block(&view, &mut lead, 1_000 + t, &mut buf);
+    produce(&view, slot, 8, true, &mut src);
+    // Written up to 16 ahead, as a producer with a longer ring would.
+    let ring = view.ring(reader.slot());
+    for k in 8..16 {
+        let cell = &ring[((start + k) % 16) as usize];
+        cell.store(
+            ((k + 1) as f32 / 100.0).to_bits(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
     }
+    field(&view, "write_pos", Some(reader.slot())).store(start + 16);
     let mut buf = [0.0f32; 16];
     assert_eq!(
-        process_block(&view, &mut late, 1_002, &mut buf),
+        process_block(&view, &mut reader, 1_002, &mut buf),
         Block::Mixed { injected: 16 }
     );
     let want: Vec<f32> = (1..=16).map(|k| k as f32 / 100.0).collect();
@@ -428,13 +548,13 @@ fn a_read_position_from_the_future_skips_to_live() {
     let mut reader = Reader::claim(&view, 1_000, RATE, 1).unwrap();
     field(&view, "read_pos", Some(reader.slot())).store(1_000_000);
     let mut src = counter();
-    produce(&view, 1_000, 4, true, &mut src);
+    feed(&view, 1_000, 4, true, &mut src);
     let mut buf = [0.0f32; 4];
     assert_eq!(
         process_block(&view, &mut reader, 1_001, &mut buf),
         Block::Mixed { injected: 0 }
     );
-    produce(&view, 1_002, 4, true, &mut src);
+    feed(&view, 1_002, 4, true, &mut src);
     let mut buf = [0.0f32; 4];
     assert_eq!(
         process_block(&view, &mut reader, 1_003, &mut buf),
@@ -455,18 +575,96 @@ fn a_tap_owner_outside_the_slots_is_reported_as_none() {
 }
 
 #[test]
-fn a_new_reader_does_not_replay_old_samples() {
+fn a_new_reader_never_hears_what_was_made_for_the_former_one() {
+    // The first stream leaves with 4 samples still queued in its slot; the
+    // next one takes the same slot at another rate: it starts at the live
+    // position, and the producer idle there (no underrun counted).
     let owned = ring(64, 64);
     let view = owned.view();
     let mut first = Reader::claim(&view, 1_000, RATE, 1).unwrap();
-    produce(&view, 1_000, 6, true, counter());
-    let mut buf = [0.0f32; 6];
-    process_block(&view, &mut first, 1_001, &mut buf);
-    let mut second = Reader::claim(&view, 1_002, RATE, 1).unwrap();
+    feed(&view, 1_000, 6, true, counter());
     let mut buf = [0.0f32; 2];
+    process_block(&view, &mut first, 1_001, &mut buf);
+    first.release(&view);
+    let mut second = Reader::claim(&view, 1_002, 16_000, 1).unwrap();
+    assert_eq!(second.slot(), first.slot());
+    let mut buf = [0.0f32; 6];
     assert_eq!(
         process_block(&view, &mut second, 1_002, &mut buf),
         Block::Mixed { injected: 0 }
+    );
+    assert_eq!(buf, [0.0; 6]);
+    let stats = snapshot(&view, 1_002).readers[second.slot()];
+    assert!(!stats.playing);
+    assert_eq!(stats.underrun_frames, 0);
+}
+
+#[test]
+fn a_slot_taken_over_gets_nothing_made_for_its_former_reader() {
+    let owned = ring(64, 64);
+    let view = owned.view();
+    let first = Reader::claim(&view, 1_000, RATE, 1).unwrap();
+    let former = live(&view, 1_000, &first);
+    first.release(&view);
+    let second = Reader::claim(&view, 1_000, 16_000, 1).unwrap();
+    assert_eq!(second.slot(), former.index);
+    // Before the producer starts writing.
+    assert_eq!(produce(&view, former, 8, true, || 0.9), 0);
+    // While it writes: the samples are never published.
+    let taken = RefCell::new(None);
+    let mut calls = 0;
+    let third_rate = 44_100;
+    let current = live(&view, 1_000, &second);
+    let written = produce(&view, current, 8, true, || {
+        calls += 1;
+        if calls == 1 {
+            second.release(&view);
+            *taken.borrow_mut() = Reader::claim(&view, 1_000, third_rate, 1);
+        }
+        0.9
+    });
+    assert_eq!((written, calls), (0, 8));
+    let mut third = taken.into_inner().unwrap();
+    assert_eq!(third.slot(), former.index);
+    let mut buf = [0.0f32; 8];
+    assert_eq!(
+        process_block(&view, &mut third, 1_001, &mut buf),
+        Block::Mixed { injected: 0 }
+    );
+    assert_eq!(buf, [0.0; 8]);
+    let stats = snapshot(&view, 1_001).readers[third.slot()];
+    assert_eq!(
+        (stats.write_pos - stats.read_pos, stats.playing),
+        (0, false)
+    );
+}
+
+#[test]
+fn a_producer_holding_a_former_lease_leaves_the_new_reader_alone() {
+    let owned = ring(64, 64);
+    let view = owned.view();
+    let first = Reader::claim(&view, 1_000, RATE, 1).unwrap();
+    let former = live(&view, 1_000, &first);
+    first.release(&view);
+    let second = Reader::claim(&view, 1_000, 16_000, 1).unwrap();
+    let current = live(&view, 1_000, &second);
+    assert_eq!(current.index, former.index);
+    assert_eq!(produce(&view, current, 8, true, || 0.5), 8);
+    // The former reader's producer, late: it neither stops the new
+    // reader's sound nor writes into its ring.
+    assert_eq!(produce(&view, former, 8, false, || 0.9), 0);
+    assert_eq!(produce(&view, former, 16, true, || 0.9), 0);
+    let stats = snapshot(&view, 1_000).readers[second.slot()];
+    assert_eq!((stats.write_pos - stats.read_pos, stats.playing), (8, true));
+    let ring = view.ring(second.slot());
+    let at = (stats.write_pos % 64) as usize;
+    let past = ring[at..at + 8]
+        .iter()
+        .map(|cell| f32::from_bits(cell.load(std::sync::atomic::Ordering::Relaxed)));
+    assert!(
+        past.clone().all(|s| s == 0.0),
+        "{:?}",
+        past.collect::<Vec<_>>()
     );
 }
 
@@ -518,7 +716,7 @@ fn a_reader_without_a_slot_passes_the_microphone() {
     }
     let thief = Reader::claim(&view, later, RATE, 1).unwrap();
     assert_eq!(thief.slot(), lost.slot());
-    produce(&view, later, 4, true, || 0.9);
+    feed(&view, later, 4, true, || 0.9);
     let mut buf = [0.2f32; 2];
     assert_eq!(
         process_block(&view, &mut lost, later, &mut buf),
@@ -549,7 +747,7 @@ fn the_tap_records_the_clean_microphone_of_a_single_owner() {
     let mut a = Reader::claim(&view, 1_000, RATE, 2).unwrap();
     let mut b = Reader::claim(&view, 1_000, RATE, 2).unwrap();
     set_voice_muted(&view, true);
-    produce(&view, 1_000, 4, true, || 0.9);
+    feed(&view, 1_000, 4, true, || 0.9);
     let mut buf = [0.2f32, 0.4, -0.2, -0.4];
     process_block(&view, &mut a, 1_001, &mut buf);
     let mut other = [0.7f32; 4];
@@ -602,14 +800,17 @@ fn snapshot_reports_every_counter_and_the_peaks() {
     let owned = ring(64, 64);
     let view = owned.view();
     let mut reader = Reader::claim(&view, 1_000, RATE, 2).unwrap();
-    produce(&view, 1_000, 1, true, || 0.25);
+    feed(&view, 1_000, 1, true, || 0.25);
     let mut buf = [0.5f32, -0.5, 0.1, 0.1];
     process_block(&view, &mut reader, 1_005, &mut buf);
     let snap = snapshot(&view, 1_005);
-    assert!(snap.producer_playing && !snap.voice_muted);
-    assert_eq!((snap.ring_rate, snap.write_pos, snap.gain), (RATE, 1, 1.0));
+    assert!(!snap.voice_muted);
+    assert_eq!(snap.gain, 1.0);
     let s = snap.readers[reader.slot()];
-    assert!(s.live);
+    assert!(s.live && s.playing);
+    // The reader started a ring ahead of the fresh slot, read the one
+    // sample written and asked for one more.
+    assert_eq!((s.write_pos, s.read_pos), (64 + 1, 64 + 1));
     assert_eq!(
         (s.rate, s.channels, s.process_calls, s.frames),
         (RATE, 2, 1, 2)
@@ -653,7 +854,7 @@ fn reset_forgets_an_earlier_run() {
     let mut reader = Reader::claim(&view, 1_000, RATE, 1).unwrap();
     set_voice_muted(&view, true);
     set_gain(&view, 2.0);
-    produce(&view, 1_000, 4, true, counter());
+    feed(&view, 1_000, 4, true, counter());
     let mut buf = [0.0f32; 2];
     process_block(&view, &mut reader, 1_000, &mut buf);
     view.reset();
@@ -668,26 +869,34 @@ fn reset_forgets_an_earlier_run() {
         assert_eq!(field.load(), want, "{name} after reset");
     }
     let snap = snapshot(&view, 1_000);
-    assert_eq!((snap.write_pos, snap.ring_rate, snap.gain), (0, 0, 1.0));
-    assert!(!snap.voice_muted && !snap.producer_playing && snap.tap_owner.is_none());
-    assert!(snap.readers.iter().all(|r| !r.live && r.frames == 0));
+    assert_eq!(snap.gain, 1.0);
+    assert!(!snap.voice_muted && snap.tap_owner.is_none());
+    assert!(snap
+        .readers
+        .iter()
+        .all(|r| !r.live && !r.playing && r.frames == 0 && r.write_pos == 0));
 }
 
 /// The APO DLL changes rarely and the overlay often: both read this layout,
 /// so any move of a field must come with a `LAYOUT_VERSION` bump.
 #[test]
-fn layout_v1_is_pinned() {
-    assert_eq!(LAYOUT_VERSION, 1);
+fn layout_v2_is_pinned() {
+    assert_eq!(LAYOUT_VERSION, 2);
     let real = OwnedRing::new();
-    assert_eq!(real.view().ring().len(), lc_mic_ring::RING_SAMPLES);
+    assert_eq!(real.view().rings().len(), lc_mic_ring::RINGS_SAMPLES);
+    for slot in 0..MAX_READERS {
+        assert_eq!(real.view().ring(slot).len(), lc_mic_ring::RING_SAMPLES);
+    }
+    assert!(real.view().ring(MAX_READERS).is_empty());
     assert_eq!(real.view().tap().len(), lc_mic_ring::TAP_SAMPLES);
     assert_eq!(lc_mic_ring::HEADER_BYTES, 1024);
     assert_eq!(lc_mic_ring::RING_SAMPLES, 1 << 17);
+    assert_eq!(lc_mic_ring::RINGS_SAMPLES, 8 << 17);
     assert_eq!(lc_mic_ring::TAP_SAMPLES, 1 << 18);
-    assert_eq!(lc_mic_ring::SECTION_BYTES, 1024 + (3 << 17) * 4);
+    assert_eq!(lc_mic_ring::SECTION_BYTES, 1024 + (10 << 17) * 4);
     assert_eq!(lc_mic_ring::RING_OFFSET, 1024);
-    assert_eq!(lc_mic_ring::TAP_OFFSET, 1024 + (1 << 19));
-    assert_eq!(MAX_READERS, 4);
+    assert_eq!(lc_mic_ring::TAP_OFFSET, 1024 + (8 << 19));
+    assert_eq!(MAX_READERS, 8);
     let slot = |base: usize| {
         [
             ("lease", 0),
@@ -701,31 +910,29 @@ fn layout_v1_is_pinned() {
             ("played_frames", 48),
             ("underrun_frames", 56),
             ("stale_frames", 64),
-            ("mismatch_frames", 72),
+            ("write_pos", 72),
             ("peak_out_bits", 80),
+            ("playing", 84),
         ]
         .map(move |(name, offset)| (name, base + offset))
     };
     let mut want = vec![
         ("magic", 0),
         ("version", 4),
-        ("producer_state", 8),
-        ("voice_muted", 12),
-        ("gain_bits", 16),
-        ("ring_rate", 20),
-        ("tap_owner", 24),
-        ("tap_rate", 28),
-        ("next_lease", 32),
-        ("producer_heartbeat_ms", 40),
-        ("write_pos", 48),
-        ("tap_write_pos", 56),
+        ("voice_muted", 8),
+        ("gain_bits", 12),
+        ("tap_owner", 16),
+        ("tap_rate", 20),
+        ("next_lease", 24),
+        ("producer_heartbeat_ms", 32),
+        ("tap_write_pos", 40),
     ];
     for i in 0..MAX_READERS {
-        want.extend(slot(64 + 88 * i));
+        want.extend(slot(48 + 88 * i));
     }
     assert_eq!(lc_mic_ring::header_layout(), want);
-    assert_eq!(lc_mic_ring::header_size(), 64 + 88 * 4);
-    assert_eq!(SECTION_NAME, r"Global\LiveChat.MicRing.v1");
+    assert_eq!(lc_mic_ring::header_size(), 48 + 88 * 8);
+    assert_eq!(SECTION_NAME, r"Global\LiveChat.MicRing.v2");
 }
 
 #[test]

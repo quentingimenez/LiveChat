@@ -168,8 +168,8 @@ impl Script<'_> {
 /// non-finite sample, and the producer and the tap stay within their rings.
 pub fn mic_ring(data: &[u8]) {
     use lc_mic_ring::{
-        process_block, produce, read_tap, set_gain, set_voice_muted, snapshot, OwnedRing, Reader,
-        MAX_SAMPLE,
+        beat, process_block, produce, read_tap, set_gain, set_voice_muted, snapshot, OwnedRing,
+        Reader, MAX_SAMPLE,
     };
     use std::sync::atomic::Ordering;
 
@@ -190,7 +190,7 @@ pub fn mic_ring(data: &[u8]) {
                 fields[index].store(script.u64());
             }
             1 => {
-                let cells: Vec<_> = view.ring().iter().chain(view.tap()).collect();
+                let cells: Vec<_> = view.rings().iter().chain(view.tap()).collect();
                 let index = usize::from(script.byte());
                 let bits = script.u32();
                 if let Some(cell) = cells.get(index % cells.len().max(1)) {
@@ -218,9 +218,11 @@ pub fn mic_ring(data: &[u8]) {
                 let target = u64::from(script.byte());
                 let playing = script.byte() & 1 == 1;
                 let bits = script.u32();
-                let produced = produce(&view, now, target, playing, || f32::from_bits(bits));
-                assert!(produced.written <= (ring_len / 2) as u64);
-                assert!(playing || produced.written == 0);
+                for slot in beat(&view, now).into_iter().flatten() {
+                    let written = produce(&view, slot, target, playing, || f32::from_bits(bits));
+                    assert!(written <= (ring_len / 2) as u64);
+                    assert!(playing || written == 0);
+                }
             }
             5 => {
                 let mut out = Vec::new();

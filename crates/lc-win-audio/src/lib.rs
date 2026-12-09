@@ -19,10 +19,10 @@
 //! - Windows only, for the replay recorder: the audio sessions of the
 //!   outputs and the processes behind them ([`render_sessions`],
 //!   [`processes`], [`process_path`]), the default microphone
-//!   ([`default_capture_endpoint`]) and the one the soundboard's component
-//!   is on ([`soundboard_endpoint`]), and the captures stamped by the
-//!   performance counter: [`ProcessLoopback`], of one process tree, and
-//!   [`MicCapture`], of one microphone.
+//!   ([`default_capture_endpoint`]), the capture sessions of a microphone
+//!   ([`capture_sessions`]), and the captures stamped by the performance
+//!   counter: [`ProcessLoopback`], of one process tree, and [`MicCapture`],
+//!   of one microphone.
 
 pub mod args;
 #[cfg(windows)]
@@ -31,8 +31,6 @@ pub mod keys;
 
 #[cfg(windows)]
 mod com;
-#[cfg(windows)]
-mod component;
 #[cfg(windows)]
 mod devices;
 #[cfg(windows)]
@@ -46,8 +44,6 @@ mod sessions;
 #[cfg(windows)]
 mod token;
 
-#[cfg(windows)]
-pub use component::soundboard_endpoint;
 #[cfg(windows)]
 pub use devices::{capture_devices, default_capture_endpoint, CaptureDevice};
 #[cfg(windows)]

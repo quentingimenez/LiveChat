@@ -392,7 +392,7 @@ mod platform {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
-    use lc_mic_ring::{produce, set_gain, set_voice_muted};
+    use lc_mic_ring::{beat, produce, set_gain, set_voice_muted, LiveSlot};
     use lc_win_audio::{
         capture_devices, current_user_sid, now_ms, run_elevated, Elevated, LinkError, MicLink,
     };
@@ -538,24 +538,11 @@ mod platform {
         play_test_sound_on(MicLink::open, others_use_the_microphone)
     }
 
-    /// Another process than this overlay has the component's microphone
-    /// open and started. The overlay's own streams (the replay recorder,
-    /// the meter) keep the component running but hear no chime. When the
-    /// sessions cannot be listed, the chime is tried anyway.
+    /// Whether another process than this overlay uses the component's
+    /// microphones: no record names them since each has its own ring, so
+    /// the chime is tried.
     fn others_use_the_microphone() -> bool {
-        let Some(endpoint) = lc_win_audio::soundboard_endpoint() else {
-            return true;
-        };
-        let own = std::process::id();
-        match lc_win_audio::capture_sessions(&endpoint) {
-            Ok(sessions) => sessions
-                .iter()
-                .any(|session| session.active && session.pid != own),
-            Err(error) => {
-                tracing::debug!(%error, "sessions du micro illisibles");
-                true
-            }
-        }
+        true
     }
 
     /// [`play_test_sound`] in the section `open` gives, `others` saying
@@ -587,17 +574,16 @@ mod platform {
         let view = link.view();
         set_gain(&view, 1.0);
         set_voice_muted(&view, false);
-        let first = produce(&view, now_ms(), 0, false, || 0.0);
-        // A rate means a live reader.
-        let Some(rate) = first.rate else {
+        let live: Vec<LiveSlot> = beat(&view, now_ms()).into_iter().flatten().collect();
+        if live.is_empty() {
             return MicTestResponse::refused("mic_idle");
-        };
-        let readers = first.readers;
+        }
+        let readers = u32::try_from(live.len()).unwrap_or(u32::MAX);
         let spawned = std::thread::Builder::new()
             .name("mic-test-sound".into())
             .spawn(move || {
                 let _testing = testing;
-                play(&link, rate);
+                play(&link, &live);
             });
         if let Err(error) = spawned {
             tracing::warn!(%error, "fil du son de test impossible");
@@ -614,19 +600,29 @@ mod platform {
     // while its last beat is fresh: no need to keep beating after the chime.
     const _: () = assert!(LEAD_MS < lc_mic_ring::PRODUCER_TIMEOUT_MS);
 
-    /// Feeds the chime, then marks the producer idle and stops beating; the
-    /// APO plays what is queued, then passes the microphone again.
-    fn play(link: &MicLink, rate: u32) {
+    /// Feeds the chime to every reader live when it started, each at its
+    /// own rate, then marks them idle and stops beating; the APO plays what
+    /// is queued, then passes the microphone again.
+    fn play(link: &MicLink, readers: &[LiveSlot]) {
         let view = link.view();
-        let mut tone = TestTone::new(rate);
-        let lead = u64::from(rate) * LEAD_MS / 1000;
+        let mut tones: Vec<(LiveSlot, TestTone)> = readers
+            .iter()
+            .map(|&slot| (slot, TestTone::new(slot.rate)))
+            .collect();
         loop {
-            let playing = !tone.done();
-            let produced = produce(&view, now_ms(), lead, playing, || tone.next_sample());
-            // No live reader left (the application closed the microphone),
-            // or a reader at a lower rate took over the ring: stop rather
-            // than play the chime later or at the wrong pitch.
-            if produced.rate != Some(rate) || !playing {
+            let live = beat(&view, now_ms());
+            // A reader gone (the application closed the microphone) or
+            // replaced by another: its chime stops there rather than play
+            // later or at the wrong pitch.
+            tones.retain(|(slot, _)| live.contains(&Some(*slot)));
+            let mut playing = false;
+            for (slot, tone) in &mut tones {
+                let lead = u64::from(slot.rate) * LEAD_MS / 1000;
+                let more = !tone.done();
+                produce(&view, *slot, lead, more, || tone.next_sample());
+                playing |= more;
+            }
+            if !playing {
                 break;
             }
             std::thread::sleep(BEAT);
@@ -766,14 +762,27 @@ mod platform {
             reader: &mut Reader,
             duration: Duration,
         ) -> Vec<f32> {
+            apo_reads_all(apo, &mut [(reader, 48_000)], duration).remove(0)
+        }
+
+        /// [`apo_reads`] for several streams at once, each at its rate.
+        fn apo_reads_all(
+            apo: &lc_mic_ring::View<'_>,
+            readers: &mut [(&mut Reader, u32)],
+            duration: Duration,
+        ) -> Vec<Vec<f32>> {
             let start = Instant::now();
-            let mut heard = Vec::new();
+            let mut heard = vec![Vec::new(); readers.len()];
             while start.elapsed() < duration {
-                let due = usize::try_from(start.elapsed().as_millis() * 48).unwrap();
-                while heard.len() < due {
-                    let mut block = vec![0.0f32; (due - heard.len()).min(480)];
-                    let _block = process_block(apo, reader, now_ms(), &mut block);
-                    heard.extend_from_slice(&block);
+                let ms = start.elapsed().as_millis();
+                for ((reader, rate), heard) in readers.iter_mut().zip(&mut heard) {
+                    let due = usize::try_from(ms * u128::from(*rate) / 1000).unwrap();
+                    let most = *rate as usize / 100;
+                    while heard.len() < due {
+                        let mut block = vec![0.0f32; (due - heard.len()).min(most)];
+                        let _block = process_block(apo, reader, now_ms(), &mut block);
+                        heard.extend_from_slice(&block);
+                    }
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -889,6 +898,39 @@ mod platform {
                 assert!(Instant::now() < deadline, "still busy: {again:?}");
             }
             assert!(!test_sound_active(), "the ring is the soundboard's again");
+        }
+
+        /// Two applications read two microphones at once, at 48 and 16 kHz:
+        /// each hears the whole chime at its own rate.
+        #[test]
+        fn every_microphone_hears_the_whole_chime_at_its_rate() {
+            let _flags = FLAGS.lock().unwrap_or_else(PoisonError::into_inner);
+            let section = LocalSection::create(SECTION_BYTES).unwrap();
+            let apo = section.view().unwrap();
+            apo.reset();
+            let open = || MicLink::open_named(section.name());
+            let mut fast = Reader::claim(&apo, now_ms(), 48_000, 1).unwrap();
+            let mut slow = Reader::claim(&apo, now_ms(), 16_000, 1).unwrap();
+            let response = play_test_sound_on(open, || true);
+            assert_eq!((response.ok, response.readers), (true, 2), "{response:?}");
+            let heard = apo_reads_all(
+                &apo,
+                &mut [(&mut fast, 48_000), (&mut slow, 16_000)],
+                Duration::from_millis(1_500),
+            );
+            for (heard, rate) in heard.iter().zip([48_000, 16_000]) {
+                let peak = heard.iter().fold(0.0f32, |peak, s| peak.max(s.abs()));
+                assert!(
+                    peak > 0.25 && peak <= TONE_AMPLITUDE + 1e-3,
+                    "{rate} Hz: peak {peak}"
+                );
+                let loud = heard.iter().filter(|s| s.abs() > 0.01).count();
+                let chime = usize::try_from(TestTone::new(rate).samples()).unwrap();
+                assert!(
+                    loud >= chime * 7 / 10 && loud <= chime,
+                    "{rate} Hz: {loud} loud samples for a chime of {chime}"
+                );
+            }
         }
     }
 }

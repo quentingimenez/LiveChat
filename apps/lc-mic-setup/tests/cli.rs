@@ -151,6 +151,18 @@ fn install_refuses_more_microphones_than_a_pc_can_list() {
 }
 
 #[test]
+fn every_microphone_taken_has_a_reader_slot_in_two_modes() {
+    // An application in communications mode beside another in default
+    // mode: two APO instances on the same microphone, a reader slot each.
+    assert_eq!(MAX_ENDPOINTS, 4, "the settings offer four microphones");
+    let slots = std::hint::black_box(lc_mic_ring::MAX_READERS);
+    assert!(
+        MAX_ENDPOINTS * 2 <= slots,
+        "{MAX_ENDPOINTS} microphones, {slots} slots"
+    );
+}
+
+#[test]
 fn the_other_commands_take_no_argument() {
     for (verb, command) in [
         ("uninstall", Command::Uninstall),

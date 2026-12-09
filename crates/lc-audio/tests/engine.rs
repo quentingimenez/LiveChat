@@ -386,14 +386,14 @@ fn a_shutdown_leaves_the_microphone_as_without_the_overlay() {
     core.mixer().play("a", clip_of(48_000, |_| 0.1), 1.0);
     run_with_apo(&mut core, &ring, &mut reader, 1, 50, 0.0);
     let before = snapshot(&ring.view(), 50);
-    assert!(before.voice_muted && before.producer_playing);
+    assert!(before.voice_muted && before.readers[reader.slot()].playing);
     assert_eq!(
         core.shutdown(Some(ring.view()), 51),
         Some(PttAction::Release)
     );
     let after = snapshot(&ring.view(), 51);
     assert!(!after.voice_muted);
-    assert!(!after.producer_playing);
+    assert!(!after.readers[reader.slot()].playing);
     assert_eq!(core.shutdown(Some(ring.view()), 52), None);
 }
 
@@ -427,7 +427,7 @@ fn the_engine_is_busy_until_the_sound_the_key_and_the_microphone_are_done() {
     // within it): idle once the key is released, not before.
     let idle_at = idle_at.unwrap();
     assert!((146..=166).contains(&idle_at), "idle at {idle_at} ms");
-    assert!(!snapshot(&ring.view(), idle_at).producer_playing);
+    assert!(!snapshot(&ring.view(), idle_at).readers[reader.slot()].playing);
 }
 
 #[test]
@@ -453,7 +453,7 @@ fn the_engine_stays_busy_until_the_microphone_hears_the_sound_ended() {
     // until the heartbeat goes stale.
     let idle_at = idle_at.unwrap();
     assert!(
-        !snapshot(&ring.view(), idle_at).producer_playing,
+        !snapshot(&ring.view(), idle_at).readers[reader.slot()].playing,
         "idle at {idle_at} ms with the producer still playing"
     );
     assert!(idle_at <= 120, "idle at {idle_at} ms");
@@ -656,7 +656,7 @@ fn the_voice_comes_back_and_the_producer_stops_as_the_sound_leaves() {
         }
         let state = snapshot(&view, now);
         muted.push((now, state.voice_muted));
-        playing.push((now, state.producer_playing));
+        playing.push((now, state.readers[reader.slot()].playing));
     }
     // The ring is fed MIC_LINGER_MS (40 ms) past the last tick that mixed.
     let end = last_active.unwrap() + 40;
@@ -1300,7 +1300,7 @@ fn run_preview_every(
         run.levels.push(cell.load());
         let state = snapshot(&view, now);
         run.muted |= state.voice_muted;
-        run.producing |= state.producer_playing;
+        run.producing |= state.readers.iter().any(|reader| reader.playing);
         if core.is_audible() {
             run.audible += 1;
         }

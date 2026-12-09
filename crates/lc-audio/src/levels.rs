@@ -1,6 +1,6 @@
 //! Levels of short blocks, for the live meter: the RMS of a block in dBFS
-//! (of the microphone's mono mix for the sounds) and a cell that hands the latest one from the mixing thread to a reader
-//! without a lock.
+//! (of the microphone's mono mix for the sounds) and a cell that hands the
+//! latest one from the mixing thread to a reader without a lock.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 

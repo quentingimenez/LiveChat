@@ -24,9 +24,12 @@
 
 mod common;
 
+use std::sync::Arc;
+
 use common::{clip_of, middle, power, rms, stereo_clip_of};
 use lc_audio::drift::MAX_CORRECTION;
-use lc_audio::engine::{Core, MonitorSink, Settings, Tick};
+use lc_audio::engine::{Core, MonitorSink, Settings, Tick, RENDER_FRAMES};
+use lc_audio::levels::LevelCell;
 use lc_audio::ptt::PttAction;
 use lc_audio::tap::{mix_tap, BLOCK_FRAMES};
 use lc_mic_ring::{process_block, snapshot, OwnedRing, Reader, View};
@@ -1571,4 +1574,154 @@ fn a_real_sound_starting_and_ending_leaves_no_hole_in_the_preview() {
             "start {start} every {period} ms: busy at the end"
         );
     }
+}
+
+/// A sound of 0.4 asked for at `start` ms, over a preview of 0.5 playing at
+/// 0.5 since the start when `preview`, with 48 kHz headphones that play by
+/// `period_ms` periods: their left channel, and the frames they had played
+/// when the sound was asked for.
+fn sound_onset_run(preview: bool, start: u64, period_ms: u64) -> (Vec<f32>, f64) {
+    let mut core = Core::new(
+        Settings {
+            preview_gain: 0.5,
+            ..Settings::default()
+        },
+        QPC,
+    );
+    if preview {
+        core.preview().play("p", clip_of(48_000, |_| 0.5), 1.0);
+    }
+    let ring = ring();
+    let view = ring.view();
+    let mut reader = Reader::claim(&view, 1, 48_000, 1).unwrap();
+    let mut device = Device::new(48_000, 2, 0.0);
+    let mut played_at_start = 0.0;
+    for now in (1..800).step_by(5) {
+        if (now - 1) % 10 == 5 {
+            let mut buf = vec![0.0; 480];
+            process_block(&view, &mut reader, now, &mut buf);
+        }
+        if (now - 1) % period_ms == 0 {
+            device.advance(now);
+        }
+        if now == start {
+            core.mixer().play("a", clip_of(9_600, |_| 0.4), 1.0);
+            played_at_start = (device.written.len() / device.channels) as f64 - device.queued;
+        }
+        core.tick(tick(now, Some(view), Some(&mut device)));
+    }
+    (device.left(), played_at_start)
+}
+
+#[test]
+fn a_sound_starting_during_a_preview_is_heard_as_late_as_without_one() {
+    // The microphone takes the pace over from the headphones: their buffer
+    // is brought to its level, a preview playing or not. With one, its next
+    // frames fill the lead, at the preview gain, so the sound lands as late
+    // after its start as it would alone, or later by what the headphones
+    // left queued (less than a step: the preview's frames are never
+    // dropped). Headphones taking 20 ms at a time need most of that lead.
+    for (start, period) in [(101u64, 20u64), (106, 20), (101, 5)] {
+        let (alone, played_alone) = sound_onset_run(false, start, period);
+        let (over, played_over) = sound_onset_run(true, start, period);
+        let heard_alone = alone.iter().position(|&x| x > 0.3).unwrap();
+        let onset = over.iter().position(|&x| x > 0.45).unwrap();
+        let lag_alone = heard_alone as f64 - played_alone;
+        let lag_over = onset as f64 - played_over;
+        assert!(
+            lag_over > lag_alone - 10.0 && lag_over < lag_alone + RENDER_FRAMES as f64 + 10.0,
+            "start {start} every {period} ms: heard {lag_over} frames after its start over \
+             a preview, {lag_alone} alone"
+        );
+        // Before the sound, the preview alone, at its gain (0.25), up to the
+        // few frames the resampler blends into the sound's edge.
+        let (first, _) = span(&over, 0.01);
+        let off: Vec<(usize, f32)> = over[first..onset - 8]
+            .iter()
+            .enumerate()
+            .filter(|&(_, &x)| (x - 0.25).abs() >= 0.02)
+            .map(|(i, &x)| (first + i, x))
+            .collect();
+        assert!(
+            off.is_empty(),
+            "start {start} every {period} ms: the preview off its gain before the sound \
+             (first {first}, onset {onset}): {:?}",
+            &off[..off.len().min(40)]
+        );
+    }
+}
+
+#[test]
+fn the_headphones_stay_wanted_while_a_preview_plays_or_its_end_waits() {
+    // The overlay keeps the headphones open for a preview even when the
+    // sounds are not monitored.
+    let mut core = Core::new(
+        Settings {
+            monitor: false,
+            ..Settings::default()
+        },
+        QPC,
+    );
+    assert!(!core.preview_pending(), "nothing plays");
+    core.preview().play("p", clip_of(4_800, tone), 1.0);
+    assert!(core.preview_ref().is_active(), "the preview is not playing");
+    assert!(core.preview_pending(), "a preview before any headphones");
+    // After each tick: the preview playing, and the headphones wanted.
+    let mut states = Vec::new();
+    let run = run_preview(&mut core, true, 0.0, 400, |_, core| {
+        states.push((core.preview_ref().is_active(), core.preview_pending()));
+    });
+    assert!(
+        states.iter().all(|&(playing, wanted)| !playing || wanted),
+        "a preview playing without the headphones: {states:?}"
+    );
+    assert!(
+        states.contains(&(false, true)),
+        "the preview's end did not wait for the headphones: {states:?}"
+    );
+    assert_eq!(
+        states.last(),
+        Some(&(false, false)),
+        "the headphones still wanted once the preview left"
+    );
+    assert!(!run.busy_at_end);
+    // A real sound alone, monitored: while it is mixed, the headphones are
+    // its own business (the end of what they got still waits, whatever it
+    // was).
+    let mut core = Core::new(Settings::default(), QPC);
+    core.mixer().play("a", clip_of(9_600, tone), 1.0);
+    let mut states = Vec::new();
+    let run = run_preview(&mut core, true, 0.0, 400, |_, core| {
+        states.push((core.mixer_ref().is_active(), core.preview_pending()));
+    });
+    assert!(
+        run.left.iter().any(|&x| x.abs() > 0.1),
+        "the sound reached the headphones"
+    );
+    assert!(
+        states.iter().all(|&(mixing, wanted)| !(mixing && wanted)),
+        "a real sound being mixed counted as a preview: {states:?}"
+    );
+    assert_eq!(states.last(), Some(&(false, false)));
+}
+
+#[test]
+fn the_level_goes_to_the_cell_it_is_shared_with() {
+    // The overlay hands the engine the cell its level meter reads.
+    let ring = ring();
+    let mut reader = Reader::claim(&ring.view(), 1, 48_000, 1).unwrap();
+    let mut core = Core::new(Settings::default(), QPC);
+    let meter = Arc::new(LevelCell::default());
+    core.share_sound_level(Arc::clone(&meter));
+    core.mixer().play("a", clip_of(9_600, |_| 0.5), 1.0);
+    for now in (1..100).step_by(5) {
+        core.tick(tick(now, Some(ring.view()), None));
+        if (now - 1) % 10 == 5 {
+            let mut buf = vec![0.0; 480];
+            process_block(&ring.view(), &mut reader, now, &mut buf);
+        }
+    }
+    let level = meter.load().expect("no level in the shared cell");
+    // 0.5 at gain 1.0: −6.02 dBFS.
+    assert!((level + 6.02).abs() < 0.5, "level {level} dBFS");
 }

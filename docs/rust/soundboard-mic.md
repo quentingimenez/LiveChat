@@ -208,3 +208,11 @@ réglé dans Windows, l'indicateur de micro de Windows et un ami qui écoute sur
 8. Un vrai son joue pendant un aperçu → l'ami n'entend que le vrai son.
 9. L'enregistreur de replay actif pendant tous ces essais → le replay sauvegardé a ses pistes
    A1 et A2, et aucune ne contient d'aperçu.
+10. Démarrer avec un ancien `config.json` dont la section `soundboard` a `micVolume: 0` →
+    un ancien réglage en % est ignoré : « Suivre ma voix » à 0 dB.
+11. Ouvrir les réglages et rester silencieux une minute, micro ouvert → l'estimation de la
+    voix ne change pas (pas de « Ta voix » sans estimation déjà apprise).
+12. Discord en vocal en push-to-talk, sans appuyer, plusieurs minutes → l'estimation de la
+    voix ne change pas.
+13. Jouer un son stéréo large (côtés très différents) → la barre « Soundboard » suit ce
+    qu'un ami entend sur Discord, pas plus fort.

@@ -255,8 +255,8 @@ pub fn mix_tap(app: &AppHandle<Wry>) -> Option<lc_audio::tap::MixTap>;
 - `soundboard_outputs_get` **n'est pas dans le contrat** : la section de réglages en a besoin pour
   lister les sorties du casque (liste vide hors Windows).
 - Vu-mètre des réglages (hors contrat aussi) : `soundboard_meter_start` → `{ voice: "ok" |
-  "apo_missing" | "apo_disabled" | "mic_failed" | "off_screen" }` ouvre le micro de l'APO (flux de capture vidé
-  toutes les 20 ms) tant que son **bail de 2 s** (`METER_LEASE_MS`) est renouvelé
+  "apo_missing" | "apo_disabled" | "mic_failed" | "off_screen" }` ouvre le micro de l'APO (flux
+  de capture vidé toutes les 20 ms) tant que son **bail de 2 s** (`METER_LEASE_MS`) est renouvelé
   (`apo_disabled` : APO coupée ou à réparer, micro laissé fermé). La page l'appelle quand elle
   s'affiche ; un second appel renouvelle le bail sans rouvrir le micro, mais si l'APO est
   désormais absente ou coupée, il referme le flux ouvert et répond ce statut (le vu-mètre continue
@@ -275,22 +275,26 @@ pub fn mix_tap(app: &AppHandle<Wry>) -> Option<lc_audio::tap::MixTap>;
   du mélange **mono** `(G + D) / 2` que reçoit le micro, trame par trame, au gain du micro : un
   son stéréo large s'y lit comme l'entendent les amis, et un son dont les deux côtés s'annulent
   n'y montre rien. Aucun autre chemin n'ouvre le micro.
-- Aperçu (`soundboard_preview`, hors contrat : le son de test des réglages) : un son du
-  soundboard actif, trouvé comme pour `soundboard_play` (mêmes erreurs, même cache), joué dans un
-  mélangeur à part (un aperçu à la fois : un nouveau remplace le précédent ; `soundboard_stop`
-  l'arrête aussi). Il va **dans le casque seulement**, au volume du casque (à 0 dB quand ce
-  volume est muet : `monitorGainDb` à `null` coupe les sons, pas l'aperçu, qui a son propre gain
-  `preview_gain` dans `lc-audio`), même si « Écouter dans le casque » est coupé (la sortie est ouverte le temps de l'aperçu, la choisie ou celle par
-  défaut). Il ne va **jamais** dans l'anneau du micro, jamais dans la prise de l'enregistreur
-  (`mix_tap`), n'appuie jamais sur le push-to-talk et ne coupe jamais la voix ; il n'apparaît pas
-  dans `Playback`. Son niveau compte dans `soundDb` comme s'il allait au micro (mélange envoyé au
-  micro + aperçu, au gain du micro borné), et il compte comme audible (sa fuite du casque vers le
-  micro n'est pas apprise comme la voix). Un vrai son et un aperçu peuvent jouer ensemble : le vrai
-  va au micro comme d'habitude. Tant qu'un aperçu joue seul, ou survit au vrai son, le casque (ou
-  l'horloge) donne le rythme ; un vrai son qui commence ou finit pendant un aperçu n'y met aucun
-  trou (l'avance du casque se remplit des trames suivantes de l'aperçu, et ses trames en attente
-  sortent avant que le casque ne reprenne le rythme). Le moteur se rendort quand ni son ni aperçu
-  ne joue.
+- Aperçu (`soundboard_preview`, hors contrat : le son de test des réglages) : un son du soundboard
+  actif, trouvé comme pour `soundboard_play` (mêmes erreurs, même cache), joué dans un mélangeur à
+  part (un aperçu à la fois : un nouveau remplace le précédent ; `soundboard_stop` l'arrête aussi).
+  Il va **dans le casque seulement**, au volume du casque (à 0 dB quand ce volume est muet :
+  `monitorGainDb` à `null` coupe les sons, pas l'aperçu, qui a son propre gain `preview_gain` dans
+  `lc-audio`), même si « Écouter dans le casque » est coupé (la sortie est ouverte le temps de
+  l'aperçu, la choisie ou celle par défaut). Il ne va **jamais** dans l'anneau du micro, jamais dans
+  la prise de l'enregistreur (`mix_tap`), n'appuie jamais sur le push-to-talk et ne coupe jamais la
+  voix ; il n'apparaît pas dans `Playback`. Son niveau compte dans `soundDb` comme s'il allait au
+  micro (mélange envoyé au micro + aperçu, au gain du micro borné), et il compte comme audible (sa
+  fuite du casque vers le micro n'est pas apprise comme la voix). Un vrai son et un aperçu peuvent
+  jouer ensemble : le vrai va au micro comme d'habitude. Tant qu'un aperçu joue seul, ou survit au
+  vrai son, le casque (ou l'horloge) donne le rythme ; un vrai son qui commence ou finit pendant un
+  aperçu n'y met aucun trou (l'avance du casque se remplit des trames suivantes de l'aperçu, et ses
+  trames en attente sortent avant que le casque ne reprenne le rythme). Le moteur se rendort quand
+  ni son ni aperçu ne joue.
+- Hypothèse sur `FillController` : au premier tick où un vrai son joue, il donne des trames à
+  l'anneau (le micro en prend toujours dès ce tick dans les tests). Un tick où le micro ne
+  prendrait rien laisserait l'aperçu sans trames ce tick-là : un trou d'un tick (2 à 5 ms) dans
+  le casque, au début du vrai son.
 
 ### Réglages (`settings_get` / `settings_set`, section `soundboard`)
 
@@ -311,12 +315,12 @@ pub fn mix_tap(app: &AppHandle<Wry>) -> Option<lc_audio::tap::MixTap>;
 
 Un patch invalide est refusé en entier ; un champ invalide du fichier de configuration garde sa
 valeur par défaut seul, avec un avertissement. `settings_set` refuse `voiceLufs` : seul
-l'apprentissage l'écrit. Les anciens `micVolume` / `monitorVolume` (en %) sont des clés
-inconnues, ignorées comme les autres : les valeurs par défaut s'appliquent (« Suivre ma voix »
-à 0 dB), et la sauvegarde suivante ne les écrit pas. La touche du push-to-talk est enregistrée
-par sa place (`KeyboardEvent.code`, pressée par scan code) et affichée comme la disposition du clavier
-l'imprime (`navigator.keyboard.getLayoutMap()` : la touche A d'un clavier AZERTY se lit « A »,
-pas « Q ») ; sans cette carte, par son caractère sur un clavier américain.
+l'apprentissage l'écrit. Les anciens `micVolume` / `monitorVolume` (en %) sont des clés inconnues,
+ignorées comme les autres : les valeurs par défaut s'appliquent (« Suivre ma voix » à 0 dB), et la
+sauvegarde suivante ne les écrit pas. La touche du push-to-talk est enregistrée par sa place
+(`KeyboardEvent.code`, pressée par scan code) et affichée comme la disposition du clavier l'imprime
+(`navigator.keyboard.getLayoutMap()` : la touche A d'un clavier AZERTY se lit « A », pas « Q ») ;
+sans cette carte, par son caractère sur un clavier américain.
 
 ## Tests
 

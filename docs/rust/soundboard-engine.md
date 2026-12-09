@@ -255,7 +255,7 @@ pub fn mix_tap(app: &AppHandle<Wry>) -> Option<lc_audio::tap::MixTap>;
 - `soundboard_outputs_get` **n'est pas dans le contrat** : la section de réglages en a besoin pour
   lister les sorties du casque (liste vide hors Windows).
 - Vu-mètre des réglages (hors contrat aussi) : `soundboard_meter_start` → `{ voice: "ok" |
-  "apo_missing" | "apo_disabled" | "mic_failed" }` ouvre le micro de l'APO (flux de capture vidé
+  "apo_missing" | "apo_disabled" | "mic_failed" | "off_screen" }` ouvre le micro de l'APO (flux de capture vidé
   toutes les 20 ms) tant que son **bail de 2 s** (`METER_LEASE_MS`) est renouvelé
   (`apo_disabled` : APO coupée ou à réparer, micro laissé fermé). La page l'appelle quand elle
   s'affiche ; un second appel renouvelle le bail sans rouvrir le micro, mais si l'APO est
@@ -265,8 +265,11 @@ pub fn mix_tap(app: &AppHandle<Wry>) -> Option<lc_audio::tap::MixTap>;
   plantée) referme le micro. Le shell ne se fie pas à la visibilité vue par la page (WebView2
   peut ne pas passer `hidden` quand la fenêtre est réduite) : tableau caché ou réduit, un
   `soundboard_levels_get` arrête le vu-mètre et referme le micro (`running: false`), et
-  `soundboard_meter_start` ne lance ni le helper ni le micro (erreur) ; le tableau revenu, le
-  prochain `soundboard_meter_start` rouvre le micro. `soundboard_meter_stop` le referme aussitôt (l'arrêt de l'app aussi).
+  `soundboard_meter_start` ne lance ni le helper ni le micro et répond `off_screen` (pas une
+  erreur : la page attend le retour du tableau). Le tableau est revérifié après le helper,
+  qui est lent : caché pendant qu'il tourne, rien ne s'ouvre non plus (`off_screen`). Le
+  tableau revenu, le prochain `soundboard_meter_start` rouvre le micro.
+  `soundboard_meter_stop` le referme aussitôt (l'arrêt de l'app aussi).
   `soundboard_levels_get` → `{ running, voiceDb, soundDb, voiceLufs, micGainDb }` (`null` :
   silence, inconnu ou muet), même quand le vu-mètre ne tourne pas. `soundDb` est le niveau RMS
   du mélange **mono** `(G + D) / 2` que reçoit le micro, trame par trame, au gain du micro : un

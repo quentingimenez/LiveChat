@@ -238,8 +238,8 @@ impl SoundboardState {
     /// Starts the meter, or renews its lease ([`meter::Meter::start`]),
     /// while the board is on screen (`shown`). `find` (the helper, slow)
     /// gives the APO's microphone, `open` opens it on the meter's thread.
-    /// Off screen nothing runs nor opens, a running meter ends:
-    /// [`meter::MeterVoice::OffScreen`].
+    /// Off screen, before or after the helper, nothing runs nor opens and a
+    /// running meter ends: [`meter::MeterVoice::OffScreen`].
     pub fn start_meter<S, F>(
         &self,
         shown: impl Fn() -> bool,
@@ -257,6 +257,11 @@ impl SoundboardState {
             return meter::MeterVoice::OffScreen;
         }
         let endpoint = find();
+        // The helper is slow: the board may have left the screen meanwhile.
+        if !shown() {
+            self.meter.stop();
+            return meter::MeterVoice::OffScreen;
+        }
         let off = endpoint.as_ref().err().copied();
         self.meter.start(off, move || open(endpoint))
     }
@@ -1356,6 +1361,32 @@ mod tests {
         assert!(!state.meter.running(), "a start off screen kept it running");
         wait_closed(&closed);
         assert_eq!(opens.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_board_hidden_while_the_helper_runs_opens_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = SoundboardState::with_cache_dir(dir.path().to_path_buf());
+        let (opens, closed) = (
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        // On screen when asked, then minimised while the helper runs.
+        let on_screen = AtomicBool::new(true);
+        let find = || {
+            on_screen.store(false, Ordering::SeqCst);
+            Ok("mic".to_owned())
+        };
+        assert_eq!(
+            state.start_meter(
+                || on_screen.load(Ordering::SeqCst),
+                find,
+                open_mic(&opens, &closed)
+            ),
+            meter::MeterVoice::OffScreen
+        );
+        assert_eq!(opens.load(Ordering::SeqCst), 0, "opened off screen");
+        assert!(!state.meter.running(), "started off screen");
     }
 
     #[test]

@@ -194,8 +194,9 @@ change. Sur un autre système, ou sans assistant, il ne dit rien.
     n'alloue rien (`tests/no_alloc.rs`). Ils lisent leur configuration sur une HKLM redirigée
     vers une clé volatile de HKCU (`tests/common`) : la section est créée avec la SDDL et le
     SID de l'utilisateur du test, comme pour le vrai, l'interrupteur `Disabled` laisse passer
-    le micro bit pour bit, `Initialize` ne lit que les octets reçus (page de garde) et un APO
-    libéré rend son slot ;
+    le micro bit pour bit, `Initialize` ne lit que les octets reçus (page de garde), un APO
+    libéré rend son slot, et deux flux à 48 kHz et 16 kHz mélangent chacun ce qui a été fait
+    pour eux ;
   - ceux de l'assistant (`apps/lc-mic-setup/src/win/`) exécutent le vrai code du registre et
     les commandes de bout en bout, sans élévation, sur une HKLM redirigée vers une clé jetable
     de HKCU (`RegOverridePredefKey`, `win/fake.rs`) : installer sur plusieurs micros en un seul
@@ -213,9 +214,10 @@ change. Sur un autre système, ou sans assistant, il ne dit rien.
     dossier à l'utilisateur courant, vérifie partout que les droits plantés avant l'assistant
     disparaissent ;
   - ceux de `lc-win-audio` ouvrent une section `Local\` (`LocalSection`), vérifient qu'elle
-    vit jusqu'à son dernier handle, comparent la liste des micros (branchés ou non) avec les
-    comptes de Windows, comparent le découpage de la ligne de commande avec celui de Windows,
-    et lancent des programmes par `ShellExecuteExW` (le verbe `open` à la place de `runas`) en
+    vit jusqu'à son dernier handle, que l'overlay y voit chaque anneau où la disposition le
+    met, comparent la liste des micros (branchés ou non) avec les comptes de Windows,
+    comparent le découpage de la ligne de commande avec celui de Windows, et lancent des
+    programmes par `ShellExecuteExW` (le verbe `open` à la place de `runas`) en
     vérifiant qu'aucune fenêtre d'erreur n'apparaît ;
   - ceux de l'overlay jouent le son de test dans une `LocalSection` lue comme audiodg la lit
     (jamais dans le vrai micro), par un lecteur puis par deux à 48 et 16 kHz à la fois, et

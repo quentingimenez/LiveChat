@@ -631,9 +631,23 @@ fn a_16_khz_microphone_gets_the_whole_sound_in_time() {
 
 #[test]
 fn the_voice_comes_back_and_the_producer_stops_as_the_sound_leaves() {
+    // At 22.05 or 11.025 kHz the resampler keeps part of a block between
+    // ticks: the end still waits only for the sound, whatever is left over.
+    for (rate, frames) in [
+        (48_000, 4_800),
+        (16_000, 4_830),
+        (22_050, 4_800),
+        (22_050, 4_950),
+        (11_025, 4_830),
+    ] {
+        the_voice_comes_back_as_the_sound_leaves_at(rate, frames);
+    }
+}
+
+fn the_voice_comes_back_as_the_sound_leaves_at(rate: u32, frames: usize) {
     let ring = ring();
     let view = ring.view();
-    let mut reader = Reader::claim(&view, 1, 48_000, 1).unwrap();
+    let mut reader = Reader::claim(&view, 1, rate, 1).unwrap();
     let mut core = Core::new(
         Settings {
             mute_voice: true,
@@ -641,13 +655,13 @@ fn the_voice_comes_back_and_the_producer_stops_as_the_sound_leaves() {
         },
         QPC,
     );
-    core.mixer().play("a", clip_of(4_800, |_| 0.1), 1.0);
+    core.mixer().play("a", clip_of(frames, |_| 0.1), 1.0);
     let mut last_active = None;
     let mut muted = Vec::new();
     let mut playing = Vec::new();
     for now in (1..400u64).step_by(5) {
         if (now - 1) % 10 == 5 {
-            let mut buf = vec![0.0f32; 480];
+            let mut buf = vec![0.0f32; rate as usize / 100];
             process_block(&view, &mut reader, now, &mut buf);
         }
         core.tick(tick(now, Some(view), None));
@@ -661,16 +675,25 @@ fn the_voice_comes_back_and_the_producer_stops_as_the_sound_leaves() {
     // The ring is fed MIC_LINGER_MS (40 ms) past the last tick that mixed.
     let end = last_active.unwrap() + 40;
     let at = |log: &[(u64, bool)], t: u64| log.iter().find(|(now, _)| *now == t).unwrap().1;
-    assert!(at(&muted, end - 5), "muted until the sound left");
-    assert!(!at(&muted, end), "the voice is back at {end} ms");
-    assert!(at(&playing, end - 5));
-    assert!(!at(&playing, end), "the producer still plays at {end} ms");
+    assert!(
+        at(&muted, end - 5),
+        "{rate} Hz, {frames}: muted until the sound left"
+    );
+    assert!(
+        !at(&muted, end),
+        "{rate} Hz, {frames}: the voice is back at {end} ms"
+    );
+    assert!(at(&playing, end - 5), "{rate} Hz, {frames}");
+    assert!(
+        !at(&playing, end),
+        "{rate} Hz, {frames}: the producer still plays at {end} ms"
+    );
     assert!(
         playing
             .iter()
             .filter(|(now, _)| *now >= end)
             .all(|(_, on)| !on),
-        "the producer played again over silence"
+        "{rate} Hz, {frames}: the producer played again over silence"
     );
 }
 

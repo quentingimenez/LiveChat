@@ -165,6 +165,43 @@ fn producer_never_queues_more_than_half_the_ring() {
 }
 
 #[test]
+fn a_slot_being_claimed_or_at_a_hostile_rate_is_not_listed() {
+    let owned = ring(64, 64);
+    let view = owned.view();
+    let reader = Reader::claim(&view, 1_000, RATE, 1).unwrap();
+    let slot = reader.slot();
+    let lease = field(&view, "lease", Some(slot)).load();
+    assert!(beat(&view, 1_000)[slot].is_some());
+    // Bit 31 of the lease: a reader still filling its slot in.
+    field(&view, "lease", Some(slot)).store(lease | 1 << 31);
+    assert_eq!(beat(&view, 1_000)[slot], None, "listed while being claimed");
+    field(&view, "lease", Some(slot)).store(lease);
+    for hostile in [0, 7_999, 384_001, u64::from(u32::MAX)] {
+        field(&view, "rate", Some(slot)).store(hostile);
+        assert_eq!(beat(&view, 1_000)[slot], None, "listed at {hostile} Hz");
+    }
+    field(&view, "rate", Some(slot)).store(u64::from(RATE));
+    assert_eq!(beat(&view, 1_000)[slot].map(|live| live.rate), Some(RATE));
+}
+
+#[test]
+fn a_reader_claimed_as_the_lease_count_wraps_is_listed() {
+    // Leases keep bit 31 clear whatever the counter says: a reader never
+    // looks as if it were still claiming its slot.
+    let owned = ring(64, 64);
+    let view = owned.view();
+    for next in [0x7FFF_FFFE, 0x7FFF_FFFF, 0xFFFF_FFFE, u64::from(u32::MAX)] {
+        field(&view, "next_lease", None).store(next);
+        let reader = Reader::claim(&view, 1_000, RATE, 1).unwrap();
+        assert!(
+            beat(&view, 1_000)[reader.slot()].is_some(),
+            "a lease counted from {next:#x} is never listed"
+        );
+        reader.release(&view);
+    }
+}
+
+#[test]
 fn producer_without_a_live_reader_writes_nothing() {
     let owned = ring(64, 64);
     let view = owned.view();

@@ -422,6 +422,28 @@ fn uninstall_puts_every_microphone_back_and_removes_everything() {
     );
 }
 
+/// A microphone that got the APO after the installation, without a backup
+/// (an endpoint copied by Windows, an older helper): uninstall finds it
+/// beside the recorded ones.
+#[test]
+fn uninstall_takes_the_apo_off_a_microphone_equipped_after_the_install() {
+    let _hklm = Hklm::new();
+    vendor_mic(MIC);
+    bare(HEADSET);
+    let (mic, headset) = (read(MIC), read(HEADSET));
+    installed_on(&[MIC, HEADSET]);
+    endpoint(
+        &guid(WEBCAM),
+        Some(&[(COMPOSITE_MFX, list(&[VENDOR, APO_CLSID]))]),
+        &[],
+    );
+
+    let mut system = Recorder::new();
+    ok(&mut system, &Command::Uninstall);
+    assert_eq!((read(MIC), read(HEADSET)), (mic, headset));
+    assert_eq!(read(WEBCAM).composite_mfx, Some(list(&[VENDOR])));
+}
+
 #[test]
 fn uninstall_without_installation_restarts_nothing() {
     let _hklm = Hklm::new();

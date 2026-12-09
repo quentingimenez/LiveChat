@@ -396,3 +396,27 @@ fn a_new_reader_starts_its_lead_afresh() {
     let after = snapshot(&view, 141).readers[second.slot()].write_pos;
     assert_eq!(after - before, u64::from(BASE_LEAD_MS) * 16);
 }
+
+#[test]
+fn a_microphone_stalled_less_than_the_backlog_bound_loses_nothing() {
+    // The 16 kHz stream gives no block for the first 180 ms of the sound:
+    // the mix waits for it, and it gets the whole sound that much later.
+    let ring = ring();
+    let view = ring.view();
+    let mut apos = [Apo::new(48_000, 1, 0), Apo::new(16_000, 1, 5)];
+    apos[1].stalled_until = 180;
+    for apo in &mut apos {
+        apo.claim(&view, 1);
+    }
+    let mut core = Core::new(Settings::default(), QPC);
+    core.mixer().play("a", clip_of(FRAMES, tone), 1.0);
+    run(&mut core, &view, &mut apos, 1, 1_400);
+    for apo in &apos {
+        assert_tone(apo, whole(apo.rate));
+    }
+    let behind = apos[1].sound_ends_at() - apos[0].sound_ends_at();
+    assert!(
+        (150.0..=f64::from(180 + MAX_LEAD_MS)).contains(&behind),
+        "the stalled microphone ends {behind} ms after the other"
+    );
+}

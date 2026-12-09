@@ -308,13 +308,14 @@ export function openSettings() {
   pinnedSection = null;
   forgetMicPick();
   state.page = 'settings';
+  // Microphones come and go: read the soundboard microphone state again,
+  // before the paint that starts the level meter (it waits for that state).
+  loadMicSetup();
   renderRail();
   renderHeader();
   renderView();
   loadDeviceSettings();
   loadShortcutConflicts();
-  // Microphones come and go: read the soundboard microphone state again.
-  loadMicSetup();
   // An entry starts the level meter again, even one the shell ended.
   followMeterPage('entry');
 }

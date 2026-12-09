@@ -49,7 +49,7 @@ import {
   voiceStatus,
 } from '../core/sound-engine.js';
 import { state } from '../core/state.js';
-import { micApoState } from './mic-settings.js';
+import { micApoState, micStateReading } from './mic-settings.js';
 import { applyPatch, controlRow, debounce, hint, rangeControl, section, switchRow } from './settings.js';
 import { previewSoundboardSound, soundboardSounds, subscribeSoundboard } from './soundboard.js';
 import { renderView } from './view.js';
@@ -85,6 +85,8 @@ const meter = {
   starting: false,
   // `soundboard_meter_start`'s `voice`: whether the voice is measured.
   voice: null,
+  // The LiveChat microphone when the meter started (`apoKey`).
+  apo: null,
   timer: null,
   polling: false,
   lastAt: 0,
@@ -353,6 +355,33 @@ function endPolling() {
   meter.bars = { voice: idleMeter(), sound: idleMeter() };
 }
 
+// The LiveChat microphone as far as the meter cares: installed, on, and on
+// which microphone; `null` while its state is unknown or read again.
+function apoKey() {
+  if (micStateReading()) {
+    return null;
+  }
+  const apo = micApoState();
+  return apo ? JSON.stringify([apo.installed, apo.disabled, apo.endpoint]) : null;
+}
+
+// The LiveChat microphone was installed, turned on or off, or moved since
+// the meter started: started again, the shell opens or closes the
+// microphone and says whether the voice is measured. A state learned only
+// after the start is no change.
+function followApo() {
+  if (!meter.running) {
+    return;
+  }
+  const apo = apoKey();
+  if (meter.apo === null) {
+    meter.apo = apo;
+  } else if (apo !== null && apo !== meter.apo) {
+    stopMeter();
+    startMeter();
+  }
+}
+
 // The last `soundboard_meter_stop` sent, settled once the shell has run it.
 // The shell runs a stop and a start side by side, so a start waits for it:
 // a stop landing after the start would close the meter it opened.
@@ -399,6 +428,8 @@ export function followMeterPage(trigger = 'paint') {
     meter.shown = true;
     meter.idle = false;
     startMeter();
+  } else {
+    followApo();
   }
 }
 
@@ -408,7 +439,9 @@ async function pollLevels() {
     followMeterPage();
     return;
   }
-  if (meter.polling) {
+  // The microphone may have changed during a start, with no paint after.
+  followApo();
+  if (meter.polling || !meter.running) {
     return;
   }
   meter.polling = true;
@@ -454,6 +487,7 @@ async function startMeter() {
   }
   meter.starting = true;
   meter.failed = false;
+  meter.apo = apoKey();
   let answer = null;
   try {
     await lastStop;

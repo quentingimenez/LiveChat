@@ -385,7 +385,7 @@ test('settings.js only imports the section and calls it after the microphone', (
   assert.equal(imports.length, 1, 'one import');
   // The section, and the meter's start on an entry (`openSettings`).
   assert.match(settings, /import \{ followMeterPage, renderSoundEngine \} from '\.\/sound-engine-settings\.js';/);
-  assert.match(settings, /loadMicSetup\(\);\s*\/\/[^\n]*\n\s*followMeterPage\('entry'\);/, 'an entry does not start the meter');
+  assert.match(settings, /loadShortcutConflicts\(\);\s*\/\/[^\n]*\n\s*followMeterPage\('entry'\);/, 'an entry does not start the meter');
   assert.match(settings, /renderMicSetup\(\),\s*renderSoundEngine\(settings\),/, 'not after « Micro (soundboard) »');
 });
 

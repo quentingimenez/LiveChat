@@ -9,7 +9,9 @@
 // `soundboard_levels_get` nor from a repaint; `soundboard_meter_stop` as soon
 // as the page is left, the window hidden or the page put away, also when the
 // start answers after that; a start whose voice cannot be measured keeps
-// polling (the sound bar works) and is not tried again by the polls. Also the
+// polling (the sound bar works) and is not tried again by the polls; the
+// LiveChat microphone installed, turned on or off or moved to another
+// microphone while it runs starts it again (stop, then start). Also the
 // « ▶ Jouer » list of the active guild's sounds, a preview heard in the
 // headphones only (`soundboard_preview`, never `soundboard_play`).
 
@@ -33,6 +35,9 @@ let startFails;
 let startOffScreen;
 // When set, `soundboard_meter_stop` answers only once this promise settles.
 let stopGate;
+// When set, `mic_setup_status` fails (the page then knows nothing of the
+// LiveChat microphone).
+let micFails;
 const commands = [];
 const INSTALLED = Object.freeze({ available: true, installed: true, disabled: false, endpoint: 'mic', endpointName: 'Micro', devices: [] });
 
@@ -77,6 +82,9 @@ const { view, byId, emitDocument, emitWindow } = installFakeSettingsDom(async (c
     case 'soundboard_outputs_get':
       return { outputs: [] };
     case 'mic_setup_status':
+      if (micFails) {
+        throw 'mic_setup_status: état illisible';
+      }
       return micView;
     case 'soundboard_levels_get':
       return levels;
@@ -169,6 +177,7 @@ beforeEach(async () => {
   startFails = false;
   startOffScreen = false;
   stopGate = null;
+  micFails = false;
   await wait(80);
   deviceSettings = { soundboard: { monitor: false, micMode: 'voice', micOffsetDb: 0, micGainDb: 0, voiceLufs: null } };
   micView = { ...INSTALLED };
@@ -603,6 +612,93 @@ test('a start waits for the stop sent after a late start answer too', async () =
   release();
   await wait(60);
   assert.equal(count('soundboard_meter_start'), 2);
+});
+
+// The page shows the state of the last visit until it has read it again: a
+// change since then is no change under the meter.
+test('the LiveChat microphone changed since the last visit: the entry starts the meter once', async () => {
+  await wait(60);
+  leavePage();
+  await wait(60);
+  micView = { available: true, installed: false, devices: [] };
+  meterVoice = 'apo_missing';
+  commands.length = 0;
+  state.page = 'guild';
+  openSettings();
+  await wait(120);
+  assert.equal(count('soundboard_meter_start'), 1, 'the state read again starts the meter again');
+  assert.equal(count('soundboard_meter_stop'), 0);
+  assert.equal(textOf(byId('settings-soundboard-meter-note')), meterVoiceNote('apo_missing'));
+});
+
+// The LiveChat microphone changes under a running meter: `mic_setup_run`
+// gives the new state, or the page reads it again (`loadMicSetup`).
+test('the LiveChat microphone installed while the meter runs starts it again, the voice measured', async () => {
+  leavePage();
+  await wait(60);
+  micView = { available: true, installed: false, devices: [] };
+  meterVoice = 'apo_missing';
+  commands.length = 0;
+  state.page = 'guild';
+  openSettings();
+  await wait(120);
+  assert.equal(textOf(byId('settings-soundboard-meter-note')), meterVoiceNote('apo_missing'));
+  micView = { ...INSTALLED };
+  meterVoice = 'ok';
+  await loadMicSetup();
+  await wait(80);
+  assert.equal(count('soundboard_meter_stop'), 1, 'the meter is not stopped first');
+  assert.equal(count('soundboard_meter_start'), 2, 'the meter is not started again');
+  const order = commands.map((call) => call.name);
+  assert.ok(order.indexOf('soundboard_meter_stop:answered') < order.lastIndexOf('soundboard_meter_start'), 'started before the stop was done');
+  assert.equal(textOf(byId('settings-soundboard-meter-note')), '', 'the note still says the microphone is missing');
+  const polls = count('soundboard_levels_get');
+  await wait(100);
+  assert.ok(count('soundboard_levels_get') > polls, 'not polling once started again');
+});
+
+test('the LiveChat microphone turned off, or moved, while the meter runs starts it again', async () => {
+  await wait(60);
+  micView = { ...INSTALLED, disabled: true };
+  meterVoice = 'apo_disabled';
+  await loadMicSetup();
+  await wait(80);
+  assert.equal(count('soundboard_meter_start'), 2, 'turned off: not started again');
+  assert.equal(textOf(byId('settings-soundboard-meter-note')), meterVoiceNote('apo_disabled'));
+  micView = { ...INSTALLED, endpoint: 'other-mic', endpointName: 'Autre micro' };
+  meterVoice = 'ok';
+  await loadMicSetup();
+  await wait(80);
+  assert.equal(count('soundboard_meter_start'), 3, 'turned on elsewhere: not started again');
+  assert.equal(textOf(byId('settings-soundboard-meter-note')), '');
+  micView = { ...INSTALLED, endpoint: 'mic' };
+  await loadMicSetup();
+  await wait(80);
+  assert.equal(count('soundboard_meter_start'), 4, 'moved back: not started again');
+});
+
+test('the same microphone state read again, or read only once the meter ran, starts nothing', async () => {
+  await wait(60);
+  await loadMicSetup();
+  await loadMicSetup();
+  await wait(80);
+  assert.equal(count('soundboard_meter_start'), 1, 'an unchanged state starts the meter again');
+  assert.equal(count('soundboard_meter_stop'), 0);
+  // The state could not be read when the meter started: learning it later is
+  // no change.
+  leavePage();
+  await wait(60);
+  micFails = true;
+  commands.length = 0;
+  state.page = 'guild';
+  openSettings();
+  await wait(120);
+  assert.equal(count('soundboard_meter_start'), 1);
+  micFails = false;
+  await loadMicSetup();
+  await wait(80);
+  assert.equal(count('soundboard_meter_start'), 1, 'a state learned late starts the meter again');
+  assert.equal(count('soundboard_meter_stop'), 0);
 });
 
 test('the voice line says the page listens only while the meter hears the microphone', async () => {

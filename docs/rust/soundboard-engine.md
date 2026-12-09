@@ -152,7 +152,16 @@ réglage par son. Ce gain se choisit de deux façons (`soundboard.micMode`).
   jamais le micro.
 - Volume selon BS.1770 : filtre K, blocs de 400 ms (pas de 100 ms), porte absolue −70 LUFS et
   porte relative −10 LU (silences et bruit de fond écartés), sur une fenêtre glissante des
-  180 dernières secondes de blocs. L'estimation n'est publiée qu'après 20 s de parole cumulée.
+  180 dernières secondes de parole. L'estimation n'est publiée qu'après 20 s de parole cumulée.
+- **Porte de parole** (`NoiseFloor`), avant les deux portes BS.1770 : un bloc n'entre dans la
+  fenêtre (et ne compte dans les 20 s) que s'il dépasse de plus de 10 dB le bruit de fond du
+  micro **et** −60 LUFS. Le bruit de fond est le 10ᵉ centile du volume des blocs des 10
+  dernières secondes, borné à `−70..=−50` LUFS : il descend aussitôt et monte d'au plus
+  1 dB/s, pour qu'une longue phrase ne devienne pas le fond. Un micro ouvert où personne ne
+  parle (la page des réglages lue en silence, un push-to-talk au repos) n'apprend donc rien,
+  et une parole rare (5 %) n'est plus tirée vers le bruit. Au-dessus de −50 LUFS, un niveau
+  stable est pris pour une voix qui ne s'arrête pas : un bruit plus fort que ça passe la
+  porte de parole, et seule la porte relative l'écarte.
 - Les blocs où un son du board est audible dans le micro (sa fin comprise) ou où un aperçu
   joue dans le casque sont sautés : la fuite du son vers le micro n'est pas prise pour la voix.
   Ils font quand même tourner le filtre.

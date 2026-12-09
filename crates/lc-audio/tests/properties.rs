@@ -12,6 +12,9 @@
 //!   once, never the same sound twice in a row, only current candidates.
 //! - Levels: scaling a signal by `g` moves its `rms_dbfs` by `20·log10(g)`;
 //!   a `LevelCell` gives back what it was given, `None` included.
+//! - Noise floor: whatever the blocks, it stays within `−70..=−50` LUFS and
+//!   rises by at most 0.1 dB a block; a steady level up to −50 LUFS is never
+//!   speech; speech starts just over 10 dB above the floor and over −60.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod common;
@@ -22,6 +25,7 @@ use std::sync::Arc;
 use common::{clip_of, fixture};
 use lc_audio::decode::{decode_bytes, Clip};
 use lc_audio::levels::{rms_dbfs, LevelCell};
+use lc_audio::loudness::NoiseFloor;
 use lc_audio::mixer::{Mixer, Mode, MAX_VOICES};
 use lc_audio::select::Selector;
 use proptest::prelude::*;
@@ -237,6 +241,56 @@ proptest! {
             (moved - level - expected).abs() < 0.01,
             "{} dBFS × {} gave {} dBFS", level, gain, moved
         );
+    }
+
+    #[test]
+    fn the_noise_floor_stays_bounded_and_rises_slowly(
+        blocks in prop::collection::vec(
+            prop_oneof![
+                -150.0f64..10.0,
+                Just(f64::NEG_INFINITY),
+                Just(f64::NAN),
+            ],
+            1..400,
+        ),
+    ) {
+        let mut floor = NoiseFloor::new();
+        let mut before: Option<f64> = None;
+        for block in blocks {
+            floor.push(block);
+            let now = floor.floor().unwrap();
+            prop_assert!((-70.0..=-50.0).contains(&now), "floor {}", now);
+            if let Some(before) = before {
+                prop_assert!(now <= before + 0.1 + 1e-9, "rose from {} to {}", before, now);
+            }
+            before = Some(now);
+        }
+    }
+
+    #[test]
+    fn a_steady_level_up_to_minus_50_is_never_speech(
+        level in prop_oneof![-150.0f64..=-50.0, Just(f64::NEG_INFINITY)],
+        blocks in 1usize..300,
+    ) {
+        let mut floor = NoiseFloor::new();
+        for _ in 0..blocks {
+            floor.push(level);
+            prop_assert!(!floor.is_speech(level), "{} LUFS taken for speech", level);
+        }
+    }
+
+    #[test]
+    fn speech_starts_10_db_over_the_floor_and_over_minus_60(
+        level in -70.0f64..=-50.0,
+        blocks in 1usize..200,
+    ) {
+        let mut floor = NoiseFloor::new();
+        for _ in 0..blocks {
+            floor.push(level);
+        }
+        let gate = (level + 10.0).max(-60.0);
+        prop_assert!(!floor.is_speech(gate), "{} LUFS over a {} floor", gate, level);
+        prop_assert!(floor.is_speech(gate + 1e-6), "{} LUFS over a {} floor", gate, level);
     }
 
     #[test]

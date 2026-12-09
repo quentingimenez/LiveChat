@@ -4,10 +4,12 @@
 //! The voice is K-weighted ([`KWeighting`]), cut into blocks of 400 ms
 //! every 100 ms, and each block's loudness is
 //! `−0.691 + 10·log10(mean square)`. [`VoiceLoudness`] keeps the blocks of
-//! the last ~3 minutes of speech that pass the absolute gate (−70 LUFS);
-//! its estimate applies the relative gate (−10 LU below their mean) and
-//! averages what is left, so silences and background noise between
-//! phrases do not lower it. [`integrated_lufs`] measures a whole signal
+//! the last ~3 minutes of speech: a block is speech when it stands 10 dB
+//! over the microphone's noise floor ([`NoiseFloor`]) and over −60 LUFS,
+//! and passes the absolute gate (−70 LUFS); its estimate applies the
+//! relative gate (−10 LU below their mean) and averages what is left, so
+//! an open microphone nobody speaks into teaches it nothing, and silences
+//! and background noise between phrases do not lower it. [`integrated_lufs`] measures a whole signal
 //! the same way, and [`mic_loudness`] a board sound as the microphone gets
 //! it.
 
@@ -37,6 +39,20 @@ const BLOCK_HOPS: usize = 4;
 const WINDOW_BLOCKS: usize = 1800;
 /// Speech needed before an estimate is given.
 const MIN_SPEECH_SECONDS: f32 = 20.0;
+/// Blocks the noise floor is read from: the last 10 s.
+const FLOOR_BLOCKS: usize = 100;
+/// A block is speech this far over the noise floor...
+const SPEECH_OVER_FLOOR_DB: f64 = 10.0;
+/// ...and over this.
+const SPEECH_MIN_LUFS: f64 = -60.0;
+/// Fastest rise of the noise floor, per block (1 dB/s): a phrase longer
+/// than 10 s does not become the floor at once.
+const FLOOR_RISE_DB: f64 = 0.1;
+/// Highest noise floor: a steady level louder than this is a voice that
+/// does not pause, not a microphone's noise.
+const FLOOR_MAX_LUFS: f64 = -50.0;
+/// Lowest noise floor (digital silence reads −∞).
+const FLOOR_MIN_LUFS: f64 = -70.0;
 
 /// Loudness of a mean square of K-weighted samples.
 fn lufs(mean_square: f64) -> f64 {
@@ -64,8 +80,72 @@ fn gated_lufs(blocks: impl Iterator<Item = f64> + Clone) -> Option<f32> {
 pub fn integrated_lufs(mono: &[f32], rate: u32) -> Option<f32> {
     let mut blocks = Blocks::new(rate);
     let mut gated = Vec::new();
-    blocks.push(mono, true, |mean_square| gated.push(mean_square));
+    blocks.push(mono, true, |mean_square| {
+        if lufs(mean_square) > ABSOLUTE_GATE_LUFS {
+            gated.push(mean_square);
+        }
+    });
     gated_lufs(gated.into_iter())
+}
+
+/// The microphone's noise floor, from the loudness of its recent blocks:
+/// the 10th percentile of the last 10 s, bounded to `−70..=−50` LUFS. It
+/// falls at once and rises by at most 1 dB/s, so a long phrase does not
+/// become the floor. No allocation after [`NoiseFloor::new`].
+#[derive(Debug, Clone)]
+pub struct NoiseFloor {
+    /// Loudness of the last blocks, a ring of [`FLOOR_BLOCKS`].
+    recent: [f64; FLOOR_BLOCKS],
+    len: usize,
+    next: usize,
+    /// `None` before the first block.
+    floor: Option<f64>,
+}
+
+impl Default for NoiseFloor {
+    fn default() -> NoiseFloor {
+        NoiseFloor::new()
+    }
+}
+
+impl NoiseFloor {
+    pub fn new() -> NoiseFloor {
+        NoiseFloor {
+            recent: [0.0; FLOOR_BLOCKS],
+            len: 0,
+            next: 0,
+            floor: None,
+        }
+    }
+
+    /// The floor now, in LUFS; `None` before the first block.
+    pub fn floor(&self) -> Option<f64> {
+        self.floor
+    }
+
+    /// Takes in the loudness of one more block (in LUFS; −∞ or NaN for
+    /// silence).
+    pub fn push(&mut self, block_lufs: f64) {
+        let block_lufs = block_lufs.max(f64::NEG_INFINITY);
+        self.recent[self.next] = block_lufs;
+        self.next = (self.next + 1) % FLOOR_BLOCKS;
+        self.len = (self.len + 1).min(FLOOR_BLOCKS);
+        let mut sorted = self.recent;
+        let recent = &mut sorted[..self.len];
+        let (_, low, _) = recent.select_nth_unstable_by((self.len - 1) / 10, f64::total_cmp);
+        let target = low.clamp(FLOOR_MIN_LUFS, FLOOR_MAX_LUFS);
+        self.floor = Some(match self.floor {
+            Some(floor) if target > floor => (floor + FLOOR_RISE_DB).min(target),
+            _ => target,
+        });
+    }
+
+    /// A block of `block_lufs` is speech: 10 dB over the floor (the lowest
+    /// before the first block) and over −60 LUFS.
+    pub fn is_speech(&self, block_lufs: f64) -> bool {
+        let floor = self.floor.unwrap_or(FLOOR_MIN_LUFS);
+        block_lufs > (floor + SPEECH_OVER_FLOOR_DB).max(SPEECH_MIN_LUFS)
+    }
 }
 
 /// Loudness of `clip` (48 kHz stereo) as the microphone gets it: the mono
@@ -172,9 +252,9 @@ impl Blocks {
         }
     }
 
-    /// Filters `mono`; `gated` gets the mean square of every block made
-    /// only of counted samples that passes the absolute gate.
-    fn push(&mut self, mono: &[f32], counted: bool, mut gated: impl FnMut(f64)) {
+    /// Filters `mono`; `block` gets the mean square of every block made
+    /// only of counted samples.
+    fn push(&mut self, mono: &[f32], counted: bool, mut block: impl FnMut(f64)) {
         for &x in mono {
             let y = f64::from(self.filter.process(x));
             self.sum += y * y;
@@ -182,7 +262,7 @@ impl Blocks {
             self.counted &= counted;
             if self.filled == self.hop {
                 if let Some(mean_square) = self.end_hop() {
-                    gated(mean_square);
+                    block(mean_square);
                 }
             }
         }
@@ -200,8 +280,7 @@ impl Blocks {
             return None;
         }
         let sum: f64 = self.hops.iter().map(|&(sum, _)| sum).sum();
-        let mean_square = sum / (BLOCK_HOPS * self.hop) as f64;
-        (lufs(mean_square) > ABSOLUTE_GATE_LUFS).then_some(mean_square)
+        Some(sum / (BLOCK_HOPS * self.hop) as f64)
     }
 }
 
@@ -210,8 +289,10 @@ impl Blocks {
 #[derive(Debug, Clone)]
 pub struct VoiceLoudness {
     blocks: Blocks,
-    /// Mean squares of the counted blocks that passed the absolute gate,
-    /// oldest first.
+    /// The noise floor, read from every counted block.
+    floor: NoiseFloor,
+    /// Mean squares of the counted blocks that were speech and passed the
+    /// absolute gate, oldest first.
     window: VecDeque<f64>,
 }
 
@@ -220,16 +301,26 @@ impl VoiceLoudness {
     pub fn new(rate: u32) -> VoiceLoudness {
         VoiceLoudness {
             blocks: Blocks::new(rate),
+            floor: NoiseFloor::new(),
             window: VecDeque::with_capacity(WINDOW_BLOCKS),
         }
     }
 
     /// Filters `mono`. Blocks made only of samples pushed with `counted`
-    /// enter the window; the others are filtered (the filter stays
-    /// continuous) but left out.
+    /// move the noise floor, and enter the window when they are speech;
+    /// the others are filtered (the filter stays continuous) but left out.
     pub fn push(&mut self, mono: &[f32], counted: bool) {
-        let window = &mut self.window;
-        self.blocks.push(mono, counted, |mean_square| {
+        let VoiceLoudness {
+            blocks,
+            floor,
+            window,
+        } = self;
+        blocks.push(mono, counted, |mean_square| {
+            let loudness = lufs(mean_square);
+            floor.push(loudness);
+            if loudness <= ABSOLUTE_GATE_LUFS || !floor.is_speech(loudness) {
+                return;
+            }
             if window.len() == WINDOW_BLOCKS {
                 window.pop_front();
             }
@@ -238,7 +329,7 @@ impl VoiceLoudness {
     }
 
     /// The samples now come at `rate` Hz, or after a gap: the filter and
-    /// the block being cut start again, the window stays.
+    /// the block being cut start again, the window and the floor stay.
     pub fn set_rate(&mut self, rate: u32) {
         self.blocks = Blocks::new(rate);
     }

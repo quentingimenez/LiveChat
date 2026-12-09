@@ -2,7 +2,10 @@
 //!
 //! Protects: a 1 kHz sine reads its textbook loudness at any rate; nothing
 //! is estimated from silence, from a signal under the −70 LUFS absolute gate
-//! or from less than 20 s of speech; the gates
+//! or from less than 20 s of speech; the microphone's noise alone (−65 to
+//! −50 LUFS) is never learned, and an open silent microphone leaves the
+//! estimate alone; speech is learned at its own loudness over noise, sparse
+//! (5 %) or quiet (−45 LUFS); the gates
 //! leave the silences and the background noise between phrases out;
 //! uncounted blocks never enter the window; the window forgets speech
 //! older than about 3 minutes; the integrated loudness of a whole signal
@@ -182,10 +185,121 @@ fn background_noise_between_phrases_is_left_out() {
         push_all(&mut meter, 48_000, &phrase, true);
         push_all(&mut meter, 48_000, &noise, true);
     }
-    // The noise is in the window, but not in the estimate.
-    assert!(meter.speech_seconds() > 55.0);
+    // The noise is not speech: it stays out of the window, and so out of
+    // the estimate (as in `silences_between_phrases_do_not_lower_the_estimate`).
+    let speech = meter.speech_seconds();
+    assert!(
+        (30.0..34.0).contains(&speech),
+        "{speech} s of speech in 30 s of phrases"
+    );
     let lufs = meter.estimate().expect("an estimate");
     assert_near(lufs, continuous, 0.3, "phrases with background noise");
+}
+
+/// `seconds` of white noise at `rate` that reads `lufs` (measured, then
+/// scaled), from `seed`.
+fn noise(rate: u32, lufs: f32, seconds: f32, seed: u32) -> Vec<f32> {
+    let mut seed = seed;
+    let frames = (rate as f32 * seconds).round() as usize;
+    let raw: Vec<f32> = (0..frames)
+        .map(|_| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed as f32 / u32::MAX as f32 - 0.5
+        })
+        .collect();
+    let measured = integrated_lufs(&raw, rate).expect("noise is loud enough to read");
+    let gain = 10f32.powf((lufs - measured) / 20.0);
+    raw.iter().map(|&x| x * gain).collect()
+}
+
+/// `phrase` over `noise`, sample by sample (the noise as long as the phrase).
+fn over(phrase: &[f32], noise: &[f32]) -> Vec<f32> {
+    phrase.iter().zip(noise).map(|(&a, &b)| a + b).collect()
+}
+
+/// Pushes `periods` periods of `period_s` seconds, each a `phrase_s` second
+/// phrase of 1 kHz sine at `speech` LUFS over noise at `noise_lufs`, then
+/// that noise alone.
+fn phrases_over_noise(
+    meter: &mut VoiceLoudness,
+    speech: f32,
+    noise_lufs: f32,
+    phrase_s: f32,
+    period_s: f32,
+    periods: u32,
+) {
+    for period in 0..periods {
+        let hiss = noise(48_000, noise_lufs, period_s, 0x9e37_79b9 ^ period);
+        let phrase = sine(48_000, amplitude(speech), phrase_s);
+        let (under, rest) = hiss.split_at(phrase.len());
+        push_all(meter, 48_000, &over(&phrase, under), true);
+        push_all(meter, 48_000, rest, true);
+    }
+}
+
+#[test]
+fn the_microphones_noise_alone_is_never_learned_as_the_voice() {
+    // An open microphone nobody speaks into (the settings page read in
+    // silence, push-to-talk idle): its noise sits between −65 and −50 LUFS,
+    // above the −70 absolute gate.
+    for lufs in [-65.0, -55.0, -50.0] {
+        let mut meter = VoiceLoudness::new(48_000);
+        push_all(&mut meter, 48_000, &noise(48_000, lufs, 60.0, 7), true);
+        assert_eq!(meter.estimate(), None, "60 s of noise at {lufs} LUFS");
+        assert_eq!(
+            meter.speech_seconds(),
+            0.0,
+            "noise at {lufs} LUFS counted as speech"
+        );
+    }
+}
+
+#[test]
+fn sparse_speech_over_noise_is_learned_at_its_own_loudness() {
+    // 5 % of speech: a 3 s phrase a minute, over −55 LUFS of noise. The
+    // relative gate alone would let the noise in under 9 % of speech and
+    // read the voice about 12 dB low when it is 20 dB over the noise.
+    for speech in [-25.0, -35.0] {
+        let mut meter = VoiceLoudness::new(48_000);
+        phrases_over_noise(&mut meter, speech, -55.0, 3.0, 60.0, 8);
+        let lufs = meter.estimate().expect("8 phrases of 3 s are enough");
+        assert_near(lufs, speech, 1.0, "5 % of speech over −55 LUFS of noise");
+    }
+}
+
+#[test]
+fn a_quiet_speaker_over_a_quiet_microphone_is_learned() {
+    // −45 LUFS of speech over −75 LUFS of noise, half the time.
+    let mut meter = VoiceLoudness::new(48_000);
+    phrases_over_noise(&mut meter, -45.0, -75.0, 3.0, 6.0, 10);
+    let lufs = meter.estimate().expect("30 s of speech");
+    assert_near(lufs, -45.0, 1.0, "a quiet speaker");
+}
+
+#[test]
+fn a_quiet_speaker_who_does_not_pause_is_still_learned() {
+    // 22 s of −45 LUFS without a pause, after 10 s of −75 LUFS of noise:
+    // from the 10th second on the recent blocks are all speech, but the
+    // floor only rises 1 dB/s, so the whole phrase is learned.
+    let mut meter = VoiceLoudness::new(48_000);
+    push_all(&mut meter, 48_000, &noise(48_000, -75.0, 10.0, 11), true);
+    let hiss = noise(48_000, -75.0, 22.0, 13);
+    let phrase = sine(48_000, amplitude(-45.0), 22.0);
+    push_all(&mut meter, 48_000, &over(&phrase, &hiss), true);
+    let lufs = meter.estimate().expect("22 s of speech");
+    assert_near(lufs, -45.0, 0.5, "a quiet speaker without a pause");
+}
+
+#[test]
+fn an_open_silent_microphone_leaves_the_estimate_alone() {
+    let mut meter = VoiceLoudness::new(48_000);
+    phrases_over_noise(&mut meter, -30.0, -50.0, 3.0, 6.0, 10);
+    let learned = meter.estimate().expect("30 s of speech");
+    let speech = meter.speech_seconds();
+    // 20 s with the microphone open and nobody speaking.
+    push_all(&mut meter, 48_000, &noise(48_000, -50.0, 20.0, 3), true);
+    assert_eq!(meter.estimate(), Some(learned), "the silence moved it");
+    assert_eq!(meter.speech_seconds(), speech, "the silence was learned");
 }
 
 #[test]

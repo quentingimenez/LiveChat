@@ -360,15 +360,12 @@ impl Core {
             mic_paced = fill.rate.is_some();
             report.mic = Some(fill);
         }
-        // The microphone sets the pace while a sound goes to it, and until
-        // the headphones played what it sent them; a preview alone, or one
-        // that outlives the sound, moves with the headphones, or the clock
-        // (its frames already queued go out first: nothing is dropped).
-        let previewing = self.preview.is_active();
-        let mic_paced = mic_paced
-            && (self.mixer.is_active()
-                || now_ms < self.linger_until
-                || (!previewing && self.monitor.as_ref().is_some_and(|monitor| monitor.primed)));
+        // The microphone sets the pace while a sound goes to it (its end
+        // still leaving included); then, and for a preview alone, the
+        // headphones do, or the clock: what the microphone sent them and is
+        // still queued goes out first, padded to a step, so nothing is
+        // dropped.
+        let mic_paced = mic_paced && (self.mixer.is_active() || now_ms < self.linger_until);
         self.preview_mixed.clear();
         let monitored = match monitor {
             Some(sink) => self.tick_monitor(sink, mic_paced, elapsed_ms),

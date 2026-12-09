@@ -238,26 +238,27 @@ impl SoundboardState {
     /// Starts the meter, or renews its lease ([`meter::Meter::start`]),
     /// while the board is on screen (`shown`). `find` (the helper, slow)
     /// gives the APO's microphone, `open` opens it on the meter's thread.
-    /// Off screen nothing runs nor opens, a running meter ends: `None`.
+    /// Off screen nothing runs nor opens, a running meter ends:
+    /// [`meter::MeterVoice::OffScreen`].
     pub fn start_meter<S, F>(
         &self,
-        shown: bool,
+        shown: impl Fn() -> bool,
         find: impl FnOnce() -> Result<String, meter::MeterVoice>,
         open: F,
-    ) -> Option<meter::MeterVoice>
+    ) -> meter::MeterVoice
     where
         S: meter::Drain,
         F: FnOnce(Result<String, meter::MeterVoice>) -> Result<S, meter::MeterVoice>
             + Send
             + 'static,
     {
-        if !shown {
+        if !shown() {
             self.meter.stop();
-            return None;
+            return meter::MeterVoice::OffScreen;
         }
         let endpoint = find();
         let off = endpoint.as_ref().err().copied();
-        Some(self.meter.start(off, move || open(endpoint)))
+        self.meter.start(off, move || open(endpoint))
     }
 
     /// A sound is audible in the microphone, its linger included.
@@ -726,11 +727,12 @@ pub fn reconfigure(app: &AppHandle<Wry>) {
 /// is now missing or off. Called when the settings page shows, not on its
 /// poll: every call runs the helper (`soundboard_levels_get` renews).
 /// Nothing starts while the board is hidden or minimised (`None`).
-pub fn meter_start(app: &AppHandle<Wry>, helper: Option<PathBuf>) -> Option<meter::MeterStart> {
-    let shown = windows::board_on_screen(app);
-    app.state::<SoundboardState>()
-        .start_meter(shown, move || find_voice(helper), open_voice)
-        .map(|voice| meter::MeterStart { voice })
+pub fn meter_start(app: &AppHandle<Wry>, helper: Option<PathBuf>) -> meter::MeterStart {
+    let shown = || windows::board_on_screen(app);
+    let voice =
+        app.state::<SoundboardState>()
+            .start_meter(shown, move || find_voice(helper), open_voice);
+    meter::MeterStart { voice }
 }
 
 /// The microphone the APO is set on, if it runs ([`meter::voice_endpoint`]).
@@ -1296,8 +1298,9 @@ mod tests {
             Arc::new(AtomicUsize::new(0)),
             Arc::new(AtomicBool::new(false)),
         );
-        let started = state.start_meter(true, || Ok("mic".to_owned()), open_mic(&opens, &closed));
-        assert_eq!(started, Some(meter::MeterVoice::Ok));
+        let started =
+            state.start_meter(|| true, || Ok("mic".to_owned()), open_mic(&opens, &closed));
+        assert_eq!(started, meter::MeterVoice::Ok);
         assert!(state.levels(&settings, true).running);
         // Minimised, the page may still poll: the poll ends the meter.
         assert!(
@@ -1325,8 +1328,8 @@ mod tests {
             Ok("mic".to_owned())
         };
         assert_eq!(
-            state.start_meter(false, find, open_mic(&opens, &closed)),
-            None
+            state.start_meter(|| false, find, open_mic(&opens, &closed)),
+            meter::MeterVoice::OffScreen
         );
         assert_eq!(opens.load(Ordering::SeqCst), 0, "opened off screen");
         assert_eq!(
@@ -1338,8 +1341,8 @@ mod tests {
         // Restored: the next start opens the microphone.
         let find = || Ok("mic".to_owned());
         assert_eq!(
-            state.start_meter(true, find, open_mic(&opens, &closed)),
-            Some(meter::MeterVoice::Ok)
+            state.start_meter(|| true, find, open_mic(&opens, &closed)),
+            meter::MeterVoice::Ok
         );
         assert_eq!(opens.load(Ordering::SeqCst), 1);
         assert!(state.meter.running());
@@ -1347,8 +1350,8 @@ mod tests {
         let find = || Ok("mic".to_owned());
         let again = Arc::new(AtomicBool::new(false));
         assert_eq!(
-            state.start_meter(false, find, open_mic(&opens, &again)),
-            None
+            state.start_meter(|| false, find, open_mic(&opens, &again)),
+            meter::MeterVoice::OffScreen
         );
         assert!(!state.meter.running(), "a start off screen kept it running");
         wait_closed(&closed);

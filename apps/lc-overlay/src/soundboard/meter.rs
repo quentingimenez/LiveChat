@@ -89,6 +89,9 @@ pub enum MeterVoice {
     ApoDisabled,
     /// The APO's microphone would not open.
     MicFailed,
+    /// The board is hidden or minimised: nothing runs nor opens. Not a
+    /// failure: the page starts the meter again when the board shows.
+    OffScreen,
 }
 
 /// `soundboard_meter_start`.
@@ -491,6 +494,7 @@ mod tests {
             MeterVoice::ApoMissing,
             MeterVoice::ApoDisabled,
             MeterVoice::MicFailed,
+            MeterVoice::OffScreen,
         ]
         .into_iter()
         .map(|voice| serde_json::to_value(voice).unwrap())
@@ -501,7 +505,8 @@ mod tests {
                 json!("ok"),
                 json!("apo_missing"),
                 json!("apo_disabled"),
-                json!("mic_failed")
+                json!("mic_failed"),
+                json!("off_screen")
             ]
         );
     }

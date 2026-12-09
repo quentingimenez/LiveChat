@@ -544,11 +544,12 @@
   // it.
   const METER_LEASE_MS = 2000;
   const meterRun = { until: 0, voice: null, voiceLufs: null, previewUntil: 0 };
-  // Like the shell, a hidden or minimised board refuses the start and ends
-  // the meter on its next poll.
+  // Like the shell, a hidden or minimised board starts nothing (it answers
+  // `off_screen`, not an error) and ends the meter on its next poll.
   function meterStart() {
     if (document.hidden) {
-      return Promise.reject('tableau caché ou réduit : vu-mètre non démarré');
+      meterRun.until = 0;
+      return Promise.resolve({ voice: 'off_screen' });
     }
     meterRun.voice = !mic.installed ? 'apo_missing' : mic.disabled || mic.needsRepair ? 'apo_disabled' : 'ok';
     meterRun.until = Date.now() + METER_LEASE_MS;

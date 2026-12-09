@@ -40,7 +40,7 @@
 .dialog-close {
   color: var(--text-soft);
   font-size: 20px;
-  line-height: 1;
+  --leading: 1;
 }
 
 .dialog-close:hover {

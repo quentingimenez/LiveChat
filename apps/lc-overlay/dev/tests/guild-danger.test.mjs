@@ -67,7 +67,7 @@ test('the danger zone is rendered for PurgeGuild after the board settings', () =
   assert.match(source, /can\('purgeGuild'\) \? renderDangerZone\(\) : null/);
   const board = source.indexOf('renderBoardSettings()');
   const zone = source.indexOf('renderDangerZone()');
-  assert.ok(board >= 0 && zone > board, 'the danger zone comes after « Board de la guilde »');
+  assert.ok(board >= 0 && zone > board, 'the danger zone comes after « Board »');
 });
 
 test('the clear-board confirmation still uses the shared typed dialog', () => {

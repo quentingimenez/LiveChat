@@ -117,8 +117,10 @@ test('the card body holds a two-line title and one meta line', () => {
   assert.ok(title, '.card-title must exist');
   assert.match(title, /font-size:\s*14px/);
   assert.match(title, /font-weight:\s*600/);
-  assert.match(title, /line-height:\s*1\.3/);
-  assert.match(title, /min-height:\s*2\.6em/);
+  // Line boxes are rounded to whole pixels (line-height-whole-pixels):
+  // two of them, not 2.6em.
+  assert.match(title, /--leading:\s*1\.3/);
+  assert.match(title, /min-height:\s*calc\(2\s*\*\s*round\(nearest,\s*calc\(var\(--leading\)\s*\*\s*1em\),\s*1px\)\)/);
   assert.match(title, /-webkit-line-clamp:\s*2/);
 
   const meta = ruleOf(boardCss, '.card-meta');

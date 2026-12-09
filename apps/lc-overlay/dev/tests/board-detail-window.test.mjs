@@ -457,15 +457,16 @@ test('the title pencil centres on the heading line, not on the box top', () => {
   // a 26–28px heading with a 1.22 line box, so its 14px pencil used to sit
   // about 8px above the first line's centre.
   const title = ruleOf(detailCss, '.hp-page-title');
-  const lineHeight = Number(/line-height:\s*([\d.]+)/.exec(title)?.[1]);
+  // The title sets the line factor; the pencil inherits it and rounds it like
+  // every line box (line-height-whole-pixels).
+  assert.match(title, /--leading:\s*1\.22/, 'the title keeps its tight line factor');
   const icon = ruleOf(boardCss, '.inline-edit .icon');
   const size = Number(/width:\s*(\d+)px/.exec(icon)?.[1]);
   const pencil = ruleOf(detailCss, '.hp-page-head .inline-edit.is-title .icon');
-  const offset = /margin-top:\s*calc\(\(([\d.]+)em\s*-\s*(\d+)px\)\s*\/\s*2\)/.exec(pencil);
+  const offset = /margin-top:\s*calc\(\(round\(nearest,\s*calc\(var\(--leading\)\s*\*\s*1em\),\s*1px\)\s*-\s*(\d+)px\)\s*\/\s*2\)/.exec(pencil);
 
-  assert.ok(offset, 'the title pencil gets a top offset from the heading line');
-  assert.equal(Number(offset[1]), lineHeight, 'the line box is the title line-height');
-  assert.equal(Number(offset[2]), size, 'the offset subtracts the icon height');
+  assert.ok(offset, 'the title pencil gets a top offset from the heading line box');
+  assert.equal(Number(offset[1]), size, 'the offset subtracts the icon height');
   assert.match(ruleOf(boardCss, '.inline-edit'), /align-items:\s*flex-start/, 'a wrapped title keeps the pencil on line one');
 });
 

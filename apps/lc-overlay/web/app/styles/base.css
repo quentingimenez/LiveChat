@@ -95,13 +95,26 @@
   --settings-gap: 16px;
   font-family: 'Segoe UI Variable Text', 'Segoe UI', system-ui, sans-serif;
   font-size: 14px;
-  line-height: 1.45;
+  /* The line height factor: a rule that wants another one sets --leading,
+     never line-height (see below). */
+  --leading: var(--leading-base);
   color: var(--text);
   color-scheme: dark;
 }
 
 * {
   box-sizing: border-box;
+}
+
+/* Every line box is a whole number of pixels: 1.45 × 14 px would be 20.3 px,
+   and the content below such a line sits on a fraction of a pixel. At the
+   end of a scroll Chromium then redraws that text half a pixel up or down at
+   each repaint (the playback bar ticks every 250 ms), and it shimmers. Set
+   on every element, so each one rounds its own font size. */
+*,
+::before,
+::after {
+  line-height: round(nearest, calc(var(--leading) * 1em), 1px);
 }
 
 html,
@@ -158,6 +171,9 @@ textarea {
 }
 
 .main {
+  /* The settings pages' category list is placed in it, left of the page
+     (settings.css, .settings-nav-host). */
+  position: relative;
   display: flex;
   flex-direction: column;
   min-width: 0;

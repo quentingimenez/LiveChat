@@ -23,7 +23,8 @@ import { invoke, listen } from '../core/ipc.js';
 import { previewPlaybackEnabled } from '../core/media-playback.js';
 import { forgetFollower, PROFILE_SYNCED_EVENT } from '../core/profile-sync.js';
 import { bindRangeFill } from '../core/range-fill.js';
-import { settingsBackInMargin } from '../core/settings-back.js';
+import { SETTINGS_BACK_GAP } from '../core/settings-back.js';
+import { SETTINGS_NAV_WIDTH, activeSectionIndex, settingsNavInMargin } from '../core/settings-nav.js';
 import { capturedKeyLabel, forgetShortcutLabel, shortcutLabel, writeShortcutLabel } from '../core/shortcut-labels.js';
 import { DEFAULT_VOLUME_PERCENT } from '../core/sound.js';
 import { guildLabel, state } from '../core/state.js';
@@ -126,39 +127,185 @@ function syncLogo() {
   }
 }
 
-// ------------------------------------------------------- « Retour » placement
+// ------------------------------------------------------- category sidebar
 
-let backPlacementFrame = null;
+// Heading id of the section picked in the sidebar: it stays current while the
+// page scrolls to it (a section near the bottom may never reach the top), until
+// the user scrolls by hand.
+let pinnedSection = null;
+let navFrame = null;
+const navWiredViews = new WeakSet();
+// Heading id and title of every node `section()` built: the sidebar reads them
+// from here rather than from the section's markup.
+const sectionHeadings = new WeakMap();
 
-// Reads the current layout and moves « Retour » into the left margin only when
-// it fits entirely there. Re-running after a resize or a scroll keeps the
-// decision in step with the view; the CSS transition animates the change.
-function updateBackPlacement() {
-  const view = document.getElementById('view');
-  const button = view && view.querySelector('.settings-back');
-  if (!view || !button) {
-    return;
-  }
-  const inMargin = settingsBackInMargin({
-    scrollerWidth: view.clientWidth,
-    buttonWidth: button.offsetWidth,
-  });
-  button.classList.toggle('is-in-margin', inMargin);
+function sectionHeading(section) {
+  return sectionHeadings.get(section) || null;
 }
 
-function scheduleBackPlacement() {
-  if (backPlacementFrame !== null) {
+function markCurrentSection(headingId) {
+  for (const link of Array.from(document.querySelectorAll('.settings-nav-link'))) {
+    if (headingId && link.getAttribute('href') === `#${headingId}`) {
+      link.setAttribute('aria-current', 'true');
+    } else {
+      link.removeAttribute('aria-current');
+    }
+  }
+}
+
+// The sidebar lives outside the scrolled view, just before it in the board's
+// main column, so a scroll never moves it. Inside the view it had to stick, and
+// a sticky box there made Chromium redraw the page text half a pixel off on
+// every repaint once the view sat at its fractional bottom.
+const NAV_HOST_ID = 'settings-nav-host';
+
+function navHost(view) {
+  let host = document.getElementById(NAV_HOST_ID);
+  if (!host) {
+    host = h('div', { id: NAV_HOST_ID, class: 'settings-nav-host' });
+    view.parentElement.insertBefore(host, view);
+  }
+  return host;
+}
+
+// Called once the view holds its new page: takes the page's sidebar out of
+// the view, or empties the host when the page has none.
+export function mountSettingsNav() {
+  const view = document.getElementById('view');
+  // A view outside the page (tests render into a bare node) has no column
+  // to hold the sidebar.
+  if (!view || !view.parentElement) {
     return;
   }
-  backPlacementFrame = requestAnimationFrame(() => {
-    backPlacementFrame = null;
-    updateBackPlacement();
+  const nav = view.querySelector('.settings-nav');
+  const host = navHost(view);
+  if (nav) {
+    host.replaceChildren(nav);
+  } else {
+    host.replaceChildren();
+  }
+  host.hidden = !nav;
+  updateSettingsNav();
+}
+
+// Left margin on a wide board: level with the page's first line, left of the
+// page column, on whole pixels. Only a resize or a new page moves the page
+// column; a scroll does not.
+function placeSettingsNav(view, host, page) {
+  const inMargin = settingsNavInMargin(view.clientWidth);
+  host.classList.toggle('is-in-margin', inMargin);
+  host.querySelector('.settings-nav').classList.toggle('is-in-margin', inMargin);
+  page.classList.toggle('has-margin-nav', inMargin);
+  if (!inMargin) {
+    host.style.left = '';
+    host.style.top = '';
+    return;
+  }
+  const column = host.parentElement.getBoundingClientRect();
+  const viewBox = view.getBoundingClientRect();
+  const padding = parseFloat(getComputedStyle(view).paddingTop) || 0;
+  const left = page.getBoundingClientRect().left - column.left - SETTINGS_NAV_WIDTH - SETTINGS_BACK_GAP;
+  host.style.left = `${Math.round(left)}px`;
+  host.style.top = `${Math.round(viewBox.top - column.top + padding)}px`;
+}
+
+// Places the sidebar (left margin or top bar) and marks the section under the
+// top of the view.
+function updateSettingsNav({ place = true } = {}) {
+  const view = document.getElementById('view');
+  const host = document.getElementById(NAV_HOST_ID);
+  const page = view && view.querySelector('.settings');
+  if (!page || !host || host.hidden) {
+    return;
+  }
+  if (place) {
+    placeSettingsNav(view, host, page);
+  }
+  if (pinnedSection) {
+    markCurrentSection(pinnedSection);
+    return;
+  }
+  const sections = Array.from(view.querySelectorAll('.settings-section')).filter((section) => sectionHeadings.has(section));
+  const viewTop = view.getBoundingClientRect().top;
+  const tops = sections.map((section) => section.getBoundingClientRect().top - viewTop);
+  const atBottom = view.scrollTop > 0 && view.scrollTop + view.clientHeight >= view.scrollHeight - 2;
+  const index = activeSectionIndex({ tops, atBottom });
+  // -1 without sections: no heading, nothing marked.
+  const heading = sectionHeading(sections[index]);
+  markCurrentSection(heading ? heading.id : null);
+}
+
+// One update per frame; a resize in that frame also places the sidebar again.
+let navNeedsPlacing = false;
+
+function scheduleNavUpdate({ place = false } = {}) {
+  navNeedsPlacing = navNeedsPlacing || place;
+  if (navFrame !== null) {
+    return;
+  }
+  navFrame = requestAnimationFrame(() => {
+    navFrame = null;
+    const placing = navNeedsPlacing;
+    navNeedsPlacing = false;
+    updateSettingsNav({ place: placing });
   });
+}
+
+// The view outlives every render: listen to it once.
+function wireSettingsNav() {
+  const view = document.getElementById('view');
+  if (!view || navWiredViews.has(view)) {
+    return;
+  }
+  navWiredViews.add(view);
+  view.addEventListener('scroll', () => scheduleNavUpdate(), { passive: true });
+  // A hand scroll ends the pin of a picked section.
+  for (const type of ['wheel', 'touchstart', 'pointerdown', 'keydown']) {
+    view.addEventListener(type, () => {
+      pinnedSection = null;
+    }, { passive: true });
+  }
+  window.addEventListener('resize', () => scheduleNavUpdate({ place: true }));
+}
+
+// Sidebar of the page's categories: one link per section, named after its
+// heading, in page order. Takes the page's children; anything that is not a
+// section (a loading line, an error) is left out. In the margin the list also
+// keeps what the page head shows, as the head scrolls away: `head` (a way out
+// of the page) above the categories, the save note below them. The CSS hides
+// both in the top bar, where the page head shows them.
+export function sectionNav(children, { head = null } = {}) {
+  const sections = children
+    .flat(Infinity)
+    .filter((node) => node && sectionHeadings.has(node));
+  const links = sections.map((section) => {
+    const heading = sectionHeading(section);
+    return h(
+      'a',
+      {
+        class: 'settings-nav-link',
+        href: `#${heading.id}`,
+        onClick: (event) => {
+          event.preventDefault();
+          pinnedSection = heading.id;
+          markCurrentSection(heading.id);
+          const reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+          section.scrollIntoView({ block: 'start', behavior: reduced ? 'auto' : 'smooth' });
+        },
+      },
+      heading.title,
+    );
+  });
+  wireSettingsNav();
+  // renderView moves it out of the view, places and marks it
+  // (mountSettingsNav).
+  return h('nav', { class: 'settings-nav', 'aria-label': 'Catégories' }, h('div', { class: 'settings-nav-list' }, head, links, autosaveNote('settings-nav-foot')));
 }
 
 // ------------------------------------------------------------------ navigation
 
 export function openSettings() {
+  pinnedSection = null;
   forgetMicPick();
   state.page = 'settings';
   renderRail();
@@ -228,14 +375,6 @@ export function initDeviceSettings() {
     }
   });
   subscribeTheme(syncLogo);
-  // « Retour » moves between the flow and the left margin as the window
-  // resizes; the same check follows the scroll so a late layout shift cannot
-  // leave it in the wrong place.
-  const view = document.getElementById('view');
-  if (view) {
-    view.addEventListener('scroll', scheduleBackPlacement, { passive: true });
-  }
-  window.addEventListener('resize', scheduleBackPlacement);
   // Dirty-tracking is delegated: the settings view is rebuilt often, and a
   // captured reference would go stale. Any edit marks the current form, even
   // after focus moves to a heading or another control.
@@ -361,12 +500,14 @@ export function previewLayout(changes, guildId = null) {
 
 export function section(title, ...children) {
   const id = sectionId(title);
-  return h(
+  const node = h(
     'section',
     { class: 'settings-section', 'aria-labelledby': id },
     h('h3', { class: 'settings-title', id }, title),
     ...children.flat(Infinity),
   );
+  sectionHeadings.set(node, { id, title });
+  return node;
 }
 
 // Accent- and case-insensitive id, so a section can name the heading it holds.
@@ -381,8 +522,8 @@ function sectionId(title) {
 
 // The page saves as its controls are used: one line under the title says so,
 // instead of a note repeated above every section.
-export function autosaveNote() {
-  return h('p', { class: 'settings-tag' }, 'Paramètres sauvegardés automatiquement');
+export function autosaveNote(className = 'settings-tag') {
+  return h('p', { class: className }, 'Paramètres sauvegardés automatiquement');
 }
 
 // An explanation, inside the control column of the control it belongs to.
@@ -1035,15 +1176,14 @@ function renderAbout(settings) {
   );
 }
 
-// « Retour » is a sibling of the heading, not a child of it: on a wide board it
-// can leave the 880 px column and stick in the left margin while the page
-// scrolls.
-function settingsBack() {
+// « Retour » above the title, or (`settings-nav-back`) at the head of the
+// category sidebar when the sidebar sits in the left margin.
+function settingsBack(className = 'settings-back') {
   return h(
     'button',
-    { class: 'btn is-quiet settings-back', type: 'button', onClick: () => selectGuild(state.activeGuildId) },
+    { class: `btn is-quiet ${className}`, type: 'button', onClick: () => selectGuild(state.activeGuildId) },
     icon('back'),
-    'Retour',
+    h('span', { class: 'settings-nav-head-label' }, 'Retour'),
   );
 }
 
@@ -1063,9 +1203,6 @@ function settingsPage(...children) {
 }
 
 export function renderSettings() {
-  // The button is measured once the view owns the new page: decide its place
-  // after the current render task, when layout is available.
-  queueMicrotask(scheduleBackPlacement);
   if (!deviceSettings) {
     if (loadError) {
       return settingsPage(
@@ -1084,7 +1221,7 @@ export function renderSettings() {
   // The order of the sections is fixed (theme.test.mjs pins Démarrage,
   // Apparence, Mise à jour and À propos): Mise à jour stays between the last
   // two.
-  return settingsPage(
+  const sections = [
     renderDisplay(settings),
     renderPlayback(settings),
     renderSound(settings),
@@ -1097,7 +1234,10 @@ export function renderSettings() {
     renderAppearance(),
     renderUpdates(settings),
     renderAbout(settings),
-  );
+  ];
+  // On a wide board « Retour » heads the sidebar; the one above the title only
+  // shows while the sidebar is a top bar.
+  return settingsPage(sectionNav(sections, { head: settingsBack('settings-nav-head settings-nav-back') }), ...sections);
 }
 
 // -------------------------------------------------------------------- actions

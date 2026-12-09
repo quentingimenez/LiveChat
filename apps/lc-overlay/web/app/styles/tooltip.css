@@ -18,7 +18,7 @@
   box-shadow: var(--shadow-tip);
   color: var(--text);
   font-size: 12px;
-  line-height: 1.35;
+  --leading: 1.35;
   opacity: 0;
   visibility: hidden;
   pointer-events: none;

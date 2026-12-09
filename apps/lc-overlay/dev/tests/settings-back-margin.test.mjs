@@ -1,9 +1,9 @@
-// Settings page: « Retour » may leave the centred 880 px column on a wide
-// board and stick in the left margin while the page scrolls. At the minimum
-// window size it keeps its ordinary in-flow position.
+// Margin of the settings page: whether something of a given width fits left
+// of the centred 880 px column. The category sidebar uses it, and « Retour »
+// goes to the margin only as the head of that sidebar (settings-nav.test.mjs):
+// on its own it stays in the flow, above the title.
 //
-// The decision is a pure helper; the CSS and the scroll/resize wiring are
-// checked as source, since the overlay tests have no DOM.
+// The decision is a pure helper; the CSS is checked as source.
 
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -54,32 +54,15 @@ test('la bascule se fait exactement à la largeur utile', () => {
   assert.equal(settingsBackInMargin({ scrollerWidth: Number.NaN, buttonWidth: BUTTON_WIDTH }), false);
 });
 
-test('le bouton sort de l’en-tête et reste dans la marge au défilement', () => {
+test('« Retour » reste dans le flux, au-dessus du titre', () => {
   const source = read('views/settings.js');
   const head = source.slice(source.indexOf('function renderHead'), source.indexOf('function settingsPage'));
   assert.ok(head.length > 0);
   assert.doesNotMatch(head, /settings-back/);
-  assert.match(source, /function settingsPage\(\.\.\.children\)/);
   assert.match(source, /settingsBack\(\),\s*renderHead\(\)/);
-  assert.match(source, /settingsBackInMargin\(\{/);
-  assert.match(source, /scrollerWidth: view\.clientWidth/);
-  assert.match(source, /buttonWidth: button\.offsetWidth/);
-  assert.match(source, /addEventListener\('scroll', scheduleBackPlacement/);
-  assert.match(source, /addEventListener\('resize', scheduleBackPlacement/);
-});
-
-test('la classe is-in-margin porte le sticky, le décalage et la transition', () => {
+  // No placement of its own any more: the sidebar carries it into the margin.
+  assert.doesNotMatch(source, /scheduleBackPlacement/);
   const css = read('styles/settings.css');
-  const rule = declarationsOf(css, '.settings-back.is-in-margin');
-  assert.match(rule, /position:\s*sticky/);
-  assert.match(rule, /top:\s*12px/);
-  assert.match(rule, /margin-left:\s*0/);
-  assert.match(rule, /transform:\s*translateX\(calc\(-100% - 12px\)\)/);
-  assert.match(rule, /transition:\s*transform 120ms ease/);
-  assert.match(rule, /background:\s*var\(--slate-800\)/);
-
-  // Without the class the button keeps the current margin and no sticky.
-  const base = declarationsOf(css, '.settings-back');
-  assert.doesNotMatch(base, /position:\s*sticky/);
-  assert.doesNotMatch(base, /transform:/);
+  assert.doesNotMatch(css, /\.settings-back\.is-in-margin/);
+  assert.doesNotMatch(declarationsOf(css, '.settings-back'), /position:\s*sticky/);
 });

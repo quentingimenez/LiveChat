@@ -387,11 +387,15 @@ impl VoiceLoudness {
 
     /// The samples now come at `rate` Hz, or after a gap: the filter and
     /// the block being cut start again, and the phrase they cut is dropped
-    /// (its end was not heard); the window and the floor stay.
+    /// (its end was not heard), with its rest heard after the gap until a
+    /// pause (its start was lost: a steady noise gets no new 15 s); the
+    /// window and the floor stay.
     pub fn set_rate(&mut self, rate: u32) {
         self.blocks = Blocks::new(rate);
         self.phrase.clear();
-        self.run = Run::Pause;
+        if !matches!(self.run, Run::Pause) {
+            self.run = Run::Dropped;
+        }
     }
 
     /// The loudness of the voice in LUFS, `None` before 20 s of speech.

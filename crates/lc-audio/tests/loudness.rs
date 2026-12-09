@@ -7,8 +7,9 @@
 //! stretch, and an open silent microphone leaves the estimate alone; the
 //! noise floor is the third quietest block of the last 10 s; a
 //! phrase is learned only once a pause ends it, up to 15 s, and a new
-//! stream drops the phrase it cut while a sound of the board neither ends
-//! nor drops one; speech is learned at its own loudness over noise, sparse
+//! stream drops the phrase it cut, with its rest until a pause (a gap in a
+//! pause cuts nothing), while a sound of the board neither ends nor drops
+//! one; speech is learned at its own loudness over noise, sparse
 //! (5 %) or quiet (−45 LUFS), and once a steady noise was dropped; the
 //! gates leave the silences and the background noise between phrases out;
 //! uncounted blocks never enter the window; the window forgets speech
@@ -431,6 +432,49 @@ fn a_new_stream_drops_the_phrase_it_cut() {
     meter.set_rate(48_000);
     push_all(&mut meter, 48_000, &vec![0.0; 48_000], true);
     assert_eq!(meter.speech_seconds(), 0.0, "a phrase whose end was lost");
+    // The next phrase is learned alone: the 23 blocks over its 2 s.
+    push_all(&mut meter, 48_000, &sine(48_000, 0.1, 2.0), true);
+    push_all(&mut meter, 48_000, &vec![0.0; 48_000], true);
+    assert_near(
+        meter.speech_seconds(),
+        2.3,
+        0.01,
+        "the phrase after the gap",
+    );
+    // A gap during a pause cuts nothing: a phrase from the first block after
+    // it is learned (its 20 blocks).
+    meter.set_rate(48_000);
+    push_all(&mut meter, 48_000, &sine(48_000, 0.1, 2.0), true);
+    push_all(&mut meter, 48_000, &vec![0.0; 48_000], true);
+    assert_near(
+        meter.speech_seconds(),
+        4.3,
+        0.01,
+        "a phrase right after a gap in a pause",
+    );
+}
+
+#[test]
+fn the_rest_of_a_phrase_heard_after_a_gap_is_dropped_too() {
+    // Samples lost in the middle of a phrase: what follows the gap has no
+    // start, so it is dropped until a pause.
+    let mut meter = VoiceLoudness::new(48_000);
+    push_all(&mut meter, 48_000, &vec![0.0; 48_000], true);
+    push_all(&mut meter, 48_000, &sine(48_000, 0.1, 5.0), true);
+    meter.set_rate(48_000);
+    push_all(&mut meter, 48_000, &sine(48_000, 0.1, 5.0), true);
+    push_all(&mut meter, 48_000, &vec![0.0; 48_000], true);
+    assert_eq!(meter.speech_seconds(), 0.0, "the rest of a cut phrase");
+    // Nor does a gap give a steady noise a new 15 s: the fan of
+    // `a_steady_noise_that_starts_after_a_quiet_stretch_is_never_learned`,
+    // louder, with samples lost after 20 s.
+    let mut meter = VoiceLoudness::new(48_000);
+    push_all(&mut meter, 48_000, &noise(48_000, -75.0, 10.0, 11), true);
+    push_all(&mut meter, 48_000, &noise(48_000, -35.0, 20.0, 13), true);
+    meter.set_rate(48_000);
+    push_all(&mut meter, 48_000, &noise(48_000, -35.0, 10.0, 14), true);
+    push_all(&mut meter, 48_000, &noise(48_000, -75.0, 2.0, 15), true);
+    assert_eq!(meter.speech_seconds(), 0.0, "the noise after the gap");
 }
 
 #[test]

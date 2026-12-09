@@ -167,12 +167,23 @@ réglage par son. Ce gain se choisit de deux façons (`soundboard.micMode`).
   s'il démarre après un moment calme, ou une voix qui ne s'arrête jamais. Un micro ouvert où
   personne ne parle (la page des réglages lue en silence, un push-to-talk au repos) n'apprend
   donc rien, et une parole rare (5 %) n'est pas tirée vers le bruit. Un trou dans le flux
-  (`set_rate`) jette la phrase qu'il coupe ; un son du board qui joue au milieu d'une phrase
-  ne la coupe pas.
-- Limites : un bruit plus fort que −40 LUFS ne laisse jamais une phrase finir, rien n'est
-  appris par-dessus (le mode « Fixe » reste là pour ça) ; un bruit bref qui dépasse de 10 dB
-  le fond (clavier, clics de souris) peut être retenu comme une phrase, et seule la porte
-  relative l'écarte quand la parole domine la fenêtre.
+  (`set_rate`) jette la phrase qu'il coupe, et sa suite jusqu'à la prochaine pause : un bruit
+  stable n'y gagne pas 15 s de plus ; un son du board qui joue au milieu d'une phrase ne la
+  coupe pas.
+- Limites :
+  - un bruit plus fort que −40 LUFS ne laisse jamais une phrase finir, rien n'est appris
+    par-dessus (le mode « Fixe » reste là pour ça) ;
+  - un bruit bref qui dépasse de 10 dB le fond (clavier, clics de souris) peut être retenu
+    comme une phrase ;
+  - un bruit dont le niveau fluctue (±3 à ±5 dB d'un bloc à l'autre : télé, rue, ventilation
+    irrégulière) passe sous le seuil puis au-dessus, et ses morceaux sont retenus comme des
+    phrases. Mesuré : autour de −40 LUFS (le seuil, avec le fond borné à −50), une minute
+    suffit parfois à publier une estimation (−37,5 LUFS pour un bruit à −38 ±3) ; plus bas
+    (−52 à −44), il faut une dizaine de démarrages du bruit. La voix est alors sous-estimée,
+    et les sons trop faibles en « Suivre ma voix ». Dès que la parole domine la fenêtre, la
+    porte relative écarte ces blocs (environ 20 s de parole). Distinguer la parole d'un bruit
+    qui fluctue demande un vrai détecteur de voix (modulation syllabique, spectre), pas un
+    seuil d'énergie.
 - Les blocs où un son du board est audible dans le micro (sa fin comprise) ou où un aperçu
   joue dans le casque sont sautés : la fuite du son vers le micro n'est pas prise pour la voix.
   Ils font quand même tourner le filtre.

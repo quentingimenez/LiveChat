@@ -309,7 +309,8 @@ export function openSettings() {
   forgetMicPick();
   state.page = 'settings';
   // Microphones come and go: read the soundboard microphone state again,
-  // before the paint that starts the level meter (it waits for that state).
+  // before the paint that starts the level meter (the meter takes the state
+  // read as the one it started on).
   loadMicSetup();
   renderRail();
   renderHeader();

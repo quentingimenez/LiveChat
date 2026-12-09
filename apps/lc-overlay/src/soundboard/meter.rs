@@ -308,6 +308,15 @@ impl Meter {
         }
     }
 
+    /// Ends the run without waiting for its thread: the stream closes on
+    /// the thread's next wake, within [`DRAIN_PERIOD`]. For a caller that
+    /// must not block (a poll on the main thread); a later start or stop
+    /// joins the thread on its way out.
+    pub fn end(&self) {
+        self.shared.run().session.stop();
+        self.shared.wake.notify_all();
+    }
+
     /// Ends the run and closes the microphone (again: no effect).
     pub fn stop(&self) {
         let mut thread = self.thread();
@@ -704,6 +713,24 @@ mod tests {
         });
         assert!(!meter.running());
         // A start after the lease opens the microphone again.
+        let again = Probe::new();
+        assert_eq!(meter.start(None, again.open()), MeterVoice::Ok);
+        assert_eq!(again.opens.load(Ordering::SeqCst), 1);
+        meter.stop();
+        assert!(again.closed.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn an_ended_meter_closes_the_stream_and_opens_it_again_on_a_start() {
+        let (meter, _now) = manual_meter();
+        let probe = Probe::new();
+        assert_eq!(meter.start(None, probe.open()), MeterVoice::Ok);
+        meter.end();
+        assert!(!meter.running(), "still running once ended");
+        eventually("the stream stays open once ended", || {
+            probe.closed.load(Ordering::SeqCst)
+        });
+        assert!(!meter.renew(), "a poll revived an ended meter");
         let again = Probe::new();
         assert_eq!(meter.start(None, again.open()), MeterVoice::Ok);
         assert_eq!(again.opens.load(Ordering::SeqCst), 1);

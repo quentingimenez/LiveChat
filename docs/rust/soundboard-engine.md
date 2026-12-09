@@ -190,7 +190,11 @@ pub fn mix_tap(app: &AppHandle<Wry>) -> Option<lc_audio::tap::MixTap>;
   désormais absente ou coupée, il referme le flux ouvert et répond ce statut (le vu-mètre continue
   pour les sons). Chaque `soundboard_levels_get` renouvelle le bail d'un vu-mètre qui tourne
   (jamais il n'en démarre un) : une page qui ne lit plus les niveaux depuis 2 s (fermée, cachée,
-  plantée) referme le micro. `soundboard_meter_stop` le referme aussitôt (l'arrêt de l'app aussi).
+  plantée) referme le micro. Le shell ne se fie pas à la visibilité vue par la page (WebView2
+  peut ne pas passer `hidden` quand la fenêtre est réduite) : tableau caché ou réduit, un
+  `soundboard_levels_get` arrête le vu-mètre et referme le micro (`running: false`), et
+  `soundboard_meter_start` ne lance ni le helper ni le micro (erreur) ; le tableau revenu, le
+  prochain `soundboard_meter_start` rouvre le micro. `soundboard_meter_stop` le referme aussitôt (l'arrêt de l'app aussi).
   `soundboard_levels_get` → `{ running, voiceDb, soundDb, voiceLufs, micGainDb }` (`null` :
   silence, inconnu ou muet), même quand le vu-mètre ne tourne pas. Aucun autre chemin n'ouvre le
   micro.

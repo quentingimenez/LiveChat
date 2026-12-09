@@ -690,6 +690,12 @@ fn board_in_the_way(visible: bool, minimized: bool) -> bool {
 /// shown and not minimized. Closing the board only hides it; a minimized board
 /// is not on screen either, so neither one blocks the install.
 pub fn board_blocks_install(app: &AppHandle<Wry>) -> bool {
+    board_on_screen(app)
+}
+
+/// The board is on screen: it exists, is shown and is not minimized. Its
+/// page keeps the level meter (and the microphone) running only then.
+pub fn board_on_screen(app: &AppHandle<Wry>) -> bool {
     window(app, BOARD_LABEL).is_some_and(|window| {
         board_in_the_way(
             window.is_visible().unwrap_or(false),

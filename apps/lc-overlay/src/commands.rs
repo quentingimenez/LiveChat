@@ -949,7 +949,8 @@ pub async fn soundboard_outputs_get(
 /// an APO now missing or off closes the stream and is answered. Async: it
 /// runs the helper, and the first start opens the microphone. The board
 /// calls it when the settings page shows, never on a poll: each call runs
-/// the helper (`soundboard_levels_get`, polled, renews the lease).
+/// the helper (`soundboard_levels_get`, polled, renews the lease). With
+/// the board hidden or minimised nothing opens: an error.
 #[tauri::command]
 pub async fn soundboard_meter_start(
     window: WebviewWindow<Wry>,
@@ -959,7 +960,8 @@ pub async fn soundboard_meter_start(
     let helper = mic_setup::find_helper(app.path().resource_dir().ok().as_deref());
     tauri::async_runtime::spawn_blocking(move || soundboard::meter_start(&app, helper))
         .await
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "tableau caché ou réduit : vu-mètre non démarré".to_owned())
 }
 
 /// `soundboard_meter_stop` — ends the meter and closes the microphone.
@@ -977,7 +979,8 @@ pub async fn soundboard_meter_stop(
 
 /// `soundboard_levels_get` — the voice and sound levels now, the voice's
 /// learned loudness and the gain applied to the sounds (meter running or
-/// not); renews the lease of a running meter, never starts one.
+/// not); renews the lease of a running meter, never starts one, and ends
+/// it while the board is hidden or minimised.
 #[tauri::command]
 pub fn soundboard_levels_get(
     window: WebviewWindow<Wry>,

@@ -45,7 +45,7 @@ use self::sync::{Snapshot, SyncGate};
 use crate::config::SoundboardSettings;
 use crate::events::{EVENT_SOUNDBOARD_CACHE, EVENT_SOUNDBOARD_CHANGED, EVENT_SOUNDBOARD_PLAYBACK};
 use crate::state::AppState;
-use crate::windows::BOARD_LABEL;
+use crate::windows::{self, BOARD_LABEL};
 
 /// What a hotkey or a command asks of the soundboard.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -216,15 +216,48 @@ impl SoundboardState {
     }
 
     /// The meter's levels now, for `settings` (the device's). Renews the
-    /// lease of a running meter: the page polling keeps it running.
-    pub fn levels(&self, settings: &SoundboardSettings) -> meter::Levels {
+    /// lease of a running meter while the board is on screen (`shown`): the
+    /// page polling keeps it running. Off screen (hidden or minimised, where
+    /// the page may still poll) it ends the meter and its microphone.
+    pub fn levels(&self, settings: &SoundboardSettings, shown: bool) -> meter::Levels {
+        let running = if shown {
+            self.meter.renew()
+        } else {
+            self.meter.end();
+            false
+        };
         meter::Levels::new(
-            self.meter.renew(),
+            running,
             self.voice_level.load(),
             self.sound_level().load(),
             settings,
             self.sound_lufs(),
         )
+    }
+
+    /// Starts the meter, or renews its lease ([`meter::Meter::start`]),
+    /// while the board is on screen (`shown`). `find` (the helper, slow)
+    /// gives the APO's microphone, `open` opens it on the meter's thread.
+    /// Off screen nothing runs nor opens, a running meter ends: `None`.
+    pub fn start_meter<S, F>(
+        &self,
+        shown: bool,
+        find: impl FnOnce() -> Result<String, meter::MeterVoice>,
+        open: F,
+    ) -> Option<meter::MeterVoice>
+    where
+        S: meter::Drain,
+        F: FnOnce(Result<String, meter::MeterVoice>) -> Result<S, meter::MeterVoice>
+            + Send
+            + 'static,
+    {
+        if !shown {
+            self.meter.stop();
+            return None;
+        }
+        let endpoint = find();
+        let off = endpoint.as_ref().err().copied();
+        Some(self.meter.start(off, move || open(endpoint)))
     }
 
     /// A sound is audible in the microphone, its linger included.
@@ -686,14 +719,12 @@ pub fn reconfigure(app: &AppHandle<Wry>) {
 /// opens it when no stream is open yet, or closes the one open when the APO
 /// is now missing or off. Called when the settings page shows, not on its
 /// poll: every call runs the helper (`soundboard_levels_get` renews).
-pub fn meter_start(app: &AppHandle<Wry>, helper: Option<PathBuf>) -> meter::MeterStart {
-    let endpoint = find_voice(helper);
-    let off = endpoint.as_ref().err().copied();
-    let voice = app
-        .state::<SoundboardState>()
-        .meter
-        .start(off, move || open_voice(endpoint));
-    meter::MeterStart { voice }
+/// Nothing starts while the board is hidden or minimised (`None`).
+pub fn meter_start(app: &AppHandle<Wry>, helper: Option<PathBuf>) -> Option<meter::MeterStart> {
+    let shown = windows::board_on_screen(app);
+    app.state::<SoundboardState>()
+        .start_meter(shown, move || find_voice(helper), open_voice)
+        .map(|voice| meter::MeterStart { voice })
 }
 
 /// The microphone the APO is set on, if it runs ([`meter::voice_endpoint`]).
@@ -734,10 +765,12 @@ pub fn meter_stop(app: &AppHandle<Wry>) {
 }
 
 /// `soundboard_levels_get`: the levels now, the meter running or not; it
-/// renews the lease of a running meter.
+/// renews the lease of a running meter, or ends it while the board is
+/// hidden or minimised (WebView2 may not tell the page it is hidden).
 pub fn levels(app: &AppHandle<Wry>) -> meter::Levels {
     let settings = app.state::<AppState>().config_snapshot().soundboard;
-    app.state::<SoundboardState>().levels(&settings)
+    app.state::<SoundboardState>()
+        .levels(&settings, windows::board_on_screen(app))
 }
 
 /// The microphone gain follows the loudness of the sounds decoded.
@@ -872,6 +905,7 @@ fn start_downloads(app: &AppHandle<Wry>) {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
     use std::time::{Duration, Instant};
 
     use serde_json::json;
@@ -1115,7 +1149,7 @@ mod tests {
         };
         // No meter running, no engine: the levels anyway.
         assert_eq!(
-            state.levels(&settings),
+            state.levels(&settings, true),
             meter::Levels {
                 running: false,
                 voice_db: Some(-31.5),
@@ -1124,14 +1158,14 @@ mod tests {
                 mic_gain_db: engine::mic_gain_db(&settings, -15.0),
             }
         );
-        assert_eq!(state.levels(&settings).mic_gain_db, Some(-9.0));
+        assert_eq!(state.levels(&settings, true).mic_gain_db, Some(-9.0));
         let voice = state.meter.start(Some(meter::MeterVoice::ApoMissing), || {
             Err::<std::convert::Infallible, _>(meter::MeterVoice::ApoMissing)
         });
         assert_eq!(voice, meter::MeterVoice::ApoMissing);
-        assert!(state.levels(&settings).running);
+        assert!(state.levels(&settings, true).running);
         state.meter.stop();
-        assert!(!state.levels(&settings).running);
+        assert!(!state.levels(&settings, true).running);
     }
 
     #[test]
@@ -1145,7 +1179,7 @@ mod tests {
         state.meter = meter::Meter::with_clock(Arc::new(move || clock.load(Ordering::SeqCst)));
         let settings = SoundboardSettings::default();
         // Stopped: a poll does not start it.
-        assert!(!state.levels(&settings).running);
+        assert!(!state.levels(&settings, true).running);
         assert!(!state.meter.running(), "a poll started the meter");
         state.meter.start(Some(meter::MeterVoice::ApoMissing), || {
             Err::<std::convert::Infallible, _>(meter::MeterVoice::ApoMissing)
@@ -1153,15 +1187,118 @@ mod tests {
         // Polled every 1.5 s, it outlives its first lease.
         for at in [1_500, 3_000, 4_500] {
             now.store(at, Ordering::SeqCst);
-            assert!(state.levels(&settings).running, "stopped at {at} ms");
+            assert!(state.levels(&settings, true).running, "stopped at {at} ms");
         }
         // Not polled for 2 s: it stops, and a later poll does not revive it.
         now.store(4_500 + meter::METER_LEASE_MS, Ordering::SeqCst);
         assert!(!state.meter.running());
-        assert!(!state.levels(&settings).running);
+        assert!(!state.levels(&settings, true).running);
         now.store(4_500 + meter::METER_LEASE_MS + 10, Ordering::SeqCst);
         assert!(!state.meter.running(), "a late poll started it again");
         state.meter.stop();
+    }
+
+    /// A microphone stream for the meter, its close seen by the test.
+    struct Mic(Arc<AtomicBool>);
+
+    impl meter::Drain for Mic {
+        fn drain(&mut self) {}
+    }
+
+    impl Drop for Mic {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Opens a [`Mic`], counting the opens.
+    fn open_mic(
+        opens: &Arc<AtomicUsize>,
+        closed: &Arc<AtomicBool>,
+    ) -> impl FnOnce(Result<String, meter::MeterVoice>) -> Result<Mic, meter::MeterVoice> + Send + 'static
+    {
+        let (opens, closed) = (Arc::clone(opens), Arc::clone(closed));
+        move |endpoint| {
+            assert_eq!(endpoint.as_deref(), Ok("mic"));
+            opens.fetch_add(1, Ordering::SeqCst);
+            Ok(Mic(closed))
+        }
+    }
+
+    fn wait_closed(closed: &AtomicBool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !closed.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "the microphone stays open");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_poll_with_the_board_minimised_ends_the_meter_and_its_microphone() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = SoundboardState::with_cache_dir(dir.path().to_path_buf());
+        let settings = SoundboardSettings::default();
+        let (opens, closed) = (
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let started = state.start_meter(true, || Ok("mic".to_owned()), open_mic(&opens, &closed));
+        assert_eq!(started, Some(meter::MeterVoice::Ok));
+        assert!(state.levels(&settings, true).running);
+        // Minimised, the page may still poll: the poll ends the meter.
+        assert!(
+            !state.levels(&settings, false).running,
+            "renewed off screen"
+        );
+        assert!(!state.meter.running(), "the meter runs on off screen");
+        wait_closed(&closed);
+        // Shown again, a poll alone does not revive it.
+        assert!(!state.levels(&settings, true).running, "a poll revived it");
+        state.meter.stop();
+    }
+
+    #[test]
+    fn a_start_with_the_board_minimised_opens_nothing_until_it_shows_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = SoundboardState::with_cache_dir(dir.path().to_path_buf());
+        let (opens, closed) = (
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let helper_runs = AtomicUsize::new(0);
+        let find = || {
+            helper_runs.fetch_add(1, Ordering::SeqCst);
+            Ok("mic".to_owned())
+        };
+        assert_eq!(
+            state.start_meter(false, find, open_mic(&opens, &closed)),
+            None
+        );
+        assert_eq!(opens.load(Ordering::SeqCst), 0, "opened off screen");
+        assert_eq!(
+            helper_runs.load(Ordering::SeqCst),
+            0,
+            "the helper ran off screen"
+        );
+        assert!(!state.meter.running(), "started off screen");
+        // Restored: the next start opens the microphone.
+        let find = || Ok("mic".to_owned());
+        assert_eq!(
+            state.start_meter(true, find, open_mic(&opens, &closed)),
+            Some(meter::MeterVoice::Ok)
+        );
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+        assert!(state.meter.running());
+        // Minimised while running: a start ends it and closes the stream.
+        let find = || Ok("mic".to_owned());
+        let again = Arc::new(AtomicBool::new(false));
+        assert_eq!(
+            state.start_meter(false, find, open_mic(&opens, &again)),
+            None
+        );
+        assert!(!state.meter.running(), "a start off screen kept it running");
+        wait_closed(&closed);
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
     }
 
     #[test]

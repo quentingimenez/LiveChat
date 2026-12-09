@@ -1117,8 +1117,12 @@ mod tests {
     #[test]
     fn a_stop_between_a_decoding_and_its_delivery_wins() {
         let dir = tempfile::tempdir().unwrap();
-        let state = state(&dir, &["a", "b"]);
-        let synced = snapshot(json!([entry("ia", None, "a"), entry("ib", None, "b")]));
+        let state = state(&dir, &["a", "b", "c"]);
+        let synced = snapshot(json!([
+            entry("ia", None, "a"),
+            entry("ib", None, "b"),
+            entry("ic", None, "c")
+        ]));
         state.replace_snapshot(Some(synced.clone()));
         state.cache.track(Some(&synced));
         let play = SoundboardAction::Play {
@@ -1153,7 +1157,20 @@ mod tests {
             );
             assert!(!state.is_audible(), "{action:?} started after the stop");
         }
-        // A play after the stop plays.
+        // A sound not decoded yet, asked for after the stop, is decoded and
+        // handed over like any other: it plays.
+        let late = SoundboardAction::Play {
+            item_id: "ic".into(),
+        };
+        assert_eq!(state.run(&late), Ok(()));
+        decode_all(&state);
+        assert_eq!(playing(&state), ["ic"]);
+        assert_eq!(state.run(&SoundboardAction::Stop), Ok(()));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !state.playback().playing.is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // A decoded sound played after the stop plays too.
         assert_eq!(state.run(&play), Ok(()));
         assert_eq!(playing(&state), ["ia"]);
         let engine = lock(&state.engine).take();

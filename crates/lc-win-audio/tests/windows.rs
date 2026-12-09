@@ -25,15 +25,64 @@ fn every_capture_endpoint_id_is_one_the_helper_installs_on() {
         assert!(!device.name.is_empty());
     }
     assert!(devices.iter().filter(|device| device.default).count() <= 1);
+    // The default recording device is one that records.
+    assert!(devices
+        .iter()
+        .all(|device| !device.default || device.active));
+    let mut ids: Vec<&str> = devices.iter().map(|device| device.id.as_str()).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids.len(), devices.len(), "an endpoint is listed twice");
 }
 
 #[test]
-fn the_capture_endpoints_are_listed_when_windows_has_some() {
+fn the_active_capture_endpoints_are_listed_when_windows_has_some() {
     // The legacy waveIn API counts the active capture devices on its own.
     // SAFETY: plain call without arguments.
     let wave_in = unsafe { windows::Win32::Media::Audio::waveInGetNumDevs() };
-    let listed = capture_devices().unwrap().len();
-    assert_eq!(wave_in > 0, listed > 0, "waveIn {wave_in}, listed {listed}");
+    let active = capture_devices()
+        .unwrap()
+        .iter()
+        .filter(|device| device.active)
+        .count();
+    assert_eq!(wave_in > 0, active > 0, "waveIn {wave_in}, active {active}");
+}
+
+#[test]
+fn the_unplugged_capture_endpoints_are_listed_too() {
+    use windows::Win32::Media::Audio::{
+        eCapture, IMMDeviceEnumerator, MMDeviceEnumerator, DEVICE_STATE, DEVICE_STATEMASK_ALL,
+        DEVICE_STATE_ACTIVE,
+    };
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
+    };
+    // Windows counts them itself: every endpoint, then the active ones.
+    // SAFETY: COM is initialised on this test thread (a second call only
+    // answers S_FALSE); the interfaces are released when dropped.
+    let (all, active) = unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).unwrap();
+        let count = |mask: DEVICE_STATE| {
+            enumerator
+                .EnumAudioEndpoints(eCapture, mask)
+                .and_then(|collection| collection.GetCount())
+                .unwrap()
+        };
+        (
+            count(DEVICE_STATE(DEVICE_STATEMASK_ALL)),
+            count(DEVICE_STATE_ACTIVE),
+        )
+    };
+    let devices = capture_devices().unwrap();
+    assert_eq!(
+        devices.len(),
+        all as usize,
+        "every capture endpoint is listed"
+    );
+    let listed_active = devices.iter().filter(|device| device.active).count();
+    assert_eq!(listed_active, active as usize, "the active ones are marked");
 }
 
 #[test]

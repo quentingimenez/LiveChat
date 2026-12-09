@@ -1,9 +1,11 @@
 //! Microphone set-up of the soundboard (settings « Micro (soundboard) »).
 //!
-//! The APO is installed on one capture endpoint by `lc-mic-setup`, which the
-//! overlay ships in its `mic/` resource folder and runs elevated (one UAC
-//! prompt per change). The board reads the state with `lc-mic-setup status`,
-//! run without elevation, and lists the active microphones itself. The test
+//! The APO is installed on the capture endpoints the member ticks by
+//! `lc-mic-setup`, which the overlay ships in its `mic/` resource folder and
+//! runs elevated (one UAC prompt and one audio engine restart per change,
+//! whatever the number of microphones). The board reads the state with
+//! `lc-mic-setup status`, run without elevation, and lists the microphones
+//! itself (the unplugged ones too, when the APO is on them). The test
 //! sound is a short chime produced into the APO's shared section, so the
 //! user hears in Discord (or any application using the microphone) that the
 //! set-up works.
@@ -13,7 +15,7 @@
 
 use std::path::{Path, PathBuf};
 
-use lc_mic_setup::cli::{parse_endpoint, Command, Exit};
+use lc_mic_setup::cli::{parse_args, parse_endpoint, Command, Exit, MAX_ENDPOINTS};
 use lc_mic_setup::status::Status;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -40,6 +42,18 @@ pub fn helper_candidates(resource_dir: Option<&Path>, exe_dir: Option<&Path>) ->
     candidates
 }
 
+/// A microphone Windows knows, plugged in or not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KnownMic {
+    /// `{0.0.1.00000000}.{guid}`, as `IMMDevice::GetId` gives it.
+    pub id: String,
+    pub name: String,
+    /// The default recording device.
+    pub default: bool,
+    /// Plugged in and enabled.
+    pub active: bool,
+}
+
 /// One microphone of the list.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -47,9 +61,20 @@ pub struct MicDevice {
     pub id: String,
     pub name: String,
     pub default: bool,
+    /// Its effect list names the APO.
+    pub equipped: bool,
+    /// The APO was installed on it and Windows took it off (driver
+    /// update): « Réparer » puts it back.
+    pub lost: bool,
+    /// Not plugged in (or disabled): listed only when it is equipped or
+    /// lost.
+    pub unplugged: bool,
 }
 
-/// What the settings section shows.
+/// Name of a microphone the APO is on that Windows does not list.
+pub const UNKNOWN_MIC_NAME: &str = "Micro inconnu";
+
+/// What the settings section and the Soundboard tab's banner show.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MicSetupView {
@@ -60,58 +85,90 @@ pub struct MicSetupView {
     pub unavailable_reason: Option<String>,
     /// Version of the APO this overlay installs.
     pub bundled_version: Option<u32>,
-    /// The APO is installed.
+    /// Our installation record is there.
     pub installed: bool,
     /// Version of the installed APO.
     pub installed_version: Option<u32>,
-    /// The capture endpoint the APO is set on.
-    pub endpoint: Option<String>,
-    /// Its name, when it is plugged in.
-    pub endpoint_name: Option<String>,
-    /// The kill switch is on: the APO passes the microphone through.
+    /// The kill switch is on: the APO passes the microphones through.
     pub disabled: bool,
-    /// « Réparer » is needed (class missing, older DLL).
+    /// « Réparer » is needed (class missing, older DLL, a microphone
+    /// Windows took the APO from).
     pub needs_repair: bool,
-    /// A registration is left without an installation record: only
-    /// « Retirer » cleans it.
+    /// A registration or microphones carrying the APO are left without an
+    /// installation record: « Tout retirer » cleans them.
     pub orphan: bool,
-    /// Active microphones.
+    /// The active microphones, and the unplugged ones that are equipped or
+    /// lost, in the order Windows lists them.
     pub devices: Vec<MicDevice>,
 }
 
 /// Builds the view from the helper's status (or why it is not available)
-/// and the active microphones.
-pub fn build_view(status: Result<Status, String>, devices: Vec<MicDevice>) -> MicSetupView {
+/// and the microphones Windows knows.
+pub fn build_view(status: Result<Status, String>, known: Vec<KnownMic>) -> MicSetupView {
     let status = match status {
         Ok(status) => status,
         Err(reason) => {
             return MicSetupView {
                 unavailable_reason: Some(reason),
-                devices,
+                devices: known
+                    .into_iter()
+                    .filter(|mic| mic.active)
+                    .map(|mic| listed(mic, false, false))
+                    .collect(),
                 ..MicSetupView::default()
             };
         }
     };
+    let names = |list: &[String], id: &str| list.iter().any(|known| same_endpoint(known, id));
+    let mut devices: Vec<MicDevice> = known
+        .iter()
+        .map(|mic| {
+            let equipped = names(&status.endpoints, &mic.id);
+            let lost = names(&status.lost, &mic.id);
+            listed(mic.clone(), equipped, lost)
+        })
+        .filter(|device| !device.unplugged || device.equipped || device.lost)
+        .collect();
+    // A microphone the APO is on but Windows does not list (the list
+    // failed) is still shown: the board must not believe it is off.
+    for (list, lost) in [(&status.endpoints, false), (&status.lost, true)] {
+        for id in list {
+            if !known.iter().any(|mic| same_endpoint(&mic.id, id))
+                && !devices.iter().any(|device| same_endpoint(&device.id, id))
+            {
+                devices.push(MicDevice {
+                    id: id.clone(),
+                    name: UNKNOWN_MIC_NAME.to_owned(),
+                    default: false,
+                    equipped: !lost,
+                    lost,
+                    unplugged: true,
+                });
+            }
+        }
+    }
     let installed = status.installed.as_ref();
-    let endpoint = installed.and_then(|i| i.endpoint.clone());
-    let endpoint_name = endpoint.as_deref().and_then(|id| {
-        devices
-            .iter()
-            .find(|device| same_endpoint(&device.id, id))
-            .map(|device| device.name.clone())
-    });
     MicSetupView {
         available: true,
         unavailable_reason: None,
         bundled_version: Some(status.bundled_version),
         installed: installed.is_some(),
         installed_version: installed.and_then(|i| i.version),
-        endpoint,
-        endpoint_name,
         disabled: installed.is_some_and(|i| i.disabled),
         needs_repair: status.needs_repair(),
-        orphan: status.registered && installed.is_none(),
+        orphan: installed.is_none() && (status.registered || !status.endpoints.is_empty()),
         devices,
+    }
+}
+
+fn listed(mic: KnownMic, equipped: bool, lost: bool) -> MicDevice {
+    MicDevice {
+        id: mic.id,
+        name: mic.name,
+        default: mic.default,
+        equipped,
+        lost,
+        unplugged: !mic.active,
     }
 }
 
@@ -141,13 +198,14 @@ pub fn failure_since(status: &Status, started: u64) -> Option<&str> {
         .map(|failure| failure.message.as_str())
 }
 
-/// Payload of `mic_setup_run`.
+/// Payload of `mic_setup_run`: `endpoints` only with `install`, the
+/// microphones the APO must be on afterwards (the others are put back).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MicRunPayload {
     pub action: String,
     #[serde(default)]
-    pub endpoint: Option<String>,
+    pub endpoints: Option<Vec<String>>,
 }
 
 /// The helper command for a `mic_setup_run` payload; `sid` is the overlay
@@ -160,7 +218,7 @@ pub fn command_for(
     let payload: MicRunPayload =
         serde_json::from_value(payload.clone()).map_err(|_| "bad_request")?;
     let simple = |command: Command| {
-        if payload.endpoint.is_some() {
+        if payload.endpoints.is_some() {
             Err("bad_request")
         } else {
             Ok(command)
@@ -168,15 +226,24 @@ pub fn command_for(
     };
     match payload.action.as_str() {
         "install" => {
-            let endpoint = payload
-                .endpoint
-                .as_deref()
-                .and_then(parse_endpoint)
+            let ids = payload.endpoints.as_deref().unwrap_or_default();
+            let endpoints = ids
+                .iter()
+                .map(|id| parse_endpoint(id))
+                .collect::<Option<Vec<_>>>()
+                .filter(|endpoints| !endpoints.is_empty())
                 .ok_or("bad_endpoint")?;
+            if endpoints.len() > MAX_ENDPOINTS {
+                return Err("too_many");
+            }
             let sid = sid()
                 .filter(|sid| lc_mic_ring::is_valid_sid(sid))
                 .ok_or("no_user")?;
-            Ok(Command::Install { endpoint, sid })
+            let command = Command::Install { endpoints, sid };
+            // What the helper will refuse (the same microphone twice) is
+            // refused here, before the UAC prompt.
+            parse_args(&command.to_args()).map_err(|_| "bad_request")?;
+            Ok(command)
         }
         "repair" => simple(Command::Repair),
         "uninstall" => simple(Command::Uninstall),
@@ -208,7 +275,7 @@ pub fn reason_for_exit(code: i32) -> Option<&'static str> {
 pub struct MicRunResponse {
     pub ok: bool,
     /// `cancelled` (UAC refused), `busy`, `unavailable`, `bad_request`,
-    /// `bad_endpoint`, `no_user`, `failed` or a reason of
+    /// `bad_endpoint`, `too_many`, `no_user`, `failed` or a reason of
     /// [`reason_for_exit`].
     pub reason: Option<String>,
     /// The state after the run.
@@ -334,7 +401,7 @@ mod platform {
     use lc_mic_setup::status::{unix_now, Status};
 
     use super::{
-        build_view, command_for, failure_since, reason_for_exit, status_from_output, MicDevice,
+        build_view, command_for, failure_since, reason_for_exit, status_from_output, KnownMic,
         MicRunResponse, MicSetupView, MicTestResponse, TestTone,
     };
 
@@ -369,14 +436,15 @@ mod platform {
         }
     }
 
-    fn devices() -> Vec<MicDevice> {
+    fn devices() -> Vec<KnownMic> {
         match capture_devices() {
             Ok(devices) => devices
                 .into_iter()
-                .map(|device| MicDevice {
+                .map(|device| KnownMic {
                     id: device.id,
                     name: device.name,
                     default: device.default,
+                    active: device.active,
                 })
                 .collect(),
             Err(error) => {
@@ -405,8 +473,8 @@ mod platform {
         }
     }
 
-    /// The section's view: helper status plus the active microphones.
-    /// Blocking (runs the helper).
+    /// The section's view: helper status plus the microphones Windows
+    /// knows. Blocking (runs the helper).
     pub fn read_view(helper: Option<&Path>) -> MicSetupView {
         build_view(read_status(helper), devices())
     }
@@ -604,9 +672,11 @@ mod platform {
 
         #[test]
         fn the_view_reads_the_helper_and_lists_the_microphones() {
+            // Nothing is equipped: only the plugged microphones are listed.
             let listed: Vec<String> = capture_devices()
                 .unwrap()
                 .into_iter()
+                .filter(|device| device.active)
                 .map(|device| device.id)
                 .collect();
             let ids = |view: &MicSetupView| -> Vec<String> {
@@ -879,30 +949,63 @@ mod tests {
     use lc_mic_setup::status::Installed;
     use serde_json::json;
 
-    const ENDPOINT: &str = "{0.0.1.00000000}.{6E0A2D4C-1B7F-4A39-9C2E-5D8B7F1A0C33}";
+    const MV7: &str = "{0.0.1.00000000}.{6E0A2D4C-1B7F-4A39-9C2E-5D8B7F1A0C33}";
+    const HEADSET: &str = "{0.0.1.00000000}.{AAAAAAAA-0000-0000-0000-000000000000}";
+    const USB: &str = "{0.0.1.00000000}.{DDDDDDDD-0000-0000-0000-000000000000}";
     const SID: &str = "S-1-5-21-1004336348-1177238915-682003330-1001";
 
-    fn device(id: &str, name: &str, default: bool) -> MicDevice {
-        MicDevice {
+    fn mic(id: &str, name: &str, default: bool, active: bool) -> KnownMic {
+        KnownMic {
             id: id.to_owned(),
             name: name.to_owned(),
             default,
+            active,
         }
     }
 
-    fn installed_status(registered: bool, version: Option<u32>) -> Status {
+    /// The headset (default) and the MV7 plugged in, a USB microphone not.
+    fn known() -> Vec<KnownMic> {
+        vec![
+            mic(HEADSET, "Casque", true, true),
+            mic(MV7, "Shure MV7", false, true),
+            mic(USB, "Micro USB", false, false),
+        ]
+    }
+
+    /// The helper's status: our record, the class registered, the APO on
+    /// `endpoints` (as the registry gives them, in lower case).
+    fn status_on(endpoints: &[&str]) -> Status {
         Status {
             bundled_version: 2,
-            registered,
+            registered: true,
             installed: Some(Installed {
-                version,
-                endpoint: Some(ENDPOINT.to_ascii_lowercase()),
+                version: Some(2),
                 dll: None,
                 disabled: false,
-                backup: true,
             }),
+            endpoints: endpoints.iter().map(|id| id.to_ascii_lowercase()).collect(),
+            lost: Vec::new(),
             last_failure: None,
         }
+    }
+
+    fn nothing() -> Status {
+        Status {
+            bundled_version: 2,
+            ..Status::default()
+        }
+    }
+
+    /// `(id, equipped, lost, unplugged)` of each microphone listed.
+    fn rows(view: &MicSetupView) -> Vec<(String, bool, bool, bool)> {
+        view.devices
+            .iter()
+            .map(|d| (d.id.clone(), d.equipped, d.lost, d.unplugged))
+            .collect()
+    }
+
+    fn row(id: &str, equipped: bool, lost: bool, unplugged: bool) -> (String, bool, bool, bool) {
+        (id.to_owned(), equipped, lost, unplugged)
     }
 
     #[test]
@@ -926,75 +1029,149 @@ mod tests {
     }
 
     #[test]
-    fn an_installation_names_its_microphone_whatever_the_case_of_its_id() {
-        let devices = vec![
-            device(
-                "{0.0.1.00000000}.{aaaaaaaa-0000-0000-0000-000000000000}",
-                "Casque",
-                true,
-            ),
-            device(ENDPOINT, "Shure MV7", false),
-        ];
-        let view = build_view(Ok(installed_status(true, Some(2))), devices.clone());
+    fn the_microphones_the_apo_is_on_are_marked_whatever_the_case_of_their_ids() {
+        let view = build_view(Ok(status_on(&[MV7, HEADSET])), known());
         assert!(view.available && view.installed && !view.needs_repair && !view.orphan);
-        assert_eq!(view.endpoint_name.as_deref(), Some("Shure MV7"));
         assert_eq!(view.installed_version, Some(2));
         assert_eq!(view.bundled_version, Some(2));
-        assert_eq!(view.devices, devices);
+        assert_eq!(
+            rows(&view),
+            vec![
+                row(HEADSET, true, false, false),
+                row(MV7, true, false, false)
+            ],
+            "in the order Windows lists them; the unplugged one is left out"
+        );
+        assert_eq!(view.devices[0].name, "Casque");
+        assert!(view.devices[0].default && !view.devices[1].default);
     }
 
     #[test]
-    fn an_unplugged_microphone_has_no_name() {
-        let view = build_view(Ok(installed_status(true, Some(2))), Vec::new());
-        assert!(view.installed);
-        assert_eq!(view.endpoint_name, None);
+    fn an_unplugged_microphone_is_listed_only_when_the_apo_is_or_was_on_it() {
+        let view = build_view(Ok(status_on(&[USB])), known());
+        assert_eq!(
+            rows(&view),
+            vec![
+                row(HEADSET, false, false, false),
+                row(MV7, false, false, false),
+                row(USB, true, false, true),
+            ]
+        );
+        assert_eq!(view.devices[2].name, "Micro USB");
+        let mut lost = status_on(&[]);
+        lost.lost = vec![USB.to_ascii_lowercase()];
+        let view = build_view(Ok(lost), known());
+        assert_eq!(
+            view.devices.last(),
+            Some(&MicDevice {
+                id: USB.to_owned(),
+                name: "Micro USB".to_owned(),
+                default: false,
+                equipped: false,
+                lost: true,
+                unplugged: true,
+            })
+        );
+    }
+
+    #[test]
+    fn a_microphone_windows_took_the_apo_from_is_marked_lost() {
+        let mut status = status_on(&[HEADSET]);
+        status.lost = vec![MV7.to_ascii_lowercase()];
+        let view = build_view(Ok(status), known());
+        assert!(view.needs_repair, "a lost microphone calls for the repair");
+        assert_eq!(
+            rows(&view),
+            vec![
+                row(HEADSET, true, false, false),
+                row(MV7, false, true, false)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_microphone_the_apo_is_on_that_windows_does_not_list_is_still_shown() {
+        let mut status = status_on(&[MV7]);
+        status.lost = vec![USB.to_ascii_lowercase()];
+        // The list failed: the board must not believe the APO is on nothing.
+        let view = build_view(Ok(status), Vec::new());
+        assert_eq!(
+            rows(&view),
+            vec![
+                row(&MV7.to_ascii_lowercase(), true, false, true),
+                row(&USB.to_ascii_lowercase(), false, true, true),
+            ]
+        );
+        assert!(view
+            .devices
+            .iter()
+            .all(|d| d.name == UNKNOWN_MIC_NAME && !d.default));
     }
 
     #[test]
     fn repair_and_orphans_come_from_the_status() {
-        assert!(build_view(Ok(installed_status(true, Some(1))), Vec::new()).needs_repair);
-        assert!(build_view(Ok(installed_status(false, Some(2))), Vec::new()).needs_repair);
-        let orphan = Status {
-            bundled_version: 2,
+        let mut older = status_on(&[MV7]);
+        older.installed = Some(Installed {
+            version: Some(1),
+            dll: None,
+            disabled: false,
+        });
+        assert!(build_view(Ok(older), known()).needs_repair);
+        let mut unregistered = status_on(&[MV7]);
+        unregistered.registered = false;
+        assert!(build_view(Ok(unregistered), known()).needs_repair);
+        let mut disabled = status_on(&[MV7]);
+        disabled.installed = Some(Installed {
+            version: Some(2),
+            dll: None,
+            disabled: true,
+        });
+        let view = build_view(Ok(disabled), known());
+        assert!(view.disabled && !view.needs_repair);
+
+        let registration = Status {
             registered: true,
-            installed: None,
-            last_failure: None,
+            ..nothing()
         };
-        let view = build_view(Ok(orphan), Vec::new());
+        let view = build_view(Ok(registration), known());
         assert!(view.orphan && !view.installed && !view.needs_repair);
-        let nothing = Status {
-            bundled_version: 2,
-            registered: false,
-            installed: None,
-            last_failure: None,
+        let leftover = Status {
+            endpoints: vec![MV7.to_ascii_lowercase()],
+            ..nothing()
         };
-        let view = build_view(Ok(nothing), Vec::new());
-        assert!(view.available && !view.orphan && !view.installed);
+        let view = build_view(Ok(leftover), known());
+        assert!(
+            view.orphan,
+            "a microphone carrying the APO without a record"
+        );
+        assert!(view.devices[1].equipped);
+        let view = build_view(Ok(nothing()), known());
+        assert!(view.available && !view.orphan && !view.installed && !view.disabled);
+        assert!(view.devices.iter().all(|d| !d.equipped && !d.lost));
     }
 
     #[test]
-    fn without_a_helper_the_section_is_unavailable_but_lists_the_microphones() {
-        let devices = vec![device(ENDPOINT, "Micro", true)];
-        let view = build_view(Err("missing_helper".to_owned()), devices.clone());
+    fn without_a_helper_the_section_is_unavailable_but_lists_the_plugged_microphones() {
+        let view = build_view(Err("missing_helper".to_owned()), known());
         assert!(!view.available && !view.installed);
         assert_eq!(view.unavailable_reason.as_deref(), Some("missing_helper"));
-        assert_eq!(view.devices, devices);
+        assert_eq!(
+            rows(&view),
+            vec![
+                row(HEADSET, false, false, false),
+                row(MV7, false, false, false)
+            ]
+        );
     }
 
     #[test]
     fn the_status_is_read_only_from_its_two_exit_codes() {
-        let text = installed_status(true, Some(2)).to_text();
+        let text = status_on(&[MV7]).to_text();
+        assert_eq!(status_from_output(Some(0), &text), Ok(status_on(&[MV7])));
         assert_eq!(
-            status_from_output(Some(0), &text),
-            Ok(installed_status(true, Some(2)))
+            status_from_output(Some(4), &nothing().to_text()),
+            Ok(nothing())
         );
-        let empty = Status {
-            bundled_version: 2,
-            registered: false,
-            installed: None,
-            last_failure: None,
-        };
-        assert_eq!(status_from_output(Some(4), &empty.to_text()), Ok(empty));
         for code in [None, Some(1), Some(3), Some(7)] {
             assert_eq!(
                 status_from_output(code, &text),
@@ -1012,7 +1189,7 @@ mod tests {
     fn only_a_failure_of_this_run_is_reported() {
         use lc_mic_setup::status::LastFailure;
         let started = 1_765_000_000;
-        let mut status = installed_status(true, Some(2));
+        let mut status = status_on(&[MV7]);
         assert_eq!(failure_since(&status, started), None, "no failure");
         for (at, reported) in [
             (started - 60, false),
@@ -1029,45 +1206,76 @@ mod tests {
         }
     }
 
+    fn install(endpoints: &[&str]) -> Value {
+        json!({ "action": "install", "endpoints": endpoints })
+    }
+
     #[test]
-    fn install_takes_a_capture_endpoint_and_the_user_sid() {
-        let command = command_for(
-            &json!({ "action": "install", "endpoint": ENDPOINT }),
-            || Some(SID.to_owned()),
-        );
+    fn install_takes_the_ticked_capture_endpoints_and_the_user_sid() {
+        let sid = || Some(SID.to_owned());
         assert_eq!(
-            command,
+            command_for(&install(&[HEADSET, MV7]), sid),
             Ok(Command::Install {
-                endpoint: parse_endpoint(ENDPOINT).unwrap(),
+                endpoints: vec![
+                    parse_endpoint(HEADSET).unwrap(),
+                    parse_endpoint(MV7).unwrap()
+                ],
                 sid: SID.to_owned()
             })
         );
         assert_eq!(
-            command_for(&json!({ "action": "install" }), || Some(SID.to_owned())),
-            Err("bad_endpoint")
+            command_for(&install(&[MV7]), sid),
+            Ok(Command::Install {
+                endpoints: vec![parse_endpoint(MV7).unwrap()],
+                sid: SID.to_owned()
+            })
         );
-        assert_eq!(
-            command_for(
-                &json!({ "action": "install", "endpoint": "{0.0.0.00000000}.{6E0A2D4C-1B7F-4A39-9C2E-5D8B7F1A0C33}" }),
-                || Some(SID.to_owned())
+        for (payload, why) in [
+            (json!({ "action": "install" }), "no microphone"),
+            (install(&[]), "an empty list"),
+            (
+                install(&[
+                    MV7,
+                    "{0.0.0.00000000}.{6E0A2D4C-1B7F-4A39-9C2E-5D8B7F1A0C33}",
+                ]),
+                "a render endpoint",
             ),
-            Err("bad_endpoint"),
-            "a render endpoint is refused"
-        );
+            (install(&["Shure MV7"]), "a name"),
+        ] {
+            assert_eq!(command_for(&payload, sid), Err("bad_endpoint"), "{why}");
+        }
+        assert_eq!(command_for(&install(&[MV7]), || None), Err("no_user"));
         assert_eq!(
-            command_for(
-                &json!({ "action": "install", "endpoint": ENDPOINT }),
-                || None
-            ),
-            Err("no_user")
-        );
-        assert_eq!(
-            command_for(
-                &json!({ "action": "install", "endpoint": ENDPOINT }),
-                || Some("S-1-5-21-1)(A;;GA;;;WD".to_owned())
-            ),
+            command_for(&install(&[MV7]), || Some(
+                "S-1-5-21-1)(A;;GA;;;WD".to_owned()
+            )),
             Err("no_user"),
             "a SID is pasted into SDDL: nothing else passes"
+        );
+    }
+
+    #[test]
+    fn install_refuses_a_microphone_twice_and_more_than_the_ring_serves() {
+        let sid = || Some(SID.to_owned());
+        assert_eq!(
+            command_for(&install(&[MV7, &MV7.to_ascii_lowercase()]), sid),
+            Err("bad_request"),
+            "the same microphone twice"
+        );
+        let ids: Vec<String> = (0..=MAX_ENDPOINTS)
+            .map(|n| format!("{{0.0.1.00000000}}.{{{n:08X}-0000-0000-0000-000000000000}}"))
+            .collect();
+        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        assert_eq!(
+            command_for(&install(&refs), || panic!(
+                "SID asked for too many microphones"
+            )),
+            Err("too_many")
+        );
+        let most = command_for(&install(&refs[..MAX_ENDPOINTS]), sid);
+        assert!(
+            matches!(most, Ok(Command::Install { ref endpoints, .. }) if endpoints.len() == MAX_ENDPOINTS),
+            "{most:?}"
         );
     }
 
@@ -1084,23 +1292,18 @@ mod tests {
     #[test]
     fn other_payloads_are_refused() {
         let sid = || Some(SID.to_owned());
-        assert_eq!(
-            command_for(&json!({ "action": "format" }), sid),
-            Err("bad_request")
-        );
-        assert_eq!(command_for(&json!({}), sid), Err("bad_request"));
-        assert_eq!(command_for(&json!("install"), sid), Err("bad_request"));
-        assert_eq!(
-            command_for(&json!({ "action": "repair", "endpoint": ENDPOINT }), sid),
-            Err("bad_request")
-        );
-        assert_eq!(
-            command_for(
-                &json!({ "action": "install", "endpoint": ENDPOINT, "args": "--x" }),
-                sid
-            ),
-            Err("bad_request")
-        );
+        for payload in [
+            json!({ "action": "format" }),
+            json!({}),
+            json!("install"),
+            json!({ "action": "repair", "endpoints": [MV7] }),
+            json!({ "action": "uninstall", "endpoints": [] }),
+            json!({ "action": "install", "endpoint": MV7 }),
+            json!({ "action": "install", "endpoints": MV7 }),
+            json!({ "action": "install", "endpoints": [MV7], "args": "--x" }),
+        ] {
+            assert_eq!(command_for(&payload, sid), Err("bad_request"), "{payload}");
+        }
     }
 
     #[test]

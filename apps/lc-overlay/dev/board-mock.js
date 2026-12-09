@@ -31,9 +31,11 @@
 // l'annulation), overlay_check_updates et board_take_pending_view.
 // Raccourcis perdus : shortcut_conflicts_get (`?lostshortcut` : le raccourci
 // d'arrêt refusé par Windows ; `__mock.setShortcutConflicts(list)`).
-// Micro de la soundboard : mic_setup_status / mic_setup_run / mic_test_sound
-// sur `__mock.mic` (`?mic=missing` : composant absent ; le micro « Refus »
-// simule une invite UAC refusée).
+// Micros de la soundboard : mic_setup_status / mic_setup_run / mic_test_sound
+// sur `__mock.mic` (`?mic=missing` : composant absent ; `installed`,
+// `unplugged`, `repair`, `disabled` : composant sur le MV7, sur un micro
+// débranché seulement, retiré du MV7 par Windows, désactivé ; sans `?mic` :
+// aucun micro équipé ; le micro « Refus » simule une invite UAC refusée).
 // Moteur de la soundboard : section `soundboard` des réglages (patch fusionné
 // tel quel) et soundboard_outputs_get (deux sorties, la première par défaut) ;
 // vu-mètre : soundboard_meter_start / _stop et soundboard_levels_get (bail de
@@ -503,11 +505,6 @@
   // Draft layouts sent by the live preview, oldest first.
   const previewLayouts = [];
 
-  // Soundboard microphone (settings « Micro (soundboard) »): the state the
-  // shell reports, changed by `mic_setup_run` as the elevated helper would.
-  // `?mic=missing` simulates a build without the helper; a run on the
-  // microphone named « Refus » simulates a refused UAC prompt.
-  const micParam = new URLSearchParams(location.search).get('mic');
   // Global shortcuts the shell could not register: `shortcut_conflicts_get`
   // and `overlay://shortcut-conflicts`. `?lostshortcut` starts with the stop
   // shortcut refused by Windows; `__mock.setShortcutConflicts(list)` pushes a
@@ -521,24 +518,55 @@
     emit('overlay://shortcut-conflicts', shortcutConflicts());
   }
 
+  // Soundboard microphones (settings « Micro (soundboard) », banner of the
+  // Soundboard tab): the state the shell reports, changed by `mic_setup_run`
+  // as the elevated helper would. `?mic=missing`: a build without the helper;
+  // `?mic=installed`: on the MV7; `?mic=unplugged`: only on an unplugged
+  // microphone; `?mic=repair`: Windows took it off the MV7; `?mic=disabled`.
+  // A run that includes the microphone named « Refus » simulates a refused
+  // UAC prompt.
+  const micParam = new URLSearchParams(location.search).get('mic');
+  const MIC_HEADSET = '{0.0.1.00000000}.{AAAAAAAA-1111-2222-3333-444444444444}';
+  const MIC_MV7 = '{0.0.1.00000000}.{6E0A2D4C-1B7F-4A39-9C2E-5D8B7F1A0C33}';
+  const MIC_USB = '{0.0.1.00000000}.{DDDDDDDD-0000-0000-0000-000000000000}';
   const mic = {
     available: micParam !== 'missing',
     unavailableReason: micParam === 'missing' ? 'missing_helper' : null,
-    bundledVersion: 1,
-    installed: false,
-    installedVersion: null,
-    endpoint: null,
-    endpointName: null,
-    disabled: false,
-    needsRepair: false,
-    orphan: false,
+    record: ['installed', 'unplugged', 'repair', 'disabled'].includes(micParam),
+    disabled: micParam === 'disabled',
+    equipped: micParam === 'installed' || micParam === 'disabled' ? [MIC_MV7.toLowerCase()] : micParam === 'unplugged' ? [MIC_USB.toLowerCase()] : [],
+    lost: micParam === 'repair' ? [MIC_MV7.toLowerCase()] : [],
     devices: [
-      { id: '{0.0.1.00000000}.{AAAAAAAA-1111-2222-3333-444444444444}', name: 'Casque (Arctis 7)', default: true },
-      { id: '{0.0.1.00000000}.{6E0A2D4C-1B7F-4A39-9C2E-5D8B7F1A0C33}', name: 'Shure MV7', default: false },
-      { id: '{0.0.1.00000000}.{BBBBBBBB-0000-0000-0000-000000000000}', name: 'Refus', default: false },
+      { id: MIC_HEADSET, name: 'Casque (Arctis 7)', default: true, plugged: true },
+      { id: MIC_MV7, name: 'Shure MV7', default: false, plugged: true },
+      { id: '{0.0.1.00000000}.{BBBBBBBB-0000-0000-0000-000000000000}', name: 'Refus', default: false, plugged: true },
+      { id: MIC_USB, name: 'Micro USB', default: false, plugged: false },
     ],
   };
-  const micCopy = () => JSON.parse(JSON.stringify(mic));
+  const micHas = (list, id) => list.includes(id.toLowerCase());
+  function micCopy() {
+    const devices = mic.devices
+      .map((device) => ({
+        id: device.id,
+        name: device.name,
+        default: device.default,
+        equipped: micHas(mic.equipped, device.id),
+        lost: micHas(mic.lost, device.id),
+        unplugged: !device.plugged,
+      }))
+      .filter((device) => !device.unplugged || device.equipped || device.lost);
+    return {
+      available: mic.available,
+      unavailableReason: mic.unavailableReason,
+      bundledVersion: 1,
+      installed: mic.record,
+      installedVersion: mic.record ? 1 : null,
+      disabled: mic.disabled,
+      needsRepair: mic.record && mic.lost.length > 0,
+      orphan: false,
+      devices,
+    };
+  }
 
   // Level meter of the settings (soundboard_meter_start / _stop /
   // soundboard_levels_get): like the shell, a 2 s lease that the start and
@@ -555,7 +583,9 @@
       meterRun.until = 0;
       return Promise.resolve({ voice: 'off_screen' });
     }
-    meterRun.voice = !mic.installed ? 'apo_missing' : mic.disabled || mic.needsRepair ? 'apo_disabled' : 'ok';
+    const view = micCopy();
+    const equipped = view.devices.some((device) => device.equipped);
+    meterRun.voice = !view.installed || !equipped ? 'apo_missing' : view.disabled || view.needsRepair ? 'apo_disabled' : 'ok';
     meterRun.until = Date.now() + METER_LEASE_MS;
     return Promise.resolve({ voice: meterRun.voice });
   }
@@ -592,37 +622,47 @@
     };
   }
   function micRun(payload) {
-    const device = mic.devices.find((d) => payload && d.id === payload.endpoint);
+    const answer = (reason) => ({ ok: reason === null, reason, view: micCopy() });
     if (!mic.available) {
-      return { ok: false, reason: 'unavailable', view: micCopy() };
+      return answer('unavailable');
     }
-    if (device && device.name === 'Refus') {
-      return { ok: false, reason: 'cancelled', view: micCopy() };
+    const ids = payload && Array.isArray(payload.endpoints) ? payload.endpoints : [];
+    const devices = ids.map((id) => mic.devices.find((device) => device.id.toLowerCase() === String(id).toLowerCase()));
+    if (devices.some((device) => device && device.name === 'Refus')) {
+      return answer('cancelled');
     }
     switch (payload && payload.action) {
       case 'install':
-        if (!device) {
-          return { ok: false, reason: 'bad_endpoint', view: micCopy() };
+        if (devices.length === 0 || devices.some((device) => !device)) {
+          return answer('bad_endpoint');
         }
-        Object.assign(mic, { installed: true, installedVersion: 1, endpoint: device.id.toLowerCase(), endpointName: device.name, needsRepair: false, orphan: false });
+        Object.assign(mic, { record: true, equipped: devices.map((device) => device.id.toLowerCase()), lost: [] });
         break;
       case 'repair':
-        mic.needsRepair = false;
+        if (!mic.record) {
+          return answer('not_installed');
+        }
+        Object.assign(mic, { equipped: [...mic.equipped, ...mic.lost], lost: [] });
         break;
       case 'uninstall':
-        Object.assign(mic, { installed: false, installedVersion: null, endpoint: null, endpointName: null, disabled: false, needsRepair: false, orphan: false });
+        Object.assign(mic, { record: false, disabled: false, equipped: [], lost: [] });
         break;
       case 'disable':
       case 'enable':
-        if (!mic.installed) {
-          return { ok: false, reason: 'not_installed', view: micCopy() };
+        if (!mic.record) {
+          return answer('not_installed');
         }
         mic.disabled = payload.action === 'disable';
         break;
       default:
-        return { ok: false, reason: 'bad_request', view: micCopy() };
+        return answer('bad_request');
     }
-    return { ok: true, reason: null, view: micCopy() };
+    return answer(null);
+  }
+  // The chime plays when an equipped microphone is plugged in and on.
+  function micTest() {
+    const plugged = mic.devices.some((device) => device.plugged && micHas(mic.equipped, device.id));
+    return !mic.record || mic.disabled || !plugged ? { ok: false, reason: 'mic_idle', readers: 0 } : { ok: true, reason: null, readers: 1 };
   }
 
   function validAccelerator(value) {
@@ -2698,7 +2738,7 @@
         }
         case 'mic_test_sound':
           return delay(60).then(() =>
-            !mic.installed || mic.disabled ? { ok: false, reason: 'mic_idle', readers: 0 } : { ok: true, reason: null, readers: 1 },
+            micTest(),
           );
         case 'soundboard_meter_start':
           return delay(300).then(meterStart);

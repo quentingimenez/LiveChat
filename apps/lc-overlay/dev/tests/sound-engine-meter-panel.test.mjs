@@ -28,7 +28,12 @@ const { view, byId } = installFakeSettingsDom(async (command) => {
     case 'soundboard_outputs_get':
       return { outputs: [] };
     case 'mic_setup_status':
-      return { available: true, installed: true, disabled: false, endpoint: 'mic', endpointName: 'Micro', devices: [] };
+      return {
+        available: true,
+        installed: true,
+        disabled: false,
+        devices: [{ id: 'mic', name: 'Micro', default: false, equipped: true, lost: false, unplugged: false }],
+      };
     case 'soundboard_levels_get':
       return { running: true, voiceDb: null, soundDb: null, voiceLufs: null, micGainDb: 0 };
     case 'soundboard_meter_start':

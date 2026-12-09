@@ -2,12 +2,13 @@
 
 La soundboard joue les sons du board **dans le micro de l'utilisateur**. Un effet audio
 Windows (APO) posé sur le micro mélange les sons que l'overlay lui envoie à la voix. Rien ne
-change dans Discord ni dans les jeux : ils lisent le micro comme avant.
+change dans Discord ni dans les jeux : ils lisent le micro comme avant. L'APO peut être posé
+sur plusieurs micros à la fois : la soundboard part dans chacun.
 
 Ce document décrit ce que la P2 livre : l'APO, son assistant d'installation, la section de
-réglages de l'overlay, l'installeur et la CI. Le prototype et ses constats sont dans
-[`poc-mic-apo-report.md`](poc-mic-apo-report.md) ; la mémoire partagée est décrite dans
-`crates/lc-mic-ring`.
+réglages de l'overlay, le bandeau de l'onglet Soundboard, l'installeur et la CI. Le prototype
+et ses constats sont dans [`poc-mic-apo-report.md`](poc-mic-apo-report.md) ; la mémoire
+partagée est décrite dans `crates/lc-mic-ring`.
 
 ## Les pièces
 
@@ -16,9 +17,9 @@ réglages de l'overlay, l'installeur et la CI. Le prototype et ses constats sont
 | `crates/lc-mic-ring` | Contrat partagé : disposition de la mémoire partagée, lecture côté APO, écriture côté overlay, nom et SDDL de la section, constantes d'installation (`install.rs` : CLSID, version, clés de registre, dossiers) |
 | `crates/lc-mic-apo` | La DLL chargée par `audiodg.exe` : un APO dans le slot **MFX**, objet COM agrégeable écrit à la main |
 | `apps/lc-mic-setup` | L'assistant lancé en administrateur : `install`, `uninstall`, `repair`, `status`, `disable`, `enable` |
-| `crates/lc-win-audio` | Les appels Windows de l'overlay : liste des micros, SID de l'utilisateur, lancement élevé, ouverture de la section (`MicLink`) |
+| `crates/lc-win-audio` | Les appels Windows de l'overlay : liste des micros (branchés ou non), SID de l'utilisateur, lancement élevé, ouverture de la section (`MicLink`) |
 | `apps/lc-overlay/src/soundboard/mic_setup.rs` | Les commandes `mic_setup_status`, `mic_setup_run`, `mic_test_sound` de la fenêtre board |
-| `web/app/core/mic-setup.js`, `web/app/views/mic-settings.js` | La section « Micro (soundboard) » de la page Paramètres |
+| `web/app/core/mic-setup.js`, `web/app/core/mic-state.js`, `web/app/views/mic-settings.js` | La section « Micro (soundboard) » de la page Paramètres et le bandeau de l'onglet Soundboard, qui partagent l'état lu |
 
 L'overlay ne contient toujours pas d'`unsafe` hors de `win32.rs` : tout l'`unsafe` audio est
 dans `lc-win-audio`, `lc-mic-apo` et l'assistant.
@@ -33,6 +34,10 @@ dans `lc-win-audio`, `lc-mic-apo` et l'assistant.
   flux ouvert, handle gardé ouvert pour toute la vie d'audiodg. La SDDL donne la lecture et
   l'écriture au seul utilisateur enregistré à l'installation, et un label d'intégrité moyenne
   refuse les processus en basse intégrité.
+- **Plusieurs micros** : chaque micro équipé ouvert par une application a sa propre instance
+  de l'APO dans audiodg, qui prend un slot de lecteur de la même section. L'assistant accepte
+  au plus `MAX_ENDPOINTS` micros, autant que l'anneau a de slots (`MAX_READERS`) : chacun peut
+  recevoir la soundboard en même temps.
 - **Micro intact par défaut** : sans producteur vivant (battement de plus de 250 ms), si le
   format n'est pas du float, si le slot ne peut pas être pris, ou si l'interrupteur `Disabled`
   est posé, le micro passe bit pour bit.
@@ -52,11 +57,11 @@ la fenêtre board) et attend son code de sortie. `status` tourne sans élévatio
 
 | Commande | Effet |
 |---|---|
-| `install --endpoint <id> --sid <SID>` | Copie la DLL dans `Program Files\LiveChat\MicApo\lc_mic_apo-v<ver>-<sha>.dll`, enregistre le CLSID, écrit le point de capture, redémarre le son |
-| `uninstall` | Remet le point de capture d'origine, désenregistre, supprime la DLL et les dossiers |
-| `repair` | `install` de nouveau sur le micro et l'utilisateur enregistrés |
-| `status` | État en lignes `clé=valeur` (`lc_mic_setup::status`) ; code 0 si quelque chose est installé, 4 sinon |
-| `disable` / `enable` | Interrupteur `Disabled` : l'APO laisse passer le micro |
+| `install --endpoint <id> [--endpoint <id>…] --sid <SID>` | Pose l'APO sur exactement ces micros : copie la DLL dans `Program Files\LiveChat\MicApo\lc_mic_apo-v<ver>-<sha>.dll`, enregistre le CLSID, écrit chaque point de capture, remet dans leur état d'origine les micros équipés absents de la liste, redémarre le son une fois |
+| `uninstall` | Remet tous les micros équipés (et ceux dont une sauvegarde reste) dans leur état d'origine, désenregistre, supprime la DLL et les dossiers |
+| `repair` | `install` de nouveau, pour l'utilisateur enregistré, sur les micros équipés et ceux dont Windows a retiré l'APO |
+| `status` | État en lignes `clé=valeur` (`lc_mic_setup::status`), dont une ligne `endpoint=` par micro qui porte l'APO et une ligne `lost=` par micro dont Windows l'a retiré ; code 0 si quelque chose de nôtre est sur le PC, 4 sinon |
+| `disable` / `enable` | Interrupteur `Disabled` : l'APO laisse passer les micros |
 
 Codes de sortie : `lc_mic_setup::cli::Exit` (0 OK, 2 usage, 3 non élevé, 4 rien d'installé,
 5 point de capture invalide, 6 DLL absente, 7 registre, 8 fichiers, 9 services).
@@ -67,8 +72,14 @@ Codes de sortie : `lc_mic_setup::cli::Exit` (0 OK, 2 usage, 3 non élevé, 4 rie
   calculé par une fonction pure (`plan.rs`) puis écrit. Notre CLSID est ajouté **en dernier**
   dans la liste MFX composite (`{d04e05a6-…},14`), après les effets du fabricant qui restent en
   place ; le mode par défaut est ajouté aux modes MFX ; « Améliorations audio » est réactivé.
-  Les valeurs d'origine sont sauvegardées dans `HKLM\SOFTWARE\LiveChat\MicApo\Backup` **avant**
-  l'écriture.
+  Les valeurs d'origine de chaque micro sont sauvegardées dans
+  `HKLM\SOFTWARE\LiveChat\MicApo\Endpoints\{guid}\Backup` **avant** l'écriture.
+- **État lu sur les micros** : `status` parcourt tous les points de capture
+  (`MMDevices\Audio\Capture`) et retient ceux dont la liste MFX composite nomme notre CLSID :
+  ce qui tourne vraiment, avec ou sans fiche d'installation. Un micro qui porte l'APO sans
+  sauvegarde (reste d'une version précédente) ne perd que notre CLSID au retrait. Un micro dont
+  la sauvegarde reste mais qui ne porte plus le CLSID (le pilote a réécrit ses effets) est
+  signalé `lost` : « Réparer » le rééquipe.
 - **Désinstallation** : seules nos traces sont retirées. Notre CLSID est toujours enlevé ; le
   mode par défaut et la réactivation des améliorations ne sont annulés que si nous les avions
   ajoutés et que personne ne les a changés depuis. Les ajouts d'un tiers restent.
@@ -76,37 +87,76 @@ Codes de sortie : `lc_mic_setup::cli::Exit` (0 OK, 2 usage, 3 non élevé, 4 rie
   tiers (une mise à jour du pilote) a réécrites depuis l'installation : les siennes deviennent
   les valeurs d'origine, et la désinstallation les remet.
 - **Clé d'installation** `HKLM\SOFTWARE\LiveChat\MicApo` : `UserSid`, `DllPath`, `ApoVersion`,
-  `Endpoint`, `Backup`, `Disabled`.
-- **Services** : un changement des clés du point de capture redémarre AudioEndpointBuilder
-  puis Audiosrv ; une nouvelle DLL, une classe COM enregistrée de nouveau (réparation) ou
-  l'interrupteur seul redémarre Audiosrv, sans quoi audiodg ne charge pas l'APO dans les flux
-  déjà ouverts. Une réinstallation identique ne redémarre rien. Les services dépendants qui
-  tournaient sont relancés. Pendant ce temps (quelques secondes), le son du PC
-  coupe : la section de réglages le dit avant chaque action.
+  `Disabled`, et la sous-clé `Endpoints` des sauvegardes. La fiche d'un seul micro des versions
+  précédentes (`Endpoint` et `Backup` à la racine) est lue une fois comme la sauvegarde de son
+  micro, et effacée dès que ce micro est réécrit ou remis.
+- **Services** : tout changement (installation, micro ajouté ou retiré, retrait, nouvelle DLL,
+  réparation, interrupteur) redémarre **Audiosrv seul**, une fois par commande quel que soit le
+  nombre de micros, puis relance les services dépendants qui tournaient. Une réinstallation
+  identique ne redémarre rien. AudioEndpointBuilder n'est jamais redémarré. Le son du PC coupe
+  environ deux secondes : la section de réglages le dit avant chaque action.
 - **Sécurité** : outils système appelés par chemin absolu, dossiers connus résolus par l'API
   (`SHGetKnownFolderPath`), ACL posées sur les dossiers (Administrateurs et SYSTEM en contrôle
   total, lecture pour les autres ; les droits qu'un utilisateur aurait laissés sur un dossier
   créé avant l'assistant sont retirés), point de réparation refusé, SID validé avant d'entrer dans
   la SDDL.
 
+### Pourquoi Audiosrv seul
+
+Les versions précédentes redémarraient AudioEndpointBuilder (`net stop AudioEndpointBuilder
+/y`, qui arrête aussi Audiosrv) dès qu'un point de capture changeait : **17 s** de son coupé,
+et des périphériques de lecture virtuels disparaissaient jusqu'à la relance de leurs
+logiciels. Soundpad, lu sans rien changer (registre, services, journaux), pose son APO dans le
+slot SFX et ne redémarre qu'Audiosrv. Une mesure sur un micro réel, faite avec un script élevé
+hors du dépôt, a tranché :
+
+| Essai | Résultat |
+|---|---|
+| FxProperties d'un micro que rien n'utilise écrites, sans redémarrage | L'APO ne se charge pas à l'ouverture suivante : Audiosrv garde les FxProperties en cache |
+| Même écriture pendant qu'une application lit le micro | Pas chargé non plus |
+| Audiosrv seul redémarré | **1 928 ms**, son dépendant relancé, 10 périphériques de lecture actifs avant comme après ; l'APO se charge (mode par défaut, format float) |
+| FxProperties remises, sans redémarrage | L'APO se charge encore |
+
+Installer comme retirer demande donc un redémarrage, et Audiosrv seul suffit : une coupure
+d'environ deux secondes par « Appliquer », sans périphérique perdu.
+
 ## La section « Micro (soundboard) »
 
 Dans **Paramètres**, après « Son » :
 
-- **État** : non installé, installé sur tel micro, micro débranché, réparation nécessaire,
-  désactivé, reste d'installation.
-- **Micro** : les micros actifs (le micro par défaut est marqué). Choisir un autre micro que
-  celui de l'installation propose « Déplacer sur ce micro ».
-- **Composant** : Installer, Réparer, Déplacer, Désactiver ou Réactiver, Retirer. Chaque
-  action demande l'accord administrateur et redémarre le son.
+- **État** : aucun micro équipé, micros équipés, micros équipés débranchés, composant retiré
+  par Windows, réparation nécessaire, désactivé, reste d'installation.
+- **Micros** : une case par micro branché (le micro par défaut est marqué), et par micro
+  débranché qui porte encore l'APO (« débranché ») ou dont Windows l'a retiré (« à
+  réparer »). Les cases partent de l'état du PC ; « Appliquer » s'active quand elles en
+  diffèrent et fait tous les changements en une commande : une invite UAC, une coupure du son.
+  Tout décocher retire l'APO de tous les micros. Les cases non appliquées sont oubliées en
+  quittant la page.
+- **Composant** : Réparer, Désactiver ou Réactiver, Tout retirer. Chaque action demande
+  l'accord administrateur et redémarre le son.
 - **Son de test** : un carillon de 0,7 s (−10 dBFS) écrit dans l'anneau, entendu par toute
-  application qui lit le micro. Si aucune application n'utilise le micro, la section le dit ;
-  si le micro se ferme pendant le carillon, il s'arrête. Un seul son de test ou une seule
-  action à la fois.
+  application qui lit un micro équipé. Si aucune application n'utilise de micro équipé, la
+  section le dit ; si le micro se ferme pendant le carillon, il s'arrête. Un seul son de test
+  ou une seule action à la fois.
 
 L'assistant est cherché dans le dossier `mic/` des ressources de l'installeur, puis à côté de
 l'exécutable (build de développement : `cargo build -p lc-mic-setup -p lc-mic-apo` met les deux
 dans `target/`). Sans assistant, la section l'indique et ne propose rien.
+
+## Le bandeau de l'onglet Soundboard
+
+L'onglet Soundboard d'une guilde lit l'état lui-même (`mic_setup_status`, la première fois
+qu'il s'affiche) et, quand les sons ne partent dans aucun micro, affiche en haut un bandeau
+avec « Régler », qui ouvre Paramètres sur la section « Micro (soundboard) » :
+
+- aucun micro n'a le composant (rien d'installé, reste d'installation, ou tous les micros
+  équipés retirés par Windows) ;
+- le composant doit être réparé ;
+- le composant est désactivé ;
+- les micros équipés sont tous débranchés.
+
+Les sons restent jouables (le casque les entend). Le bandeau suit l'état que la section
+change. Sur un autre système, ou sans assistant, il ne dit rien.
 
 ## Installeur
 
@@ -136,26 +186,32 @@ dans `target/`). Sans assistant, la section l'indique et ne propose rien.
     libéré rend son slot ;
   - ceux de l'assistant (`apps/lc-mic-setup/src/win/`) exécutent le vrai code du registre et
     les commandes de bout en bout, sans élévation, sur une HKLM redirigée vers une clé jetable
-    de HKCU (`RegOverridePredefKey`, `win/fake.rs`) : installer, réinstaller, changer de DLL,
-    déplacer, retirer, réparer, désactiver, état, échecs à chaque étape. Fichiers, services et
-    journal passent par le trait `System`, enregistré dans les tests (`win/tests.rs`) ; les
-    fonctions de fichiers tournent dans un dossier temporaire, le redémarrage des services sur
-    un gestionnaire simulé. Seule l'option `REG_OPTION_BACKUP_RESTORE`, qui demande les
-    privilèges d'un assistant élevé, est remplacée par l'option simple dans les tests. Les
-    dossiers du journal sont créés pour de bon dans un dossier temporaire : sur le runner,
-    élevé, le test vérifie leur propriétaire et leurs droits exacts ; sans élévation, que le
-    refus du changement de propriétaire est signalé avant tout changement de droits. Un
-    second test, donnant le dossier à l'utilisateur courant, vérifie partout que les droits
-    plantés avant l'assistant disparaissent ;
+    de HKCU (`RegOverridePredefKey`, `win/fake.rs`) : installer sur plusieurs micros en un seul
+    redémarrage, réinstaller, changer de DLL, retirer un micro de la liste, déplacer, retirer,
+    reste d'installation sans fiche, fiche d'un seul micro des versions précédentes, micro
+    retiré par Windows, réparer, désactiver, état, échecs à chaque étape. Fichiers, services
+    et journal passent par le trait `System`, enregistré dans les tests (`win/tests.rs`) ;
+    les fonctions de fichiers tournent dans un dossier temporaire, le redémarrage des services
+    sur un gestionnaire simulé (Audiosrv et ses dépendants, jamais AudioEndpointBuilder).
+    Seule l'option `REG_OPTION_BACKUP_RESTORE`, qui demande les privilèges d'un assistant
+    élevé, est remplacée par l'option simple dans les tests. Les dossiers du journal sont
+    créés pour de bon dans un dossier temporaire : sur le runner, élevé, le test vérifie leur
+    propriétaire et leurs droits exacts ; sans élévation, que le refus du changement de
+    propriétaire est signalé avant tout changement de droits. Un second test, donnant le
+    dossier à l'utilisateur courant, vérifie partout que les droits plantés avant l'assistant
+    disparaissent ;
   - ceux de `lc-win-audio` ouvrent une section `Local\` (`LocalSection`), vérifient qu'elle
-    vit jusqu'à son dernier handle, comparent le découpage de la ligne de commande avec
-    celui de Windows, et lancent des programmes par `ShellExecuteExW` (le verbe `open` à la
-    place de `runas`) en vérifiant qu'aucune fenêtre d'erreur n'apparaît ;
+    vit jusqu'à son dernier handle, comparent la liste des micros (branchés ou non) avec les
+    comptes de Windows, comparent le découpage de la ligne de commande avec celui de Windows,
+    et lancent des programmes par `ShellExecuteExW` (le verbe `open` à la place de `runas`) en
+    vérifiant qu'aucune fenêtre d'erreur n'apparaît ;
   - ceux de l'overlay jouent le son de test dans une `LocalSection` lue comme audiodg la lit
     (jamais dans le vrai micro), et lisent l'état avec un assistant simulé.
 - `overlay-tauri` : construit le composant, l'embarque, vérifie après installation que
   l'assistant tourne sur un Windows propre (`status` → 4) et que le dossier `mic/` disparaît à
-  la désinstallation.
+  la désinstallation. Le job **tests JS de l'overlay** couvre la section et le bandeau
+  (`mic-setup.test.mjs`, `mic-settings-selection.test.mjs`,
+  `soundboard-mic-banner.test.mjs`).
 - En local, `cargo xtask verify` tourne dans Coder (Linux) ; son étape clippy lancée sur le PC
   Windows est le job **clippy (windows)**.
 
@@ -163,18 +219,21 @@ dans `target/`). Sans assistant, la section l'indique et ne propose rien.
 
 Ce que les tests ne peuvent pas exécuter : l'invite UAC, les privilèges de sauvegarde et de
 restauration (le propriétaire Administrateurs posé par `icacls` n'est vérifié que par la CI,
-dont le runner est élevé), le vrai redémarrage d'Audiosrv et le chargement de l'APO par audiodg sur un micro réel. À refaire à la main sur un vrai PC à chaque changement de
-l'APO ou de l'assistant (elle demande l'accord administrateur et redémarre le son) :
+dont le runner est élevé), le vrai redémarrage d'Audiosrv et le chargement de l'APO par
+audiodg sur un micro réel. À refaire à la main sur un vrai PC à chaque changement de l'APO ou
+de l'assistant (elle demande l'accord administrateur et redémarre le son) :
 
 | Essai | Attendu |
 |---|---|
-| Installer depuis la section, sur un micro matériel | Une invite UAC, son coupé quelques secondes, état « Installé sur … » |
-| Son de test, Discord ouvert sur ce micro | Le carillon s'entend dans le test micro de Discord |
-| Son de test, aucune application sur le micro | Message « Aucune application n'utilise le micro » |
+| Cocher un micro matériel, Appliquer | Une invite UAC, son coupé environ 2 s, aucun périphérique de lecture perdu, état « Équipé : … » |
+| Cocher deux micros, Appliquer | Une seule invite et une seule coupure ; le carillon s'entend dans les deux |
+| Décocher un des deux, Appliquer | Ce micro retrouve ses valeurs d'origine, l'autre garde la soundboard |
+| Son de test, Discord ouvert sur un micro équipé | Le carillon s'entend dans le test micro de Discord |
+| Son de test, aucune application sur un micro équipé | Message « Aucune application n'utilise le micro » |
+| Débrancher le seul micro équipé | Case « débranché », bandeau de l'onglet Soundboard |
 | Overlay tué pendant un son | Le micro repasse tel quel en moins de 300 ms |
 | Désactiver puis Réactiver | Micro intact, puis soundboard de nouveau entendue |
-| Déplacer sur un autre micro | Le premier micro retrouve ses valeurs d'origine |
-| Retirer | FxProperties identiques au relevé d'avant l'installation ; DLL et clés supprimées |
+| Tout retirer | FxProperties identiques au relevé d'avant l'installation ; DLL et clés supprimées |
 | Désinstaller l'overlay avec le composant installé | Une invite UAC, puis composant retiré |
 | Micro avec un effet du fabricant (MFX composite déjà rempli) | Effet du fabricant conservé, le nôtre ajouté après |
 | Client en mode RAW | Le son de la soundboard n'est pas injecté (limite connue du slot MFX) |

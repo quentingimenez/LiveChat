@@ -134,11 +134,16 @@ impl Levels {
     }
 }
 
-/// The microphone the meter opens: the one the APO is set on, when the
-/// APO runs (off by its kill switch or needing a repair, its tap carries no
-/// voice: the microphone would be opened for nothing).
+/// The microphone the meter opens: the first plugged-in one the APO is set
+/// on, when the APO runs (off by its kill switch or needing a repair, its
+/// tap carries no voice: the microphone would be opened for nothing).
 pub fn voice_endpoint(view: &MicSetupView) -> Result<&str, MeterVoice> {
-    let endpoint = view.endpoint.as_deref().ok_or(MeterVoice::ApoMissing)?;
+    let endpoint = view
+        .devices
+        .iter()
+        .find(|device| device.equipped && !device.unplugged)
+        .map(|device| device.id.as_str())
+        .ok_or(MeterVoice::ApoMissing)?;
     if view.disabled || view.needs_repair {
         return Err(MeterVoice::ApoDisabled);
     }
@@ -382,6 +387,7 @@ mod tests {
 
     use super::*;
     use crate::config::MicLevelMode;
+    use crate::soundboard::mic_setup::MicDevice;
 
     #[test]
     fn a_meter_lease_ends_2_s_after_the_last_start_or_renewal() {
@@ -541,11 +547,28 @@ mod tests {
 
     #[test]
     fn the_meter_opens_the_apo_microphone_or_says_it_is_missing() {
+        let mic = |id: &str, equipped: bool, unplugged: bool| MicDevice {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            default: false,
+            equipped,
+            lost: false,
+            unplugged,
+        };
         let view = MicSetupView {
-            endpoint: Some("{0.0.1.00000000}.{mic}".to_owned()),
+            devices: vec![
+                mic("{0.0.1.00000000}.{other}", false, false),
+                mic("{0.0.1.00000000}.{gone}", true, true),
+                mic("{0.0.1.00000000}.{mic}", true, false),
+            ],
             ..MicSetupView::default()
         };
         assert_eq!(voice_endpoint(&view), Ok("{0.0.1.00000000}.{mic}"));
+        let unplugged = MicSetupView {
+            devices: vec![mic("{0.0.1.00000000}.{gone}", true, true)],
+            ..MicSetupView::default()
+        };
+        assert_eq!(voice_endpoint(&unplugged), Err(MeterVoice::ApoMissing));
         assert_eq!(
             voice_endpoint(&MicSetupView::default()),
             Err(MeterVoice::ApoMissing)

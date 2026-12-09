@@ -1,12 +1,17 @@
-// Protects the microphone picked in « Micro (soundboard) » of the settings
-// page. Picking another microphone without applying it offers « Déplacer sur
-// ce micro »; picking back the one the component is on takes the offer away.
-// A pick left unapplied must not outlive the page: once the settings are left
-// and opened again, the field shows the microphone the component is on, with
-// no « Déplacer » offer. The page used to keep the old pick across visits.
+// Protects the microphones ticked in « Micro (soundboard) » of the settings
+// page. The boxes start on the microphones the component is on;
+// « Appliquer » is offered exactly when the ticks differ from them, and
+// sends one run for all of them (the component on the ticked ones, or
+// taken off every microphone when none is ticked), after which the boxes
+// follow what the PC reports, as after any other change done. Ticks left
+// unapplied must not outlive the page: once the settings are left and
+// opened again, the boxes show the microphones the component is on.
+// « Régler » of the Soundboard tab opens the page on this section
+// (`openSettingsAt`), even when the page still loads its settings.
 //
 // views/mic-settings.js and the settings page run for real over
-// helpers/fake-editor-dom.mjs; the shell answers `mic_setup_status`.
+// helpers/fake-editor-dom.mjs; the shell answers `mic_setup_status` and
+// `mic_setup_run`.
 
 import assert from 'node:assert/strict';
 import { after, beforeEach, test } from 'node:test';
@@ -21,32 +26,47 @@ document.createRange = () => ({ selectNodeContents() {}, getBoundingClientRect: 
 const HEADSET = '{0.0.1.00000000}.{AAAAAAAA-1111-2222-3333-444444444444}';
 const MV7 = '{0.0.1.00000000}.{6E0A2D4C-1B7F-4A39-9C2E-5D8B7F1A0C33}';
 
-// The component is on the MV7 (the registry keeps the GUID in lower case).
-const micView = {
-  available: true,
-  unavailableReason: null,
-  bundledVersion: 1,
-  installed: true,
-  installedVersion: 1,
-  endpoint: MV7.toLowerCase(),
-  endpointName: 'Shure MV7',
-  disabled: false,
-  needsRepair: false,
-  orphan: false,
-  devices: [
-    { id: HEADSET, name: 'Casque (Arctis 7)', default: true },
-    { id: MV7, name: 'Shure MV7', default: false },
-  ],
-};
+// What the PC reports: the component on the MV7 at first.
+function micView(equipped = [MV7]) {
+  return {
+    available: true,
+    unavailableReason: null,
+    bundledVersion: 1,
+    installed: equipped.length > 0,
+    installedVersion: equipped.length > 0 ? 1 : null,
+    disabled: false,
+    needsRepair: false,
+    orphan: false,
+    devices: [
+      { id: HEADSET, name: 'Casque (Arctis 7)', default: true, equipped: equipped.includes(HEADSET), lost: false, unplugged: false },
+      { id: MV7, name: 'Shure MV7', default: false, equipped: equipped.includes(MV7), lost: false, unplugged: false },
+    ],
+  };
+}
+
+const shell = { equipped: [MV7], runs: [], settingsDelay: null };
 
 window.__TAURI_INTERNALS__ = {
   transformCallback: () => 0,
-  async invoke(command) {
+  async invoke(command, args) {
     if (command === 'mic_setup_status') {
-      return JSON.parse(JSON.stringify(micView));
+      return micView(shell.equipped);
+    }
+    if (command === 'mic_setup_run') {
+      const payload = args.payload;
+      shell.runs.push(payload);
+      if (payload.action === 'install') {
+        shell.equipped = [...payload.endpoints];
+      } else if (payload.action === 'uninstall') {
+        shell.equipped = [];
+      }
+      return { ok: true, reason: null, view: micView(shell.equipped) };
     }
     if (command === 'shortcut_conflicts_get') {
       return [];
+    }
+    if (command === 'settings_get' && shell.settingsDelay) {
+      await shell.settingsDelay;
     }
     // Any other status: an empty answer, read once.
     return {};
@@ -54,7 +74,8 @@ window.__TAURI_INTERNALS__ = {
 };
 
 const { state } = await import('../../web/app/core/state.js');
-const { openSettings } = await import('../../web/app/views/settings.js');
+const { MIC_SECTION_TITLE } = await import('../../web/app/core/mic-setup.js');
+const { openSettings, openSettingsAt } = await import('../../web/app/views/settings.js');
 const { selectGuild } = await import('../../web/app/views/rail.js');
 
 // The window's roots: the guild rail, the header and the view.
@@ -67,21 +88,29 @@ const viewRoot = document.createElement('main');
 viewRoot.setAttribute('id', 'view');
 document.body.append(viewRoot);
 
+// Every section the page scrolled to.
+const scrolled = [];
+Object.getPrototypeOf(viewRoot).scrollIntoView = function scrollIntoView() {
+  scrolled.push(this);
+};
+
 const settle = async () => {
   for (let index = 0; index < 5; index += 1) {
     await new Promise((resolve) => setTimeout(resolve, 0));
   }
 };
 
-const field = () => viewRoot.querySelector('#settings-mic-device');
-const actions = () => viewRoot.querySelectorAll('[data-mic-action]').map((button) => button.dataset.micAction);
+const boxes = () => viewRoot.querySelectorAll('[data-mic-device]');
+const box = (id) => boxes().find((input) => input.dataset.micDevice === id);
+const ticked = () => boxes().filter((input) => input.checked).map((input) => input.dataset.micDevice);
+const apply = () => viewRoot.querySelector('[data-mic-apply]');
 
-// Picks a microphone the way the list does: a new value, then `change`.
-function pick(id) {
-  const select = field();
-  assert.ok(select, 'the microphone list is not painted');
-  select.value = id;
-  select.dispatchEvent(new Event('change', { bubbles: true }));
+// Ticks or unticks a box the way a click does: a new state, then `change`.
+function tick(id, checked) {
+  const input = box(id);
+  assert.ok(input, `no box for ${id}`);
+  input.checked = checked;
+  input.dispatchEvent(new Event('change', { bubbles: true }));
 }
 
 async function open() {
@@ -90,36 +119,101 @@ async function open() {
 }
 
 beforeEach(async () => {
+  shell.equipped = [MV7];
+  shell.runs.length = 0;
+  shell.settingsDelay = null;
+  scrolled.length = 0;
+});
+
+const micLink = () => document.querySelectorAll('.settings-nav-link').find((link) => link.textContent === MIC_SECTION_TITLE);
+const isMicSection = (node) => node.querySelector('.settings-title').textContent === MIC_SECTION_TITLE;
+const micSection = () => viewRoot.querySelectorAll('.settings-section').find(isMicSection);
+
+// First: the page has never read its settings yet.
+test('a page still loading its settings goes to the section once it is painted', async () => {
+  let release;
+  shell.settingsDelay = new Promise((resolve) => {
+    release = resolve;
+  });
+  openSettingsAt(MIC_SECTION_TITLE);
+  await settle();
+  assert.equal(micSection(), undefined, 'the page is not loading');
+  release();
+  await settle();
+  assert.equal(micLink().getAttribute('aria-current'), 'true');
+  assert.ok(scrolled.some(isMicSection), 'the page did not scroll to the section');
+});
+
+test('the boxes start on the microphones the component is on, with nothing to apply', async () => {
   await open();
-  pick(MV7);
+  assert.deepEqual(boxes().map((input) => input.dataset.micDevice), [HEADSET, MV7]);
+  assert.deepEqual(ticked(), [MV7]);
+  assert.equal(apply().disabled, true);
 });
 
-test('the list starts on the microphone the component is on, with no move offered', async () => {
-  assert.equal(field().value, MV7);
-  assert.deepEqual(actions(), ['disable', 'uninstall']);
+test('a tick offers « Appliquer », ticking back the PC state takes it away', async () => {
+  await open();
+  tick(HEADSET, true);
+  assert.deepEqual(ticked(), [HEADSET, MV7]);
+  assert.equal(apply().disabled, false);
+  tick(HEADSET, false);
+  assert.deepEqual(ticked(), [MV7]);
+  assert.equal(apply().disabled, true);
 });
 
-test('another microphone offers the move; picking back the active one takes it away', () => {
-  pick(HEADSET);
-  assert.equal(field().value, HEADSET);
-  assert.ok(actions().includes('install'), '« Déplacer sur ce micro » is not offered');
-  pick(MV7);
-  assert.equal(field().value, MV7);
-  assert.ok(!actions().includes('install'), '« Déplacer sur ce micro » stays on the active microphone');
+test('« Appliquer » sends one run for every ticked microphone, then the boxes follow the PC', async () => {
+  await open();
+  tick(HEADSET, true);
+  apply().click();
+  await settle();
+  assert.deepEqual(shell.runs, [{ action: 'install', endpoints: [HEADSET, MV7] }]);
+  assert.deepEqual(ticked(), [HEADSET, MV7]);
+  assert.equal(apply().disabled, true, 'nothing left to apply');
 });
 
-test('leaving the settings drops a pick left unapplied', async () => {
-  pick(HEADSET);
+test('unticking every microphone takes the component off them all', async () => {
+  await open();
+  tick(MV7, false);
+  assert.deepEqual(ticked(), []);
+  apply().click();
+  await settle();
+  assert.deepEqual(shell.runs, [{ action: 'uninstall' }]);
+  assert.deepEqual(ticked(), []);
+});
+
+test('any change done drops the ticks left unapplied: the boxes show the PC again', async () => {
+  await open();
+  tick(HEADSET, true);
+  viewRoot.querySelector('[data-mic-action="disable"]').click();
+  await settle();
+  assert.deepEqual(shell.runs, [{ action: 'disable' }]);
+  assert.deepEqual(ticked(), [MV7]);
+  assert.equal(apply().disabled, true);
+});
+
+test('leaving the settings drops ticks left unapplied', async () => {
+  await open();
+  tick(HEADSET, true);
   await selectGuild(null);
   assert.notEqual(state.page, 'settings', 'the settings page was not left');
   await open();
-  assert.equal(field().value, MV7, 'the field still shows the microphone picked before leaving');
-  assert.ok(!actions().includes('install'), '« Déplacer sur ce micro » survives the visit');
+  assert.deepEqual(ticked(), [MV7], 'the boxes still show the ticks made before leaving');
+  assert.equal(apply().disabled, true);
 });
 
-test('opening the settings again from the settings button drops the pick too', async () => {
-  pick(HEADSET);
+test('opening the settings again from the settings button drops the ticks too', async () => {
   await open();
-  assert.equal(field().value, MV7);
-  assert.ok(!actions().includes('install'));
+  tick(HEADSET, true);
+  await open();
+  assert.deepEqual(ticked(), [MV7]);
+  assert.equal(apply().disabled, true);
+});
+
+test('« Régler » of the Soundboard tab opens the page on the microphone section', async () => {
+  await selectGuild(null);
+  openSettingsAt(MIC_SECTION_TITLE);
+  await settle();
+  assert.equal(state.page, 'settings');
+  assert.equal(micLink().getAttribute('aria-current'), 'true', 'the section is not the current one');
+  assert.ok(scrolled.some(isMicSection), 'the page did not scroll to the section');
 });

@@ -10,9 +10,10 @@ import { closeDetail, renderBoard } from './board.js';
 import { openJoinDialog } from './join.js';
 import { renderGuildSettings } from './guild-settings.js';
 import { renderQueue } from './queue.js';
-import { mountSettingsNav, renderSettings } from './settings.js';
+import { MIC_SECTION_TITLE } from '../core/mic-setup.js';
+import { mountSettingsNav, openSettingsAt, renderSettings, revealSection } from './settings.js';
 import { followMeterPage } from './sound-engine-settings.js';
-import { closeSoundboardDetail, renderSoundboard, subscribeSoundboard } from './soundboard.js';
+import { closeSoundboardDetail, renderSoundboard, setMicSettingsOpener, subscribeSoundboard } from './soundboard.js';
 
 // Identity of the view currently in #view. Repainting the same view keeps its
 // position; a real change (page, guild, tab, admin section) starts at the top.
@@ -84,6 +85,9 @@ export function renderView() {
   paintedView = nextView;
   // Entering or leaving the settings page starts or stops the level meter.
   followMeterPage();
+  if (state.page === 'settings') {
+    revealSection();
+  }
 }
 
 // The soundboard repaints itself when its data or a local choice (drawer,
@@ -93,3 +97,6 @@ subscribeSoundboard(() => {
     renderView();
   }
 });
+
+// « Régler » of the soundboard's microphone banner.
+setMicSettingsOpener(() => openSettingsAt(MIC_SECTION_TITLE));

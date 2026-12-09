@@ -3,7 +3,7 @@
 //!
 //! - [`args`] (every OS): quoting of a Windows command line, for the
 //!   elevated run of the microphone helper.
-//! - Windows only: the active capture endpoints ([`capture_devices`]), the
+//! - Windows only: the capture endpoints ([`capture_devices`]), the
 //!   user's SID ([`current_user_sid`]), an elevated run that waits for the
 //!   exit code ([`run_elevated`]), and [`MicLink`], the overlay's end of the
 //!   microphone APO's shared section (`lc-mic-ring`), with

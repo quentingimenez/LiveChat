@@ -25,6 +25,8 @@ import { h, icon, registerIcons, resetOnDoubleClick } from '../core/dom.js';
 import { formatDuration } from '../core/format.js';
 import { itemTitle } from '../core/item-title.js';
 import { invoke, listen } from '../core/ipc.js';
+import { micBanner } from '../core/mic-setup.js';
+import { loadMicView, micView, micViewLoading, onMicView } from '../core/mic-state.js';
 import { bindRangeFill } from '../core/range-fill.js';
 import { capturedKeyLabel, forgetShortcutLabel, shortcutLabel, writeShortcutLabel } from '../core/shortcut-labels.js';
 import { MODE_OPTIONS } from '../core/sound-engine.js';
@@ -185,6 +187,35 @@ listen('overlay://soundboard-changed', (payload) => store.handleSoundboardChange
 listen('overlay://board-changed', (payload) => store.handleBoardChanged(payload));
 // The tab's badge shows the lost shortcuts before the tab is ever opened.
 store.refreshRealtime();
+
+// The microphone banner follows the state the settings section changes.
+onMicView(() => repaint());
+
+// « Régler » of the microphone banner opens the settings on the microphone
+// section: the router gives the way there, so this module never imports the
+// settings page.
+let openMicSettings = () => {};
+
+export function setMicSettingsOpener(open) {
+  openMicSettings = open;
+}
+
+// Why the sounds do not reach any microphone, with the way to set it.
+function micBannerNode() {
+  if (!micView() && !micViewLoading()) {
+    queueMicrotask(loadMicView);
+  }
+  const banner = micBanner(micView());
+  if (!banner) {
+    return null;
+  }
+  return h(
+    'div',
+    { class: 'board-banner sb-mic', role: 'status' },
+    h('span', null, banner.text),
+    h('button', { class: 'btn is-quiet', type: 'button', onClick: () => openMicSettings() }, banner.action),
+  );
+}
 
 // Count shown on the tab: the soundboard shortcuts the shell could not
 // register. A tab the member cannot use (a guest) carries no badge.
@@ -1334,6 +1365,7 @@ export function renderSoundboard() {
     'div',
     { class: 'soundboard' },
     h('div', { class: 'sb-head' }, transportBar(), toolbar(access), statusLine()),
+    micBannerNode(),
     access === 'readonly'
       ? h('div', { class: 'board-banner sb-readonly', role: 'status' }, 'Session en lecture seule : tu peux jouer tes sons, pas modifier la soundboard depuis cet appareil.')
       : null,

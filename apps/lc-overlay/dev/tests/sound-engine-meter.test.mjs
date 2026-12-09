@@ -39,7 +39,9 @@ let stopGate;
 // LiveChat microphone).
 let micFails;
 const commands = [];
-const INSTALLED = Object.freeze({ available: true, installed: true, disabled: false, endpoint: 'mic', endpointName: 'Micro', devices: [] });
+// A microphone the LiveChat component is on, as the shell lists it.
+const equippedMic = (id, name) => ({ id, name, default: false, equipped: true, lost: false, unplugged: false });
+const INSTALLED = Object.freeze({ available: true, installed: true, disabled: false, devices: [equippedMic('mic', 'Micro')] });
 
 function soundboardBody() {
   const sound = (itemId, position, title) => ({
@@ -665,13 +667,13 @@ test('the LiveChat microphone turned off, or moved, while the meter runs starts 
   await wait(80);
   assert.equal(count('soundboard_meter_start'), 2, 'turned off: not started again');
   assert.equal(textOf(byId('settings-soundboard-meter-note')), meterVoiceNote('apo_disabled'));
-  micView = { ...INSTALLED, endpoint: 'other-mic', endpointName: 'Autre micro' };
+  micView = { ...INSTALLED, devices: [equippedMic('other-mic', 'Autre micro')] };
   meterVoice = 'ok';
   await loadMicSetup();
   await wait(80);
   assert.equal(count('soundboard_meter_start'), 3, 'turned on elsewhere: not started again');
   assert.equal(textOf(byId('settings-soundboard-meter-note')), '');
-  micView = { ...INSTALLED, endpoint: 'mic' };
+  micView = { ...INSTALLED, devices: [equippedMic('mic', 'Micro')] };
   await loadMicSetup();
   await wait(80);
   assert.equal(count('soundboard_meter_start'), 4, 'moved back: not started again');
@@ -745,7 +747,7 @@ test('a microphone change during a start starts the meter again from the next po
   assert.equal(count('soundboard_meter_stop'), 1);
   assert.equal(count('soundboard_meter_start'), 1, 'turned off: not started again');
   // Moved while that start waits: the paint finds the meter starting.
-  micView = { ...INSTALLED, endpoint: 'other-mic', endpointName: 'Autre micro' };
+  micView = { ...INSTALLED, devices: [equippedMic('other-mic', 'Autre micro')] };
   meterVoice = 'ok';
   await loadMicSetup();
   await wait(30);

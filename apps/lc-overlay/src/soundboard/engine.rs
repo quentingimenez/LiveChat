@@ -9,6 +9,7 @@
 //! push-to-talk key) sits behind [`Io`], so the loop runs in the Linux tests
 //! with a fake one; the Windows one is [`WinIo`].
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -16,6 +17,8 @@ use std::time::Duration;
 
 use lc_audio::decode::Clip;
 use lc_audio::engine::{Core, MonitorSink, Settings, Tick};
+use lc_audio::levels::LevelCell;
+use lc_audio::loudness::SOUND_MIC_LUFS;
 use lc_audio::mixer::{Mixer, Mode};
 use lc_audio::ptt::PttAction;
 use lc_audio::tap::TapWriter;
@@ -23,7 +26,7 @@ use lc_mic_ring::View;
 use lc_win_audio::keys::ScanKey;
 use serde::Serialize;
 
-use crate::config::{SoundboardMode, SoundboardSettings};
+use crate::config::{MicLevelMode, SoundboardMode, SoundboardSettings, MAX_MIC_GAIN_DB};
 
 /// Time between two ticks while a sound plays.
 pub const TICK: Duration = Duration::from_millis(2);
@@ -47,12 +50,51 @@ pub struct EngineConfig {
     pub ptt_key: Option<ScanKey>,
 }
 
-fn gain_of(volume: u32) -> f32 {
-    volume as f32 / 100.0
+/// Smallest move of the sound reference (dB) that reconfigures the engine.
+pub const REFERENCE_STEP_DB: f32 = 0.5;
+
+/// Linear gain of a gain in dB (`None`: muted).
+pub fn db_to_gain(db: Option<f32>) -> f32 {
+    db.map_or(0.0, |db| 10f32.powf(db / 20.0))
+}
+
+/// Loudness the board's sounds reach the microphone at (LUFS): the median
+/// of the clips measured ([`lc_audio::loudness::mic_loudness`]), or
+/// [`SOUND_MIC_LUFS`] before any is.
+pub fn sound_reference(measured: &[f32]) -> f32 {
+    let mut sorted = measured.to_vec();
+    sorted.sort_by(f32::total_cmp);
+    let middle = sorted.len() / 2;
+    match sorted.len() {
+        0 => SOUND_MIC_LUFS,
+        len if len % 2 == 1 => sorted[middle],
+        _ => (sorted[middle - 1] + sorted[middle]) / 2.0,
+    }
+}
+
+/// The reference moved from `old` to `new` enough to reconfigure the engine.
+pub fn reference_moved(old: f32, new: f32) -> bool {
+    (new - old).abs() >= REFERENCE_STEP_DB
+}
+
+/// Gain of the sounds in the microphone (dB, `None`: muted), against
+/// sounds that reach it at `sound_lufs`. Voice mode puts them `offset` dB
+/// from the user's voice, at most [`MAX_MIC_GAIN_DB`], and leaves them
+/// alone (0 dB) while the voice is unknown; fixed mode plays them at its
+/// own gain, whatever the voice.
+pub fn mic_gain_db(settings: &SoundboardSettings, sound_lufs: f32) -> Option<f32> {
+    match settings.mic_mode {
+        MicLevelMode::Voice => Some(settings.voice_lufs.map_or(0.0, |voice| {
+            (voice - sound_lufs + settings.mic_offset_db as f32).min(MAX_MIC_GAIN_DB as f32)
+        })),
+        MicLevelMode::Fixed => settings.mic_gain_db.map(|db| db as f32),
+    }
 }
 
 impl EngineConfig {
-    pub fn from_settings(settings: &SoundboardSettings) -> EngineConfig {
+    /// The engine's settings for `settings`, the board's sounds reaching
+    /// the microphone at `sound_lufs` ([`sound_reference`]).
+    pub fn from_settings(settings: &SoundboardSettings, sound_lufs: f32) -> EngineConfig {
         let ptt_key = settings
             .push_to_talk_key
             .as_deref()
@@ -64,8 +106,11 @@ impl EngineConfig {
                     SoundboardMode::Cut => Mode::Cut,
                     SoundboardMode::Overlap => Mode::Overlap,
                 },
-                mic_gain: gain_of(settings.mic_volume),
-                monitor_gain: gain_of(settings.monitor_volume),
+                mic_gain: db_to_gain(mic_gain_db(settings, sound_lufs)),
+                monitor_gain: db_to_gain(settings.monitor_gain_db.map(|db| db as f32)),
+                // Muted headphones silence the sounds, not the previews.
+                preview_gain: db_to_gain(Some(settings.monitor_gain_db.unwrap_or(0) as f32)),
+                monitor: settings.monitor,
                 mute_voice: settings.mute_voice,
                 ptt: ptt_key.is_some(),
                 ptt_release_ms: u64::from(settings.push_to_talk_release_ms),
@@ -91,6 +136,14 @@ pub enum Command {
         clip: Arc<Clip>,
         gain: f32,
     },
+    /// A preview of the settings: in the headphones only, replacing the
+    /// previous one.
+    Preview {
+        item_id: String,
+        clip: Arc<Clip>,
+        gain: f32,
+    },
+    /// Stops the sounds and the preview.
     Stop,
     PauseToggle,
     Replay,
@@ -223,7 +276,15 @@ impl<I: Io> Loop<'_, I> {
                 clip,
                 gain,
             } => self.core.mixer().play(&item_id, clip, gain),
-            Command::Stop => self.core.mixer().stop(),
+            Command::Preview {
+                item_id,
+                clip,
+                gain,
+            } => self.core.preview().play(&item_id, clip, gain),
+            Command::Stop => {
+                self.core.mixer().stop();
+                self.core.preview().stop();
+            }
             Command::PauseToggle => self.core.mixer().pause_toggle(),
             Command::Replay => {
                 self.core.mixer().replay();
@@ -255,9 +316,9 @@ impl<I: Io> Loop<'_, I> {
 
     /// One tick; `true` while something is left to do.
     fn tick(&mut self, now_ms: u64) -> bool {
-        let monitor = self
-            .config
-            .monitor
+        // The headphones while the sounds go there, and for a preview (to
+        // its last frame).
+        let monitor = (self.config.monitor || self.core.preview_pending())
             .then_some(self.config.output_id.as_deref());
         self.io.prepare(now_ms, true, monitor);
         let now_qpc = self.io.now_qpc();
@@ -297,6 +358,17 @@ impl<I: Io> Loop<'_, I> {
     }
 }
 
+/// What the mixing thread tells the others about the sounds it sends to the
+/// microphone.
+#[derive(Debug, Default)]
+pub struct Meter {
+    /// Level in dBFS after the microphone gain (see
+    /// [`Core::sound_level`]).
+    pub level: Arc<LevelCell>,
+    /// A sound is audible in the microphone, its linger included.
+    pub audible: AtomicBool,
+}
+
 /// The loop only polls its queue while a sound plays (it never waits for a
 /// command then) or once no one can send; otherwise it blocks on it.
 fn polls_commands(busy: bool, senders_gone: bool) -> bool {
@@ -310,11 +382,14 @@ pub fn run<I: Io>(
     commands: &Receiver<Command>,
     config: EngineConfig,
     shared: &Mutex<Playback>,
+    meter: &Meter,
     publish: &dyn Fn(Playback),
 ) {
     let mode = config.mode();
+    let mut core = Core::new(config.core.clone(), io.qpc_frequency());
+    core.share_sound_level(Arc::clone(&meter.level));
     let mut state = Loop {
-        core: Core::new(config.core.clone(), io.qpc_frequency()),
+        core,
         io,
         config,
         pressed: None,
@@ -351,6 +426,7 @@ pub fn run<I: Io>(
         }
         if let Some(reply) = reply {
             state.shutdown();
+            meter.audible.store(false, Ordering::Relaxed);
             reply.send(()).ok();
             return;
         }
@@ -360,6 +436,9 @@ pub fn run<I: Io>(
         } else {
             state.io.prepare(now_ms, false, None);
         }
+        meter
+            .audible
+            .store(state.core.is_audible(), Ordering::Relaxed);
         let view = Playback::of(state.core.mixer_ref(), state.config.mode());
         *shared.lock().unwrap_or_else(PoisonError::into_inner) = view.clone();
         if let Some(view) = state.throttle.offer(now_ms, view) {
@@ -372,12 +451,14 @@ pub fn run<I: Io>(
         }
     }
     state.shutdown();
+    meter.audible.store(false, Ordering::Relaxed);
 }
 
 /// The mixing thread and its queue.
 pub struct Engine {
     commands: Sender<Command>,
     playback: Arc<Mutex<Playback>>,
+    meter: Arc<Meter>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -393,16 +474,19 @@ impl Engine {
         let (commands, receiver) = mpsc::channel();
         let playback = Arc::new(Mutex::new(Playback::idle(config.mode())));
         let shared = Arc::clone(&playback);
+        let meter = Arc::new(Meter::default());
+        let shared_meter = Arc::clone(&meter);
         let thread = std::thread::Builder::new()
             .name("soundboard-mix".into())
             .spawn(move || {
                 let mut io = make_io();
-                run(&mut io, &receiver, config, &shared, &publish);
+                run(&mut io, &receiver, config, &shared, &shared_meter, &publish);
             })
             .map_err(|error| error.to_string())?;
         Ok(Engine {
             commands,
             playback,
+            meter,
             thread: Some(thread),
         })
     }
@@ -418,6 +502,17 @@ impl Engine {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// The level of the sounds sent to the microphone (dBFS, `None` when
+    /// none is audible there).
+    pub fn sound_level(&self) -> Arc<LevelCell> {
+        Arc::clone(&self.meter.level)
+    }
+
+    /// A sound is audible in the microphone (its linger included).
+    pub fn is_audible(&self) -> bool {
+        self.meter.audible.load(Ordering::Relaxed)
     }
 
     /// Stops the thread: voice unmuted, key released, producer idle.
@@ -867,7 +962,7 @@ mod tests {
     }
 
     fn config(settings: SoundboardSettings) -> EngineConfig {
-        EngineConfig::from_settings(&settings)
+        EngineConfig::from_settings(&settings, SOUND_MIC_LUFS)
     }
 
     /// Runs the loop on `io` until the commands run out and it idles.
@@ -883,10 +978,150 @@ mod tests {
         drop(sender);
         let published = Mutex::new(Vec::new());
         let shared = Mutex::new(Playback::idle(SoundboardMode::Cut));
-        run(io, &receiver, config(settings), &shared, &|view| {
-            published.lock().unwrap().push(view);
-        });
+        run(
+            io,
+            &receiver,
+            config(settings),
+            &shared,
+            &Meter::default(),
+            &|view| {
+                published.lock().unwrap().push(view);
+            },
+        );
         published.into_inner().unwrap()
+    }
+
+    fn voice(voice_lufs: Option<f32>, offset_db: i32) -> SoundboardSettings {
+        SoundboardSettings {
+            mic_mode: MicLevelMode::Voice,
+            voice_lufs,
+            mic_offset_db: offset_db,
+            ..SoundboardSettings::default()
+        }
+    }
+
+    fn fixed(voice_lufs: Option<f32>, gain_db: Option<i32>) -> SoundboardSettings {
+        SoundboardSettings {
+            mic_mode: MicLevelMode::Fixed,
+            voice_lufs,
+            mic_gain_db: gain_db,
+            ..SoundboardSettings::default()
+        }
+    }
+
+    fn assert_db(actual: Option<f32>, expected: f32) {
+        let actual = actual.expect("a gain, not muted");
+        assert!(
+            (actual - expected).abs() < 1e-4,
+            "{actual} dB, expected {expected} dB"
+        );
+    }
+
+    #[test]
+    fn voice_mode_without_voice_is_0_db() {
+        for offset in [-20, 0, 6, 12] {
+            assert_db(mic_gain_db(&voice(None, offset), -18.0), 0.0);
+        }
+    }
+
+    #[test]
+    fn voice_mode_follows_the_voice() {
+        // A voice of -24 LUFS and sounds that reach the microphone at
+        // -19.5: the sounds come down 4.5 dB to sit at the voice.
+        assert_db(mic_gain_db(&voice(Some(-24.0), 0), -19.5), -4.5);
+        // The offset puts them that much over it.
+        assert_db(mic_gain_db(&voice(Some(-24.0), 6), -19.5), 1.5);
+        assert_db(mic_gain_db(&voice(Some(-24.0), -10), -19.5), -14.5);
+        // Louder sounds come down further.
+        assert_db(mic_gain_db(&voice(Some(-24.0), 0), -12.0), -12.0);
+    }
+
+    #[test]
+    fn voice_mode_is_capped_at_12_db() {
+        assert_db(mic_gain_db(&voice(Some(-5.0), 12), -21.0), 12.0);
+        // Just under the cap is left alone.
+        assert_db(mic_gain_db(&voice(Some(-21.0), 11), -21.0), 11.0);
+        // Even with very quiet sounds.
+        assert_db(mic_gain_db(&voice(Some(-10.0), 0), -40.0), 12.0);
+    }
+
+    #[test]
+    fn fixed_mode_ignores_the_voice() {
+        assert_db(mic_gain_db(&fixed(Some(-40.0), Some(-6)), -21.0), -6.0);
+        assert_db(mic_gain_db(&fixed(None, Some(12)), -10.0), 12.0);
+        assert_eq!(mic_gain_db(&fixed(Some(-24.0), None), -21.0), None);
+        let muted = EngineConfig::from_settings(&fixed(Some(-24.0), None), -21.0);
+        assert_eq!(muted.core.mic_gain, 0.0);
+    }
+
+    #[test]
+    fn db_to_gain_is_linear_and_none_is_silence() {
+        assert_eq!(db_to_gain(Some(0.0)), 1.0);
+        assert!((db_to_gain(Some(12.0)) - 3.981_071_7).abs() < 1e-4);
+        assert!((db_to_gain(Some(-6.0)) - 0.501_187_2).abs() < 1e-4);
+        assert_eq!(db_to_gain(None), 0.0);
+    }
+
+    #[test]
+    fn the_microphone_gain_follows_the_sound_reference() {
+        // The same voice against two references: the gain moves with it.
+        let settings = voice(Some(-24.0), 0);
+        let quiet = EngineConfig::from_settings(&settings, -18.0);
+        assert!((quiet.core.mic_gain - 0.501_187_2).abs() < 1e-4);
+        let loud = EngineConfig::from_settings(&settings, -30.0);
+        assert!((loud.core.mic_gain - 1.995_262_3).abs() < 1e-4);
+        // The headphones do not follow the voice.
+        assert_eq!(quiet.core.monitor_gain, 1.0);
+        assert_eq!(loud.core.monitor_gain, 1.0);
+    }
+
+    #[test]
+    fn a_preview_is_heard_at_0_db_when_the_headphones_are_muted() {
+        // Muted headphones silence the sounds there, not the previews: the
+        // settings' « ▶ Jouer » is still heard, at 0 dB.
+        let muted = SoundboardSettings {
+            monitor_gain_db: None,
+            ..SoundboardSettings::default()
+        };
+        let config = EngineConfig::from_settings(&muted, SOUND_MIC_LUFS);
+        assert_eq!(config.core.monitor_gain, 0.0);
+        assert_eq!(config.core.preview_gain, 1.0);
+        // Otherwise a preview plays at the headphones' gain.
+        for db in [-6, 0, 6] {
+            let config = EngineConfig::from_settings(
+                &SoundboardSettings {
+                    monitor_gain_db: Some(db),
+                    ..SoundboardSettings::default()
+                },
+                SOUND_MIC_LUFS,
+            );
+            assert_eq!(
+                config.core.preview_gain, config.core.monitor_gain,
+                "{db} dB"
+            );
+            assert_eq!(config.core.preview_gain, db_to_gain(Some(db as f32)));
+        }
+    }
+
+    #[test]
+    fn the_sound_reference_is_the_median_of_the_measured_sounds() {
+        assert_eq!(sound_reference(&[]), SOUND_MIC_LUFS);
+        assert_eq!(sound_reference(&[-18.0, -21.0, -24.0]), -21.0);
+        assert_eq!(sound_reference(&[-24.0, -18.0, -21.0]), -21.0);
+        assert_eq!(sound_reference(&[-18.0, -21.0]), -19.5);
+        assert_eq!(sound_reference(&[-30.0]), -30.0);
+        // One loud outlier does not drag it.
+        assert_eq!(sound_reference(&[-21.0, -20.0, -3.0]), -20.0);
+    }
+
+    #[test]
+    fn only_a_reference_move_of_half_a_db_reconfigures() {
+        assert!(!reference_moved(-21.0, -21.0));
+        assert!(!reference_moved(-21.0, -20.75));
+        assert!(!reference_moved(-21.0, -21.25));
+        assert!(reference_moved(-21.0, -20.5));
+        assert!(reference_moved(-21.0, -21.5));
+        assert!(reference_moved(-21.0, -9.7));
     }
 
     #[test]
@@ -894,25 +1129,27 @@ mod tests {
         let settings = SoundboardSettings {
             output_id: Some("out".into()),
             monitor: false,
-            mic_volume: 150,
-            monitor_volume: 50,
+            mic_mode: MicLevelMode::Fixed,
+            mic_gain_db: Some(6),
+            monitor_gain_db: Some(-6),
             mode: SoundboardMode::Overlap,
             mute_voice: true,
             push_to_talk: true,
             push_to_talk_key: Some("KeyV".into()),
             push_to_talk_release_ms: 250,
+            ..SoundboardSettings::default()
         };
-        let config = EngineConfig::from_settings(&settings);
+        let config = EngineConfig::from_settings(&settings, SOUND_MIC_LUFS);
         assert_eq!(config.core.mode, Mode::Overlap);
         // The board is told the mode it chose.
         assert_eq!(config.mode(), SoundboardMode::Overlap);
-        let cut = EngineConfig::from_settings(&SoundboardSettings::default());
+        let cut = EngineConfig::from_settings(&SoundboardSettings::default(), SOUND_MIC_LUFS);
         assert_eq!(
             (cut.core.mode, cut.mode()),
             (Mode::Cut, SoundboardMode::Cut)
         );
-        assert!((config.core.mic_gain - 1.5).abs() < 1e-6);
-        assert!((config.core.monitor_gain - 0.5).abs() < 1e-6);
+        assert!((config.core.mic_gain - 1.995_262_3).abs() < 1e-4);
+        assert!((config.core.monitor_gain - 0.501_187_2).abs() < 1e-4);
         assert!(config.core.mute_voice && config.core.ptt);
         assert_eq!(config.core.ptt_release_ms, 250);
         assert_eq!(config.ptt_key, lc_win_audio::keys::scan_code("KeyV"));
@@ -920,14 +1157,31 @@ mod tests {
         assert_eq!(config.output_id.as_deref(), Some("out"));
         // No key, or push-to-talk off: nothing is pressed.
         for (push_to_talk, key) in [(true, None), (false, Some("KeyV".to_string()))] {
-            let config = EngineConfig::from_settings(&SoundboardSettings {
-                push_to_talk,
-                push_to_talk_key: key,
-                ..SoundboardSettings::default()
-            });
+            let config = EngineConfig::from_settings(
+                &SoundboardSettings {
+                    push_to_talk,
+                    push_to_talk_key: key,
+                    ..SoundboardSettings::default()
+                },
+                SOUND_MIC_LUFS,
+            );
             assert!(!config.core.ptt);
             assert_eq!(config.ptt_key, None);
         }
+    }
+
+    #[test]
+    fn the_sound_level_is_the_cell_the_mixing_loop_writes() {
+        let mut engine = Engine::start(
+            NullIo::new,
+            config(SoundboardSettings::default()),
+            |_playback| {},
+        )
+        .unwrap();
+        // `run` hands this cell to its core, which writes the level there.
+        engine.meter.level.store(Some(-9.5));
+        assert_eq!(engine.sound_level().load(), Some(-9.5));
+        engine.shutdown();
     }
 
     #[test]
@@ -972,6 +1226,125 @@ mod tests {
         assert!(!snapshot(&view, io.now).producer_playing);
         assert!(io.now < 400, "the loop ticked until {} ms", io.now);
         assert!(io.keys.lock().unwrap().is_empty(), "push-to-talk is off");
+    }
+
+    #[test]
+    fn a_preview_reaches_the_headphones_only_even_unmonitored() {
+        let mut io = FakeIo::new(true);
+        let mic = Arc::clone(&io.mic_samples);
+        let headphones = Arc::clone(&io.headphones.written);
+        let keys = Arc::clone(&io.keys);
+        let settings = SoundboardSettings {
+            monitor: false,
+            mute_voice: true,
+            push_to_talk: true,
+            push_to_talk_key: Some("F13".into()),
+            ..SoundboardSettings::default()
+        };
+        let published = drive(
+            &mut io,
+            settings,
+            vec![Command::Preview {
+                item_id: "a".into(),
+                clip: clip(200, 0.25),
+                gain: 1.0,
+            }],
+        );
+        let mic = mic.lock().unwrap();
+        assert!(
+            mic.iter().all(|sample| *sample == 0.0),
+            "the preview reached the microphone"
+        );
+        let headphones = headphones.lock().unwrap();
+        let loud = headphones
+            .iter()
+            .filter(|sample| (**sample - 0.25).abs() < 1e-3)
+            .count();
+        assert!(
+            (18_000..=19_400).contains(&loud),
+            "{loud} samples in the headphones"
+        );
+        // The headphones were opened for it, monitoring off; let go after.
+        let (last, ticks) = io.opened.split_last().unwrap();
+        assert!(!ticks.is_empty() && ticks.iter().all(|(_, _, monitor)| *monitor));
+        assert!(!last.2);
+        assert!(keys.lock().unwrap().is_empty(), "push-to-talk pressed");
+        let view = io.ring.as_ref().unwrap().view();
+        let state = snapshot(&view, io.now);
+        assert!(!state.voice_muted && !state.producer_playing);
+        // Not a sound of the board: the board's playback never shows it.
+        assert!(published.iter().all(|view| view.playing.is_empty()));
+        assert!(io.now < 400, "the loop ticked until {} ms", io.now);
+    }
+
+    #[test]
+    fn an_unmonitored_preview_is_heard_to_its_last_frame() {
+        // Monitoring on or off, the headphones get the same preview: the
+        // end still queued when it stops playing goes out too.
+        let heard = |monitor: bool| {
+            let mut io = FakeIo::new(true);
+            let headphones = Arc::clone(&io.headphones.written);
+            drive(
+                &mut io,
+                SoundboardSettings {
+                    monitor,
+                    ..SoundboardSettings::default()
+                },
+                vec![Command::Preview {
+                    item_id: "a".into(),
+                    clip: clip(203, 0.25),
+                    gain: 1.0,
+                }],
+            );
+            let loud = headphones
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|sample| (**sample - 0.25).abs() < 1e-3)
+                .count();
+            loud
+        };
+        let (on, off) = (heard(true), heard(false));
+        assert!(on >= 203 * 48 * 2 - 10, "{on} samples monitored");
+        assert_eq!(off, on, "unmonitored, the end of the preview is lost");
+    }
+
+    #[test]
+    fn a_stop_also_stops_the_preview() {
+        let mut io = FakeIo::new(false);
+        let headphones = Arc::clone(&io.headphones.written);
+        drive(
+            &mut io,
+            SoundboardSettings::default(),
+            vec![
+                Command::Preview {
+                    item_id: "a".into(),
+                    clip: clip(5_000, 0.25),
+                    gain: 1.0,
+                },
+                Command::Stop,
+            ],
+        );
+        assert!(io.now < 200, "the preview played on to {} ms", io.now);
+        let loud = headphones
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|sample| (**sample - 0.25).abs() < 1e-3)
+            .count();
+        // Its 5 ms fade out, no more.
+        assert!(loud < 10, "{loud} samples of the preview after the stop");
+    }
+
+    #[test]
+    fn the_monitoring_setting_reaches_the_core() {
+        let on = config(SoundboardSettings::default());
+        assert!(on.monitor && on.core.monitor);
+        let off = config(SoundboardSettings {
+            monitor: false,
+            ..SoundboardSettings::default()
+        });
+        assert!(!off.monitor && !off.core.monitor);
     }
 
     #[test]
@@ -1107,7 +1480,14 @@ mod tests {
         // The fake clock moves only when the loop sleeps: wait for the
         // shutdown in real time between ticks.
         let mut slow = SlowIo(&mut io);
-        run(&mut slow, &receiver, config(settings), &shared, &|_view| {});
+        run(
+            &mut slow,
+            &receiver,
+            config(settings),
+            &shared,
+            &Meter::default(),
+            &|_view| {},
+        );
         answer.recv_timeout(Duration::from_secs(1)).unwrap();
         drop(queued.join().unwrap());
         let f13 = lc_win_audio::keys::scan_code("F13").unwrap();

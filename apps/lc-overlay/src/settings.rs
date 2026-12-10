@@ -15,7 +15,8 @@ use crate::config::{
     MIN_SEEK_STEP_SEC,
 };
 use crate::config::{
-    SoundboardMode, SoundboardSettings, MAX_PTT_RELEASE_MS, MAX_SOUNDBOARD_VOLUME,
+    MicLevelMode, SoundboardMode, SoundboardSettings, MAX_MIC_GAIN_DB, MAX_MONITOR_GAIN_DB,
+    MAX_OFFSET_DB, MAX_PTT_RELEASE_MS, MIN_GAIN_DB, MIN_OFFSET_DB,
 };
 use crate::display::DisplayInfo;
 use crate::recorder::RecorderSettings;
@@ -703,6 +704,30 @@ fn bounded_integer(
         .ok_or_else(|| SettingsError::new(field, format!("entier entre 0 et {max} attendu")))
 }
 
+/// A whole number of dB in `min..=max`; `null` is a mute when `nullable`.
+/// The outer `Option` is "the field was given".
+fn db_value(
+    object: &Map<String, Value>,
+    key: &str,
+    field: &str,
+    min: i32,
+    max: i32,
+    nullable: bool,
+) -> Result<Option<Option<i32>>, SettingsError> {
+    let Some(value) = object.get(key) else {
+        return Ok(None);
+    };
+    if value.is_null() && nullable {
+        return Ok(Some(None));
+    }
+    value
+        .as_f64()
+        .filter(|number| number.is_finite() && number.fract() == 0.0)
+        .filter(|number| *number >= f64::from(min) && *number <= f64::from(max))
+        .map(|number| Some(Some(number as i32)))
+        .ok_or_else(|| SettingsError::new(field, format!("entier entre {min} et {max} attendu")))
+}
+
 /// The `soundboard` section: each field given is checked, `null` resets
 /// the section.
 fn apply_soundboard_patch(
@@ -734,21 +759,46 @@ fn apply_soundboard_patch(
     if let Some(monitor) = flag("monitor")? {
         settings.monitor = monitor;
     }
-    if let Some(volume) = bounded_integer(
-        patch,
-        "micVolume",
-        "soundboard.micVolume",
-        MAX_SOUNDBOARD_VOLUME,
-    )? {
-        settings.mic_volume = volume;
+    if let Some(mode) = patch.get("micMode") {
+        settings.mic_mode = serde_json::from_value::<MicLevelMode>(mode.clone()).map_err(|_| {
+            SettingsError::new("soundboard.micMode", "« voice » ou « fixed » attendu")
+        })?;
     }
-    if let Some(volume) = bounded_integer(
+    if let Some(offset) = db_value(
         patch,
-        "monitorVolume",
-        "soundboard.monitorVolume",
-        MAX_SOUNDBOARD_VOLUME,
+        "micOffsetDb",
+        "soundboard.micOffsetDb",
+        MIN_OFFSET_DB,
+        MAX_OFFSET_DB,
+        false,
     )? {
-        settings.monitor_volume = volume;
+        settings.mic_offset_db = offset.unwrap_or_default();
+    }
+    if let Some(gain) = db_value(
+        patch,
+        "micGainDb",
+        "soundboard.micGainDb",
+        MIN_GAIN_DB,
+        MAX_MIC_GAIN_DB,
+        true,
+    )? {
+        settings.mic_gain_db = gain;
+    }
+    if let Some(gain) = db_value(
+        patch,
+        "monitorGainDb",
+        "soundboard.monitorGainDb",
+        MIN_GAIN_DB,
+        MAX_MONITOR_GAIN_DB,
+        true,
+    )? {
+        settings.monitor_gain_db = gain;
+    }
+    if patch.contains_key("voiceLufs") {
+        return Err(SettingsError::new(
+            "soundboard.voiceLufs",
+            "mesuré par l'overlay, non modifiable",
+        ));
     }
     if let Some(mode) = patch.get("mode") {
         settings.mode = serde_json::from_value::<SoundboardMode>(mode.clone())
@@ -1687,7 +1737,10 @@ mod tests {
             &base,
             &json!({ "soundboard": {
                 "outputId": "{0.0.0.00000000}.{headphones}",
-                "micVolume": 150,
+                "micMode": "fixed",
+                "micOffsetDb": -7,
+                "micGainDb": -12.0,
+                "monitorGainDb": null,
                 "mode": "overlap",
                 "pushToTalk": true,
                 "pushToTalkKey": "F13",
@@ -1701,13 +1754,16 @@ mod tests {
             settings.output_id.as_deref(),
             Some("{0.0.0.00000000}.{headphones}")
         );
-        assert_eq!(settings.mic_volume, 150);
+        assert_eq!(settings.mic_mode, MicLevelMode::Fixed);
+        assert_eq!(settings.mic_offset_db, -7);
+        assert_eq!(settings.mic_gain_db, Some(-12));
+        assert_eq!(settings.monitor_gain_db, None);
         assert_eq!(settings.mode, SoundboardMode::Overlap);
         assert!(settings.push_to_talk);
         assert_eq!(settings.push_to_talk_key.as_deref(), Some("F13"));
         assert_eq!(settings.push_to_talk_release_ms, 500);
         // Fields left out keep their value.
-        assert_eq!(settings.monitor_volume, base.soundboard.monitor_volume);
+        assert_eq!(settings.voice_lufs, base.soundboard.voice_lufs);
         assert_eq!(settings.monitor, base.soundboard.monitor);
         let view = build_settings_view(&patched, &sample_displays(), Some(0), false, idle_update());
         assert_eq!(&view.soundboard, settings);
@@ -1733,9 +1789,17 @@ mod tests {
     fn an_invalid_soundboard_field_refuses_the_whole_patch() {
         let base = paired_config();
         let cases = [
-            (json!({ "micVolume": 201 }), "soundboard.micVolume"),
-            (json!({ "monitorVolume": -1 }), "soundboard.monitorVolume"),
-            (json!({ "micVolume": 50.5 }), "soundboard.micVolume"),
+            (json!({ "micGainDb": 13 }), "soundboard.micGainDb"),
+            (json!({ "micGainDb": -41 }), "soundboard.micGainDb"),
+            (json!({ "micGainDb": 2.5 }), "soundboard.micGainDb"),
+            (json!({ "micGainDb": "loud" }), "soundboard.micGainDb"),
+            (json!({ "monitorGainDb": 7 }), "soundboard.monitorGainDb"),
+            (json!({ "micOffsetDb": 13 }), "soundboard.micOffsetDb"),
+            (json!({ "micOffsetDb": -21 }), "soundboard.micOffsetDb"),
+            (json!({ "micOffsetDb": null }), "soundboard.micOffsetDb"),
+            (json!({ "micMode": "loud" }), "soundboard.micMode"),
+            // Only the voice thread writes the measured loudness.
+            (json!({ "voiceLufs": -23.0 }), "soundboard.voiceLufs"),
             (json!({ "mode": "shuffle" }), "soundboard.mode"),
             (json!({ "monitor": "yes" }), "soundboard.monitor"),
             (json!({ "muteVoice": 1 }), "soundboard.muteVoice"),
@@ -1762,5 +1826,41 @@ mod tests {
         let error = apply_settings_patch(&base, &json!({ "soundboard": [] }), &sample_displays())
             .unwrap_err();
         assert_eq!(error.field, "soundboard");
+    }
+
+    #[test]
+    fn every_soundboard_db_bound_is_inclusive() {
+        let base = paired_config();
+        // (key, lowest accepted, highest accepted)
+        let bounds = [
+            ("micOffsetDb", -20, 12),
+            ("micGainDb", -40, 12),
+            ("monitorGainDb", -40, 6),
+        ];
+        for (key, min, max) in bounds {
+            for accepted in [min, max] {
+                let patched = apply_settings_patch(
+                    &base,
+                    &json!({ "soundboard": { key: accepted } }),
+                    &sample_displays(),
+                )
+                .unwrap_or_else(|error| panic!("{key} = {accepted} refused: {error:?}"));
+                let stored = match key {
+                    "micOffsetDb" => Some(patched.soundboard.mic_offset_db),
+                    "micGainDb" => patched.soundboard.mic_gain_db,
+                    _ => patched.soundboard.monitor_gain_db,
+                };
+                assert_eq!(stored, Some(accepted), "{key} = {accepted}");
+            }
+            for refused in [min - 1, max + 1] {
+                let error = apply_settings_patch(
+                    &base,
+                    &json!({ "soundboard": { key: refused } }),
+                    &sample_displays(),
+                )
+                .expect_err(&format!("{key} = {refused} accepted"));
+                assert_eq!(error.field, format!("soundboard.{key}"));
+            }
+        }
     }
 }

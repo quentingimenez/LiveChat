@@ -116,6 +116,7 @@ const COMMAND_MATRIX: &[(&str, &[&str])] = &[
             "mic_setup_run",
             "mic_test_sound",
             "soundboard_play",
+            "soundboard_preview",
             "soundboard_stop",
             "soundboard_pause_toggle",
             "soundboard_replay",
@@ -125,6 +126,9 @@ const COMMAND_MATRIX: &[(&str, &[&str])] = &[
             "soundboard_playback_get",
             "soundboard_cache_get",
             "soundboard_outputs_get",
+            "soundboard_meter_start",
+            "soundboard_meter_stop",
+            "soundboard_levels_get",
             "soundboard_check_accelerator",
             "shortcut_conflicts_get",
             "recorder_status",
@@ -712,7 +716,9 @@ pub fn settings_set(
         let _positioned = windows::position_overlay_without_persisting(&app);
     }
     // Idempotent: the engine takes the same settings again without effect.
-    soundboard::apply_settings(&app, &saved.soundboard);
+    // The latest ones, not `saved`: the voice thread may have saved the
+    // voice's loudness since, and reconfigured the engine with it.
+    soundboard::reconfigure(&app);
     // The recorder starts, stops or restarts only when its own settings
     // changed (`recorder::engine_change`).
     crate::recorder::apply_settings(&app);
@@ -774,7 +780,7 @@ pub fn mic_test_sound(window: WebviewWindow<Wry>) -> Result<mic_setup::MicTestRe
     Ok(mic_setup::play_test_sound())
 }
 
-/// `soundboard_play` payload.
+/// `soundboard_play` and `soundboard_preview` payload.
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 struct SoundboardItemRequest {
@@ -823,7 +829,28 @@ pub fn soundboard_play(
     )
 }
 
-/// `soundboard_stop` — stops every sound.
+/// `soundboard_preview` `{ itemId }` — the settings' test sound: a sound of
+/// the active soundboard, found like `soundboard_play` (same errors), heard
+/// in the headphones only (even when the sounds are not monitored), never
+/// sent to the microphone nor to the recorder; a new preview replaces the
+/// previous one, `soundboard_stop` stops it.
+#[tauri::command]
+pub fn soundboard_preview(
+    window: WebviewWindow<Wry>,
+    app: AppHandle<Wry>,
+    payload: Value,
+) -> Result<(), String> {
+    let request = serde_json::from_value::<SoundboardItemRequest>(payload).unwrap_or_default();
+    let item_id = payload_id(request.item_id).unwrap_or_default();
+    run_soundboard(
+        &window,
+        &app,
+        "soundboard_preview",
+        SoundboardAction::Preview { item_id },
+    )
+}
+
+/// `soundboard_stop` — stops every sound, and the preview.
 #[tauri::command]
 pub fn soundboard_stop(window: WebviewWindow<Wry>, app: AppHandle<Wry>) -> Result<(), String> {
     run_soundboard(&window, &app, "soundboard_stop", SoundboardAction::Stop)
@@ -915,6 +942,51 @@ pub async fn soundboard_outputs_get(
     tauri::async_runtime::spawn_blocking(soundboard::outputs)
         .await
         .map_err(|error| error.to_string())
+}
+
+/// `soundboard_meter_start` — starts the level meter of the settings (or
+/// renews its 2 s lease) and holds the APO's microphone open while it runs;
+/// an APO now missing or off closes the stream and is answered. Async: it
+/// runs the helper, and the first start opens the microphone. The board
+/// calls it when the settings page shows, never on a poll: each call runs
+/// the helper (`soundboard_levels_get`, polled, renews the lease). With
+/// the board hidden or minimised nothing opens: `{ voice: "off_screen" }`.
+#[tauri::command]
+pub async fn soundboard_meter_start(
+    window: WebviewWindow<Wry>,
+    app: AppHandle<Wry>,
+) -> Result<soundboard::meter::MeterStart, String> {
+    ensure_allowed(&window, "soundboard_meter_start")?;
+    let helper = mic_setup::find_helper(app.path().resource_dir().ok().as_deref());
+    tauri::async_runtime::spawn_blocking(move || soundboard::meter_start(&app, helper))
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// `soundboard_meter_stop` — ends the meter and closes the microphone.
+/// Async: it waits for the meter's thread (and a start in progress).
+#[tauri::command]
+pub async fn soundboard_meter_stop(
+    window: WebviewWindow<Wry>,
+    app: AppHandle<Wry>,
+) -> Result<(), String> {
+    ensure_allowed(&window, "soundboard_meter_stop")?;
+    tauri::async_runtime::spawn_blocking(move || soundboard::meter_stop(&app))
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// `soundboard_levels_get` — the voice and sound levels now, the voice's
+/// learned loudness and the gain applied to the sounds (meter running or
+/// not); renews the lease of a running meter, never starts one, and ends
+/// it while the board is hidden or minimised.
+#[tauri::command]
+pub fn soundboard_levels_get(
+    window: WebviewWindow<Wry>,
+    app: AppHandle<Wry>,
+) -> Result<soundboard::meter::Levels, String> {
+    ensure_allowed(&window, "soundboard_levels_get")?;
+    Ok(soundboard::levels(&app))
 }
 
 /// `soundboard_check_accelerator` input of the soundboard tab.
@@ -2746,8 +2818,9 @@ mod tests {
     }
 
     /// Every command of the soundboard engine (contract of P4).
-    const SOUNDBOARD_COMMANDS: [&str; 10] = [
+    const SOUNDBOARD_COMMANDS: [&str; 14] = [
         "soundboard_play",
+        "soundboard_preview",
         "soundboard_stop",
         "soundboard_pause_toggle",
         "soundboard_replay",
@@ -2757,6 +2830,9 @@ mod tests {
         "soundboard_playback_get",
         "soundboard_cache_get",
         "soundboard_outputs_get",
+        "soundboard_meter_start",
+        "soundboard_meter_stop",
+        "soundboard_levels_get",
     ];
 
     #[test]

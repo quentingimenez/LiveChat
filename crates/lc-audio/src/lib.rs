@@ -18,6 +18,11 @@
 //! - [`ptt`]: the push-to-talk key, held while a sound is audible;
 //! - [`tap`]: a copy of the mix for the replay recorder, read without ever
 //!   blocking the mixing loop;
+//! - [`loudness`]: the loudness of the user's voice (BS.1770), learnt over
+//!   the last minutes of speech, and [`loudness::SOUND_MIC_LUFS`], that of
+//!   a board sound in the microphone;
+//! - [`levels`]: block levels in dBFS for the live meter, handed between
+//!   threads without a lock;
 //! - [`engine`]: the [`engine::Core`] that ties them together, one call per
 //!   tick of the overlay's mixing thread, with the OS parts (QPC, WASAPI,
 //!   `SendInput`) left to the caller.
@@ -26,6 +31,8 @@ pub mod decode;
 pub mod drift;
 pub mod engine;
 pub mod fill;
+pub mod levels;
+pub mod loudness;
 pub mod mixer;
 pub mod ptt;
 pub mod select;

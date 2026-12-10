@@ -9,23 +9,32 @@
 //! - [`cache`]: its files on this device, downloaded once, decoded ahead.
 //! - [`engine`]: the mixing thread (microphone ring, headphones,
 //!   push-to-talk).
+//! - [`voice`]: the thread that learns the loudness of the user's voice
+//!   from the microphone APO's tap.
+//! - [`meter`]: the level meter of the settings, which holds the APO's
+//!   microphone open while it runs.
 //!
 //! This module is the soundboard's interface for the rest of the overlay
 //! (docs/rust/soundboard-engine.md): [`dispatch`] for the hotkeys and the
 //! commands, [`bindings`] for the shortcut reconciler, [`mix_tap`] for the
 //! replay recorder, and the hooks the shell calls ([`init`], [`shutdown`],
-//! [`request_sync`], [`apply_settings`]).
+//! [`request_sync`], [`reconfigure`], [`meter_start`], [`meter_stop`],
+//! [`levels`]).
 
 pub mod cache;
 pub mod devices;
 pub mod engine;
+pub mod meter;
 pub mod mic_setup;
 pub mod sync;
+pub mod voice;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use lc_audio::levels::LevelCell;
+use lc_audio::loudness::SOUND_MIC_LUFS;
 use lc_audio::select::{self, Selector};
 use lc_audio::tap::MixTap;
 use tauri::{AppHandle, Emitter, EventTarget, Manager, Wry};
@@ -36,7 +45,7 @@ use self::sync::{Snapshot, SyncGate};
 use crate::config::SoundboardSettings;
 use crate::events::{EVENT_SOUNDBOARD_CACHE, EVENT_SOUNDBOARD_CHANGED, EVENT_SOUNDBOARD_PLAYBACK};
 use crate::state::AppState;
-use crate::windows::BOARD_LABEL;
+use crate::windows::{self, BOARD_LABEL};
 
 /// What a hotkey or a command asks of the soundboard.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,6 +53,12 @@ pub enum SoundboardAction {
     Play {
         item_id: String,
     },
+    /// The settings' test sound: heard in the headphones only, never sent
+    /// to the microphone (never a hotkey's).
+    Preview {
+        item_id: String,
+    },
+    /// Stops the sounds and the preview.
     Stop,
     PauseToggle,
     Replay,
@@ -145,6 +160,14 @@ pub struct SoundboardState {
     pruned: AtomicBool,
     cache: Arc<Cache>,
     engine: Mutex<Option<Engine>>,
+    /// The sound reference the engine was last configured with (LUFS,
+    /// [`engine::sound_reference`]); held while a `Configure` goes out.
+    sound_lufs: Mutex<f32>,
+    /// The level of the user's voice in the microphone, from [`voice`].
+    voice_level: Arc<LevelCell>,
+    voice: Mutex<Option<voice::VoiceThread>>,
+    /// The level meter of the settings.
+    meter: meter::Meter,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -170,7 +193,82 @@ impl SoundboardState {
             pruned: AtomicBool::new(false),
             cache: Arc::new(Cache::new(dir, CLIP_BUDGET_BYTES)),
             engine: Mutex::new(None),
+            sound_lufs: Mutex::new(SOUND_MIC_LUFS),
+            voice_level: Arc::new(LevelCell::default()),
+            voice: Mutex::new(None),
+            meter: meter::Meter::new(),
         }
+    }
+
+    /// The level of the sounds sent to the microphone, in dBFS after its
+    /// gain; empty while none is audible (or without an engine).
+    pub fn sound_level(&self) -> Arc<LevelCell> {
+        match lock(&self.engine).as_ref() {
+            Some(engine) => engine.sound_level(),
+            None => Arc::new(LevelCell::default()),
+        }
+    }
+
+    /// The level of the user's voice in the microphone, in dBFS (the last
+    /// 100 ms of the APO's tap); empty while the microphone is not in use.
+    pub fn voice_level(&self) -> Arc<LevelCell> {
+        Arc::clone(&self.voice_level)
+    }
+
+    /// The meter's levels now, for `settings` (the device's). Renews the
+    /// lease of a running meter while the board is on screen (`shown`): the
+    /// page polling keeps it running. Off screen (hidden or minimised, where
+    /// the page may still poll) it ends the meter and its microphone.
+    pub fn levels(&self, settings: &SoundboardSettings, shown: bool) -> meter::Levels {
+        let running = if shown {
+            self.meter.renew()
+        } else {
+            self.meter.end();
+            false
+        };
+        meter::Levels::new(
+            running,
+            self.voice_level.load(),
+            self.sound_level().load(),
+            settings,
+            self.sound_lufs(),
+        )
+    }
+
+    /// Starts the meter, or renews its lease ([`meter::Meter::start`]),
+    /// while the board is on screen (`shown`). `find` (the helper, slow)
+    /// gives the APO's microphone, `open` opens it on the meter's thread.
+    /// Off screen, before or after the helper, nothing runs nor opens and a
+    /// running meter ends: [`meter::MeterVoice::OffScreen`].
+    pub fn start_meter<S, F>(
+        &self,
+        shown: impl Fn() -> bool,
+        find: impl FnOnce() -> Result<String, meter::MeterVoice>,
+        open: F,
+    ) -> meter::MeterVoice
+    where
+        S: meter::Drain,
+        F: FnOnce(Result<String, meter::MeterVoice>) -> Result<S, meter::MeterVoice>
+            + Send
+            + 'static,
+    {
+        if !shown() {
+            self.meter.stop();
+            return meter::MeterVoice::OffScreen;
+        }
+        let endpoint = find();
+        // The helper is slow: the board may have left the screen meanwhile.
+        if !shown() {
+            self.meter.stop();
+            return meter::MeterVoice::OffScreen;
+        }
+        let off = endpoint.as_ref().err().copied();
+        self.meter.start(off, move || open(endpoint))
+    }
+
+    /// A sound is audible in the microphone, its linger included.
+    pub fn is_audible(&self) -> bool {
+        lock(&self.engine).as_ref().is_some_and(Engine::is_audible)
     }
 
     /// The active guild's soundboard, as of the last sync.
@@ -245,23 +343,25 @@ impl SoundboardState {
 
     /// Starts `item_id` of the active soundboard.
     fn play(&self, snapshot: &Snapshot, item_id: &str) -> Result<(), PlayError> {
+        self.start(snapshot, item_id, false)?;
+        *lock(&self.current) = Some(item_id.to_owned());
+        Ok(())
+    }
+
+    /// Starts `item_id` of the active soundboard, or its preview (which
+    /// leaves the current sound alone).
+    fn start(&self, snapshot: &Snapshot, item_id: &str, preview: bool) -> Result<(), PlayError> {
         let entry = snapshot.entry(item_id).ok_or(PlayError::UnknownItem)?;
         let asset_id = entry.asset_id.as_deref().ok_or(PlayError::NotCached)?;
         if lock(&self.engine).is_none() {
             return Err(PlayError::NoEngine);
         }
         let gain = entry.volume as f32 / 100.0;
-        match self.cache.lookup(item_id, asset_id, gain) {
-            Lookup::Clip(clip) => self.send(Command::Play {
-                item_id: item_id.to_owned(),
-                clip,
-                gain,
-            })?,
-            Lookup::Queued => {}
-            Lookup::NotCached => return Err(PlayError::NotCached),
+        match self.cache.lookup(item_id, asset_id, gain, preview) {
+            Lookup::Clip(clip) => self.send(start_command(item_id.to_owned(), clip, gain, preview)),
+            Lookup::Queued => Ok(()),
+            Lookup::NotCached => Err(PlayError::NotCached),
         }
-        *lock(&self.current) = Some(item_id.to_owned());
-        Ok(())
     }
 
     /// The next (or previous) sound on this device after the current one.
@@ -306,7 +406,11 @@ impl SoundboardState {
     /// Runs an action; never waits on audio.
     pub fn run(&self, action: &SoundboardAction) -> Result<(), PlayError> {
         match action {
-            SoundboardAction::Stop => return self.send(Command::Stop),
+            SoundboardAction::Stop => {
+                // A sound still decoding, or decoded and not handed over
+                // yet, does not start after the stop.
+                return self.cache.cancel_plays_then(|| self.send(Command::Stop));
+            }
             SoundboardAction::PauseToggle => return self.send(Command::PauseToggle),
             SoundboardAction::Replay => return self.send(Command::Replay),
             _ => {}
@@ -314,6 +418,7 @@ impl SoundboardState {
         let snapshot = self.snapshot().ok_or(PlayError::UnknownItem)?;
         match action {
             SoundboardAction::Play { item_id } => self.play(&snapshot, item_id),
+            SoundboardAction::Preview { item_id } => self.start(&snapshot, item_id, true),
             SoundboardAction::Random { category_id } => {
                 self.random(&snapshot, category_id.as_deref())
             }
@@ -332,17 +437,62 @@ impl SoundboardState {
                 item_id,
                 clip,
                 gain,
+                preview,
+                cancels,
             } => {
-                if let Err(error) = self.send(Command::Play {
-                    item_id,
-                    clip,
-                    gain,
-                }) {
-                    tracing::debug!(code = error.code(), "son décodé non joué");
+                let sent = self.cache.unless_cancelled(cancels, || {
+                    self.send(start_command(item_id, clip, gain, preview))
+                });
+                match sent {
+                    Some(Ok(())) => {}
+                    Some(Err(error)) => tracing::debug!(code = error.code(), "son décodé non joué"),
+                    None => tracing::debug!("son décodé arrêté avant de jouer"),
                 }
                 false
             }
             Delivery::Failed { .. } => true,
+        }
+    }
+
+    /// The sound reference the engine was last configured with.
+    fn sound_lufs(&self) -> f32 {
+        *lock(&self.sound_lufs)
+    }
+
+    /// Sends the settings `settings` reads to the engine, read under the
+    /// lock of the configurations so that none older reaches it after.
+    fn configure_latest(
+        &self,
+        settings: impl FnOnce() -> SoundboardSettings,
+    ) -> Result<EngineConfig, PlayError> {
+        let sound_lufs = lock(&self.sound_lufs);
+        let config = EngineConfig::from_settings(&settings(), *sound_lufs);
+        self.send(Command::Configure(config.clone()))?;
+        Ok(config)
+    }
+
+    /// Reconfigures the engine when the sound reference of the decoded
+    /// sounds moved by [`engine::REFERENCE_STEP_DB`] or more since the last
+    /// configuration; gives the configuration sent.
+    fn follow_reference(
+        &self,
+        settings: impl FnOnce() -> SoundboardSettings,
+    ) -> Option<EngineConfig> {
+        let mut sound_lufs = lock(&self.sound_lufs);
+        let reference = engine::sound_reference(&self.cache.sound_loudness());
+        if !engine::reference_moved(*sound_lufs, reference) {
+            return None;
+        }
+        let config = EngineConfig::from_settings(&settings(), reference);
+        match self.send(Command::Configure(config.clone())) {
+            Ok(()) => {
+                *sound_lufs = reference;
+                Some(config)
+            }
+            Err(error) => {
+                tracing::debug!(code = error.code(), "référence des sons non appliquée");
+                None
+            }
         }
     }
 
@@ -357,6 +507,28 @@ impl SoundboardState {
 
     fn gate(&self) -> MutexGuard<'_, SyncGate> {
         lock(&self.gate)
+    }
+}
+
+/// The engine's command that starts a sound, or its preview.
+fn start_command(
+    item_id: String,
+    clip: Arc<lc_audio::decode::Clip>,
+    gain: f32,
+    preview: bool,
+) -> Command {
+    if preview {
+        Command::Preview {
+            item_id,
+            clip,
+            gain,
+        }
+    } else {
+        Command::Play {
+            item_id,
+            clip,
+            gain,
+        }
     }
 }
 
@@ -489,7 +661,7 @@ fn emit_changed(app: &AppHandle<Wry>, guild_id: &str) {
 pub fn init(app: &AppHandle<Wry>) {
     let state = app.state::<SoundboardState>();
     let settings = app.state::<AppState>().config_snapshot().soundboard;
-    let config = EngineConfig::from_settings(&settings);
+    let config = EngineConfig::from_settings(&settings, state.sound_lufs());
     let publisher = app.clone();
     let publish = move |playback: Playback| {
         emit_to_board(&publisher, EVENT_SOUNDBOARD_PLAYBACK, playback);
@@ -508,24 +680,32 @@ pub fn init(app: &AppHandle<Wry>) {
         .name("soundboard-decode".into())
         .spawn(move || {
             while let Some(job) = cache.wait_job() {
+                let state = decoder.state::<SoundboardState>();
                 if let Some(delivery) = cache.process(job) {
-                    let state = decoder.state::<SoundboardState>();
                     if state.deliver(delivery) {
                         emit_cache(&decoder, state.cache_view());
                     }
                 }
+                follow_reference(&decoder);
             }
         });
     if let Err(error) = spawned {
         tracing::warn!(%error, "fil de décodage de la soundboard impossible");
     }
+    *lock(&state.voice) = voice::start(app, state.voice_level());
     request_sync(app);
 }
 
-/// Stops the engine (voice back, key released) and the decoding thread
-/// (`RunEvent::Exit`).
+/// Stops the meter (microphone closed), the voice thread (its last
+/// estimate saved), the engine (voice back, key released) and the decoding
+/// thread (`RunEvent::Exit`).
 pub fn shutdown(app: &AppHandle<Wry>) {
     let state = app.state::<SoundboardState>();
+    state.meter.stop();
+    let voice = lock(&state.voice).take();
+    if let Some(voice) = voice {
+        voice.stop();
+    }
     state.cache.stop();
     let engine = lock(&state.engine).take();
     if let Some(mut engine) = engine {
@@ -533,12 +713,83 @@ pub fn shutdown(app: &AppHandle<Wry>) {
     }
 }
 
-/// New soundboard settings of this device (`settings_set`).
-pub fn apply_settings(app: &AppHandle<Wry>, settings: &SoundboardSettings) {
-    let state = app.state::<SoundboardState>();
-    if let Err(error) = state.send(Command::Configure(EngineConfig::from_settings(settings))) {
+/// The engine takes the settings as they are now (`settings_set`, or the
+/// voice thread saved the voice's loudness): read under the lock of the
+/// configurations, so that an older snapshot never reaches it after.
+pub fn reconfigure(app: &AppHandle<Wry>) {
+    let configured = app
+        .state::<SoundboardState>()
+        .configure_latest(|| app.state::<AppState>().config_snapshot().soundboard);
+    if let Err(error) = configured {
         tracing::debug!(code = error.code(), "réglages de soundboard non appliqués");
     }
+}
+
+/// `soundboard_meter_start`: starts the meter, or renews its lease.
+/// Blocking: it runs the helper (`helper`) to find the APO's microphone,
+/// before the meter's lock (a helper that hangs never blocks a stop), then
+/// opens it when no stream is open yet, or closes the one open when the APO
+/// is now missing or off. Called when the settings page shows, not on its
+/// poll: every call runs the helper (`soundboard_levels_get` renews).
+/// Nothing starts while the board is hidden or minimised (`None`).
+pub fn meter_start(app: &AppHandle<Wry>, helper: Option<PathBuf>) -> meter::MeterStart {
+    let shown = || windows::board_on_screen(app);
+    let voice =
+        app.state::<SoundboardState>()
+            .start_meter(shown, move || find_voice(helper), open_voice);
+    meter::MeterStart { voice }
+}
+
+/// The microphone the APO is set on, if it runs ([`meter::voice_endpoint`]).
+#[cfg(windows)]
+fn find_voice(helper: Option<PathBuf>) -> Result<String, meter::MeterVoice> {
+    let view = mic_setup::read_view(helper.as_deref());
+    meter::voice_endpoint(&view).map(str::to_owned)
+}
+
+/// No APO away from Windows.
+#[cfg(not(windows))]
+fn find_voice(_helper: Option<PathBuf>) -> Result<String, meter::MeterVoice> {
+    Err(meter::MeterVoice::ApoMissing)
+}
+
+/// The APO's microphone, held open for the meter.
+#[cfg(windows)]
+fn open_voice(
+    endpoint: Result<String, meter::MeterVoice>,
+) -> Result<lc_win_audio::capture::CaptureStream, meter::MeterVoice> {
+    lc_win_audio::capture::CaptureStream::open(&endpoint?).map_err(|error| {
+        tracing::warn!(%error, "micro du vu-mètre impossible à ouvrir");
+        meter::MeterVoice::MicFailed
+    })
+}
+
+/// Nothing to open away from Windows.
+#[cfg(not(windows))]
+fn open_voice(
+    endpoint: Result<String, meter::MeterVoice>,
+) -> Result<std::convert::Infallible, meter::MeterVoice> {
+    endpoint.and(Err(meter::MeterVoice::ApoMissing))
+}
+
+/// `soundboard_meter_stop`: ends the meter and closes the microphone.
+pub fn meter_stop(app: &AppHandle<Wry>) {
+    app.state::<SoundboardState>().meter.stop();
+}
+
+/// `soundboard_levels_get`: the levels now, the meter running or not; it
+/// renews the lease of a running meter, or ends it while the board is
+/// hidden or minimised (WebView2 may not tell the page it is hidden).
+pub fn levels(app: &AppHandle<Wry>) -> meter::Levels {
+    let settings = app.state::<AppState>().config_snapshot().soundboard;
+    app.state::<SoundboardState>()
+        .levels(&settings, windows::board_on_screen(app))
+}
+
+/// The microphone gain follows the loudness of the sounds decoded.
+fn follow_reference(app: &AppHandle<Wry>) {
+    app.state::<SoundboardState>()
+        .follow_reference(|| app.state::<AppState>().config_snapshot().soundboard);
 }
 
 /// The guilds changed: a new active guild gets its soundboard.
@@ -621,6 +872,8 @@ fn keep_if_same_guild(app: &AppHandle<Wry>, guild_id: Option<&str>) {
 fn apply_snapshot(app: &AppHandle<Wry>, guild_id: Option<&str>, snapshot: Option<Snapshot>) {
     let state = app.state::<SoundboardState>();
     let applied = state.apply(guild_id, snapshot);
+    // Sounds that left (or came back) move the reference too.
+    follow_reference(app);
     emit_cache(app, state.cache_view());
     start_downloads(app);
     if let Some(removed) = applied.forget {
@@ -665,6 +918,7 @@ fn start_downloads(app: &AppHandle<Wry>) {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
     use std::time::{Duration, Instant};
 
     use serde_json::json;
@@ -703,7 +957,7 @@ mod tests {
         let state = SoundboardState::with_cache_dir(dir.path().to_path_buf());
         let engine = Engine::start(
             engine::NullIo::new,
-            EngineConfig::from_settings(&SoundboardSettings::default()),
+            EngineConfig::from_settings(&SoundboardSettings::default(), SOUND_MIC_LUFS),
             |_playback| {},
         )
         .unwrap();
@@ -779,6 +1033,418 @@ mod tests {
     }
 
     #[test]
+    fn a_preview_resolves_like_a_play_and_stays_off_the_board() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(&dir, &["a"]);
+        let preview = |item: &str| SoundboardAction::Preview {
+            item_id: item.into(),
+        };
+        assert_eq!(
+            state.run(&preview("ia")),
+            Err(PlayError::UnknownItem),
+            "no sync yet"
+        );
+        let synced = snapshot(json!([entry("ia", None, "a"), entry("ib", None, "b")]));
+        state.replace_snapshot(Some(synced.clone()));
+        state.cache.track(Some(&synced));
+        assert_eq!(state.run(&preview("ib")), Err(PlayError::NotCached));
+        assert_eq!(state.run(&preview("nope")), Err(PlayError::UnknownItem));
+        // Queued for decoding, then delivered as a preview.
+        assert_eq!(state.run(&preview("ia")), Ok(()));
+        decode_all(&state);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !state.is_audible() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(state.is_audible(), "the preview never played");
+        // Not a sound of the board: not in its playback, not the current one.
+        assert!(
+            state.playback().playing.is_empty(),
+            "{:?}",
+            state.playback()
+        );
+        assert_eq!(*lock(&state.current), None);
+        // Decoded now: a preview goes straight to the engine, and stops.
+        assert_eq!(state.run(&preview("ia")), Ok(()));
+        assert!(state.playback().playing.is_empty());
+        assert_eq!(state.run(&SoundboardAction::Stop), Ok(()));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while state.is_audible() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!state.is_audible(), "the stop left the preview playing");
+        let engine = lock(&state.engine).take();
+        if let Some(mut engine) = engine {
+            engine.shutdown();
+        }
+        assert_eq!(state.run(&preview("ia")), Err(PlayError::NoEngine));
+    }
+
+    #[test]
+    fn a_stop_cancels_the_sounds_still_decoding() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(&dir, &["a"]);
+        let synced = snapshot(json!([entry("ia", None, "a")]));
+        state.replace_snapshot(Some(synced.clone()));
+        state.cache.track(Some(&synced));
+        // A play and a preview wait for the decoding; the stop comes first.
+        let play = SoundboardAction::Play {
+            item_id: "ia".into(),
+        };
+        let preview = SoundboardAction::Preview {
+            item_id: "ia".into(),
+        };
+        assert_eq!(state.run(&play), Ok(()));
+        assert_eq!(state.run(&preview), Ok(()));
+        assert_eq!(state.run(&SoundboardAction::Stop), Ok(()));
+        decode_all(&state);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            state.playback().playing.is_empty(),
+            "{:?}",
+            state.playback()
+        );
+        assert!(!state.is_audible(), "a sound played after the stop");
+        // Decoded now: the next play plays.
+        assert_eq!(state.run(&play), Ok(()));
+        assert_eq!(playing(&state), ["ia"]);
+        let engine = lock(&state.engine).take();
+        if let Some(mut engine) = engine {
+            engine.shutdown();
+        }
+    }
+
+    #[test]
+    fn a_stop_between_a_decoding_and_its_delivery_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(&dir, &["a", "b", "c"]);
+        let synced = snapshot(json!([
+            entry("ia", None, "a"),
+            entry("ib", None, "b"),
+            entry("ic", None, "c")
+        ]));
+        state.replace_snapshot(Some(synced.clone()));
+        state.cache.track(Some(&synced));
+        let play = SoundboardAction::Play {
+            item_id: "ia".into(),
+        };
+        let preview = SoundboardAction::Preview {
+            item_id: "ib".into(),
+        };
+        for action in [&play, &preview] {
+            assert_eq!(state.run(action), Ok(()));
+            // The preloads the sync queued are left out: the clip is decoded
+            // for the play alone.
+            let decoded: Vec<Delivery> = state
+                .cache
+                .take_jobs()
+                .into_iter()
+                .filter(|job| matches!(job, cache::Job::Play { .. }))
+                .filter_map(|job| state.cache.process(job))
+                .collect();
+            // Decoded and not cancelled yet; then the stop, before the
+            // decoding thread hands the clip over.
+            assert_eq!(decoded.len(), 1, "{action:?}");
+            assert_eq!(state.run(&SoundboardAction::Stop), Ok(()));
+            for delivery in decoded {
+                state.deliver(delivery);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(
+                state.playback().playing.is_empty(),
+                "{action:?}: {:?}",
+                state.playback()
+            );
+            assert!(!state.is_audible(), "{action:?} started after the stop");
+        }
+        // A sound not decoded yet, asked for after the stop, is decoded and
+        // handed over like any other: it plays.
+        let late = SoundboardAction::Play {
+            item_id: "ic".into(),
+        };
+        assert_eq!(state.run(&late), Ok(()));
+        decode_all(&state);
+        assert_eq!(playing(&state), ["ic"]);
+        assert_eq!(state.run(&SoundboardAction::Stop), Ok(()));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !state.playback().playing.is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // A decoded sound played after the stop plays too.
+        assert_eq!(state.run(&play), Ok(()));
+        assert_eq!(playing(&state), ["ia"]);
+        let engine = lock(&state.engine).take();
+        if let Some(mut engine) = engine {
+            engine.shutdown();
+        }
+    }
+
+    #[test]
+    fn the_state_reports_the_sound_sent_to_the_microphone() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(&dir, &["a"]);
+        assert!(!state.is_audible());
+        assert_eq!(state.sound_level().load(), None);
+        let synced = snapshot(json!([entry("ia", None, "a")]));
+        state.replace_snapshot(Some(synced.clone()));
+        state.cache.track(Some(&synced));
+        let play = SoundboardAction::Play {
+            item_id: "ia".into(),
+        };
+        assert_eq!(state.run(&play), Ok(()));
+        decode_all(&state);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !state.is_audible() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(state.is_audible(), "the sound is audible in the microphone");
+        assert_eq!(state.run(&SoundboardAction::Stop), Ok(()));
+        let engine = lock(&state.engine).take();
+        if let Some(mut engine) = engine {
+            engine.shutdown();
+        }
+        assert!(!state.is_audible(), "nothing once the engine is gone");
+    }
+
+    #[test]
+    fn the_voice_level_is_the_cell_the_voice_thread_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = SoundboardState::with_cache_dir(dir.path().to_path_buf());
+        assert_eq!(state.voice_level().load(), None);
+        state.voice_level.store(Some(-31.5));
+        assert_eq!(state.voice_level().load(), Some(-31.5));
+    }
+
+    #[test]
+    fn the_sound_level_is_the_engines() {
+        let dir = tempfile::tempdir().unwrap();
+        // No engine: no level.
+        let bare = SoundboardState::with_cache_dir(dir.path().to_path_buf());
+        assert_eq!(bare.sound_level().load(), None);
+        let state = state(&dir, &[]);
+        let engines = lock(&state.engine)
+            .as_ref()
+            .expect("an engine")
+            .sound_level();
+        engines.store(Some(-12.5));
+        assert_eq!(state.sound_level().load(), Some(-12.5));
+    }
+
+    #[test]
+    fn the_meter_levels_read_the_voice_the_sounds_and_the_gain_applied() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = SoundboardState::with_cache_dir(dir.path().to_path_buf());
+        *lock(&state.sound_lufs) = -15.0;
+        state.voice_level.store(Some(-31.5));
+        let settings = SoundboardSettings {
+            voice_lufs: Some(-24.0),
+            ..SoundboardSettings::default()
+        };
+        // No meter running, no engine: the levels anyway.
+        assert_eq!(
+            state.levels(&settings, true),
+            meter::Levels {
+                running: false,
+                voice_db: Some(-31.5),
+                sound_db: None,
+                voice_lufs: Some(-24.0),
+                mic_gain_db: engine::mic_gain_db(&settings, -15.0),
+            }
+        );
+        assert_eq!(state.levels(&settings, true).mic_gain_db, Some(-9.0));
+        let voice = state.meter.start(Some(meter::MeterVoice::ApoMissing), || {
+            Err::<std::convert::Infallible, _>(meter::MeterVoice::ApoMissing)
+        });
+        assert_eq!(voice, meter::MeterVoice::ApoMissing);
+        assert!(state.levels(&settings, true).running);
+        state.meter.stop();
+        assert!(!state.levels(&settings, true).running);
+    }
+
+    #[test]
+    fn the_levels_renew_a_running_meter_and_never_start_one() {
+        use std::sync::atomic::AtomicU64;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = SoundboardState::with_cache_dir(dir.path().to_path_buf());
+        let now = Arc::new(AtomicU64::new(0));
+        let clock = Arc::clone(&now);
+        state.meter = meter::Meter::with_clock(Arc::new(move || clock.load(Ordering::SeqCst)));
+        let settings = SoundboardSettings::default();
+        // Stopped: a poll does not start it.
+        assert!(!state.levels(&settings, true).running);
+        assert!(!state.meter.running(), "a poll started the meter");
+        state.meter.start(Some(meter::MeterVoice::ApoMissing), || {
+            Err::<std::convert::Infallible, _>(meter::MeterVoice::ApoMissing)
+        });
+        // Polled every 1.5 s, it outlives its first lease.
+        for at in [1_500, 3_000, 4_500] {
+            now.store(at, Ordering::SeqCst);
+            assert!(state.levels(&settings, true).running, "stopped at {at} ms");
+        }
+        // Not polled for 2 s: it stops, and a later poll does not revive it.
+        now.store(4_500 + meter::METER_LEASE_MS, Ordering::SeqCst);
+        assert!(!state.meter.running());
+        assert!(!state.levels(&settings, true).running);
+        now.store(4_500 + meter::METER_LEASE_MS + 10, Ordering::SeqCst);
+        assert!(!state.meter.running(), "a late poll started it again");
+        state.meter.stop();
+    }
+
+    /// A microphone stream for the meter, its close seen by the test.
+    struct Mic(Arc<AtomicBool>);
+
+    impl meter::Drain for Mic {
+        fn drain(&mut self) {}
+    }
+
+    impl Drop for Mic {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Opens a [`Mic`], counting the opens.
+    fn open_mic(
+        opens: &Arc<AtomicUsize>,
+        closed: &Arc<AtomicBool>,
+    ) -> impl FnOnce(Result<String, meter::MeterVoice>) -> Result<Mic, meter::MeterVoice> + Send + 'static
+    {
+        let (opens, closed) = (Arc::clone(opens), Arc::clone(closed));
+        move |endpoint| {
+            assert_eq!(endpoint.as_deref(), Ok("mic"));
+            opens.fetch_add(1, Ordering::SeqCst);
+            Ok(Mic(closed))
+        }
+    }
+
+    fn wait_closed(closed: &AtomicBool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !closed.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "the microphone stays open");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_poll_with_the_board_minimised_ends_the_meter_and_its_microphone() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = SoundboardState::with_cache_dir(dir.path().to_path_buf());
+        let settings = SoundboardSettings::default();
+        let (opens, closed) = (
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let started =
+            state.start_meter(|| true, || Ok("mic".to_owned()), open_mic(&opens, &closed));
+        assert_eq!(started, meter::MeterVoice::Ok);
+        assert!(state.levels(&settings, true).running);
+        // Minimised, the page may still poll: the poll ends the meter.
+        assert!(
+            !state.levels(&settings, false).running,
+            "renewed off screen"
+        );
+        assert!(!state.meter.running(), "the meter runs on off screen");
+        wait_closed(&closed);
+        // Shown again, a poll alone does not revive it.
+        assert!(!state.levels(&settings, true).running, "a poll revived it");
+        state.meter.stop();
+    }
+
+    #[test]
+    fn a_start_with_the_board_minimised_opens_nothing_until_it_shows_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = SoundboardState::with_cache_dir(dir.path().to_path_buf());
+        let (opens, closed) = (
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let helper_runs = AtomicUsize::new(0);
+        let find = || {
+            helper_runs.fetch_add(1, Ordering::SeqCst);
+            Ok("mic".to_owned())
+        };
+        assert_eq!(
+            state.start_meter(|| false, find, open_mic(&opens, &closed)),
+            meter::MeterVoice::OffScreen
+        );
+        assert_eq!(opens.load(Ordering::SeqCst), 0, "opened off screen");
+        assert_eq!(
+            helper_runs.load(Ordering::SeqCst),
+            0,
+            "the helper ran off screen"
+        );
+        assert!(!state.meter.running(), "started off screen");
+        // Restored: the next start opens the microphone.
+        let find = || Ok("mic".to_owned());
+        assert_eq!(
+            state.start_meter(|| true, find, open_mic(&opens, &closed)),
+            meter::MeterVoice::Ok
+        );
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+        assert!(state.meter.running());
+        // Minimised while running: a start ends it and closes the stream.
+        let find = || Ok("mic".to_owned());
+        let again = Arc::new(AtomicBool::new(false));
+        assert_eq!(
+            state.start_meter(|| false, find, open_mic(&opens, &again)),
+            meter::MeterVoice::OffScreen
+        );
+        assert!(!state.meter.running(), "a start off screen kept it running");
+        wait_closed(&closed);
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_board_hidden_while_the_helper_runs_opens_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = SoundboardState::with_cache_dir(dir.path().to_path_buf());
+        let (opens, closed) = (
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        // On screen when asked, then minimised while the helper runs.
+        let on_screen = AtomicBool::new(true);
+        let find = || {
+            on_screen.store(false, Ordering::SeqCst);
+            Ok("mic".to_owned())
+        };
+        assert_eq!(
+            state.start_meter(
+                || on_screen.load(Ordering::SeqCst),
+                find,
+                open_mic(&opens, &closed)
+            ),
+            meter::MeterVoice::OffScreen
+        );
+        assert_eq!(opens.load(Ordering::SeqCst), 0, "opened off screen");
+        assert!(!state.meter.running(), "started off screen");
+    }
+
+    #[test]
+    fn the_latest_settings_reach_the_engine_against_the_current_reference() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(&dir, &[]);
+        *lock(&state.sound_lufs) = -15.0;
+        let settings = SoundboardSettings {
+            voice_lufs: Some(-24.0),
+            ..SoundboardSettings::default()
+        };
+        assert_eq!(
+            state.configure_latest(|| settings.clone()),
+            Ok(EngineConfig::from_settings(&settings, -15.0))
+        );
+        let engine = lock(&state.engine).take();
+        if let Some(mut engine) = engine {
+            engine.shutdown();
+        }
+        assert_eq!(
+            state.configure_latest(|| settings.clone()),
+            Err(PlayError::NoEngine)
+        );
+    }
+
+    #[test]
     fn a_sound_plays_at_its_volume() {
         let dir = tempfile::tempdir().unwrap();
         let state = state(&dir, &["a"]);
@@ -801,6 +1467,53 @@ mod tests {
             })
             .collect();
         assert_eq!(gains, [Some(0.5)]);
+    }
+
+    #[test]
+    fn a_decoded_sound_moves_the_microphone_reference_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(&dir, &["a"]);
+        let settings = SoundboardSettings {
+            voice_lufs: Some(-24.0),
+            ..SoundboardSettings::default()
+        };
+        assert_eq!(state.sound_lufs(), SOUND_MIC_LUFS);
+        // Nothing measured yet: the fallback stays, nothing is sent.
+        assert_eq!(state.follow_reference(|| settings.clone()), None);
+        let synced = snapshot(json!([entry("ia", None, "a")]));
+        state.replace_snapshot(Some(synced.clone()));
+        state.cache.track(Some(&synced));
+        decode_all(&state);
+        // The fixture, a tone at -6 dBFS, reaches the microphone far louder
+        // than the fallback: the gain follows it.
+        let clip = lc_audio::decode::decode_file(&dir.path().join("a.media")).unwrap();
+        let measured = lc_audio::loudness::mic_loudness(&clip).unwrap();
+        assert!(measured > SOUND_MIC_LUFS + 5.0, "{measured} LUFS");
+        let sent = state
+            .follow_reference(|| settings.clone())
+            .expect("a Configure for the new reference");
+        assert_eq!(state.sound_lufs(), measured);
+        assert_eq!(sent, EngineConfig::from_settings(&settings, measured));
+        assert!(sent.core.mic_gain < 1.0, "the loud sound comes down");
+        // The same sounds again: no second Configure.
+        decode_all(&state);
+        assert_eq!(state.follow_reference(|| settings.clone()), None);
+        // The sound leaves the soundboard: back to the fallback.
+        let empty = snapshot(json!([]));
+        state.replace_snapshot(Some(empty.clone()));
+        state.cache.track(Some(&empty));
+        assert_eq!(
+            state.follow_reference(|| settings.clone()),
+            Some(EngineConfig::from_settings(&settings, SOUND_MIC_LUFS))
+        );
+        // Without an engine nothing is sent, and the reference waits.
+        let engine = lock(&state.engine).take();
+        if let Some(mut engine) = engine {
+            engine.shutdown();
+        }
+        state.cache.track(Some(&synced));
+        assert_eq!(state.follow_reference(|| settings.clone()), None);
+        assert_eq!(state.sound_lufs(), SOUND_MIC_LUFS);
     }
 
     #[test]

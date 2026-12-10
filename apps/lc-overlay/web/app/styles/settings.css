@@ -389,6 +389,110 @@
   accent-color: var(--blue);
 }
 
+/* Soundboard: the two ways of setting the sounds in the microphone. */
+.settings-radios {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: var(--space-2) 18px;
+  min-height: var(--control-h);
+  align-items: center;
+}
+
+.settings-radio {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+
+.settings-radio input {
+  margin: 0;
+  accent-color: var(--blue);
+}
+
+.settings-radio:has(input:disabled) {
+  color: var(--text-faint);
+  cursor: default;
+}
+
+/* Soundboard level meter, a panel across the control column: one row per
+   source (label in a fixed column, bars of the same width, the dB at their
+   right in tabular figures so it does not jitter), then « Jouer » with the
+   preview note on its own line, then the meter's note. A bar runs from −60 dBFS (empty) to
+   0 (full); the held peak is a thin mark. */
+.settings-meter-panel {
+  flex: 1 1 100%;
+  display: grid;
+  gap: var(--space-2);
+  min-width: 0;
+  max-width: 520px;
+}
+
+.settings-meter {
+  display: grid;
+  grid-template-columns: 88px minmax(0, 1fr) 64px;
+  align-items: center;
+  gap: 10px;
+  color: var(--text-soft);
+}
+
+.settings-meter-track {
+  position: relative;
+  height: 10px;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-s);
+  background: color-mix(in srgb, var(--slate-800) 55%, transparent);
+}
+
+.settings-meter-fill {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 0;
+  background: var(--green);
+}
+
+.settings-meter-peak {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 2px;
+  margin-left: -1px;
+  background: var(--amber);
+}
+
+.settings-meter-db {
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  white-space: nowrap;
+}
+
+/* « Jouer »: a sound of the guild, to compare the levels. */
+.settings-meter-play {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+/* The preview note under the list, on its own line. */
+.settings-meter-play > .settings-meter-play-note {
+  flex: 1 1 100%;
+  margin: 0;
+}
+
+.settings-meter-play:empty {
+  display: none;
+}
+
+.settings-meter-play > .field {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 260px;
+}
+
 /* Display zone summary, next to « Placer sur l’écran ». */
 .settings-zone {
   flex: none;

@@ -134,6 +134,27 @@ function deviceSelect(model) {
   return select;
 }
 
+// Whether the LiveChat microphone can carry the soundboard, for the
+// « Soundboard » section: `null` while its state is read (or unreadable),
+// else `{ installed, disabled, endpoint }` (off or in need of a repair; the
+// microphone it is on, or `null`).
+export function micApoState() {
+  if (!micView || typeof micView !== 'object' || micView.unavailableReason === 'status_failed') {
+    return null;
+  }
+  return {
+    installed: Boolean(micView.available && micView.installed),
+    disabled: Boolean(micView.disabled || micView.needsRepair),
+    endpoint: micView.endpoint ?? null,
+  };
+}
+
+// `true` while the shell's view is read again: until then `micApoState` gives
+// the one of the last read, maybe of the last visit.
+export function micStateReading() {
+  return micLoading;
+}
+
 export function renderMicSetup() {
   if (!micView && !micLoading) {
     queueMicrotask(loadMicSetup);

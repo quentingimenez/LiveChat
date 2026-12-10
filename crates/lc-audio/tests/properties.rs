@@ -10,6 +10,13 @@
 //!   yield finite samples within `[-1, 1]`.
 //! - Selector: in every scope, each cycle of draws plays every candidate
 //!   once, never the same sound twice in a row, only current candidates.
+//! - Levels: scaling a signal by `g` moves its `rms_dbfs` by `20·log10(g)`;
+//!   a `LevelCell` gives back what it was given, `None` included.
+//! - Noise floor: whatever the blocks, it stays within `−70..=−50` LUFS and
+//!   rises by at most 0.1 dB a block; a steady level up to −40 LUFS is never
+//!   speech; speech starts just over 10 dB above the floor.
+//! - Voice: a steady tone of any level after any quiet stretch is never
+//!   learned, not even once a pause ends it.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod common;
@@ -19,6 +26,8 @@ use std::sync::Arc;
 
 use common::{clip_of, fixture};
 use lc_audio::decode::{decode_bytes, Clip};
+use lc_audio::levels::{rms_dbfs, LevelCell};
+use lc_audio::loudness::{NoiseFloor, VoiceLoudness};
 use lc_audio::mixer::{Mixer, Mode, MAX_VOICES};
 use lc_audio::select::Selector;
 use proptest::prelude::*;
@@ -216,5 +225,117 @@ proptest! {
             let drawn = selector.random(None, &kept).unwrap();
             prop_assert!(kept.contains(&drawn), "{} left the soundboard", drawn);
         }
+    }
+
+    #[test]
+    fn a_gain_moves_rms_dbfs_by_its_decibels(
+        samples in prop::collection::vec(-1.0f32..1.0, 1..500),
+        gain in 0.05f32..20.0,
+    ) {
+        let Some(level) = rms_dbfs(&samples) else {
+            return Ok(());
+        };
+        prop_assume!(level > -60.0);
+        let scaled: Vec<f32> = samples.iter().map(|&x| x * gain).collect();
+        let moved = rms_dbfs(&scaled).unwrap();
+        let expected = 20.0 * gain.log10();
+        prop_assert!(
+            (moved - level - expected).abs() < 0.01,
+            "{} dBFS × {} gave {} dBFS", level, gain, moved
+        );
+    }
+
+    #[test]
+    fn the_noise_floor_stays_bounded_and_rises_slowly(
+        blocks in prop::collection::vec(
+            prop_oneof![
+                -150.0f64..10.0,
+                Just(f64::NEG_INFINITY),
+                Just(f64::NAN),
+            ],
+            1..400,
+        ),
+    ) {
+        let mut floor = NoiseFloor::new();
+        let mut before: Option<f64> = None;
+        for block in blocks {
+            floor.push(block);
+            let now = floor.floor().unwrap();
+            prop_assert!((-70.0..=-50.0).contains(&now), "floor {}", now);
+            if let Some(before) = before {
+                prop_assert!(now <= before + 0.1 + 1e-9, "rose from {} to {}", before, now);
+            }
+            before = Some(now);
+        }
+    }
+
+    #[test]
+    fn a_steady_level_up_to_minus_40_is_never_speech(
+        level in prop_oneof![-150.0f64..=-40.0, Just(f64::NEG_INFINITY)],
+        blocks in 1usize..300,
+    ) {
+        let mut floor = NoiseFloor::new();
+        for _ in 0..blocks {
+            floor.push(level);
+            prop_assert!(!floor.is_speech(level), "{} LUFS taken for speech", level);
+        }
+    }
+
+    #[test]
+    fn speech_starts_just_over_10_db_above_the_floor(
+        level in -70.0f64..=-50.0,
+        blocks in 1usize..200,
+    ) {
+        let mut floor = NoiseFloor::new();
+        for _ in 0..blocks {
+            floor.push(level);
+        }
+        let gate = level + 10.0;
+        prop_assert!(!floor.is_speech(gate), "{} LUFS over a {} floor", gate, level);
+        prop_assert!(floor.is_speech(gate + 1e-6), "{} LUFS over a {} floor", gate, level);
+    }
+
+    #[test]
+    fn a_level_cell_gives_back_what_it_was_given(
+        values in prop::collection::vec(
+            prop::option::of(any::<f32>().prop_filter("a level", |v| !v.is_nan())),
+            1..20,
+        ),
+    ) {
+        let cell = LevelCell::default();
+        for value in values {
+            cell.store(value);
+            prop_assert_eq!(cell.load(), value);
+        }
+    }
+}
+
+// Each case measures a minute of sound: fewer cases.
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
+
+    #[test]
+    fn a_steady_tone_after_a_quiet_stretch_is_never_learned(
+        quiet in -90.0f32..=-60.0,
+        quiet_s in 1u32..=15,
+        steady in -60.0f32..=0.0,
+    ) {
+        // At 8 kHz (a 1 kHz tone is still well inside) to keep it quick.
+        const RATE: u32 = 8_000;
+        let tone = |lufs: f32, seconds: u32| -> Vec<f32> {
+            let peak = 0.1 * 10f32.powf((lufs + 23.0) / 20.0);
+            (0..RATE * seconds)
+                .map(|i| {
+                    let turns = (i % (RATE / 1000)) as f32 * 1000.0 / RATE as f32;
+                    peak * (std::f32::consts::TAU * turns).sin()
+                })
+                .collect()
+        };
+        let mut meter = VoiceLoudness::new(RATE);
+        meter.push(&tone(quiet, quiet_s), true);
+        meter.push(&tone(steady, 60), true);
+        meter.push(&tone(quiet, 2), true);
+        prop_assert_eq!(meter.speech_seconds(), 0.0, "{} LUFS after {} LUFS", steady, quiet);
+        prop_assert_eq!(meter.estimate(), None);
     }
 }

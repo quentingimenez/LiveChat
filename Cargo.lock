@@ -2918,6 +2918,7 @@ dependencies = [
  "lc-mic-ring",
  "lc-mic-setup",
  "proptest",
+ "tracing",
  "windows",
  "windows-core 0.62.2",
 ]

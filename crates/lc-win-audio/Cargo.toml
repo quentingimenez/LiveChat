@@ -9,6 +9,7 @@ publish.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 lc-mic-ring.workspace = true
+tracing.workspace = true
 windows-core = "0.62"
 windows = { version = "0.62", features = [
     "Win32_Devices_FunctionDiscovery",

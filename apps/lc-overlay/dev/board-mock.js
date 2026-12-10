@@ -31,7 +31,11 @@
 // sur `__mock.mic` (`?mic=missing` : composant absent ; le micro « Refus »
 // simule une invite UAC refusée).
 // Moteur de la soundboard : section `soundboard` des réglages (patch fusionné
-// tel quel) et soundboard_outputs_get (deux sorties, la première par défaut).
+// tel quel) et soundboard_outputs_get (deux sorties, la première par défaut) ;
+// vu-mètre : soundboard_meter_start / _stop et soundboard_levels_get (bail de
+// 2 s renouvelé par chaque lecture des niveaux ; voix simulée si le micro
+// LiveChat est installé et actif, niveau des sons pendant une lecture ou un
+// aperçu soundboard_preview).
 // Onglet Soundboard : l'API /overlay/soundboard/* (§7.7 de
 // docs/rust/server-overlay.md) en mémoire, avec ses refus (invité :
 // member_required ; image, vidéo muette ou live : not_audible ; doublons :
@@ -201,8 +205,11 @@
     soundboard: {
       outputId: null,
       monitor: true,
-      micVolume: 100,
-      monitorVolume: 80,
+      micMode: 'voice',
+      micOffsetDb: 0,
+      micGainDb: 0,
+      monitorGainDb: -2,
+      voiceLufs: null,
       mode: 'cut',
       muteVoice: false,
       pushToTalk: true,
@@ -528,6 +535,58 @@
     ],
   };
   const micCopy = () => JSON.parse(JSON.stringify(mic));
+
+  // Level meter of the settings (soundboard_meter_start / _stop /
+  // soundboard_levels_get): like the shell, a 2 s lease that the start and
+  // every poll of a running meter renew (a poll never starts it), a voice
+  // that talks in bursts when the LiveChat microphone is on, the sounds'
+  // level while one plays. The voice is « learned » once the meter has heard
+  // it.
+  const METER_LEASE_MS = 2000;
+  const meterRun = { until: 0, voice: null, voiceLufs: null, previewUntil: 0 };
+  // Like the shell, a hidden or minimised board starts nothing (it answers
+  // `off_screen`, not an error) and ends the meter on its next poll.
+  function meterStart() {
+    if (document.hidden) {
+      meterRun.until = 0;
+      return Promise.resolve({ voice: 'off_screen' });
+    }
+    meterRun.voice = !mic.installed ? 'apo_missing' : mic.disabled || mic.needsRepair ? 'apo_disabled' : 'ok';
+    meterRun.until = Date.now() + METER_LEASE_MS;
+    return Promise.resolve({ voice: meterRun.voice });
+  }
+  function meterLevels() {
+    if (document.hidden) {
+      meterRun.until = 0;
+    }
+    const running = Date.now() < meterRun.until;
+    if (running) {
+      meterRun.until = Date.now() + METER_LEASE_MS;
+    }
+    const t = Date.now() / 1000;
+    const talking = running && meterRun.voice === 'ok' && Math.sin(t * 1.3) > -0.2;
+    if (talking) {
+      meterRun.voiceLufs = -24;
+    }
+    // A preview counts as if it went to the microphone.
+    const sound = soundboardPlayback.playing.some((item) => !item.paused) || Date.now() < meterRun.previewUntil;
+    const offset = settings.soundboard.micOffsetDb || 0;
+    // Following the voice: the voice over the shell's reference for the
+    // sounds (−21 LUFS) plus the offset, at most +12 dB; 0 dB until heard.
+    const gain =
+      settings.soundboard.micMode === 'fixed'
+        ? settings.soundboard.micGainDb
+        : meterRun.voiceLufs === null
+          ? 0
+          : Math.min(12, Math.round(meterRun.voiceLufs - -21 + offset));
+    return {
+      running,
+      voiceDb: talking ? -22 + 8 * Math.sin(t * 9) * Math.sin(t * 2.3) : null,
+      soundDb: running && sound && gain !== null ? -14 + gain + 4 * Math.sin(t * 7) : null,
+      voiceLufs: meterRun.voiceLufs,
+      micGainDb: gain,
+    };
+  }
   function micRun(payload) {
     const device = mic.devices.find((d) => payload && d.id === payload.endpoint);
     if (!mic.available) {
@@ -1117,6 +1176,22 @@
     if (!soundboardTimer) {
       soundboardTimer = setInterval(tickPlayback, 100);
     }
+    return Promise.resolve(null);
+  }
+
+  // The settings' test sound (soundboard_preview): found like a play, heard
+  // in the headphones only, so never in the board's playback; a new one
+  // replaces the previous one, soundboard_stop ends it.
+  function previewSound(itemId) {
+    const entry = activeSoundboardEntries().find((value) => value.itemId === itemId);
+    const item = entry ? boardItem(guilds.activeGuildId, itemId) : null;
+    if (!entry || !item) {
+      return Promise.reject('unknown_item');
+    }
+    if ((soundboardCacheStates[itemId] || 'ready') !== 'ready') {
+      return Promise.reject('not_cached');
+    }
+    meterRun.previewUntil = Date.now() + Math.round((item.media.durationSec || 3) * 1000);
     return Promise.resolve(null);
   }
 
@@ -2522,6 +2597,13 @@
           return delay(60).then(() =>
             !mic.installed || mic.disabled ? { ok: false, reason: 'mic_idle', readers: 0 } : { ok: true, reason: null, readers: 1 },
           );
+        case 'soundboard_meter_start':
+          return delay(300).then(meterStart);
+        case 'soundboard_meter_stop':
+          meterRun.until = 0;
+          return delay(40).then(() => null);
+        case 'soundboard_levels_get':
+          return Promise.resolve(meterLevels());
         case 'settings_preview_layout':
           previewLayouts.push(JSON.parse(JSON.stringify(payload.guildId ? { ...payload.layout, guildId: payload.guildId } : payload.layout)));
           return Promise.resolve(null);
@@ -2568,7 +2650,10 @@
           return Promise.resolve({ ok: true, bindings: payload.bindings || {}, failedAccelerators: [] });
         case 'soundboard_play':
           return delay(30).then(() => startSound(payload.itemId));
+        case 'soundboard_preview':
+          return delay(30).then(() => previewSound(payload.itemId));
         case 'soundboard_stop':
+          meterRun.previewUntil = 0;
           soundboardPlayback.playing = [];
           publishPlayback();
           return Promise.resolve(null);

@@ -244,12 +244,14 @@
 }
 
 /* As wide as the visible part of the timeline, kept in view while the lanes
-   scroll: montage-timeline.js draws the instants on screen. */
+   scroll: montage-timeline.js draws the instants on screen. As tall as the
+   title row of the labels (.montage-lane-label.is-title, and RULER_HEIGHT
+   where montage-timeline.js paints it): each lane sits level with its label. */
 .montage-ruler {
   position: sticky;
   left: 0;
   display: block;
-  height: 24px;
+  height: 34px;
   cursor: ew-resize;
 }
 

@@ -4,10 +4,10 @@
 //!
 //! [`VoiceTracker`] measures what the tap gives ([`VoiceLoudness`]) and
 //! says when the estimate is worth saving; [`VoiceTap`] reads the tap
-//! beside the replay recorder, from its newest sample on. The thread that
-//! runs them ([`start`]) is Windows-only (the APO's section): elsewhere
-//! nothing is learned. Only the number is kept: no sample outlives the
-//! 400 ms block being measured.
+//! beside the replay recorder, from its newest sample on; [`learn`] runs
+//! them on what a [`VoiceIo`] gives. The thread that runs it ([`start`]) is
+//! Windows-only (the APO's section): elsewhere nothing is learned. Only the
+//! number is kept: no sample outlives the 400 ms block being measured.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -293,30 +293,46 @@ pub fn start(app: &AppHandle<Wry>, level: Arc<LevelCell>) -> Option<VoiceThread>
     }
 }
 
-/// Reads the tap every [`POLL`] while the APO's section is there, looks
-/// for it every [`RETRY`] otherwise; saves the last estimate when stopped.
-#[cfg(windows)]
-fn run(app: &AppHandle<Wry>, stop: &Stop, level: &LevelCell) {
-    use lc_win_audio::MicLink;
+/// What the voice thread takes from the system: the APO's section, the
+/// board's sounds, the settings, the clock and the stop.
+pub trait VoiceIo {
+    /// The APO's section, open.
+    type Link;
+    /// Opens the APO's section; `None` while there is none.
+    fn open(&mut self) -> Option<Self::Link>;
+    /// The memory of an open section.
+    fn view<'a>(&'a self, link: &'a Self::Link) -> View<'a>;
+    /// A sound of the board is audible in the microphone.
+    fn audible(&self) -> bool;
+    /// Saves the voice's loudness in the settings: the value saved, `None`
+    /// when the write failed.
+    fn save(&mut self, lufs: f32) -> Option<Option<f32>>;
+    /// Milliseconds since the thread started.
+    fn now_ms(&self) -> u64;
+    /// Waits `duration`, or less once stopping: `false` then.
+    fn wait(&mut self, duration: Duration) -> bool;
+}
 
-    let started = Instant::now();
-    let now_ms = || u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let mut link: Option<MicLink> = None;
+/// The voice thread: reads the tap every [`POLL`] while the APO's section
+/// is there, looks for it every [`RETRY`] otherwise, and stores the
+/// voice's level in `level`; saves the estimate when due against `saved`
+/// (the settings' value: only this thread writes it), and the last one
+/// when stopped.
+pub fn learn<I: VoiceIo>(io: &mut I, mut saved: Option<f32>, level: &LevelCell) {
+    let mut link: Option<I::Link> = None;
     let mut tap = VoiceTap::default();
     let mut tracker = VoiceTracker::new();
-    // Only this thread writes it: read once, then kept here.
-    let mut saved = saved_voice_lufs(app);
     loop {
         if link.is_none() {
-            match MicLink::open() {
-                Ok(opened) => {
+            match io.open() {
+                Some(opened) => {
                     link = Some(opened);
                     tap.restart();
                     tracker.restart();
                 }
-                Err(_) => {
+                None => {
                     level.store(None);
-                    if !stop.wait(RETRY) {
+                    if !io.wait(RETRY) {
                         break;
                     }
                     continue;
@@ -324,23 +340,71 @@ fn run(app: &AppHandle<Wry>, stop: &Stop, level: &LevelCell) {
             }
         }
         if let Some(open) = &link {
-            let audible = app.state::<super::SoundboardState>().is_audible();
-            tap.feed(&open.view(), &mut tracker, audible, now_ms());
+            let audible = io.audible();
+            tap.feed(&io.view(open), &mut tracker, audible, io.now_ms());
         }
         level.store(tracker.level());
-        if let Some(lufs) = tracker.pending_save(saved, now_ms()) {
-            if let Some(written) = save_voice_lufs(app, lufs) {
+        if let Some(lufs) = tracker.pending_save(saved, io.now_ms()) {
+            if let Some(written) = io.save(lufs) {
                 saved = written;
             }
         }
-        if !stop.wait(POLL) {
+        if !io.wait(POLL) {
             break;
         }
     }
     level.store(None);
     if let Some(lufs) = tracker.final_save(saved) {
-        let _written = save_voice_lufs(app, lufs);
+        let _written = io.save(lufs);
     }
+}
+
+/// The voice thread's system on Windows.
+#[cfg(windows)]
+struct WinVoiceIo<'a> {
+    app: &'a AppHandle<Wry>,
+    stop: &'a Stop,
+    started: Instant,
+}
+
+#[cfg(windows)]
+impl VoiceIo for WinVoiceIo<'_> {
+    type Link = lc_win_audio::MicLink;
+
+    fn open(&mut self) -> Option<lc_win_audio::MicLink> {
+        lc_win_audio::MicLink::open().ok()
+    }
+
+    fn view<'a>(&'a self, link: &'a lc_win_audio::MicLink) -> View<'a> {
+        link.view()
+    }
+
+    fn audible(&self) -> bool {
+        self.app.state::<super::SoundboardState>().is_audible()
+    }
+
+    fn save(&mut self, lufs: f32) -> Option<Option<f32>> {
+        save_voice_lufs(self.app, lufs)
+    }
+
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn wait(&mut self, duration: Duration) -> bool {
+        self.stop.wait(duration)
+    }
+}
+
+/// [`learn`] on the APO's section, with the settings of `app`.
+#[cfg(windows)]
+fn run(app: &AppHandle<Wry>, stop: &Stop, level: &LevelCell) {
+    let mut io = WinVoiceIo {
+        app,
+        stop,
+        started: Instant::now(),
+    };
+    learn(&mut io, saved_voice_lufs(app), level);
 }
 
 #[cfg(test)]
@@ -638,5 +702,300 @@ mod tests {
         voice.feed(&section.view(), &mut tracker, false, 100);
         assert_eq!(tracker.level(), rms_dbfs(&more));
         assert!(voice.read.is_empty());
+    }
+
+    #[test]
+    fn a_reopened_tap_is_read_from_its_newest_sample() {
+        let section = OwnedRing::with_sizes(16, 4_800);
+        section.view().reset();
+        let mut reader = Reader::claim(&section.view(), 1_000, RATE, 1).expect("a slot");
+        let mut voice = VoiceTap::default();
+        apo_hears(&section, &mut reader, 0, 480);
+        assert!(voice.read(&section.view()).1.is_empty());
+        let said = apo_hears(&section, &mut reader, 480, 480);
+        assert_eq!(voice.read(&section.view()).1, said.as_slice());
+        // Closed, then opened again: what was said meanwhile is never read.
+        apo_hears(&section, &mut reader, 960, 480);
+        voice.restart();
+        assert!(
+            voice.read(&section.view()).1.is_empty(),
+            "read what was said while the tap was closed"
+        );
+        let said = apo_hears(&section, &mut reader, 1_440, 480);
+        assert_eq!(voice.read(&section.view()).1, said.as_slice());
+    }
+
+    /// 100 ms of a 1 kHz sine at `lufs`, from sample `first` on.
+    fn sine_from(lufs: f32, first: usize) -> Vec<f32> {
+        let peak = amplitude(lufs);
+        (first..first + 4_800)
+            .map(|k| {
+                let t = k as f64 / f64::from(RATE);
+                peak * (std::f64::consts::TAU * 1000.0 * t).sin() as f32
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_phrase_cut_by_a_reopened_tap_or_lost_samples_is_not_learned() {
+        for lost in [false, true] {
+            let mut tracker = VoiceTracker::new();
+            let mut now = 0;
+            speak(&mut tracker, RATE, -30.0, 25, false, &mut now);
+            let learned = tracker.estimate().expect("an estimate");
+            // A louder phrase, cut in its middle: its end was not heard (a
+            // tap opened again, or samples lost), its start may be a noise's.
+            tone(&mut tracker, RATE, -20.0, 2, false, &mut now);
+            now += 100;
+            if lost {
+                tracker.read(&sine_from(-20.0, 0), RATE, 4_800, false, now);
+            } else {
+                tracker.restart();
+            }
+            tone(&mut tracker, RATE, -20.0, 3, false, &mut now);
+            speak(&mut tracker, RATE, -20.0, 1, false, &mut now);
+            assert_near(
+                tracker.estimate(),
+                learned,
+                0.05,
+                if lost { "lost samples" } else { "tap reopened" },
+            );
+        }
+    }
+
+    #[test]
+    fn the_level_is_the_rms_of_the_last_100_ms_across_reads() {
+        let mut tracker = VoiceTracker::new();
+        let mut now = 0;
+        tone(&mut tracker, RATE, -30.0, 1, false, &mut now);
+        // 10 ms 20 dB louder: the last 100 ms are 90 ms of the one and
+        // 10 ms of the other (whole periods of each).
+        let loud = sine_from(-10.0, 0);
+        now += 10;
+        tracker.read(&loud[..480], RATE, 0, false, now);
+        let (quiet, loud) = (amplitude(-30.0), amplitude(-10.0));
+        let mean_square = (0.9 * quiet * quiet + 0.1 * loud * loud) / 2.0;
+        assert_near(
+            tracker.level(),
+            10.0 * mean_square.log10(),
+            0.1,
+            "the last 100 ms",
+        );
+    }
+
+    #[test]
+    fn the_save_thresholds_hold_at_their_exact_value() {
+        // Estimates are rounded to 0.1: 0.5 dB, the smallest move saved
+        // during the run, is.
+        assert_eq!(
+            SavePolicy::default().due(Some(-30.5), Some(-30.0), 0),
+            Some(-30.5)
+        );
+        assert_eq!(SavePolicy::default().due(Some(-30.4), Some(-30.0), 0), None);
+        // At the end, 0.05 dB from the value saved, which may not be one of
+        // ours (an older build, a hand edit), is written.
+        let mut tracker = VoiceTracker::new();
+        let mut now = 0;
+        speak(&mut tracker, RATE, -30.0, 25, false, &mut now);
+        let last = tracker.final_save(None).expect("an estimate");
+        assert_eq!(tracker.final_save(Some(last + 0.05)), Some(last));
+        assert_eq!(tracker.final_save(Some(last - 0.05)), Some(last));
+        assert_eq!(tracker.final_save(Some(last + 0.04)), None);
+    }
+
+    #[test]
+    fn a_wait_lasts_its_time_unless_stopping() {
+        let stop = Stop::default();
+        let started = Instant::now();
+        assert!(
+            stop.wait(Duration::from_millis(30)),
+            "stopping, not stopped"
+        );
+        assert!(started.elapsed() >= Duration::from_millis(30), "short wait");
+        // Stopped during a wait: it ends then.
+        let stop = Arc::new(Stop::default());
+        let flag = Arc::clone(&stop);
+        let stopper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            flag.0.store(true, Ordering::Release);
+        });
+        let started = Instant::now();
+        assert!(!stop.wait(Duration::from_secs(10)), "not told of the stop");
+        assert!(started.elapsed() < Duration::from_secs(5), "waited on");
+        stopper.join().expect("the stopper");
+        // Stopped already: no wait.
+        let started = Instant::now();
+        assert!(!stop.wait(Duration::from_secs(10)));
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn stopping_the_voice_thread_waits_for_its_end() {
+        let stop = Arc::new(Stop::default());
+        let flag = Arc::clone(&stop);
+        let ended = Arc::new(AtomicBool::new(false));
+        let end = Arc::clone(&ended);
+        let handle = std::thread::spawn(move || {
+            while flag.wait(STOP_CHECK) {}
+            end.store(true, Ordering::Release);
+        });
+        VoiceThread {
+            stop,
+            handle: Some(handle),
+        }
+        .stop();
+        assert!(ended.load(Ordering::Acquire), "stopped before its end");
+    }
+
+    /// The voice: a 1 kHz sine at −30 LUFS in phrases of 9.5 s, each
+    /// followed by a 0.5 s pause.
+    fn phrases(sample: u64) -> f32 {
+        if sample % 480_000 >= 456_000 {
+            return 0.0;
+        }
+        let t = sample as f64 / f64::from(RATE);
+        amplitude(-30.0) * (std::f64::consts::TAU * 1000.0 * t).sin() as f32
+    }
+
+    /// The voice thread's system in memory: the APO's section shows up
+    /// after `missing` looks; once open, the APO writes the next 100 ms of
+    /// [`phrases`] to its tap at each wait of [`POLL`]; the thread is
+    /// stopped by its `polls`-th wait.
+    struct FakeVoiceIo {
+        section: OwnedRing,
+        reader: Reader,
+        missing: usize,
+        open: bool,
+        said: u64,
+        now: u64,
+        polls: usize,
+        waits: Vec<Duration>,
+        stopped: bool,
+        audible: bool,
+        save_fails: bool,
+        /// Each save asked for, and whether the thread was stopped then.
+        saves: Vec<(f32, bool)>,
+        /// The level stored, at each wait.
+        level: Arc<LevelCell>,
+        levels: Vec<Option<f32>>,
+    }
+
+    impl FakeVoiceIo {
+        fn new(missing: usize, polls: usize, level: &Arc<LevelCell>) -> FakeVoiceIo {
+            let section = OwnedRing::new();
+            section.view().reset();
+            let reader = Reader::claim(&section.view(), 1, RATE, 1).expect("a slot");
+            FakeVoiceIo {
+                section,
+                reader,
+                missing,
+                open: false,
+                said: 0,
+                now: 0,
+                polls,
+                waits: Vec::new(),
+                stopped: false,
+                audible: false,
+                save_fails: false,
+                saves: Vec::new(),
+                level: Arc::clone(level),
+                levels: Vec::new(),
+            }
+        }
+    }
+
+    impl VoiceIo for FakeVoiceIo {
+        type Link = ();
+
+        fn open(&mut self) -> Option<()> {
+            if self.missing > 0 {
+                self.missing -= 1;
+                return None;
+            }
+            self.open = true;
+            Some(())
+        }
+
+        fn view<'a>(&'a self, _link: &'a ()) -> View<'a> {
+            self.section.view()
+        }
+
+        fn audible(&self) -> bool {
+            self.audible
+        }
+
+        fn save(&mut self, lufs: f32) -> Option<Option<f32>> {
+            self.saves.push((lufs, self.stopped));
+            (!self.save_fails).then_some(Some(lufs))
+        }
+
+        fn now_ms(&self) -> u64 {
+            self.now
+        }
+
+        fn wait(&mut self, duration: Duration) -> bool {
+            self.levels.push(self.level.load());
+            self.waits.push(duration);
+            for _ in 0..duration.as_millis() / 10 {
+                self.now += 10;
+                if self.open {
+                    let mut block: Vec<f32> = (self.said..self.said + 480).map(phrases).collect();
+                    self.said += 480;
+                    process_block(&self.section.view(), &mut self.reader, self.now, &mut block);
+                }
+            }
+            self.stopped = self.waits.len() >= self.polls;
+            !self.stopped
+        }
+    }
+
+    #[test]
+    fn the_voice_thread_waits_for_the_section_then_learns_and_saves_once() {
+        let level = Arc::new(LevelCell::default());
+        let mut io = FakeVoiceIo::new(3, 400, &level);
+        learn(&mut io, None, &level);
+        // Looked for every 2 s while missing, then read every 100 ms.
+        assert_eq!(io.waits[..3], [RETRY; 3]);
+        assert!(io.waits[3..].iter().all(|&wait| wait == POLL));
+        assert_eq!(io.levels[..3], [None; 3], "a level without a section");
+        assert!(
+            io.levels
+                .iter()
+                .any(|level| level.is_some_and(|dbfs| dbfs > -40.0)),
+            "the voice's level never shown"
+        );
+        assert_eq!(level.load(), None, "a level left once stopped");
+        // Its first estimate saved at once, and once: it never moved.
+        let [(saved, false)] = io.saves[..] else {
+            panic!("{:?}", io.saves);
+        };
+        assert!((saved + 30.0).abs() < 0.3, "{saved}");
+        // The value in the settings is the one compared with.
+        let mut io = FakeVoiceIo::new(0, 400, &level);
+        learn(&mut io, Some(saved), &level);
+        assert!(io.saves.is_empty(), "saved again: {:?}", io.saves);
+    }
+
+    #[test]
+    fn the_voice_thread_saves_its_estimate_when_stopped_if_no_save_went_through() {
+        let level = Arc::new(LevelCell::default());
+        let mut io = FakeVoiceIo::new(0, 400, &level);
+        io.save_fails = true;
+        learn(&mut io, None, &level);
+        let [(during, false), (last, true)] = io.saves[..] else {
+            panic!("{:?}", io.saves);
+        };
+        assert_eq!(during, last);
+    }
+
+    #[test]
+    fn the_voice_thread_learns_nothing_while_a_sound_is_audible() {
+        let level = Arc::new(LevelCell::default());
+        let mut io = FakeVoiceIo::new(0, 400, &level);
+        io.audible = true;
+        learn(&mut io, None, &level);
+        assert!(io.saves.is_empty(), "{:?}", io.saves);
+        // Its level is still the microphone's.
+        assert!(io.levels.iter().any(Option::is_some));
     }
 }

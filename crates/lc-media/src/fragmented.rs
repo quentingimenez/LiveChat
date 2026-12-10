@@ -23,8 +23,9 @@ use crate::growing::{GrowingFile, GrowingWriter};
 use crate::loudness_live::{end_of_input, feed};
 use crate::probe::ProbeInfo;
 use crate::transcode::{
-    nvenc_decode_args, nvenc_quality_args, push_audio_level, resolve_video_encoder, scale_filter,
-    video_stream_is_normalized, AudioLevel, AUDIO_BITRATE, NVENC_ENCODER,
+    nvenc_decode_args, nvenc_quality_args, push_audio_level, push_audio_level_from_zero,
+    resolve_video_encoder, scale_filter, video_stream_is_normalized, AudioLevel, AUDIO_BITRATE,
+    NVENC_ENCODER,
 };
 
 /// MP3 bytes after which the output is considered started.
@@ -65,11 +66,18 @@ pub enum OutputInputs {
         from: InputFeed,
     },
     /// Separate video and audio sources (the video is input 0, the audio 1).
+    ///
+    /// Both files are read on one clock: their dates are kept, moved so that
+    /// `origin_us` is at zero. A sound that starts later than its picture in
+    /// its own file stays late, and the one before the picture is not played.
     Split {
         /// The video source.
         video: InputFeed,
         /// The audio track, always complete.
         audio: PathBuf,
+        /// Where the video file starts, microseconds on the dates of both
+        /// files: positions count from it, as in a file of both tracks.
+        origin_us: i64,
     },
     /// A normalized output still being written, entered at one of its keyframes.
     Normalized {
@@ -268,15 +276,24 @@ pub fn cut_video_treatment(window: VideoTreatment) -> VideoTreatment {
 /// option, after every input, which keeps a file audio aligned with the piped
 /// video. What comes before it is decoded, from the start of the source or from
 /// the keyframe where it is entered.
+///
+/// A cut input and the two files of a split source keep their dates, moved so
+/// that their origin is at zero (`-copyts` and `-itsoffset`): left to ffmpeg,
+/// each file would count from its own start, and a cut from the keyframe where
+/// it is entered. The window then starts at its position on that clock, an
+/// output seek; a file input is still sought to it first, without trimming it
+/// there, since ffmpeg would trim it on another clock.
 pub fn build_fragmented_args(job: &FragmentedJob) -> Vec<String> {
     let mut args: Vec<String> = ["-hide_banner", "-nostats", "-loglevel", "error"]
         .map(String::from)
         .to_vec();
     let seek = (job.start_cs > 0).then(|| format!("{:.2}", job.start_cs as f64 / 100.0));
-    // The seek of a cut input counts from the start of its file, which is not
-    // fed: the dates are kept, moved so that this start is at zero.
     let cut = job.inputs.piped().and_then(|(_, cut)| cut);
-    if cut.is_some() {
+    let origin_us = match &job.inputs {
+        OutputInputs::Split { origin_us, .. } => Some(*origin_us),
+        _ => cut.map(|cut| cut.start_us),
+    };
+    if origin_us.is_some() {
         args.push("-copyts".to_string());
     }
     let from_start = job.inputs.is_decoded_from_its_start();
@@ -289,15 +306,25 @@ pub fn build_fragmented_args(job: &FragmentedJob) -> Vec<String> {
         } if encoder == NVENC_ENCODER => nvenc_decode_args(source_codec.as_deref()),
         _ => Vec::new(),
     };
+    // A cut input is fed from its keyframe on: only a file is sought.
+    let sought = |file: Option<&PathBuf>| !from_start && (file.is_some() || cut.is_none());
     let input = |args: &mut Vec<String>, file: Option<&PathBuf>, decode: &[String]| {
         args.extend_from_slice(decode);
-        match (&cut, &seek) {
-            (Some(cut), _) if file.is_none() => {
-                let offset = cut.start_us.saturating_neg() as f64 / 1_000_000.0;
+        match (origin_us, &seek) {
+            (Some(origin_us), seek) => {
+                if seek.is_some() && sought(file) {
+                    // On the dates of the file, not from its own start.
+                    let at_us = origin_us.saturating_add(cs_to_us(job.start_cs));
+                    args.extend(
+                        ["-noaccurate_seek", "-seek_timestamp", "1", "-ss"].map(String::from),
+                    );
+                    args.push(format!("{:.6}", at_us as f64 / 1_000_000.0));
+                }
+                let offset = origin_us.saturating_neg() as f64 / 1_000_000.0;
                 args.extend(["-itsoffset".to_string(), format!("{offset:.6}")]);
             }
-            (_, Some(seek)) if !from_start => args.extend(["-ss".to_string(), seek.clone()]),
-            _ => {}
+            (None, Some(seek)) if !from_start => args.extend(["-ss".to_string(), seek.clone()]),
+            (None, _) => {}
         }
         args.push("-i".to_string());
         args.push(file.map_or("pipe:0".to_string(), |path| path.display().to_string()));
@@ -311,7 +338,7 @@ pub fn build_fragmented_args(job: &FragmentedJob) -> Vec<String> {
             input(&mut args, file(from).as_ref(), &decode);
             ("0:a:0?", 1)
         }
-        OutputInputs::Split { video, audio } => {
+        OutputInputs::Split { video, audio, .. } => {
             input(&mut args, file(video).as_ref(), &decode);
             input(&mut args, Some(audio), &[]);
             ("1:a:0", 2)
@@ -330,7 +357,7 @@ pub fn build_fragmented_args(job: &FragmentedJob) -> Vec<String> {
     if let Some(card) = card {
         args.extend(card.input_args());
     }
-    if from_start || cut.is_some() {
+    if from_start || origin_us.is_some() {
         if let Some(seek) = seek {
             args.extend(["-ss".to_string(), seek]);
         }
@@ -380,7 +407,13 @@ pub fn build_fragmented_args(job: &FragmentedJob) -> Vec<String> {
             "aac"
         };
         to_args(&mut args, &["-c:a", encoder, "-b:a", AUDIO_BITRATE]);
-        push_audio_level(&mut args, &job.level);
+        // An output seek would make a copied picture wait for a keyframe: the
+        // first output trims the sound alone.
+        if matches!(job.inputs, OutputInputs::Split { .. }) {
+            push_audio_level_from_zero(&mut args, &job.level);
+        } else {
+            push_audio_level(&mut args, &job.level);
+        }
     }
     if job.video == VideoTreatment::NoVideo {
         to_args(&mut args, &["-f", "mp3", "pipe:1"]);
@@ -404,6 +437,11 @@ pub fn build_fragmented_args(job: &FragmentedJob) -> Vec<String> {
         );
     }
     args
+}
+
+/// Centiseconds as microseconds.
+fn cs_to_us(cs: u64) -> i64 {
+    i64::try_from(cs.saturating_mul(10_000)).unwrap_or(i64::MAX)
 }
 
 /// Finds the first `moof` box in a stream of MP4 bytes, whatever the chunking.
@@ -755,16 +793,33 @@ mod tests {
         )
     }
 
+    /// Both files on the clock of the picture: the sound before it is not
+    /// played, and the picture is copied from its start, without a seek.
     #[test]
     fn copy_split_args_map_video_and_gained_audio() {
         let args = build_fragmented_args(&job(
             OutputInputs::Split {
                 video: InputFeed::File(PathBuf::from("v.mp4")),
                 audio: PathBuf::from("a.m4a"),
+                origin_us: 1_400_000,
             },
             0,
             VideoTreatment::Copy,
         ));
+        let inputs = [
+            "-copyts",
+            "-itsoffset",
+            "-1.400000",
+            "-i",
+            "v.mp4",
+            "-itsoffset",
+            "-1.400000",
+            "-i",
+            "a.m4a",
+            "-map",
+        ];
+        assert!(window(&args, &inputs), "{args:?}");
+        assert!(!args.contains(&"-ss".to_string()), "{args:?}");
         assert!(window(
             &args,
             &["-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy"]
@@ -773,7 +828,7 @@ mod tests {
             &args,
             &[
                 "-af",
-                "volume=6dB,alimiter=limit=0.89:level=false:latency=true"
+                "atrim=start=0,volume=6dB,alimiter=limit=0.89:level=false:latency=true"
             ]
         ));
         assert!(window(&args, &["-c:a", "aac", "-b:a", "192k"]));
@@ -787,6 +842,41 @@ mod tests {
         let args = build_fragmented_args(&file_job(1250));
         assert!(window(&args, &["-ss", "12.50", "-i", "in.mp4"]), "{args:?}");
         assert_eq!(args.iter().filter(|arg| *arg == "-ss").count(), 1);
+    }
+
+    /// A source in one file keeps its own clock, as before the one of a sound
+    /// apart: no common clock, no seek on its dates, its sound not trimmed.
+    #[test]
+    fn a_source_in_one_file_keeps_its_own_clock() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_stdin_writer, stdin) =
+            crate::growing::growing_file(dir.path().join("stdin.mp4")).unwrap();
+        let (_indexed_writer, indexed) =
+            crate::growing::growing_file(dir.path().join("indexed.mp4")).unwrap();
+        let file = || InputFeed::File(PathBuf::from("in.mp4"));
+        let feeds = [
+            (0, file()),
+            (1250, file()),
+            (1250, InputFeed::Stdin(stdin)),
+            (1250, InputFeed::Indexed(indexed)),
+        ];
+        // What the clock of a sound apart adds.
+        let clock = [
+            "-copyts",
+            "-itsoffset",
+            "-noaccurate_seek",
+            "-seek_timestamp",
+        ];
+        for (start_cs, from) in feeds {
+            let single = OutputInputs::Single { from };
+            for video in [VideoTreatment::Copy, sync_check::software_encode()] {
+                let args = build_fragmented_args(&job(single.clone(), start_cs, video));
+                for added in clock {
+                    assert!(!args.contains(&added.to_string()), "{added}: {args:?}");
+                }
+                assert!(!args.iter().any(|arg| arg.contains("atrim")), "{args:?}");
+            }
+        }
     }
 
     #[test]
@@ -818,6 +908,7 @@ mod tests {
             OutputInputs::Split {
                 video: InputFeed::Stdin(growing),
                 audio: PathBuf::from("a.m4a"),
+                origin_us: 0,
             },
             500,
             VideoTreatment::Copy,
@@ -850,6 +941,7 @@ mod tests {
         let apart = OutputInputs::Split {
             video: feed(file),
             audio: PathBuf::from("a.m4a"),
+            origin_us: CUT.start_us,
         };
         [alone, apart].map(|inputs| build_fragmented_args(&job(inputs, 1250, VideoTreatment::Copy)))
     }
@@ -859,7 +951,8 @@ mod tests {
         window(args, &["-c:a", "aac", "-b:a", "192k", "-af"])
     }
 
-    /// ffmpeg skips inside the pipe as it does in a file.
+    /// ffmpeg skips inside the pipe as it does in a file, on the dates of both
+    /// files when the sound is apart.
     #[test]
     fn an_indexed_source_is_seeked_before_its_input() {
         let [alone, apart] = source_args(InputFeed::Indexed);
@@ -867,17 +960,29 @@ mod tests {
             window(&alone, &["-ss", "12.50", "-i", "pipe:0", "-map"]),
             "{alone:?}"
         );
-        assert!(
-            window(
-                &apart,
-                &["-ss", "12.50", "-i", "pipe:0", "-ss", "12.50", "-i", "a.m4a", "-map"]
-            ),
-            "{apart:?}"
-        );
-        for args in [alone, apart] {
-            assert!(!args.contains(&"-copyts".to_string()), "{args:?}");
-            assert!(encodes_its_audio(&args), "{args:?}");
-        }
+        assert!(!alone.contains(&"-copyts".to_string()), "{alone:?}");
+        let sought = |input| {
+            [
+                "-noaccurate_seek",
+                "-seek_timestamp",
+                "1",
+                "-ss",
+                "12.566667",
+                "-itsoffset",
+                "-0.066667",
+                "-i",
+                input,
+            ]
+        };
+        let both = [
+            &["-copyts"][..],
+            &sought("pipe:0"),
+            &sought("a.m4a"),
+            &["-ss", "12.50", "-map"],
+        ]
+        .concat();
+        assert!(window(&apart, &both), "{apart:?}");
+        assert!(encodes_its_audio(&alone) && encodes_its_audio(&apart));
     }
 
     /// The dates of the source are kept: the audio file is placed on them too.
@@ -901,14 +1006,20 @@ mod tests {
             ),
             "{alone:?}"
         );
+        // The sound is sought on the dates of both files.
         let both = [
             "-copyts",
             "-itsoffset",
             "-0.066667",
             "-i",
             "pipe:0",
+            "-noaccurate_seek",
+            "-seek_timestamp",
+            "1",
             "-ss",
-            "12.50",
+            "12.566667",
+            "-itsoffset",
+            "-0.066667",
             "-i",
             "a.m4a",
             "-ss",
@@ -1030,6 +1141,7 @@ mod tests {
             OutputInputs::Split {
                 video: source.clone(),
                 audio: PathBuf::from("a.m4a"),
+                origin_us: CUT.start_us,
             },
             OutputInputs::Single { from: source },
         ];
@@ -1070,18 +1182,37 @@ mod tests {
         assert!(file_input().reader().is_none());
     }
 
+    /// Each file is sought to the window on the dates of both, where the
+    /// picture starts plus the position, and only trimmed there by the output
+    /// seek, on the clock of the picture.
     #[test]
     fn two_file_inputs_are_both_seeked_before_their_input() {
         let args = build_fragmented_args(&job(
             OutputInputs::Split {
                 video: InputFeed::File(PathBuf::from("v.mp4")),
                 audio: PathBuf::from("a.m4a"),
+                origin_us: 1_400_000,
             },
             500,
             VideoTreatment::Copy,
         ));
-        assert!(window(&args, &["-ss", "5.00", "-i", "v.mp4"]), "{args:?}");
-        assert!(window(&args, &["-ss", "5.00", "-i", "a.m4a"]), "{args:?}");
+        let sought = |file| {
+            [
+                "-noaccurate_seek",
+                "-seek_timestamp",
+                "1",
+                "-ss",
+                "6.400000",
+                "-itsoffset",
+                "-1.400000",
+                "-i",
+                file,
+            ]
+        };
+        assert!(window(&args, &sought("v.mp4")), "{args:?}");
+        assert!(window(&args, &sought("a.m4a")), "{args:?}");
+        assert!(window(&args, &["a.m4a", "-ss", "5.00", "-map"]), "{args:?}");
+        assert_eq!(args.iter().filter(|arg| *arg == "-copyts").count(), 1);
     }
 
     #[test]
@@ -1591,7 +1722,9 @@ mod tests {
 
     /// Opens the window at 17.43 s of `bytes`, a file that starts at `start_us`,
     /// while a third of them still arrives, and checks its pictures and its
-    /// sound against the whole `source`.
+    /// sound against the whole `source`. The window shows the picture of the
+    /// file from 17.43 s after its start; its sound is the one of the same
+    /// dates, as late against the source as the file starts late.
     async fn check_window(
         config: &MediaConfig,
         bytes: &[u8],
@@ -1646,13 +1779,15 @@ mod tests {
         assert!(difference(&early, &expected) > 100.0);
 
         // The same sound, within two blocks of audio (43 ms): the clicks of the
-        // seconds 18 to 39 are heard 17.43 s earlier.
+        // seconds 18 to 39 are heard 17.43 s earlier, and as much earlier
+        // again as the file starts late.
         let heard = clicks(config, window.path()).await;
         let expected = clicks(config, source).await;
         assert_eq!(expected.len(), 40, "{expected:?}");
         assert_eq!(heard.len(), 22, "{heard:?}");
+        let start = start_us as f64 / 1_000_000.0;
         for (heard, expected) in heard.iter().zip(&expected[18..]) {
-            let late = heard - (expected - 17.43);
+            let late = heard - (expected - 17.43 - start);
             assert!(late.abs() < 0.045, "{heard} s: {late} s late");
         }
         let limit = Duration::from_secs(30);
@@ -1729,6 +1864,171 @@ mod tests {
         }
     }
 
+    /// A picture and a sound in two files, as YouTube's, play as their dates
+    /// say, whatever each file starts with: the first output, copied or
+    /// encoded, a window in the whole file, decoded from the start of a pipe or
+    /// entered at a keyframe, and the file finalized from it. Positions count
+    /// from the start of the picture: each window shows the flash where the
+    /// picture has it.
+    #[tokio::test]
+    #[ignore = "nécessite ffmpeg/ffprobe installés"]
+    async fn a_sound_apart_keeps_its_time_with_the_picture() {
+        let config = MediaConfig::default();
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (picture_late, sound_late) in [(0.0, 0.0), (0.0, 0.08), (0.0, 1.0), (1.0, 0.0)] {
+            let late = format!("picture {picture_late} s and sound {sound_late} s late");
+            let path = |kind: &str| {
+                dir.path()
+                    .join(format!("{picture_late}-{sound_late}-{kind}"))
+            };
+            let source = path("source.mp4");
+            sync_check::make_signal_source(&config, &source, picture_late, sound_late).await;
+            let source = source.to_str().expect("utf-8 path");
+            // Each track in its own file, keeping its dates, as YouTube's.
+            let (video, audio, dash) = (path("video.mp4"), path("audio.m4a"), path("dash.mp4"));
+            let fragmented = "dash+frag_keyframe+empty_moov+delay_moov+default_base_moof";
+            for (streams, movflags, file) in [
+                ("0:v", "+faststart", &video),
+                ("0:a", "+faststart", &audio),
+                ("0:v", fragmented, &dash),
+            ] {
+                let file = file.to_str().expect("utf-8 path");
+                let copy = ["-copyts", "-i", source, "-map", streams, "-c", "copy"];
+                ffmpeg(
+                    &config,
+                    &[&copy[..], &["-movflags", movflags, file]].concat(),
+                )
+                .await;
+            }
+            // As the server, positions count from the start of the picture.
+            let limit = Duration::from_secs(30);
+            let start = crate::probe::probe(&config.tools.ffprobe, &dash, limit)
+                .await
+                .expect("probe the picture")
+                .start_sec
+                .expect("start of the picture");
+            let start_us = (start * 1_000_000.0).round() as i64;
+            // A window on the grid of the pictures, past a keyframe of the
+            // picture, before its flash.
+            let window_cs = if picture_late > 0.0 { 40 } else { 120 };
+            let spooled = |name: &str| {
+                let (from, to) = (dash.clone(), path(name));
+                async move {
+                    let (mut writer, file) = crate::growing::growing_file(to).expect("spool");
+                    let bytes = std::fs::read(from).expect("picture");
+                    writer.append(&bytes).await.expect("append");
+                    writer.complete();
+                    file
+                }
+            };
+            let entered = spooled("entered.mp4").await;
+            let mut reader = std::fs::File::open(entered.path()).expect("spool");
+            let received = entered.received();
+            let cut = match CutSearch::new(window_cs, start_us).advance(&mut reader, received, true)
+            {
+                CutState::Found(cut) => cut,
+                other => panic!("{late}: the picture cannot be entered: {other:?}"),
+            };
+            let apart = |video| OutputInputs::Split {
+                video,
+                audio: audio.clone(),
+                origin_us: start_us,
+            };
+            let file = || InputFeed::File(video.clone());
+            let encode = sync_check::software_encode;
+            let first = path("first.mp4");
+            let jobs = [
+                (
+                    "first output, copied",
+                    first.clone(),
+                    apart(file()),
+                    0,
+                    VideoTreatment::Copy,
+                ),
+                (
+                    "first output, encoded",
+                    path("encoded.mp4"),
+                    apart(file()),
+                    0,
+                    encode(),
+                ),
+                (
+                    "window in the whole file",
+                    path("file.mp4"),
+                    apart(file()),
+                    window_cs,
+                    encode(),
+                ),
+                (
+                    "window decoded from the start of a pipe",
+                    path("pipe.mp4"),
+                    apart(InputFeed::Stdin(spooled("piped.mp4").await)),
+                    window_cs,
+                    encode(),
+                ),
+                (
+                    "window entered at a keyframe",
+                    path("cut.mp4"),
+                    apart(InputFeed::Cut { file: entered, cut }),
+                    window_cs,
+                    encode(),
+                ),
+            ];
+            for (case, output, inputs, start_cs, video) in jobs {
+                let (writer, written) =
+                    crate::growing::growing_file(output.clone()).expect("output");
+                let job = FragmentedJob {
+                    inputs,
+                    start_cs,
+                    video,
+                    level: AudioLevel::Keep,
+                    card: None,
+                };
+                let _running = FragmentedOutput::spawn(&config, job, writer).expect("spawn");
+                tokio::time::timeout(Duration::from_secs(60), written.wait_finished())
+                    .await
+                    .expect("the output ends")
+                    .expect("output");
+                let at = start + start_cs as f64 / 100.0;
+                check_apart(&config, &output, at, &format!("{late}, {case}")).await;
+            }
+            // The sound of the source again, at the exact level.
+            let finalized = path("finalized.mp4");
+            let apart = Some(audio.as_path());
+            crate::finalize::finalize_estimated(&config, &first, &video, apart, true, &finalized)
+                .await
+                .expect("estimated finalization");
+            check_apart(&config, &finalized, start, &format!("{late}, finalized")).await;
+        }
+    }
+
+    /// Checks that `path`, which starts at `at` seconds of its source, shows
+    /// the flash of the source where it has it, plays the beep with it, and
+    /// nothing of the sound before its start but the priming of the encoder.
+    async fn check_apart(config: &MediaConfig, path: &std::path::Path, at: f64, name: &str) {
+        let lag = sync_check::picture_lag(config, path).await;
+        let flash = sync_check::flash_date(config, path).await;
+        let sound = sync_check::sound_start(config, path).await;
+        println!(
+            "{name}: flash at {flash:.4} s, sound from {sound:.4} s, \
+             the picture {lag:+.4} s after the sound"
+        );
+        assert!(
+            sound >= -0.03,
+            "{name}: the sound starts at {sound} s, before the window"
+        );
+        assert!(
+            lag.abs() <= 0.02,
+            "{name}: the picture comes {lag} s after the sound"
+        );
+        // Half a picture, for its rounding.
+        let expected = sync_check::SIGNAL_SEC - at;
+        assert!(
+            (flash - expected).abs() <= 0.02,
+            "{name}: the flash at {flash} s, not at {expected} s"
+        );
+    }
+
     /// The same inside a source, plain or fragmented as YouTube's, with its
     /// audio or apart from it.
     #[tokio::test]
@@ -1759,7 +2059,8 @@ mod tests {
         };
         // ffmpeg's own DASH muxer keeps the edit lists of the tracks. Without
         // them, the picture of dash.mp4 starts two frames late, and so does the
-        // file.
+        // file: next to its sound apart, it plays two frames late, as its dates
+        // say.
         let fragmented = "dash+frag_keyframe+empty_moov+default_base_moof+global_sidx";
         let edited = "dash+frag_keyframe+empty_moov+delay_moov+default_base_moof+global_sidx";
         copy("0:a", "+faststart", "audio.m4a").await;
@@ -1790,7 +2091,11 @@ mod tests {
                     other => panic!("{name}: {other:?}"),
                 };
                 if apart {
-                    OutputInputs::Split { video: feed, audio }
+                    OutputInputs::Split {
+                        video: feed,
+                        audio,
+                        origin_us: start_us,
+                    }
                 } else {
                     OutputInputs::Single { from: feed }
                 }
@@ -2092,6 +2397,7 @@ mod tests {
             OutputInputs::Split {
                 video: InputFeed::File(PathBuf::from("v.mp4")),
                 audio: PathBuf::from("a.m4a"),
+                origin_us: 0,
             },
         );
         assert!(window(&args, &["-c:v", "h264_nvenc"]), "{args:?}");
@@ -2099,10 +2405,8 @@ mod tests {
         assert!(hwaccel < position(&args, "v.mp4"), "{args:?}");
         assert!(position(&args, "v.mp4") < position(&args, "a.m4a"));
         assert_eq!(args.iter().filter(|arg| *arg == "-hwaccel").count(), 1);
-        assert!(
-            window(&args, &["-hwaccel", "cuda", "-i", "v.mp4"]),
-            "{args:?}"
-        );
+        let video = ["-hwaccel", "cuda", "-itsoffset", "0.000000", "-i", "v.mp4"];
+        assert!(window(&args, &video), "{args:?}");
     }
 
     #[test]
@@ -2206,6 +2510,7 @@ mod tests {
             OutputInputs::Split {
                 video: InputFeed::File(PathBuf::from("v.mp4")),
                 audio: PathBuf::from("a.m4a"),
+                origin_us: 0,
             },
             0,
             nvenc_encode(),

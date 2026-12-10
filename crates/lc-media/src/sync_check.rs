@@ -17,7 +17,7 @@ use crate::transcode::AudioLevel;
 
 /// When the picture flashes and the sound beeps, seconds from the start of a
 /// source.
-const SIGNAL_SEC: f64 = 2.0;
+pub(crate) const SIGNAL_SEC: f64 = 2.0;
 /// Samples per second of the sound.
 const SOUND_RATE: u32 = 48_000;
 /// Least peak of a beep, made at full scale: far above any noise.
@@ -132,7 +132,7 @@ pub(crate) async fn picture_lag(config: &MediaConfig, path: &Path) -> f64 {
 }
 
 /// Date of the first white picture.
-async fn flash_date(config: &MediaConfig, path: &Path) -> f64 {
+pub(crate) async fn flash_date(config: &MediaConfig, path: &Path) -> f64 {
     let path = path.to_str().expect("utf-8 path");
     // `showinfo` logs the date and the mean brightness of each picture.
     let args = [
@@ -171,9 +171,8 @@ async fn flash_date(config: &MediaConfig, path: &Path) -> f64 {
         .unwrap_or_else(|| panic!("no white picture in {path}"))
 }
 
-/// Date of the beep: the date of the first sample, then one sample after the
-/// other.
-async fn beep_date(config: &MediaConfig, path: &Path) -> f64 {
+/// Date of the first sample of the sound of `path`, as ffprobe reads it.
+pub(crate) async fn sound_start(config: &MediaConfig, path: &Path) -> f64 {
     let path = path.to_str().expect("utf-8 path");
     let start = [
         "-v",
@@ -187,10 +186,17 @@ async fn beep_date(config: &MediaConfig, path: &Path) -> f64 {
         path,
     ];
     let start = run(&config.tools.ffprobe, &start).await;
-    let start: f64 = String::from_utf8_lossy(&start)
+    String::from_utf8_lossy(&start)
         .trim()
         .parse()
-        .expect("date of the first sample");
+        .expect("date of the first sample")
+}
+
+/// Date of the beep: the date of the first sample, then one sample after the
+/// other.
+async fn beep_date(config: &MediaConfig, path: &Path) -> f64 {
+    let start = sound_start(config, path).await;
+    let path = path.to_str().expect("utf-8 path");
     let rate = SOUND_RATE.to_string();
     let samples = [
         "-hide_banner",

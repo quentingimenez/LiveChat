@@ -409,9 +409,8 @@ test('the boxes of a stream are read with a 32 or 64-bit size, and must fit', ()
 });
 
 test('the entries the server writes are read, and bounds left out, renamed or malformed fail', () => {
-  const [dated, undated] = JSON.parse(readFileSync(FIXTURE, 'utf8')).windows;
+  const [dated] = JSON.parse(readFileSync(FIXTURE, 'utf8')).windows;
   assert.deepEqual(readEntry(dated), { file: 'window.mp4', name: 'dated', expected: dated.expected });
-  assert.deepEqual(readEntry(undated), { file: 'window.mp4', name: 'undated', undated: 'a reason' });
 
   const { expected } = dated;
   const wrong = (entry) => readEntry(entry).wrong;
@@ -432,16 +431,14 @@ test('the entries the server writes are read, and bounds left out, renamed or ma
   assert.equal(wrong({ ...dated, expected: { ...expected, gap: [1, 0] } }), 'expected.gap is [1,0], not [low, high]');
 
   const { file, window } = dated;
-  assert.equal(wrong({ file, window }), '{ file, window }, not { expected, file, window } or { file, undated, window }');
-  assert.equal(wrong({ ...dated, undated: 'a reason' }), '{ expected, file, undated, window }, not { expected, file, window } or { file, undated, window }');
-  assert.equal(wrong({ file, window, bounds: expected }), '{ bounds, file, window }, not { expected, file, window } or { file, undated, window }');
-  assert.equal(wrong(null), 'null, not { expected, file, window } or { file, undated, window }');
-  assert.equal(wrong([]), '[], not { expected, file, window } or { file, undated, window }');
-  for (const reason of ['', ' ', null, 1]) {
-    assert.equal(wrong({ ...undated, undated: reason }), `undated ${JSON.stringify(reason)}, not why its dates are not checked`);
-  }
-  assert.equal(wrong({ ...undated, file: 1 }), 'file 1 and window "undated", not two names');
-  assert.equal(wrong({ ...undated, window: null }), 'file "window.mp4" and window null, not two names');
+  assert.equal(wrong({ file, window }), '{ file, window }, not { expected, file, window }');
+  assert.equal(wrong({ file, window, undated: 'a reason' }), '{ file, undated, window }, not { expected, file, window }');
+  assert.equal(wrong({ ...dated, undated: 'a reason' }), '{ expected, file, undated, window }, not { expected, file, window }');
+  assert.equal(wrong({ file, window, bounds: expected }), '{ bounds, file, window }, not { expected, file, window }');
+  assert.equal(wrong(null), 'null, not { expected, file, window }');
+  assert.equal(wrong([]), '[], not { expected, file, window }');
+  assert.equal(wrong({ ...dated, file: 1 }), 'file 1 and window "dated", not two names');
+  assert.equal(wrong({ ...dated, window: null }), 'file "window.mp4" and window null, not two names');
 });
 
 test('the script checks a folder of windows and counts those placed, and those within their bounds', () => {
@@ -453,53 +450,45 @@ test('the script checks a folder of windows and counts those placed, and those w
     writeFileSync(join(folder, 'broken.mp4'), SOUND_LATE_WINDOW.subarray(0, ftyp.end));
     const manifest = (windows) => writeFileSync(join(folder, 'windows.json'), JSON.stringify({ windows }));
     const fixture = JSON.parse(readFileSync(FIXTURE, 'utf8'));
-    const [dated, undated] = fixture.windows;
+    const [dated] = fixture.windows;
     const run = (...args) => {
       const ran = spawnSync(process.execPath, [SCRIPT, ...args], { encoding: 'utf8' });
       return { code: ran.status, out: ran.stdout, err: ran.stderr };
     };
-    const summary = (placed, within, notDated, unreadable) =>
-      `placed: ${placed} windows where their edit lists place them; dated: ${within} also within the bounds of their source; ` +
-      `not dated: ${notDated}; unreadable bounds: ${unreadable}\n`;
+    const summary = (placed, within, unreadable) =>
+      `placed: ${placed} windows where their edit lists place them; within: ${within} also within the bounds of their source; ` +
+      `unreadable bounds: ${unreadable}\n`;
 
     // The windows as the server's test writes them.
     writeFileSync(join(folder, 'windows.json'), JSON.stringify(fixture));
     const passed = run(folder);
-    assert.deepEqual(
-      [passed.code, passed.out],
-      [0, `ok dated\nok undated (dates not checked: a reason)\n${summary('2/2', '1/1', 1, 0)}`],
-    );
+    assert.deepEqual([passed.code, passed.out], [0, `ok dated\n${summary('1/1', '1/1', 0)}`]);
 
     // Out of its bounds, or not placed at all: each counted as it is.
     const early = { ...dated, file: 'early.mp4', window: 'early' };
     const broken = { ...dated, file: 'broken.mp4', window: 'broken' };
-    manifest([dated, early, broken, undated]);
+    manifest([dated, early, broken]);
     const failed = run(folder);
     assert.equal(failed.code, 1);
     assert.match(
       failed.out,
       /^ok dated\nFAILED early \(early\.mp4\):\n {2}first read of \d+ bytes: `soun` start 0\.8436 s, not within 0\.8900\.\.0\.9100 s\n {2}first read of \d+ bytes: the sound starts 0\.8436 s/,
     );
-    assert.ok(failed.out.includes('\nFAILED broken (broken.mp4):\n  no `moov`\nok undated'), failed.out);
-    assert.ok(failed.out.endsWith(`\n${summary('3/4', '1/3', 1, 0)}`), failed.out);
+    assert.ok(failed.out.endsWith(`\nFAILED broken (broken.mp4):\n  no \`moov\`\n${summary('2/3', '1/3', 0)}`), failed.out);
 
     // Out of its bounds only: placed, and still failed.
     manifest([dated, early]);
     const outside = run(folder);
     assert.equal(outside.code, 1);
-    assert.ok(outside.out.endsWith(`\n${summary('2/2', '1/2', 0, 0)}`), outside.out);
+    assert.ok(outside.out.endsWith(`\n${summary('2/2', '1/2', 0)}`), outside.out);
 
     // Bounds the script cannot read fail, and are not taken for no bounds.
     const renamed = { ...dated, expected: { video: dated.expected.vide, sound: dated.expected.soun, gaps: dated.expected.gap } };
-    manifest([renamed, undated]);
+    manifest([renamed, dated]);
     const unreadable = run(folder);
     assert.deepEqual(
       [unreadable.code, unreadable.out],
-      [
-        1,
-        'FAILED window 0: expected is { gaps, sound, video }, not { gap, soun, vide }\n' +
-          `ok undated (dates not checked: a reason)\n${summary('1/2', '0/0', 1, 1)}`,
-      ],
+      [1, `FAILED window 0: expected is { gaps, sound, video }, not { gap, soun, vide }\nok dated\n${summary('1/2', '1/2', 1)}`],
     );
 
     manifest([]);

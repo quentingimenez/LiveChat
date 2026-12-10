@@ -62,6 +62,8 @@ struct RecordedJob {
     inputs: InputsKind,
     /// File entered by the job, and where.
     cut: Option<(PathBuf, FragmentCut)>,
+    /// Where the clock of a split source starts, microseconds.
+    origin_us: Option<i64>,
     video: VideoTreatment,
     /// Size of the card laid over the video, if any.
     card: Option<(u32, u32)>,
@@ -408,11 +410,16 @@ impl MediaProcesses for FakeProcesses {
             | (_, Some(InputFeed::Cut { file, cut })) => Some((file.path().to_path_buf(), *cut)),
             _ => None,
         };
+        let origin_us = match &job.inputs {
+            OutputInputs::Split { origin_us, .. } => Some(*origin_us),
+            _ => None,
+        };
         self.jobs.lock().unwrap().push(RecordedJob {
             start_cs: job.start_cs,
             level: job.level,
             inputs,
             cut,
+            origin_us,
             video: job.video,
             card: job.card.as_ref().map(|card| (card.width(), card.height())),
         });
@@ -1792,28 +1799,48 @@ async fn a_source_without_its_start_is_not_entered() {
     }
 }
 
-/// A sound in its own file keeps its dates when the picture is cut: they must
-/// start together.
+/// A sound in its own file is played on the clock of its picture, whatever its
+/// file starts with: the first output and a window count from where the
+/// picture starts, and the window still enters the picture at a keyframe.
 #[tokio::test]
-async fn a_sound_that_starts_apart_is_not_played_with_a_cut() {
-    for (audio_start, inputs) in [
-        (Some(0.0), InputsKind::SplitCut),
-        (Some(-0.007), InputsKind::SplitCut),
-        (Some(0.03), InputsKind::SplitCut),
-        (Some(0.031), InputsKind::SplitStdin),
-        (Some(-0.031), InputsKind::SplitStdin),
-        (None, InputsKind::SplitStdin),
+async fn a_sound_apart_is_played_on_the_clock_of_its_picture() {
+    for (picture_start, audio_start, origin_us) in [
+        (0.0, Some(0.0), 0),
+        (0.0, Some(0.08), 0),
+        (0.0, Some(-0.031), 0),
+        (1.0, Some(0.0), 1_000_000),
+        (0.5, None, 500_000),
     ] {
         let dir = TempDir::new().expect("temp dir");
+        let mut probe = probe_video();
+        probe.start_sec = Some(picture_start);
         let processes = Arc::new(
-            FakeProcesses::new(probe_video())
+            FakeProcesses::new(probe)
                 .with_main(mp4_output(&[0, 10, 20]))
                 .with_audio_start(audio_start),
         );
         let source = open_growing(&processes, split_plan(), &dir).await;
         let _window = source.window(1_234).await.expect("window");
-        assert_eq!(processes.jobs()[1].inputs, inputs, "{audio_start:?}");
+        let jobs = processes.jobs();
+        let case = format!("picture from {picture_start} s, sound from {audio_start:?} s");
+        assert_eq!(jobs[1].inputs, InputsKind::SplitCut, "{case}");
+        let origins: Vec<_> = jobs.iter().map(|job| job.origin_us).collect();
+        assert_eq!(origins, [Some(origin_us); 2], "{case}");
     }
+    // Without the start of its picture, the dates are taken as they are.
+    let dir = TempDir::new().expect("temp dir");
+    let mut probe = probe_video();
+    probe.start_sec = None;
+    let processes = FakeProcesses::new(probe)
+        .with_main(mp4_output(&[0, 10, 20]))
+        .with_output(b"fragment of no MP4".to_vec());
+    let processes = Arc::new(processes);
+    let source = open_growing(&processes, split_plan(), &dir).await;
+    let _window = source.window(1_234).await.expect("window");
+    let jobs = processes.jobs();
+    assert_eq!(jobs[1].inputs, InputsKind::SplitStdin);
+    let origins: Vec<_> = jobs.iter().map(|job| job.origin_us).collect();
+    assert_eq!(origins, [Some(0); 2]);
 }
 
 /// The output keeps the dates of its source, from zero: its dates are its

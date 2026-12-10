@@ -73,21 +73,23 @@ pub fn faststart_remux_args(output: &Path, dest: &Path) -> Vec<String> {
 ///
 /// With a video output, the picture is copied from `video` and the audio is
 /// taken from `audio_source` (the whole acquisition, whose level is measured),
-/// then encoded to AAC. The output counts its dates from `audio_start_us`,
-/// where the source starts: the sound is moved back by as much, and both keep
-/// their dates. Left to ffmpeg, each file would count from the start it reads
-/// in it, and ffmpeg 5.1 starts a fragmented output at the priming of its
-/// sound. Without a video, `audio_source` is encoded to MP3.
+/// then encoded to AAC. The output counts its dates from `origin_us`, on the
+/// dates of `audio_source`: where the source starts, or where the picture of a
+/// split source starts. The sound is moved back by as much, and both keep
+/// their dates; the sound before zero is not played, as in the output. Left to
+/// ffmpeg, each file would count from the start it reads in it, and ffmpeg 5.1
+/// starts a fragmented output at the priming of its sound. Without a video,
+/// `audio_source` is encoded to MP3.
 pub fn exact_level_render_args(
     video: Option<&Path>,
     audio_source: &Path,
-    audio_start_us: i64,
+    origin_us: i64,
     level: &AudioLevel,
     dest: &Path,
 ) -> Vec<String> {
     let mut args = base_args();
     if let Some(video) = video {
-        let offset = audio_start_us.saturating_neg() as f64 / 1_000_000.0;
+        let offset = origin_us.saturating_neg() as f64 / 1_000_000.0;
         args.extend([
             "-copyts".to_string(),
             "-i".to_string(),
@@ -103,7 +105,7 @@ pub fn exact_level_render_args(
             "-map".to_string(),
             "1:a:0".to_string(),
         ]);
-        transcode::push_audio_level(&mut args, level);
+        transcode::push_audio_level_from_zero(&mut args, level);
         args.extend([
             "-c:a".to_string(),
             "aac".to_string(),
@@ -175,17 +177,22 @@ pub async fn finalize_estimated(
     dest: &Path,
 ) -> MediaResult<AudioLevel> {
     let audio_source = audio.unwrap_or(main);
-    let probed = probe::probe(&config.tools.ffprobe, audio_source, config.download.timeout)
+    let limit = config.download.timeout;
+    let probed = probe::probe(&config.tools.ffprobe, audio_source, limit)
         .await
         .ok();
     let level = transcode::measure_audio_level(audio_source, probed.as_ref(), config).await;
-    // Where the output counted its dates from.
-    let start_us = probed
-        .as_ref()
+    // Where the output counted its dates from: the start of `main`, the
+    // picture when the sound is apart, on the dates the sound shares.
+    let main_probed = match audio {
+        Some(_) => probe::probe(&config.tools.ffprobe, main, limit).await.ok(),
+        None => probed.clone(),
+    };
+    let origin_us = main_probed
         .and_then(|probed| probed.start_sec)
         .map_or(0, |start| (start * 1_000_000.0).round() as i64);
     let video = has_video.then_some(output);
-    let args = exact_level_render_args(video, audio_source, start_us, &level, dest);
+    let args = exact_level_render_args(video, audio_source, origin_us, &level, dest);
     let duration = probed.as_ref().and_then(|probed| probed.duration_sec);
     process::run_command(
         &config.tools.ffmpeg,
@@ -243,7 +250,8 @@ mod tests {
 
     /// The output counts its dates from where its source starts: the sound
     /// taken again from the source is moved back by as much, and both keep
-    /// their dates, whatever start ffmpeg reads in each file.
+    /// their dates, whatever start ffmpeg reads in each file. The sound before
+    /// zero is not played, as in the output.
     #[test]
     fn exact_level_with_video_keeps_the_picture_and_reencodes_the_audio() {
         let args = exact_level_render_args(
@@ -274,6 +282,8 @@ mod tests {
                 "copy",
                 "-map",
                 "1:a:0",
+                "-af",
+                "atrim=start=0",
                 "-c:a",
                 "aac",
                 "-b:a",
@@ -312,7 +322,8 @@ mod tests {
             .windows(2)
             .position(|pair| {
                 pair[0] == "-af"
-                    && pair[1] == "volume=6dB,alimiter=limit=0.89:level=false:latency=true"
+                    && pair[1]
+                        == "atrim=start=0,volume=6dB,alimiter=limit=0.89:level=false:latency=true"
             })
             .expect("gain filter");
         let codec = args

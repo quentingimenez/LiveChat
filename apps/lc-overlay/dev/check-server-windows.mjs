@@ -6,11 +6,11 @@
  *
  * That test writes its windows, and where each may place its tracks
  * (`windows.json`, see `readEntry`: `[low, high]` seconds for each edge of
- * `vide` and `soun`, and for how long after its picture its sound starts, or
- * why it does not check the dates of a window), into the folder that
- * `LC_WINDOW_FORMS_DIR` names; the `media-ffmpeg` workflow then runs this
- * script on it, with production's ffmpeg. A window whose entry is not one of
- * those fails, as a window that plays out of place does. For each window:
+ * `vide` and `soun`, and for how long after its picture its sound starts),
+ * into the folder that `LC_WINDOW_FORMS_DIR` names; the `media-ffmpeg`
+ * workflow then runs this script on it, with production's ffmpeg. A window
+ * whose bounds cannot be read fails, as a window that plays out of place
+ * does. For each window:
  *
  * - `sourceBufferType` takes it as a fragmented MP4 with a picture and a sound,
  *   whatever was received after its header, and waits while the header is
@@ -316,29 +316,20 @@ const shown = (value) => (isObject(value) ? `{ ${keysOf(value).join(', ')} }` : 
 /**
  * A window of `windows.json`, as `manifest_entry` writes it in
  * `crates/lc-media/tests/window_form_ffmpeg.rs` (the fixture
- * `apps/lc-overlay/dev/tests/fixtures/server-windows.json` holds one of each):
- * its `file`, its name (`window`), and either `expected`, where its tracks may
- * be (`vide` and `soun`, each a `start` and an `end`, and `gap`, each
- * `[low, high]`), or `undated`, why its dates are not checked. Gives
- * `{ file, name, expected }`, `{ file, name, undated }`, or `{ wrong }` for
- * anything else: bounds left out or renamed are not taken for no bounds.
+ * `apps/lc-overlay/dev/tests/fixtures/server-windows.json` holds one): its
+ * `file`, its name (`window`), and `expected`, where its tracks may be (`vide`
+ * and `soun`, each a `start` and an `end`, and `gap`, each `[low, high]`).
+ * Gives `{ file, name, expected }`, or `{ wrong }` for anything else: bounds
+ * left out or renamed are not taken for no bounds.
  */
 export function readEntry(entry) {
-  const dated = hasKeys(entry, ['file', 'window', 'expected']);
-  if (!dated && !hasKeys(entry, ['file', 'window', 'undated'])) {
-    return { wrong: `${shown(entry)}, not { expected, file, window } or { file, undated, window }` };
+  if (!hasKeys(entry, ['file', 'window', 'expected'])) {
+    return { wrong: `${shown(entry)}, not { expected, file, window }` };
   }
-  const { file, window: name } = entry;
+  const { file, window: name, expected } = entry;
   if (typeof file !== 'string' || typeof name !== 'string') {
     return { wrong: `file ${JSON.stringify(file)} and window ${JSON.stringify(name)}, not two names` };
   }
-  if (!dated) {
-    const { undated } = entry;
-    return typeof undated === 'string' && undated.trim() !== ''
-      ? { file, name, undated }
-      : { wrong: `undated ${JSON.stringify(undated)}, not why its dates are not checked` };
-  }
-  const { expected } = entry;
   if (!hasKeys(expected, ['vide', 'soun', 'gap'])) {
     return { wrong: `expected is ${shown(expected)}, not { gap, soun, vide }` };
   }
@@ -369,7 +360,7 @@ export function main(folder) {
     console.error(`${folder}: no window to play`);
     return 1;
   }
-  const count = { placed: 0, dated: 0, within: 0, undated: 0, unreadable: 0 };
+  const count = { placed: 0, within: 0, unreadable: 0 };
   windows.forEach((entry, index) => {
     const window = readEntry(entry);
     if (window.wrong) {
@@ -377,27 +368,21 @@ export function main(folder) {
       console.log(`FAILED window ${index}: ${window.wrong}`);
       return;
     }
-    const { wrong, outside } = examine(new Uint8Array(readFileSync(join(folder, window.file))), window.expected ?? null);
+    const { wrong, outside } = examine(new Uint8Array(readFileSync(join(folder, window.file))), window.expected);
     count.placed += wrong.length === outside ? 1 : 0;
-    if (window.expected) {
-      count.dated += 1;
-      count.within += wrong.length === 0 ? 1 : 0;
-    } else {
-      count.undated += 1;
-    }
+    count.within += wrong.length === 0 ? 1 : 0;
     if (wrong.length === 0) {
-      console.log(`ok ${window.name}${window.expected ? '' : ` (dates not checked: ${window.undated})`}`);
+      console.log(`ok ${window.name}`);
     } else {
       console.log(`FAILED ${window.name} (${window.file}):\n  ${wrong.join('\n  ')}`);
     }
   });
   console.log(
     `placed: ${count.placed}/${windows.length} windows where their edit lists place them; ` +
-      `dated: ${count.within}/${count.dated} also within the bounds of their source; ` +
-      `not dated: ${count.undated}; unreadable bounds: ${count.unreadable}`,
+      `within: ${count.within}/${windows.length} also within the bounds of their source; ` +
+      `unreadable bounds: ${count.unreadable}`,
   );
-  // Every window placed, and each dated one within its bounds.
-  return count.placed === windows.length && count.within === count.dated ? 0 : 1;
+  return count.within === windows.length ? 0 : 1;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

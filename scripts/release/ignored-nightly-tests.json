@@ -255,6 +255,12 @@
                   },
                   {
                       "file":  "crates/lc-media/src/fragmented.rs",
+                      "function":  "a_sound_apart_keeps_its_time_with_the_picture",
+                      "filter":  "fragmented::tests::a_sound_apart_keeps_its_time_with_the_picture",
+                      "category":  "local"
+                  },
+                  {
+                      "file":  "crates/lc-media/src/fragmented.rs",
                       "function":  "first_fragment_reports_an_ffmpeg_that_fails_early",
                       "filter":  "fragmented::tests::first_fragment_reports_an_ffmpeg_that_fails_early",
                       "category":  "local"

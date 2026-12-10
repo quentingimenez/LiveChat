@@ -324,9 +324,11 @@ sig = HMAC-SHA256(MEDIA_URL_SECRET, "assetId|clientId|exp")
   commence et finit où la source l'a (à une image, au priming du son et à une
   trame AAC près pour le ffmpeg de production), et son son démarre après son
   image comme dans la source, à quelques millisecondes près au début d'une
-  sortie et à une demi-image près pour une fenêtre entre deux images (sauf avec
-  le son dans un fichier qui ne démarre pas avec celui de l'image : défaut
-  connu). Le même job joue ensuite ces fenêtres comme le lecteur, avec les vrais
+  sortie et à une demi-image près pour une fenêtre entre deux images. Avec le
+  son à part, les deux fichiers sont lus sur une même horloge, celle de l'image :
+  les positions comptent depuis le début de l'image, un son qui commence après
+  elle reste en retard et celui d'avant n'est pas joué. Le même job joue ensuite
+  ces fenêtres comme le lecteur, avec les vrais
   `sourceBufferType` et `appendedStream`
   (`apps/lc-overlay/dev/check-server-windows.mjs`, testé par
   `check-server-windows.test.mjs`) : chacune est reconnue fragmentée quelle que

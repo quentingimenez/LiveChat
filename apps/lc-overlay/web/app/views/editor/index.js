@@ -57,15 +57,17 @@ async function freshMediaUrl(guildId, itemId) {
   return item ? item.mediaUrl : null;
 }
 
-const IMPORT_WAIT = 'Import en cours : l’éditeur s’ouvrira dès que le média sera prêt.';
-const IMPORT_GONE_HEADING = 'L’import n’a pas abouti';
-const IMPORT_GONE = 'Le média a quitté le board avant d’être prêt : son import a échoué ou il a été supprimé.';
+const IMPORT_WAIT = 'Import en cours : le média s’ouvrira dès qu’il sera prêt.';
+const IMPORT_FAILED_HEADING = 'L’import n’a pas abouti';
+const IMPORT_GONE = 'Le média a quitté le board avant d’être prêt : échec ou suppression.';
+const IMPORT_FAILED = 'Le serveur n’a pas pu préparer ce média.';
 
 // A media still being imported already has its card on the board, but the
 // server refuses its file until it is ready. The editor says so and follows
 // the board list, which the server's announcement updates once the media is
 // ready: it then opens by itself. Resolves to the ready item, or null when the
-// editor was closed or the card left the board (a failed import removes it).
+// editor was closed or the import failed: a card added with the media leaves
+// the board, one whose media was replaced stays with a failed media.
 function waitForImport(item, guildId, frame) {
   return new Promise((resolve) => {
     let unsubscribe = () => {};
@@ -79,15 +81,16 @@ function waitForImport(item, guildId, frame) {
         return;
       }
       const current = state.items.find((entry) => entry.id === item.id);
-      if (current) {
+      if (current && current.failed) {
+        frame.showError(IMPORT_FAILED, IMPORT_FAILED_HEADING);
+        settle(null);
+      } else if (current) {
         if (!current.processing) {
           settle(current);
         }
-        return;
-      }
-      // A partial list (first page) does not say the card is gone.
-      if (state.itemsComplete) {
-        frame.showError(IMPORT_GONE, IMPORT_GONE_HEADING);
+      } else if (state.itemsComplete) {
+        // A partial list (first page) does not say the card is gone.
+        frame.showError(IMPORT_GONE, IMPORT_FAILED_HEADING);
         settle(null);
       }
     }
@@ -99,10 +102,15 @@ function waitForImport(item, guildId, frame) {
 }
 
 // The item to edit once its media can be read: the server's fresh copy, or
-// the board's when the server does not answer. Waits while it is imported.
+// the board's when the server does not answer. Waits while it is imported;
+// null, with the editor saying why, when its import failed.
 async function readyItem(item, guildId, frame) {
   const current = (await freshItem(guildId, item.id)) || item;
   if (frame.isClosed()) {
+    return null;
+  }
+  if (current.failed) {
+    frame.showError(IMPORT_FAILED, IMPORT_FAILED_HEADING);
     return null;
   }
   if (!current.processing) {

@@ -76,6 +76,8 @@ const MAX_PX_PER_SEC = 320;
 const BASE_PX_PER_SEC = 42;
 // Room left after the end of a project shown whole.
 const FIT_MARGIN_PX = 24;
+// Room after the end of a project wider than the visible width.
+const END_ROOM_PX = 240;
 const SNAP_PX = 7;
 // A waveform canvas is never wider than this: a long clip at a high zoom
 // would pass the browser's canvas limit. The canvas is stretched instead.
@@ -225,8 +227,17 @@ export function createMontageTimeline({
     return Math.max(0, (clientX - rect.left) / pxPerSec);
   }
 
+  // A project that fits the visible width with the room the whole-project
+  // zoom leaves after its end does not scroll; a wider one gets more room
+  // after its end, to drop a clip there.
   function innerWidth() {
-    return Math.max(scroll.clientWidth, duration() * pxPerSec + 240);
+    const content = duration() * pxPerSec;
+    // Rounded to the pixel: the whole-project zoom is a division, its product
+    // may land a hair past the visible width.
+    if (Math.round(content) + FIT_MARGIN_PX <= scroll.clientWidth) {
+      return scroll.clientWidth;
+    }
+    return content + END_ROOM_PX;
   }
 
   function updatePlayhead() {
@@ -262,7 +273,10 @@ export function createMontageTimeline({
     // Up to two hours between labels: a recording of a whole day, shown whole,
     // keeps readable labels.
     const candidates = [0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 1200, 1800, 3600, 7200];
-    const major = candidates.find((step) => step * pxPerSec >= 64) || 7200;
+    // Past the first minute the labels show whole seconds: a half-second step
+    // there would print each label twice.
+    const shortest = (offset + width) / pxPerSec >= 60 ? 1 : 0;
+    const major = candidates.find((step) => step >= shortest && step * pxPerSec >= 64) || 7200;
     const text = themeColor('--tl-ruler-text');
     context.strokeStyle = text;
     context.fillStyle = text;
@@ -1276,17 +1290,23 @@ export function createMontageTimeline({
   document.addEventListener('livechat:uploads', onUploadsChanged);
 
   // Picks an existing board item: unlike a local import it does not upload
-  // anything, it only references the item in the compose payload.
+  // anything, it only references the item in the compose payload. A media
+  // still being imported is listed but cannot be picked yet (the server
+  // refuses its file until it is ready); one whose import failed never will
+  // be, it is left out.
   async function openBoardPicker() {
-    let sources;
+    let entries;
     try {
       const body = await apiForGuild(guildId, 'GET', '/overlay/media-board/items?limit=200');
-      sources = (body.items || []).map(sourceFromItem).filter(Boolean);
+      entries = (body.items || [])
+        .filter((item) => !item.failed)
+        .map((item) => ({ source: sourceFromItem(item), importing: Boolean(item.processing) }))
+        .filter((entry) => entry.source);
     } catch (error) {
       notify(error.message || 'Impossible de charger le board.', true);
       return;
     }
-    if (sources.length === 0) {
+    if (entries.length === 0) {
       notify('Aucun média vidéo ou audio utilisable sur le board.', true);
       return;
     }
@@ -1304,29 +1324,31 @@ export function createMontageTimeline({
         close();
       }
     };
+    const pick = async (source) => {
+      close();
+      const measured = await probeMedia(source.mediaUrl, source.kind);
+      if (disposed) {
+        return;
+      }
+      const exact = measured.durationSec > 0 ? { ...source, durationSec: measured.durationSec } : source;
+      if (!addItemSource(exact)) {
+        notify(`Un montage est limité à ${MAX_SOURCES} médias.`, true);
+      }
+    };
     const list = h(
       'div',
       { class: 'montage-picker' },
-      ...sources.map((source) =>
+      ...entries.map(({ source, importing }) =>
         h(
           'button',
           {
             class: 'pick',
             type: 'button',
-            onClick: async () => {
-              close();
-              const measured = await probeMedia(source.mediaUrl, source.kind);
-              if (disposed) {
-                return;
-              }
-              const exact = measured.durationSec > 0 ? { ...source, durationSec: measured.durationSec } : source;
-              if (!addItemSource(exact)) {
-                notify(`Un montage est limité à ${MAX_SOURCES} médias.`, true);
-              }
-            },
+            disabled: importing,
+            onClick: importing ? null : () => pick(source),
           },
           h('span', null, source.title),
-          h('span', null, formatClock(source.durationSec)),
+          h('span', null, importing ? 'Import en cours' : formatClock(source.durationSec)),
         ),
       ),
     );

@@ -2,8 +2,13 @@
 // existe avant la fin de son téléchargement (`processing: true`) doit porter un
 // indicateur sur sa vignette sans perdre sa lecture, et l'indicateur doit
 // disparaître en place quand un rechargement renvoie l'item prêt, sans
-// reconstruire la carte ni recharger sa vignette. Le cas « processing absent »
-// est le cas de non-régression : une carte prête ne change pas.
+// reconstruire la carte ni recharger sa vignette. Une carte restée au board
+// alors que l'import de son nouveau média a échoué (`failed: true`) le dit à la
+// place, sans spinner, et redevient normale quand son média est de nouveau
+// prêt. L'infobulle (`data-tip`) et la description des lecteurs d'écran
+// (`aria-description`) suivent l'état et partent avec lui. Le cas
+// « processing absent » est le cas de non-régression : une carte prête ne
+// change pas.
 //
 // Faux DOM minimal + transport Tauri simulé. Chaque fichier de test tourne dans
 // son propre processus (node --test isole les fichiers), donc les globaux
@@ -447,11 +452,13 @@ test('une carte en préparation garde sa lecture et perd l’indicateur au recha
     'Détails de Extrait progressif (média en cours de préparation)',
     'le bouton de la vignette porte l’état pour les lecteurs d’écran',
   );
+  // The board's tooltip reads `data-tip`, screen readers `aria-description`.
   assert.match(
-    thumb.getAttribute('title'),
+    thumb.getAttribute('data-tip'),
     /en cours de préparation/i,
     'l’infobulle de la vignette explique la préparation',
   );
+  assert.equal(thumb.getAttribute('aria-description'), thumb.getAttribute('data-tip'));
 
   const play = card.querySelector('.play');
   assert.ok(play, 'le bouton de lecture reste rendu');
@@ -474,7 +481,43 @@ test('une carte en préparation garde sa lecture et perd l’indicateur au recha
   assert.equal(reloaded.querySelector('.thumb'), thumb, 'la vignette n’est pas reconstruite');
   assert.equal(thumb.querySelector('.card-processing'), null, 'l’indicateur disparaît');
   assert.equal(thumb.getAttribute('aria-label'), 'Détails de Extrait progressif');
-  assert.equal(thumb.getAttribute('title'), null, 'l’infobulle de préparation disparaît aussi');
+  assert.equal(thumb.getAttribute('data-tip'), null, 'l’infobulle de préparation disparaît aussi');
+  assert.equal(thumb.getAttribute('aria-description'), null);
+});
+
+test('une carte dont l’import a échoué le dit, sans spinner, puis redevient normale', () => {
+  resetState([videoItem({ processing: true })]);
+  renderView();
+  const card = view.querySelector('.card');
+  const thumb = card.querySelector('.thumb');
+  assert.ok(thumb.querySelector('.card-processing-spinner'), 'en préparation, le spinner tourne');
+
+  // The server's announcement: the card stays on the board, its media failed.
+  state.items = [videoItem({ failed: true })];
+  renderView();
+  assert.equal(view.querySelector('.card'), card, 'la carte garde son nœud');
+  const mark = thumb.querySelector('.card-processing');
+  assert.ok(mark, 'la vignette signale l’échec');
+  assert.match(mark.className, /\bis-failed\b/);
+  assert.equal(mark.getAttribute('aria-hidden'), 'true');
+  assert.equal(mark.querySelector('.card-processing-spinner'), null, 'plus de spinner : rien n’est en cours');
+  assert.equal(mark.querySelector('.card-processing-label').textContent, 'Import échoué');
+  assert.equal(thumb.getAttribute('aria-label'), 'Détails de Extrait progressif (import échoué)');
+  assert.equal(thumb.getAttribute('data-tip'), 'L’import de ce média n’a pas abouti.');
+  assert.equal(
+    thumb.getAttribute('aria-description'),
+    'L’import de ce média n’a pas abouti.',
+    'les lecteurs d’écran n’entendent plus la préparation',
+  );
+  assert.ok(card.querySelector('.play'), 'la carte garde ses actions');
+
+  // Its media replaced again, and ready this time.
+  state.items = [videoItem()];
+  renderView();
+  assert.equal(thumb.querySelector('.card-processing'), null, 'le bandeau disparaît');
+  assert.equal(thumb.getAttribute('aria-label'), 'Détails de Extrait progressif');
+  assert.equal(thumb.getAttribute('data-tip'), null);
+  assert.equal(thumb.getAttribute('aria-description'), null);
 });
 
 test('une carte prête n’affiche aucun indicateur de préparation', () => {
@@ -486,7 +529,7 @@ test('une carte prête n’affiche aucun indicateur de préparation', () => {
   const thumb = card.querySelector('.thumb');
   assert.equal(thumb.querySelector('.card-processing'), null);
   assert.equal(thumb.getAttribute('aria-label'), 'Détails de Extrait progressif');
-  assert.equal(thumb.getAttribute('title'), null);
+  assert.equal(thumb.getAttribute('data-tip'), null);
   const play = card.querySelector('.play');
   assert.ok(play, 'la lecture reste disponible');
   assert.equal(play.disabled, false);
@@ -506,6 +549,7 @@ test('le spinner de préparation est lisible, sans clic et sans rotation réduit
 
   assert.match(rule('.card-processing'), /pointer-events:\s*none/, 'le bandeau ne prend aucun clic');
   assert.match(rule('.card-processing'), /color:\s*var\(--text\)/, 'le libellé garde le contraste du texte fort');
+  assert.match(rule('.card-processing.is-failed'), /color:\s*var\(--red-text\)/, 'un import échoué se lit en rouge');
   assert.match(rule('.card-processing-spinner'), /animation:\s*pending-spin 700ms linear infinite/);
   assert.match(
     css,

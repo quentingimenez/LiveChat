@@ -864,6 +864,12 @@
   pointer-events: none;
 }
 
+/* Import échoué (média remplacé dont le nouveau fichier n'a pas abouti) : le
+   même bandeau, sans spinner, en rouge comme les autres messages d'erreur. */
+.card-processing.is-failed {
+  color: var(--red-text);
+}
+
 /* Same ring as the in-flight buttons (loading.css), sized for the strip. */
 .card-processing-spinner {
   flex: none;

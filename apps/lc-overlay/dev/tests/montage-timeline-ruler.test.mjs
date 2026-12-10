@@ -13,6 +13,9 @@
 //    la couvre de nouveau ; une timeline fermée cesse de la suivre ;
 //  - un enregistrement de plusieurs heures, vu en entier, garde des libellés
 //    qui ne se chevauchent pas ;
+//  - zoomée au plus serré, la règle d'un média long ne répète aucun libellé
+//    au-delà de la première minute (ils y montrent la seconde entière), et
+//    celle d'un média court garde ses demi-secondes ;
 //  - un projet court commence toujours sa règle à zéro, au bord gauche.
 //
 // Les positions attendues ne recopient pas le calcul : l'échelle (pixels par
@@ -134,8 +137,9 @@ function assertMatchesContent(ruler, scrollLeft, visibleWidth, pxPerSec) {
       Math.abs(label.seconds * pxPerSec - (scrollLeft + label.x)) <= LABEL_SLACK_PX,
       `le libellé ${label.seconds} s tombe sur son instant (x=${label.x}, défilement ${scrollLeft})`,
     );
-    // A label whose tick is just left of the edge may still show its tail.
-    assert.ok(label.x > -stepPx && label.x <= visibleWidth, `libellé dans la partie visible (x=${label.x})`);
+    // A label whose tick is just left of the edge may still show its tail; a
+    // tick right on the right edge has its label just past it.
+    assert.ok(label.x > -stepPx && label.x <= visibleWidth + LABEL_SLACK_PX, `libellé dans la partie visible (x=${label.x})`);
   }
   assert.ok(labels[0].x <= stepPx + LABEL_SLACK_PX, 'pas de trou au bord gauche');
   assert.ok(labels[labels.length - 1].x >= visibleWidth - stepPx - LABEL_SLACK_PX, 'pas de trou au bord droit');
@@ -228,4 +232,30 @@ test('un projet court commence sa règle à zéro, au bord gauche', () => {
   const { labels } = readRuler(ruler);
   assert.equal(labels[0].seconds, 0, 'premier libellé : zéro');
   assert.ok(ruler.width >= scroll.clientWidth, 'la règle remplit la largeur visible');
+});
+
+function labelTexts(ruler) {
+  return lastDrawing(ruler)
+    .filter((op) => op.op === 'fillText')
+    .map((op) => op.text);
+}
+
+test('zoomée au plus serré, la règle d’un média long ne répète aucun libellé', () => {
+  const { ruler, scroll, inner, scale } = openTimeline(LONG_SEC, { zoom: 100 });
+  for (const scrollLeft of [Math.round(61 * scale()) + 13, Math.round(parseFloat(inner.style.width) - scroll.clientWidth) - 37]) {
+    scroll.scrollLeft = scrollLeft;
+    scroll.dispatch('scroll');
+    const texts = labelTexts(ruler);
+    assert.equal(new Set(texts).size, texts.length, `libellés distincts : ${texts.join(', ')}`);
+    assertMatchesContent(ruler, scrollLeft, scroll.clientWidth, scale());
+  }
+});
+
+test('zoomée au plus serré, la règle d’un média court garde ses demi-secondes', () => {
+  const { ruler, scroll, scale } = openTimeline(12, { zoom: 100 });
+  assertMatchesContent(ruler, 0, scroll.clientWidth, scale());
+  const { step } = readRuler(ruler);
+  assert.equal(step, 0.5, 'un libellé par demi-seconde');
+  const texts = labelTexts(ruler);
+  assert.equal(new Set(texts).size, texts.length, `libellés distincts : ${texts.join(', ')}`);
 });

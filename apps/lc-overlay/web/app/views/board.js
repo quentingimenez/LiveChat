@@ -215,52 +215,75 @@ function syncFavorite(card, favorite) {
 }
 
 const PROCESSING_HINT = 'Média en cours de préparation : la lecture est déjà possible.';
+const FAILED_HINT = 'L’import de ce média n’a pas abouti.';
+
+// What the thumbnail says about the import of the card's media.
+const IMPORT_MARKS = {
+  processing: { label: 'En cours…', name: 'média en cours de préparation', hint: PROCESSING_HINT, spinner: true },
+  failed: { label: 'Import échoué', name: 'import échoué', hint: FAILED_HINT, spinner: false },
+};
+
+// 'processing', 'failed', or null for a ready media.
+function importStateOf(item) {
+  if (item.failed) {
+    return 'failed';
+  }
+  return item.processing ? 'processing' : null;
+}
 
 // The server creates the item before its download and normalization finish:
 // `processing` marks a media whose bytes already stream. The card and its play
 // button stay as they are, so the media can be played at once; only the
-// thumbnail says it is still being prepared. The state is read from the item
-// on every render: a board reload that drops the field removes the mark in
+// thumbnail says it is still being prepared. A card whose media was replaced
+// keeps its place when the new media fails: `failed` marks it, without the
+// spinner, and its actions (replace, delete) stay. The state is read from the
+// item on every render: a board reload that changes it swaps the mark in
 // place, without rebuilding the card or its thumbnail.
 function syncProcessing(card, item) {
   const thumb = card.querySelector('.thumb');
   if (!thumb) {
     return;
   }
-  const processing = Boolean(item.processing);
-  const label = `Détails de ${itemTitle(item)}${processing ? ' (média en cours de préparation)' : ''}`;
+  const importState = importStateOf(item);
+  const shown = importState ? IMPORT_MARKS[importState] : null;
+  const label = `Détails de ${itemTitle(item)}${shown ? ` (${shown.name})` : ''}`;
   if (thumb.getAttribute('aria-label') !== label) {
     thumb.setAttribute('aria-label', label);
   }
   // The tooltip belongs to the thumbnail: the mark below ignores pointer
-  // events, so a `title` on it would never open.
-  if (processing) {
-    thumb.setAttribute('title', PROCESSING_HINT);
-  } else if (thumb.getAttribute('title') === PROCESSING_HINT) {
-    thumb.removeAttribute('title');
+  // events, so a tip on it would never open. The board's tooltip reads
+  // `data-tip` and screen readers `aria-description`; a `title` would be
+  // turned into them once (core/tooltip.js), the description then staying
+  // when the state changes. Both are written here, and leave with the state.
+  const tip = thumb.getAttribute('data-tip');
+  if (shown) {
+    thumb.setAttribute('data-tip', shown.hint);
+    thumb.setAttribute('aria-description', shown.hint);
+  } else if (tip === PROCESSING_HINT || tip === FAILED_HINT) {
+    thumb.removeAttribute('data-tip');
+    thumb.removeAttribute('aria-description');
   }
   let mark = thumb.querySelector('.card-processing');
-  if (!processing) {
-    if (mark) {
-      mark.remove();
-    }
-    return;
+  if (mark && mark.dataset.importState !== importState) {
+    mark.remove();
+    mark = null;
   }
-  if (mark) {
+  if (!shown || mark) {
     return;
   }
   mark = h(
     'span',
     {
-      class: 'card-processing',
+      class: importState === 'failed' ? 'card-processing is-failed' : 'card-processing',
       // The thumbnail's accessible name already tells screen readers about the
       // state: the visual mark is not announced a second time. It never takes
       // a click, so the play button and the thumbnail keep their own actions.
       'aria-hidden': 'true',
     },
-    h('span', { class: 'card-processing-spinner' }),
-    h('span', { class: 'card-processing-label' }, 'En cours…'),
+    shown.spinner ? h('span', { class: 'card-processing-spinner' }) : null,
+    h('span', { class: 'card-processing-label' }, shown.label),
   );
+  mark.dataset.importState = importState;
   // Before the corner labels (the audio badge and the duration), so they stay
   // readable on top of the gradient on the narrowest cards.
   const corner = thumb.querySelector('.kind-badge, .duration');
@@ -715,8 +738,9 @@ function renderCard(item) {
   }
   entry.node.classList.toggle('is-picked', state.selection.has(item.id));
   syncFavorite(entry.node, Boolean(item.favorite));
-  // `processing` is deliberately absent from cardKey: the mark comes and goes
-  // on the same node, so the thumbnail and its loaded bytes stay untouched.
+  // `processing` and `failed` are deliberately absent from cardKey: the mark
+  // comes and goes on the same node, so the thumbnail and its loaded bytes
+  // stay untouched.
   syncProcessing(entry.node, item);
   syncBadge(entry.node, triggerBadgeFor(item.id));
   return entry.node;

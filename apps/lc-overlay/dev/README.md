@@ -165,7 +165,7 @@ Depuis la console :
 | `__mock.settings` | Objet `SettingsView` simulé (affichage, volumes, raccourcis, disposition, profil). |
 | `__mock.emit(event, payload)` | Émet un événement vers les listeners du board (par exemple `overlay://device-settings` avec une copie). |
 | `__mock.finishPlaying()` | Termine le média à l'antenne et passe au suivant. |
-| `__mock.finishImport()`, `__mock.failImport()` | Avec `?importing` : termine l'import tout de suite, ou le fait échouer (la carte quitte le board, `board-changed` `deleted`). |
+| `__mock.finishImport()`, `__mock.failImport()` | Avec `?importing` : termine l'import tout de suite, ou le fait échouer (la carte quitte le board, `board-changed` `deleted`). `__mock.failImport({ keep: true })` : échec du nouveau média d'une carte remplacée, la carte reste avec `failed: true` (`board-changed` `updated`). |
 | `__mock.finishPlacement(zone)` | Fait ce que fait l'overlay en fin de placement : enregistre `zone` (`{ x, y, width, height }`) ou annule (`null`), puis émet `overlay://device-settings`. |
 | `__mock.reconnect(guildId)`, `__mock.restartServer()`, `__mock.removeGuild(guildId, reason)` | Simulent les incidents de connexion et les retraits de guilde. |
 | `__mock.soundboard.cache(itemId, état)` | Passe un son de la soundboard à `ready`, `pending` ou `failed` et émet `overlay://soundboard-cache`. |

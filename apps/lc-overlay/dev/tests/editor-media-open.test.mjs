@@ -6,8 +6,11 @@
 //    called unreadable: the editor says the import is running, loads by itself
 //    once the board learns the media is ready (then says it is loading), can
 //    be closed while it waits (even during its first read of the item), and
-//    says so when the import fails (the card leaves the board); another ready
-//    media, a partial list or another server's board never ends the wait;
+//    says so when the import fails (the card leaves the board, or stays with
+//    a failed media, even one that had already failed when it was opened);
+//    a whole reading of the board (after a reconnection) ends the wait like
+//    the announcement of the one card; another ready media, a partial list or
+//    another server's board never ends the wait;
 //  - a sound or a video plays straight from its signed URL: the editor opens
 //    without first downloading the whole file into memory (a long media took
 //    minutes), with the server's fresh URL rather than the board's older one
@@ -42,7 +45,7 @@ import { installFakeEditorDom } from './helpers/fake-editor-dom.mjs';
 const dom = installFakeEditorDom();
 const { openMediaEditor } = await import('../../web/app/views/editor/index.js');
 const { openEditorFrame } = await import('../../web/app/views/editor/frame.js');
-const { applyBoardChange } = await import('../../web/app/data.js');
+const { applyBoardChange, loadItems } = await import('../../web/app/data.js');
 
 after(() => dom.restore());
 
@@ -110,7 +113,7 @@ class FakeAudioContext {
 // `server.item` is what `GET /overlay/media-board/items/{id}` answers; null
 // answers 404 item_not_found. `server.hold`, a promise, keeps the answer in
 // flight until it settles.
-let server = { item: null, reads: [], hold: null };
+let server = { item: null, reads: [], hold: null, lists: 0 };
 let fetched = [];
 
 function boardItem(overrides = {}) {
@@ -142,7 +145,7 @@ function resetWorld({ item = boardItem(), serverItem = item, downloads = 'endles
   documentListeners = new Map();
   elementSources = [];
   fetched = [];
-  server = { item: serverItem, reads: [], hold: null };
+  server = { item: serverItem, reads: [], hold: null, lists: 0 };
   state.activeGuildId = GUILD;
   state.page = 'guild';
   state.tab = 'queue';
@@ -168,6 +171,12 @@ function resetWorld({ item = boardItem(), serverItem = item, downloads = 'endles
       return server.item
         ? { ok: true, status: 200, body: { item: structuredClone(server.item) } }
         : { ok: false, status: 404, body: { error: 'item_not_found' } };
+    }
+    // The board's whole list, one page: what a reconnection reads again.
+    if (command === 'guild_api' && payload && payload.method === 'GET' && payload.path.startsWith('/overlay/media-board/items?')) {
+      server.lists += 1;
+      const items = server.item ? [structuredClone(server.item)] : [];
+      return { ok: true, status: 200, body: { items, nextCursor: null, total: items.length } };
     }
     return { ok: true, status: 200, body: {} };
   };
@@ -268,7 +277,7 @@ test('un média encore en import n’est pas déclaré illisible : l’éditeur 
   assert.doesNotMatch(stage.textContent, /illisible/i);
   const note = stage.querySelector('.editor-loading');
   assert.ok(note, 'la scène affiche l’attente');
-  assert.equal(note.textContent, 'Import en cours : l’éditeur s’ouvrira dès que le média sera prêt.');
+  assert.equal(note.textContent, 'Import en cours : le média s’ouvrira dès qu’il sera prêt.');
   assert.equal(note.getAttribute('role'), 'status', 'l’attente est annoncée aux lecteurs d’écran');
   assert.equal(stageVideo(), null, 'le fichier refusé par le serveur n’est pas chargé');
   assert.deepEqual(fetched, [], 'rien n’est téléchargé pendant l’attente');
@@ -352,10 +361,63 @@ test('un import qui échoue est signalé à la place de l’attente', async () =
   assert.equal(stage.querySelector('.empty').querySelector('h2').textContent, 'L’import n’a pas abouti');
   assert.equal(
     stage.querySelector('.empty').querySelector('p').textContent,
-    'Le média a quitté le board avant d’être prêt : son import a échoué ou il a été supprimé.',
+    'Le média a quitté le board avant d’être prêt : échec ou suppression.',
   );
   assert.equal(stageVideo(), null);
   assert.equal(documentListeners.get('livechat:items')?.length ?? 0, 0, 'plus rien n’est attendu');
+});
+
+// A card whose media is replaced keeps its place on the board when the new
+// media fails: the server announces it `updated`, with a failed media.
+test('un import qui échoue sur une carte qui reste au board est signalé à la place de l’attente', async () => {
+  const item = resetWorld({ item: boardItem({ processing: true }), serverItem: boardItem({ processing: true }), downloads: 'refused' });
+  serveVideo(BOARD_URL, { ready: false });
+  void openMediaEditor(item, 'Live complet');
+  await flush();
+  server.item = boardItem({ processing: false, failed: true });
+  await applyBoardChange({ guildId: GUILD, itemId: item.id, change: 'updated' });
+  await flush();
+  const empty = stageOf(openedEditor()).querySelector('.empty');
+  assert.ok(empty, 'l’attente laisse place à un message');
+  assert.equal(empty.querySelector('h2').textContent, 'L’import n’a pas abouti');
+  assert.equal(empty.querySelector('p').textContent, 'Le serveur n’a pas pu préparer ce média.');
+  assert.equal(stageVideo(), null, 'le média en échec n’est pas chargé');
+  assert.equal(documentListeners.get('livechat:items')?.length ?? 0, 0, 'plus rien n’est attendu');
+});
+
+test('un média dont l’import a déjà échoué est signalé dès l’ouverture, sans attente', async () => {
+  const item = resetWorld({ item: boardItem({ failed: true }), serverItem: boardItem({ failed: true, mediaUrl: FRESH_URL }), downloads: 'refused' });
+  serveVideo(BOARD_URL, { ready: false });
+  serveVideo(FRESH_URL, { ready: false });
+  void openMediaEditor(item, 'Live complet');
+  await flush();
+  const stage = stageOf(openedEditor());
+  assert.equal(stage.querySelector('.editor-loading'), null, 'aucune attente');
+  assert.equal(stage.querySelector('.empty').querySelector('h2').textContent, 'L’import n’a pas abouti');
+  assert.equal(stage.querySelector('.empty').querySelector('p').textContent, 'Le serveur n’a pas pu préparer ce média.');
+  assert.equal(stageVideo(), null, 'rien n’est chargé');
+  assert.deepEqual(errorToasts(), [], 'le message tient dans l’éditeur');
+  assert.equal(documentListeners.get('livechat:items')?.length ?? 0, 0, 'rien n’est attendu');
+});
+
+// The WebSocket came back after the server announced the ready media: the
+// announcement is lost, the board is read again whole (reconnection, or the
+// fallback of a change it could not apply alone).
+test('une relecture complète du board qui trouve le média prêt ouvre l’éditeur', async () => {
+  const item = resetWorld({ item: boardItem({ processing: true }), serverItem: boardItem({ processing: true }), downloads: 'refused' });
+  serveVideo(BOARD_URL, { ready: false });
+  void openMediaEditor(item, 'Live complet');
+  await flush();
+  assert.equal(stageVideo(), null);
+  server.item = boardItem({ processing: false, mediaUrl: FRESH_URL });
+  serveVideo(FRESH_URL);
+  await loadItems({ force: true, quiet: true });
+  await flush();
+  assert.equal(server.lists, 1, 'le board entier est relu');
+  const video = stageVideo();
+  assert.ok(video, 'le média prêt est chargé sans annonce de la carte seule');
+  assert.equal(video.src, FRESH_URL);
+  assert.equal(openedEditor().querySelector('.editor-loading'), null, 'l’attente a disparu');
 });
 
 test('l’attente ne finit ni sur un autre média prêt, ni sur une liste partielle, ni sur le board d’un autre serveur', async () => {

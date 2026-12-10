@@ -10,6 +10,8 @@
 //  - au zoom le plus large (curseur ou Ctrl + molette), tout le projet tient
 //    dans la partie visible ; le zoom le plus serré ne change pas, et un
 //    projet court garde le zoom le plus large d'avant ;
+//  - un projet qui tient dans la partie visible (vu en entier) ne défile pas ;
+//    zoomé plus serré, la timeline défile et garde de la place après sa fin ;
 //  - un zoom choisi par l'utilisateur n'est plus changé ensuite, ni par une
 //    modification du montage ni par un changement de largeur ;
 //  - une timeline construite hors de la page (largeur nulle, ou trop étroite
@@ -60,6 +62,7 @@ function parts(timeline) {
   return {
     scroll: timeline.element.querySelector('.montage-scroll'),
     zoom: timeline.element.querySelector('.montage-zoom'),
+    inner: timeline.element.querySelector('.montage-inner'),
   };
 }
 
@@ -241,4 +244,17 @@ test('sans média, le curseur de zoom garde son échelle habituelle', () => {
   opened.add(empty);
   const short = open(6);
   assert.equal(parts(empty).zoom.value, short.zoom.value, 'même position qu’un média court, au même zoom');
+});
+
+test('vu en entier, un projet ne défile pas ; zoomé, il défile au-delà de sa fin', () => {
+  for (const durationSec of [12, 30, HOUR_AND_MORE]) {
+    const { timeline, clip, scroll, inner, zoom } = open(durationSec);
+    assert.equal(parseFloat(inner.style.width), scroll.clientWidth, `${durationSec} s à l’ouverture : rien à faire défiler`);
+    setZoom(zoom, 0);
+    assert.equal(parseFloat(inner.style.width), scroll.clientWidth, `${durationSec} s au zoom le plus large : rien à faire défiler`);
+    setZoom(zoom, 60);
+    const edge = rightEdge(timeline, clip);
+    assert.ok(edge > scroll.clientWidth, `${durationSec} s zoomé : le média dépasse la partie visible`);
+    assert.ok(parseFloat(inner.style.width) > edge, `${durationSec} s zoomé : de la place après la fin du projet`);
+  }
 });

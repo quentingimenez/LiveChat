@@ -25,6 +25,8 @@
 //    not read twice); an expiry is still caught after a clip change; a source
 //    the mix already renewed takes the stage back from that URL; a board
 //    media added to a files montage renews its URL too;
+//  - the board picker: a media still being imported is listed but cannot be
+//    picked yet (it says so), a media whose import failed is not offered;
 //  - the stage notes (empty timeline, no clip under the playhead), the source
 //    made when there is no board item, a muted edit or a GIF output silencing
 //    the media element, and no Web Audio at all;
@@ -1032,6 +1034,66 @@ test('dans un montage de fichiers, un média ajouté du board relit son adresse 
   assert.equal(stage.src, RENEWED_URL, 'le média du board est relu depuis l’adresse que le serveur signe à nouveau');
   assert.deepEqual(itemReads, ['/overlay/media-board/items/item-5']);
   assert.deepEqual(dom.toasts().filter((toast) => toast.error), []);
+});
+
+test('le choix d’un média du board : un média en import attend, un import échoué n’est pas proposé', async () => {
+  resetWorld();
+  state.info = { permissions: { addMedia: true } };
+  const files = localFiles(['micro.flac']);
+  const audio = (id, title, extra) => ({
+    id,
+    title,
+    processing: false,
+    mediaUrl: `https://overlay.test/board/${id}?sig=listed`,
+    media: { kind: 'audio', mime: 'audio/mpeg', durationSec: 6 },
+    ...extra,
+  });
+  const listed = [
+    audio('item-6', 'Live en cours', { processing: true }),
+    audio('item-7', 'Lien mort', { failed: true }),
+    audio('item-5', 'Jingle', {}),
+  ];
+  window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+    const payload = (args && args.payload) || {};
+    if (command.startsWith('media_upload')) {
+      return new Promise(() => {});
+    }
+    if (command === 'guild_api' && payload.method === 'GET' && payload.path.startsWith('/overlay/media-board/items?')) {
+      return { ok: true, status: 200, body: { items: listed } };
+    }
+    return { ok: true, status: 200, body: {} };
+  };
+  for (const item of listed) {
+    dom.setMediaMetadata(item.mediaUrl, item.processing ? { error: true } : { durationSec: 6, videoWidth: 0 });
+  }
+  await openMontageFromFiles(files, { labels: ['Micro'] });
+  await flush();
+  const editor = openedEditor();
+  const root = dom.document.getElementById('dialog-root');
+  const inner = editor.querySelector('.montage-inner');
+  inner.dispatchEvent({ type: 'contextmenu', target: inner, clientX: 10, clientY: 10, preventDefault() {} });
+  root.querySelector('.montage-menu').querySelectorAll('button').find((node) => node.textContent === 'Ajouter un média du board…').click();
+  await flush();
+  const picks = root.querySelector('.montage-board-picker').querySelectorAll('.pick');
+  assert.deepEqual(
+    picks.map((node) => node.querySelectorAll('span').map((span) => span.textContent)),
+    [
+      ['Live en cours', 'Import en cours'],
+      ['Jingle', '0:06.0'],
+    ],
+    'le média en import est listé avec son état, l’import échoué n’est pas proposé',
+  );
+  const [importing, ready] = picks;
+  assert.equal(importing.disabled, true, 'un média en import ne se choisit pas encore');
+  assert.equal(ready.disabled, false);
+  importing.click();
+  await flush();
+  assert.equal(editor.querySelectorAll('.montage-clip').length, 0, 'rien n’est posé depuis un média en import');
+  assert.ok(root.querySelector('.montage-board-picker'), 'la liste reste ouverte');
+  assert.deepEqual(dom.toasts().filter((toast) => toast.error), [], 'aucune erreur de lecture');
+  ready.click();
+  await flush();
+  assert.equal(editor.querySelectorAll('.montage-clip').length, 1, 'le média prêt est posé');
 });
 
 // --- from the files to the board -------------------------------------------------

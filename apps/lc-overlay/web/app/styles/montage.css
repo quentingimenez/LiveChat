@@ -482,9 +482,15 @@
   cursor: pointer;
 }
 
-.montage-picker .pick:hover {
+.montage-picker .pick:not(:disabled):hover {
   border-color: var(--field-line);
   background: var(--slate-600);
+}
+
+/* A media still being imported: listed, but it cannot be picked yet. */
+.montage-picker .pick:disabled {
+  color: var(--text-soft);
+  cursor: default;
 }
 
 .montage-picker .pick span:last-child {

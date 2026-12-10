@@ -2124,7 +2124,8 @@
   // `processing: true` and its file is refused (404) until it is ready.
   // `?importing=<seconds>` gets it ready after that delay (15 s by default);
   // `__mock.finishImport()` gets it ready now, `__mock.failImport()` makes the
-  // import fail (the server then removes the card).
+  // import fail (the server then removes the card); `failImport({ keep: true })`
+  // is the failed import of a replaced media: the card stays, `failed: true`.
   let importing = null;
   function finishImport() {
     if (!importing) {
@@ -2136,11 +2137,18 @@
     boardChanged(importing.item.guildId, 'updated', importing.item.id);
     importing = null;
   }
-  function failImport() {
+  function failImport({ keep = false } = {}) {
     if (!importing) {
       return;
     }
     clearTimeout(importing.timer);
+    if (keep) {
+      importing.item.processing = false;
+      importing.item.failed = true;
+      boardChanged(importing.item.guildId, 'updated', importing.item.id);
+      importing = null;
+      return;
+    }
     const index = items.indexOf(importing.item);
     if (index >= 0) {
       items.splice(index, 1);

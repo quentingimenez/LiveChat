@@ -259,6 +259,29 @@ test('vu en entier, un projet ne défile pas ; zoomé, il défile au-delà de sa
   }
 });
 
+// The whole-project zoom is a division: its product may land a hair past the
+// room it was computed for (544.9 s on 300 px give 276.00000000000006 px of
+// project for 276 px of room). Seen whole, the project still does not scroll.
+test('vu en entier, un projet ne défile pas, quelles que soient la largeur et la durée', () => {
+  const create = document.createElement;
+  try {
+    for (const width of [300, 333, 799, 800, 1234]) {
+      document.createElement = function createElement(tag) {
+        const node = create.call(this, tag);
+        node.clientWidth = width;
+        return node;
+      };
+      for (const durationSec of [544.9, 61.7, 1234.5, 3899.9, HOUR_AND_MORE]) {
+        const { scroll, inner } = open(durationSec);
+        assert.equal(scroll.clientWidth, width);
+        assert.equal(parseFloat(inner.style.width), width, `${durationSec} s sur ${width} px : rien à faire défiler`);
+      }
+    }
+  } finally {
+    document.createElement = create;
+  }
+});
+
 test('un projet qui finit dans la marge de fin de la partie visible défile quand même', () => {
   // Its end inside the last 24 px (the room the whole-project zoom leaves):
   // without scrolling there would be no room to drop a clip after it.

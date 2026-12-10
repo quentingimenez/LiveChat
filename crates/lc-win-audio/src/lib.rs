@@ -3,8 +3,8 @@
 //!
 //! - [`args`] (every OS): quoting of a Windows command line, for the
 //!   elevated run of the microphone helper.
-//! - Windows only: the capture endpoints ([`capture_devices`]), the
-//!   user's SID ([`current_user_sid`]), an elevated run that waits for the
+//! - Windows only: the capture endpoints ([`capture_devices`]) and their
+//!   changes ([`CaptureWatch`]), the user's SID ([`current_user_sid`]), an elevated run that waits for the
 //!   exit code ([`run_elevated`]), and [`MicLink`], the overlay's end of the
 //!   microphone APO's shared section (`lc-mic-ring`), with
 //!   [`LocalSection`] standing in for the APO's section in tests.
@@ -31,6 +31,8 @@ mod device_state;
 pub mod keys;
 
 #[cfg(windows)]
+mod capture_watch;
+#[cfg(windows)]
 mod com;
 #[cfg(windows)]
 mod devices;
@@ -45,6 +47,8 @@ mod sessions;
 #[cfg(windows)]
 mod token;
 
+#[cfg(windows)]
+pub use capture_watch::CaptureWatch;
 pub use device_state::DeviceState;
 #[cfg(windows)]
 pub use devices::{capture_devices, default_capture_endpoint, CaptureDevice};

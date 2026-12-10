@@ -10,7 +10,9 @@ use lc_mic_ring::{
     RING_SAMPLES, SECTION_BYTES, TAP_OFFSET, TAP_SAMPLES,
 };
 use lc_mic_setup::cli::parse_endpoint;
-use lc_win_audio::{capture_devices, current_user_sid, now_ms, LinkError, LocalSection, MicLink};
+use lc_win_audio::{
+    capture_devices, current_user_sid, now_ms, DeviceState, LinkError, LocalSection, MicLink,
+};
 
 #[test]
 fn the_user_sid_is_one_the_section_descriptor_accepts() {
@@ -31,7 +33,7 @@ fn every_capture_endpoint_id_is_one_the_helper_installs_on() {
     // The default recording device is one that records.
     assert!(devices
         .iter()
-        .all(|device| !device.default || device.active));
+        .all(|device| !device.default || device.state == DeviceState::Active));
     let mut ids: Vec<&str> = devices.iter().map(|device| device.id.as_str()).collect();
     ids.sort_unstable();
     ids.dedup();
@@ -46,7 +48,7 @@ fn the_active_capture_endpoints_are_listed_when_windows_has_some() {
     let active = capture_devices()
         .unwrap()
         .iter()
-        .filter(|device| device.active)
+        .filter(|device| device.state == DeviceState::Active)
         .count();
     assert_eq!(wave_in > 0, active > 0, "waveIn {wave_in}, active {active}");
 }
@@ -55,15 +57,16 @@ fn the_active_capture_endpoints_are_listed_when_windows_has_some() {
 fn the_unplugged_capture_endpoints_are_listed_too() {
     use windows::Win32::Media::Audio::{
         eCapture, IMMDeviceEnumerator, MMDeviceEnumerator, DEVICE_STATE, DEVICE_STATEMASK_ALL,
-        DEVICE_STATE_ACTIVE,
+        DEVICE_STATE_ACTIVE, DEVICE_STATE_DISABLED,
     };
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
     };
-    // Windows counts them itself: every endpoint, then the active ones.
+    // Windows counts them itself: every endpoint, the active ones, the
+    // disabled ones.
     // SAFETY: COM is initialised on this test thread (a second call only
     // answers S_FALSE); the interfaces are released when dropped.
-    let (all, active) = unsafe {
+    let (all, active, disabled) = unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).unwrap();
@@ -76,6 +79,7 @@ fn the_unplugged_capture_endpoints_are_listed_too() {
         (
             count(DEVICE_STATE(DEVICE_STATEMASK_ALL)),
             count(DEVICE_STATE_ACTIVE),
+            count(DEVICE_STATE_DISABLED),
         )
     };
     let devices = capture_devices().unwrap();
@@ -84,8 +88,17 @@ fn the_unplugged_capture_endpoints_are_listed_too() {
         all as usize,
         "every capture endpoint is listed"
     );
-    let listed_active = devices.iter().filter(|device| device.active).count();
-    assert_eq!(listed_active, active as usize, "the active ones are marked");
+    let listed = |state: DeviceState| devices.iter().filter(|d| d.state == state).count();
+    assert_eq!(
+        listed(DeviceState::Active),
+        active as usize,
+        "the active ones are marked"
+    );
+    assert_eq!(
+        listed(DeviceState::Disabled),
+        disabled as usize,
+        "the disabled ones are marked"
+    );
 }
 
 #[test]

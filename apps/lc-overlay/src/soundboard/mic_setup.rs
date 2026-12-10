@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 
 use lc_mic_setup::cli::{parse_args, parse_endpoint, Command, Exit, MAX_ENDPOINTS};
 use lc_mic_setup::status::Status;
+use lc_win_audio::DeviceState;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -50,8 +51,7 @@ pub struct KnownMic {
     pub name: String,
     /// The default recording device.
     pub default: bool,
-    /// Plugged in and enabled.
-    pub active: bool,
+    pub state: DeviceState,
 }
 
 /// One microphone of the list.
@@ -66,9 +66,12 @@ pub struct MicDevice {
     /// The APO was installed on it and Windows took it off (driver
     /// update): « Réparer » puts it back.
     pub lost: bool,
-    /// Not plugged in (or disabled): listed only when it is equipped or
-    /// lost.
+    /// Not plugged in, or not known to Windows: listed only when it is
+    /// equipped or lost.
     pub unplugged: bool,
+    /// Turned off in the sound settings of Windows: listed only when it is
+    /// equipped or lost.
+    pub disabled: bool,
 }
 
 /// Name of a microphone the APO is on that Windows does not list.
@@ -97,9 +100,12 @@ pub struct MicSetupView {
     /// A registration or microphones carrying the APO are left without an
     /// installation record: « Tout retirer » cleans them.
     pub orphan: bool,
-    /// The active microphones, and the unplugged ones that are equipped or
-    /// lost, in the order Windows lists them.
+    /// The active microphones, and the unplugged or disabled ones that are
+    /// equipped or lost, in the order Windows lists them.
     pub devices: Vec<MicDevice>,
+    /// How many microphones can carry the APO at once (the helper refuses
+    /// more).
+    pub max_microphones: usize,
 }
 
 /// Builds the view from the helper's status (or why it is not available)
@@ -112,7 +118,7 @@ pub fn build_view(status: Result<Status, String>, known: Vec<KnownMic>) -> MicSe
                 unavailable_reason: Some(reason),
                 devices: known
                     .into_iter()
-                    .filter(|mic| mic.active)
+                    .filter(|mic| mic.state == DeviceState::Active)
                     .map(|mic| listed(mic, false, false))
                     .collect(),
                 ..MicSetupView::default()
@@ -127,7 +133,7 @@ pub fn build_view(status: Result<Status, String>, known: Vec<KnownMic>) -> MicSe
             let lost = names(&status.lost, &mic.id);
             listed(mic.clone(), equipped, lost)
         })
-        .filter(|device| !device.unplugged || device.equipped || device.lost)
+        .filter(|device| !(device.unplugged || device.disabled) || device.equipped || device.lost)
         .collect();
     // A microphone the APO is on but Windows does not list (the list
     // failed) is still shown: the board must not believe it is off.
@@ -143,6 +149,7 @@ pub fn build_view(status: Result<Status, String>, known: Vec<KnownMic>) -> MicSe
                     equipped: !lost,
                     lost,
                     unplugged: true,
+                    disabled: false,
                 });
             }
         }
@@ -158,6 +165,7 @@ pub fn build_view(status: Result<Status, String>, known: Vec<KnownMic>) -> MicSe
         needs_repair: status.needs_repair(),
         orphan: installed.is_none() && (status.registered || !status.endpoints.is_empty()),
         devices,
+        max_microphones: MAX_ENDPOINTS,
     }
 }
 
@@ -168,7 +176,8 @@ fn listed(mic: KnownMic, equipped: bool, lost: bool) -> MicDevice {
         default: mic.default,
         equipped,
         lost,
-        unplugged: !mic.active,
+        unplugged: mic.state == DeviceState::Absent,
+        disabled: mic.state == DeviceState::Disabled,
     }
 }
 
@@ -289,7 +298,10 @@ pub struct MicTestResponse {
     pub ok: bool,
     /// `busy`, `unavailable`, `mic_idle` (no application uses the
     /// microphone), `access_denied` (installed for another user),
-    /// `incompatible` (APO of another version) or `failed`.
+    /// `incompatible` (a section under our name that fails the layout
+    /// check: another APO of the same version's name, a damaged one) or
+    /// `failed`. An APO of an older version has a section of its own name:
+    /// `mic_idle`, and the view asks for the repair.
     pub reason: Option<String>,
     /// Applications reading the microphone through the APO.
     pub readers: u32,
@@ -444,7 +456,7 @@ mod platform {
                     id: device.id,
                     name: device.name,
                     default: device.default,
-                    active: device.active,
+                    state: device.state,
                 })
                 .collect(),
             Err(error) => {
@@ -637,7 +649,7 @@ mod platform {
         use std::time::Instant;
 
         use lc_mic_ring::{process_block, Reader, SECTION_BYTES};
-        use lc_win_audio::LocalSection;
+        use lc_win_audio::{DeviceState, LocalSection};
         use serde_json::json;
 
         use super::super::TONE_AMPLITUDE;
@@ -672,7 +684,7 @@ mod platform {
             let listed: Vec<String> = capture_devices()
                 .unwrap()
                 .into_iter()
-                .filter(|device| device.active)
+                .filter(|device| device.state == DeviceState::Active)
                 .map(|device| device.id)
                 .collect();
             let ids = |view: &MicSetupView| -> Vec<String> {
@@ -996,21 +1008,21 @@ mod tests {
     const USB: &str = "{0.0.1.00000000}.{DDDDDDDD-0000-0000-0000-000000000000}";
     const SID: &str = "S-1-5-21-1004336348-1177238915-682003330-1001";
 
-    fn mic(id: &str, name: &str, default: bool, active: bool) -> KnownMic {
+    fn mic(id: &str, name: &str, default: bool, state: DeviceState) -> KnownMic {
         KnownMic {
             id: id.to_owned(),
             name: name.to_owned(),
             default,
-            active,
+            state,
         }
     }
 
     /// The headset (default) and the MV7 plugged in, a USB microphone not.
     fn known() -> Vec<KnownMic> {
         vec![
-            mic(HEADSET, "Casque", true, true),
-            mic(MV7, "Shure MV7", false, true),
-            mic(USB, "Micro USB", false, false),
+            mic(HEADSET, "Casque", true, DeviceState::Active),
+            mic(MV7, "Shure MV7", false, DeviceState::Active),
+            mic(USB, "Micro USB", false, DeviceState::Absent),
         ]
     }
 
@@ -1112,7 +1124,44 @@ mod tests {
                 equipped: false,
                 lost: true,
                 unplugged: true,
+                disabled: false,
             })
+        );
+    }
+
+    /// Turned off in Windows is not unplugged: the board says which. Like
+    /// an unplugged one, it is listed only when the APO is on it.
+    #[test]
+    fn a_microphone_disabled_in_windows_is_told_apart_from_an_unplugged_one() {
+        const CAM: &str = "{0.0.1.00000000}.{CCCCCCCC-0000-0000-0000-000000000000}";
+        let mut mics = known();
+        mics.push(mic(CAM, "Webcam", false, DeviceState::Disabled));
+        let view = build_view(Ok(status_on(&[CAM, USB])), mics.clone());
+        let flags = |id: &str| {
+            let device = view.devices.iter().find(|d| d.id == id).unwrap();
+            (device.equipped, device.unplugged, device.disabled)
+        };
+        assert_eq!(flags(CAM), (true, false, true));
+        assert_eq!(flags(USB), (true, true, false));
+        assert_eq!(flags(MV7), (false, false, false));
+        let view = build_view(Ok(status_on(&[])), mics.clone());
+        assert!(
+            view.devices.iter().all(|d| d.id != CAM && d.id != USB),
+            "{:?}",
+            view.devices
+        );
+        let view = build_view(Err("status_failed".to_owned()), mics);
+        assert!(view.devices.iter().all(|d| d.id != CAM && d.id != USB));
+    }
+
+    /// The board stops the ticks where the helper would refuse.
+    #[test]
+    fn the_view_says_how_many_microphones_can_carry_the_apo() {
+        let view = build_view(Ok(status_on(&[MV7])), known());
+        assert_eq!(view.max_microphones, MAX_ENDPOINTS);
+        assert_eq!(
+            serde_json::to_value(&view).unwrap()["maxMicrophones"],
+            json!(MAX_ENDPOINTS)
         );
     }
 

@@ -27,6 +27,7 @@
 pub mod args;
 #[cfg(windows)]
 pub mod capture;
+mod device_state;
 pub mod keys;
 
 #[cfg(windows)]
@@ -44,6 +45,7 @@ mod sessions;
 #[cfg(windows)]
 mod token;
 
+pub use device_state::DeviceState;
 #[cfg(windows)]
 pub use devices::{capture_devices, default_capture_endpoint, CaptureDevice};
 #[cfg(windows)]

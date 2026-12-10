@@ -134,14 +134,15 @@ impl Levels {
     }
 }
 
-/// The microphone the meter opens: the first plugged-in one the APO is set
-/// on, when the APO runs (off by its kill switch or needing a repair, its
-/// tap carries no voice: the microphone would be opened for nothing).
+/// The microphone the meter opens: the first one the APO is set on that is
+/// plugged in and enabled in Windows, when the APO runs (off by its kill
+/// switch or needing a repair, its tap carries no voice: the microphone
+/// would be opened for nothing).
 pub fn voice_endpoint(view: &MicSetupView) -> Result<&str, MeterVoice> {
     let endpoint = view
         .devices
         .iter()
-        .find(|device| device.equipped && !device.unplugged)
+        .find(|device| device.equipped && !device.unplugged && !device.disabled)
         .map(|device| device.id.as_str())
         .ok_or(MeterVoice::ApoMissing)?;
     if view.disabled || view.needs_repair {
@@ -554,11 +555,17 @@ mod tests {
             equipped,
             lost: false,
             unplugged,
+            disabled: false,
+        };
+        let off_in_windows = MicDevice {
+            disabled: true,
+            ..mic("{0.0.1.00000000}.{off}", true, false)
         };
         let view = MicSetupView {
             devices: vec![
                 mic("{0.0.1.00000000}.{other}", false, false),
                 mic("{0.0.1.00000000}.{gone}", true, true),
+                off_in_windows,
                 mic("{0.0.1.00000000}.{mic}", true, false),
             ],
             ..MicSetupView::default()

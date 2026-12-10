@@ -5,7 +5,10 @@
 // taken off every microphone when none is ticked), after which the boxes
 // follow what the PC reports, as after any other change done. Ticks left
 // unapplied must not outlive the page: once the settings are left and
-// opened again, the boxes show the microphones the component is on.
+// opened again, the boxes show the microphones the component is on. Once
+// as many boxes are ticked as the helper accepts, the others are off, with
+// a short hint; a microphone disabled in Windows says so. The list's row
+// does not repeat the section's title.
 // « Régler » of the Soundboard tab opens the page on this section
 // (`openSettingsAt`), even when the page still loads its settings.
 //
@@ -25,6 +28,7 @@ document.createRange = () => ({ selectNodeContents() {}, getBoundingClientRect: 
 
 const HEADSET = '{0.0.1.00000000}.{AAAAAAAA-1111-2222-3333-444444444444}';
 const MV7 = '{0.0.1.00000000}.{6E0A2D4C-1B7F-4A39-9C2E-5D8B7F1A0C33}';
+const CAM = '{0.0.1.00000000}.{CCCCCCCC-1111-2222-3333-444444444444}';
 
 // What the PC reports: the component on the MV7 at first.
 function micView(equipped = [MV7]) {
@@ -38,13 +42,15 @@ function micView(equipped = [MV7]) {
     needsRepair: false,
     orphan: false,
     devices: [
-      { id: HEADSET, name: 'Casque (Arctis 7)', default: true, equipped: equipped.includes(HEADSET), lost: false, unplugged: false },
-      { id: MV7, name: 'Shure MV7', default: false, equipped: equipped.includes(MV7), lost: false, unplugged: false },
+      { id: HEADSET, name: 'Casque (Arctis 7)', default: true, equipped: equipped.includes(HEADSET), lost: false, unplugged: false, disabled: false },
+      { id: MV7, name: 'Shure MV7', default: false, equipped: equipped.includes(MV7), lost: false, unplugged: false, disabled: false },
+      { id: CAM, name: 'Webcam', default: false, equipped: equipped.includes(CAM), lost: false, unplugged: false, disabled: equipped.includes(CAM) },
     ],
+    maxMicrophones: shell.max,
   };
 }
 
-const shell = { equipped: [MV7], runs: [], settingsDelay: null };
+const shell = { equipped: [MV7], runs: [], settingsDelay: null, max: 4 };
 
 window.__TAURI_INTERNALS__ = {
   transformCallback: () => 0,
@@ -120,6 +126,7 @@ async function open() {
 
 beforeEach(async () => {
   shell.equipped = [MV7];
+  shell.max = 4;
   shell.runs.length = 0;
   shell.settingsDelay = null;
   scrolled.length = 0;
@@ -146,7 +153,7 @@ test('a page still loading its settings goes to the section once it is painted',
 
 test('the boxes start on the microphones the component is on, with nothing to apply', async () => {
   await open();
-  assert.deepEqual(boxes().map((input) => input.dataset.micDevice), [HEADSET, MV7]);
+  assert.deepEqual(boxes().map((input) => input.dataset.micDevice), [HEADSET, MV7, CAM]);
   assert.deepEqual(ticked(), [MV7]);
   assert.equal(apply().disabled, true);
 });
@@ -216,4 +223,53 @@ test('« Régler » of the Soundboard tab opens the page on the microphone secti
   assert.equal(state.page, 'settings');
   assert.equal(micLink().getAttribute('aria-current'), 'true', 'the section is not the current one');
   assert.ok(scrolled.some(isMicSection), 'the page did not scroll to the section');
+});
+
+test('once the last box the helper accepts is ticked, the others are off with a hint', async () => {
+  shell.max = 2;
+  await open();
+  const limitHint = () => micSection().querySelectorAll('.settings-hint').find((node) => node.textContent === '2 micros au plus.');
+  assert.equal(limitHint(), undefined, 'a hint below the limit');
+  tick(HEADSET, true);
+  assert.deepEqual(ticked(), [HEADSET, MV7]);
+  assert.equal(box(CAM).disabled, true, 'a third box can be ticked');
+  assert.equal(box(HEADSET).disabled, false, 'a ticked box can no longer be unticked');
+  assert.ok(limitHint(), 'the limit is not said');
+  tick(HEADSET, false);
+  assert.equal(box(CAM).disabled, false);
+  assert.equal(limitHint(), undefined);
+});
+
+test('a microphone disabled in Windows says so, not « débranché »', async () => {
+  shell.equipped = [CAM];
+  await open();
+  const label = box(CAM).parentElement;
+  assert.ok(label.textContent.includes('désactivé dans Windows'), label.textContent);
+  assert.ok(!label.textContent.includes('débranché'), label.textContent);
+  // Shown as a tag beside the name, as « débranché » and « à réparer ».
+  const tag = label.querySelector('.settings-mic-tag');
+  assert.equal(tag && tag.textContent, 'désactivé dans Windows');
+});
+
+test('the boxes form one group named for what they set, in a labelled row', async () => {
+  await open();
+  const list = micSection().querySelector('.settings-mic-list');
+  assert.ok(list, 'no list');
+  assert.equal(list.getAttribute('role'), 'group');
+  assert.equal(list.getAttribute('aria-label'), 'Micros équipés');
+  assert.equal(list.querySelectorAll('[data-mic-device]').length, boxes().length);
+  const row = micSection()
+    .querySelectorAll('.settings-row')
+    .find((node) => node.querySelectorAll('[data-mic-device]').length > 0);
+  const label = row.querySelector('.settings-label').textContent.trim();
+  assert.ok(label.length > 0, 'the row has no label');
+  assert.notEqual(label, 'Micros', 'the row repeats the section title');
+});
+
+test('the list of microphones does not repeat the section title', async () => {
+  await open();
+  const rowLabels = micSection()
+    .querySelectorAll('.settings-label')
+    .map((node) => node.textContent.trim());
+  assert.ok(!rowLabels.includes('Micros'), rowLabels.join(' | '));
 });

@@ -522,25 +522,39 @@
   // Soundboard tab): the state the shell reports, changed by `mic_setup_run`
   // as the elevated helper would. `?mic=missing`: a build without the helper;
   // `?mic=installed`: on the MV7; `?mic=unplugged`: only on an unplugged
-  // microphone; `?mic=repair`: Windows took it off the MV7; `?mic=disabled`.
-  // A run that includes the microphone named « Refus » simulates a refused
-  // UAC prompt.
+  // microphone; `?mic=off`: only on a microphone disabled in Windows;
+  // `?mic=repair`: Windows took it off the MV7; `?mic=disabled`;
+  // `?mic=orphan`: on the MV7 without the installation record. Four
+  // microphones at most, as the helper. A run that includes the microphone
+  // named « Refus » simulates a refused UAC prompt.
   const micParam = new URLSearchParams(location.search).get('mic');
   const MIC_HEADSET = '{0.0.1.00000000}.{AAAAAAAA-1111-2222-3333-444444444444}';
   const MIC_MV7 = '{0.0.1.00000000}.{6E0A2D4C-1B7F-4A39-9C2E-5D8B7F1A0C33}';
   const MIC_USB = '{0.0.1.00000000}.{DDDDDDDD-0000-0000-0000-000000000000}';
+  const MIC_CAM = '{0.0.1.00000000}.{CCCCCCCC-0000-0000-0000-000000000000}';
+  const MIC_MAX = 4;
+  const micEquipped = {
+    installed: [MIC_MV7],
+    disabled: [MIC_MV7],
+    orphan: [MIC_MV7],
+    unplugged: [MIC_USB],
+    off: [MIC_CAM],
+  };
   const mic = {
     available: micParam !== 'missing',
     unavailableReason: micParam === 'missing' ? 'missing_helper' : null,
-    record: ['installed', 'unplugged', 'repair', 'disabled'].includes(micParam),
+    record: ['installed', 'unplugged', 'off', 'repair', 'disabled'].includes(micParam),
     disabled: micParam === 'disabled',
-    equipped: micParam === 'installed' || micParam === 'disabled' ? [MIC_MV7.toLowerCase()] : micParam === 'unplugged' ? [MIC_USB.toLowerCase()] : [],
+    equipped: (micEquipped[micParam] || []).map((id) => id.toLowerCase()),
     lost: micParam === 'repair' ? [MIC_MV7.toLowerCase()] : [],
     devices: [
       { id: MIC_HEADSET, name: 'Casque (Arctis 7)', default: true, plugged: true },
       { id: MIC_MV7, name: 'Shure MV7', default: false, plugged: true },
       { id: '{0.0.1.00000000}.{BBBBBBBB-0000-0000-0000-000000000000}', name: 'Refus', default: false, plugged: true },
+      { id: '{0.0.1.00000000}.{EEEEEEEE-0000-0000-0000-000000000000}', name: 'Interface audio', default: false, plugged: true },
+      { id: '{0.0.1.00000000}.{FFFFFFFF-0000-0000-0000-000000000000}', name: 'Micro du portable', default: false, plugged: true },
       { id: MIC_USB, name: 'Micro USB', default: false, plugged: false },
+      { id: MIC_CAM, name: 'Webcam', default: false, plugged: true, off: true },
     ],
   };
   const micHas = (list, id) => list.includes(id.toLowerCase());
@@ -553,8 +567,9 @@
         equipped: micHas(mic.equipped, device.id),
         lost: micHas(mic.lost, device.id),
         unplugged: !device.plugged,
+        disabled: Boolean(device.off),
       }))
-      .filter((device) => !device.unplugged || device.equipped || device.lost);
+      .filter((device) => !(device.unplugged || device.disabled) || device.equipped || device.lost);
     return {
       available: mic.available,
       unavailableReason: mic.unavailableReason,
@@ -563,8 +578,9 @@
       installedVersion: mic.record ? 1 : null,
       disabled: mic.disabled,
       needsRepair: mic.record && mic.lost.length > 0,
-      orphan: false,
+      orphan: !mic.record && mic.equipped.length > 0,
       devices,
+      maxMicrophones: MIC_MAX,
     };
   }
 
@@ -636,6 +652,9 @@
         if (devices.length === 0 || devices.some((device) => !device)) {
           return answer('bad_endpoint');
         }
+        if (devices.length > MIC_MAX) {
+          return answer('too_many');
+        }
         Object.assign(mic, { record: true, equipped: devices.map((device) => device.id.toLowerCase()), lost: [] });
         break;
       case 'repair':
@@ -661,7 +680,7 @@
   }
   // The chime plays when an equipped microphone is plugged in and on.
   function micTest() {
-    const plugged = mic.devices.some((device) => device.plugged && micHas(mic.equipped, device.id));
+    const plugged = mic.devices.some((device) => device.plugged && !device.off && micHas(mic.equipped, device.id));
     return !mic.record || mic.disabled || !plugged ? { ok: false, reason: 'mic_idle', readers: 0 } : { ok: true, reason: null, readers: 1 };
   }
 

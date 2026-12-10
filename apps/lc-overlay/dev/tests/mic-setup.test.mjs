@@ -2,7 +2,8 @@
 // Protects what core/mic-setup.js offers for each state of the soundboard
 // microphones: the loading state until the shell sends an object, one box
 // per microphone (malformed entries left out) ticked on the ones the
-// component is meant to be on, unplugged and lost ones marked,
+// component is meant to be on, unplugged, disabled and lost ones marked,
+// no more ticks than the helper accepts,
 // « Appliquer » enabled exactly when the ticks differ from the PC and the
 // one run it starts for all of them, the repair, switch and « Tout retirer »
 // actions apart, a status in every state with « Tout retirer » as the only
@@ -143,7 +144,114 @@ test('a leftover can be removed, or set over by applying ticks', () => {
   const model = micSetupModel(view({ orphan: true }));
   assert.deepEqual(actions(model), ['uninstall']);
   assert.match(model.status, /reste d’installation/);
+  // On no listed microphone and nothing ticked: « Tout retirer » is the
+  // way, « Appliquer » has nothing to do.
+  assert.equal(model.apply.enabled, false);
   assert.equal(micSetupModel(view({ orphan: true }), [MV7]).apply.enabled, true);
+});
+
+test('a leftover on a microphone that still carries the component is applied as it is', () => {
+  // Without a record, ticks equal to the microphones carrying it still
+  // have something to apply: the record, and the test sound after it.
+  const leftover = view({ orphan: true, devices: [headset, { ...mv7, equipped: true }] });
+  const model = micSetupModel(leftover);
+  assert.deepEqual(ticked(model), [MV7]);
+  assert.equal(model.apply.enabled, true, 'only « Tout retirer » then reinstalling');
+  assert.equal(model.apply.primary, true);
+  assert.deepEqual(model.apply.run, { action: 'install', endpoints: [MV7] });
+  assert.deepEqual(micSetupModel(leftover, []).apply.run, { action: 'uninstall' });
+});
+
+test('no more microphones than the helper accepts can be ticked', () => {
+  const six = [1, 2, 3, 4, 5, 6].map((n) => ({
+    id: `{0.0.1.00000000}.{${String(n).repeat(8)}-0000-0000-0000-000000000000}`,
+    name: `Micro ${n}`,
+    default: false,
+    equipped: false,
+    lost: false,
+    unplugged: false,
+  }));
+  const ids = six.map((device) => device.id);
+  const limited = view({ devices: six, maxMicrophones: 4 });
+  const blocked = (model) => model.devices.filter((device) => device.blocked).map((device) => device.id);
+  const three = micSetupModel(limited, ids.slice(0, 3));
+  assert.deepEqual(blocked(three), []);
+  assert.equal(three.limit, null, 'nothing to say below the limit');
+  const four = micSetupModel(limited, ids.slice(0, 4));
+  assert.deepEqual(blocked(four), ids.slice(4), 'the boxes left are not offered');
+  assert.equal(four.limit, '4 micros au plus.');
+  assert.equal(four.apply.enabled, true);
+  // Past the limit (a view from elsewhere): nothing to apply the helper
+  // would refuse.
+  assert.equal(micSetupModel(limited, ids.slice(0, 5)).apply.enabled, false);
+  // A view without the limit, or with a limit that cannot be one, limits
+  // nothing: the helper refuses what it cannot take.
+  for (const maxMicrophones of [undefined, 0, -1, 2.5, '4']) {
+    const model = micSetupModel(view({ devices: six, maxMicrophones }), ids.slice(0, 5));
+    assert.deepEqual(blocked(model), [], `maxMicrophones ${maxMicrophones}`);
+    assert.equal(model.limit, null, `maxMicrophones ${maxMicrophones}`);
+    assert.equal(model.apply.enabled, true, `maxMicrophones ${maxMicrophones}`);
+  }
+});
+
+test('several silent microphones say why, in the status and the banner alike', () => {
+  const silent = (...states) =>
+    view({
+      installed: true,
+      installedVersion: 1,
+      devices: states.map((state, n) => ({
+        ...mv7,
+        id: `{0.0.1.00000000}.{${String(n + 1).repeat(8)}-0000-0000-0000-000000000000}`,
+        name: `Micro ${n + 1}`,
+        equipped: true,
+        unplugged: state === 'unplugged',
+        disabled: state === 'disabled',
+      })),
+    });
+  const cases = [
+    [['unplugged', 'unplugged'], 'débranchés'],
+    [['disabled', 'disabled'], 'désactivés dans Windows'],
+    [['unplugged', 'disabled'], 'débranchés ou désactivés dans Windows'],
+  ];
+  for (const [states, why] of cases) {
+    const shell = silent(...states);
+    assert.equal(micSetupModel(shell).status, `Les micros équipés sont ${why}.`, states.join('+'));
+    assert.equal(micSetupModel(shell).canTest, false, states.join('+'));
+    assert.equal(micBanner(shell).text, `Les micros équipés sont ${why} : tes sons ne partent pas dans ton micro.`, states.join('+'));
+  }
+});
+
+test('one equipped microphone that records is enough: the others are named, the test sound offered, no banner', () => {
+  for (const off of [{ unplugged: true }, { disabled: true }]) {
+    const shell = view({ installed: true, installedVersion: 1, devices: [{ ...headset, equipped: true }, { ...mv7, equipped: true, ...off }] });
+    const model = micSetupModel(shell);
+    assert.equal(model.status, 'Équipé : « Casque », « Shure MV7 ».', JSON.stringify(off));
+    assert.equal(model.canTest, true, JSON.stringify(off));
+    assert.equal(micBanner(shell), null, JSON.stringify(off));
+  }
+});
+
+test('a microphone disabled in Windows is told apart from an unplugged one', () => {
+  const off = (changes = {}) =>
+    view({ installed: true, installedVersion: 1, devices: [headset, { ...mv7, equipped: true, disabled: true }], ...changes });
+  const model = micSetupModel(off());
+  const mic = model.devices.find((device) => device.id === MV7);
+  assert.equal(mic.disabled, true);
+  assert.equal(mic.unplugged, false);
+  assert.equal(mic.state, 'désactivé dans Windows');
+  assert.equal(model.status, 'Équipé : « Shure MV7 », désactivé dans Windows.');
+  assert.equal(model.canTest, false, 'nothing records there');
+  assert.match(micBanner(off()).text, /désactivés dans Windows/);
+  assert.equal(micSetupModel(unplugged()).devices.find((device) => device.id === USB).state, 'débranché');
+  assert.equal(micSetupModel(onMv7()).devices.find((device) => device.id === MV7).state, null);
+  // Several equipped, none recording.
+  const both = view({
+    installed: true,
+    installedVersion: 1,
+    devices: [{ ...headset, equipped: true, unplugged: true }, { ...mv7, equipped: true, disabled: true }],
+  });
+  assert.equal(micSetupModel(both).status, 'Les micros équipés sont débranchés ou désactivés dans Windows.');
+  assert.match(micBanner(both).text, /débranchés ou désactivés dans Windows/);
 });
 
 test('installed: the boxes follow the PC whatever the case of the IDs, and nothing is to apply', () => {
@@ -402,6 +510,11 @@ test('every known reason the test sound failed has its own toast', () => {
 test('the section has a title, the test sound a hint, and the warning names the UAC prompt and the short audio restart', () => {
   assert.ok(nonEmpty(MIC_SECTION_TITLE), 'the section has no title');
   assert.ok(nonEmpty(MIC_TEST_HINT), 'the test sound has no hint');
+  // The chime goes to the equipped microphones an application uses, not to
+  // the ticks.
+  assert.doesNotMatch(MIC_TEST_HINT, /coch/, 'the hint speaks of ticks');
+  assert.match(MIC_TEST_HINT, /équipé/);
+  assert.match(MIC_TEST_HINT, /application/);
   assert.match(MIC_RESTART_WARNING, /administrateur/, 'the UAC prompt is not announced');
   assert.match(MIC_RESTART_WARNING, /redémarre le son/, 'the audio restart is not announced');
   assert.match(MIC_RESTART_WARNING, /deux secondes/, 'the length of the cut is not announced');

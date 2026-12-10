@@ -6,8 +6,10 @@
 // The view comes from `apps/lc-overlay/src/soundboard/mic_setup.rs`
 // (`MicSetupView`, camelCase): one entry per microphone, plugged in or not,
 // saying whether it carries the component (`equipped`), lost it to Windows
-// (`lost`) or is unplugged. Endpoint IDs compare without case: the registry
-// keeps the GUID in lower case, Windows lists it as stored.
+// (`lost`), is unplugged or disabled in Windows, and how many microphones
+// can carry it at once (`maxMicrophones`). Endpoint IDs compare without
+// case: the registry keeps the GUID in lower case, Windows lists it as
+// stored.
 
 export const MIC_SECTION_TITLE = 'Micro (soundboard)';
 
@@ -17,7 +19,7 @@ export const MIC_RESTART_WARNING =
   'Chaque changement demande l’accord administrateur de Windows et redémarre le son du PC deux secondes environ : un appel en cours peut couper.';
 
 export const MIC_TEST_HINT =
-  'Un court carillon part dans tes micros cochés : écoute-le depuis Discord ou l’enregistreur vocal de Windows.';
+  'Un court carillon part dans chaque micro équipé qu’une application utilise : écoute-le depuis Discord ou l’enregistreur vocal de Windows.';
 
 const UNAVAILABLE = {
   missing_helper: 'Le composant micro n’est pas fourni avec cette version de LiveChat.',
@@ -28,19 +30,57 @@ export function sameEndpoint(a, b) {
   return typeof a === 'string' && typeof b === 'string' && a.toLowerCase() === b.toLowerCase();
 }
 
+// Why a microphone does not record: null when it does.
+function offline(device) {
+  if (device.disabled) {
+    return 'désactivé dans Windows';
+  }
+  return device.unplugged ? 'débranché' : null;
+}
+
 function deviceList(view) {
   const devices = Array.isArray(view.devices) ? view.devices : [];
   return devices
     .filter((device) => device && typeof device.id === 'string' && device.id)
-    .map((device) => ({
-      id: device.id,
-      label: `${device.name || device.id}${device.default ? ' (par défaut)' : ''}`,
-      name: device.name || device.id,
-      default: Boolean(device.default),
-      equipped: Boolean(device.equipped),
-      lost: Boolean(device.lost),
-      unplugged: Boolean(device.unplugged),
-    }));
+    .map((device) => {
+      const listed = {
+        id: device.id,
+        label: `${device.name || device.id}${device.default ? ' (par défaut)' : ''}`,
+        name: device.name || device.id,
+        default: Boolean(device.default),
+        equipped: Boolean(device.equipped),
+        lost: Boolean(device.lost),
+        unplugged: Boolean(device.unplugged),
+        disabled: Boolean(device.disabled),
+      };
+      return { ...listed, state: offline(listed) };
+    });
+}
+
+// Why none of the equipped microphones records, for the status and the
+// banner.
+function silentWhy(equipped) {
+  if (equipped.every((device) => device.disabled)) {
+    return 'désactivés dans Windows';
+  }
+  if (equipped.every((device) => !device.disabled)) {
+    return 'débranchés';
+  }
+  return 'débranchés ou désactivés dans Windows';
+}
+
+// The equipped microphones, none of which records.
+function silentText(equipped) {
+  if (equipped.length === 1) {
+    return `Équipé : ${names(equipped)}, ${equipped[0].state}.`;
+  }
+  return `Les micros équipés sont ${silentWhy(equipped)}.`;
+}
+
+// How many microphones can carry the component at once; no limit when the
+// view does not say.
+function limitOf(view) {
+  return Number.isInteger(view.maxMicrophones) && view.maxMicrophones > 0 ? view.maxMicrophones : Infinity;
 }
 
 // The microphones the component is meant to be on: the ones that carry it
@@ -72,14 +112,29 @@ export function micSetupModel(view, picks = null) {
   const ticked = Array.isArray(picks)
     ? listed.filter((device) => picks.some((id) => sameEndpoint(id, device.id))).map((device) => device.id)
     : current;
-  const devices = listed.map((device) => ({ ...device, checked: ticked.includes(device.id) }));
-  const base = { loading: false, available: Boolean(view.available), devices, apply: null, canTest: false };
+  // As many ticks as the helper accepts: the other boxes wait.
+  const limit = limitOf(view);
+  const full = ticked.length >= limit;
+  const devices = listed.map((device) => {
+    const checked = ticked.includes(device.id);
+    return { ...device, checked, blocked: full && !checked };
+  });
+  const base = {
+    loading: false,
+    available: Boolean(view.available),
+    devices,
+    apply: null,
+    canTest: false,
+    limit: full ? `${limit} micros au plus.` : null,
+  };
   if (!view.available) {
     const status = UNAVAILABLE[view.unavailableReason] || 'L’état du micro est illisible pour le moment.';
     const actions = UNAVAILABLE[view.unavailableReason] ? [] : [{ action: 'refresh', label: 'Réessayer', primary: true }];
     return { ...base, status, actions };
   }
-  const changed = !sameSet(ticked, current);
+  // A leftover (no record) has something to apply even with the ticks on
+  // the microphones that carry the component: the record.
+  const changed = (!sameSet(ticked, current) || (Boolean(view.orphan) && ticked.length > 0)) && ticked.length <= limit;
   const apply =
     devices.length > 0
       ? {
@@ -112,8 +167,8 @@ export function micSetupModel(view, picks = null) {
     if (lost.length === 0) {
       parts.push('Aucun micro équipé.');
     }
-  } else if (equipped.every((device) => device.unplugged)) {
-    parts.push(equipped.length > 1 ? 'Les micros équipés sont débranchés.' : `Équipé : ${names(equipped)}, débranché.`);
+  } else if (equipped.every((device) => device.state)) {
+    parts.push(silentText(equipped));
   } else {
     parts.push(`Équipé : ${names(equipped)}.`);
   }
@@ -134,8 +189,8 @@ export function micSetupModel(view, picks = null) {
     actions.push({ action: 'disable', label: 'Désactiver' });
   }
   actions.push({ action: 'uninstall', label: 'Tout retirer', danger: true });
-  const plugged = equipped.some((device) => !device.unplugged);
-  return { ...base, apply, status: parts.join(' '), actions, canTest: plugged && !view.disabled && !view.needsRepair };
+  const recording = equipped.some((device) => !device.state);
+  return { ...base, apply, status: parts.join(' '), actions, canTest: recording && !view.disabled && !view.needsRepair };
 }
 
 // The banner of the Soundboard tab when the sounds do not reach any
@@ -155,8 +210,8 @@ export function micBanner(view) {
     text = 'Le composant micro doit être réparé : tes sons ne partent peut-être pas dans ton micro.';
   } else if (view.disabled) {
     text = 'Composant micro désactivé : tes sons ne partent pas dans ton micro.';
-  } else if (equipped.every((device) => device.unplugged)) {
-    text = 'Les micros équipés sont débranchés : tes sons ne partent pas dans ton micro.';
+  } else if (equipped.every((device) => device.state)) {
+    text = `Les micros équipés sont ${silentWhy(equipped)} : tes sons ne partent pas dans ton micro.`;
   }
   return text ? { text, action: 'Régler' } : null;
 }

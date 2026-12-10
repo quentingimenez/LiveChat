@@ -135,7 +135,7 @@ function tick(model, id, checked) {
 function deviceList(model) {
   return h(
     'div',
-    { class: 'settings-mic-list', role: 'group', 'aria-label': 'Micros' },
+    { class: 'settings-mic-list', role: 'group', 'aria-label': 'Micros équipés' },
     model.devices.map((device) =>
       h(
         'label',
@@ -143,12 +143,12 @@ function deviceList(model) {
         h('input', {
           type: 'checkbox',
           checked: device.checked,
-          disabled: Boolean(micRunning),
+          disabled: Boolean(micRunning) || device.blocked,
           'data-mic-device': device.id,
           onChange: (event) => tick(model, device.id, event.target.checked),
         }),
         h('span', null, device.label),
-        device.unplugged ? h('span', { class: 'settings-mic-tag' }, 'débranché') : null,
+        device.state ? h('span', { class: 'settings-mic-tag' }, device.state) : null,
         device.lost ? h('span', { class: 'settings-mic-tag' }, 'à réparer') : null,
       ),
     ),
@@ -158,7 +158,8 @@ function deviceList(model) {
 // Whether the LiveChat microphone can carry the soundboard, for the
 // « Soundboard » section: `null` while its state is read (or unreadable),
 // else `{ installed, disabled, endpoint }` (on a microphone at least; off or
-// in need of a repair; the plugged-in microphone the meter opens, or `null`).
+// in need of a repair; the plugged-in, enabled microphone the meter opens, or
+// `null`).
 export function micApoState() {
   const view = micView();
   if (!view || typeof view !== 'object' || view.unavailableReason === 'status_failed') {
@@ -166,7 +167,7 @@ export function micApoState() {
   }
   const devices = Array.isArray(view.devices) ? view.devices : [];
   const equipped = devices.filter((device) => device && device.equipped);
-  const heard = equipped.find((device) => !device.unplugged);
+  const heard = equipped.find((device) => !device.unplugged && !device.disabled);
   return {
     installed: Boolean(view.available && view.installed && equipped.length > 0),
     disabled: Boolean(view.disabled || view.needsRepair),
@@ -190,7 +191,9 @@ export function renderMicSetup() {
   // warning goes under the first row that offers one.
   const changes = model.actions.some((item) => item.action !== 'refresh');
   if (model.apply) {
-    rows.push(controlRow('Micros', [deviceList(model), applyButton(model.apply), hint(MIC_RESTART_WARNING)]));
+    rows.push(
+      controlRow('Équipés', [deviceList(model), model.limit ? hint(model.limit) : null, applyButton(model.apply), hint(MIC_RESTART_WARNING)]),
+    );
   }
   if (model.actions.length > 0) {
     rows.push(controlRow('Composant', [...model.actions.map(actionButton), changes && !model.apply ? hint(MIC_RESTART_WARNING) : null]));

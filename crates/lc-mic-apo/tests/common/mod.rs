@@ -393,13 +393,10 @@ impl Drop for ProducerSection {
     }
 }
 
-/// Milliseconds on the clock the APO uses (the unbiased interrupt time).
+/// Milliseconds on the overlay's clock, the one the producer beats with:
+/// the APO must judge those beats with the same.
 pub fn now_ms() -> u64 {
-    let mut time = 0u64;
-    let _read = unsafe {
-        windows::Win32::System::WindowsProgramming::QueryUnbiasedInterruptTime(&mut time)
-    };
-    time / 10_000
+    lc_win_audio::now_ms()
 }
 
 /// What [`feed`] did.

@@ -220,3 +220,23 @@ impl Drop for LocalSection {
         unsafe { release(self.handle, self.base) }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::now_ms;
+
+    #[test]
+    fn the_clock_counts_milliseconds() {
+        let (start, began) = (now_ms(), Instant::now());
+        std::thread::sleep(Duration::from_millis(300));
+        let ms = now_ms() - start;
+        let elapsed = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
+        // The interrupt time moves at each timer tick (about 16 ms).
+        assert!(
+            ms.abs_diff(elapsed) <= 25,
+            "{ms} ms on the clock for {elapsed} ms"
+        );
+    }
+}

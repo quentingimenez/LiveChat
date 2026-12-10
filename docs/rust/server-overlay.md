@@ -458,10 +458,11 @@ retire sa carte (`board.changed {change:"deleted"}`) ; une carte qui existait
 avant (son média remplacé par un flux progressif, `created:false`) reste au
 board et reçoit `board.changed {change:"updated"}` avec `processing:false`,
 `failed:true`. Son média ne sera jamais prêt : la carte de l'overlay affiche
-« Import échoué » (sans spinner, ses actions restent), l'éditeur cesse
-d'attendre et dit que l'import n'a pas abouti, le sélecteur « Ajouter un média
-du board » du montage ne la propose pas. Toujours présent, `false` pour un
-asset `READY` ou `PROCESSING`.
+« Import échoué » (sans spinner, ses actions restent ; l'infobulle dit quoi
+faire : « Supprime-le ou importe-le à nouveau. »), l'éditeur cesse d'attendre
+et dit que l'import n'a pas abouti, le sélecteur « Ajouter un média du board »
+du montage ne la propose pas. Toujours présent, `false` pour un asset
+`READY` ou `PROCESSING`.
 
 `createdByAuthorId` est l'identité **stable** de l'auteur et `createdByName` son
 nom **courant** : un membre et son compte Discord lié produisent une seule

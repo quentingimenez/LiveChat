@@ -215,7 +215,8 @@ function syncFavorite(card, favorite) {
 }
 
 const PROCESSING_HINT = 'Média en cours de préparation : la lecture est déjà possible.';
-const FAILED_HINT = 'L’import de ce média n’a pas abouti.';
+// The mark already says the import failed: the tip says what to do.
+const FAILED_HINT = 'Supprime-le ou importe-le à nouveau.';
 
 // What the thumbnail says about the import of the card's media.
 const IMPORT_MARKS = {

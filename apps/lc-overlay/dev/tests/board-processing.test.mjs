@@ -512,11 +512,13 @@ test('une carte dont l’import a échoué le dit, sans spinner, puis redevient 
   assert.equal(mark.querySelector('.card-processing-spinner'), null, 'plus de spinner : rien n’est en cours');
   assert.equal(mark.querySelector('.card-processing-label').textContent, 'Import échoué');
   assert.equal(thumb.getAttribute('aria-label'), 'Détails de Extrait progressif (import échoué)');
-  assert.equal(thumb.getAttribute('data-tip'), 'L’import de ce média n’a pas abouti.');
+  // The tip says what to do, not again what the mark already says.
+  assert.equal(thumb.getAttribute('data-tip'), 'Supprime-le ou importe-le à nouveau.');
+  assert.doesNotMatch(thumb.getAttribute('data-tip'), /échou|abouti|import de ce média/i);
   assert.equal(
     thumb.getAttribute('aria-description'),
-    'L’import de ce média n’a pas abouti.',
-    'les lecteurs d’écran n’entendent plus la préparation',
+    'Supprime-le ou importe-le à nouveau.',
+    'les lecteurs d’écran entendent quoi faire, plus la préparation',
   );
   assert.ok(card.querySelector('.play'), 'la carte garde ses actions');
 

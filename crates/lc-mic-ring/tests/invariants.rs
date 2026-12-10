@@ -1324,6 +1324,7 @@ fn layout_v2_is_pinned() {
             ("rate", 8),
             ("channels", 12),
             ("peak_in_bits", 16),
+            ("pad", 20),
             ("read_pos", 24),
             ("heartbeat_ms", 32),
             ("process_calls", 40),
@@ -1355,7 +1356,7 @@ fn layout_v2_is_pinned() {
     assert_eq!(lc_mic_ring::header_layout(), want);
     assert_eq!(lc_mic_ring::header_size(), 48 + 96 * 8);
     // Changes with any field, width or size above (computed at build).
-    assert_eq!(LAYOUT_HASH, 0xf198_01b2);
+    assert_eq!(LAYOUT_HASH, 0x0ff0_9b5e);
     assert_eq!(SECTION_NAME, r"Global\LiveChat.MicRing.v2");
 }
 

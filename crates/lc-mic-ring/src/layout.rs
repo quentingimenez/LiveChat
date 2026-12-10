@@ -94,16 +94,30 @@ pub(crate) const PLAYING_CLAIM: u32 = 2;
 pub(crate) const LEASE_CLAIMING: u64 = 1 << 31;
 /// The count bits of a lease.
 pub(crate) const LEASE_COUNT: u32 = (1 << 31) - 1;
+/// Where the claimer's process starts in a lease.
+pub(crate) const LEASE_PID_SHIFT: u32 = 32;
 
 /// The process that made `lease`.
 pub(crate) fn claimer(lease: u64) -> u32 {
-    (lease >> 32) as u32
+    (lease >> LEASE_PID_SHIFT) as u32
 }
 
+/// The `tap_owner` word of slot 0's reader (slot `i`'s is this plus `i`);
+/// 0 is no owner.
+pub(crate) const TAP_OWNER_FIRST: u32 = 1;
+
+/// The `gain_bits` word of unity gain: the gain, like every sample of the
+/// rings and the tap, is an `f32` stored as its bits.
+pub(crate) const UNITY_GAIN_BITS: u32 = 1.0f32.to_bits();
+
+/// Units of the system's unbiased interrupt time (100 ns) in a millisecond
+/// of the ring's clock.
+pub const CLOCK_UNITS_PER_MS: u64 = 10_000;
+
 /// The ring's clock, in milliseconds: the system's unbiased interrupt time
-/// (sleep and hibernation left out), the same in the APO and the overlay.
-/// A function reads it anew at each call; a `u64` is a clock stopped at
-/// that time.
+/// (sleep and hibernation left out) over `CLOCK_UNITS_PER_MS`, the same in
+/// the APO and the overlay. A function reads it anew at each call; a `u64`
+/// is a clock stopped at that time.
 pub trait Clock {
     fn now_ms(&self) -> u64;
 }
@@ -179,11 +193,12 @@ const _: () = assert!(std::mem::size_of::<Header>() <= HEADER_BYTES);
 
 /// Fingerprint of this layout, stored after the version: a hash, computed
 /// at build time, of the name, offset and width of every field of the
-/// header and of a slot, and of the sizes that place the slots, the rings
-/// and the tap. A section of this version with another fingerprint was laid
-/// out by another build (one between two releases, or a change made without
-/// a bump) and is refused like a section of another version.
-pub const LAYOUT_HASH: u32 = fingerprint(&HEADER_FIELDS, &SLOT_FIELDS, &SECTION_SIZES);
+/// header and of a slot, of the sizes that place the slots, the rings and
+/// the tap, and of the constants of the protocol (`PROTOCOL`). A section of
+/// this version with another fingerprint was laid out by another build (one
+/// between two releases, or a change made without a bump) and is refused
+/// like a section of another version.
+pub const LAYOUT_HASH: u32 = fingerprint(&HEADER_FIELDS, &SLOT_FIELDS, &SECTION_SIZES, &PROTOCOL);
 
 // A version 2 build with 88-byte slots kept the voice flag (0 or 1) there.
 const _: () = assert!(LAYOUT_HASH > 1);
@@ -222,11 +237,12 @@ const HEADER_FIELDS: [Described; 10] = [
 ];
 
 /// A slot's fields, in layout order (offsets from the slot's start).
-const SLOT_FIELDS: [Described; 14] = [
+const SLOT_FIELDS: [Described; 15] = [
     described!(ReaderSlot.lease),
     described!(ReaderSlot.rate),
     described!(ReaderSlot.channels),
     described!(ReaderSlot.peak_in_bits),
+    described!(ReaderSlot.pad),
     described!(ReaderSlot.read_pos),
     described!(ReaderSlot.heartbeat_ms),
     described!(ReaderSlot.process_calls),
@@ -253,40 +269,109 @@ const SECTION_SIZES: [usize; 10] = [
     SECTION_BYTES,
 ];
 
+// Every byte of the header up to the slots, and of a slot, belongs to one
+// listed field: no field, even a new one, escapes the fingerprint.
+#[cfg(not(loom))]
+const _: () = assert!(tiles(&HEADER_FIELDS, std::mem::offset_of!(Header, readers)));
+#[cfg(not(loom))]
+const _: () = assert!(tiles(&SLOT_FIELDS, std::mem::size_of::<ReaderSlot>()));
+
+/// True when `fields`, in order, cover `0..end` one after the other, with
+/// no gap and no overlap.
+#[cfg(not(loom))]
+const fn tiles(fields: &[Described], end: usize) -> bool {
+    let mut next = 0usize;
+    let mut fields = fields;
+    while let [(_, offset, width), rest @ ..] = fields {
+        if *offset != next {
+            return false;
+        }
+        next = match next.checked_add(*width) {
+            Some(next) => next,
+            None => return false,
+        };
+        fields = rest;
+    }
+    next == end
+}
+
+/// Name and value of a constant of the protocol.
+type Constant = (&'static str, u64);
+
+/// What both sides must read the same way in fields whose width does not
+/// change: the bits of a lease, of `playing` and of `tap_owner`, the `f32`
+/// encoding of the gain and of the samples and their bounds, the clock's
+/// unit, the timeouts that judge a heartbeat, and the rates a slot may
+/// hold. A change of such an encoding goes through one of these constants,
+/// or adds one here.
+const PROTOCOL: [Constant; 15] = [
+    ("lease_pid_shift", LEASE_PID_SHIFT as u64),
+    ("lease_claiming", LEASE_CLAIMING),
+    ("lease_count", LEASE_COUNT as u64),
+    ("state_playing", STATE_PLAYING as u64),
+    ("playing_claim", PLAYING_CLAIM as u64),
+    ("tap_owner_first", TAP_OWNER_FIRST as u64),
+    ("unity_gain_bits", UNITY_GAIN_BITS as u64),
+    ("max_gain_bits", MAX_GAIN.to_bits() as u64),
+    ("max_sample_bits", MAX_SAMPLE.to_bits() as u64),
+    ("clock_units_per_ms", CLOCK_UNITS_PER_MS),
+    ("producer_timeout_ms", PRODUCER_TIMEOUT_MS),
+    ("reader_timeout_ms", READER_TIMEOUT_MS),
+    ("beat_ahead_ms", BEAT_AHEAD_MS),
+    ("min_rate", MIN_RATE as u64),
+    ("max_rate", MAX_RATE as u64),
+];
+
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
-/// FNV-1a over the fields and the sizes, folded to 32 bits. Each list and
-/// each name starts with its length, so two layouts never give the same
-/// bytes.
-const fn fingerprint(header: &[Described], slot: &[Described], sizes: &[usize]) -> u32 {
+/// FNV-1a over the fields, the sizes and the protocol, folded to 32 bits.
+/// Each list and each name starts with its length, so two layouts never
+/// give the same bytes.
+const fn fingerprint(
+    header: &[Described],
+    slot: &[Described],
+    sizes: &[usize],
+    protocol: &[Constant],
+) -> u32 {
     let mut hash = mix_fields(FNV_OFFSET, header);
     hash = mix_fields(hash, slot);
-    hash = mix_word(hash, sizes.len());
+    hash = mix_word(hash, sizes.len() as u64);
     let mut sizes = sizes;
     while let [size, rest @ ..] = sizes {
-        hash = mix_word(hash, *size);
+        hash = mix_word(hash, *size as u64);
         sizes = rest;
+    }
+    hash = mix_word(hash, protocol.len() as u64);
+    let mut protocol = protocol;
+    while let [(name, value), rest @ ..] = protocol {
+        hash = mix_name(hash, name);
+        hash = mix_word(hash, *value);
+        protocol = rest;
     }
     (hash ^ (hash >> 32)) as u32
 }
 
 const fn mix_fields(hash: u64, fields: &[Described]) -> u64 {
-    let mut hash = mix_word(hash, fields.len());
+    let mut hash = mix_word(hash, fields.len() as u64);
     let mut fields = fields;
     while let [(name, offset, width), rest @ ..] = fields {
-        hash = mix_word(hash, name.len());
-        hash = mix_bytes(hash, name.as_bytes());
-        hash = mix_word(hash, *offset);
-        hash = mix_word(hash, *width);
+        hash = mix_name(hash, name);
+        hash = mix_word(hash, *offset as u64);
+        hash = mix_word(hash, *width as u64);
         fields = rest;
     }
     hash
 }
 
+/// `name`'s length, then its bytes.
+const fn mix_name(hash: u64, name: &str) -> u64 {
+    mix_bytes(mix_word(hash, name.len() as u64), name.as_bytes())
+}
+
 /// `word`'s eight bytes, little endian.
-const fn mix_word(hash: u64, word: usize) -> u64 {
-    mix_bytes(hash, &(word as u64).to_le_bytes())
+const fn mix_word(hash: u64, word: u64) -> u64 {
+    mix_bytes(hash, &word.to_le_bytes())
 }
 
 const fn mix_bytes(hash: u64, bytes: &[u8]) -> u64 {
@@ -321,12 +406,13 @@ impl ReaderSlot {
     }
 
     /// Every field in layout order, for `View::fields`.
-    fn fields(&self) -> [Field<'_>; 14] {
+    fn fields(&self) -> [Field<'_>; 15] {
         [
             Field::U64(&self.lease),
             Field::U32(&self.rate),
             Field::U32(&self.channels),
             Field::U32(&self.peak_in_bits),
+            Field::U32(&self.pad),
             Field::U64(&self.read_pos),
             Field::U64(&self.heartbeat_ms),
             Field::U64(&self.process_calls),
@@ -506,7 +592,7 @@ impl<'a> View<'a> {
         for field in self.fields() {
             field.store(0);
         }
-        h.gain_bits.store(1.0f32.to_bits(), Ordering::Relaxed);
+        h.gain_bits.store(UNITY_GAIN_BITS, Ordering::Relaxed);
         h.version.store(LAYOUT_VERSION, Ordering::Relaxed);
         h.layout_hash.store(LAYOUT_HASH, Ordering::Relaxed);
         h.magic.store(MAGIC, Ordering::Release);
@@ -616,16 +702,24 @@ impl Default for OwnedRing {
 
 #[cfg(test)]
 mod tests {
-    use super::{fingerprint, Described, HEADER_FIELDS, LAYOUT_HASH, SECTION_SIZES, SLOT_FIELDS};
+    use super::{
+        fingerprint, tiles, Constant, Described, Header, ReaderSlot, HEADER_FIELDS, LAYOUT_HASH,
+        PROTOCOL, SECTION_SIZES, SLOT_FIELDS,
+    };
 
     /// A change of one field, and what it is called.
     type Edit = (&'static str, fn(&mut Described));
 
-    /// Asserts that `header`, `slot` and `sizes` give another fingerprint
-    /// than this layout's.
-    fn moved(header: &[Described], slot: &[Described], sizes: &[usize], what: &str) {
+    /// Asserts that these lists give another fingerprint than this layout's.
+    fn moved(
+        header: &[Described],
+        slot: &[Described],
+        sizes: &[usize],
+        protocol: &[Constant],
+        what: &str,
+    ) {
         assert_ne!(
-            fingerprint(header, slot, sizes),
+            fingerprint(header, slot, sizes, protocol),
             LAYOUT_HASH,
             "{what} keeps the fingerprint"
         );
@@ -634,7 +728,7 @@ mod tests {
     #[test]
     fn the_fingerprint_moves_with_every_name_offset_width_and_size() {
         assert_eq!(
-            fingerprint(&HEADER_FIELDS, &SLOT_FIELDS, &SECTION_SIZES),
+            fingerprint(&HEADER_FIELDS, &SLOT_FIELDS, &SECTION_SIZES, &PROTOCOL),
             LAYOUT_HASH
         );
         for (fields, slot) in [(&HEADER_FIELDS[..], false), (&SLOT_FIELDS[..], true)] {
@@ -650,9 +744,9 @@ mod tests {
                     edit(&mut changed[i]);
                     let what = format!("{what} {name}");
                     if slot {
-                        moved(&HEADER_FIELDS, &changed, &SECTION_SIZES, &what);
+                        moved(&HEADER_FIELDS, &changed, &SECTION_SIZES, &PROTOCOL, &what);
                     } else {
-                        moved(&changed, &SLOT_FIELDS, &SECTION_SIZES, &what);
+                        moved(&changed, &SLOT_FIELDS, &SECTION_SIZES, &PROTOCOL, &what);
                     }
                 }
             }
@@ -660,7 +754,8 @@ mod tests {
         for i in 0..SECTION_SIZES.len() {
             let mut sizes = SECTION_SIZES;
             sizes[i] += 8;
-            moved(&HEADER_FIELDS, &SLOT_FIELDS, &sizes, &format!("size {i}"));
+            let what = format!("size {i}");
+            moved(&HEADER_FIELDS, &SLOT_FIELDS, &sizes, &PROTOCOL, &what);
         }
         // The same values, cut otherwise: the last header field moved to
         // the slots, a size dropped.
@@ -670,13 +765,78 @@ mod tests {
             &HEADER_FIELDS[..9],
             &slot,
             &SECTION_SIZES,
+            &PROTOCOL,
             "moving a field to the slots",
         );
         moved(
             &HEADER_FIELDS,
             &SLOT_FIELDS,
             &SECTION_SIZES[..9],
+            &PROTOCOL,
             "dropping a size",
         );
+    }
+
+    /// The encodings in fields of unchanged widths: the lease's bits, the
+    /// gain's format, the clock's unit…
+    #[test]
+    fn the_fingerprint_moves_with_every_constant_of_the_protocol() {
+        for i in 0..PROTOCOL.len() {
+            let name = PROTOCOL[i].0;
+            let mut protocol = PROTOCOL;
+            protocol[i].0 = "renamed";
+            let what = format!("renaming {name}");
+            moved(
+                &HEADER_FIELDS,
+                &SLOT_FIELDS,
+                &SECTION_SIZES,
+                &protocol,
+                &what,
+            );
+            let mut protocol = PROTOCOL;
+            protocol[i].1 ^= 1;
+            let what = format!("changing {name}");
+            moved(
+                &HEADER_FIELDS,
+                &SLOT_FIELDS,
+                &SECTION_SIZES,
+                &protocol,
+                &what,
+            );
+        }
+        moved(
+            &HEADER_FIELDS,
+            &SLOT_FIELDS,
+            &SECTION_SIZES,
+            &PROTOCOL[..PROTOCOL.len() - 1],
+            "dropping a constant",
+        );
+    }
+
+    /// What the build asserts: every byte of the header up to the slots,
+    /// and of a slot, is in a listed field. A field left out of a list, or
+    /// listed with another width, leaves a gap or an overlap.
+    #[test]
+    fn only_lists_that_cover_every_byte_tile() {
+        let readers = std::mem::offset_of!(Header, readers);
+        let slot = std::mem::size_of::<ReaderSlot>();
+        assert!(tiles(&HEADER_FIELDS, readers));
+        assert!(tiles(&SLOT_FIELDS, slot));
+        assert!(tiles(&[], 0));
+        assert!(!tiles(&[], 1));
+        let pad = 4;
+        assert_eq!(SLOT_FIELDS[pad].0, "pad");
+        let mut without = SLOT_FIELDS.to_vec();
+        without.remove(pad);
+        assert!(!tiles(&without, slot), "a gap where the pad was");
+        assert!(!tiles(&SLOT_FIELDS[..14], slot), "the last field left out");
+        let mut wider = SLOT_FIELDS;
+        wider[pad].2 = 8;
+        assert!(!tiles(&wider, slot), "the pad over the next field");
+        let mut narrower = HEADER_FIELDS;
+        narrower[9].2 = 4;
+        assert!(!tiles(&narrower, readers), "the header short of the slots");
+        let huge = [("huge", 0, usize::MAX), ("next", usize::MAX, 2)];
+        assert!(!tiles(&huge, 1), "an end past usize::MAX");
     }
 }

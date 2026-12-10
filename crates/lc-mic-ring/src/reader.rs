@@ -4,9 +4,9 @@
 //! lock. Every value read from the section is hostile (see `layout`).
 
 use crate::layout::{
-    beaten, claimer, fresh, Clock, ReaderSlot, View, LEASE_CLAIMING, LEASE_COUNT, MAX_CHANNELS,
-    MAX_GAIN, MAX_RATE, MAX_SAMPLE, MIN_RATE, PLAYING_CLAIM, PRODUCER_TIMEOUT_MS, RAMP_MS,
-    READER_TIMEOUT_MS, STATE_PLAYING,
+    beaten, claimer, fresh, Clock, ReaderSlot, View, LEASE_CLAIMING, LEASE_COUNT, LEASE_PID_SHIFT,
+    MAX_CHANNELS, MAX_GAIN, MAX_RATE, MAX_SAMPLE, MIN_RATE, PLAYING_CLAIM, PRODUCER_TIMEOUT_MS,
+    RAMP_MS, READER_TIMEOUT_MS, STATE_PLAYING, TAP_OWNER_FIRST,
 };
 use crate::sync::Ordering;
 
@@ -111,7 +111,7 @@ impl Reader {
         }
         let h = view.header;
         let count = h.next_lease.fetch_add(1, Ordering::Relaxed).wrapping_add(1) & LEASE_COUNT;
-        let lease = (u64::from(pid) << 32) | u64::from(count.max(1));
+        let lease = (u64::from(pid) << LEASE_PID_SHIFT) | u64::from(count.max(1));
         for (index, slot) in h.readers.iter().enumerate() {
             let current = slot.lease.load(Ordering::Acquire);
             // A claim in progress is never handed on, however long its
@@ -239,7 +239,7 @@ impl Reader {
 
     /// Value of `tap_owner` for this reader (slot index + 1).
     fn tap_id(&self) -> u32 {
-        u32::try_from(self.slot).map_or(0, |s| s.saturating_add(1))
+        u32::try_from(self.slot).map_or(0, |s| s.saturating_add(TAP_OWNER_FIRST))
     }
 
     /// Takes a slot again after losing it, keeping the ramp state.
@@ -312,9 +312,9 @@ fn write_tap(view: &View<'_>, reader: &Reader, clock: &impl Clock, buf: &[f32], 
     let me = reader.tap_id();
     let owner = h.tap_owner.load(Ordering::Acquire);
     if owner != me {
-        let holder = usize::try_from(owner)
-            .ok()
-            .and_then(|o| o.checked_sub(1))
+        let holder = owner
+            .checked_sub(TAP_OWNER_FIRST)
+            .and_then(|i| usize::try_from(i).ok())
             .and_then(|i| view.slot(i));
         let takeable = holder.is_none_or(|slot| !slot.is_live(clock));
         if !takeable

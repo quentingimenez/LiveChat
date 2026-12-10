@@ -1,6 +1,8 @@
 //! Read-only snapshot of the section, for the overlay's diagnostics.
 
-use crate::layout::{View, LEASE_CLAIMING, MAX_READERS, READER_TIMEOUT_MS, STATE_PLAYING};
+use crate::layout::{
+    View, LEASE_CLAIMING, MAX_READERS, READER_TIMEOUT_MS, STATE_PLAYING, TAP_OWNER_FIRST,
+};
 use crate::reader::sanitize_gain;
 use crate::sync::Ordering;
 
@@ -72,9 +74,9 @@ pub fn snapshot(view: &View<'_>, now_ms: u64) -> Snapshot {
     Snapshot {
         voice_muted: h.voice_muted.load(Ordering::Relaxed) != 0,
         gain: sanitize_gain(f32::from_bits(h.gain_bits.load(Ordering::Relaxed))),
-        tap_owner: usize::try_from(owner)
-            .ok()
-            .and_then(|o| o.checked_sub(1))
+        tap_owner: owner
+            .checked_sub(TAP_OWNER_FIRST)
+            .and_then(|i| usize::try_from(i).ok())
             .filter(|&i| i < MAX_READERS),
         readers,
     }

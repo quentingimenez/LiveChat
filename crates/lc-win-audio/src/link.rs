@@ -29,7 +29,7 @@ pub fn now_ms() -> u64 {
     // SAFETY: writes the time, in 100 ns units, to `time`; cannot fail
     // since Windows 7.
     let _read = unsafe { QueryUnbiasedInterruptTime(&mut time) };
-    time / 10_000
+    time / lc_mic_ring::CLOCK_UNITS_PER_MS
 }
 
 /// Why the section could not be opened.

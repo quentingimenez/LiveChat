@@ -169,7 +169,7 @@ proptest! {
 
     #[test]
     fn a_hostile_section_never_breaks_either_side(
-        fields in prop::collection::vec(any::<u64>(), 128),
+        fields in prop::collection::vec(any::<u64>(), lc_mic_ring::header_layout().len()),
         cells in prop::collection::vec(any::<u32>(), 1..16),
         ring_len in 0usize..20,
         tap_len in 0usize..20,

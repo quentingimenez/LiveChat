@@ -197,18 +197,22 @@ function soundboardShows() {
 
 // Windows may change the microphones at any time (one unplugged, the
 // component taken off by a driver update): the banner's state is read again
-// each time the tab shows (the router calls this) and when the window comes
-// back to the front while it shows, one read at a time. A change while the
-// tab shows and the window keeps the focus waits for one of those.
+// each time the tab shows (the router calls this), when the window comes
+// back to the front, and when the shell says Windows changed the capture
+// devices (`overlay://mic-devices-changed`) while the tab shows, one read
+// at a time.
 export function soundboardShown() {
   loadMicView();
 }
 
-window.addEventListener('focus', () => {
+function rereadIfShown() {
   if (soundboardShows()) {
     loadMicView();
   }
-});
+}
+
+window.addEventListener('focus', rereadIfShown);
+listen('overlay://mic-devices-changed', rereadIfShown);
 
 // « Régler » of the microphone banner opens the settings on the microphone
 // section: the router gives the way there, so this module never imports the

@@ -43,6 +43,8 @@ use self::cache::{Cache, CacheView, Delivery, ItemState, Lookup, CLIP_BUDGET_BYT
 use self::engine::{Command, Engine, EngineConfig, Playback};
 use self::sync::{Snapshot, SyncGate};
 use crate::config::SoundboardSettings;
+#[cfg(windows)]
+use crate::events::EVENT_MIC_DEVICES_CHANGED;
 use crate::events::{EVENT_SOUNDBOARD_CACHE, EVENT_SOUNDBOARD_CHANGED, EVENT_SOUNDBOARD_PLAYBACK};
 use crate::state::AppState;
 use crate::windows::{self, BOARD_LABEL};
@@ -146,6 +148,11 @@ pub fn outputs() -> OutputsView {
 const SOUNDBOARD_PATH: &str = "/overlay/soundboard";
 /// Blocks of the recorder's tap (2 s of mix).
 const TAP_BLOCKS: usize = 200;
+/// The microphones are told changed once Windows has been quiet this long
+/// about them: plugging one in brings several notifications, a driver
+/// update rewrites its effects value by value.
+#[cfg(windows)]
+const MIC_CHANGES_QUIET: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// The soundboard's state, managed by Tauri from the start (the board may
 /// call a command before `setup` runs).
@@ -168,6 +175,9 @@ pub struct SoundboardState {
     voice: Mutex<Option<voice::VoiceThread>>,
     /// The level meter of the settings.
     meter: meter::Meter,
+    /// Tells the board when Windows changes the microphones.
+    #[cfg(windows)]
+    mic_watch: Mutex<Option<lc_win_audio::CaptureWatch>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -197,6 +207,8 @@ impl SoundboardState {
             voice_level: Arc::new(LevelCell::default()),
             voice: Mutex::new(None),
             meter: meter::Meter::new(),
+            #[cfg(windows)]
+            mic_watch: Mutex::new(None),
         }
     }
 
@@ -269,6 +281,22 @@ impl SoundboardState {
     /// A sound is audible in the microphone, its linger included.
     pub fn is_audible(&self) -> bool {
         lock(&self.engine).as_ref().is_some_and(Engine::is_audible)
+    }
+
+    /// Calls `tell` each time Windows changes the microphones, once they
+    /// have been quiet for [`MIC_CHANGES_QUIET`].
+    #[cfg(windows)]
+    fn watch_microphones(&self, tell: impl FnMut() + Send + 'static) -> Result<(), String> {
+        let watch = lc_win_audio::CaptureWatch::start(MIC_CHANGES_QUIET, tell)?;
+        *lock(&self.mic_watch) = Some(watch);
+        Ok(())
+    }
+
+    /// Ends the microphone watch, if any; says whether it ended cleanly.
+    #[cfg(windows)]
+    fn stop_watching_microphones(&self) -> Result<(), String> {
+        let watch = lock(&self.mic_watch).take();
+        watch.map_or(Ok(()), |mut watch| watch.stop())
     }
 
     /// The active guild's soundboard, as of the last sync.
@@ -693,14 +721,29 @@ pub fn init(app: &AppHandle<Wry>) {
         tracing::warn!(%error, "fil de décodage de la soundboard impossible");
     }
     *lock(&state.voice) = voice::start(app, state.voice_level());
+    // The board hears each time Windows changes the microphones, for the
+    // Soundboard tab's banner. Without the watch, the tab still reads their
+    // state when it shows and when the window comes back to the front.
+    #[cfg(windows)]
+    {
+        let board = app.clone();
+        let tell = move || emit_to_board(&board, EVENT_MIC_DEVICES_CHANGED, ());
+        if let Err(error) = state.watch_microphones(tell) {
+            tracing::warn!(%error, "changements des micros non suivis");
+        }
+    }
     request_sync(app);
 }
 
-/// Stops the meter (microphone closed), the voice thread (its last
-/// estimate saved), the engine (voice back, key released) and the decoding
-/// thread (`RunEvent::Exit`).
+/// Stops the microphone watch, the meter (microphone closed), the voice
+/// thread (its last estimate saved), the engine (voice back, key released)
+/// and the decoding thread (`RunEvent::Exit`).
 pub fn shutdown(app: &AppHandle<Wry>) {
     let state = app.state::<SoundboardState>();
+    #[cfg(windows)]
+    if let Err(error) = state.stop_watching_microphones() {
+        tracing::warn!(%error, "suivi des micros mal arrêté");
+    }
     state.meter.stop();
     let voice = lock(&state.voice).take();
     if let Some(voice) = voice {
@@ -994,6 +1037,13 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn the_board_listens_for_the_microphone_changes_the_shell_tells() {
+        let board = include_str!("../../web/app/views/soundboard.js");
+        let listened = format!("listen('{}'", crate::events::EVENT_MIC_DEVICES_CHANGED);
+        assert!(board.contains(&listened), "{listened} is missing");
     }
 
     #[test]
@@ -1730,6 +1780,21 @@ mod tests {
         assert_eq!(PlayError::NotCached.code(), "not_cached");
         assert_eq!(PlayError::UnknownItem.code(), "unknown_item");
         assert_eq!(PlayError::NoEngine.code(), "no_engine");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_microphone_watch_runs_until_it_is_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(&dir, &[]);
+        assert_eq!(state.stop_watching_microphones(), Ok(()), "nothing to stop");
+        state.watch_microphones(|| {}).unwrap();
+        assert!(lock(&state.mic_watch).is_some(), "the watch is not kept");
+        assert_eq!(state.stop_watching_microphones(), Ok(()));
+        assert!(
+            lock(&state.mic_watch).is_none(),
+            "the watch outlives its stop"
+        );
     }
 
     #[cfg(windows)]

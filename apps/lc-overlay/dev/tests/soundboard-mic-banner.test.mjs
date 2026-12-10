@@ -11,8 +11,10 @@
 // read-only session sees it too, and an answer that cannot be read is
 // asked for once, not at every repaint. The state is read again when the
 // window comes back to the front while the tab shows (Windows may have
-// changed the microphones meanwhile), one read at a time, and not while
-// another tab shows. The tab used to say nothing at all.
+// changed the microphones meanwhile), and when the shell says Windows changed
+// them (`overlay://mic-devices-changed`), one read at a time, and not while
+// another tab or page shows; a read asked before a run answered does not
+// undo that answer. The tab used to say nothing at all.
 //
 // soundboard.js runs for real over helpers/fake-editor-dom.mjs; only the
 // shell answers are stand-ins (helpers/soundboard-harness.mjs).
@@ -46,7 +48,7 @@ const equipped = (changes = {}) =>
 const harness = await createSoundboardHarness();
 after(() => harness.done());
 const { shell, view, viewRoot, open, settle, pad } = harness;
-const { setMicView } = await import('../../web/app/core/mic-state.js');
+const { micView, setMicView } = await import('../../web/app/core/mic-state.js');
 const { state } = await import('../../web/app/core/state.js');
 
 const banner = () => viewRoot.querySelector('.sb-mic');
@@ -123,6 +125,15 @@ test('an answer that cannot be read is read once, not again at every repaint', a
   assert.equal(banner(), null, 'nothing to say about an unreadable state');
 });
 
+test('an answer that is not a state stands for an unreadable one', async () => {
+  setMicView(null);
+  // (A string would stand for a refusal of the shell: the harness throws it.)
+  shell.answers.set('mic_setup_status', 42);
+  await open();
+  await harness.settleMany(5);
+  assert.deepEqual({ ...micView() }, { available: false, unavailableReason: 'status_failed', devices: [] });
+});
+
 test('nothing is said on another system or before the state is known', async () => {
   setMicView({ available: false, unavailableReason: 'windows_only', devices: [] });
   await open();
@@ -164,4 +175,51 @@ test('the window back in front reads the state again while the tab shows, one re
   await harness.settleMany(5);
   assert.equal(reads(), before + 1, 'read while the settings page shows');
   state.page = 'guild';
+});
+
+test('a change of the microphones Windows signals reads the state again while the tab shows, one read at a time', async () => {
+  const reads = () => shell.commands.filter((entry) => entry.name === 'mic_setup_status').length;
+  setMicView(equipped());
+  shell.answers.set('mic_setup_status', equipped());
+  await open();
+  assert.equal(banner(), null);
+  // A driver update takes the component off the microphone.
+  shell.answers.set('mic_setup_status', micState({ installed: true, needsRepair: true }));
+  const before = reads();
+  harness.emit('overlay://mic-devices-changed');
+  harness.emit('overlay://mic-devices-changed');
+  await harness.settleMany(5);
+  assert.equal(reads(), before + 1, 'one read for both');
+  assert.ok(banner(), 'the banner does not say it');
+
+  state.tab = 'board';
+  harness.emit('overlay://mic-devices-changed');
+  await harness.settleMany(5);
+  assert.equal(reads(), before + 1, 'read while another tab shows');
+  state.tab = 'soundboard';
+
+  state.page = 'settings';
+  harness.emit('overlay://mic-devices-changed');
+  await harness.settleMany(5);
+  assert.equal(reads(), before + 1, 'read while the settings page shows');
+  state.page = 'guild';
+});
+
+test('a read asked before a run answered does not undo that answer', async () => {
+  setMicView(equipped());
+  shell.answers.set('mic_setup_status', equipped());
+  await open();
+  // The read starts, then the shell answers a run (the settings section)
+  // with a newer state before the read comes back with the older one.
+  let answerRead;
+  shell.answers.set('mic_setup_status', () => new Promise((resolve) => (answerRead = resolve)));
+  harness.emit('overlay://mic-devices-changed');
+  await harness.settleMany(2);
+  assert.equal(typeof answerRead, 'function', 'the state is not read');
+  setMicView(micState({ installed: true, needsRepair: true }));
+  await harness.settleMany(2);
+  assert.ok(banner(), 'the run answer is not shown');
+  answerRead(equipped());
+  await harness.settleMany(5);
+  assert.ok(banner(), 'the older read undid the run answer');
 });

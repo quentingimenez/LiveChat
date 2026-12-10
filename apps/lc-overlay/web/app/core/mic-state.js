@@ -6,6 +6,9 @@ import { invoke } from './ipc.js';
 
 let view = null;
 let loading = false;
+// Counts the views sent with another answer: a read asked before one of
+// them comes back older than it.
+let sent = 0;
 const listeners = new Set();
 
 // What an answer that cannot be read stands for: once read, the view is
@@ -29,6 +32,7 @@ export function micViewLoading() {
 
 // A view the shell sent with another answer (`mic_setup_run`).
 export function setMicView(next) {
+  sent += 1;
   view = next;
   changed();
 }
@@ -38,20 +42,25 @@ export function onMicView(listener) {
   return () => listeners.delete(listener);
 }
 
-// Reads the view again; one read at a time.
+// Reads the view again; one read at a time. A view sent meanwhile (a run's
+// answer) is newer than this read, which is then dropped.
 export async function loadMicView() {
   if (loading) {
     return;
   }
   loading = true;
+  const asked = sent;
+  let next = UNREADABLE;
   try {
     const answer = await invoke('mic_setup_status');
-    view = answer && typeof answer === 'object' ? answer : UNREADABLE;
+    next = answer && typeof answer === 'object' ? answer : UNREADABLE;
   } catch (error) {
-    view = UNREADABLE;
     console.warn('État du micro illisible :', error);
   } finally {
     loading = false;
+  }
+  if (asked === sent) {
+    view = next;
   }
   changed();
 }

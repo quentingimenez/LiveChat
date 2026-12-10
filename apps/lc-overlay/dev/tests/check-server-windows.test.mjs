@@ -9,18 +9,20 @@
 // ffmpeg window, its sound after an empty edit; ffprobe starts the sound at
 // 0.903560 s and the picture at 0). The misplaced one is the same window with
 // that empty edit 60 ms shorter: its sound plays 60 ms early, as a sound moved
-// from its picture by a server-side mistake would. Synthetic boxes cover the
-// forms of the dates the server's ffmpeg may write.
+// from its picture by a server-side mistake would. Faulty readers stand in for
+// the player's to show that the check sees them, and synthetic streams cover
+// the forms of the dates the server's ffmpeg may write and the edges of each
+// bound.
 
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { checkWindow, chromiumEdit, fileEdit, main, played, topBoxes, trackSpans } from '../check-server-windows.mjs';
+import { checkWindow, chromiumEdit, fileEdit, played, topBoxes, trackSpans } from '../check-server-windows.mjs';
 import { childBoxes, findChild, readUint32, sourceBufferType } from '../../web/app/core/mp4-init.js';
 import { appendedStream } from '../../web/app/core/mp4-timeline.js';
 import { SOUND_LATE_WINDOW } from './helpers/fake-media-source.mjs';
@@ -115,6 +117,11 @@ test('each edge and the gap are held to their bounds, edges included', () => {
   assert.match(firstLine({ ...exact, gap: exact.gap.map((value) => value - 0.001) }), /: the sound starts 0\.9036 s after the picture, not within 0\.9026\.\.0\.9026 s$/);
   // Bounds left out are not checked.
   assert.deepEqual(checkWindow(SOUND_LATE_WINDOW, { gap: exact.gap }), []);
+  // A bound holds a nanosecond around itself, for the rounding of the dates.
+  assert.equal(spans.vide.start, 0);
+  for (const bound of [1e-9, -1e-9]) {
+    assert.deepEqual(checkWindow(SOUND_LATE_WINDOW, { vide: { start: [bound, bound] } }), [], `${bound}`);
+  }
 });
 
 test('readers that answer before the whole header, or not a picture and a sound, are reported', () => {
@@ -126,7 +133,15 @@ test('readers that answer before the whole header, or not a picture and a sound,
     `8 bytes: ${JSON.stringify(TYPE)} before the whole header`,
     `${MOOV_END - 1} bytes: ${JSON.stringify(TYPE)} before the whole header`,
   ]);
-  for (const answer of [{ plain: true }, 'video/mp4; codecs="avc1.64000a"']) {
+  const answers = [
+    { plain: true },
+    // Not a string, even if it reads as one.
+    { toString: () => TYPE },
+    'video/mp4; codecs="avc1.64000a"',
+    `x${TYPE}`,
+    `${TYPE}x`,
+  ];
+  for (const answer of answers) {
     const wrong = { sourceBufferType: (type, head) => (sourceBufferType(type, head) === null ? null : answer), appendedStream };
     const lines = checkWindow(SOUND_LATE_WINDOW, null, wrong).filter((line) => line.includes('not a picture and a sound'));
     // Reported once, at the first length it reads: the whole window.
@@ -174,8 +189,36 @@ test('the stream is appended as the player appends it, however it is read', () =
   const stream = appendedStream(head);
   const whole = concat([stream.first, stream.next(SOUND_LATE_WINDOW.subarray(MOOV_END + 7))]);
   for (const firstRead of [MOOV_END - 1, MOOV_END + 7, SOUND_LATE_WINDOW.length]) {
-    assert.deepEqual(played(SOUND_LATE_WINDOW, firstRead), whole, `first read of ${firstRead} bytes`);
+    // What the player is given: the header as it grows, then each chunk.
+    const asked = [];
+    const chunks = [];
+    const recording = {
+      sourceBufferType: (type, head) => {
+        asked.push([type, head.length]);
+        return sourceBufferType(type, head);
+      },
+      appendedStream: (head) => {
+        const inner = appendedStream(head);
+        return {
+          first: inner.first,
+          next: (chunk) => {
+            chunks.push(chunk.length);
+            return inner.next(chunk);
+          },
+        };
+      },
+    };
+    assert.deepEqual(played(SOUND_LATE_WINDOW, firstRead, recording), whole, `first read of ${firstRead} bytes`);
+    const heads = firstRead < MOOV_END ? [firstRead, firstRead + 1009] : [firstRead];
+    assert.deepEqual(asked, heads.map((length) => ['video/mp4', length]));
+    const rest = SOUND_LATE_WINDOW.length - heads.at(-1);
+    assert.deepEqual(chunks, Array.from({ length: Math.ceil(rest / 1009) }, (_, index) => Math.min(1009, rest - index * 1009)));
   }
+  // The checks before and after the header ask for the type of an MP4.
+  const types = new Set();
+  const asking = { sourceBufferType: (type, head) => (types.add(type), sourceBufferType(type, head)), appendedStream };
+  assert.deepEqual(checkWindow(SOUND_LATE_WINDOW, null, asking), []);
+  assert.deepEqual([...types], ['video/mp4']);
   assert.throws(() => played(SOUND_LATE_WINDOW.subarray(0, MOOV_END - 1), MOOV_END - 1), /the header never became whole/);
 });
 
@@ -207,19 +250,25 @@ const dated = (type, version, value) => fullBox(type, version, 0, int(0, version
 const hdlr = (handler) => fullBox('hdlr', 0, 0, int(0), new TextEncoder().encode(handler), new Uint8Array(12));
 const elst = (version, entries) =>
   fullBox('elst', version, 0, int(entries.length), ...entries.flatMap(([duration, time]) => [int(duration, version === 1 ? 8 : 4), int(time, version === 1 ? 8 : 4), int(0x10000)]));
+// `list`: its edit list, or none.
 const trak = (tkhdVersion, id, list, mdhdVersion, scale, handler) =>
-  box('trak', dated('tkhd', tkhdVersion, id), box('edts', list), box('mdia', dated('mdhd', mdhdVersion, scale), hdlr(handler)));
+  box('trak', dated('tkhd', tkhdVersion, id), ...(list ? [box('edts', list)] : []), box('mdia', dated('mdhd', mdhdVersion, scale), hdlr(handler)));
 const trex = (id, duration) => fullBox('trex', 0, 0, int(id), int(1), int(duration), int(0), int(0));
 // `samples`: the fields each sample has, in order.
 const trun = (version, flags, samples) =>
   fullBox('trun', version, flags, int(samples.length), ...(flags & 0x1 ? [int(0)] : []), ...(flags & 0x4 ? [int(0)] : []), ...samples.flat().map((field) => int(field)));
 const tfdt = (version, time) => fullBox('tfdt', version, 0, int(time, version === 1 ? 8 : 4));
+const ftyp = () => box('ftyp', new TextEncoder().encode('isom'), int(0));
 
-// A picture 500 ms late in a 64-bit edit list, at 12800 units a second, two
-// samples whose signed composition offsets put the second one first; a sound at
-// 48 kHz after its priming, its durations in its samples, then in its fragment.
+// A picture 500 ms late in a 64-bit edit list, at 12800 units a second, then
+// a sound at 48 kHz after its priming. The picture has two samples whose signed
+// composition offsets put the second one first, then two more, their durations
+// in their samples, the last one shown last by an unsigned offset. The sound
+// has its durations in its samples, then from its fragment's defaults, after
+// the optional fields of the fragment. A track fragment outside a `moof` is no
+// media.
 const SYNTHETIC = concat([
-  box('ftyp', new TextEncoder().encode('isom'), int(0)),
+  ftyp(),
   box(
     'moov',
     dated('mvhd', 0, 1000),
@@ -232,17 +281,100 @@ const SYNTHETIC = concat([
     box('traf', fullBox('tfhd', 0, 0, int(1)), tfdt(1, 0), trun(1, 0x1 | 0x4 | 0x800, [[1024], [-512]])),
     box('traf', fullBox('tfhd', 0, 0x1 | 0x2 | 0x8, int(2), int(0, 8), int(1), int(2048)), tfdt(0, 96000), trun(0, 0x100 | 0x200 | 0x400, [[1024, 9, 0], [512, 9, 0]])),
   ),
-  box('moof', box('traf', fullBox('tfhd', 0, 0x8, int(2), int(2048)), tfdt(0, 100000), trun(0, 0, [[]]))),
+  box('free', box('traf', fullBox('tfhd', 0, 0, int(2)), tfdt(0, 0), trun(0, 0, [[]]))),
+  box(
+    'moof',
+    box('traf', fullBox('tfhd', 0, 0, int(1)), tfdt(0, 2048), trun(0, 0x100 | 0x800, [[1024, 0], [512, 0xfffffe00]])),
+    box('traf', fullBox('tfhd', 0, 0x1 | 0x2 | 0x8, int(2), int(0, 8), int(1), int(2048)), tfdt(0, 100000), trun(0, 0, [[], []])),
+  ),
 ]);
 
 test('each track spans its samples, from its edit list as the file or Chromium reads it', () => {
   const spans = trackSpans(SYNTHETIC, fileEdit);
-  // The second picture first: 512 - 512 + 6400 - 1024 units; the first ends at
-  // 1024 + 6400 - 1024 + 512.
-  assert.deepEqual(spans.vide, { start: 5376 / 12800, end: 6912 / 12800 });
-  // From 96000 - 1024 to the end of the last fragment: 100000 - 1024 + 2048.
-  assert.deepEqual(spans.soun, { start: 94976 / 48000, end: 101024 / 48000 });
+  // The second picture first: 512 - 512 + 6400 - 1024 units. The last one
+  // after 2048 + 1024, its offset unsigned in a version 0 run: it ends at
+  // 3072 + 4294966784 + 6400 - 1024 + 512.
+  assert.deepEqual(spans.vide, { start: 5376 / 12800, end: 4294975744 / 12800 });
+  // From 96000 - 1024 to the end of the last fragment: two samples of 2048
+  // from 100000 - 1024.
+  assert.deepEqual(spans.soun, { start: 94976 / 48000, end: 103072 / 48000 });
   assert.throws(() => trackSpans(SYNTHETIC, chromiumEdit), /^Error: a track keeps an edit list of 2 edits, media times -1, 1024$/);
+});
+
+// Two tracks at 1000 units a second, each one sample of 2 s that starts at its
+// `times` entry (picture, sound), after an edit list of one edit from its
+// `mediaTimes` entry, or none: a stream whose dates each test sets.
+function stream({ times = [0, 0], mediaTimes = [0, 0], handlers = ['vide', 'soun'], edited = true } = {}) {
+  const ids = handlers.map((_, index) => index + 1);
+  return concat([
+    ftyp(),
+    box(
+      'moov',
+      dated('mvhd', 0, 1000),
+      ...ids.map((id, index) => trak(0, id, edited && elst(0, [[0, mediaTimes[index]]]), 0, 1000, handlers[index])),
+      box('mvex', ...ids.map((id) => trex(id, 2000))),
+    ),
+    box('moof', ...ids.map((id, index) => box('traf', fullBox('tfhd', 0, 0, int(id)), tfdt(0, times[index]), trun(0, 0, [[]])))),
+  ]);
+}
+
+// Readers that take any whole header as a picture and a sound, and append
+// what `aligned` makes of it.
+function accepting(bytes, aligned = (head) => head) {
+  const moovEnd = topBoxes(bytes).find((found) => found.type === 'moov').end;
+  return {
+    sourceBufferType: (type, head) => (head.length >= moovEnd ? TYPE : null),
+    appendedStream: (head) => {
+      const first = aligned(head);
+      return { first, next: (chunk) => (first === head ? chunk : new Uint8Array(0)) };
+    },
+  };
+}
+
+const readsOf = (bytes) => {
+  const moovEnd = topBoxes(bytes).find((found) => found.type === 'moov').end;
+  return [moovEnd - 1, moovEnd + 7, bytes.length];
+};
+
+test('a track is where its edit list places it within a millisecond, not two', () => {
+  const file = stream();
+  const off = (units) => checkWindow(file, null, accepting(file, () => stream({ mediaTimes: [units, 0] })));
+  assert.deepEqual(off(1), []);
+  assert.deepEqual(
+    off(2),
+    readsOf(file).flatMap((read) => [
+      `first read of ${read} bytes: \`vide\` start -0.0020 s, where its edit list places it 0.0000 s`,
+      `first read of ${read} bytes: \`vide\` end 1.9980 s, where its edit list places it 2.0000 s`,
+    ]),
+  );
+});
+
+test('the sound is held to how long after the picture it starts, not before', () => {
+  const file = stream({ times: [500, 0] });
+  assert.deepEqual(checkWindow(file, { gap: [-0.5, -0.5] }, accepting(file)), []);
+  assert.deepEqual(
+    checkWindow(file, { gap: [0.5, 0.5] }, accepting(file)),
+    readsOf(file).map((read) => `first read of ${read} bytes: the sound starts -0.5000 s after the picture, not within 0.5000..0.5000 s`),
+  );
+});
+
+test('a track that the window or the player lacks is reported', () => {
+  const lacking = (read) => `first read of ${read} bytes: no \`soun\` track`;
+  const file = stream();
+  const dropping = accepting(file, () => stream({ handlers: ['vide'] }));
+  assert.deepEqual(checkWindow(file, null, dropping), readsOf(file).map(lacking));
+  const picture = stream({ handlers: ['vide'] });
+  assert.deepEqual(checkWindow(picture, null, accepting(picture)), readsOf(picture).map(lacking));
+});
+
+test('a track without an edit list has none', () => {
+  const lists = [];
+  const spans = trackSpans(stream({ edited: false, times: [40, 0] }), (entries, movieScale, trackScale) => {
+    lists.push(entries);
+    return fileEdit(entries, movieScale, trackScale);
+  });
+  assert.deepEqual(lists, [[], []]);
+  assert.deepEqual(spans, { vide: { start: 0.04, end: 2.04 }, soun: { start: 0, end: 2 } });
 });
 
 test('an edit list is read as the file says, or as Chromium plays it', () => {
@@ -255,16 +387,19 @@ test('an edit list is read as the file says, or as Chromium plays it', () => {
   assert.deepEqual(chromiumEdit([]), { delay: 0, mediaTime: 0 });
   assert.deepEqual(chromiumEdit([edit(0, 1024)]), { delay: 0, mediaTime: 1024 });
   assert.throws(() => chromiumEdit([edit(500, -1)]), /edit list of 1 edits, media times -1$/);
+  assert.throws(() => chromiumEdit([edit(0, 0), edit(0, 1024)]), /edit list of 2 edits, media times 0, 1024$/);
 });
 
 test('the boxes of a stream are read with a 32 or 64-bit size, and must fit', () => {
   const wide = concat([int(1), new TextEncoder().encode('mdat'), int(24, 8), new Uint8Array(8)]);
-  const stream = concat([box('ftyp', int(0)), wide]);
-  assert.deepEqual(topBoxes(stream), [
+  const bytes = concat([box('ftyp', int(0)), wide, box('free')]);
+  assert.deepEqual(topBoxes(bytes), [
     { type: 'ftyp', body: 8, end: 12 },
     { type: 'mdat', body: 28, end: 36 },
+    // A box may be empty.
+    { type: 'free', body: 44, end: 44 },
   ]);
-  assert.throws(() => topBoxes(stream.subarray(0, 35)), /^Error: the box at byte 12 does not fit \(size 24\)$/);
+  assert.throws(() => topBoxes(bytes.subarray(0, 35)), /^Error: the box at byte 12 does not fit \(size 24\)$/);
   assert.throws(() => topBoxes(new Uint8Array(8)), /the box at byte 0 does not fit \(size 0\)$/);
   assert.throws(() => topBoxes(concat([int(1), new TextEncoder().encode('mdat'), int(8, 8)])), /size 8\)$/);
 });
@@ -276,29 +411,35 @@ test('the script checks a folder of windows and says how many passed', () => {
     writeFileSync(join(folder, 'early.mp4'), shorterEdit(SOUND_LATE_WINDOW, EARLIER_SEC));
     const manifest = (windows) => writeFileSync(join(folder, 'windows.json'), JSON.stringify({ windows }));
     const good = { file: 'good.mp4', window: 'good', expected: bounds(SOUND_START_SEC) };
-    const run = () => {
-      try {
-        return { code: 0, out: execFileSync(process.execPath, [SCRIPT, folder], { encoding: 'utf8' }) };
-      } catch (error) {
-        return { code: error.status, out: error.stdout };
-      }
+    const run = (...args) => {
+      const ran = spawnSync(process.execPath, [SCRIPT, ...args], { encoding: 'utf8' });
+      return { code: ran.status, out: ran.stdout, err: ran.stderr };
     };
 
     manifest([good, { file: 'good.mp4', window: 'undated', expected: null }]);
-    assert.deepEqual(run(), {
-      code: 0,
-      out: 'ok good\nok undated (dates not checked)\n2/2 windows played where their edit lists place them, 1 of them within the bounds of their source\n',
-    });
+    const passed = run(folder);
+    assert.deepEqual([passed.code, passed.out], [
+      0,
+      'ok good\nok undated (dates not checked)\n2/2 windows played where their edit lists place them, 1 of them within the bounds of their source\n',
+    ]);
 
     manifest([good, { file: 'early.mp4', window: 'early', expected: bounds(SOUND_START_SEC) }]);
-    const failed = run();
+    const failed = run(folder);
     assert.equal(failed.code, 1);
-    assert.match(failed.out, /^FAILED early \(early\.mp4\):\n {2}first read of \d+ bytes: `soun` start 0\.8436 s/m);
+    assert.match(
+      failed.out,
+      /^FAILED early \(early\.mp4\):\n {2}first read of \d+ bytes: `soun` start 0\.8436 s, not within 0\.9016\.\.0\.9056 s\n {2}first read of \d+ bytes: the sound starts 0\.8436 s/m,
+    );
     assert.match(failed.out, /\n1\/2 windows played where their edit lists place them, 2 of them within the bounds of their source\n$/);
 
     manifest([]);
-    assert.equal(run().code, 1);
-    assert.equal(main(undefined), 2);
+    const empty = run(folder);
+    assert.equal(empty.code, 1);
+    assert.ok(empty.err.includes(`${folder}: no window to play\n`), empty.err);
+
+    const usage = run();
+    assert.equal(usage.code, 2);
+    assert.ok(usage.err.includes('usage: node apps/lc-overlay/dev/check-server-windows.mjs <folder>\n'), usage.err);
   } finally {
     rmSync(folder, { recursive: true, force: true });
   }

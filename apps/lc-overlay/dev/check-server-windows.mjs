@@ -286,7 +286,7 @@ export function checkWindow(bytes, expected, readers = PLAYER) {
         }
       }
     }
-    if (expected && spans.vide && spans.soun) {
+    if (expected?.gap && spans.vide && spans.soun) {
       const gap = spans.soun.start - spans.vide.start;
       if (!within(gap, expected.gap)) {
         wrong.push(`${read}: the sound starts ${gap.toFixed(4)} s after the picture, not within ${range(expected.gap)} s`);

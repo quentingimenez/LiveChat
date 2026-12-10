@@ -16,7 +16,11 @@
 //!   rises by at most 0.1 dB a block; a steady level up to −40 LUFS is never
 //!   speech; speech starts just over 10 dB above the floor.
 //! - Voice: a steady tone of any level after any quiet stretch is never
-//!   learned, not even once a pause ends it.
+//!   learned, not even once a pause ends it; a noise whose level moves, at
+//!   any level, by any amount, at any pace, is never learned.
+//! - Voicing: white noise of any level is never voiced, at any rate; a
+//!   tone at a voice's pitch (or above, up to 1 kHz) always is, once the
+//!   first frame is whole.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod common;
@@ -27,9 +31,10 @@ use std::sync::Arc;
 use common::{clip_of, fixture};
 use lc_audio::decode::{decode_bytes, Clip};
 use lc_audio::levels::{rms_dbfs, LevelCell};
-use lc_audio::loudness::{NoiseFloor, VoiceLoudness};
+use lc_audio::loudness::{integrated_lufs, NoiseFloor, VoiceLoudness};
 use lc_audio::mixer::{Mixer, Mode, MAX_VOICES};
 use lc_audio::select::Selector;
+use lc_audio::voicing::Voicing;
 use proptest::prelude::*;
 
 #[derive(Debug, Clone)]
@@ -336,6 +341,99 @@ proptest! {
         meter.push(&tone(steady, 60), true);
         meter.push(&tone(quiet, 2), true);
         prop_assert_eq!(meter.speech_seconds(), 0.0, "{} LUFS after {} LUFS", steady, quiet);
+        prop_assert_eq!(meter.estimate(), None);
+    }
+}
+
+/// Rates a microphone stream can come at.
+const STREAM_RATES: [u32; 11] = [
+    8_000, 11_025, 16_000, 22_050, 24_000, 32_000, 44_100, 48_000, 96_000, 192_000, 384_000,
+];
+
+/// `frames` of white noise (−1 to 1) from `seed`.
+fn white(frames: usize, seed: u32) -> Vec<f32> {
+    let mut seed = seed;
+    (0..frames)
+        .map(|_| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed as f32 / u32::MAX as f32 * 2.0 - 1.0
+        })
+        .collect()
+}
+
+// Each case runs the detector over a second or a few.
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(48))]
+
+    #[test]
+    fn white_noise_is_never_voiced(
+        rate in prop::sample::select(STREAM_RATES.to_vec()),
+        level_db in -90.0f32..=0.0,
+        seed in any::<u32>(),
+    ) {
+        let gain = 10f32.powf(level_db / 20.0);
+        let mut voicing = Voicing::new(rate);
+        for (i, x) in white(rate as usize * 3, seed).into_iter().enumerate() {
+            prop_assert_ne!(voicing.push(x * gain), Some(true), "sample {} at {} Hz", i, rate);
+        }
+    }
+
+    #[test]
+    fn a_tone_at_a_voice_s_pitch_is_voiced_at_any_rate(
+        rate in prop::sample::select(STREAM_RATES.to_vec()),
+        pitch in 75.0f64..=1_000.0,
+        level_db in -60.0f64..=0.0,
+    ) {
+        let peak = 10f64.powf(level_db / 20.0);
+        let mut voicing = Voicing::new(rate);
+        // The first whole frame ends after 44 ms: the frames of the first
+        // 100 ms may not be voiced, every one after must be.
+        let settled = rate as usize / 10;
+        let mut frames = 0;
+        for i in 0..rate as usize {
+            let x = peak * (std::f64::consts::TAU * pitch * i as f64 / f64::from(rate)).sin();
+            if let Some(voiced) = voicing.push(x as f32) {
+                if i >= settled {
+                    frames += 1;
+                    prop_assert!(voiced, "{} Hz at {} Hz, sample {}", pitch, rate, i);
+                }
+            }
+        }
+        prop_assert!(frames >= 85, "{} frames in 0.9 s", frames);
+    }
+}
+
+// Each case measures half a minute of sound.
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(24))]
+
+    #[test]
+    fn a_noise_whose_level_moves_is_never_learned(
+        rate in prop::sample::select(vec![8_000u32, 16_000, 44_100, 48_000]),
+        centre in -60.0f32..=-30.0,
+        swing in 0.0f32..=8.0,
+        segment_ms in 100u32..=1_000,
+        seed in any::<u32>(),
+    ) {
+        let din = white(rate as usize * 30, seed);
+        let unit = integrated_lufs(&din, rate).unwrap();
+        let segment = (rate * segment_ms / 1_000) as usize;
+        let mut draw = seed ^ 0x5bd1_e995;
+        let din: Vec<f32> = din
+            .chunks(segment)
+            .flat_map(|piece| {
+                draw = draw.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let lufs = centre + swing * (draw as f32 / u32::MAX as f32 * 2.0 - 1.0);
+                let gain = 10f32.powf((lufs - unit) / 20.0);
+                piece.iter().map(move |&x| x * gain)
+            })
+            .collect();
+        let mut meter = VoiceLoudness::new(rate);
+        meter.push(&din, true);
+        prop_assert_eq!(
+            meter.speech_seconds(), 0.0,
+            "{} ±{} LUFS every {} ms taken for speech", centre, swing, segment_ms
+        );
         prop_assert_eq!(meter.estimate(), None);
     }
 }

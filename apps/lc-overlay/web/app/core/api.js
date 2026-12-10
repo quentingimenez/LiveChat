@@ -7,8 +7,10 @@ import { withDeadline } from './query.js';
 import { describeError, state } from './state.js';
 import { notify } from './toast.js';
 
-// A read that never lands must not keep a skeleton up for the shell's 120 s
-// timeout. Writes keep the shell timeout: their control shows the wait.
+// The shell gives up a read after 15 s and a write after 30 s
+// (`apps/lc-overlay/src/net/api.rs`). A read also gets this deadline here, so
+// a skeleton never waits longer than that. Writes keep the shell timeout:
+// their control shows the wait.
 const READ_TIMEOUT_MS = 15_000;
 
 // `options.silent` skips the activity bar (background prefetch).

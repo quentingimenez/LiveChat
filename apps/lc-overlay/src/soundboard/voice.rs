@@ -226,23 +226,22 @@ pub struct MicFollow {
 }
 
 impl MicFollow {
-    /// Whether to look now, at `now_ms`, the microphones having changed
-    /// `changes` times so far.
-    pub fn due(&mut self, changes: u64, now_ms: u64) -> bool {
+    /// Looks at the microphones with `read` if a look is due at `now_ms`,
+    /// the microphones having changed `changes` times so far; gives what
+    /// it found (`None`: no look, or it failed and is made again later).
+    pub fn look(
+        &mut self,
+        changes: u64,
+        now_ms: u64,
+        read: impl FnOnce() -> Option<u64>,
+    ) -> Option<u64> {
         let due = self.seen != Some(changes) || self.retry_at.is_some_and(|at| now_ms >= at);
-        if due {
-            self.seen = Some(changes);
-            self.retry_at = None;
+        if !due {
+            return None;
         }
-        due
-    }
-
-    /// What the look made at `now_ms` found (`None`: it failed, it is made
-    /// again later), handed on.
-    pub fn found(&mut self, key: Option<u64>, now_ms: u64) -> Option<u64> {
-        if key.is_none() {
-            self.retry_at = Some(now_ms.saturating_add(MIC_RETRY_MS));
-        }
+        self.seen = Some(changes);
+        let key = read();
+        self.retry_at = key.is_none().then(|| now_ms.saturating_add(MIC_RETRY_MS));
         key
     }
 }
@@ -463,19 +462,19 @@ impl VoiceIo for WinVoiceIo<'_> {
             .state::<super::SoundboardState>()
             .microphone_changes();
         let now_ms = self.now_ms();
-        if !self.follow.due(changes, now_ms) {
-            return None;
-        }
-        let view = super::mic_setup::read_view(self.helper.as_deref());
-        let key = super::mic_setup::voice_key(&view);
-        match key {
-            Some(_) => tracing::info!(endpoint = ?view.voice_endpoint, "micro de la voix"),
-            None => tracing::warn!(
-                reason = ?view.unavailable_reason,
-                "micro de la voix inconnu"
-            ),
-        }
-        self.follow.found(key, now_ms)
+        let helper = self.helper.as_deref();
+        self.follow.look(changes, now_ms, || {
+            let view = super::mic_setup::read_view(helper);
+            let key = super::mic_setup::voice_key(&view);
+            match key {
+                Some(_) => tracing::info!(endpoint = ?view.voice_endpoint, "micro de la voix"),
+                None => tracing::warn!(
+                    reason = ?view.unavailable_reason,
+                    "micro de la voix inconnu"
+                ),
+            }
+            key
+        })
     }
 
     fn wait(&mut self, duration: Duration) -> bool {
@@ -1215,23 +1214,38 @@ mod tests {
     #[test]
     fn the_microphone_is_looked_at_first_then_after_each_change_or_a_failed_look() {
         let mut follow = MicFollow::default();
-        assert!(follow.due(0, 0), "the first look");
-        assert_eq!(follow.found(Some(HEADSET), 0), Some(HEADSET));
-        assert!(!follow.due(0, 100_000), "nothing changed");
-        assert!(follow.due(1, 100_000), "a change");
-        assert_eq!(follow.found(Some(WEBCAM), 100_000), Some(WEBCAM));
-        assert!(!follow.due(1, 200_000));
+        let mut looks = 0;
+        // Looks with `found` at `now` after `changes`: what the voice
+        // thread gets, and whether the helper was asked.
+        let mut look = |changes: u64, now: u64, found: Option<u64>| {
+            let before = looks;
+            let got = follow.look(changes, now, || {
+                looks += 1;
+                found
+            });
+            (got, looks > before)
+        };
+        assert_eq!(look(0, 0, Some(HEADSET)), (Some(HEADSET), true), "first");
+        assert_eq!(look(0, 100_000, Some(WEBCAM)), (None, false), "no change");
+        assert_eq!(
+            look(1, 100_000, Some(WEBCAM)),
+            (Some(WEBCAM), true),
+            "a change"
+        );
+        assert_eq!(look(1, 200_000, Some(HEADSET)), (None, false));
         // A failed look (the helper failed): looked at again a while
         // later, not at each poll.
-        assert!(follow.due(2, 200_000));
-        assert_eq!(follow.found(None, 200_000), None);
-        assert!(!follow.due(2, 200_000 + MIC_RETRY_MS - 1));
-        assert!(follow.due(2, 200_000 + MIC_RETRY_MS));
-        assert_eq!(follow.found(Some(0), 200_000 + MIC_RETRY_MS), Some(0));
-        assert!(!follow.due(2, 200_000 + 3 * MIC_RETRY_MS), "found since");
+        assert_eq!(look(2, 200_000, None), (None, true));
+        let retry = 200_000 + MIC_RETRY_MS;
+        assert_eq!(look(2, retry - 1, Some(0)), (None, false), "too soon");
+        assert_eq!(look(2, retry, Some(0)), (Some(0), true), "looked again");
+        assert_eq!(
+            look(2, 200_000 + 3 * MIC_RETRY_MS, Some(1)),
+            (None, false),
+            "found since"
+        );
         // A change while a failed look waits: looked at at once.
-        assert!(follow.due(3, 300_000));
-        assert_eq!(follow.found(None, 300_000), None);
-        assert!(follow.due(4, 300_001));
+        assert_eq!(look(3, 300_000, None), (None, true));
+        assert_eq!(look(4, 300_001, Some(HEADSET)), (Some(HEADSET), true));
     }
 }

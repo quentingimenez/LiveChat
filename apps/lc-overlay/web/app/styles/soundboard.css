@@ -420,10 +420,12 @@
   color: var(--blue-text);
 }
 
-/* The engine has not downloaded the sound yet, or could not: said on the pad
-   itself, where the click would fail. */
+/* The engine has not downloaded the sound yet, or could not, or the server's
+   import of the media failed: said on the pad itself, where the click would
+   fail. */
 .sb-pad.is-pending .sb-pad-art,
-.sb-pad.is-failed .sb-pad-art {
+.sb-pad.is-failed .sb-pad-art,
+.sb-pad.is-import-failed .sb-pad-art {
   opacity: 0.55;
 }
 
@@ -437,8 +439,15 @@
   color: var(--red-text);
 }
 
+/* No device will have it: the words of the board's card, not « ici ». */
+.sb-pad.is-import-failed .sb-pad-meta::after {
+  content: 'Import échoué';
+  color: var(--red-text);
+}
+
 .sb-pad.is-pending .sb-pad-meta,
-.sb-pad.is-failed .sb-pad-meta {
+.sb-pad.is-failed .sb-pad-meta,
+.sb-pad.is-import-failed .sb-pad-meta {
   display: flex;
 }
 

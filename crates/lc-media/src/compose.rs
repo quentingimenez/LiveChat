@@ -40,7 +40,8 @@ use crate::edit::EditRecipe;
 use crate::error::{MediaError, MediaErrorCode, MediaResult};
 use crate::process;
 use crate::transcode::{
-    audio_level_filter, has_nvenc, level_from_measurement, resolve_video_encoder, AudioLevel,
+    audio_level_filter, has_nvenc, level_from_measurement, render_past_size_limit,
+    resolve_video_encoder, size_guard_args, transcode_budget, video_size_cap_args, AudioLevel,
     AUDIO_BITRATE, LOUDNESS_FILTER,
 };
 
@@ -230,6 +231,18 @@ impl ComposePlan {
     /// Kind of the output file.
     pub fn output_kind(&self) -> MediaKind {
         self.output
+    }
+
+    /// Seconds of media one ffmpeg run of the montage goes through: each clip
+    /// decodes its own source range (its input is seeked), and the whole
+    /// montage is written.
+    pub fn work_sec(&self) -> f64 {
+        let read: f64 = self
+            .clips
+            .iter()
+            .map(|clip| clip.out_sec - clip.in_sec)
+            .sum();
+        read.max(self.duration_sec)
     }
 
     /// Extension of the output file.
@@ -603,7 +616,10 @@ fn atempo_factors(speed: f64) -> Vec<f64> {
 ///
 /// `level` is the treatment of the mix (see [`measure_compose_level`]).
 /// `encoder` and `preset` are only used by a video montage (see
-/// [`resolve_video_encoder`]).
+/// [`resolve_video_encoder`]). The output holds to `max_size_bytes`
+/// (`MEDIA_MAX_SIZE_MB`): a video's peak bitrate is capped over the montage's
+/// length ([`video_size_cap_args`]), and every output stops at the first byte
+/// past the limit ([`size_guard_args`]).
 pub fn build_compose_args(
     sources: &[ComposeSource],
     output: &Path,
@@ -611,6 +627,7 @@ pub fn build_compose_args(
     level: &AudioLevel,
     encoder: &str,
     preset: &str,
+    max_size_bytes: u64,
 ) -> Vec<String> {
     let mut args: Vec<String> = ["-y", "-hide_banner", "-v", "error"]
         .iter()
@@ -637,6 +654,11 @@ pub fn build_compose_args(
             if encoder == crate::transcode::NVENC_ENCODER {
                 args.extend(crate::transcode::nvenc_quality_args());
             }
+            args.extend(video_size_cap_args(
+                max_size_bytes,
+                plan.duration_sec,
+                plan.has_audio,
+            ));
             args.extend(["-pix_fmt", "yuv420p"].map(str::to_string));
             if plan.has_audio {
                 args.extend(["-c:a", "aac", "-b:a", AUDIO_BITRATE].map(str::to_string));
@@ -648,6 +670,7 @@ pub fn build_compose_args(
         }
         MediaKind::Image | MediaKind::Live => {}
     }
+    args.extend(size_guard_args(max_size_bytes));
     args.push(output.display().to_string());
     args
 }
@@ -701,7 +724,7 @@ pub async fn measure_compose_level(
     let measured = process::run_command(
         &config.tools.ffmpeg,
         &build_measure_args(sources, plan),
-        config.download.timeout,
+        transcode_budget(config, Some(plan.work_sec())),
         MediaErrorCode::TranscodeFailed,
     )
     .await
@@ -716,25 +739,36 @@ pub async fn measure_compose_level(
 }
 
 /// Renders the montage into `output`, retrying a failed NVENC encode with
-/// libx264 like the normalizer and the editor. A normalized montage has its
-/// mix measured first (see [`measure_compose_level`]).
+/// libx264 like the normalizer and the editor, and an NVENC render past the
+/// size limit ([`render_past_size_limit`]) like the editor. A normalized
+/// montage has its mix measured first (see [`measure_compose_level`]). Each
+/// ffmpeg run gets the budget of a normalization of the media it goes
+/// through ([`ComposePlan::work_sec`]), not the download timeout.
 pub async fn apply_compose(
     sources: &[ComposeSource],
     output: &Path,
     plan: &ComposePlan,
     config: &MediaConfig,
 ) -> MediaResult<()> {
-    let timeout = config.download.timeout;
+    let timeout = transcode_budget(config, Some(plan.work_sec()));
     let nvenc_available = plan.output_kind() == MediaKind::Video
         && match config.video.encoder {
             VideoEncoder::LibX264 => false,
             VideoEncoder::H264Nvenc | VideoEncoder::Auto => {
-                has_nvenc(&config.tools.ffmpeg, timeout).await
+                has_nvenc(&config.tools.ffmpeg, config.download.timeout).await
             }
         };
     let level = measure_compose_level(sources, plan, config).await;
     let (encoder, preset) = resolve_video_encoder(&config.video, nvenc_available);
-    let args = build_compose_args(sources, output, plan, &level, &encoder, &preset);
+    let args = build_compose_args(
+        sources,
+        output,
+        plan,
+        &level,
+        &encoder,
+        &preset,
+        config.download.max_size_bytes,
+    );
     let first = process::run_command(
         &config.tools.ffmpeg,
         &args,
@@ -742,15 +776,28 @@ pub async fn apply_compose(
         MediaErrorCode::TranscodeFailed,
     )
     .await;
-    let Err(error) = first else {
-        return Ok(());
-    };
     if encoder != crate::transcode::NVENC_ENCODER {
-        return Err(error);
+        return first.map(|_| ());
     }
-    tracing::warn!(%error, "échec NVENC pendant un montage, nouvelle tentative en libx264");
+    match first {
+        Ok(_) if !render_past_size_limit(output, config.download.max_size_bytes) => return Ok(()),
+        Ok(_) => tracing::warn!(
+            "rendu NVENC trop lourd pendant un montage, nouvelle tentative en libx264"
+        ),
+        Err(error) => {
+            tracing::warn!(%error, "échec NVENC pendant un montage, nouvelle tentative en libx264");
+        }
+    }
     let (encoder, preset) = resolve_video_encoder(&config.video, false);
-    let args = build_compose_args(sources, output, plan, &level, &encoder, &preset);
+    let args = build_compose_args(
+        sources,
+        output,
+        plan,
+        &level,
+        &encoder,
+        &preset,
+        config.download.max_size_bytes,
+    );
     process::run_command(
         &config.tools.ffmpeg,
         &args,
@@ -897,6 +944,7 @@ mod tests {
                 &AudioLevel::Keep,
                 encoder,
                 "p4",
+                MediaConfig::default().download.max_size_bytes,
             )
         };
         let has_quality =
@@ -1183,12 +1231,78 @@ mod tests {
             &AudioLevel::Keep,
             "libx264",
             "ultrafast",
+            MediaConfig::default().download.max_size_bytes,
         );
         assert_eq!(args.iter().filter(|arg| *arg == "-i").count(), 1);
         assert!(args.windows(2).any(|pair| pair == ["-map", "[v]"]));
         assert!(args.windows(2).any(|pair| pair == ["-map", "[a]"]));
         assert!(args.windows(2).any(|pair| pair == ["-t", "3"]));
         assert_eq!(args.last().map(String::as_str), Some("sortie.mp4"));
+    }
+
+    /// The size limit of a rendered montage (`MEDIA_MAX_SIZE_MB`): a long one
+    /// gets the peak bitrate that keeps it under the limit over its length, a
+    /// short one is encoded as before; both stop at the first byte past the
+    /// limit (`-fs`), and so does an audio montage.
+    #[test]
+    fn a_long_montage_is_capped_under_the_size_limit() {
+        let max_size = MediaConfig::default().download.max_size_bytes;
+        let value_of = |args: &[String], flag: &str| -> String {
+            let index = args.iter().position(|arg| arg == flag).unwrap();
+            args[index + 1].clone()
+        };
+        let guard = |args: &[String]| {
+            let count = args.len();
+            assert_eq!(args[count - 3], "-fs", "{args:?}");
+            assert_eq!(args[count - 2], (max_size + 1).to_string(), "{args:?}");
+        };
+        let render = |clips: Vec<ComposeClip>, sources: &[ComposeSource], encoder: &str| {
+            let planned = plan(clips, sources).expect("plan");
+            build_compose_args(
+                sources,
+                Path::new("sortie.mp4"),
+                &planned,
+                &AudioLevel::Keep,
+                encoder,
+                "ultrafast",
+                max_size,
+            )
+        };
+        let sources = [source(MediaKind::Video, 3_900.0, true)];
+        // The longest montage: an hour of video with its sound.
+        let long = render(
+            vec![clip(0, ComposeTrack::Video, 0.0, 0.0, MAX_PROJECT_SEC)],
+            &sources,
+            "libx264",
+        );
+        // 90 % of 2 GiB less the audio, over an hour and the 2 s buffer.
+        assert_eq!(value_of(&long, "-maxrate"), "4100689");
+        assert_eq!(value_of(&long, "-bufsize"), "8201378");
+        guard(&long);
+        let nvenc = render(
+            vec![clip(0, ComposeTrack::Video, 0.0, 0.0, MAX_PROJECT_SEC)],
+            &sources,
+            crate::transcode::NVENC_ENCODER,
+        );
+        assert_eq!(value_of(&nvenc, "-rc"), "vbr");
+        assert_eq!(value_of(&nvenc, "-maxrate"), "4100689");
+
+        let short = render(
+            vec![clip(0, ComposeTrack::Video, 0.0, 0.0, 30.0)],
+            &sources,
+            "libx264",
+        );
+        assert!(!short.contains(&"-maxrate".to_owned()), "{short:?}");
+        guard(&short);
+
+        let sounds = [source(MediaKind::Audio, 3_900.0, true)];
+        let audio = render(
+            vec![clip(0, ComposeTrack::Audio, 0.0, 0.0, MAX_PROJECT_SEC)],
+            &sounds,
+            "libx264",
+        );
+        assert!(!audio.contains(&"-maxrate".to_owned()), "{audio:?}");
+        guard(&audio);
     }
 
     #[test]
@@ -1209,6 +1323,7 @@ mod tests {
             &AudioLevel::Keep,
             "libx264",
             "ultrafast",
+            MediaConfig::default().download.max_size_bytes,
         );
         let path = sources[0].path.display().to_string();
         let inputs: Vec<usize> = args
@@ -1495,6 +1610,7 @@ mod tests {
             &raised(),
             "libx264",
             "ultrafast",
+            MediaConfig::default().download.max_size_bytes,
         );
         let graph = filter_complex(&args);
         assert_eq!(graph, build_filter_graph(&planned, &raised()));
@@ -1522,6 +1638,7 @@ mod tests {
             &AudioLevel::Keep,
             "libx264",
             "ultrafast",
+            MediaConfig::default().download.max_size_bytes,
         );
         // The same seeked inputs as the render: the measured mix is the
         // rendered one.
@@ -1560,6 +1677,33 @@ mod tests {
         // The summary is printed at the `info` level: `-v error` would hide it.
         assert!(!args.contains(&"error".to_owned()), "{args:?}");
         assert!(!args.contains(&"-c:v".to_owned()), "{args:?}");
+    }
+
+    /// What a montage's ffmpeg run goes through, which its time budget
+    /// follows: every clip's source range, or the whole montage when its gaps
+    /// make it longer.
+    #[test]
+    fn a_montage_works_through_its_clips_or_its_whole_length() {
+        let sources = [
+            source(MediaKind::Video, 3_900.0, true),
+            source(MediaKind::Audio, 3_900.0, true),
+        ];
+        let stacked = plan(
+            vec![
+                clip(0, ComposeTrack::Video, 0.0, 100.0, 1_100.0),
+                clip(1, ComposeTrack::Audio, 0.0, 2_000.0, 3_000.0),
+            ],
+            &sources,
+        )
+        .unwrap();
+        assert_eq!(stacked.duration_sec, 1_000.0);
+        assert_eq!(stacked.work_sec(), 2_000.0);
+        let spread = plan(
+            vec![clip(1, ComposeTrack::Audio, 3_000.0, 0.0, 50.0)],
+            &sources,
+        )
+        .unwrap();
+        assert_eq!(spread.work_sec(), 3_050.0);
     }
 
     #[tokio::test]

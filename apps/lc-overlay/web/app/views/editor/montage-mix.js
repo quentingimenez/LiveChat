@@ -178,11 +178,12 @@ function usedSources(montage) {
 //   play(projectSec) -> boolean   play from there; false when not ready
 //   stop()  time() -> projectSec  running() -> boolean
 //   refreshGains()         apply volume, solo and mute changes live
+//   tooHeavy() -> boolean  the last prepare() found the montage too heavy to
+//                          mix: nothing is decoded and play() refuses
 //   destroy()              stop and release the audio context
 // `load(source, context)` resolves to the source's AudioBuffer;
 // `masterGain()` is the guild's preview volume; `onPeaks(sourceId, peaks)`
-// receives each decoded source's waveform; `onUnavailable()` is called once
-// when the montage is too heavy to mix.
+// receives each decoded source's waveform.
 export function createMontageMix({
   montage,
   createContext,
@@ -190,13 +191,11 @@ export function createMontageMix({
   masterGain = () => 1,
   budgetBytes = MIX_BUDGET_BYTES,
   onPeaks = () => {},
-  onUnavailable = () => {},
 }) {
   let context = null;
   let master = null;
   let destroyed = false;
   let overBudget = false;
-  let toldUnavailable = false;
   // sourceId -> { promise, buffer } once its decoding started; `buffer` stays
   // null for a source without decodable sound.
   const decoded = new Map();
@@ -233,10 +232,6 @@ export function createMontageMix({
     const bytes = wanted.reduce((sum, source) => sum + estimateDecodedBytes(source.durationSec, audio.sampleRate), 0);
     overBudget = bytes > budgetBytes;
     if (overBudget) {
-      if (!toldUnavailable) {
-        toldUnavailable = true;
-        onUnavailable();
-      }
       return Promise.resolve();
     }
     // A source no clip uses any more frees its memory.
@@ -407,5 +402,6 @@ export function createMontageMix({
     running: () => running,
     stop,
     time,
+    tooHeavy: () => overBudget,
   };
 }

@@ -227,6 +227,8 @@ struct Tracked {
     asset_id: Option<String>,
     url: Option<String>,
     processing: bool,
+    /// The server's import of the media failed.
+    failed: bool,
 }
 
 /// Work of the decoding thread.
@@ -373,6 +375,7 @@ impl Cache {
                         asset_id: entry.asset_id.clone(),
                         url: entry.media_url.clone(),
                         processing: entry.processing,
+                        failed: entry.failed,
                     })
                     .collect()
             })
@@ -407,6 +410,8 @@ impl Cache {
                 let state = match item.asset_id.as_deref() {
                     Some(asset_id) if inner.ready.contains(asset_id) => ItemState::Ready,
                     Some(asset_id) if inner.failed.contains(asset_id) => ItemState::Failed,
+                    // The server will never have its file: not waited for.
+                    _ if item.failed => ItemState::Failed,
                     Some(asset_id) if file_name_for(asset_id).is_none() => ItemState::Failed,
                     // Processing, on its way, or retried at the next sync.
                     Some(_) if item.processing || item.url.is_some() => ItemState::Pending,
@@ -449,6 +454,7 @@ impl Cache {
             let asset_id = item.asset_id.as_deref()?;
             let url = item.url.as_deref()?;
             let wanted = !item.processing
+                && !item.failed
                 && file_name_for(asset_id).is_some()
                 && !inner.ready.contains(asset_id)
                 && !inner.failed.contains(asset_id)
@@ -974,6 +980,36 @@ mod tests {
         assert_eq!(cache.view().items.len(), 2, "only the last sync's sounds");
         cache.track(None);
         assert!(cache.view().items.is_empty());
+    }
+
+    /// A media whose import failed (`failed` in the sync) will never be
+    /// ready: it is not waited for, nor fetched, unless this device already
+    /// holds its file.
+    #[test]
+    fn a_failed_import_is_not_waited_for_nor_fetched() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::new(dir.path().to_path_buf(), CLIP_BUDGET_BYTES);
+        std::fs::write(dir.path().join("kept.media"), fixture()).unwrap();
+        let failed = |item: &str, asset: &str, url: &str| {
+            json!({ "itemId": item, "item": {
+                "title": item, "assetId": asset, "mediaUrl": url,
+                "processing": false, "failed": true
+            } })
+        };
+        cache.track(Some(&snapshot(json!([
+            failed("i-failed", "failed", "https://x/f"),
+            failed("i-kept", "kept", "https://x/k"),
+            entry("i-next", Some("next"), Some("https://x/n"), false),
+        ]))));
+        let states = cache.view().items;
+        assert_eq!(states["i-failed"], ItemState::Failed, "not pending");
+        assert_eq!(states["i-kept"], ItemState::Ready, "its file is here");
+        assert!(cache.claim_downloader());
+        assert_eq!(
+            cache.next_download(),
+            Some(("next".to_owned(), "https://x/n".to_owned())),
+            "no request for a media that does not exist"
+        );
     }
 
     #[test]

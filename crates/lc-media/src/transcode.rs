@@ -42,6 +42,94 @@ pub const MIN_MEDIA_BYTES: u64 = 1024;
 const MIN_LOCAL_IMAGE_BYTES: u64 = 8;
 /// Débit audio de sortie.
 pub const AUDIO_BITRATE: &str = "192k";
+/// [`AUDIO_BITRATE`] in bits per second.
+pub const AUDIO_BITS_PER_SEC: u64 = 192_000;
+/// Share of the size limit a capped render aims at: the rest absorbs the
+/// container, the audio encoder's drift and the encoder's buffer.
+const SIZE_CAP_SHARE: f64 = 0.9;
+/// Lowest peak video bitrate a size cap goes down to, in bits per second:
+/// lower, the picture is not worth keeping. A render that still does not
+/// fit is stopped by its size guard ([`size_guard_args`]).
+pub const MIN_CAPPED_VIDEO_BITS_PER_SEC: u64 = 300_000;
+/// A size cap at least this high (bits per second) is left out: no H.264
+/// encode of the overlay's media reaches it, the render stays as it was.
+pub const UNCAPPED_VIDEO_BITS_PER_SEC: u64 = 100_000_000;
+/// Seconds of the peak bitrate the encoder's buffer holds (`-bufsize`). The
+/// buffer starts nearly full (90 % with libx264): an encode may spend it on
+/// top of the peak bitrate over its length, which a short output feels most.
+pub const CAP_BUFFER_SEC: u64 = 2;
+
+/// Peak video bitrate, in bits per second, that keeps a render of
+/// `output_sec` seconds, with `audio_bits_per_sec` of audio, under
+/// `max_size_bytes` (`MEDIA_MAX_SIZE_MB`): what the limit leaves after the
+/// audio, spread over the output and the encoder's buffer
+/// ([`CAP_BUFFER_SEC`]). Over the output alone, 8 s of 1080p under 3 MB
+/// weighed 3 037 198 bytes.
+///
+/// `None` when no cap is needed: a length unknown or not positive (nothing
+/// to spread the limit over; the size guard still holds), or a cap so high
+/// no encode reaches it ([`UNCAPPED_VIDEO_BITS_PER_SEC`]). A limit too low
+/// for the length gives [`MIN_CAPPED_VIDEO_BITS_PER_SEC`], never less.
+pub fn video_bitrate_cap(
+    max_size_bytes: u64,
+    output_sec: f64,
+    audio_bits_per_sec: u64,
+) -> Option<u64> {
+    if !(output_sec.is_finite() && output_sec > 0.0) {
+        return None;
+    }
+    let bits = max_size_bytes as f64 * 8.0 * SIZE_CAP_SHARE;
+    let video =
+        (bits - audio_bits_per_sec as f64 * output_sec) / (output_sec + CAP_BUFFER_SEC as f64);
+    if video >= UNCAPPED_VIDEO_BITS_PER_SEC as f64 {
+        return None;
+    }
+    // In range: the conversion only drops the fraction of a bit.
+    Some((video as u64).max(MIN_CAPPED_VIDEO_BITS_PER_SEC))
+}
+
+/// `-maxrate`/`-bufsize` of [`video_bitrate_cap`] for an H.264 render of
+/// `output_sec` seconds: libx264 then constrains its CRF, and NVENC its
+/// constant-quality VBR ([`nvenc_quality_args`], `-rc vbr`, the mode whose
+/// peak `-maxrate` sets), to that peak over a buffer of [`CAP_BUFFER_SEC`].
+/// Empty when no cap is needed.
+pub fn video_size_cap_args(max_size_bytes: u64, output_sec: f64, with_audio: bool) -> Vec<String> {
+    let audio = if with_audio { AUDIO_BITS_PER_SEC } else { 0 };
+    video_cap_args(video_bitrate_cap(max_size_bytes, output_sec, audio))
+}
+
+/// `-maxrate` at `cap` over a `-bufsize` of [`CAP_BUFFER_SEC`]; empty without
+/// a cap.
+pub fn video_cap_args(cap: Option<u64>) -> Vec<String> {
+    match cap {
+        Some(cap) => vec![
+            "-maxrate".to_string(),
+            cap.to_string(),
+            "-bufsize".to_string(),
+            cap.saturating_mul(CAP_BUFFER_SEC).to_string(),
+        ],
+        None => Vec::new(),
+    }
+}
+
+/// True when the render at `path` is larger than `max_size_bytes`: its size
+/// guard ([`size_guard_args`]) cut it just past the limit. NVENC holds the
+/// cap's peak less tightly than libx264: the edit and the montage then encode
+/// again with libx264. A file that cannot be read is not past the limit.
+pub fn render_past_size_limit(path: &Path, max_size_bytes: u64) -> bool {
+    std::fs::metadata(path).is_ok_and(|file| file.len() > max_size_bytes)
+}
+
+/// `-fs`, placed before an output path: ffmpeg stops writing at the first
+/// byte past `max_size_bytes` instead of encoding the rest of a render the
+/// size check will refuse. The cut file is larger than the limit, so the
+/// check still refuses it; a file within the limit never reaches the guard.
+pub fn size_guard_args(max_size_bytes: u64) -> [String; 2] {
+    [
+        "-fs".to_string(),
+        max_size_bytes.saturating_add(1).to_string(),
+    ]
+}
 /// Type MIME des audio normalisés.
 pub const AUDIO_MIME: &str = "audio/mpeg";
 /// Type MIME des vidéos normalisées.
@@ -1521,6 +1609,72 @@ mod tests {
             cover: None,
             start_sec: None,
         }
+    }
+
+    /// The peak video bitrate that holds a render to the size limit: 90 % of
+    /// the limit less the audio, spread over the output's length and the
+    /// encoder's two-second buffer; nothing for a cap no encode reaches or a
+    /// length it cannot be spread over; never below the floor, never
+    /// negative, for a limit too low.
+    #[test]
+    fn the_size_cap_spreads_the_limit_over_the_output_and_stays_defined() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        // An hour under 2 GiB, with and without its audio.
+        assert_eq!(
+            video_bitrate_cap(2 * GIB, 3_600.0, 192_000),
+            Some(4_100_689)
+        );
+        assert_eq!(video_bitrate_cap(2 * GIB, 3_600.0, 0), Some(4_292_582));
+        // The edge of the uncapped zone: 90 % of 125 MB over 7 s and the
+        // buffer is 100 Mb/s exactly, left out; one more second is capped.
+        let limit = 125_000_000;
+        assert_eq!(video_bitrate_cap(limit, 7.0, 0), None);
+        assert_eq!(video_bitrate_cap(limit, 8.0, 0), Some(90_000_000));
+        // A short output: the buffer weighs as much as the output's length.
+        // 3 MB over 8 s: 2.0064 Mb/s, where the output alone gave 2.508.
+        assert_eq!(video_bitrate_cap(3_000_000, 8.0, 192_000), Some(2_006_400));
+        // A short render under 2 GiB is not touched.
+        assert_eq!(video_bitrate_cap(2 * GIB, 30.0, 192_000), None);
+        // A limit too low for the length: the floor, not a negative rate.
+        assert_eq!(
+            video_bitrate_cap(1024, 3_600.0, 192_000),
+            Some(MIN_CAPPED_VIDEO_BITS_PER_SEC)
+        );
+        // Just above the floor, the computed rate is kept.
+        assert_eq!(video_bitrate_cap(600_000, 10.0, 0), Some(360_000));
+        // No length to spread the limit over: no cap, no division by zero.
+        for output_sec in [0.0, -0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(
+                video_bitrate_cap(2 * GIB, output_sec, 192_000),
+                None,
+                "{output_sec}"
+            );
+            // Not a 0/0 turned into the floor either.
+            assert_eq!(video_bitrate_cap(0, output_sec, 0), None, "{output_sec}");
+        }
+        // The largest limit does not overflow.
+        assert_eq!(video_bitrate_cap(u64::MAX, 3_600.0, 192_000), None);
+    }
+
+    /// The arguments of the cap and of the size guard: `-maxrate` with a
+    /// two-second `-bufsize`, nothing when uncapped; `-fs` one byte past the
+    /// limit, so a file of exactly the limit is never cut.
+    #[test]
+    fn the_size_cap_and_guard_arguments() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        assert_eq!(
+            video_size_cap_args(2 * GIB, 3_600.0, true),
+            ["-maxrate", "4100689", "-bufsize", "8201378"]
+        );
+        assert_eq!(
+            video_size_cap_args(2 * GIB, 3_600.0, false),
+            ["-maxrate", "4292582", "-bufsize", "8585164"]
+        );
+        assert_eq!(CAP_BUFFER_SEC, 2);
+        assert!(video_size_cap_args(2 * GIB, 30.0, true).is_empty());
+        assert_eq!(size_guard_args(2 * GIB), ["-fs", "2147483649"]);
+        assert_eq!(size_guard_args(u64::MAX), ["-fs", &u64::MAX.to_string()]);
+        assert_eq!(AUDIO_BITRATE, format!("{}k", AUDIO_BITS_PER_SEC / 1000));
     }
 
     // Ce que protège ce test : le budget de transcodage suit la durée du média

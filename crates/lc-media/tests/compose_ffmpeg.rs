@@ -469,6 +469,84 @@ async fn a_render_larger_than_the_size_limit_is_refused() {
     assert_eq!(error.code(), lc_media::MediaErrorCode::FileTooLarge);
 }
 
+/// A montage that would pass the size limit (`MEDIA_MAX_SIZE_MB`): the
+/// encoder's peak bitrate keeps the whole output under it, and the montage
+/// is accepted with all its length. Without the cap the same montage weighs
+/// several times the limit.
+#[tokio::test]
+#[ignore = "nécessite ffmpeg installé"]
+async fn a_montage_is_capped_to_fit_the_size_limit() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let mut config = config(temp.path());
+    // 20 s of 640×360 noise with a sine track: x264 cannot squeeze it.
+    let noisy = temp.path().join("bruit.mp4");
+    let status = std::process::Command::new(&config.tools.ffmpeg)
+        .args([
+            "-y",
+            "-hide_banner",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=duration=20:size=640x360:rate=30,noise=alls=40:allf=t",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=20",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-crf",
+            "18",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-shortest",
+        ])
+        .arg(&noisy)
+        .status()
+        .expect("ffmpeg démarré");
+    assert!(status.success());
+    let inputs = [(noisy, MediaKind::Video)];
+    let recipe = ComposeRecipe {
+        clips: vec![clip(0, ComposeTrack::Video, 0.0, 0.0, 20.0)],
+        ..ComposeRecipe::default()
+    };
+    let render = |config: &MediaConfig| {
+        let pipeline = MediaPipeline::new(config.clone()).expect("pipeline");
+        let recipe = recipe.clone();
+        let inputs = inputs.clone();
+        async move { pipeline.render_compose(&inputs, &recipe).await }
+    };
+    let limit: u64 = 4 * 1024 * 1024;
+
+    let rendered = render(&config).await.expect("rendu sans limite basse");
+    let uncapped = std::fs::metadata(&rendered.path).expect("taille").len();
+    drop(rendered);
+    assert!(
+        uncapped > 3 * limit,
+        "sans plafond, le montage pèse {uncapped} octets : la limite ne serait pas éprouvée"
+    );
+
+    config.download.max_size_bytes = limit;
+    let rendered = render(&config).await.expect("rendu plafonné");
+    let size = std::fs::metadata(&rendered.path).expect("taille").len();
+    assert!(size <= limit, "{size} octets pour une limite de {limit}");
+    let probed = probe(
+        &config.tools.ffprobe,
+        &rendered.path,
+        Duration::from_secs(30),
+    )
+    .await
+    .expect("sonde de sortie");
+    let duration = probed.duration_sec.expect("durée");
+    assert!((duration - 20.0).abs() < 0.35, "{duration} s au lieu de 20");
+    assert!(probed.has_video && probed.has_audio);
+}
+
 #[tokio::test]
 #[ignore = "nécessite ffmpeg installé"]
 async fn renders_a_two_clip_montage_whose_second_clip_is_edited() {

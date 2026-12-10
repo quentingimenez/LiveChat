@@ -47,6 +47,8 @@ const SOUND_MESSAGES = {
   unknown_item: 'Ce son n’est pas encore synchronisé sur cet appareil : réessaie dans un instant.',
   not_cached: 'Ce son est encore en téléchargement sur cet appareil : réessaie dans un instant.',
   failed: 'Ce son n’a pas pu être téléchargé sur cet appareil : il ne peut pas y être joué.',
+  // The server's import of the media failed: no device will ever have it.
+  importFailed: 'L’import de ce média n’a pas abouti : il ne peut pas être joué.',
 };
 const PICK_MESSAGES = {
   empty: 'Ta soundboard n’a aucun son : aucun média du board n’a de son.',
@@ -350,7 +352,8 @@ export function commandErrorCode(error) {
 
 // `context`: `pick` for random, next and previous, `category` when the pick
 // keeps to one category, `empty` when the soundboard (or that category) shown
-// has no sound, `failed` when the sound asked is unavailable on this device.
+// has no sound, `failed` when the sound asked is unavailable on this device,
+// `importFailed` when it is because the server's import of the media failed.
 export function playErrorMessage(code, context = {}) {
   if (code === 'no_engine') {
     return NO_ENGINE_MESSAGE;
@@ -363,6 +366,9 @@ export function playErrorMessage(code, context = {}) {
   }
   if (context.pick && code === 'not_cached') {
     return context.category ? PICK_MESSAGES.notCachedCategory : PICK_MESSAGES.not_cached;
+  }
+  if (code === 'not_cached' && context.importFailed) {
+    return SOUND_MESSAGES.importFailed;
   }
   if (code === 'not_cached' && context.failed) {
     return SOUND_MESSAGES.failed;
@@ -447,15 +453,33 @@ export function cacheStateOf(cache, itemId) {
   return CACHE_STATES.has(value) ? value : null;
 }
 
+// What the pad of `entry` says of its file: `pending` on its way, `failed` a
+// file this device could not fetch, `importFailed` a media whose import
+// failed on the server (`item.failed`), which no device will have; null when
+// it is ready or not known yet.
+export function padCacheState(cache, entry) {
+  const value = cacheStateOf(cache, entry && entry.itemId);
+  if (value === 'failed' && importFailedEntry(entry)) {
+    return 'importFailed';
+  }
+  return value === 'pending' || value === 'failed' ? value : null;
+}
+
+// How many pads say each of [`padCacheState`]'s states.
 export function cacheSummary(cache, entries) {
-  const summary = { pending: 0, failed: 0 };
+  const summary = { pending: 0, failed: 0, importFailed: 0 };
   for (const entry of list(entries)) {
-    const value = cacheStateOf(cache, entry.itemId);
-    if (value === 'pending' || value === 'failed') {
+    const value = padCacheState(cache, entry);
+    if (value) {
       summary[value] += 1;
     }
   }
   return summary;
+}
+
+// The server could not import the media of this sound.
+export function importFailedEntry(entry) {
+  return Boolean(entry && entry.item && entry.item.failed === true);
 }
 
 // A category name as the server takes it: trimmed, 1 to 64 characters, no

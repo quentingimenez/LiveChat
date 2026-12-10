@@ -2047,6 +2047,86 @@ async fn media_board_get_item_and_invalid_cursor_routes() {
     }
 }
 
+/// `processing` only marks a media still being imported. The new media of a
+/// replaced card whose import failed keeps its card on the board: it reads
+/// `failed`, so the overlay stops waiting for it and says so.
+#[tokio::test]
+async fn media_board_items_tell_an_import_in_progress_from_a_failed_one() {
+    let dir = TempDir::new().expect("tempdir");
+    let (app, db) = harness(dir.path()).await;
+    let client = make_client(
+        &guild(),
+        "Poste",
+        BEARER_TOKEN,
+        OverlaySessionMode::Normal,
+        Some("Alice"),
+    );
+    db.overlay_clients()
+        .create(&client)
+        .await
+        .expect("client board");
+    let mut expected = Vec::new();
+    for (index, (status, processing, failed)) in [
+        (MediaStatus::Ready, false, false),
+        (MediaStatus::Processing, true, false),
+        (MediaStatus::Failed, false, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let asset = insert_asset(
+            &db,
+            dir.path(),
+            &format!("state-{index}.mp4"),
+            "video/mp4",
+            MediaKind::Video,
+            b"state",
+            fixed_now() + Duration::hours(12),
+        )
+        .await;
+        db.media_assets()
+            .update_status(asset.id, status, None)
+            .await
+            .expect("statut du média");
+        let item = insert_item(
+            &db,
+            &guild(),
+            &asset,
+            Some("État"),
+            None,
+            fixed_now() - Duration::minutes(1),
+        )
+        .await;
+        expected.push((item.id.to_canonical(), status, processing, failed));
+    }
+
+    let (status, _, bytes) = send(
+        &app,
+        request(
+            Method::GET,
+            "/overlay/media-board/items",
+            Some(BEARER_TOKEN),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let listed = body_json(&bytes);
+    let entries = listed["items"].as_array().expect("items");
+    assert_eq!(entries.len(), expected.len());
+    for (item_id, asset_status, processing, failed) in expected {
+        let entry = entries
+            .iter()
+            .find(|entry| entry["id"] == item_id.as_str())
+            .expect("item listé");
+        assert_eq!(
+            entry["processing"], processing,
+            "{asset_status:?} : {entry}"
+        );
+        assert_eq!(entry["failed"], failed, "{asset_status:?} : {entry}");
+    }
+}
+
 /// Le board doit voir un membre et son compte Discord lié comme un seul auteur :
 /// le filtre « Ajouté par » du client s'appuie sur `createdByAuthorId`, et le nom
 /// affiché est le nom courant du membre, pas le pseudo figé à l'ajout.

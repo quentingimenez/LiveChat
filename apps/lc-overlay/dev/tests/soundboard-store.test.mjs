@@ -551,6 +551,9 @@ test('an engine refusal is read for the sound or the pick asked', async () => {
   assert.match((await env.store.play('s-boom')).message, /encore en téléchargement/);
   // A sound marked unavailable here will not be downloaded later.
   assert.match((await env.store.play('s-door')).message, /n’a pas pu être téléchargé/);
+  // Its import failed on the server: no device will ever have it.
+  entryOf(env.store, 's-door').item.failed = true;
+  assert.match((await env.store.play('s-door')).message, /^L’import de ce média n’a pas abouti/);
   env.commandAnswers.set('soundboard_play', 'unknown_item');
   assert.match((await env.store.play('s-bruh')).message, /pas encore synchronisé/);
   // The soundboard shown has sounds: the engine's copy lags behind.

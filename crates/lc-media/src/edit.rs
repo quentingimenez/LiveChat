@@ -20,6 +20,7 @@
 //! normalizer copies it instead of encoding it a second time.
 
 use std::path::Path;
+use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
@@ -30,7 +31,10 @@ use crate::compose::ComposeClip;
 use crate::config::{MediaConfig, VideoEncoder};
 use crate::error::{MediaError, MediaErrorCode, MediaResult};
 use crate::process;
-use crate::transcode::{has_nvenc, resolve_video_encoder, AUDIO_BITRATE};
+use crate::transcode::{
+    has_nvenc, render_past_size_limit, resolve_video_encoder, size_guard_args, transcode_budget,
+    video_bitrate_cap, video_cap_args, video_size_cap_args, AUDIO_BITRATE, NVENC_ENCODER,
+};
 
 /// Slowest accepted playback speed.
 pub const MIN_SPEED: f64 = 0.25;
@@ -392,6 +396,18 @@ impl EditPlan {
             frame_size: None,
             ..self.clone()
         }
+    }
+
+    /// Seconds of media one ffmpeg run of the plan goes through: the source,
+    /// decoded from its start up to its last kept second (the cut is a
+    /// `trim`), or the output when a slowed media lasts longer.
+    pub fn work_sec(&self) -> f64 {
+        let read = self
+            .segments
+            .iter()
+            .map(|&(_, end)| end)
+            .fold(self.kept_duration_sec, f64::max);
+        read.max(self.output_duration_sec)
     }
 
     /// Kind of the media produced.
@@ -1152,6 +1168,10 @@ pub fn build_filter_graph(plan: &EditPlan, max_height: u32) -> String {
 /// `overlay` is the PNG of the annotations, when the plan draws some: it is
 /// read as a second input whose single frame `overlay` repeats. `encoder` and
 /// `preset` are only used for a video output (see [`resolve_video_encoder`]).
+/// The output holds to the size limit (`config.download.max_size_bytes`): a
+/// video's peak bitrate is capped over the output's length
+/// ([`video_size_cap_args`]), and every output stops at the first byte past
+/// the limit ([`size_guard_args`]).
 pub fn build_edit_args(
     input: &Path,
     overlay: Option<&Path>,
@@ -1200,12 +1220,20 @@ fn edit_args(
     } else {
         args.push("-an".to_string());
     }
+    let max_size_bytes = config.download.max_size_bytes;
     match plan.output_kind() {
         MediaKind::Video | MediaKind::Live => {
             args.extend(["-c:v", encoder, "-preset", preset].map(str::to_string));
             if encoder == crate::transcode::NVENC_ENCODER {
                 args.extend(crate::transcode::nvenc_quality_args());
             }
+            // The output's length, after its cuts and speed, shares the size
+            // limit: a long video gets a peak bitrate that keeps it under.
+            args.extend(video_size_cap_args(
+                max_size_bytes,
+                plan.output_duration_sec,
+                plan.with_audio,
+            ));
             args.extend(["-pix_fmt", "yuv420p"].map(str::to_string));
             if plan.with_audio {
                 args.extend(["-c:a", "aac", "-b:a", AUDIO_BITRATE].map(str::to_string));
@@ -1219,6 +1247,7 @@ fn edit_args(
             args.extend(["-loop", "0"].map(str::to_string));
         }
     }
+    args.extend(size_guard_args(max_size_bytes));
     args.push(output.display().to_string());
     args
 }
@@ -1258,6 +1287,50 @@ pub fn reverse_pieces(ranges: &[(f64, f64)], piece_sec: f64) -> Vec<Vec<(f64, f6
     pieces
 }
 
+/// Message of an edit refused for its size: its render, or the reversed
+/// pieces it waits on.
+pub const EDIT_TOO_LARGE_MESSAGE: &str = "le média édité dépasse la taille maximale autorisée";
+
+/// Bits per second of the PCM sound of a reversed piece (48 kHz stereo,
+/// 16-bit).
+const REVERSE_PIECE_AUDIO_BITS_PER_SEC: u64 = 1_536_000;
+
+/// How many times the size limit the reversed pieces of an edit may take on
+/// disk together, until they are joined.
+pub const REVERSE_PIECES_SIZE_FACTOR: u64 = 2;
+
+/// Bytes the reversed pieces of an edit may take on disk together: past
+/// that, the edit is refused as too large ([`EDIT_TOO_LARGE_MESSAGE`]). Their
+/// picture is capped to fit ([`build_reverse_piece_args`]): only a video so
+/// long that the cap reaches its floor gets there.
+pub fn reverse_pieces_max_bytes(max_size_bytes: u64) -> u64 {
+    max_size_bytes.saturating_mul(REVERSE_PIECES_SIZE_FACTOR)
+}
+
+/// The stretch of the source the ffmpeg of a reversed piece reads, `(seek,
+/// until)`: from the piece's first kept second to its last one, the cuts
+/// between its ranges included.
+fn reverse_piece_window(piece: &[(f64, f64)]) -> (f64, f64) {
+    let seek = piece.first().map_or(0.0, |range| range.0);
+    let until = piece.last().map_or(0.0, |range| range.1);
+    (seek, until)
+}
+
+/// Seconds of source the ffmpeg of a reversed piece reads (see
+/// [`reverse_piece_window`]): the piece's kept length when it holds one
+/// range, much more when it spans a long cut.
+pub fn reverse_piece_span_sec(piece: &[(f64, f64)]) -> f64 {
+    let (seek, until) = reverse_piece_window(piece);
+    until - seek
+}
+
+/// Time given to the ffmpeg of a reversed piece: the budget of what it reads
+/// ([`transcode_budget`]). A piece within one range keeps the download
+/// timeout; one spanning a cut of an hour read 65 min of 1080p in 131 s.
+pub fn reverse_piece_budget(config: &MediaConfig, piece: &[(f64, f64)]) -> Duration {
+    transcode_budget(config, Some(reverse_piece_span_sec(piece)))
+}
+
 /// ffmpeg arguments writing one reversed piece of `plan` (see
 /// [`reverse_pieces`]) to `output`, an MKV kept for the final pass: H.264 at
 /// a near-lossless quality and PCM sound, so the join adds no gap.
@@ -1268,9 +1341,9 @@ pub fn build_reverse_piece_args(
     plan: &EditPlan,
     piece: &[(f64, f64)],
     max_height: u32,
+    max_size_bytes: u64,
 ) -> Vec<String> {
-    let seek = piece.first().map_or(0.0, |range| range.0);
-    let until = piece.last().map_or(0.0, |range| range.1);
+    let (seek, until) = reverse_piece_window(piece);
     let ranges: Vec<(f64, f64)> = piece
         .iter()
         .map(|(start, end)| (start - seek, end - seek))
@@ -1306,6 +1379,18 @@ pub fn build_reverse_piece_args(
         ]
         .map(str::to_string),
     );
+    // All the pieces of the edit wait on disk for the join: together, they
+    // keep to twice the size limit.
+    let audio = if piece_plan.with_audio {
+        REVERSE_PIECE_AUDIO_BITS_PER_SEC
+    } else {
+        0
+    };
+    args.extend(video_cap_args(video_bitrate_cap(
+        reverse_pieces_max_bytes(max_size_bytes),
+        plan.kept_duration_sec,
+        audio,
+    )));
     args.push(output.display().to_string());
     args
 }
@@ -1321,7 +1406,8 @@ fn reverse_concat_list(names: &[String]) -> String {
 
 /// Runs the edit and writes `output` (its extension must be
 /// [`EditPlan::output_extension`]). A failed NVENC encode is tried again with
-/// libx264, like the normalizer.
+/// libx264, like the normalizer, and so is an NVENC render past the size
+/// limit ([`render_past_size_limit`]).
 ///
 /// A long reversed video is cut into pieces written next to `output`; they
 /// are removed afterwards.
@@ -1341,6 +1427,7 @@ pub async fn apply_edit(
         .map(|index| format!("reverse-piece-{index}.mkv"))
         .collect();
     let list_path = directory.join("reverse-pieces.ffconcat");
+    let mut pieces_bytes = 0_u64;
     let result = async {
         for (piece, name) in pieces.iter().zip(&names) {
             let args = build_reverse_piece_args(
@@ -1350,14 +1437,23 @@ pub async fn apply_edit(
                 plan,
                 piece,
                 config.video.max_height,
+                config.download.max_size_bytes,
             );
             process::run_command(
                 &config.tools.ffmpeg,
                 &args,
-                config.download.timeout,
+                reverse_piece_budget(config, piece),
                 MediaErrorCode::TranscodeFailed,
             )
             .await?;
+            // A missing piece fails at the join.
+            pieces_bytes += std::fs::metadata(directory.join(name)).map_or(0, |file| file.len());
+            if pieces_bytes > reverse_pieces_max_bytes(config.download.max_size_bytes) {
+                return Err(MediaError::new(
+                    MediaErrorCode::FileTooLarge,
+                    EDIT_TOO_LARGE_MESSAGE,
+                ));
+            }
         }
         std::fs::write(&list_path, reverse_concat_list(&names)).map_err(|error| {
             MediaError::from_io(
@@ -1391,7 +1487,10 @@ pub async fn apply_edit(
     result
 }
 
-/// One ffmpeg run of `plan`, with the NVENC fallback.
+/// One ffmpeg run of `plan`, with the NVENC fallback. Each run gets the
+/// budget of a normalization of the media it goes through
+/// ([`EditPlan::work_sec`]): the download timeout would stop the edit of a
+/// long video halfway.
 async fn encode_edit(
     input_options: &[&str],
     input: &Path,
@@ -1400,12 +1499,12 @@ async fn encode_edit(
     plan: &EditPlan,
     config: &MediaConfig,
 ) -> MediaResult<()> {
-    let timeout = config.download.timeout;
+    let timeout = transcode_budget(config, Some(plan.work_sec()));
     let nvenc_available = plan.output_kind() == MediaKind::Video
         && match config.video.encoder {
             VideoEncoder::LibX264 => false,
             VideoEncoder::H264Nvenc | VideoEncoder::Auto => {
-                has_nvenc(&config.tools.ffmpeg, timeout).await
+                has_nvenc(&config.tools.ffmpeg, config.download.timeout).await
             }
         };
     let (encoder, preset) = resolve_video_encoder(&config.video, nvenc_available);
@@ -1426,13 +1525,18 @@ async fn encode_edit(
         MediaErrorCode::TranscodeFailed,
     )
     .await;
-    let Err(error) = first else {
-        return Ok(());
-    };
-    if encoder != "h264_nvenc" {
-        return Err(error);
+    if encoder != NVENC_ENCODER {
+        return first.map(|_| ());
     }
-    tracing::warn!(%error, "échec NVENC pendant une édition, nouvelle tentative en libx264");
+    match first {
+        Ok(_) if !render_past_size_limit(output, config.download.max_size_bytes) => return Ok(()),
+        Ok(_) => tracing::warn!(
+            "rendu NVENC trop lourd pendant une édition, nouvelle tentative en libx264"
+        ),
+        Err(error) => {
+            tracing::warn!(%error, "échec NVENC pendant une édition, nouvelle tentative en libx264");
+        }
+    }
     let (encoder, preset) = resolve_video_encoder(&config.video, false);
     let args = edit_args(
         input_options,
@@ -1508,6 +1612,113 @@ mod tests {
             .position(|arg| arg == "-filter_complex")
             .unwrap();
         &args[index + 1]
+    }
+
+    /// What an edit's ffmpeg run goes through, which its time budget follows:
+    /// the source read up to its last kept second, or the output when a
+    /// slowed media lasts longer.
+    #[test]
+    fn an_edit_works_through_its_read_source_or_its_longer_output() {
+        let long = video(3_900.0);
+        let work = |json: &str| recipe(json).plan(&long).unwrap().work_sec();
+        assert_eq!(work("{}"), 3_900.0);
+        assert_eq!(work(r#"{"segments":[[100,200],[3000,3100]]}"#), 3_100.0);
+        assert_eq!(work(r#"{"speed":2}"#), 3_900.0);
+        assert_eq!(work(r#"{"segments":[[0,100]],"speed":0.5}"#), 200.0);
+    }
+
+    /// The value following `flag` in `args`.
+    fn value_of<'a>(args: &'a [String], flag: &str) -> &'a str {
+        let index = args
+            .iter()
+            .position(|arg| arg == flag)
+            .unwrap_or_else(|| panic!("{flag} absent: {args:?}"));
+        &args[index + 1]
+    }
+
+    /// Every rendered edit stops at the first byte past the size limit: the
+    /// last options before the output path.
+    fn assert_size_guard(args: &[String], max_size_bytes: u64) {
+        let count = args.len();
+        assert_eq!(args[count - 3], "-fs", "{args:?}");
+        assert_eq!(
+            args[count - 2],
+            (max_size_bytes + 1).to_string(),
+            "{args:?}"
+        );
+    }
+
+    /// The size limit of a rendered edit (`MEDIA_MAX_SIZE_MB`, 2 GiB by
+    /// default): a long video gets the peak bitrate that keeps its whole
+    /// output, audio included, under the limit, over the output's length
+    /// (after its cuts and speed).
+    #[test]
+    fn a_long_video_edit_is_capped_under_the_size_limit() {
+        let max_size = MediaConfig::default().download.max_size_bytes;
+        let plan = recipe(r#"{"segments":[[0,1800],[2100,3900]],"speed":1.25}"#)
+            .plan(&video(3_900.0))
+            .unwrap();
+        assert_eq!(plan.output_duration_sec, 2_880.0);
+        let args = args_for(&plan);
+        let cap: u64 = value_of(&args, "-maxrate").parse().unwrap();
+        // 90 % of 2 GiB less the 192 kb/s of the audio, over 48 minutes and
+        // the encoder's two-second buffer.
+        assert_eq!(cap, 5_173_116);
+        assert_eq!(value_of(&args, "-bufsize"), (2 * cap).to_string());
+        // The output at its peak, its full buffer spent on top.
+        let output_bits =
+            cap as f64 * (plan.output_duration_sec + 2.0) + 192_000.0 * plan.output_duration_sec;
+        assert!(output_bits < max_size as f64 * 8.0, "{output_bits}");
+        assert_size_guard(&args, max_size);
+
+        // NVENC encodes in constant-quality VBR (`-rc vbr -cq`), the mode
+        // whose peak `-maxrate` bounds: the same cap applies.
+        let nvenc = build_edit_args(
+            &PathBuf::from("in.mp4"),
+            None,
+            &PathBuf::from("out.mp4"),
+            &plan,
+            &MediaConfig::default(),
+            crate::transcode::NVENC_ENCODER,
+            "p4",
+        );
+        assert_eq!(value_of(&nvenc, "-rc"), "vbr");
+        assert_eq!(value_of(&nvenc, "-maxrate"), cap.to_string());
+        assert_eq!(value_of(&nvenc, "-bufsize"), (2 * cap).to_string());
+        assert_size_guard(&nvenc, max_size);
+    }
+
+    /// A short edit is encoded as before the cap: no peak bitrate, only the
+    /// size guard. A silent video keeps the audio's share for its picture,
+    /// an audio output has no picture to cap.
+    #[test]
+    fn a_short_edit_silent_video_or_audio_output_is_not_capped_like_a_long_video() {
+        let max_size = MediaConfig::default().download.max_size_bytes;
+        let short = args_for(&recipe(r#"{"segments":[[1,5]]}"#).plan(&video(6.0)).unwrap());
+        assert!(!short.contains(&"-maxrate".to_owned()), "{short:?}");
+        assert!(!short.contains(&"-bufsize".to_owned()), "{short:?}");
+        assert_size_guard(&short, max_size);
+
+        let silent = EditSource {
+            has_audio: false,
+            ..video(3_900.0)
+        };
+        let silent = args_for(&recipe(r#"{"speed":1.25}"#).plan(&silent).unwrap());
+        // 90 % of 2 GiB over 52 minutes and the buffer, all for the picture.
+        assert_eq!(value_of(&silent, "-maxrate"), "4952556");
+
+        let audio = args_for(&recipe("{}").plan(&audio(3_900.0)).unwrap());
+        assert_eq!(value_of(&audio, "-c:a"), "libmp3lame");
+        assert!(!audio.contains(&"-maxrate".to_owned()), "{audio:?}");
+        assert_size_guard(&audio, max_size);
+
+        let gif = args_for(
+            &recipe(r#"{"output":"gif","segments":[[0,20]]}"#)
+                .plan(&video(3_900.0))
+                .unwrap(),
+        );
+        assert!(!gif.contains(&"-maxrate".to_owned()), "{gif:?}");
+        assert_size_guard(&gif, max_size);
     }
 
     /// Clip as the board sends it, with every field an edit must preserve.
@@ -1884,7 +2095,7 @@ mod tests {
         );
         assert!(args
             .join(" ")
-            .ends_with("-map [a] -vn -c:a libmp3lame -b:a 192k out.mp3"));
+            .ends_with("-map [a] -vn -c:a libmp3lame -b:a 192k -fs 2147483649 out.mp3"));
 
         let extracted = recipe(r#"{"output":"audio","rotate":90}"#)
             .plan(&video(10.0))
@@ -1908,7 +2119,9 @@ mod tests {
             "[vc]fps=12,scale=w='min(480,iw)':h=-1:flags=lanczos,split[g0][g1];[g0]palettegen[gp];[g1][gp]paletteuse[v]"
         ));
         assert!(!graph.contains("atrim"));
-        assert!(args.join(" ").ends_with("-map [v] -an -loop 0 out.gif"));
+        assert!(args
+            .join(" ")
+            .ends_with("-map [v] -an -loop 0 -fs 2147483649 out.gif"));
     }
 
     fn total(pieces: &[Vec<(f64, f64)>]) -> f64 {
@@ -1956,6 +2169,96 @@ mod tests {
         assert!((total(&long) - 3600.0).abs() < 1e-6);
     }
 
+    /// A piece's ffmpeg decodes the source from the piece's first kept
+    /// second to its last one, the cuts between them included: a piece that
+    /// spans a long cut reads most of the source for a few seconds kept (131 s
+    /// for one spanning 65 min of 1080p, close to the 180 s download timeout).
+    /// Its run gets the budget of what it reads.
+    #[test]
+    fn a_reversed_piece_gets_the_budget_of_the_span_it_reads() {
+        let config = MediaConfig::default();
+        assert_eq!(reverse_piece_span_sec(&[(10.0, 15.0)]), 5.0);
+        assert_eq!(
+            reverse_piece_span_sec(&[(0.0, 3.0), (3_895.0, 3_896.0)]),
+            3_896.0
+        );
+        assert_eq!(reverse_piece_span_sec(&[]), 0.0);
+        // A piece within one range: the download timeout, as before.
+        assert_eq!(
+            reverse_piece_budget(&config, &[(10.0, 15.0)]),
+            config.download.timeout
+        );
+        assert_eq!(
+            reverse_piece_budget(&config, &[(0.0, 3.0), (3_895.0, 3_896.0)]),
+            transcode_budget(&config, Some(3_896.0))
+        );
+        assert!(
+            reverse_piece_budget(&config, &[(0.0, 3.0), (3_895.0, 3_896.0)])
+                > Duration::from_secs(2 * 3_896)
+        );
+        // The pieces of a cut of the reports' kind: the one across the cut.
+        let pieces = reverse_pieces(&[(0.0, 3.0), (3_895.0, 3_900.0)], REVERSE_PIECE_SEC);
+        assert_eq!(
+            pieces,
+            vec![
+                vec![(3_896.0, 3_900.0)],
+                vec![(0.0, 3.0), (3_895.0, 3_896.0)]
+            ]
+        );
+        assert_eq!(reverse_piece_span_sec(&pieces[1]), 3_896.0);
+    }
+
+    /// The pieces of a reversed video all stay on disk until they are joined:
+    /// near-lossless, those of a 65 min 1080p video took 4.86 GB, more
+    /// than twice the size limit, and more again for a longer video. Their
+    /// picture is capped so that together they fit in twice the limit, their
+    /// PCM sound counted.
+    #[test]
+    fn the_pieces_of_a_long_reversed_video_are_capped_to_twice_the_limit() {
+        let max = MediaConfig::default().download.max_size_bytes;
+        assert_eq!(reverse_pieces_max_bytes(max), 2 * max);
+        assert_eq!(reverse_pieces_max_bytes(u64::MAX), u64::MAX);
+        let piece_args = |plan: &EditPlan| {
+            let pieces = reverse_pieces(&plan.kept_ranges(), REVERSE_PIECE_SEC);
+            build_reverse_piece_args(
+                &PathBuf::from("in.mp4"),
+                None,
+                &PathBuf::from("piece.mkv"),
+                plan,
+                &pieces[0],
+                1080,
+                max,
+            )
+        };
+        let long = recipe(r#"{"reverse":true}"#).plan(&video(3_900.0)).unwrap();
+        let args = piece_args(&long);
+        let at = args
+            .iter()
+            .position(|arg| arg == "-maxrate")
+            .expect("capped");
+        assert_eq!(
+            args[at + 1],
+            "6389893",
+            "2 × 90 % of 2 GiB over 65 min, minus the PCM"
+        );
+        assert_eq!(args[at + 2..at + 4], ["-bufsize", "12779786"]);
+        assert!(args
+            .join(" ")
+            .ends_with("-maxrate 6389893 -bufsize 12779786 piece.mkv"));
+        let mut silent_source = video(3_900.0);
+        silent_source.has_audio = false;
+        let silent = recipe(r#"{"reverse":true}"#).plan(&silent_source).unwrap();
+        let args = piece_args(&silent);
+        let at = args
+            .iter()
+            .position(|arg| arg == "-maxrate")
+            .expect("capped");
+        assert_eq!(args[at + 1], "7925106", "no sound to count");
+        // A short reversed video keeps its near-lossless pieces.
+        let short = recipe(r#"{"reverse":true}"#).plan(&video(60.0)).unwrap();
+        assert!(!piece_args(&short).iter().any(|arg| arg == "-maxrate"));
+    }
+
     #[test]
     fn a_reversed_piece_is_framed_reversed_and_joined_later() {
         let plan = recipe(
@@ -1976,6 +2279,7 @@ mod tests {
             &plan,
             &pieces[2],
             720,
+            MediaConfig::default().download.max_size_bytes,
         );
         let joined = args.join(" ");
         assert!(joined.starts_with("-y -hide_banner -v error -ss 6.25 -t 5.25 -i in.mp4"));
@@ -2277,6 +2581,7 @@ mod tests {
             &plan,
             &pieces[0],
             1080,
+            MediaConfig::default().download.max_size_bytes,
         );
         let piece_graph = graph_of(&piece_args);
         assert!(piece_graph.contains("overlay=160:120"), "{piece_graph}");

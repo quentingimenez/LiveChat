@@ -59,8 +59,8 @@ use lc_domain::soundboard::{
     SOUNDBOARD_VOLUME_DEFAULT, SOUNDBOARD_VOLUME_MAX,
 };
 use lc_domain::{
-    GuildId, GuildMemberId, GuildRole, MediaBoardItemId, SoundboardCategory, SoundboardCategoryId,
-    SoundboardEntry,
+    GuildId, GuildMemberId, GuildRole, MediaBoardItemId, MediaStatus, SoundboardCategory,
+    SoundboardCategoryId, SoundboardEntry,
 };
 use lc_protocol::{ServerMessage, SoundboardChangedPayload};
 use serde::{Deserialize, Deserializer};
@@ -486,7 +486,8 @@ fn entry_view_json(view: &SoundboardEntryView, signer: &Signer<'_>) -> Option<Va
                 "kind": view.kind.as_wire_str(),
                 "assetId": view.asset_id.to_canonical(),
                 "durationSec": view.duration_sec,
-                "processing": !view.ready,
+                "processing": view.status == MediaStatus::Processing,
+                "failed": view.status == MediaStatus::Failed,
                 "mediaUrl": media_url,
                 "mediaUrlExpiresAt": signer.expires_at_sec.saturating_mul(1000),
                 "artwork": artwork,

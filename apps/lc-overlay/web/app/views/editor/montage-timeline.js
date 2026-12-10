@@ -69,9 +69,15 @@ registerIcons({
   'eye-off': 'M3 3l18 18M10.6 6.1A10.9 10.9 0 0112 6c6.4 0 10 6 10 6a18.6 18.6 0 01-3.1 3.8M6.2 6.7A18.4 18.4 0 002 12s3.6 6 10 6a11 11 0 004.1-.8M9.9 9.9a3 3 0 004.2 4.2',
 });
 
+// The widest zoom, unless the whole project needs a wider one to fit the
+// visible width (`minPxPerSec`).
 const MIN_PX_PER_SEC = 8;
 const MAX_PX_PER_SEC = 320;
 const BASE_PX_PER_SEC = 42;
+// Room left after the end of a project shown whole.
+const FIT_MARGIN_PX = 24;
+// Room after the end of a project wider than the visible width.
+const END_ROOM_PX = 240;
 const SNAP_PX = 7;
 // A waveform canvas is never wider than this: a long clip at a high zoom
 // would pass the browser's canvas limit. The canvas is stretched instead.
@@ -221,8 +227,17 @@ export function createMontageTimeline({
     return Math.max(0, (clientX - rect.left) / pxPerSec);
   }
 
+  // A project that fits the visible width with the room the whole-project
+  // zoom leaves after its end does not scroll; a wider one gets more room
+  // after its end, to drop a clip there.
   function innerWidth() {
-    return Math.max(scroll.clientWidth, duration() * pxPerSec + 240);
+    const content = duration() * pxPerSec;
+    // Rounded to the pixel: the whole-project zoom is a division, its product
+    // may land a hair past the visible width.
+    if (Math.round(content) + FIT_MARGIN_PX <= scroll.clientWidth) {
+      return scroll.clientWidth;
+    }
+    return content + END_ROOM_PX;
   }
 
   function updatePlayhead() {
@@ -237,9 +252,14 @@ export function createMontageTimeline({
   }
 
   // --- Ruler --------------------------------------------------------------
+  // The ruler covers the visible part of the timeline only: it stays in view
+  // while the lanes scroll (styles: sticky) and is drawn again on each scroll.
+  // Drawn over the whole project, the canvas of a long media passed the
+  // browser's size limit and showed as a broken picture.
   function drawRuler() {
-    const width = Math.max(1, Math.round(innerWidth()));
+    const width = Math.max(1, Math.round(scroll.clientWidth));
     const height = 24;
+    const offset = scroll.scrollLeft;
     const ratio = window.devicePixelRatio || 1;
     ruler.width = Math.round(width * ratio);
     ruler.height = Math.round(height * ratio);
@@ -250,15 +270,23 @@ export function createMontageTimeline({
     context.globalAlpha = 1;
     context.fillStyle = themeColor('--tl-ruler-bg');
     context.fillRect(0, 0, width, height);
-    const candidates = [0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 1200];
-    const major = candidates.find((step) => step * pxPerSec >= 64) || 1200;
+    // Up to two hours between labels: a recording of a whole day, shown whole,
+    // keeps readable labels.
+    const candidates = [0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 1200, 1800, 3600, 7200];
+    // Past the first minute the labels show whole seconds: a half-second step
+    // there would print each label twice.
+    const shortest = (offset + width) / pxPerSec >= 60 ? 1 : 0;
+    const major = candidates.find((step) => step >= shortest && step * pxPerSec >= 64) || 7200;
     const text = themeColor('--tl-ruler-text');
     context.strokeStyle = text;
     context.fillStyle = text;
     context.font = '10px "Segoe UI", system-ui, sans-serif';
     context.textBaseline = 'top';
-    for (let seconds = 0; seconds * pxPerSec <= width; seconds += major) {
-      const x = Math.round(seconds * pxPerSec) + 0.5;
+    // Each tick is placed from its own instant, so the ruler moves with the
+    // lanes; the first one may sit just left of the edge, its label half in
+    // view.
+    for (let seconds = Math.floor(offset / pxPerSec / major) * major; seconds * pxPerSec - offset <= width; seconds += major) {
+      const x = Math.round(seconds * pxPerSec - offset) + 0.5;
       context.globalAlpha = MAJOR_TICK_ALPHA;
       context.beginPath();
       context.moveTo(x, height - 7);
@@ -269,8 +297,8 @@ export function createMontageTimeline({
     }
     const minor = major / 5;
     context.globalAlpha = MINOR_TICK_ALPHA;
-    for (let seconds = 0; seconds * pxPerSec <= width; seconds += minor) {
-      const x = Math.round(seconds * pxPerSec) + 0.5;
+    for (let seconds = Math.floor(offset / pxPerSec / minor) * minor; seconds * pxPerSec - offset <= width; seconds += minor) {
+      const x = Math.round(seconds * pxPerSec - offset) + 0.5;
       context.beginPath();
       context.moveTo(x, height - 3);
       context.lineTo(x, height);
@@ -522,6 +550,10 @@ export function createMontageTimeline({
   }
 
   function render() {
+    fitOnOpen();
+    // The slider's range starts at the widest zoom, which follows the
+    // project's length and the visible width.
+    zoomInput.value = String(ppsToZoomValue(pxPerSec));
     inner.style.width = `${innerWidth()}px`;
     renderLanes();
     updateClock();
@@ -531,8 +563,7 @@ export function createMontageTimeline({
 
   // Stores the recipe the editor tools built for a clip. The recipe changes
   // the clip's length, so the model refuses it like a move when the clip would
-  // overlap the next one, pass the project limit or fall under the minimum
-  // length. An accepted recipe redraws the lanes at once: the clip's width and
+  // overlap the next one or fall under the minimum length. An accepted recipe redraws the lanes at once: the clip's width and
   // the project clock follow the edit.
   function applyClipEdit(clipId, edit) {
     if (!setClipEdit(montage, clipId, edit)) {
@@ -819,10 +850,18 @@ export function createMontageTimeline({
   }
 
   // --- Context menu --------------------------------------------------------
+  // Closes the menu and stops its listener: an action chosen in it closes it
+  // as surely as a click outside. Escape reaches it through the editor's
+  // frame ([`closeTopLayer`]), which handles every key first.
+  let stopMenuDismiss = null;
   function closeContextMenu() {
     if (contextMenu) {
       contextMenu.remove();
       contextMenu = null;
+    }
+    if (stopMenuDismiss) {
+      stopMenuDismiss();
+      stopMenuDismiss = null;
     }
   }
 
@@ -873,18 +912,13 @@ export function createMontageTimeline({
     menu.style.top = `${Math.max(8, Math.min(event.clientY, window.innerHeight - height - 8))}px`;
     contextMenu = menu;
     const dismiss = (dismissEvent) => {
-      if (dismissEvent.type === 'keydown' && dismissEvent.key !== 'Escape') {
-        return;
-      }
       if (dismissEvent.target instanceof Node && menu.contains(dismissEvent.target)) {
         return;
       }
       closeContextMenu();
-      document.removeEventListener('pointerdown', dismiss, true);
-      document.removeEventListener('keydown', dismiss, true);
     };
     document.addEventListener('pointerdown', dismiss, true);
-    document.addEventListener('keydown', dismiss, true);
+    stopMenuDismiss = () => document.removeEventListener('pointerdown', dismiss, true);
   }
 
   // --- Scrubbing -----------------------------------------------------------
@@ -913,14 +947,52 @@ export function createMontageTimeline({
   inner.addEventListener('contextmenu', openContextMenu);
 
   // --- Zoom ---------------------------------------------------------------
+  // The scale at which the whole project fits the visible width, with a
+  // little room after its end; null while the timeline has no width or no
+  // clip.
+  function fitPxPerSec() {
+    const room = scroll.clientWidth - FIT_MARGIN_PX;
+    const total = duration();
+    return room > 0 && total > 0 ? room / total : null;
+  }
+
+  // The widest zoom: the usual one, or wider when the whole project would not
+  // fit the visible width at it. The tightest zoom never changes.
+  function minPxPerSec() {
+    const fit = fitPxPerSec();
+    return fit === null ? MIN_PX_PER_SEC : Math.min(MIN_PX_PER_SEC, fit);
+  }
+
   function zoomValueToPps(value) {
+    const min = minPxPerSec();
     const ratio = Number(value) / 100;
-    return MIN_PX_PER_SEC + (MAX_PX_PER_SEC - MIN_PX_PER_SEC) * ratio * ratio;
+    return min + (MAX_PX_PER_SEC - min) * ratio * ratio;
   }
 
   function ppsToZoomValue(pps) {
-    const ratio = Math.sqrt((Math.max(MIN_PX_PER_SEC, pps) - MIN_PX_PER_SEC) / (MAX_PX_PER_SEC - MIN_PX_PER_SEC));
+    const min = minPxPerSec();
+    const ratio = Math.sqrt((Math.max(min, pps) - min) / (MAX_PX_PER_SEC - min));
     return Math.round(ratio * 100);
+  }
+
+  // A media longer than the visible width opens zoomed out on its whole
+  // length; a shorter one keeps the usual zoom. Done once, as soon as the
+  // timeline has both a width and a clip (it is built off the page, and laid
+  // out before the user can zoom): a zoom picked afterwards is never changed.
+  // True when it zoomed out.
+  let fitPending = true;
+  function fitOnOpen() {
+    const fit = fitPending ? fitPxPerSec() : null;
+    if (fit === null) {
+      return false;
+    }
+    fitPending = false;
+    if (fit >= pxPerSec) {
+      return false;
+    }
+    pxPerSec = fit;
+    scroll.scrollLeft = 0;
+    return true;
   }
 
   zoomInput.addEventListener('input', () => {
@@ -940,7 +1012,7 @@ export function createMontageTimeline({
         event.preventDefault();
         const pointerTime = xToTime(event.clientX);
         const factor = event.deltaY < 0 ? 1.12 : 0.89;
-        pxPerSec = Math.max(MIN_PX_PER_SEC, Math.min(MAX_PX_PER_SEC, pxPerSec * factor));
+        pxPerSec = Math.max(minPxPerSec(), Math.min(MAX_PX_PER_SEC, pxPerSec * factor));
         zoomInput.value = String(ppsToZoomValue(pxPerSec));
         renderLanes();
         updatePlayhead();
@@ -954,6 +1026,22 @@ export function createMontageTimeline({
     },
     { passive: false },
   );
+
+  scroll.addEventListener('scroll', drawRuler, { passive: true });
+  // The visible width follows the editor's layout, not only the window: the
+  // ruler is drawn again to cover it. The first width, once the timeline is
+  // placed in the page, also lets a long media open zoomed out.
+  function onWidthChange() {
+    if (fitOnOpen()) {
+      render();
+    } else {
+      drawRuler();
+    }
+  }
+  const widthWatch = typeof ResizeObserver === 'function' ? new ResizeObserver(onWidthChange) : null;
+  if (widthWatch) {
+    widthWatch.observe(scroll);
+  }
 
   function keepPlayheadVisible() {
     const x = timeToX(montage.playhead);
@@ -1205,17 +1293,44 @@ export function createMontageTimeline({
   document.addEventListener('livechat:uploads', onUploadsChanged);
 
   // Picks an existing board item: unlike a local import it does not upload
-  // anything, it only references the item in the compose payload.
+  // anything, it only references the item in the compose payload. A media
+  // still being imported is listed but cannot be picked yet (the server
+  // refuses its file until it is ready); one whose import failed never will
+  // be, it is left out. The list follows the board while it is open: on
+  // each announcement of the active guild's board list (`livechat:items`)
+  // every row takes its item's state and the file the server now signs; an
+  // import that ends becomes pickable, a media imported again waits, and one
+  // whose import failed, or gone from the whole list, leaves the list.
+  //
+  // One list at a time: asked again, the list on screen closes and only the
+  // last request in flight shows its own. Nothing shows once the editor is
+  // closed, whatever the server answers.
+  let closeBoardPicker = null;
+  let boardPickerRequest = null;
   async function openBoardPicker() {
-    let sources;
+    if (closeBoardPicker) {
+      closeBoardPicker();
+    }
+    const request = {};
+    boardPickerRequest = request;
+    const stale = () => disposed || request !== boardPickerRequest;
+    let entries;
     try {
       const body = await apiForGuild(guildId, 'GET', '/overlay/media-board/items?limit=200');
-      sources = (body.items || []).map(sourceFromItem).filter(Boolean);
+      entries = (body.items || [])
+        .filter((item) => !item.failed)
+        .map((item) => ({ source: sourceFromItem(item), importing: Boolean(item.processing) }))
+        .filter((entry) => entry.source);
     } catch (error) {
-      notify(error.message || 'Impossible de charger le board.', true);
+      if (!stale()) {
+        notify(error.message || 'Impossible de charger le board.', true);
+      }
       return;
     }
-    if (sources.length === 0) {
+    if (stale()) {
+      return;
+    }
+    if (entries.length === 0) {
       notify('Aucun média vidéo ou audio utilisable sur le board.', true);
       return;
     }
@@ -1224,40 +1339,71 @@ export function createMontageTimeline({
       role: 'dialog',
       'aria-label': 'Ajouter un média du board',
     });
+    const rows = entries.map((entry) => ({ ...entry, button: null, length: null }));
     const close = () => {
       panel.remove();
-      document.removeEventListener('keydown', onKey, true);
+      document.removeEventListener('livechat:items', onItems);
+      closeBoardPicker = null;
     };
-    const onKey = (event) => {
-      if (event.key === 'Escape') {
+    const pick = async (source) => {
+      close();
+      const measured = await probeMedia(source.mediaUrl, source.kind);
+      if (disposed) {
+        return;
+      }
+      const exact = measured.durationSec > 0 ? { ...source, durationSec: measured.durationSec } : source;
+      if (!addItemSource(exact)) {
+        notify(`Un montage est limité à ${MAX_SOURCES} médias.`, true);
+      }
+    };
+    const onItems = () => {
+      if (state.activeGuildId !== guildId) {
+        return;
+      }
+      for (const row of [...rows]) {
+        const current = state.items.find((item) => String(item.id) === row.source.itemId);
+        if (!current && !state.itemsComplete) {
+          // A partial list (first page) does not say the item is gone.
+          continue;
+        }
+        const source = current && !current.failed ? sourceFromItem(current) : null;
+        if (!source) {
+          rows.splice(rows.indexOf(row), 1);
+          row.button.remove();
+          continue;
+        }
+        row.source = source;
+        row.importing = Boolean(current.processing);
+        row.button.disabled = row.importing;
+        row.length.textContent = row.importing ? 'Import en cours' : formatClock(source.durationSec);
+      }
+      if (rows.length === 0) {
         close();
+        notify('Aucun média vidéo ou audio utilisable sur le board.', true);
       }
     };
     const list = h(
       'div',
       { class: 'montage-picker' },
-      ...sources.map((source) =>
-        h(
+      ...rows.map((row) => {
+        row.length = h('span', null, row.importing ? 'Import en cours' : formatClock(row.source.durationSec));
+        row.button = h(
           'button',
           {
             class: 'pick',
             type: 'button',
-            onClick: async () => {
-              close();
-              const measured = await probeMedia(source.mediaUrl, source.kind);
-              if (disposed) {
-                return;
-              }
-              const exact = measured.durationSec > 0 ? { ...source, durationSec: measured.durationSec } : source;
-              if (!addItemSource(exact)) {
-                notify(`Un montage est limité à ${MAX_SOURCES} médias.`, true);
+            disabled: row.importing,
+            onClick: () => {
+              if (!row.importing) {
+                void pick(row.source);
               }
             },
           },
-          h('span', null, source.title),
-          h('span', null, formatClock(source.durationSec)),
-        ),
-      ),
+          h('span', null, row.source.title),
+          row.length,
+        );
+        return row.button;
+      }),
     );
     panel.append(
       h('div', { class: 'montage-board-picker-head' },
@@ -1267,7 +1413,35 @@ export function createMontageTimeline({
       list,
     );
     (document.getElementById('dialog-root') || document.body).append(panel);
-    document.addEventListener('keydown', onKey, true);
+    document.addEventListener('livechat:items', onItems);
+    closeBoardPicker = close;
+  }
+
+  // --- Layers over the editor ---------------------------------------------
+  // The menu and the board list lie over the editor. Escape, routed by the
+  // editor's frame, closes the one on top, one per press: true when it did.
+  // A list still loading will not show: the key goes on to the editor.
+  function closeTopLayer() {
+    if (contextMenu) {
+      closeContextMenu();
+      return true;
+    }
+    if (closeBoardPicker) {
+      closeBoardPicker();
+      return true;
+    }
+    boardPickerRequest = null;
+    return false;
+  }
+
+  // The frame covers the editor (a question, a busy message): every layer
+  // closes, and a list still loading will not show over the cover.
+  function closeLayers() {
+    closeContextMenu();
+    if (closeBoardPicker) {
+      closeBoardPicker();
+    }
+    boardPickerRequest = null;
   }
 
   function addItemSource(source) {
@@ -1314,7 +1488,13 @@ export function createMontageTimeline({
   function destroy() {
     disposed = true;
     closeContextMenu();
+    if (closeBoardPicker) {
+      closeBoardPicker();
+    }
     window.removeEventListener('resize', onResize);
+    if (widthWatch) {
+      widthWatch.disconnect();
+    }
     stopThemeRepaint();
     document.removeEventListener('livechat:uploads', onUploadsChanged);
     imports.clear();
@@ -1339,7 +1519,6 @@ export function createMontageTimeline({
   }
 
   // --- Init ---------------------------------------------------------------
-  zoomInput.value = String(ppsToZoomValue(pxPerSec));
   render();
   drawRuler();
   updateClock();
@@ -1390,5 +1569,7 @@ export function createMontageTimeline({
     composePayload,
     pendingImports,
     setSourcePeaks,
+    closeTopLayer,
+    closeLayers,
   };
 }

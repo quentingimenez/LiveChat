@@ -430,7 +430,13 @@ fn board_row_payload(
         // peut déjà le jouer (le serveur sert les octets du flux).
         object.insert(
             "processing".to_owned(),
-            serde_json::json!(!asset.is_ready()),
+            serde_json::json!(asset.status == lc_domain::MediaStatus::Processing),
+        );
+        // A card whose media was replaced keeps its place when the new media
+        // fails: it never becomes ready, the overlay stops waiting for it.
+        object.insert(
+            "failed".to_owned(),
+            serde_json::json!(asset.status == lc_domain::MediaStatus::Failed),
         );
         object.insert(
             "createdByMemberId".to_owned(),

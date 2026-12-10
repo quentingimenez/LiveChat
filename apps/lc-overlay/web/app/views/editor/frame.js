@@ -37,8 +37,13 @@ function isTyping(target) {
 // controls; the editor fills them once its media is loaded.
 export function openEditorFrame({ title, titleValue = '', rename = null }) {
   const root = document.getElementById('dialog-root');
-  let editor = null; // { onKey(event, typing) -> handled, isDirty(), undo(), redo(), canUndo(), canRedo(), destroy() }
+  let editor = null; // { onKey(event, typing) -> handled, isDirty(), undo(), redo(), canUndo(), canRedo(), destroy(), closeLayers()? }
   let closed = false;
+  // A busy message covers the editor: work is being saved or sent.
+  let busy = false;
+  // Called once when the frame closes, before any editor is built (a media
+  // still being imported keeps the frame waiting).
+  const closeHandlers = new Set();
 
   const titleField = createTitleField({ title, value: titleValue, rename });
 
@@ -82,15 +87,28 @@ export function openEditorFrame({ title, titleValue = '', rename = null }) {
     if (editor && editor.destroy) {
       editor.destroy();
     }
+    for (const handler of [...closeHandlers]) {
+      handler();
+    }
+    closeHandlers.clear();
     // Only the editor leaves: a dialog under it (« Ajouter un média ») stays.
     node.remove();
+  }
+
+  // Covers the editor with the veil. What the editor opened over itself (the
+  // timeline's menu, the board list) closes first: the veil is on top.
+  function cover(content) {
+    if (editor && editor.closeLayers) {
+      editor.closeLayers();
+    }
+    veil.replaceChildren(content);
+    veil.hidden = false;
   }
 
   // Shows one dialog over the editor. The first button takes the focus; Échap
   // closes the veil without running anything.
   function showVeil(content) {
-    veil.replaceChildren(content);
-    veil.hidden = false;
+    cover(content);
     const target = veil.querySelector('button');
     (target || node).focus();
   }
@@ -147,7 +165,11 @@ export function openEditorFrame({ title, titleValue = '', rename = null }) {
     }
     event.stopPropagation();
     if (!veil.hidden) {
-      if (event.key === 'Escape') {
+      // A busy message holds every key until its work is done: nothing under
+      // it may change what is being saved. A dialog closes on Escape.
+      if (busy) {
+        event.preventDefault();
+      } else if (event.key === 'Escape') {
         event.preventDefault();
         hideVeil();
       }
@@ -213,6 +235,11 @@ export function openEditorFrame({ title, titleValue = '', rename = null }) {
     close,
     requestClose,
     isClosed: () => closed,
+    // `handler()` runs when the frame closes. Returns the unsubscribe.
+    onClose(handler) {
+      closeHandlers.add(handler);
+      return () => closeHandlers.delete(handler);
+    },
     setEditor(next) {
       editor = next;
       frame.refreshHistory();
@@ -250,19 +277,24 @@ export function openEditorFrame({ title, titleValue = '', rename = null }) {
         ),
       );
     },
-    // A blocking message over the whole editor (export in progress, failure).
+    // A blocking message over the whole editor while work is saved or sent.
+    // Only `setBusy(null)` (or closing) takes it away.
     setBusy(text) {
+      busy = Boolean(text);
       if (!text) {
         veil.hidden = true;
         return;
       }
-      veil.replaceChildren(h('div', { class: 'editor-confirm' }, h('p', null, text)));
-      veil.hidden = false;
+      cover(h('div', { class: 'editor-confirm' }, h('p', null, text)));
     },
     // A confirmation over the editor; `action` runs only once confirmed.
     confirm: askConfirm,
-    showError(text) {
-      stage.replaceChildren(h('div', { class: 'empty' }, h('h2', null, 'Média illisible'), h('p', null, text)));
+    // What the stage says while the editor is not built yet.
+    showWaiting(text) {
+      stage.replaceChildren(h('p', { class: 'editor-loading', role: 'status' }, text));
+    },
+    showError(text, heading = 'Média illisible') {
+      stage.replaceChildren(h('div', { class: 'empty' }, h('h2', null, heading), h('p', null, text)));
       frame.setActions([]);
     },
   };

@@ -13,7 +13,8 @@
 //    commune, son horloge donne le temps du projet, un réglage de volume ne
 //    relance pas la lecture, un clip déplacé la relance ;
 //  - un montage trop lourd à décoder n'est pas mixé (la lecture garde son
-//    ancien comportement) et le dit une fois ;
+//    ancien comportement) et le signale tant qu'il l'est ; l'éditeur décide
+//    s'il faut le dire (editor-multitrack.test.mjs) ;
 //  - une source sans son décodable reste muette sans bloquer le reste ;
 //  - les formes d'onde : les crêtes d'une source et la fenêtre qu'en montre un
 //    clip rogné ou coupé.
@@ -395,7 +396,6 @@ function mixFor(montage, options = {}) {
   const context = new FakeContext();
   const loads = [];
   const peaks = [];
-  let unavailable = 0;
   const mix = createMontageMix({
     montage,
     createContext: () => context,
@@ -406,11 +406,8 @@ function mixFor(montage, options = {}) {
     masterGain: () => options.master ?? 1,
     budgetBytes: options.budgetBytes,
     onPeaks: (sourceId, values) => peaks.push([sourceId, values]),
-    onUnavailable: () => {
-      unavailable += 1;
-    },
   });
-  return { mix, context, loads, peaks, unavailable: () => unavailable };
+  return { mix, context, loads, peaks };
 }
 
 const playing = (context) => context.sources.filter((node) => node.started && !node.stopped);
@@ -540,16 +537,22 @@ test('un clip muet au départ est quand même programmé : le rétablir s’ente
   assert.equal(node.outputs[0].gain.value, 1);
 });
 
-test('un montage trop lourd à décoder n’est pas mixé, et le dit une fois', async () => {
-  const { montage } = threeLanes(60);
+test('un montage trop lourd à décoder n’est pas mixé, et le signale tant qu’il l’est', async () => {
+  const { montage, clips } = threeLanes(60);
   const budgetBytes = 2 * estimateDecodedBytes(60, 48000);
-  const { mix, loads, unavailable } = mixFor(montage, { budgetBytes });
+  const { mix, loads } = mixFor(montage, { budgetBytes });
+  assert.equal(mix.tooHeavy(), false, 'rien n’est jugé avant la première préparation');
   await mix.prepare();
   await mix.prepare();
   assert.equal(mix.ready(), false);
   assert.equal(loads.length, 0, 'rien n’est décodé');
-  assert.equal(unavailable(), 1);
+  assert.equal(mix.tooHeavy(), true);
   assert.equal(mix.play(0), false);
+  // One lane less fits the budget: the next preparation says so.
+  montage.clips = montage.clips.filter((clip) => clip.id !== clips[2].id);
+  await mix.prepare();
+  assert.equal(mix.tooHeavy(), false);
+  assert.equal(mix.ready(), true);
 });
 
 test('une source sans son décodable reste muette sans bloquer le mix', async () => {
@@ -644,10 +647,10 @@ test('une source que plus aucun clip n’utilise est libérée', async () => {
 
 test('un montage qui tient tout juste dans le budget est mixé', async () => {
   const budgetBytes = 3 * estimateDecodedBytes(10, 48000);
-  const { mix, unavailable } = mixFor(threeLanes(10).montage, { budgetBytes });
+  const { mix } = mixFor(threeLanes(10).montage, { budgetBytes });
   await mix.prepare();
   assert.equal(mix.ready(), true);
-  assert.equal(unavailable(), 0);
+  assert.equal(mix.tooHeavy(), false);
 });
 
 test('sans volume d’aperçu fourni, le mix joue à plein volume, dans un seul contexte audio', async () => {

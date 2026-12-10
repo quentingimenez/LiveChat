@@ -24,6 +24,7 @@ import {
   entryBody,
   ERROR_MESSAGES,
   errorMessage,
+  importFailedEntry,
   lostShortcuts,
   moveCategory as moveCategoryIn,
   moveEntry as moveEntryIn,
@@ -408,7 +409,8 @@ export function createSoundboardStore(deps) {
     },
 
     play(itemId) {
-      return run('soundboard_play', { itemId }, { failed: cacheStateOf(store.cache, itemId) === 'failed' });
+      const failed = cacheStateOf(store.cache, itemId) === 'failed';
+      return run('soundboard_play', { itemId }, { failed, importFailed: failed && importFailedEntry(entryOf(itemId)) });
     },
 
     // The settings' test sound: heard in the headphones only.

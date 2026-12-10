@@ -32,13 +32,13 @@ import { activeGuild, state } from '../core/state.js';
 import { notify } from '../core/toast.js';
 import { confirmDialog, openDialog } from '../core/ui.js';
 import {
-  cacheStateOf,
   cacheSummary,
   canReorder,
   conflictFor,
   formatVolume,
   lostReason,
   lostShortcuts,
+  padCacheState,
   playingOf,
   sections,
   SORT_LABELS,
@@ -364,9 +364,11 @@ function syncPad(node) {
   if (fill) {
     paintFill(fill, itemId, playing);
   }
-  const cached = cacheStateOf(store.cache, itemId);
+  // Said like the status line: a failed import is not a file missing here.
+  const cached = padCacheState(store.cache, entryOf(itemId));
   node.classList.toggle('is-pending', cached === 'pending');
   node.classList.toggle('is-failed', cached === 'failed');
+  node.classList.toggle('is-import-failed', cached === 'importFailed');
 }
 
 function syncPlayback() {
@@ -384,6 +386,10 @@ function cacheText() {
   }
   if (summary.failed > 0) {
     parts.push(`${summary.failed} indisponible${summary.failed > 1 ? 's' : ''} ici`);
+  }
+  if (summary.importFailed > 0) {
+    const plural = summary.importFailed > 1 ? 's' : '';
+    parts.push(`${summary.importFailed} import${plural} échoué${plural}`);
   }
   return parts.join(', ');
 }

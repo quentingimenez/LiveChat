@@ -41,6 +41,8 @@ pub struct Entry {
     pub media_url: Option<String>,
     /// The server is still converting the file.
     pub processing: bool,
+    /// The server's import of the media failed: it will never be ready.
+    pub failed: bool,
 }
 
 /// The soundboard of one guild, in the member's order.
@@ -157,6 +159,7 @@ fn entry(value: &Value) -> Option<Entry> {
         asset_id: text(item, "assetId"),
         media_url: text(item, "mediaUrl"),
         processing: item.get("processing").and_then(Value::as_bool) == Some(true),
+        failed: item.get("failed").and_then(Value::as_bool) == Some(true),
     })
 }
 

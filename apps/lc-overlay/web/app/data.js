@@ -485,6 +485,7 @@ async function loadItemsForGuild(guildId, quiet) {
               state.itemsLoaded = true;
               state.itemsError = null;
               state.itemsComplete = false;
+              announceItems();
               if (state.tab === 'board' && state.page === 'guild') {
                 renderView();
               }
@@ -504,6 +505,7 @@ async function loadItemsForGuild(guildId, quiet) {
     // as if it were the whole guild board.
     writeGuildCache(guildId, 'items', state.items);
     scheduleItemsRefresh();
+    announceItems();
   } catch (error) {
     if (!isLatest(token) || guildId !== state.activeGuildId) {
       return;
@@ -514,6 +516,7 @@ async function loadItemsForGuild(guildId, quiet) {
       state.items = [];
       state.itemsError = null;
       writeGuildCache(guildId, 'items', []);
+      announceItems();
     } else {
       // A transient failure (rate limit, server restarting) keeps the cards
       // already shown instead of emptying the board.
@@ -534,6 +537,12 @@ function repaintBoard() {
   if (state.tab === 'board' && state.page === 'guild') {
     renderView();
   }
+}
+
+// The board list of the active guild changed: loaded, one item read again or
+// removed. An editor waiting for a media still being imported follows it.
+function announceItems() {
+  document.dispatchEvent(new CustomEvent('livechat:items'));
 }
 
 // Applies one `overlay://board-changed` hint without reloading the whole board:
@@ -559,6 +568,7 @@ const applyBoardChangeWith = createBoardChangeApplier({
     state.selection = pruneSelection(state.selection, state.items.map((item) => item.id));
     writeGuildCache(guildId, 'items', state.items);
     repaintBoard();
+    announceItems();
   },
   afterUpsert: scheduleItemsRefresh,
 });

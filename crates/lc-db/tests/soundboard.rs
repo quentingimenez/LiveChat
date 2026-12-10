@@ -959,7 +959,11 @@ async fn listed_sounds_carry_their_board_item() {
     assert_eq!(first.asset_id, sound_asset.id);
     assert_eq!(first.kind, MediaKind::Audio);
     assert_eq!(first.duration_sec, Some(12));
-    assert!(!first.ready, "a media still normalized is not ready");
+    assert_eq!(
+        first.status,
+        MediaStatus::Processing,
+        "a media still normalized"
+    );
     assert!(first.favorite);
     let artwork = first.artwork.expect("ready picture");
     assert_eq!(artwork.asset_id, picture.id);
@@ -967,7 +971,7 @@ async fn listed_sounds_carry_their_board_item() {
 
     let second = &views[1];
     assert_eq!(second.kind, MediaKind::Video);
-    assert!(second.ready);
+    assert_eq!(second.status, MediaStatus::Ready);
     assert!(!second.favorite, "Bob's favorite is not Alice's");
     assert_eq!(second.artwork, None);
 

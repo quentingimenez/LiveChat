@@ -453,6 +453,49 @@ async fn a_media_joins_the_soundboard_once_it_has_a_sound() {
     assert_eq!(fixture.pushes(), 0, "nothing was written");
 }
 
+/// A sound whose media is downloaded again (a forced refresh keeps the asset
+/// row and its sound) is being imported while that runs; if the download
+/// fails, the media will never be ready: listed as failed, not as an import
+/// that never ends.
+#[tokio::test]
+async fn a_sound_whose_import_failed_is_not_listed_as_processing() {
+    let fixture = Fixture::new().await;
+    let alice = fixture.join(GuildRole::Member, "Alice").await;
+    let sound = fixture.item_aged("son.mp3", MediaKind::Audio, 1).await;
+    let item = |board: &Value| board["entries"][0]["item"].clone();
+    let ready = item(&fixture.soundboard(&alice.token).await);
+    assert_eq!(
+        (&ready["processing"], &ready["failed"]),
+        (&json!(false), &json!(false))
+    );
+
+    let assets = fixture.harness.db.media_assets();
+    assets
+        .update_status(sound.media_asset_id, MediaStatus::Processing, None)
+        .await
+        .unwrap();
+    let importing = item(&fixture.soundboard(&alice.token).await);
+    assert_eq!(
+        (&importing["processing"], &importing["failed"]),
+        (&json!(true), &json!(false))
+    );
+
+    assets
+        .update_status(
+            sound.media_asset_id,
+            MediaStatus::Failed,
+            Some("[DOWNLOAD_FAILED] 404"),
+        )
+        .await
+        .unwrap();
+    let failed = item(&fixture.soundboard(&alice.token).await);
+    assert_eq!(
+        (&failed["processing"], &failed["failed"]),
+        (&json!(false), &json!(true)),
+        "a failed import is not an import in progress"
+    );
+}
+
 #[tokio::test]
 async fn categories_are_renamed_reordered_and_deleted() {
     let fixture = Fixture::new().await;

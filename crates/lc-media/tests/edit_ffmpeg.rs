@@ -615,3 +615,161 @@ async fn a_long_video_is_reversed_in_pieces() {
         .collect();
     assert_eq!(left, vec!["edit.mp4".to_string()]);
 }
+
+/// 20 s of 640×360 noise at 30 fps, with a sine track: x264 cannot squeeze
+/// it, an ultrafast encode of it weighs tens of megabytes.
+fn noisy_video(config: &MediaConfig, directory: &Path) -> PathBuf {
+    noisy_video_sized(config, directory, "noisy.mp4", 20, "640x360")
+}
+
+/// `seconds` of noise of `size` with a sine track: no encoder at a sane
+/// quality compresses it, so a size cap always binds.
+fn noisy_video_sized(
+    config: &MediaConfig,
+    directory: &Path,
+    name: &str,
+    seconds: u32,
+    size: &str,
+) -> PathBuf {
+    let path = directory.join(name);
+    let picture = format!("testsrc2=duration={seconds}:size={size}:rate=30,noise=alls=40:allf=t");
+    let sound = format!("sine=frequency=440:duration={seconds}");
+    ffmpeg(
+        config,
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            &picture,
+            "-f",
+            "lavfi",
+            "-i",
+            &sound,
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-crf",
+            "18",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-shortest",
+            path.to_str().unwrap(),
+        ],
+    );
+    path
+}
+
+/// A cut and a speed change: 14.4 s out of the 20 s of `noisy_video`.
+const NOISY_EDIT: &str = r#"{"segments":[[0,8],[10,20]],"speed":1.25}"#;
+
+/// The size limit (`MEDIA_MAX_SIZE_MB`) of an edit that would pass it: the
+/// encoder's peak bitrate keeps the whole output under it, and the edit is
+/// accepted with all its length. Without the cap the same edit weighs
+/// several times the limit.
+#[tokio::test]
+#[ignore = "nécessite ffmpeg/ffprobe installés"]
+async fn an_edit_is_capped_to_fit_the_size_limit() {
+    let directory = tempfile::TempDir::new().unwrap();
+    let config = config(directory.path());
+    let video = noisy_video(&config, directory.path());
+    let limit: u64 = 4 * 1024 * 1024;
+
+    let pipeline = MediaPipeline::new(config.clone()).unwrap();
+    let (_, path, _kept) = render(&pipeline, &video, MediaKind::Video, NOISY_EDIT).await;
+    let uncapped = std::fs::metadata(&path).unwrap().len();
+    assert!(
+        uncapped > 3 * limit,
+        "sans plafond, l'édition pèse {uncapped} octets : la limite ne serait pas éprouvée"
+    );
+
+    let mut capped = config.clone();
+    capped.download.max_size_bytes = limit;
+    let pipeline = MediaPipeline::new(capped).unwrap();
+    let (probed, path, _kept) = render(&pipeline, &video, MediaKind::Video, NOISY_EDIT).await;
+    let size = std::fs::metadata(&path).unwrap().len();
+    assert!(size <= limit, "{size} octets pour une limite de {limit}");
+    assert_duration(&probed, 14.4);
+    assert!(probed.has_video && probed.has_audio);
+
+    // Short outputs too: the encoder starts with its buffer 90 % full, close
+    // to two seconds of the peak bitrate on top of the rest. Spread over the
+    // output alone, the limit let 8 s of 1080p weigh 3 037 198 bytes for a
+    // limit of 3 000 000, refused.
+    let video = noisy_video_sized(
+        &config,
+        directory.path(),
+        "noisy-1080p.mp4",
+        30,
+        "1920x1080",
+    );
+    for (recipe, output_sec, limit) in [
+        (r#"{"segments":[[0,8]]}"#, 8.0, 3_000_000_u64),
+        (NOISY_EDIT, 14.4, 4 * 1024 * 1024),
+        (r#"{"segments":[[0,30]]}"#, 30.0, 8_000_000),
+    ] {
+        let mut capped = config.clone();
+        capped.download.max_size_bytes = limit;
+        let pipeline = MediaPipeline::new(capped).unwrap();
+        let (probed, path, _kept) = render(&pipeline, &video, MediaKind::Video, recipe).await;
+        let size = std::fs::metadata(&path).unwrap().len();
+        let share = 100.0 * size as f64 / limit as f64;
+        println!("{output_sec} s en 1080p : {size} octets, {share:.1} % de {limit}");
+        assert!(size <= limit, "{output_sec} s : {size} octets pour {limit}");
+        assert_duration(&probed, output_sec);
+    }
+}
+
+/// An edit that cannot fit even at the lowest peak bitrate: ffmpeg stops at
+/// the first byte past the limit (`-fs`) instead of encoding the whole media,
+/// and the edit is refused as too large, with the usual message.
+#[tokio::test]
+#[ignore = "nécessite ffmpeg/ffprobe installés"]
+async fn an_edit_past_the_size_limit_stops_at_the_limit() {
+    let directory = tempfile::TempDir::new().unwrap();
+    let mut config = config(directory.path());
+    let video = noisy_video(&config, directory.path());
+    let limit: u64 = 200 * 1024;
+    config.download.max_size_bytes = limit;
+    let recipe: EditRecipe = serde_json::from_str(NOISY_EDIT).unwrap();
+    let source = lc_media::EditSource {
+        kind: MediaKind::Video,
+        duration_sec: 20.0,
+        has_audio: true,
+        width: Some(640),
+        height: Some(360),
+    };
+    let plan = recipe.plan(&source).unwrap();
+
+    // The render itself: cut just past the limit, a fraction of its length.
+    let output = directory.path().join("cut.mp4");
+    lc_media::apply_edit(&video, None, &output, &plan, &config)
+        .await
+        .expect("ffmpeg ends when the limit is reached");
+    let size = std::fs::metadata(&output).unwrap().len();
+    assert!(
+        size > limit && size < 2 * limit,
+        "{size} octets : le rendu n'est pas coupé à la limite de {limit}"
+    );
+    let probed = probe(&config.tools.ffprobe, &output, PROBE_TIMEOUT)
+        .await
+        .expect("sonde du rendu coupé");
+    let duration = probed.duration_sec.expect("durée");
+    assert!(duration < 7.2, "{duration} s rendues sur 14,4");
+
+    // Through the pipeline: refused as too large, the message unchanged.
+    let pipeline = MediaPipeline::new(config).unwrap();
+    let Err(error) = pipeline
+        .render_edit(&video, MediaKind::Video, &recipe)
+        .await
+    else {
+        panic!("une édition plus grosse que la limite est acceptée");
+    };
+    assert!(error.is(lc_media::MediaErrorCode::FileTooLarge), "{error}");
+    assert_eq!(
+        error.message(),
+        "le média édité dépasse la taille maximale autorisée"
+    );
+}

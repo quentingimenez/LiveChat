@@ -436,6 +436,7 @@ Payload d'un item (`item_payload`, `media_board.rs:1457-1480`, complété par
   "displayDurationSec": null, "displayScalePercent": null,
   "startOffsetSec": null,
   "processing": false,
+  "failed": false,
   "mediaUrl": "https://api…/overlay/media-board/media/<uuid>?clientId=…&exp=…&sig=…",
   "mediaUrlExpiresAt": 1762785600000,
   "media": { "id": "<uuid>", "kind": "video", "mime": "video/mp4",
@@ -445,12 +446,35 @@ Payload d'un item (`item_payload`, `media_board.rs:1457-1480`, complété par
 }
 ```
 
-`processing` est vrai tant que l'asset n'est pas `READY` : la carte vient d'un
+`processing` est vrai tant que l'asset est `PROCESSING` : la carte vient d'un
 ajout issu d'un flux progressif (§7.2) et le média est encore en cours
 d'ingestion. L'overlay affiche un bandeau « En cours… » mais laisse la lecture
 possible ; le champ repasse à `false` quand la normalisation termine et que
 `board.changed {change:"updated"}` est diffusé. Un asset `READY` expose
 toujours `false`, jamais absent.
+
+`failed` est vrai quand l'asset est `FAILED`. Un ajout dont le flux échoue
+retire sa carte (`board.changed {change:"deleted"}`) ; une carte qui existait
+avant (son média remplacé par un flux progressif, `created:false`) reste au
+board et reçoit `board.changed {change:"updated"}` avec `processing:false`,
+`failed:true`. Son média ne sera jamais prêt : la carte de l'overlay affiche
+« Import échoué » (sans spinner, ses actions restent ; l'infobulle dit quoi
+faire : « Supprime-le ou importe-le à nouveau. »), l'éditeur cesse d'attendre
+et dit que l'import n'a pas abouti, le sélecteur « Ajouter un média du board »
+du montage ne la propose pas. Ouvert, ce sélecteur suit la liste du board
+(`livechat:items`) : un média dont l'import finit devient choisissable, avec
+le fichier signé de sa fin d'import ; un média importé à nouveau attend ; un
+import échoué, ou un média absent de la liste complète, quitte la liste (une
+première page seule ne dit rien des médias qu'elle n'a pas). Redemandé, le
+sélecteur remplace celui ouvert ; l'éditeur fermé pendant la lecture de la
+liste, rien ne s'ouvre ni ne s'affiche. Échap ferme la couche du dessus, une
+par appui : le menu de la timeline, le sélecteur, la question avant de
+fermer, puis l'éditeur (le cadre de l'éditeur route la touche). Une liste en
+cours de lecture ne s'ouvre plus après un Échap ni sous un voile (question,
+message d'attente) : le voile ferme d'abord le menu et le sélecteur. L'envoi du
+montage affiche un message d'attente, qui retient toutes les touches (Échap
+compris) jusqu'à la réponse : rien ne change le montage pendant son envoi.
+Toujours présent, `false` pour un asset `READY` ou `PROCESSING`.
 
 `createdByAuthorId` est l'identité **stable** de l'auteur et `createdByName` son
 nom **courant** : un membre et son compte Discord lié produisent une seule
@@ -944,10 +968,16 @@ remettre sans catégorie se fait par un `PUT` sans `categoryId`.
   `{guildId, categories:[{id,name,position,randomAccelerator}],
   entries:[{itemId,categoryId,position,volume,accelerator,item}],
   limits:{entries:500,categories:50}}`, dans l'ordre du membre. `item` résume
-  l'item du board : `{title, kind, assetId, durationSec, processing, mediaUrl,
-  mediaUrlExpiresAt, artwork:{url,width,height}|null, favorite}` ; `mediaUrl`
-  est signé pour l'appareil appelant exactement comme la liste du board,
-  l'overlay met le fichier en cache par `assetId`. `position` est le rang du
+  l'item du board : `{title, kind, assetId, durationSec, processing, failed,
+  mediaUrl, mediaUrlExpiresAt, artwork:{url,width,height}|null, favorite}` ;
+  `mediaUrl` est signé pour l'appareil appelant exactement comme la liste du
+  board, l'overlay met le fichier en cache par `assetId`. Comme sur le board,
+  `processing` vaut l'asset `PROCESSING` (un média téléchargé à nouveau garde
+  son son pendant ce temps) et `failed` l'asset `FAILED` : l'overlay ne
+  l'attend ni ne le télécharge, et le compte à part (« 1 import échoué »),
+  sauf s'il en a déjà le fichier ; sa touche dit « Import échoué », comme la
+  carte du board, et garde « Indisponible ici » pour un fichier que cet
+  appareil n'a pas pu télécharger. `position` est le rang du
   son dans la liste ; `limits` ne borne que les catégories (`{categories:50}`).
 - `PUT /overlay/soundboard/entries/{itemId}` `{categoryId?, volume?,
   accelerator?}` écrit **tous** les réglages du son : un champ absent prend sa
@@ -1124,7 +1154,8 @@ Flux progressifs (ajoutés avec le streaming des play-once et des ajouts board) 
 | `crates/lc-media/src/{acquire,fragmented,finalize}.rs` | acquisition planifiée, sortie fragmentée lisible avant la fin, finalisation `faststart` ou niveau exact mesuré |
 | `crates/lc-media/src/upload_pace.rs`, `crates/lc-media/tests/upload_pace.rs` | règle de départ d'un upload ; propriété : une fois passée, la lecture ne manque jamais d'un octet |
 | `apps/lc-server/src/http/overlay/media_upload_stream_tests.rs` | départ avant la fin, règle vérifiée deux fois, envoi annulé ou arrêté, vraie clé, cartes déplacées ou rendues |
-| `apps/lc-overlay/dev/tests/board-processing.test.mjs` (3) | bandeau « En cours… », lecture toujours possible, disparition après `updated` |
+| `apps/lc-overlay/dev/tests/board-processing.test.mjs` (4) | bandeau « En cours… », lecture toujours possible, disparition après `updated` ; bandeau « Import échoué » sans spinner pour `failed` |
+| `apps/lc-server/src/http/overlay/tests.rs` (`media_board_items_tell_an_import_in_progress_from_a_failed_one`) | `processing` seulement pour `PROCESSING`, `failed` seulement pour `FAILED` |
 | `apps/lc-server/src/ws/session.rs` (1) | garde `media_not_ready` : un média `PROCESSING` n'est déclenchable qu'avec un flux progressif actif |
 
 ## 12. Handoffs et points ouverts

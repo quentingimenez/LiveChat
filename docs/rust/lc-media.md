@@ -526,7 +526,85 @@ paramétrable en interne (`run_command_with_limit`, privé) pour les tests.
   par le démultiplexeur concat ; vitesse, volume, fondus et format s'appliquent
   ensuite à l'ensemble. Sorties : MP4
   H.264 yuv420p + AAC `+faststart`, MP3 192 kb/s, ou GIF avec palette (12 i/s, 480 px).
-- `apply_edit` l'exécute (repli libx264 si NVENC échoue).
+- `apply_edit` l'exécute (repli libx264 si NVENC échoue). Chaque ffmpeg de
+  l'édition tourne sous `transcode_budget(config, plan.work_sec())`, comme une
+  normalisation : `work_sec` vaut la source lue (décodée depuis son début
+  jusqu'à la dernière seconde gardée, la coupe est un `trim`) ou la sortie
+  quand un ralenti la rend plus longue. Le timeout de téléchargement (180 s par
+  défaut) arrêtait l'édition d'une vidéo d'une heure en cours de route.
+  Chaque morceau d'une vidéo inversée (5 s gardées au plus) tourne sous
+  `reverse_piece_budget` : le budget de la portion de source qu'il lit, de sa
+  première seconde gardée à sa dernière, coupes comprises (`-ss` avant `-i`,
+  puis `trim`). Un morceau dans une seule plage garde le timeout de
+  téléchargement ; un morceau à cheval sur une coupe d'une heure lisait
+  65 min de 1080p en 131 s (mesure du 10/12), à 49 s de ce timeout : une
+  source deux fois plus longue l'aurait dépassé. Le montage
+  (`compose::apply_compose`, et la mesure du volume de son mixage) suit la même
+  règle avec `ComposePlan::work_sec` : la somme des plages de source des clips
+  (chaque entrée est cherchée par `-ss`), ou la durée du montage si ses trous la
+  rendent plus longue. Test : `crates/lc-media/tests/render_budget.rs` (un
+  ffmpeg de test plus lent que le timeout de téléchargement, Unix seulement).
+- **Taille de sortie** : un rendu d'édition ou de montage tient sous
+  `MEDIA_MAX_SIZE_MB` (2 Go par défaut), la limite que `render_edit` et
+  `render_compose` vérifient. Sans plafond, une vidéo longue réencodée en
+  `ultrafast` la dépassait : une coupe + vitesse d'une vidéo 1080p de 65 min
+  (48 min de sortie) pesait déjà 3,3 Go à 7 min d'encodage, et elle était
+  refusée au bout de 9 min.
+  - Plafond de débit (`transcode::video_size_cap_args`) : `-maxrate` = 90 % de
+    la limite, moins les 192 kb/s de l'audio s'il y en a sur toute la durée,
+    répartis sur la durée de **sortie** (après coupes et vitesse ; la durée
+    du montage) **plus 2 s** (`transcode::CAP_BUFFER_SEC`) ; `-bufsize` =
+    2 × `-maxrate`. Le tampon de l'encodeur part presque plein (90 % avec
+    libx264) : il s'ajoute au débit de crête sur la durée, ce qui pèse sur une
+    sortie courte. Réparti sur la seule durée de sortie, le plafond laissait
+    8 s de 1080p peser 3 037 198 octets pour une limite de 3 000 000, refusés.
+    libx264 garde son CRF sous ce plafond, NVENC son VBR à qualité constante
+    (`-rc vbr -cq 23`, mode où `-maxrate` borne le débit de crête). Plafond
+    d'au moins 100 Mb/s : omis, le rendu est inchangé (avec 2 Go, toute
+    sortie de moins de 2 min 32 environ). Durée nulle, négative ou non finie :
+    pas de plafond. Limite trop basse pour la durée : plancher de 300 kb/s,
+    jamais une valeur négative. Une heure de vidéo avec son sous 2 Go :
+    4,1 Mb/s. Mesures (10/12, libx264, bruit 1080p, `edit_ffmpeg`) : 8 s sous
+    3 Mo à 81,8 % de la limite, 14,4 s sous 4 Mio à 84,4 %, 30 s sous 8 Mo à
+    82,5 %. L'édition de 48 min ci-dessus sortait à 1,79 Gio (vidéo à
+    5,18 Mb/s, le plafond d'alors), rendue en 12 min ; image du milieu face à
+    la même image de la source : SSIM 0,97, PSNR 46 dB.
+  - NVENC tient ce plafond moins serré que libx264 : un rendu NVENC d'édition
+    ou de montage au-delà de la limite (coupé par `-fs`,
+    `transcode::render_past_size_limit`) est réencodé en libx264, comme après
+    un échec de NVENC, au lieu d'être refusé. Un rendu libx264 au-delà de la
+    limite n'est pas retenté : `FILE_TOO_LARGE`. Le conteneur de
+    `deploy/docker-compose.yml` ne réserve aucun GPU : ce cas ne touche pas la
+    production aujourd'hui. Test : `tests/nvenc_size_fallback.rs` (ffmpeg de
+    test, Unix).
+  - Garde-fou (`transcode::size_guard_args`) : `-fs <limite + 1>` sur toute
+    sortie (vidéo, MP3, GIF). ffmpeg s'arrête au premier octet au-delà de la
+    limite au lieu d'encoder tout le média ; le fichier coupé dépasse la
+    limite, `render_edit`/`render_compose` le refusent avec `FILE_TOO_LARGE`
+    et le message habituel. Un fichier de la taille exacte de la limite n'est
+    jamais coupé.
+  - Morceaux d'une vidéo inversée : ils attendent tous sur le disque la passe
+    qui les joint (H.264 `crf 14` + PCM). Sans borne, ceux d'une vidéo 1080p
+    de 65 min pesaient 4,86 Go (mesure du 10/12), plus de deux fois la limite,
+    et davantage pour une vidéo plus longue. Leur image est plafonnée pour
+    qu'ensemble ils tiennent dans `edit::reverse_pieces_max_bytes` (2 × la
+    limite) : même calcul sur la durée gardée, PCM stéréo compté
+    (1 536 kb/s). Un PCM multicanal peut dépasser ce compte : après chaque
+    morceau, `apply_edit` additionne leur taille et arrête l'édition en
+    `FILE_TOO_LARGE` (message habituel) dès qu'elle dépasse 2 × la limite ;
+    les morceaux sont supprimés. Disque au pire pendant une inversion :
+    source + 2 × la limite de morceaux + la sortie (coupée à la limite).
+    Tests : `edit::tests::the_pieces_of_a_long_reversed_video_are_capped_to_twice_the_limit`,
+    `tests/reverse_pieces_disk.rs` (Unix).
+  - Pas de copie sans réencodage dans un rendu : l'édition et le montage
+    passent toujours par le graphe de filtres. Le fichier rendu est ensuite
+    ingéré sans second encodage, donc sa taille reste celle qui a été vérifiée.
+  - Tests : `transcode::tests::the_size_cap_*` (bornes), `edit::tests` et
+    `compose::tests` (`*_capped_*`, arguments libx264 et NVENC, audio, GIF),
+    et en réel (ignorés, ffmpeg requis)
+    `edit_ffmpeg::an_edit_is_capped_to_fit_the_size_limit`,
+    `edit_ffmpeg::an_edit_past_the_size_limit_stops_at_the_limit`,
+    `compose_ffmpeg::a_montage_is_capped_to_fit_the_size_limit`.
 - `MediaPipeline::render_edit(input, kind, &recipe)` sonde le fichier, revalide la
   recette sur la durée réelle, rend dans un dossier temporaire (`RenderedEdit`, supprimé
   au drop) sous un permis d'ingestion, et calcule le SHA-256 du résultat.

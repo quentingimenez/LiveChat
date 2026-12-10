@@ -7,7 +7,7 @@
 // becomes a new media of the board, or replaces the original.
 
 import { editedFileName, editedTitle, exportMimeFor, recipeIsNoop } from '../../core/editor-helpers.js';
-import { api } from '../../core/api.js';
+import { api, apiForGuild } from '../../core/api.js';
 import { can, state } from '../../core/state.js';
 import { notify } from '../../core/toast.js';
 import { requestItemsReload } from '../../data.js';
@@ -18,14 +18,109 @@ import { openEditorFrame } from './frame.js';
 import { createImageEditor } from './image.js';
 import { montageFileKind } from './montage-model.js';
 
-// The editor works on the media's bytes: a canvas or an audio decoder cannot
-// read a remote URL directly.
+// A picture is read whole: the canvas works on its pixels. A sound or a video
+// is never downloaded first: the media element streams it from its signed URL
+// and seeks with range requests, so a long media opens as soon as its first
+// bytes arrive.
 async function fetchBlob(url) {
   const response = await fetch(url);
   if (!response.ok) {
     throw new Error(`HTTP ${response.status}`);
   }
   return response.blob();
+}
+
+// A read of one item must not hold the editor for the 15 s of a board read.
+const ITEM_READ_TIMEOUT_MS = 5000;
+
+// The item as the server sees it now: whether its media is still being
+// imported, and a media URL signed for the next 45 to 60 minutes (the board's
+// copy may expire within minutes). `null` when the server does not answer, or
+// answers without a media URL. A background read: the editor shows its own
+// wait, the activity bar stays out of it.
+async function freshItem(guildId, itemId) {
+  try {
+    const body = await apiForGuild(guildId, 'GET', `/overlay/media-board/items/${encodeURIComponent(itemId)}`, null, {
+      silent: true,
+      timeoutMs: ITEM_READ_TIMEOUT_MS,
+    });
+    return body && body.item && body.item.mediaUrl ? body.item : null;
+  } catch {
+    return null;
+  }
+}
+
+// A fresh signed URL for the media of a board item, when the one being read
+// has expired. `null` when there is none to give.
+async function freshMediaUrl(guildId, itemId) {
+  const item = await freshItem(guildId, itemId);
+  return item ? item.mediaUrl : null;
+}
+
+const IMPORT_WAIT = 'Import en cours : le média s’ouvrira dès qu’il sera prêt.';
+const IMPORT_FAILED_HEADING = 'L’import n’a pas abouti';
+const IMPORT_GONE = 'Le média a quitté le board avant d’être prêt : échec ou suppression.';
+const IMPORT_FAILED = 'Le serveur n’a pas pu préparer ce média.';
+
+// A media still being imported already has its card on the board, but the
+// server refuses its file until it is ready. The editor says so and follows
+// the board list, which the server's announcement updates once the media is
+// ready: it then opens by itself. Resolves to the ready item, or null when the
+// editor was closed or the import failed: a card added with the media leaves
+// the board, one whose media was replaced stays with a failed media.
+function waitForImport(item, guildId, frame) {
+  return new Promise((resolve) => {
+    let unsubscribe = () => {};
+    const settle = (value) => {
+      document.removeEventListener('livechat:items', check);
+      unsubscribe();
+      resolve(value);
+    };
+    function check() {
+      if (state.activeGuildId !== guildId) {
+        return;
+      }
+      const current = state.items.find((entry) => entry.id === item.id);
+      if (current && current.failed) {
+        frame.showError(IMPORT_FAILED, IMPORT_FAILED_HEADING);
+        settle(null);
+      } else if (current) {
+        if (!current.processing) {
+          settle(current);
+        }
+      } else if (state.itemsComplete) {
+        // A partial list (first page) does not say the card is gone.
+        frame.showError(IMPORT_GONE, IMPORT_FAILED_HEADING);
+        settle(null);
+      }
+    }
+    frame.showWaiting(IMPORT_WAIT);
+    unsubscribe = frame.onClose(() => settle(null));
+    document.addEventListener('livechat:items', check);
+    check();
+  });
+}
+
+// The item to edit once its media can be read: the server's fresh copy, or
+// the board's when the server does not answer. Waits while it is imported;
+// null, with the editor saying why, when its import failed.
+async function readyItem(item, guildId, frame) {
+  const current = (await freshItem(guildId, item.id)) || item;
+  if (frame.isClosed()) {
+    return null;
+  }
+  if (current.failed) {
+    frame.showError(IMPORT_FAILED, IMPORT_FAILED_HEADING);
+    return null;
+  }
+  if (!current.processing) {
+    return current;
+  }
+  const ready = await waitForImport(current, guildId, frame);
+  if (ready) {
+    frame.showWaiting('Chargement du média…');
+  }
+  return ready;
 }
 
 // A replaced media is overwritten for good: the bar asks before it happens.
@@ -189,7 +284,8 @@ async function editImage({ frame, item, title, blob, guildId }) {
 
 // Sends the montage the editor holds as a compose job. The editor only closes
 // once the server accepted it: a refused recipe stays fixable and its
-// temporary sources stay alive.
+// temporary sources stay alive. The sending message covers the editor: what
+// lies over it closes, and nothing changes the montage while it is sent.
 async function submitMontage({ editor, frame, guildId, title, refresh }) {
   const payload = editor.montagePayload({ title });
   if (!payload) {
@@ -197,7 +293,7 @@ async function submitMontage({ editor, frame, guildId, title, refresh }) {
     return;
   }
   frame.setActions([]);
-  frame.setStatus('Envoi du montage…');
+  frame.setBusy('Envoi du montage…');
   const result = await submitCompose({
     guildId,
     title: payload.title,
@@ -206,6 +302,7 @@ async function submitMontage({ editor, frame, guildId, title, refresh }) {
     mediaKind: payload.mediaKind,
   });
   if (!result.ok) {
+    frame.setBusy(null);
     notify(result.message, true);
     refresh();
     return;
@@ -215,15 +312,11 @@ async function submitMontage({ editor, frame, guildId, title, refresh }) {
   frame.close();
 }
 
-async function editAudioVideo({ frame, item, title, blob, guildId }) {
+async function editAudioVideo({ frame, item, title, guildId }) {
   const kind = item.media.kind;
-  const objectUrl = blob ? URL.createObjectURL(blob) : null;
   const displayZone = await displayZoneFor(guildId);
   let editor = null;
   if (frame.isClosed()) {
-    if (objectUrl) {
-      URL.revokeObjectURL(objectUrl);
-    }
     return;
   }
 
@@ -332,8 +425,9 @@ async function editAudioVideo({ frame, item, title, blob, guildId }) {
 
   try {
     editor = await createAvEditor({
-      src: objectUrl || item.mediaUrl,
-      blob,
+      src: item.mediaUrl,
+      file: { mime: item.media.mime || '', bytes: item.media.sizeBytes || 0 },
+      renewMediaUrl: (itemId) => freshMediaUrl(guildId, itemId),
       kind,
       durationHint: item.media.durationSec,
       artworkUrl: item.artwork && item.artwork.url,
@@ -348,19 +442,9 @@ async function editAudioVideo({ frame, item, title, blob, guildId }) {
       onCover: kind === 'video' && item.canEdit ? saveCover : null,
     });
   } catch {
-    if (objectUrl) {
-      URL.revokeObjectURL(objectUrl);
-    }
     frame.showError(kind === 'video' ? 'Cette vidéo ne peut pas être lue dans l’éditeur.' : 'Ce son ne peut pas être lu dans l’éditeur.');
     return;
   }
-  const destroy = editor.destroy;
-  editor.destroy = () => {
-    destroy();
-    if (objectUrl) {
-      URL.revokeObjectURL(objectUrl);
-    }
-  };
   if (frame.isClosed()) {
     editor.destroy();
     return;
@@ -381,26 +465,28 @@ export async function openMediaEditor(item, title) {
     titleValue: item.title || '',
     rename: item.canEdit ? (next) => renameItem(item, next) : null,
   });
+  const ready = await readyItem(item, guildId, frame);
+  if (!ready || frame.isClosed()) {
+    return;
+  }
+  if (ready.media.kind !== 'image') {
+    await editAudioVideo({ frame, item: ready, title, guildId });
+    return;
+  }
   let blob = null;
   try {
-    blob = await fetchBlob(item.mediaUrl);
+    blob = await fetchBlob(ready.mediaUrl);
   } catch {
     blob = null;
   }
   if (frame.isClosed()) {
     return;
   }
-  if (item.media.kind === 'image') {
-    if (!blob) {
-      frame.showError('L’image n’a pas pu être chargée depuis le serveur.');
-      return;
-    }
-    await editImage({ frame, item, title, blob, guildId });
+  if (!blob) {
+    frame.showError('L’image n’a pas pu être chargée depuis le serveur.');
     return;
   }
-  // Without the bytes, the media still plays from its URL: only the waveform
-  // and volumes above 100 % are missing from the preview.
-  await editAudioVideo({ frame, item, title, blob, guildId });
+  await editImage({ frame, item: ready, title, blob, guildId });
 }
 
 // Opens the editor on local files, without any board media: each file gets
@@ -459,12 +545,13 @@ export async function openMontageFromFiles(files, { labels = [], title = '' } = 
   try {
     editor = await createAvEditor({
       src: objectUrl,
-      blob: null,
       kind: montageFileKind(first.name),
       title: fallback,
       frame,
       onChange: refresh,
       initialFiles: entries,
+      // Media added from the board play from their signed URL.
+      renewMediaUrl: (itemId) => freshMediaUrl(guildId, itemId),
     });
   } catch {
     URL.revokeObjectURL(objectUrl);

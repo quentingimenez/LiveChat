@@ -268,7 +268,6 @@ async function audioEditorWith({
   };
   const editor = await createAvEditor({
     src: SOURCE_URL,
-    blob: null,
     kind: 'audio',
     durationHint: durationSec,
     title: 'Son',
@@ -505,7 +504,7 @@ test('un commit refusé annule le changement et prévient', async () => {
   const refusal = dom.toasts().find(
     (toast) =>
       toast.message ===
-        'Ce clip ne tient plus à sa place avec ce réglage : il chevaucherait le clip suivant ou dépasserait la durée du montage.' &&
+        'Ce clip ne tient plus à sa place avec ce réglage : il chevaucherait le clip suivant.' &&
       toast.error,
   );
   assert.ok(refusal, 'the refusal is notified as an error');
@@ -540,7 +539,7 @@ test('un retour d’historique refusé revient à l’index précédent', async 
   const refusal = dom.toasts().find(
     (toast) =>
       toast.message ===
-        'Ce clip ne tient plus à sa place avec ce réglage : il chevaucherait le clip suivant ou dépasserait la durée du montage.' &&
+        'Ce clip ne tient plus à sa place avec ce réglage : il chevaucherait le clip suivant.' &&
       toast.error,
   );
   assert.ok(refusal, 'the refusal is notified as an error');

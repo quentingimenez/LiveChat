@@ -35,11 +35,14 @@ function Write-GateFixture {
     [IO.File]::WriteAllText($target, $Text)
 }
 
-# Runs the script in the repository `Dir` with its temporary files in `Temp`.
+# Runs the script in the repository `Dir` with its temporary files in `Temp`,
+# then gives TMPDIR back as it was: set to the same value, or unset.
 function Invoke-GateView {
     param([string]$Dir, [string]$Temp, [string[]]$Arguments = @())
     $ErrorActionPreference = 'Continue'
     $viewScript = (Join-Path $script:RepoRoot 'scripts/release/test-ci-gate-view.sh') -replace '\\', '/'
+    $hadTmpdir = Test-Path Env:TMPDIR
+    $tmpdir = $env:TMPDIR
     $env:TMPDIR = $Temp -replace '\\', '/'
     Push-Location $Dir
     try {
@@ -47,7 +50,7 @@ function Invoke-GateView {
         return [pscustomobject]@{ Code = $LASTEXITCODE; Output = ($output -join "`n") }
     } finally {
         Pop-Location
-        Remove-Item Env:TMPDIR -ErrorAction SilentlyContinue
+        if ($hadTmpdir) { $env:TMPDIR = $tmpdir } else { Remove-Item Env:TMPDIR -ErrorAction SilentlyContinue }
     }
 }
 
@@ -113,6 +116,25 @@ Test-Case 'the view of ci-gate fails on a test reading outside scripts/ci and le
         Assert-Equal 1 $worktrees.Count "$($run.Name): a worktree was left"
         $config = (& git -C $repo config --local --list) -join "`n"
         Assert-True ($config -notmatch '(?i)worktreeconfig|sparse') "$($run.Name): the config changed: $config"
+    }
+}
+
+Test-Case 'running the view of ci-gate gives TMPDIR back as it found it' {
+    $dir = Join-Path ([IO.Path]::GetTempPath()) ("lc-gate-view-" + [guid]::NewGuid().ToString('N').Substring(0, 12))
+    New-Item -ItemType Directory -Path $dir | Out-Null
+    [void]$script:TempDirs.Add($dir)
+    $hadTmpdir = Test-Path Env:TMPDIR
+    $tmpdir = $env:TMPDIR
+    try {
+        # An unknown commit: the script stops before it checks anything out.
+        $env:TMPDIR = 'tmpdir-set-before'
+        [void](Invoke-GateView $dir $dir @('no-such-commit'))
+        Assert-Equal 'tmpdir-set-before' $env:TMPDIR 'a TMPDIR set before the run must keep its value'
+        Remove-Item Env:TMPDIR
+        [void](Invoke-GateView $dir $dir @('no-such-commit'))
+        Assert-True (-not (Test-Path Env:TMPDIR)) "a TMPDIR unset before the run must stay unset, got <$env:TMPDIR>"
+    } finally {
+        if ($hadTmpdir) { $env:TMPDIR = $tmpdir } else { Remove-Item Env:TMPDIR -ErrorAction SilentlyContinue }
     }
 }
 

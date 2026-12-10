@@ -393,9 +393,13 @@ impl Drop for ProducerSection {
     }
 }
 
-/// Milliseconds on the clock the APO uses (GetTickCount64).
+/// Milliseconds on the clock the APO uses (the unbiased interrupt time).
 pub fn now_ms() -> u64 {
-    unsafe { windows::Win32::System::SystemInformation::GetTickCount64() }
+    let mut time = 0u64;
+    let _read = unsafe {
+        windows::Win32::System::WindowsProgramming::QueryUnbiasedInterruptTime(&mut time)
+    };
+    time / 10_000
 }
 
 /// What [`feed`] did.

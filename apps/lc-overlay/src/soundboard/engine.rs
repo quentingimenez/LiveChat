@@ -243,7 +243,7 @@ impl PlaybackThrottle {
 
 /// The OS around the loop.
 pub trait Io {
-    /// Milliseconds on the ring's clock (the APO's `GetTickCount64`).
+    /// Milliseconds on the ring's clock (the APO's unbiased interrupt time).
     fn now_ms(&self) -> u64;
     fn now_qpc(&self) -> u64;
     fn qpc_frequency(&self) -> u64;

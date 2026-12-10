@@ -18,14 +18,18 @@
 //!   reader's slot back to stale (a third instance would take it).
 //! - A claimer stalled past the timeout after reading the clock, racing a
 //!   fresh claim: its old time never makes the fresh slot look stale.
+//! - A claimer stalled anywhere in its claim, for any time, racing a fresh
+//!   claim of another format (the review's model): the fresh claim keeps
+//!   its slot and its own rate and channels, and every claim ends.
 #![cfg(loom)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use loom::sync::atomic::{AtomicU64, Ordering};
 use loom::sync::Arc;
 use loom::thread;
 
 use lc_mic_ring::{
-    beat, process_block, produce, read_tap, snapshot, Block, OwnedRing, Reader, MAX_READERS,
+    beat, process_block, produce, read_tap, snapshot, Block, OwnedRing, Reader, View, MAX_READERS,
     READER_TIMEOUT_MS,
 };
 
@@ -41,6 +45,42 @@ fn ring() -> Arc<OwnedRing> {
     let owned = Arc::new(OwnedRing::with_sizes(4, 4));
     owned.view().reset();
     owned
+}
+
+/// A claim as made: its reader, if it got a slot, its rate and channels.
+type Made = (Option<Reader>, u32, u32);
+
+/// Each claim that still holds its slot finds its own format there: the
+/// rate the producer lists it with (if live at `now`) and the rate and
+/// channels the slot reports. Every claimer is done: no slot is left
+/// claiming.
+fn assert_own_formats(view: &View<'_>, now: u64, made: &[Made]) {
+    let listed = beat(view, now);
+    let stats = snapshot(view, now);
+    assert!(
+        stats.readers.iter().all(|slot| !slot.claiming),
+        "a claim was left in progress"
+    );
+    for (reader, rate, channels) in made {
+        let Some(reader) = reader.as_ref().filter(|reader| reader.owns(view)) else {
+            continue;
+        };
+        let slot = reader.slot();
+        if let Some(live) = listed[slot] {
+            assert_eq!(
+                live.rate, *rate,
+                "a {rate} Hz claim's slot is listed at another rate"
+            );
+        }
+        assert_eq!(
+            stats.readers[slot].rate, *rate,
+            "a {rate} Hz claim's slot has another rate"
+        );
+        assert_eq!(
+            stats.readers[slot].channels, *channels,
+            "a {channels}-channel claim's slot has other channels"
+        );
+    }
 }
 
 #[test]
@@ -268,21 +308,25 @@ fn a_claimer_stalled_past_the_timeout_never_dates_a_fresh_claim_back() {
             .map(|_| Reader::claim(&view, now, RATE, 1).unwrap())
             .collect();
         // One claimer read the clock at 1 and stalled; the other claims at
-        // `now`.
+        // `now`, in another format.
         let stalled = {
             let owned = owned.clone();
-            thread::spawn(move || Reader::claim(&owned.view(), 1, RATE, 1).map(|r| r.slot()))
+            thread::spawn(move || Reader::claim(&owned.view(), 1, RATE, 2))
         };
         let fresh = {
             let owned = owned.clone();
-            thread::spawn(move || Reader::claim(&owned.view(), now, RATE, 1).unwrap())
+            thread::spawn(move || Reader::claim(&owned.view(), now, 16_000, 1))
         };
-        let _ = stalled.join().unwrap();
-        let fresh_reader = fresh.join().unwrap();
+        let made = [
+            (stalled.join().unwrap(), RATE, 2),
+            (fresh.join().unwrap(), 16_000, 1),
+        ];
+        let fresh_reader = made[1].0.as_ref().expect("the fresh claim found no slot");
         assert!(
             fresh_reader.owns(&view),
             "the stalled claimer took the fresh claim over"
         );
+        assert_own_formats(&view, now, &made);
         let fresh = fresh_reader.slot();
         assert!(
             beat(&view, now)[fresh].is_some(),
@@ -298,6 +342,99 @@ fn a_claimer_stalled_past_the_timeout_never_dates_a_fresh_claim_back() {
             );
         }
     });
+}
+
+/// The review's model: six slots held at `held_at`; a claimer that read the
+/// clock at `stalled_now` (48 kHz, stereo) races a fresh one at `fresh_now`
+/// (16 kHz, mono). The fresh claim keeps its slot (the stalled one may lose
+/// its own, stale by the fresh clock), every claim that keeps a slot finds
+/// its own format there, and every claim ends.
+///
+/// Each thread's clock stays where it read it: a stricter adversary than
+/// the system's, valid as long as the stall keeps the fresh beats within
+/// `BEAT_AHEAD_MS` of the stalled clock (further, they are corrupt values).
+fn race_on_stopped_clocks(stalled_now: u64, fresh_now: u64, held_at: u64) {
+    model(move || {
+        let owned = ring();
+        let view = owned.view();
+        let _held: Vec<Reader> = (2..MAX_READERS)
+            .map(|_| Reader::claim(&view, held_at, 48_000, 1).unwrap())
+            .collect();
+        let stalled = {
+            let owned = owned.clone();
+            thread::spawn(move || Reader::claim(&owned.view(), stalled_now, 48_000, 2))
+        };
+        let fresh = {
+            let owned = owned.clone();
+            thread::spawn(move || Reader::claim(&owned.view(), fresh_now, 16_000, 1))
+        };
+        let made = [
+            (stalled.join().unwrap(), 48_000, 2),
+            (fresh.join().unwrap(), 16_000, 1),
+        ];
+        if let Some(fresh) = &made[1].0 {
+            assert!(fresh.owns(&view), "the fresh claim lost its slot");
+        }
+        assert_own_formats(&view, fresh_now, &made);
+    });
+}
+
+#[test]
+fn a_claimer_stalled_a_second_never_writes_on_a_fresh_claim() {
+    // A 1 001 ms stall: past READER_TIMEOUT_MS. The stalled claim in
+    // progress is never taken over; done, it may be, being stale.
+    race_on_stopped_clocks(1, 1_002, 1_002);
+}
+
+/// The review's model on the system's clock, which every thread reads: the
+/// stalled claimer reads 1 until the fresh one moves the clock `stall` on
+/// and claims. The stall may fall anywhere in the stalled claim, and the
+/// claimers read the clock after each beat they judge, so its length
+/// changes nothing past `READER_TIMEOUT_MS`.
+///
+/// Every slot is free: slots held at 1 would be stale for the fresh claim,
+/// which would take one over and never meet the stalled claim; both start
+/// on slot 0 instead, the fresh one finding the stalled claim there in
+/// progress or done.
+fn race_on_one_clock(stall: u64) {
+    model(move || {
+        let owned = ring();
+        let view = owned.view();
+        let clock = Arc::new(AtomicU64::new(1));
+        let stalled = {
+            let owned = owned.clone();
+            let clock = clock.clone();
+            thread::spawn(move || {
+                Reader::claim(&owned.view(), || clock.load(Ordering::SeqCst), 48_000, 2)
+            })
+        };
+        let fresh = {
+            let owned = owned.clone();
+            thread::spawn(move || {
+                clock.store(1 + stall, Ordering::SeqCst);
+                Reader::claim(&owned.view(), || clock.load(Ordering::SeqCst), 16_000, 1)
+            })
+        };
+        let made = [
+            (stalled.join().unwrap(), 48_000, 2),
+            (fresh.join().unwrap(), 16_000, 1),
+        ];
+        let now = 1 + stall;
+        let fresh = made[1].0.as_ref().expect("the fresh claim found no slot");
+        assert!(fresh.owns(&view), "the fresh claim lost its slot");
+        assert!(
+            beat(&view, now)[fresh.slot()].is_some(),
+            "the fresh claim looks stale"
+        );
+        assert_own_formats(&view, now, &made);
+    });
+}
+
+#[test]
+fn a_claimer_stalled_any_time_never_writes_on_a_fresh_claim() {
+    // Past the bound of the stopped clocks above, and far past it.
+    race_on_one_clock(60_001);
+    race_on_one_clock(1 << 40);
 }
 
 #[test]

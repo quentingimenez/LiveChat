@@ -20,12 +20,16 @@ use windows::Win32::System::Memory::{
     CreateFileMappingW, MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, FILE_MAP_ALL_ACCESS,
     FILE_MAP_READ, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READWRITE,
 };
-use windows::Win32::System::SystemInformation::GetTickCount64;
+use windows::Win32::System::WindowsProgramming::QueryUnbiasedInterruptTime;
 
-/// Milliseconds on the clock of the section's heartbeats (the APO's).
+/// Milliseconds on the clock of the section's heartbeats, the APO's: the
+/// system's unbiased interrupt time, which leaves sleep and hibernation out.
 pub fn now_ms() -> u64 {
-    // SAFETY: no argument, no failure.
-    unsafe { GetTickCount64() }
+    let mut time = 0u64;
+    // SAFETY: writes the time, in 100 ns units, to `time`; cannot fail
+    // since Windows 7.
+    let _read = unsafe { QueryUnbiasedInterruptTime(&mut time) };
+    time / 10_000
 }
 
 /// Why the section could not be opened.

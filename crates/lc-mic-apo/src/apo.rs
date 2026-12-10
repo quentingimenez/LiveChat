@@ -23,7 +23,7 @@ use windows::Win32::Media::Audio::Apo::{
 };
 use windows::Win32::Media::Multimedia::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
 use windows::Win32::System::Com::CoTaskMemAlloc;
-use windows::Win32::System::SystemInformation::GetTickCount64;
+use windows::Win32::System::WindowsProgramming::QueryUnbiasedInterruptTime;
 use windows_core::{Interface, BOOL, GUID, HRESULT};
 
 use crate::format::{negotiate, Format, Locked, Negotiation};
@@ -65,9 +65,14 @@ impl Stream {
     }
 }
 
+/// The ring's clock: the system's unbiased interrupt time in milliseconds,
+/// which leaves sleep and hibernation out (the overlay reads the same).
 fn now_ms() -> u64 {
-    // SAFETY: no preconditions.
-    unsafe { GetTickCount64() }
+    let mut time = 0u64;
+    // SAFETY: writes the time, in 100 ns units, to `time`; cannot fail
+    // since Windows 7.
+    let _read = unsafe { QueryUnbiasedInterruptTime(&mut time) };
+    time / 10_000
 }
 
 /// The fields the negotiation looks at; `None` when the type cannot be read.
@@ -293,7 +298,7 @@ impl MicApo {
             _ => None,
         };
         let reader = match (view.as_ref(), locked.mix) {
-            (Some(view), Some((rate, channels))) => Reader::claim(view, now, rate, channels),
+            (Some(view), Some((rate, channels))) => Reader::claim(view, now_ms, rate, channels),
             _ => None,
         };
         log(&format!(
@@ -388,7 +393,7 @@ impl MicApo {
             if stream.reader.is_none() && now.saturating_sub(stream.last_claim_ms) >= CLAIM_RETRY_MS
             {
                 stream.last_claim_ms = now;
-                stream.reader = Reader::claim(&view, now, rate, channels);
+                stream.reader = Reader::claim(&view, now_ms, rate, channels);
             }
             if let Some(reader) = stream.reader.as_mut() {
                 if dst.align_offset(std::mem::align_of::<f32>()) == 0 {
@@ -397,7 +402,7 @@ impl MicApo {
                     // `bytes` copied above are exactly `samples` f32s,
                     // aligned (checked), and nothing else aliases them.
                     let buf = unsafe { std::slice::from_raw_parts_mut(dst.cast::<f32>(), samples) };
-                    process_block(&view, reader, now, buf);
+                    process_block(&view, reader, now_ms, buf);
                 }
             }
         }

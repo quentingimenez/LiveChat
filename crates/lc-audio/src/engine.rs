@@ -119,7 +119,7 @@ impl Default for Settings {
 
 /// What the caller hands to one tick.
 pub struct Tick<'a> {
-    /// Milliseconds on the ring's clock (`GetTickCount64`, the APO's).
+    /// Milliseconds on the ring's clock (the unbiased interrupt time, the APO's).
     pub now_ms: u64,
     /// QPC time, for the tap's stamps.
     pub now_qpc: u64,

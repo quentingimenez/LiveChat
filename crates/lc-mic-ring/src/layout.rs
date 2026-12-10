@@ -46,21 +46,19 @@ pub const PRODUCER_TIMEOUT_MS: u64 = 250;
 /// A reader slot (or the tap) is free to take over after this long without
 /// a heartbeat from its owner.
 pub const READER_TIMEOUT_MS: u64 = 1000;
-/// The longest stall of a reader's thread the ring is built for: a minute,
-/// far past the stalls of a live stream (`tests/loom.rs` proves stalls past
-/// `READER_TIMEOUT_MS` harmless).
+/// How far ahead of a clock a heartbeat (a reader's or the producer's) may
+/// be and still be a beat.
 ///
-/// A thread that read the clock, then stalled, sees fresh beats ahead of
-/// its clock by as long as it stalled, and must neither take their slot
-/// over nor date them back. A beat further ahead than this is none but a
-/// value a corrupt or hostile section holds: its slot (and the tap, if the
-/// slot owns it) is free to take over, and whoever beats it next dates it
-/// back to their own clock; such a value holds a slot a minute at most.
-///
-/// A claim in progress is taken over only after this long without a beat:
-/// its claimer, stalled since, would finish the claim over its taker's. A
-/// claimer that died while claiming frees its slot a minute later.
-pub const READER_STALL_MS: u64 = 60_000;
+/// The readers read the clock after the beat they judge, so a beat is
+/// never ahead of their clock, however long they stalled. The producer and
+/// the diagnostics read it once per tick and only list what they find: a
+/// beat written since is ahead of their clock by as long as the tick took.
+/// A beat further ahead than this is a value a corrupt or hostile section
+/// holds: it is stale (its slot is free to take over, with the tap if the
+/// slot owns it; a producer beat of the kind mutes no voice), and whoever
+/// beats the slot next dates it back to their own clock. Such a value holds
+/// a slot ten seconds at most.
+pub const BEAT_AHEAD_MS: u64 = 10_000;
 /// Length of the voice and gain ramps.
 pub const RAMP_MS: u32 = 10;
 /// Formats a reader may claim a slot with.
@@ -81,8 +79,45 @@ pub(crate) const PLAYING_CLAIM: u32 = 2;
 
 /// Set in a slot's lease while a new reader fills the slot in: the producer
 /// lists the slot only once the lease is the reader's own, and then sees
-/// its rate and its fresh start.
+/// its rate and its fresh start. Nobody takes a claim in progress over: its
+/// claimer, however long it stalled, still writes the slot.
 pub(crate) const LEASE_CLAIMING: u32 = 1 << 31;
+
+/// The ring's clock, in milliseconds: the system's unbiased interrupt time
+/// (sleep and hibernation left out), the same in the APO and the overlay.
+/// A function reads it anew at each call; a `u64` is a clock stopped at
+/// that time.
+pub trait Clock {
+    fn now_ms(&self) -> u64;
+}
+
+impl Clock for u64 {
+    fn now_ms(&self) -> u64 {
+        *self
+    }
+}
+
+impl<F: Fn() -> u64> Clock for F {
+    fn now_ms(&self) -> u64 {
+        self()
+    }
+}
+
+/// True when `beat` is within `timeout` behind `now_ms` and within
+/// `BEAT_AHEAD_MS` ahead of it.
+pub(crate) fn fresh(beat: u64, now_ms: u64, timeout: u64) -> bool {
+    now_ms.saturating_sub(beat) <= timeout && beat <= now_ms.saturating_add(BEAT_AHEAD_MS)
+}
+
+/// The heartbeat a beat at `now_ms` leaves after `beat`: never back in
+/// time (a fresher thread beat it), except from beyond `BEAT_AHEAD_MS`.
+pub(crate) fn beaten(beat: u64, now_ms: u64) -> u64 {
+    if beat > now_ms.saturating_add(BEAT_AHEAD_MS) {
+        now_ms
+    } else {
+        beat.max(now_ms)
+    }
+}
 
 /// One APO instance's slot. The reader owns every field but `write_pos`
 /// and `playing`, which the producer writes for it: how far it wrote the
@@ -164,32 +199,30 @@ impl ReaderSlot {
         ]
     }
 
-    /// True when a lease holder beat within `READER_TIMEOUT_MS` of `now_ms`.
-    pub(crate) fn is_live(&self, now_ms: u64) -> bool {
+    /// True when a lease holder beat within `READER_TIMEOUT_MS` of the
+    /// clock, read after the heartbeat.
+    pub(crate) fn is_live(&self, clock: &impl Clock) -> bool {
         // The lease, then the heartbeat, as `Reader::claim` reads them.
-        self.lease.load(Ordering::Acquire) != 0 && self.beat_within(now_ms, READER_TIMEOUT_MS)
-    }
-
-    /// True when the slot beat within `timeout` of `now_ms` (a beat more
-    /// than `READER_STALL_MS` ahead of it is none).
-    pub(crate) fn beat_within(&self, now_ms: u64, timeout: u64) -> bool {
+        if self.lease.load(Ordering::Acquire) == 0 {
+            return false;
+        }
         let beat = self.heartbeat_ms.load(Ordering::Acquire);
-        now_ms.saturating_sub(beat) <= timeout && beat <= now_ms.saturating_add(READER_STALL_MS)
+        fresh(beat, clock.now_ms(), READER_TIMEOUT_MS)
     }
 
-    /// Beats the slot at `now_ms`, never back in time: a thread stalled
-    /// since it read the clock would make a fresh beat look stale. A beat
-    /// more than `READER_STALL_MS` ahead is none, and is dated back.
-    pub(crate) fn beat(&self, now_ms: u64) {
-        let ahead = now_ms.saturating_add(READER_STALL_MS);
-        let mut beat = self.heartbeat_ms.load(Ordering::Relaxed);
-        while beat < now_ms || beat > ahead {
-            match self.heartbeat_ms.compare_exchange(
-                beat,
-                now_ms,
-                Ordering::Release,
-                Ordering::Relaxed,
-            ) {
+    /// Beats the slot at the clock, read after the heartbeat, never back in
+    /// time (see `beaten`): a fresher thread may have beaten it meanwhile.
+    pub(crate) fn beat(&self, clock: &impl Clock) {
+        let mut beat = self.heartbeat_ms.load(Ordering::Acquire);
+        loop {
+            let to = beaten(beat, clock.now_ms());
+            if to == beat {
+                return;
+            }
+            match self
+                .heartbeat_ms
+                .compare_exchange(beat, to, Ordering::Release, Ordering::Acquire)
+            {
                 Ok(_) => return,
                 Err(seen) => beat = seen,
             }

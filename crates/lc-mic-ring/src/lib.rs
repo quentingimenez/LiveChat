@@ -45,9 +45,9 @@ pub mod atomic {
 #[cfg(not(loom))]
 pub use layout::{header_layout, header_size};
 pub use layout::{
-    Field, Header, LayoutError, OwnedRing, ReaderSlot, View, HEADER_BYTES, LAYOUT_VERSION, MAGIC,
-    MAX_CHANNELS, MAX_GAIN, MAX_RATE, MAX_READERS, MAX_SAMPLE, MIN_RATE, PRODUCER_TIMEOUT_MS,
-    RAMP_MS, READER_STALL_MS, READER_TIMEOUT_MS, RINGS_SAMPLES, RING_OFFSET, RING_SAMPLES,
+    Clock, Field, Header, LayoutError, OwnedRing, ReaderSlot, View, BEAT_AHEAD_MS, HEADER_BYTES,
+    LAYOUT_VERSION, MAGIC, MAX_CHANNELS, MAX_GAIN, MAX_RATE, MAX_READERS, MAX_SAMPLE, MIN_RATE,
+    PRODUCER_TIMEOUT_MS, RAMP_MS, READER_TIMEOUT_MS, RINGS_SAMPLES, RING_OFFSET, RING_SAMPLES,
     SECTION_BYTES, TAP_OFFSET, TAP_SAMPLES,
 };
 pub use producer::{

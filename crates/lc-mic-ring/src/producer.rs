@@ -40,7 +40,7 @@ pub fn beat(view: &View<'_>, now_ms: u64) -> LiveSlots {
         .store(now_ms.max(1), Ordering::Release);
     let mut live = [None; MAX_READERS];
     for ((index, slot), out) in h.readers.iter().enumerate().zip(live.iter_mut()) {
-        if !slot.is_live(now_ms) {
+        if !slot.is_live(&now_ms) {
             continue;
         }
         let lease = slot.lease.load(Ordering::Acquire);

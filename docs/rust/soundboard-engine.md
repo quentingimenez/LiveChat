@@ -80,7 +80,7 @@ Tout tourne en `f32` stéréo entrelacé à 48 kHz (`lc_audio::RATE`, `CHANNELS`
 `engine::run` tourne dans un fil à lui, sous MMCSS (« Pro Audio ») avec un timer haute
 résolution, et reçoit ses ordres par un canal (`Command`). La couche OS est derrière le trait
 `Io` : `WinIo` (section partagée de l'APO par `MicLink`, flux WASAPI du casque, `SendInput`,
-`GetTickCount64`, QPC) sous Windows, `NullIo` (horloge murale, rien d'ouvert) ailleurs et dans
+horloge d'interruption non biaisée, QPC) sous Windows, `NullIo` (horloge murale, rien d'ouvert) ailleurs et dans
 les tests.
 
 - **Au repos** (aucun son) : attente d'un ordre jusqu'à 500 ms, section de l'APO fermée. Le

@@ -1,6 +1,6 @@
 //! Read-only snapshot of the section, for the overlay's diagnostics.
 
-use crate::layout::{View, MAX_READERS, STATE_PLAYING};
+use crate::layout::{View, LEASE_CLAIMING, MAX_READERS, STATE_PLAYING};
 use crate::reader::sanitize_gain;
 use crate::sync::Ordering;
 
@@ -9,6 +9,9 @@ use crate::sync::Ordering;
 pub struct ReaderStats {
     /// Held and beating within `READER_TIMEOUT_MS`.
     pub live: bool,
+    /// A claim in progress: nobody takes the slot until its claimer is
+    /// done, which one that died while claiming never is.
+    pub claiming: bool,
     pub rate: u32,
     pub channels: u32,
     pub process_calls: u64,
@@ -49,7 +52,8 @@ pub fn snapshot(view: &View<'_>, now_ms: u64) -> Snapshot {
     let mut readers = [ReaderStats::default(); MAX_READERS];
     for (stats, slot) in readers.iter_mut().zip(&h.readers) {
         *stats = ReaderStats {
-            live: slot.is_live(now_ms),
+            live: slot.is_live(&now_ms),
+            claiming: slot.lease.load(Ordering::Relaxed) & LEASE_CLAIMING != 0,
             rate: slot.rate.load(Ordering::Relaxed),
             channels: slot.channels.load(Ordering::Relaxed),
             process_calls: slot.process_calls.load(Ordering::Relaxed),

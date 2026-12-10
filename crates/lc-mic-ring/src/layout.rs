@@ -839,4 +839,25 @@ mod tests {
         let huge = [("huge", 0, usize::MAX), ("next", usize::MAX, 2)];
         assert!(!tiles(&huge, 1), "an end past usize::MAX");
     }
+
+    #[test]
+    fn made_up_lists_tile_only_field_after_field() {
+        // The widths of each refused list add up to `end`: only where each
+        // field starts can tell it from a tiling.
+        assert!(tiles(&[("a", 0, 4), ("b", 4, 4)], 8));
+        assert!(!tiles(&[("a", 0, 4), ("b", 2, 4)], 8), "an overlap");
+        assert!(!tiles(&[("a", 0, 4), ("b", 6, 2)], 6), "a gap");
+        assert!(
+            !tiles(&[("a", 0, 4), ("b", 8, 4)], 8),
+            "a field past the end"
+        );
+        assert!(!tiles(&[("a", 4, 4), ("b", 0, 4)], 8), "out of order");
+        assert!(!tiles(&[("a", 0, 4)], 8), "short of the end");
+        assert!(
+            !tiles(&[("a", 0, 4), ("b", 4, 8)], 8),
+            "longer than the end"
+        );
+        assert!(tiles(&[], 0), "nothing to cover");
+        assert!(!tiles(&[], 8), "an empty list covers nothing");
+    }
 }

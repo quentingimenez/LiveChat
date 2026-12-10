@@ -56,9 +56,12 @@ dans `lc-win-audio`, `lc-mic-apo` et l'assistant.
   troisième prendrait sinon.
 - **Horloge et battements** : l'APO et l'overlay lisent la même horloge, celle des
   interruptions sans la veille ni l'hibernation (`QueryUnbiasedInterruptTime`) : au réveil,
-  aucun battement n'a vieilli de la durée de la veille. Une instance qui juge un battement
-  lit l'horloge après lui : un battement légitime n'est donc jamais en avance sur elle, quelle
-  que soit la durée de son blocage. Un battement plus de dix secondes en avance
+  aucun battement n'a vieilli de la durée de la veille. Les tests de l'APO battent avec
+  l'horloge de l'overlay (`lc_win_audio::now_ms`), et un test compare les deux horloges
+  (unité et source), un autre compte les millisecondes de celle de l'overlay. Une instance
+  qui juge un battement lit l'horloge après lui : un battement légitime n'est donc jamais en
+  avance sur elle, quelle que soit la durée de son blocage. Un battement plus de dix secondes
+  en avance
   (`BEAT_AHEAD_MS` ; le producteur et les diagnostics lisent l'horloge une fois par tour) est
   une valeur d'une section corrompue ou hostile : il ne garde ni le slot ni son tap, ni le
   producteur ni la voix qu'il coupe, et le battement suivant le ramène à l'horloge.
@@ -67,10 +70,23 @@ dans `lc-win-audio`, `lc-mic-apo` et l'assistant.
   aussi longtemps bloqué soit-il, écrit encore le slot : bail, format, compteurs) et se
   termine par l'échange atomique de son propre bail. Une instance bloquée en pleine prise,
   même plusieurs minutes, n'écrit donc rien sur la prise d'une autre, ni fréquence ni canaux.
-  Limite : une instance tuée en pleine prise (quelques microsecondes) laisse son slot pris
-  jusqu'à ce que la section soit recréée ; les diagnostics le montrent (`claiming`). Modèles
-  loom (dont une prise bloquée d'une durée quelconque contre une prise fraîche à un autre
-  format) et tests de `lc-mic-ring`.
+  Modèles loom (dont une prise bloquée d'une durée quelconque contre une prise fraîche à un
+  autre format) et tests de `lc-mic-ring`.
+- **Prise d'un audiodg mort** : le bail porte le processus qui prend le slot
+  (`[pid:32][prise en cours:1][compteur:31]`). La section survit aux redémarrages du service
+  audio et de l'overlay : une instance tuée en pleine prise (quelques microsecondes) laisserait
+  son slot pris jusqu'au redémarrage du PC, et chaque mort de ce genre en bloquerait un de
+  plus. Au `LockForProcess`, jamais sur le fil temps réel, l'APO libère donc les prises en
+  cours dont le processus est mort de façon prouvée : `OpenProcess(SYNCHRONIZE |
+  PROCESS_QUERY_LIMITED_INFORMATION)` puis une attente nulle signalée, ou aucun processus avec
+  cet identifiant (erreur 87). Un processus vivant, le sien, ou un accès refusé garde la
+  prise ; un identifiant réutilisé aussi, ce qui reste sûr. La libération est un échange
+  atomique du bail exact vers 0 : une prise terminée, ou un slot pris de nouveau entre le
+  constat et l'échange, reste tel quel. `LockForProcess` journalise `freed=N`.
+- **Slots bloqués dans `overlay.log`** : pendant que des sons jouent, l'overlay surveille les
+  slots et écrit une ligne quand leur état change : une prise en cours depuis plus d'une
+  seconde (« prise de slot bloquée »), tous les slots pris (« un micro de plus ne reçoit pas
+  la soundboard »), puis le retour à la normale.
 - **Micro intact par défaut** : sans producteur vivant (battement de plus de 250 ms, ou de
   plus de dix secondes en avance), si le format n'est pas du float, si le slot ne peut pas
   être pris, ou si l'interrupteur `Disabled` est posé, le micro passe bit pour bit.

@@ -749,6 +749,10 @@ supplémentaire. `media_unavailable` reste réservé aux hooks média Phase 5.
   modification (`PATCH`) et suppression (`DELETE`, purge du board depuis le panneau).
 - Pour une ingestion asynchrone, `added` n'est émis que si `created:true` ; un média
   déjà épinglé ne produit pas de second `board.changed`.
+- Fin d'un flux progressif : `updated` quand le média est prêt. En cas d'échec, la
+  carte créée par l'ajout est retirée (`deleted`) ; une carte qui existait avant
+  (média remplacé) reste et reçoit `updated` : relue, elle porte `processing:false`
+  et `failed:true` (champs de l'item, `server-overlay.md`).
 
 ### 6.9.1 `soundboard.changed`
 

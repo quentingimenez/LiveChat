@@ -436,6 +436,7 @@ Payload d'un item (`item_payload`, `media_board.rs:1457-1480`, complété par
   "displayDurationSec": null, "displayScalePercent": null,
   "startOffsetSec": null,
   "processing": false,
+  "failed": false,
   "mediaUrl": "https://api…/overlay/media-board/media/<uuid>?clientId=…&exp=…&sig=…",
   "mediaUrlExpiresAt": 1762785600000,
   "media": { "id": "<uuid>", "kind": "video", "mime": "video/mp4",
@@ -445,12 +446,22 @@ Payload d'un item (`item_payload`, `media_board.rs:1457-1480`, complété par
 }
 ```
 
-`processing` est vrai tant que l'asset n'est pas `READY` : la carte vient d'un
+`processing` est vrai tant que l'asset est `PROCESSING` : la carte vient d'un
 ajout issu d'un flux progressif (§7.2) et le média est encore en cours
 d'ingestion. L'overlay affiche un bandeau « En cours… » mais laisse la lecture
 possible ; le champ repasse à `false` quand la normalisation termine et que
 `board.changed {change:"updated"}` est diffusé. Un asset `READY` expose
 toujours `false`, jamais absent.
+
+`failed` est vrai quand l'asset est `FAILED`. Un ajout dont le flux échoue
+retire sa carte (`board.changed {change:"deleted"}`) ; une carte qui existait
+avant (son média remplacé par un flux progressif, `created:false`) reste au
+board et reçoit `board.changed {change:"updated"}` avec `processing:false`,
+`failed:true`. Son média ne sera jamais prêt : la carte de l'overlay affiche
+« Import échoué » (sans spinner, ses actions restent), l'éditeur cesse
+d'attendre et dit que l'import n'a pas abouti, le sélecteur « Ajouter un média
+du board » du montage ne la propose pas. Toujours présent, `false` pour un
+asset `READY` ou `PROCESSING`.
 
 `createdByAuthorId` est l'identité **stable** de l'auteur et `createdByName` son
 nom **courant** : un membre et son compte Discord lié produisent une seule
@@ -1124,7 +1135,8 @@ Flux progressifs (ajoutés avec le streaming des play-once et des ajouts board) 
 | `crates/lc-media/src/{acquire,fragmented,finalize}.rs` | acquisition planifiée, sortie fragmentée lisible avant la fin, finalisation `faststart` ou niveau exact mesuré |
 | `crates/lc-media/src/upload_pace.rs`, `crates/lc-media/tests/upload_pace.rs` | règle de départ d'un upload ; propriété : une fois passée, la lecture ne manque jamais d'un octet |
 | `apps/lc-server/src/http/overlay/media_upload_stream_tests.rs` | départ avant la fin, règle vérifiée deux fois, envoi annulé ou arrêté, vraie clé, cartes déplacées ou rendues |
-| `apps/lc-overlay/dev/tests/board-processing.test.mjs` (3) | bandeau « En cours… », lecture toujours possible, disparition après `updated` |
+| `apps/lc-overlay/dev/tests/board-processing.test.mjs` (4) | bandeau « En cours… », lecture toujours possible, disparition après `updated` ; bandeau « Import échoué » sans spinner pour `failed` |
+| `apps/lc-server/src/http/overlay/tests.rs` (`media_board_items_tell_an_import_in_progress_from_a_failed_one`) | `processing` seulement pour `PROCESSING`, `failed` seulement pour `FAILED` |
 | `apps/lc-server/src/ws/session.rs` (1) | garde `media_not_ready` : un média `PROCESSING` n'est déclenchable qu'avec un flux progressif actif |
 
 ## 12. Handoffs et points ouverts

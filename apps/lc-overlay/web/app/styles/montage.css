@@ -226,13 +226,14 @@
   font-variant-numeric: tabular-nums;
 }
 
+/* Its bar is the app's (scrollbar.css): a scrollbar-width here would bring the
+   native one back. */
 .montage-scroll {
   position: relative;
   min-width: 0;
   overflow-x: auto;
   overflow-y: hidden;
   overscroll-behavior-x: contain;
-  scrollbar-width: thin;
 }
 
 .montage-inner {

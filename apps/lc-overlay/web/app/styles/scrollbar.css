@@ -8,23 +8,27 @@
  * côté), 8 px au survol et à la saisie. Les couleurs viennent des tokens, donc
  * les deux thèmes suivent sans règle dédiée.
  *
+ * Dans l'éditeur de média, la timeline en profite aussi : son corps quand les
+ * pistes débordent, sa frise quand elle est zoomée et la liste des médias du
+ * board à ajouter.
+ *
  * Le profil de guilde et la colonne d'aperçu (.hp-page-info) gardent leur
  * barre masquée : ils ne sont pas dans la liste.
  */
-:is(.view, .rail, .dialog:not(.is-profile) .dialog-body, .file-list, .editor-rail, .editor-panel, .display-preview-scroll)::-webkit-scrollbar {
+:is(.view, .rail, .dialog:not(.is-profile) .dialog-body, .file-list, .editor-rail, .editor-panel, .display-preview-scroll, .montage-tl-body, .montage-scroll, .montage-picker)::-webkit-scrollbar {
   width: 12px;
   height: 12px;
   background: transparent;
 }
 
 /* La piste est la surface du conteneur : rien à peindre. */
-:is(.view, .rail, .dialog:not(.is-profile) .dialog-body, .file-list, .editor-rail, .editor-panel, .display-preview-scroll)::-webkit-scrollbar-track {
+:is(.view, .rail, .dialog:not(.is-profile) .dialog-body, .file-list, .editor-rail, .editor-panel, .display-preview-scroll, .montage-tl-body, .montage-scroll, .montage-picker)::-webkit-scrollbar-track {
   background: transparent;
 }
 
 /* Le pouce : 3 px de bord transparent, 6 px de cœur ; le rayon est clippé sur
    la boîte de remplissage pour que le pouce reste arrondi à toutes les tailles. */
-:is(.view, .rail, .dialog:not(.is-profile) .dialog-body, .file-list, .editor-rail, .editor-panel, .display-preview-scroll)::-webkit-scrollbar-thumb {
+:is(.view, .rail, .dialog:not(.is-profile) .dialog-body, .file-list, .editor-rail, .editor-panel, .display-preview-scroll, .montage-tl-body, .montage-scroll, .montage-picker)::-webkit-scrollbar-thumb {
   background: var(--field-line);
   border: 3px solid transparent;
   border-radius: 999px;
@@ -35,25 +39,25 @@
 
 /* Survol et saisie : le bord rétrécit, le pouce passe à 8 px et s'éclaire. Le
    background-clip est reposé : le raccourci background le remet à border-box. */
-:is(.view, .rail, .dialog:not(.is-profile) .dialog-body, .file-list, .editor-rail, .editor-panel, .display-preview-scroll)::-webkit-scrollbar-thumb:hover {
+:is(.view, .rail, .dialog:not(.is-profile) .dialog-body, .file-list, .editor-rail, .editor-panel, .display-preview-scroll, .montage-tl-body, .montage-scroll, .montage-picker)::-webkit-scrollbar-thumb:hover {
   background: var(--text-faint);
   background-clip: padding-box;
   border-width: 2px;
 }
 
-:is(.view, .rail, .dialog:not(.is-profile) .dialog-body, .file-list, .editor-rail, .editor-panel, .display-preview-scroll)::-webkit-scrollbar-thumb:active {
+:is(.view, .rail, .dialog:not(.is-profile) .dialog-body, .file-list, .editor-rail, .editor-panel, .display-preview-scroll, .montage-tl-body, .montage-scroll, .montage-picker)::-webkit-scrollbar-thumb:active {
   background: var(--text-soft);
   background-clip: padding-box;
   border-width: 2px;
 }
 
 /* Les flèches et le coin système ne sont plus dessinés. */
-:is(.view, .rail, .dialog:not(.is-profile) .dialog-body, .file-list, .editor-rail, .editor-panel, .display-preview-scroll)::-webkit-scrollbar-button {
+:is(.view, .rail, .dialog:not(.is-profile) .dialog-body, .file-list, .editor-rail, .editor-panel, .display-preview-scroll, .montage-tl-body, .montage-scroll, .montage-picker)::-webkit-scrollbar-button {
   display: none;
   width: 0;
   height: 0;
 }
 
-:is(.view, .rail, .dialog:not(.is-profile) .dialog-body, .file-list, .editor-rail, .editor-panel, .display-preview-scroll)::-webkit-scrollbar-corner {
+:is(.view, .rail, .dialog:not(.is-profile) .dialog-body, .file-list, .editor-rail, .editor-panel, .display-preview-scroll, .montage-tl-body, .montage-scroll, .montage-picker)::-webkit-scrollbar-corner {
   background: transparent;
 }

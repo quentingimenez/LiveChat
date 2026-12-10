@@ -526,22 +526,23 @@ fn an_apo_released_while_locked_gives_its_slot_back() {
     assert_eq!(live_readers(&section) + 1, held);
 }
 
-/// A console child that waits for its input to close, with no window.
+/// A child that waits for its input to close, with no console at all (no
+/// window, no console host).
 fn waiting_child() -> std::process::Child {
     use std::os::windows::process::CommandExt as _;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
     std::process::Command::new("findstr")
         .arg("x")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
+        .creation_flags(DETACHED_PROCESS)
         .spawn()
         .unwrap()
 }
 
 /// An audiodg that died in the middle of a claim leaves the slot claimed:
-/// the next stream to lock frees it once the process is proven gone, and
+/// the next stream to lock frees it once the process is proven ended, and
 /// never while it lives.
 #[test]
 fn a_claim_left_by_a_dead_process_is_freed_when_a_stream_locks() {
@@ -576,11 +577,12 @@ fn a_claim_left_by_a_dead_process_is_freed_when_a_stream_locks() {
     assert_eq!(lease.load(), claim, "a live process's claim was freed");
     assert_eq!(kept.unlock(), S_OK);
 
-    // Its process ended: freed, and claimed by the stream.
+    // Its process ended: freed, and claimed by the stream. The test still
+    // holds the process, so no live process can take its ID meanwhile.
     drop(claimer.stdin.take());
     claimer.wait().unwrap();
-    drop(claimer);
     let freed = lock();
+    drop(claimer);
     let now = lease.load();
     assert_eq!(
         now >> 32,

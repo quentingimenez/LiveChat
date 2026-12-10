@@ -249,20 +249,38 @@ fn view_at(base: usize) -> View<'static> {
 mod tests {
     use std::os::windows::process::CommandExt as _;
     use std::process::{Child, Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    use windows::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER};
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 
     use super::claimer_dead;
 
-    /// A console child that waits for its input to close, with no window.
+    /// A child that waits for its input to close, with no console at all:
+    /// no window, and no console host that would hold it once it ended.
     fn waiting_child() -> Child {
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
         Command::new("findstr")
             .arg("x")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
+            .creation_flags(DETACHED_PROCESS)
             .spawn()
             .unwrap()
+    }
+
+    /// True once Windows knows no process with ID `pid` (error 87).
+    fn unknown(pid: u32) -> bool {
+        // SAFETY: opens a handle to the process, closed at once.
+        match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+            Ok(handle) => {
+                // SAFETY: `handle` was just opened.
+                drop(unsafe { CloseHandle(handle) });
+                false
+            }
+            Err(error) => error.code() == ERROR_INVALID_PARAMETER.to_hresult(),
+        }
     }
 
     #[test]
@@ -276,9 +294,23 @@ mod tests {
         // Ended while this process still holds it: the system keeps it.
         drop(child.stdin.take());
         child.wait().unwrap();
+        assert!(!unknown(pid), "an ended process still held is unknown");
         assert!(claimer_dead(pid), "an ended process still held is alive");
-        // Nobody holds it any more: no process has that ID.
+        // Nobody holds it any more: Windows forgets it, once whoever else
+        // looked at it (an antivirus) lets it go.
         drop(child);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !unknown(pid) {
+            assert!(
+                Instant::now() < deadline,
+                "process {pid} still known 10 s after it ended"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert!(claimer_dead(pid), "a process gone is alive");
+        // An ID no process has (IDs are multiples of 4, far below this).
+        const NOBODY: u32 = 0xffff_fffc;
+        assert!(unknown(NOBODY), "a process has ID {NOBODY:#x}");
+        assert!(claimer_dead(NOBODY), "an unknown process is alive");
     }
 }

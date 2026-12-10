@@ -29,7 +29,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
-import { alignLateTracks } from '../../web/app/core/mp4-timeline.js';
+import { alignLateTracks, appendedStream } from '../../web/app/core/mp4-timeline.js';
 import {
   PICTURE_LATE_WINDOW,
   SEEK_WINDOW,
@@ -133,6 +133,20 @@ test('a window whose tracks start on time is appended as it is', () => {
   const mp3 = new Uint8Array(readFileSync(new URL('../fixtures/sample.mp3', import.meta.url)));
   assert.equal(alignLateTracks(mp3), null);
   assert.equal(alignLateTracks(mp3.subarray(0, 4096)), null);
+});
+
+// What the player appends: the same bytes as `alignLateTracks` gives, or the
+// stream as it is.
+test('the player appends a late window aligned, and another one as it is', () => {
+  const headSize = 2000;
+  const late = appendedStream(SOUND_LATE_WINDOW.subarray(0, headSize));
+  const rest = late.next(SOUND_LATE_WINDOW.subarray(headSize));
+  assert.deepEqual(concat([late.first, rest]), aligned(SOUND_LATE_WINDOW));
+
+  const mp3 = new Uint8Array(readFileSync(new URL('../fixtures/sample.mp3', import.meta.url)));
+  const plain = appendedStream(mp3.subarray(0, 4096));
+  assert.deepEqual(plain.first, mp3.subarray(0, 4096));
+  assert.deepEqual(plain.next(mp3.subarray(4096)), mp3.subarray(4096));
 });
 
 // Synthetic boxes, for the forms ffmpeg does not write.

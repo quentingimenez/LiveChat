@@ -275,3 +275,22 @@ export function alignLateTracks(head) {
     push,
   };
 }
+
+/**
+ * How the player appends a stream whose header `head` was read whole (see
+ * `sourceBufferType`): `first`, the bytes to append first, then `next(chunk)`
+ * for each chunk that follows. Late tracks are placed where they start (see
+ * `alignLateTracks`); a stream whose tracks start on time, or an MP3, is
+ * appended as it is. `apps/lc-overlay/dev/check-server-windows.mjs` plays the
+ * server's windows through it.
+ *
+ * @param {Uint8Array} head
+ * @returns {{ first: Uint8Array, next(chunk: Uint8Array): Uint8Array }}
+ */
+export function appendedStream(head) {
+  const aligned = alignLateTracks(head);
+  if (aligned === null) {
+    return { first: head, next: (chunk) => chunk };
+  }
+  return { first: aligned.head, next: aligned.push };
+}

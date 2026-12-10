@@ -33,7 +33,7 @@
  */
 
 import { sourceBufferType } from './mp4-init.js';
-import { alignLateTracks } from './mp4-timeline.js';
+import { appendedStream } from './mp4-timeline.js';
 import {
   MEDIA_END_TOLERANCE_SEC,
   bufferedRangeAt,
@@ -390,10 +390,9 @@ export function createProgressivePlayer(options) {
     if (!isCurrent(window)) {
       return false;
     }
-    // `null` for a MP3, which has no MP4 header.
-    const aligned = alignLateTracks(head);
-    window.align = aligned?.push ?? null;
-    return aligned?.head ?? head;
+    const stream = appendedStream(head);
+    window.align = stream.next;
+    return stream.first;
   }
 
   // Resolves once `operation` (an append or a removal) finished; rejects when

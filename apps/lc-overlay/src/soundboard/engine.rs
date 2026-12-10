@@ -1171,6 +1171,20 @@ mod tests {
     }
 
     #[test]
+    fn the_sound_level_is_the_cell_the_mixing_loop_writes() {
+        let mut engine = Engine::start(
+            NullIo::new,
+            config(SoundboardSettings::default()),
+            |_playback| {},
+        )
+        .unwrap();
+        // `run` hands this cell to its core, which writes the level there.
+        engine.meter.level.store(Some(-9.5));
+        assert_eq!(engine.sound_level().load(), Some(-9.5));
+        engine.shutdown();
+    }
+
+    #[test]
     fn a_sound_reaches_the_microphone_and_the_headphones_then_the_loop_idles() {
         let mut io = FakeIo::new(true);
         let mic = Arc::clone(&io.mic_samples);

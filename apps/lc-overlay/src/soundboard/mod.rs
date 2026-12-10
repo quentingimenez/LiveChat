@@ -1216,6 +1216,21 @@ mod tests {
     }
 
     #[test]
+    fn the_sound_level_is_the_engines() {
+        let dir = tempfile::tempdir().unwrap();
+        // No engine: no level.
+        let bare = SoundboardState::with_cache_dir(dir.path().to_path_buf());
+        assert_eq!(bare.sound_level().load(), None);
+        let state = state(&dir, &[]);
+        let engines = lock(&state.engine)
+            .as_ref()
+            .expect("an engine")
+            .sound_level();
+        engines.store(Some(-12.5));
+        assert_eq!(state.sound_level().load(), Some(-12.5));
+    }
+
+    #[test]
     fn the_meter_levels_read_the_voice_the_sounds_and_the_gain_applied() {
         let dir = tempfile::tempdir().unwrap();
         let state = SoundboardState::with_cache_dir(dir.path().to_path_buf());

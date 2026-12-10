@@ -144,10 +144,11 @@ impl NoiseFloor {
         let rank = FLOOR_RANK.min(self.len - 1);
         let (_, low, _) = recent.select_nth_unstable_by(rank, f64::total_cmp);
         let target = low.clamp(FLOOR_MIN_LUFS, FLOOR_MAX_LUFS);
-        self.floor = Some(match self.floor {
-            Some(floor) if target > floor => (floor + FLOOR_RISE_DB).min(target),
-            _ => target,
-        });
+        // Down at once, up by at most `FLOOR_RISE_DB` a block.
+        self.floor = Some(
+            self.floor
+                .map_or(target, |floor| (floor + FLOOR_RISE_DB).min(target)),
+        );
     }
 
     /// A block of `block_lufs` is speech: 10 dB over the floor (the lowest

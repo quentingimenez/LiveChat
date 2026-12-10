@@ -1481,6 +1481,27 @@ test('Échap ferme la couche du dessus : le menu, la liste, puis l’éditeur de
   }
 });
 
+// The menu can open over the board list: it is then on top, and Escape
+// closes it first; the list stays for the next press.
+test('le menu ouvert sur la liste se ferme avant elle', async () => {
+  const bus = documentEventBus();
+  try {
+    const { editor, open } = await openBoardPickerWith([boardAudio('item-5', 'Jingle', {})]);
+    const root = dom.document.getElementById('dialog-root');
+    assert.ok(await open());
+    assert.ok(openTimelineMenu(editor));
+    pressEscape();
+    assert.equal(root.querySelector('.montage-menu'), null, 'le menu, au-dessus, se ferme');
+    assert.ok(root.querySelector('.montage-board-picker'), 'la liste reste');
+    pressEscape();
+    assert.equal(root.querySelector('.montage-board-picker'), null, 'puis la liste');
+    assert.ok(openedEditor());
+    assert.equal(editor.querySelector('.editor-veil').hidden, true);
+  } finally {
+    bus.restore();
+  }
+});
+
 // An untouched editor closes on Escape at once: the menu and the list over
 // it still close first, one per press. Asked while the list loads, Escape
 // closes the editor and nothing opens afterwards.

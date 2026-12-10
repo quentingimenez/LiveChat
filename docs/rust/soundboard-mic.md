@@ -211,11 +211,11 @@ Le vu-mètre de « Suivre ma voix » (section « Soundboard », voir `soundboard
 écoute **un** des micros équipés, que le shell choisit (`voice_mic`, une seule fonction pure
 dans `soundboard/mic_setup.rs`) et donne dans `voiceEndpoint` de `mic_setup_status` : le
 micro par défaut de Windows s'il est équipé, branché et activé, sinon le premier micro
-équipé, branché et activé dans l'ordre de Windows, sinon aucun (`mic_failed`). Le gain
-appris vaut pour tous les micros équipés. La page relit l'état quand Windows change les
-micros (`overlay://mic-devices-changed`, nouveau micro par défaut compris) et quand la
-fenêtre revient au premier plan, tant qu'elle est affichée ; si le micro choisi change, le
-vu-mètre repart sur le nouveau.
+équipé, branché et activé dans l'ordre de Windows, sinon aucun (`mic_failed`). C'est le
+choix retenu par l'utilisateur. Le gain appris vaut pour tous les micros équipés. La page
+relit l'état quand Windows change les micros (`overlay://mic-devices-changed`, nouveau micro
+par défaut compris) et quand la fenêtre revient au premier plan, tant qu'elle est affichée ;
+si le micro choisi change, le vu-mètre repart sur le nouveau.
 
 L'assistant est cherché dans le dossier `mic/` des ressources de l'installeur, puis à côté de
 l'exécutable (build de développement : `cargo build -p lc-mic-setup -p lc-mic-apo` met les deux

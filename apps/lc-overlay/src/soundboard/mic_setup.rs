@@ -174,7 +174,6 @@ pub fn build_view(status: Result<Status, String>, known: Vec<KnownMic>) -> MicSe
     }
 }
 
-// Pending the user's choice
 /// The microphone « Suivre ma voix » listens to, among those the APO is on
 /// that are plugged in and enabled in Windows: Windows' default microphone
 /// when it is one of them, else the first of them in the order Windows

@@ -157,7 +157,8 @@ impl Voicing {
         let mut lowest = 1.0f64;
         for (lag, &difference) in self.differences.iter().enumerate().skip(1) {
             cumulative += difference;
-            if lag >= self.min_lag && cumulative > 0.0 {
+            // Over silence, 0 / 0 is NaN, which `min` leaves out.
+            if lag >= self.min_lag {
                 lowest = lowest.min(difference * lag as f64 / cumulative);
             }
         }

@@ -241,7 +241,7 @@ test('a microphone disabled in Windows is told apart from an unplugged one', () 
   assert.equal(mic.state, 'désactivé dans Windows');
   assert.equal(model.status, 'Équipé : « Shure MV7 », désactivé dans Windows.');
   assert.equal(model.canTest, false, 'nothing records there');
-  assert.match(micBanner(off()).text, /désactivés dans Windows/);
+  assert.equal(micBanner(off()).text, 'Le micro équipé, « Shure MV7 », est désactivé dans Windows : tes sons ne partent pas dans ton micro.');
   assert.equal(micSetupModel(unplugged()).devices.find((device) => device.id === USB).state, 'débranché');
   assert.equal(micSetupModel(onMv7()).devices.find((device) => device.id === MV7).state, null);
   // Several equipped, none recording.
@@ -414,7 +414,7 @@ test('the Soundboard tab says when the sounds reach no microphone, with the way 
   assert.match(micBanner(lostMv7()).text, /Aucun micro n’a le composant/, 'its only microphone was taken by Windows');
   assert.match(micBanner(onMv7({ needsRepair: true })).text, /réparé/);
   assert.match(micBanner(onMv7({ disabled: true })).text, /désactivé/);
-  assert.match(micBanner(unplugged()).text, /débranchés/);
+  assert.equal(micBanner(unplugged()).text, 'Le micro équipé, « Micro USB », est débranché : tes sons ne partent pas dans ton micro.');
   for (const banner of [none, micBanner(onMv7({ needsRepair: true })), micBanner(onMv7({ disabled: true })), micBanner(unplugged())]) {
     assert.equal(banner.action, 'Régler');
   }

@@ -90,7 +90,7 @@ test('a disabled component, a repair or unplugged microphones get the banner too
     [
       'unplugged',
       equipped({ devices: [{ id: MV7, name: 'Shure MV7', default: true, equipped: false }, { id: USB, name: 'Micro USB', default: false, equipped: true, unplugged: true }] }),
-      /débranchés/,
+      /Le micro équipé, « Micro USB », est débranché :/,
     ],
   ];
   await open();

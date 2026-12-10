@@ -211,7 +211,11 @@ export function micBanner(view) {
   } else if (view.disabled) {
     text = 'Composant micro désactivé : tes sons ne partent pas dans ton micro.';
   } else if (equipped.every((device) => device.state)) {
-    text = `Les micros équipés sont ${silentWhy(equipped)} : tes sons ne partent pas dans ton micro.`;
+    const silent =
+      equipped.length === 1
+        ? `Le micro équipé, ${names(equipped)}, est ${equipped[0].state}`
+        : `Les micros équipés sont ${silentWhy(equipped)}`;
+    text = `${silent} : tes sons ne partent pas dans ton micro.`;
   }
   return text ? { text, action: 'Régler' } : null;
 }

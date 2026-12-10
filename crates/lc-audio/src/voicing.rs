@@ -164,3 +164,61 @@ impl Voicing {
         lowest
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Steady gain in dB of the detector's band at `frequency` Hz, for
+    /// samples at `rate` Hz.
+    fn band_gain_db(rate: u32, frequency: f64) -> f64 {
+        let mut band = Voicing::new(rate).band;
+        let frames = rate as usize * 2;
+        let (mut input, mut output) = (0.0f64, 0.0f64);
+        for i in 0..frames {
+            let x = (std::f64::consts::TAU * frequency * i as f64 / f64::from(rate)).sin();
+            let y = band.iter_mut().fold(x, |y, section| section.process(y));
+            if i >= frames / 2 {
+                input += x * x;
+                output += y * y;
+            }
+        }
+        10.0 * (output / input).log10()
+    }
+
+    #[test]
+    fn one_frame_every_10_ms_at_any_rate() {
+        // A block of 400 ms holds 40 frames, whatever the stream's rate.
+        for rate in [
+            8_000, 11_025, 16_000, 22_050, 24_000, 32_000, 44_100, 48_000, 96_000, 192_000, 384_000,
+        ] {
+            let mut voicing = Voicing::new(rate);
+            let frames = (0..rate).filter(|_| voicing.push(0.0).is_some()).count();
+            assert!(
+                (99..=101).contains(&frames),
+                "{frames} frames in a second at {rate} Hz"
+            );
+        }
+    }
+
+    #[test]
+    fn the_band_keeps_a_voices_pitch_and_first_harmonics() {
+        // A 2nd order Butterworth high-pass at 60 Hz and a 4th order
+        // low-pass at 1 kHz: −3 dB at each cutoff, flat between, 12 dB an
+        // octave below and 24 dB an octave above.
+        for rate in [8_000, 16_000, 44_100, 48_000, 96_000] {
+            let gain = |frequency| band_gain_db(rate, frequency);
+            for (frequency, expected) in [(60.0, -3.0), (250.0, 0.0), (1_000.0, -3.0)] {
+                let measured = gain(frequency);
+                assert!(
+                    (measured - expected).abs() < 0.25,
+                    "{rate} Hz: {measured} dB at {frequency} Hz, not {expected}"
+                );
+            }
+            let rumble = gain(15.0);
+            assert!(rumble < -20.0, "{rate} Hz: {rumble} dB at 15 Hz");
+            let hiss = gain(3_000.0);
+            assert!(hiss < -35.0, "{rate} Hz: {hiss} dB at 3 kHz");
+        }
+    }
+}

@@ -538,6 +538,40 @@ paramétrable en interne (`run_command_with_limit`, privé) pour les tests.
   (chaque entrée est cherchée par `-ss`), ou la durée du montage si ses trous la
   rendent plus longue. Test : `crates/lc-media/tests/render_budget.rs` (un
   ffmpeg de test plus lent que le timeout de téléchargement, Unix seulement).
+- **Taille de sortie** : un rendu d'édition ou de montage tient sous
+  `MEDIA_MAX_SIZE_MB` (2 Go par défaut), la limite que `render_edit` et
+  `render_compose` vérifient. Sans plafond, une vidéo longue réencodée en
+  `ultrafast` la dépassait : une coupe + vitesse d'une vidéo 1080p de 65 min
+  (48 min de sortie) pesait déjà 3,3 Go à 7 min d'encodage, et elle était
+  refusée au bout de 9 min.
+  - Plafond de débit (`transcode::video_size_cap_args`) : `-maxrate` = 90 % de
+    la limite répartis sur la durée de **sortie** (après coupes et vitesse ;
+    la durée du montage), moins les 192 kb/s de l'audio s'il y en a ;
+    `-bufsize` = 2 × `-maxrate`. libx264 garde son CRF sous ce plafond, NVENC
+    son VBR à qualité constante (`-rc vbr -cq 23`, mode où `-maxrate` borne le
+    débit de crête). Plafond d'au moins 100 Mb/s : omis, le rendu est inchangé
+    (avec 2 Go, toute sortie de moins de 2 min 34 environ). Durée nulle,
+    négative ou non finie : pas de plafond. Limite trop basse pour la durée :
+    plancher de 300 kb/s, jamais une valeur négative. Une heure de vidéo avec
+    son sous 2 Go : 4,1 Mb/s. Mesure (10/12, libx264) : l'édition de 48 min
+    ci-dessus sort à 1,79 Gio (vidéo à 5,18 Mb/s pour un plafond de
+    5,18 Mb/s), rendue en 12 min ; image du milieu face à la même image de
+    la source : SSIM 0,97, PSNR 46 dB.
+  - Garde-fou (`transcode::size_guard_args`) : `-fs <limite + 1>` sur toute
+    sortie (vidéo, MP3, GIF). ffmpeg s'arrête au premier octet au-delà de la
+    limite au lieu d'encoder tout le média ; le fichier coupé dépasse la
+    limite, `render_edit`/`render_compose` le refusent avec `FILE_TOO_LARGE`
+    et le message habituel. Un fichier de la taille exacte de la limite n'est
+    jamais coupé.
+  - Pas de copie sans réencodage dans un rendu : l'édition et le montage
+    passent toujours par le graphe de filtres. Le fichier rendu est ensuite
+    ingéré sans second encodage, donc sa taille reste celle qui a été vérifiée.
+  - Tests : `transcode::tests::the_size_cap_*` (bornes), `edit::tests` et
+    `compose::tests` (`*_capped_*`, arguments libx264 et NVENC, audio, GIF),
+    et en réel (ignorés, ffmpeg requis)
+    `edit_ffmpeg::an_edit_is_capped_to_fit_the_size_limit`,
+    `edit_ffmpeg::an_edit_past_the_size_limit_stops_at_the_limit`,
+    `compose_ffmpeg::a_montage_is_capped_to_fit_the_size_limit`.
 - `MediaPipeline::render_edit(input, kind, &recipe)` sonde le fichier, revalide la
   recette sur la durée réelle, rend dans un dossier temporaire (`RenderedEdit`, supprimé
   au drop) sous un permis d'ingestion, et calcule le SHA-256 du résultat.

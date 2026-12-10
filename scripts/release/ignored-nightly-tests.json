@@ -327,6 +327,12 @@
                   },
                   {
                       "file":  "crates/lc-media/tests/compose_ffmpeg.rs",
+                      "function":  "a_montage_is_capped_to_fit_the_size_limit",
+                      "filter":  "a_montage_is_capped_to_fit_the_size_limit",
+                      "category":  "local"
+                  },
+                  {
+                      "file":  "crates/lc-media/tests/compose_ffmpeg.rs",
                       "function":  "a_normalized_recording_mix_reaches_the_target_loudness",
                       "filter":  "a_normalized_recording_mix_reaches_the_target_loudness",
                       "category":  "local"
@@ -431,6 +437,18 @@
                       "file":  "crates/lc-media/tests/edit_ffmpeg.rs",
                       "function":  "a_long_video_is_reversed_in_pieces",
                       "filter":  "a_long_video_is_reversed_in_pieces",
+                      "category":  "local"
+                  },
+                  {
+                      "file":  "crates/lc-media/tests/edit_ffmpeg.rs",
+                      "function":  "an_edit_is_capped_to_fit_the_size_limit",
+                      "filter":  "an_edit_is_capped_to_fit_the_size_limit",
+                      "category":  "local"
+                  },
+                  {
+                      "file":  "crates/lc-media/tests/edit_ffmpeg.rs",
+                      "function":  "an_edit_past_the_size_limit_stops_at_the_limit",
+                      "filter":  "an_edit_past_the_size_limit_stops_at_the_limit",
                       "category":  "local"
                   },
                   {

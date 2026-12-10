@@ -30,7 +30,10 @@ use crate::compose::ComposeClip;
 use crate::config::{MediaConfig, VideoEncoder};
 use crate::error::{MediaError, MediaErrorCode, MediaResult};
 use crate::process;
-use crate::transcode::{has_nvenc, resolve_video_encoder, transcode_budget, AUDIO_BITRATE};
+use crate::transcode::{
+    has_nvenc, resolve_video_encoder, size_guard_args, transcode_budget, video_size_cap_args,
+    AUDIO_BITRATE,
+};
 
 /// Slowest accepted playback speed.
 pub const MIN_SPEED: f64 = 0.25;
@@ -1164,6 +1167,10 @@ pub fn build_filter_graph(plan: &EditPlan, max_height: u32) -> String {
 /// `overlay` is the PNG of the annotations, when the plan draws some: it is
 /// read as a second input whose single frame `overlay` repeats. `encoder` and
 /// `preset` are only used for a video output (see [`resolve_video_encoder`]).
+/// The output holds to the size limit (`config.download.max_size_bytes`): a
+/// video's peak bitrate is capped over the output's length
+/// ([`video_size_cap_args`]), and every output stops at the first byte past
+/// the limit ([`size_guard_args`]).
 pub fn build_edit_args(
     input: &Path,
     overlay: Option<&Path>,
@@ -1212,12 +1219,20 @@ fn edit_args(
     } else {
         args.push("-an".to_string());
     }
+    let max_size_bytes = config.download.max_size_bytes;
     match plan.output_kind() {
         MediaKind::Video | MediaKind::Live => {
             args.extend(["-c:v", encoder, "-preset", preset].map(str::to_string));
             if encoder == crate::transcode::NVENC_ENCODER {
                 args.extend(crate::transcode::nvenc_quality_args());
             }
+            // The output's length, after its cuts and speed, shares the size
+            // limit: a long video gets a peak bitrate that keeps it under.
+            args.extend(video_size_cap_args(
+                max_size_bytes,
+                plan.output_duration_sec,
+                plan.with_audio,
+            ));
             args.extend(["-pix_fmt", "yuv420p"].map(str::to_string));
             if plan.with_audio {
                 args.extend(["-c:a", "aac", "-b:a", AUDIO_BITRATE].map(str::to_string));
@@ -1231,6 +1246,7 @@ fn edit_args(
             args.extend(["-loop", "0"].map(str::to_string));
         }
     }
+    args.extend(size_guard_args(max_size_bytes));
     args.push(output.display().to_string());
     args
 }
@@ -1536,6 +1552,97 @@ mod tests {
         assert_eq!(work(r#"{"segments":[[100,200],[3000,3100]]}"#), 3_100.0);
         assert_eq!(work(r#"{"speed":2}"#), 3_900.0);
         assert_eq!(work(r#"{"segments":[[0,100]],"speed":0.5}"#), 200.0);
+    }
+
+    /// The value following `flag` in `args`.
+    fn value_of<'a>(args: &'a [String], flag: &str) -> &'a str {
+        let index = args
+            .iter()
+            .position(|arg| arg == flag)
+            .unwrap_or_else(|| panic!("{flag} absent: {args:?}"));
+        &args[index + 1]
+    }
+
+    /// Every rendered edit stops at the first byte past the size limit: the
+    /// last options before the output path.
+    fn assert_size_guard(args: &[String], max_size_bytes: u64) {
+        let count = args.len();
+        assert_eq!(args[count - 3], "-fs", "{args:?}");
+        assert_eq!(
+            args[count - 2],
+            (max_size_bytes + 1).to_string(),
+            "{args:?}"
+        );
+    }
+
+    /// The size limit of a rendered edit (`MEDIA_MAX_SIZE_MB`, 2 GiB by
+    /// default): a long video gets the peak bitrate that keeps its whole
+    /// output, audio included, under the limit, over the output's length
+    /// (after its cuts and speed).
+    #[test]
+    fn a_long_video_edit_is_capped_under_the_size_limit() {
+        let max_size = MediaConfig::default().download.max_size_bytes;
+        let plan = recipe(r#"{"segments":[[0,1800],[2100,3900]],"speed":1.25}"#)
+            .plan(&video(3_900.0))
+            .unwrap();
+        assert_eq!(plan.output_duration_sec, 2_880.0);
+        let args = args_for(&plan);
+        let cap: u64 = value_of(&args, "-maxrate").parse().unwrap();
+        // 90 % of 2 GiB over 48 minutes, less the 192 kb/s of the audio.
+        assert_eq!(cap, 5_176_709);
+        assert_eq!(value_of(&args, "-bufsize"), (2 * cap).to_string());
+        let output_bits = (cap + 192_000) as f64 * plan.output_duration_sec;
+        assert!(output_bits < max_size as f64 * 8.0, "{output_bits}");
+        assert_size_guard(&args, max_size);
+
+        // NVENC encodes in constant-quality VBR (`-rc vbr -cq`), the mode
+        // whose peak `-maxrate` bounds: the same cap applies.
+        let nvenc = build_edit_args(
+            &PathBuf::from("in.mp4"),
+            None,
+            &PathBuf::from("out.mp4"),
+            &plan,
+            &MediaConfig::default(),
+            crate::transcode::NVENC_ENCODER,
+            "p4",
+        );
+        assert_eq!(value_of(&nvenc, "-rc"), "vbr");
+        assert_eq!(value_of(&nvenc, "-maxrate"), cap.to_string());
+        assert_eq!(value_of(&nvenc, "-bufsize"), (2 * cap).to_string());
+        assert_size_guard(&nvenc, max_size);
+    }
+
+    /// A short edit is encoded as before the cap: no peak bitrate, only the
+    /// size guard. A silent video keeps the audio's share for its picture,
+    /// an audio output has no picture to cap.
+    #[test]
+    fn a_short_edit_silent_video_or_audio_output_is_not_capped_like_a_long_video() {
+        let max_size = MediaConfig::default().download.max_size_bytes;
+        let short = args_for(&recipe(r#"{"segments":[[1,5]]}"#).plan(&video(6.0)).unwrap());
+        assert!(!short.contains(&"-maxrate".to_owned()), "{short:?}");
+        assert!(!short.contains(&"-bufsize".to_owned()), "{short:?}");
+        assert_size_guard(&short, max_size);
+
+        let silent = EditSource {
+            has_audio: false,
+            ..video(3_900.0)
+        };
+        let silent = args_for(&recipe(r#"{"speed":1.25}"#).plan(&silent).unwrap());
+        // 90 % of 2 GiB over 52 minutes, all of it for the picture.
+        assert_eq!(value_of(&silent, "-maxrate"), "4955731");
+
+        let audio = args_for(&recipe("{}").plan(&audio(3_900.0)).unwrap());
+        assert_eq!(value_of(&audio, "-c:a"), "libmp3lame");
+        assert!(!audio.contains(&"-maxrate".to_owned()), "{audio:?}");
+        assert_size_guard(&audio, max_size);
+
+        let gif = args_for(
+            &recipe(r#"{"output":"gif","segments":[[0,20]]}"#)
+                .plan(&video(3_900.0))
+                .unwrap(),
+        );
+        assert!(!gif.contains(&"-maxrate".to_owned()), "{gif:?}");
+        assert_size_guard(&gif, max_size);
     }
 
     /// Clip as the board sends it, with every field an edit must preserve.
@@ -1912,7 +2019,7 @@ mod tests {
         );
         assert!(args
             .join(" ")
-            .ends_with("-map [a] -vn -c:a libmp3lame -b:a 192k out.mp3"));
+            .ends_with("-map [a] -vn -c:a libmp3lame -b:a 192k -fs 2147483649 out.mp3"));
 
         let extracted = recipe(r#"{"output":"audio","rotate":90}"#)
             .plan(&video(10.0))
@@ -1936,7 +2043,9 @@ mod tests {
             "[vc]fps=12,scale=w='min(480,iw)':h=-1:flags=lanczos,split[g0][g1];[g0]palettegen[gp];[g1][gp]paletteuse[v]"
         ));
         assert!(!graph.contains("atrim"));
-        assert!(args.join(" ").ends_with("-map [v] -an -loop 0 out.gif"));
+        assert!(args
+            .join(" ")
+            .ends_with("-map [v] -an -loop 0 -fs 2147483649 out.gif"));
     }
 
     fn total(pieces: &[Vec<(f64, f64)>]) -> f64 {

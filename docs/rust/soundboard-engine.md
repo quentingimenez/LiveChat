@@ -170,23 +170,41 @@ réglage par son. Ce gain se choisit de deux façons (`soundboard.micMode`).
   (`set_rate`) jette la phrase qu'il coupe, et sa suite jusqu'à la prochaine pause : un bruit
   stable n'y gagne pas 15 s de plus ; un son du board qui joue au milieu d'une phrase ne la
   coupe pas.
+- **D'une phrase, seuls les blocs voisés sont appris** (`lc_audio::voicing`, d'après YIN) : une
+  voix qui parle ou chante répète la même impulsion glottique toutes les 2,5 à 14 ms (400 à
+  70 Hz), un bruit ne se répète pas, quel que soit son niveau. Le son est filtré à 60–1000 Hz,
+  analysé à environ 4 kHz, et toutes les 10 ms les 29 dernières ms sont comparées à elles-mêmes
+  décalées de 0,25 à 14 ms (différence moyenne normalisée cumulée de YIN) : la trame est voisée
+  quand un décalage de la plage de hauteur laisse moins de 0,2 de la différence moyenne des
+  décalages plus courts. Un bloc est voisé quand au moins 6 de ses 40 trames le sont (60 ms sur
+  400 : une voyelle courte, qu'un bloc de parole contient presque toujours, et qu'un bloc où
+  le bord d'une phrase n'occupe qu'un quart contient encore). Mesuré sur une minute : bruit
+  blanc, rose et clics de clavier jamais sous 0,3, bruit brun sous 0,2 sur 0,02 % des trames
+  seulement, voyelles d'une voix synthétique (70 à 400 Hz, souffle et bruit 10 dB plus bas
+  compris) le plus souvent sous 0,1. Le voisement ne fait que trier ce qu'une phrase apprend :
+  les blocs non voisés l'allongent toujours (la limite de 15 s compte tous ses blocs) et seule
+  une pause au sens du niveau la finit, si bien que rien n'est appris qui ne l'était pas avant.
+  Coût : de l'ordre d'un million d'opérations par seconde de son, sans allocation après la
+  création.
+- Conséquences : un bruit dont le niveau fluctue (±3 à ±5 dB d'un bloc à l'autre : télé qui
+  souffle, rue, ventilation irrégulière) et un clavier tapé par rafales ne sont plus jamais
+  appris, même quand ils dépassent de 10 dB le fond (−38 ±3 LUFS ou −52 à −44 LUFS pendant une
+  minute : rien) ; une voix entendue 10 % du temps par-dessus un tel bruit est apprise à son
+  propre volume (−25 LUFS lu à 1 dB près, là où le seul seuil d'énergie lisait −33). Un
+  chuchotement n'a pas de hauteur : il n'est pas appris (choix : c'est du souffle, qui ne dit
+  rien du volume de la voix).
 - Limites :
   - un bruit plus fort que −40 LUFS ne laisse jamais une phrase finir, rien n'est appris
     par-dessus (le mode « Fixe » reste là pour ça) ;
-  - un bruit bref qui dépasse de 10 dB le fond (clavier, clics de souris) peut être retenu
-    comme une phrase ;
-  - un bruit dont le niveau fluctue (±3 à ±5 dB d'un bloc à l'autre : télé, rue, ventilation
-    irrégulière) passe sous le seuil puis au-dessus, et ses morceaux sont retenus comme des
-    phrases. Mesuré : autour de −40 LUFS (le seuil, avec le fond borné à −50), une minute
-    suffit parfois à publier une estimation (−37,5 LUFS pour un bruit à −38 ±3) ; plus bas
-    (−52 à −44), il faut une dizaine de démarrages du bruit. La voix est alors sous-estimée,
-    et les sons trop faibles en « Suivre ma voix ». Dès que la parole domine la fenêtre, la
-    porte relative écarte ces blocs (environ 20 s de parole). Distinguer la parole d'un bruit
-    qui fluctue demande un vrai détecteur de voix (modulation syllabique, spectre), pas un
-    seuil d'énergie.
+  - un son périodique qui fluctue et dépasse de 10 dB le fond est pris pour la voix : la voix
+    ou la musique d'une télé, un moteur. Le détecteur reconnaît une voix, pas celle de
+    l'utilisateur ;
+  - une voix plus grave que 70 Hz (une fin de phrase en voix craquée) n'est pas voisée, et
+    les blocs d'une phrase faits seulement de consonnes sourdes (« ss », « ch ») ne sont pas
+    appris : l'estimation est celle des parties voisées de la parole.
 - Les blocs où un son du board est audible dans le micro (sa fin comprise) ou où un aperçu
   joue dans le casque sont sautés : la fuite du son vers le micro n'est pas prise pour la voix.
-  Ils font quand même tourner le filtre.
+  Ils font quand même tourner les filtres.
 - Enregistrement dans `soundboard.voiceLufs` (arrondi au dixième) : la première estimation tout
   de suite, puis quand elle a bougé d'au moins 0,5 dB et au plus une fois par minute, et à
   l'arrêt de l'overlay si elle diffère encore. Chaque enregistrement recalcule le gain ; la

@@ -4,7 +4,10 @@
 //! is estimated from silence, from a signal under the −70 LUFS absolute gate
 //! or from less than 20 s of speech; the microphone's noise alone (−65 to
 //! −50 LUFS) is never learned, nor a steady noise that starts after a quiet
-//! stretch, and an open silent microphone leaves the estimate alone; the
+//! stretch, nor a noise whose level moves from block to block (around −38
+//! LUFS, or between −52 and −44), nor typing in bursts, nor a whisper, while
+//! a voice heard 10 % of the time over such a noise is learned at its own
+//! loudness, and an open silent microphone leaves the estimate alone; the
 //! noise floor is the third quietest block of the last 10 s; a
 //! phrase is learned only once a pause ends it, up to 15 s, and a new
 //! stream drops the phrase it cut, with its rest until a pause (a gap in a
@@ -22,7 +25,7 @@
 
 mod common;
 
-use common::{channel, fixture};
+use common::{channel, fixture, voice};
 use lc_audio::decode::{decode_file, Clip};
 use lc_audio::levels::{rms_dbfs, LevelCell};
 use lc_audio::loudness::{
@@ -412,6 +415,157 @@ fn speech_is_learned_once_a_steady_noise_was_dropped() {
     phrases_over_noise(&mut meter, -35.0, -75.0, 3.0, 6.0, 10, 0);
     let lufs = meter.estimate().expect("30 s of speech after the fan");
     assert_near(lufs, -35.0, 1.0, "speech after a steady noise");
+}
+
+/// `seconds` of white noise at `rate` whose level jumps every 400 ms (a
+/// block) to a value drawn evenly from `low..=high` LUFS, the way a TV, a
+/// street or an irregular ventilation moves; `seed` picks other noise.
+fn fluctuating_noise(rate: u32, low: f32, high: f32, seconds: f32, seed: u32) -> Vec<f32> {
+    let unit = noise(rate, -40.0, seconds, seed);
+    let segment = (rate as f32 * 0.4).round() as usize;
+    let mut draw = seed ^ 0x5bd1_e995;
+    unit.chunks(segment)
+        .flat_map(|piece| {
+            draw = draw.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let lufs = low + (high - low) * (draw as f32 / u32::MAX as f32);
+            let gain = 10f32.powf((lufs + 40.0) / 20.0);
+            piece.iter().map(move |&x| x * gain)
+        })
+        .collect()
+}
+
+#[test]
+fn a_noise_that_fluctuates_around_minus_38_is_never_learned() {
+    // −38 ±3 LUFS: its loud blocks pass the −40 LUFS a level rule reaches
+    // with the floor at its −50 cap, its quiet ones end them like pauses.
+    for seed in [1, 2, 3] {
+        let mut meter = VoiceLoudness::new(48_000);
+        let din = fluctuating_noise(48_000, -41.0, -35.0, 60.0, seed);
+        push_all(&mut meter, 48_000, &din, true);
+        assert_eq!(meter.estimate(), None, "60 s of −38 ±3 LUFS (seed {seed})");
+        assert_eq!(
+            meter.speech_seconds(),
+            0.0,
+            "−38 ±3 LUFS taken for speech (seed {seed})"
+        );
+    }
+}
+
+#[test]
+fn a_noise_that_fluctuates_between_minus_52_and_minus_44_is_never_learned() {
+    // Lower down, the floor follows the quiet blocks and the loud ones
+    // stand 10 dB over it now and then.
+    for (low, high) in [(-52.0, -44.0), (-50.0, -44.0), (-52.0, -46.0)] {
+        let mut meter = VoiceLoudness::new(48_000);
+        push_all(&mut meter, 48_000, &noise(48_000, -75.0, 5.0, 21), true);
+        let din = fluctuating_noise(48_000, low, high, 60.0, 22);
+        push_all(&mut meter, 48_000, &din, true);
+        assert_eq!(
+            meter.speech_seconds(),
+            0.0,
+            "noise between {low} and {high} LUFS taken for speech"
+        );
+        assert_eq!(meter.estimate(), None);
+    }
+}
+
+/// `samples` at `rate` scaled to read `lufs`.
+fn at_lufs(rate: u32, samples: &[f32], lufs: f32) -> Vec<f32> {
+    let measured = integrated_lufs(samples, rate).expect("loud enough to read");
+    let gain = 10f32.powf((lufs - measured) / 20.0);
+    samples.iter().map(|&x| x * gain).collect()
+}
+
+#[test]
+fn sparse_speech_over_a_fluctuating_noise_is_learned_at_its_own_loudness() {
+    // 3 s of a voice every 30 s over a TV or a street at −38 ±3 LUFS. The
+    // noise's blocks that stand out would outnumber the voice's and pull
+    // the estimate several dB down.
+    let rate = 48_000;
+    let mut meter = VoiceLoudness::new(rate);
+    for period in 0..10 {
+        let pitch = 110.0 + 15.0 * f64::from(period);
+        let words = at_lufs(rate, &voice(rate, Some(pitch), 3.0, period), -25.0);
+        let din = fluctuating_noise(rate, -41.0, -35.0, 30.0, 40 + period);
+        let (under, rest) = din.split_at(words.len());
+        push_all(&mut meter, rate, &over(&words, under), true);
+        push_all(&mut meter, rate, rest, true);
+    }
+    let lufs = meter.estimate().expect("30 s of speech");
+    assert_near(
+        lufs,
+        -25.0,
+        1.0,
+        "a voice 10 % of the time over −38 ±3 LUFS",
+    );
+    let speech = meter.speech_seconds();
+    assert!(
+        (28.0..=34.0).contains(&speech),
+        "{speech} s of speech in 30 s of phrases"
+    );
+}
+
+#[test]
+fn a_whisper_is_not_learned_but_the_same_words_spoken_are() {
+    // A whisper has no pitch: it is breath, which says nothing of how loud
+    // the user speaks (a choice). Spoken aloud, the same phrases are voice.
+    let rate = 48_000;
+    let phrases = |pitch: Option<f64>| {
+        let mut meter = VoiceLoudness::new(rate);
+        for phrase in 0..10 {
+            let words = at_lufs(rate, &voice(rate, pitch, 3.0, phrase), -35.0);
+            let room = noise(rate, -75.0, 4.0, 60 + phrase);
+            let (under, rest) = room.split_at(words.len());
+            push_all(&mut meter, rate, &over(&words, under), true);
+            push_all(&mut meter, rate, rest, true);
+        }
+        meter
+    };
+    let whispered = phrases(None);
+    assert_eq!(whispered.speech_seconds(), 0.0, "a whisper learned");
+    assert_eq!(whispered.estimate(), None);
+    let spoken = phrases(Some(140.0));
+    let lufs = spoken.estimate().expect("30 s of speech");
+    assert_near(lufs, -35.0, 1.0, "the same phrases spoken");
+}
+
+/// `seconds` of typing at `rate`: clicks of 10 ms (a decaying hiss) 60 to
+/// 180 ms apart; `seed` picks them.
+fn typing(rate: u32, seconds: f32, seed: u32) -> Vec<f32> {
+    let mut seed = seed;
+    let mut random = move || {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        seed as f32 / u32::MAX as f32
+    };
+    let frames = (rate as f32 * seconds).round() as usize;
+    let click = rate as usize / 100;
+    let mut out = vec![0.0f32; frames];
+    let mut at = 0;
+    while at < frames {
+        for (i, sample) in out[at..].iter_mut().take(click).enumerate() {
+            let decay = (-(i as f32) / (click as f32 / 4.0)).exp();
+            *sample = (random() - 0.5) * decay;
+        }
+        at += (rate as f32 * (0.06 + 0.12 * random())) as usize;
+    }
+    out
+}
+
+#[test]
+fn typing_in_bursts_is_never_learned() {
+    // 2 s of typing then 1 s of quiet, for a minute: each burst stands
+    // 40 dB over the room and is short enough to end like a phrase.
+    let rate = 48_000;
+    let mut meter = VoiceLoudness::new(rate);
+    for burst in 0..20 {
+        let keys = at_lufs(rate, &typing(rate, 2.0, burst), -35.0);
+        let room = noise(rate, -75.0, 3.0, 80 + burst);
+        let (under, rest) = room.split_at(keys.len());
+        push_all(&mut meter, rate, &over(&keys, under), true);
+        push_all(&mut meter, rate, rest, true);
+    }
+    assert_eq!(meter.speech_seconds(), 0.0, "typing taken for speech");
+    assert_eq!(meter.estimate(), None);
 }
 
 #[test]

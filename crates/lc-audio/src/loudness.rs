@@ -8,7 +8,10 @@
 //! over the microphone's noise floor ([`NoiseFloor`]), which also puts it
 //! over the absolute gate (−70 LUFS). A phrase, a run of speech blocks, is
 //! kept only once a pause (a block that is not speech) ends it, and only
-//! up to 15 s: a steady noise never pauses, so it is never learned. The
+//! up to 15 s: a steady noise never pauses, so it is never learned. Of a
+//! phrase, only the voiced blocks are kept (a voice's periodicity in 60 ms
+//! of the block at least, [`Voicing`]): a noise whose level moves, a
+//! keyboard, never teaches anything, even when it stands out. The
 //! estimate applies the relative gate (−10 LU below the mean of the kept
 //! blocks) and averages what is left, so an open microphone nobody speaks
 //! into teaches it nothing, and silences and background noise between
@@ -19,6 +22,7 @@ use std::collections::VecDeque;
 
 use crate::decode::Clip;
 use crate::stream::downmix;
+use crate::voicing::Voicing;
 use crate::RATE;
 
 /// Loudness of a board sound in the microphone when it was not measured
@@ -62,6 +66,11 @@ const FLOOR_MIN_LUFS: f64 = -70.0;
 /// Longest phrase kept: 15 s of speech blocks without a pause. A longer run
 /// is a steady noise (or a voice that never pauses), dropped whole.
 const PHRASE_BLOCKS: usize = 150;
+/// A block is voiced when at least this many of its 40 frames of 10 ms
+/// are ([`Voicing`]): 60 ms in 400 ms, a short vowel, which a block of
+/// speech nearly always holds and one that a phrase's edge fills only a
+/// quarter of still does.
+const VOICED_FRAMES: usize = 6;
 
 /// Loudness of a mean square of K-weighted samples.
 fn lufs(mean_square: f64) -> f64 {
@@ -87,9 +96,9 @@ fn gated_lufs(blocks: impl Iterator<Item = f64> + Clone) -> Option<f32> {
 /// LUFS: both gates, no minimum length; `None` when no block passes the
 /// absolute gate (silence, or less than 400 ms).
 pub fn integrated_lufs(mono: &[f32], rate: u32) -> Option<f32> {
-    let mut blocks = Blocks::new(rate);
+    let mut blocks = Blocks::new(rate, false);
     let mut gated = Vec::new();
-    blocks.push(mono, true, |mean_square| {
+    blocks.push(mono, true, |mean_square, _| {
         if lufs(mean_square) > ABSOLUTE_GATE_LUFS {
             gated.push(mean_square);
         }
@@ -168,9 +177,10 @@ fn speech_over(floor: f64, block_lufs: f64) -> bool {
 enum Run {
     /// Between phrases.
     Pause,
-    /// In a phrase that began over a noise floor of `floor`: its blocks are
-    /// judged against that floor, which a steady noise cannot raise.
-    Phrase { floor: f64 },
+    /// In a phrase that began over a noise floor of `floor`, `blocks` long
+    /// so far: its blocks are judged against that floor, which a steady
+    /// noise cannot raise.
+    Phrase { floor: f64, blocks: usize },
     /// A run longer than [`PHRASE_BLOCKS`]: dropped, until a block is not
     /// speech over the floor now.
     Dropped,
@@ -186,7 +196,7 @@ pub fn mic_loudness(clip: &Clip) -> Option<f32> {
 
 /// One second-order section, transposed direct form II.
 #[derive(Debug, Clone)]
-struct Biquad {
+pub(crate) struct Biquad {
     b: [f64; 3],
     /// `a1`, `a2` (with `a0` = 1).
     a: [f64; 2],
@@ -194,7 +204,12 @@ struct Biquad {
 }
 
 impl Biquad {
-    fn process(&mut self, x: f64) -> f64 {
+    /// A section of coefficients `b` and `a` (`a1`, `a2`, with `a0` = 1).
+    pub(crate) fn new(b: [f64; 3], a: [f64; 2]) -> Biquad {
+        Biquad { b, a, z: [0.0; 2] }
+    }
+
+    pub(crate) fn process(&mut self, x: f64) -> f64 {
         let y = self.b[0] * x + self.z[0];
         self.z[0] = self.b[1] * x - self.a[0] * y + self.z[1];
         self.z[1] = self.b[2] * x - self.a[1] * y;
@@ -253,62 +268,85 @@ impl KWeighting {
     }
 }
 
+/// One hop of [`Blocks`].
+#[derive(Debug, Clone, Copy)]
+struct Hop {
+    /// Sum of squares of its K-weighted samples.
+    sum: f64,
+    /// Whether all its samples were counted.
+    counted: bool,
+    /// Its voiced frames.
+    voiced: usize,
+}
+
 /// K-weighted mono cut into 400 ms blocks every 100 ms.
 #[derive(Debug, Clone)]
 struct Blocks {
     filter: KWeighting,
+    /// The periodicity of the samples, when the voiced frames are wanted.
+    voicing: Option<Voicing>,
     /// Samples in one hop (100 ms).
     hop: usize,
-    /// Sum of squares of the hop being filled, its samples so far, and
-    /// whether they were all counted.
-    sum: f64,
+    /// The hop being filled, and its samples so far.
+    filling: Hop,
     filled: usize,
-    counted: bool,
-    /// The last hops: sum of squares and whether all were counted.
-    hops: VecDeque<(f64, bool)>,
+    /// The last hops.
+    hops: VecDeque<Hop>,
 }
 
+/// A hop with nothing in it yet.
+const EMPTY_HOP: Hop = Hop {
+    sum: 0.0,
+    counted: true,
+    voiced: 0,
+};
+
 impl Blocks {
-    fn new(rate: u32) -> Blocks {
+    /// Blocks of samples at `rate` Hz, with their voiced frames when
+    /// `voicing` (none otherwise).
+    fn new(rate: u32, voicing: bool) -> Blocks {
         Blocks {
             filter: KWeighting::new(rate),
+            voicing: voicing.then(|| Voicing::new(rate)),
             hop: ((f64::from(rate) * HOP_SECONDS).round() as usize).max(1),
-            sum: 0.0,
+            filling: EMPTY_HOP,
             filled: 0,
-            counted: true,
             hops: VecDeque::with_capacity(BLOCK_HOPS),
         }
     }
 
-    /// Filters `mono`; `block` gets the mean square of every block made
-    /// only of counted samples.
-    fn push(&mut self, mono: &[f32], counted: bool, mut block: impl FnMut(f64)) {
+    /// Filters `mono`; `block` gets the mean square and the voiced frames
+    /// of every block made only of counted samples.
+    fn push(&mut self, mono: &[f32], counted: bool, mut block: impl FnMut(f64, usize)) {
         for &x in mono {
             let y = f64::from(self.filter.process(x));
-            self.sum += y * y;
+            if let Some(true) = self.voicing.as_mut().and_then(|voicing| voicing.push(x)) {
+                self.filling.voiced += 1;
+            }
+            self.filling.sum += y * y;
+            self.filling.counted &= counted;
             self.filled += 1;
-            self.counted &= counted;
             if self.filled == self.hop {
-                if let Some(mean_square) = self.end_hop() {
-                    block(mean_square);
+                if let Some((mean_square, voiced)) = self.end_hop() {
+                    block(mean_square, voiced);
                 }
             }
         }
     }
 
-    fn end_hop(&mut self) -> Option<f64> {
+    fn end_hop(&mut self) -> Option<(f64, usize)> {
         if self.hops.len() == BLOCK_HOPS {
             self.hops.pop_front();
         }
-        self.hops.push_back((self.sum, self.counted));
-        self.sum = 0.0;
+        self.hops.push_back(self.filling);
+        self.filling = EMPTY_HOP;
         self.filled = 0;
-        self.counted = true;
-        if self.hops.len() < BLOCK_HOPS || !self.hops.iter().all(|&(_, counted)| counted) {
+        if self.hops.len() < BLOCK_HOPS || !self.hops.iter().all(|hop| hop.counted) {
             return None;
         }
-        let sum: f64 = self.hops.iter().map(|&(sum, _)| sum).sum();
-        Some(sum / (BLOCK_HOPS * self.hop) as f64)
+        let sum: f64 = self.hops.iter().map(|hop| hop.sum).sum();
+        let voiced = self.hops.iter().map(|hop| hop.voiced).sum();
+        Some((sum / (BLOCK_HOPS * self.hop) as f64, voiced))
     }
 }
 
@@ -320,8 +358,8 @@ pub struct VoiceLoudness {
     /// The noise floor, read from every counted block.
     floor: NoiseFloor,
     run: Run,
-    /// Mean squares of the blocks of the phrase being heard, waiting for a
-    /// pause; at most [`PHRASE_BLOCKS`], allocated once.
+    /// Mean squares of the voiced blocks of the phrase being heard, waiting
+    /// for a pause; at most [`PHRASE_BLOCKS`], allocated once.
     phrase: Vec<f64>,
     /// Mean squares of the blocks of the phrases kept, oldest first.
     window: VecDeque<f64>,
@@ -331,7 +369,7 @@ impl VoiceLoudness {
     /// An empty window for mono samples at `rate` Hz.
     pub fn new(rate: u32) -> VoiceLoudness {
         VoiceLoudness {
-            blocks: Blocks::new(rate),
+            blocks: Blocks::new(rate, true),
             floor: NoiseFloor::new(),
             run: Run::Pause,
             phrase: Vec::with_capacity(PHRASE_BLOCKS),
@@ -341,7 +379,7 @@ impl VoiceLoudness {
 
     /// Filters `mono`. Blocks made only of samples pushed with `counted`
     /// move the noise floor and the phrase; the others are filtered (the
-    /// filter stays continuous) but left out, and neither end nor drop the
+    /// filters stay continuous) but left out, and neither end nor drop the
     /// phrase they fall in.
     pub fn push(&mut self, mono: &[f32], counted: bool) {
         let VoiceLoudness {
@@ -351,24 +389,38 @@ impl VoiceLoudness {
             phrase,
             window,
         } = self;
-        blocks.push(mono, counted, |mean_square| {
+        blocks.push(mono, counted, |mean_square, voiced| {
             let loudness = lufs(mean_square);
+            let voiced = voiced >= VOICED_FRAMES;
             floor.push(loudness);
+            // Only the voiced blocks of a phrase wait to be kept; the others
+            // still make it longer.
             *run = match *run {
                 Run::Pause if floor.is_speech(loudness) => {
-                    phrase.push(mean_square);
+                    if voiced {
+                        phrase.push(mean_square);
+                    }
                     Run::Phrase {
                         floor: floor.floor().unwrap_or(FLOOR_MIN_LUFS),
+                        blocks: 1,
                     }
                 }
                 Run::Pause => Run::Pause,
-                Run::Phrase { floor: began } if speech_over(began, loudness) => {
-                    if phrase.len() == PHRASE_BLOCKS {
+                Run::Phrase {
+                    floor: began,
+                    blocks,
+                } if speech_over(began, loudness) => {
+                    if blocks == PHRASE_BLOCKS {
                         phrase.clear();
                         Run::Dropped
                     } else {
-                        phrase.push(mean_square);
-                        Run::Phrase { floor: began }
+                        if voiced {
+                            phrase.push(mean_square);
+                        }
+                        Run::Phrase {
+                            floor: began,
+                            blocks: blocks + 1,
+                        }
                     }
                 }
                 Run::Phrase { .. } => {
@@ -386,13 +438,13 @@ impl VoiceLoudness {
         });
     }
 
-    /// The samples now come at `rate` Hz, or after a gap: the filter and
+    /// The samples now come at `rate` Hz, or after a gap: the filters and
     /// the block being cut start again, and the phrase they cut is dropped
     /// (its end was not heard), with its rest heard after the gap until a
     /// pause (its start was lost: a steady noise gets no new 15 s); the
     /// window and the floor stay.
     pub fn set_rate(&mut self, rate: u32) {
-        self.blocks = Blocks::new(rate);
+        self.blocks = Blocks::new(rate, true);
         self.phrase.clear();
         if !matches!(self.run, Run::Pause) {
             self.run = Run::Dropped;

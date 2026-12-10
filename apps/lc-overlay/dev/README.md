@@ -20,8 +20,9 @@ test manuel et sa documentation.
 | Fichier | Rôle |
 | --- | --- |
 | `bridge.js` | Script classique autonome (aucune dépendance, aucun bundler) qui installe `window.livechatOverlay` (13 méthodes legacy + `authorizedFetch`, soit 14 au total) au-dessus des commandes/événements Tauri 2, avec un mode **mock** si Tauri est absent. |
-| `dev/bridge-test.html` | Harnais navigateur autonome : charge `web/bridge.js`, exerce les 13 méthodes legacy, simule les 3 événements, et affiche le journal des appels. |
+| `dev/bridge-test.html` / `bridge-test.js` | Harnais navigateur autonome : charge `web/bridge.js`, exerce les 13 méthodes legacy, simule les 3 événements, et affiche le journal des appels. Le script de la page est dans `bridge-test.js` : la CSP de la fenêtre refuse les scripts inline. |
 | `board-mock.html` / `board-mock.js` | Harnais de l'application board : simule le shell Tauri (`__TAURI_INTERNALS__`), les guildes, le board, la file, les appairages et les réglages de l'appareil. |
+| `serve.mjs` | Serveur statique du harnais : requêtes `Range` (`206`) et pages servies sous la CSP de la fenêtre de l'overlay (voir « Politique de sécurité (CSP) »). |
 | `README.md` | Ce document. |
 
 Contenu actuel de `apps/lc-overlay/web/` (embarqué dans le binaire) :
@@ -96,8 +97,8 @@ window.__bridgeMockEmit(event, payload);       // émet un événement vers les 
 
 ## Tester dans un navigateur (mode mock)
 
-1. Ouvrir `apps/lc-overlay/dev/bridge-test.html` directement (double-clic, `file://`) ou via un petit serveur statique
-   (`python -m http.server`, `npx serve`, etc. — utile pour tester le comportement en contexte `http`).
+1. Lancer `node apps/lc-overlay/dev/serve.mjs` puis ouvrir `http://127.0.0.1:8765/dev/bridge-test.html` : la page
+   tourne sous la CSP de la fenêtre, comme dans l'app. Ouverte directement (`file://`), elle n'a aucune politique.
 2. Vérifier les badges : `mode: mock`, `transport: mock`, `API: 13/13 méthodes` (les 13 méthodes legacy ;
    `authorizedFetch` n'est pas exercée par le harnais car elle nécessite un backend).
 3. Exécuter les 10 commandes, s'abonner aux 3 événements, cliquer sur « Simuler `overlay://play|stop|settings` »,
@@ -230,6 +231,36 @@ Soundboard (onglet Soundboard) :
   `shortcut_conflicts_get` signale le raccourci de « Fanfare… », pris par le
   raccourci de board de « Chat qui tombe ».
 
+### Politique de sécurité (CSP)
+
+`serve.mjs` envoie chaque page HTML avec l'en-tête `Content-Security-Policy` de
+la vraie fenêtre : la chaîne `app.security.csp` de
+`apps/lc-overlay/tauri.conf.json`, lue à chaque chargement de page (jamais une
+copie). Ce que la fenêtre de l'app bloque est donc bloqué aussi dans le
+harnais, avec la même violation dans la console du navigateur.
+
+- Une violation CSP dans la console du harnais est un bug de l'app : corriger
+  la fonctionnalité, ou la politique dans `tauri.conf.json` **et**
+  `tauri.beta.conf.json`, jamais le harnais. Exemple : en 3.36.1, l'aperçu
+  mixé de l'éditeur lit les fichiers locaux et les pistes d'un replay par
+  `fetch(blob:…)`, que `connect-src` sans `blob:` refuse ; `?multitrack` et un
+  replay (`?recorder`, `__mock.pressSaveReplay()`) le montrent désormais.
+- La politique modifiée s'applique au rechargement suivant de la page, sans
+  relancer le serveur.
+- Scripts, feuilles de style et médias sont servis sans en-tête : la politique
+  d'un document est celle de sa page.
+- Si `tauri.conf.json` n'a pas de `app.security.csp` lisible (fichier absent,
+  JSON invalide, chaîne vide ou objet), la page répond `500` avec la cause
+  plutôt que de partir sans politique.
+- Aucune page du harnais n'est exemptée : elles ne contiennent ni `<script>`
+  inline ni attribut `on…=` (refusés par `script-src 'self'`), et chaque
+  script qu'elles chargent existe. `dev/tests/dev-server.test.mjs` le vérifie
+  pour chaque `dev/*.html`.
+- Écarts qui restent : l'origine est `http://127.0.0.1:8765`, pas
+  `http://tauri.localhost` (`'self'` et les URL `blob:` suivent l'origine) ;
+  Tauri complète la politique pour ses propres scripts injectés (nonces),
+  absents du harnais ; une page ouverte en `file://` n'a aucune politique.
+
 ## Mode mock en détail
 
 | Méthode | Valeur simulée |
@@ -285,12 +316,17 @@ propagent l'erreur normalisée en `Error` (avec `.message` exploité par les pag
   exposés qu'en mode mock ou via `window.__LIVECHAT_BRIDGE_DEBUG = true` posé
   avant `bridge.js` : un installeur release n'expose rien (P2-E / O-007).
 - `bridge-test.html` n'est pas exécuté en CI : les tests Rust couvrent la matrice IPC et le bridge est vérifié par
-  `node --check`.
+  `node --check`. La CI vérifie seulement que les pages du harnais peuvent vivre sous la CSP de la fenêtre
+  (`dev/tests/dev-server.test.mjs`, job `tests JS de l'overlay`).
 
 ## Vérifications
 
 ```powershell
 node --check apps/lc-overlay/web/bridge.js
+```
+
+```powershell
+node --test apps/lc-overlay/dev/tests/dev-server.test.mjs
 ```
 
 Le harnais se vérifie à l'œil dans un navigateur, ou via le bouton « Tout tester (13 méthodes) » (méthodes legacy).

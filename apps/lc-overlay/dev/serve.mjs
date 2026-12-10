@@ -2,6 +2,11 @@
 // answers HTTP Range requests: a <video> served without them is not seekable,
 // which makes the player bar unusable in the harness.
 //
+// HTML pages are served under the Content-Security-Policy of the real overlay
+// window, read from `app.security.csp` of tauri.conf.json on every page load:
+// a feature the window blocks must fail in the harness too, not only in the
+// app. Scripts, styles and media get no header: a document follows its page's.
+//
 // Usage: node apps/lc-overlay/dev/serve.mjs [--port 8765] [--root <dir>]
 // Root defaults to apps/lc-overlay (the parent of this file's directory).
 //
@@ -9,12 +14,13 @@
 // itself; it returns a Node http.Server that can listen on port 0.
 
 import { createReadStream } from 'node:fs';
-import { stat } from 'node:fs/promises';
+import { readFile, stat } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
+const TAURI_CONFIG = path.join(HERE, '..', 'tauri.conf.json');
 
 const MIME_TYPES = new Map([
   ['.html', 'text/html; charset=utf-8'],
@@ -79,6 +85,22 @@ export function parseRange(header, size) {
   return { start, end: Math.min(end, size - 1) };
 }
 
+/** Reads the policy of the overlay window (`app.security.csp`). Throws when
+ * the config has none, so that no page goes out without it. */
+async function readWindowPolicy(tauriConfig) {
+  let config;
+  try {
+    config = JSON.parse(await readFile(tauriConfig, 'utf8'));
+  } catch (error) {
+    throw new Error(`app.security.csp illisible dans ${tauriConfig} : ${error.message}`);
+  }
+  const policy = config?.app?.security?.csp;
+  if (typeof policy !== 'string' || policy.trim() === '') {
+    throw new Error(`app.security.csp absent de ${tauriConfig} (chaîne attendue)`);
+  }
+  return policy;
+}
+
 function contentType(file) {
   return MIME_TYPES.get(path.extname(file).toLowerCase()) ?? 'application/octet-stream';
 }
@@ -98,8 +120,14 @@ function resolveInside(root, pathname) {
 /**
  * Builds the static server. `root` is the directory served at `/`.
  * `cacheControl` defaults to `no-store` so a reload always sees the latest JS.
+ * `tauriConfig` is the file whose `app.security.csp` covers the HTML pages; it
+ * defaults to the overlay's tauri.conf.json whatever `root` is.
  */
-export function createStaticServer({ root, cacheControl = 'no-store' } = {}) {
+export function createStaticServer({
+  root,
+  cacheControl = 'no-store',
+  tauriConfig = TAURI_CONFIG,
+} = {}) {
   const base = path.resolve(root ?? path.join(HERE, '..'));
   return createServer(async (request, response) => {
     response.setHeader('Cache-Control', cacheControl);
@@ -136,6 +164,15 @@ export function createStaticServer({ root, cacheControl = 'no-store' } = {}) {
       return;
     }
     const type = contentType(file);
+    if (type.startsWith('text/html')) {
+      try {
+        response.setHeader('Content-Security-Policy', await readWindowPolicy(tauriConfig));
+      } catch (error) {
+        response.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
+        response.end(error.message);
+        return;
+      }
+    }
     response.setHeader('Content-Type', type);
     response.setHeader('Accept-Ranges', 'bytes');
     const range = parseRange(request.headers.range, info.size);

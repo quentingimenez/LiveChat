@@ -28,6 +28,7 @@ export function soundboardBody() {
       assetId: `a-${itemId}`,
       durationSec: extra.durationSec ?? 2,
       processing: false,
+      failed: false,
       mediaUrl: null,
       mediaUrlExpiresAt: null,
       artwork: extra.artwork ?? null,

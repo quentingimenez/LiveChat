@@ -40,6 +40,7 @@ import {
   entryBody,
   errorMessage,
   formatVolume,
+  importFailedEntry,
   lostReason,
   lostShortcuts,
   moveCategory,
@@ -480,9 +481,16 @@ test('an engine refusal reads for what was asked', () => {
   // One sound whose file could not come to this device will not come later.
   assert.match(playErrorMessage('not_cached', { failed: true }), /n’a pas pu être téléchargé/);
   assert.doesNotMatch(playErrorMessage('not_cached', { failed: true }), /réessaie/);
-  // The engine's copy that lacks the sound says so, whatever its file here.
+  // One whose import failed on the server will never be ready anywhere.
+  const importFailed = playErrorMessage('not_cached', { failed: true, importFailed: true });
+  assert.match(importFailed, /^L’import de ce média n’a pas abouti/);
+  assert.doesNotMatch(importFailed, /réessaie|téléchargé|cet appareil/);
+  // The engine's copy that lacks the sound says so, whatever its file here
+  // or its import.
   assert.match(playErrorMessage('unknown_item', { failed: true }), /pas encore synchronisé/);
+  assert.match(playErrorMessage('unknown_item', { failed: true, importFailed: true }), /pas encore synchronisé/);
   assert.equal(playErrorMessage('autre', { failed: true }), 'Lecture impossible.');
+  assert.equal(playErrorMessage('autre', { failed: true, importFailed: true }), 'Lecture impossible.');
   // A pick: nothing to pick from, or nothing ready on this device.
   assert.match(playErrorMessage('unknown_item', { pick: true, empty: true }), /aucun son/i);
   assert.match(playErrorMessage('unknown_item', { pick: true, empty: true, category: true }), /Cette catégorie n’a aucun son/);
@@ -631,16 +639,37 @@ test('the cache state of the sounds', () => {
   assert.equal(cacheStateOf(cache, 'unknown'), null);
   assert.equal(cacheStateOf(null, 's-boom'), null);
   // Only the sounds of this soundboard count.
-  assert.deepEqual(cacheSummary(cache, board().entries), { pending: 2, failed: 1 });
-  assert.deepEqual(cacheSummary(null, board().entries), { pending: 0, failed: 0 });
+  assert.deepEqual(cacheSummary(cache, board().entries), { pending: 2, failed: 1, importFailed: 0 });
+  assert.deepEqual(cacheSummary(null, board().entries), { pending: 0, failed: 0, importFailed: 0 });
+});
+
+// A media whose import failed on the server will never be ready, on any
+// device: it is not counted as a file this device failed to download.
+test('a failed import is counted apart from a download that failed here', () => {
+  const soundboard = board();
+  soundboard.entries.find((entry) => entry.itemId === 's-door').item.failed = true;
+  soundboard.entries.find((entry) => entry.itemId === 's-boom').item.failed = true;
+  // s-boom's file was already on this device: it still plays.
+  const cache = { items: { 's-boom': 'ready', 's-bruh': 'failed', 's-door': 'failed', 's-loose': 'pending' } };
+  assert.deepEqual(cacheSummary(cache, soundboard.entries), { pending: 1, failed: 1, importFailed: 1 });
+});
+
+// A play asked for a sound the soundboard no longer lists (its cache state
+// outlived it) has no entry: it is not a failed import, and does not throw.
+test('only a sound the server could not import is read as a failed import', () => {
+  assert.equal(importFailedEntry({ itemId: 'a', item: { failed: true } }), true);
+  const others = [undefined, null, {}, { itemId: 'a' }, { item: null }, { item: { failed: false } }, { item: { failed: 'true' } }];
+  for (const entry of others) {
+    assert.equal(importFailedEntry(entry), false, JSON.stringify(entry));
+  }
 });
 
 test('without a list of sounds no cache state is counted', () => {
   // A cache that reports every media as still downloading.
   const everythingPending = { items: new Proxy({}, { get: () => 'pending' }) };
-  assert.deepEqual(cacheSummary(everythingPending, [{ itemId: 'a' }]), { pending: 1, failed: 0 });
+  assert.deepEqual(cacheSummary(everythingPending, [{ itemId: 'a' }]), { pending: 1, failed: 0, importFailed: 0 });
   for (const entries of [null, undefined, 'abc', { itemId: 'a' }]) {
-    assert.deepEqual(cacheSummary(everythingPending, entries), { pending: 0, failed: 0 }, String(entries));
+    assert.deepEqual(cacheSummary(everythingPending, entries), { pending: 0, failed: 0, importFailed: 0 }, String(entries));
   }
 });
 

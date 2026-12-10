@@ -385,6 +385,10 @@ function cacheText() {
   if (summary.failed > 0) {
     parts.push(`${summary.failed} indisponible${summary.failed > 1 ? 's' : ''} ici`);
   }
+  if (summary.importFailed > 0) {
+    const plural = summary.importFailed > 1 ? 's' : '';
+    parts.push(`${summary.importFailed} import${plural} échoué${plural}`);
+  }
   return parts.join(', ');
 }
 

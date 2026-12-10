@@ -532,6 +532,23 @@ test('the status line counts sounds, downloads, failures and lost shortcuts', as
   assert.equal(viewRoot.querySelector('.sb-lost').textContent, '2 raccourcis inactifs');
 });
 
+// A media whose import failed on the server is neither on its way nor a file
+// this device failed to fetch.
+test('the status line counts a failed import apart', async () => {
+  shell.body = () => {
+    const body = soundboardBody();
+    for (const entry of body.entries) {
+      entry.item.failed = entry.itemId === 's-door' || entry.itemId === 's-boom';
+    }
+    return body;
+  };
+  await open();
+  emit('overlay://soundboard-cache', { items: { 's-bruh': 'pending', 's-door': 'failed', 's-loose': 'failed' } });
+  assert.equal(viewRoot.querySelector('.sb-cache').textContent, '1 son en téléchargement, 1 indisponible ici, 1 import échoué');
+  emit('overlay://soundboard-cache', { items: { 's-door': 'failed', 's-boom': 'failed' } });
+  assert.equal(viewRoot.querySelector('.sb-cache').textContent, '2 imports échoués');
+});
+
 // --- Sections and pads ------------------------------------------------------------------
 
 test('sections show their name, their count and how to fill them', async () => {

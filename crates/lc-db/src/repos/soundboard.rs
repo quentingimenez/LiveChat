@@ -104,8 +104,9 @@ pub struct SoundboardEntryView {
     pub kind: MediaKind,
     /// Length of the media in seconds, when known.
     pub duration_sec: Option<i64>,
-    /// `false` while the media is still being normalized.
-    pub ready: bool,
+    /// State of the media: being imported, ready, or an import that failed
+    /// (a media downloaded again keeps its sound while that runs).
+    pub status: MediaStatus,
     /// Picture of the item, when it has a ready one.
     pub artwork: Option<SoundboardArtwork>,
     /// The member marked the item as favorite.
@@ -208,12 +209,12 @@ impl EntryViewRow {
             asset_id: decode("media_assets", "id", &self.asset_id, MediaAssetId::parse)?,
             kind: decode("media_assets", "kind", &self.kind, MediaKind::from_db_str)?,
             duration_sec: self.duration_sec,
-            ready: decode(
+            status: decode(
                 "media_assets",
                 "status",
                 &self.status,
                 MediaStatus::from_db_str,
-            )? == MediaStatus::Ready,
+            )?,
             artwork,
             favorite: self.favorite != 0,
         })

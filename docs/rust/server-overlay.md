@@ -955,10 +955,14 @@ remettre sans catégorie se fait par un `PUT` sans `categoryId`.
   `{guildId, categories:[{id,name,position,randomAccelerator}],
   entries:[{itemId,categoryId,position,volume,accelerator,item}],
   limits:{entries:500,categories:50}}`, dans l'ordre du membre. `item` résume
-  l'item du board : `{title, kind, assetId, durationSec, processing, mediaUrl,
-  mediaUrlExpiresAt, artwork:{url,width,height}|null, favorite}` ; `mediaUrl`
-  est signé pour l'appareil appelant exactement comme la liste du board,
-  l'overlay met le fichier en cache par `assetId`. `position` est le rang du
+  l'item du board : `{title, kind, assetId, durationSec, processing, failed,
+  mediaUrl, mediaUrlExpiresAt, artwork:{url,width,height}|null, favorite}` ;
+  `mediaUrl` est signé pour l'appareil appelant exactement comme la liste du
+  board, l'overlay met le fichier en cache par `assetId`. Comme sur le board,
+  `processing` vaut l'asset `PROCESSING` (un média téléchargé à nouveau garde
+  son son pendant ce temps) et `failed` l'asset `FAILED` : l'overlay ne
+  l'attend ni ne le télécharge, et le compte à part (« 1 import échoué »),
+  sauf s'il en a déjà le fichier. `position` est le rang du
   son dans la liste ; `limits` ne borne que les catégories (`{categories:50}`).
 - `PUT /overlay/soundboard/entries/{itemId}` `{categoryId?, volume?,
   accelerator?}` écrit **tous** les réglages du son : un champ absent prend sa

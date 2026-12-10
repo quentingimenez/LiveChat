@@ -22,8 +22,10 @@
  * `moov` and `moof`, and no box open to the end of the stream.
  * `crates/lc-media/tests/window_form_ffmpeg.rs` checks them on the windows of
  * the server's own pipeline, with production's ffmpeg in the `media-ffmpeg`
- * workflow: a change of what is handled here, of the window arguments of the
- * server or of its ffmpeg must look at the other side.
+ * workflow, which then plays those windows through this module and
+ * `mp4-init.js` (`apps/lc-overlay/dev/check-server-windows.mjs`): a change of
+ * what is handled here, of the window arguments of the server or of its ffmpeg
+ * must look at the other side.
  *
  * Pure ES module: no DOM global is touched, so the Node unit tests can load it.
  */

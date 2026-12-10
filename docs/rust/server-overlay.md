@@ -320,7 +320,14 @@ sig = HMAC-SHA256(MEDIA_URL_SECRET, "assetId|clientId|exp")
   écrites par le pipeline du serveur pour chaque entrée qu'il lit (fichier
   entier, pipe, source fragmentée entrée sur une image clé, son à part, sortie
   normalisée, carte incrustée), avec le ffmpeg de production (5.1) dans le
-  workflow `media-ffmpeg`. Un son seul est diffusé en MP3, hors de ce
+  workflow `media-ffmpeg` : chaque fenêtre a son image et son son, et chaque
+  piste commence et finit où la source l'a, à une image et une trame AAC près
+  (sauf avec le son à part, qui perd l'écart de départ de son fichier : défaut
+  connu). Le même job lit ensuite ces fenêtres avec les vrais `readInitSegment`
+  et `alignLateTracks` (`apps/lc-overlay/dev/check-server-windows.mjs`) : chacune
+  est reconnue fragmentée quelle que soit la part reçue après son en-tête, et
+  chaque piste, une fois alignée, commence et finit où ffprobe la lit. Un son
+  seul est diffusé en MP3, hors de ce
   contrat : `alignLateTracks` le laisse tel quel. Changer les formes traitées par
   `mp4-timeline.js`, les arguments des fenêtres (`build_fragmented_args`) ou
   le ffmpeg de production oblige à regarder l'autre côté ;

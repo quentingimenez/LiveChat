@@ -12,22 +12,26 @@
 // from its picture by a server-side mistake would. Faulty readers stand in for
 // the player's to show that the check sees them, and synthetic streams cover
 // the forms of the dates the server's ffmpeg may write and the edges of each
-// bound.
+// bound. The entries of `windows.json` are those of `fixtures/server-windows.json`,
+// which the server's test writes the same (`the_manifest_has_the_keys_the_overlay_check_reads`
+// in `window_form_ffmpeg.rs`): bounds the script cannot read fail instead of
+// going unchecked.
 
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { checkWindow, chromiumEdit, fileEdit, played, topBoxes, trackSpans } from '../check-server-windows.mjs';
+import { checkWindow, chromiumEdit, fileEdit, played, readEntry, topBoxes, trackSpans } from '../check-server-windows.mjs';
 import { childBoxes, findChild, readUint32, sourceBufferType } from '../../web/app/core/mp4-init.js';
 import { appendedStream } from '../../web/app/core/mp4-timeline.js';
 import { SOUND_LATE_WINDOW } from './helpers/fake-media-source.mjs';
 
 const SCRIPT = fileURLToPath(new URL('../check-server-windows.mjs', import.meta.url));
+const FIXTURE = new URL('./fixtures/server-windows.json', import.meta.url);
 const SOUND_START_SEC = 0.90356;
 const EARLIER_SEC = 0.06;
 const TYPE = 'video/mp4; codecs="avc1.64000a,mp4a.40.2"';
@@ -404,33 +408,99 @@ test('the boxes of a stream are read with a 32 or 64-bit size, and must fit', ()
   assert.throws(() => topBoxes(concat([int(1), new TextEncoder().encode('mdat'), int(8, 8)])), /size 8\)$/);
 });
 
-test('the script checks a folder of windows and says how many passed', () => {
+test('the entries the server writes are read, and bounds left out, renamed or malformed fail', () => {
+  const [dated, undated] = JSON.parse(readFileSync(FIXTURE, 'utf8')).windows;
+  assert.deepEqual(readEntry(dated), { file: 'window.mp4', name: 'dated', expected: dated.expected });
+  assert.deepEqual(readEntry(undated), { file: 'window.mp4', name: 'undated', undated: 'a reason' });
+
+  const { expected } = dated;
+  const wrong = (entry) => readEntry(entry).wrong;
+  const renamed = { video: expected.vide, sound: expected.soun, gaps: expected.gap };
+  assert.equal(wrong({ ...dated, expected: renamed }), 'expected is { gaps, sound, video }, not { gap, soun, vide }');
+  assert.equal(wrong({ ...dated, expected: { ...expected, extra: [0, 1] } }), 'expected is { extra, gap, soun, vide }, not { gap, soun, vide }');
+  assert.equal(wrong({ ...dated, expected: null }), 'expected is null, not { gap, soun, vide }');
+  assert.equal(wrong({ ...dated, expected: 'bounds' }), 'expected is "bounds", not { gap, soun, vide }');
+  assert.equal(wrong({ ...dated, expected: 1 }), 'expected is 1, not { gap, soun, vide }');
+  assert.equal(wrong({ ...dated, expected: { ...expected, soun: { begin: [0, 1], end: [0, 1] } } }), 'expected.soun is { begin, end }, not { end, start }');
+  assert.equal(wrong({ ...dated, expected: { ...expected, vide: [0, 1] } }), 'expected.vide is [0,1], not { end, start }');
+  const pair = (value) => wrong({ ...dated, expected: { ...expected, vide: { ...expected.vide, end: value } } });
+  assert.equal(pair(1), 'expected.vide.end is 1, not [low, high]');
+  for (const value of [[1, 0], [0], [0, 1, 2], ['0', 1], [0, Infinity], [Number.NaN, 1], null]) {
+    assert.match(pair(value), /^expected\.vide\.end is .+, not \[low, high\]$/, JSON.stringify(value));
+  }
+  assert.equal(readEntry({ ...dated, expected: { ...expected, vide: { ...expected.vide, end: [1, 1] } } }).wrong, undefined);
+  assert.equal(wrong({ ...dated, expected: { ...expected, gap: [1, 0] } }), 'expected.gap is [1,0], not [low, high]');
+
+  const { file, window } = dated;
+  assert.equal(wrong({ file, window }), '{ file, window }, not { expected, file, window } or { file, undated, window }');
+  assert.equal(wrong({ ...dated, undated: 'a reason' }), '{ expected, file, undated, window }, not { expected, file, window } or { file, undated, window }');
+  assert.equal(wrong({ file, window, bounds: expected }), '{ bounds, file, window }, not { expected, file, window } or { file, undated, window }');
+  assert.equal(wrong(null), 'null, not { expected, file, window } or { file, undated, window }');
+  assert.equal(wrong([]), '[], not { expected, file, window } or { file, undated, window }');
+  for (const reason of ['', ' ', null, 1]) {
+    assert.equal(wrong({ ...undated, undated: reason }), `undated ${JSON.stringify(reason)}, not why its dates are not checked`);
+  }
+  assert.equal(wrong({ ...undated, file: 1 }), 'file 1 and window "undated", not two names');
+  assert.equal(wrong({ ...undated, window: null }), 'file "window.mp4" and window null, not two names');
+});
+
+test('the script checks a folder of windows and counts those placed, and those within their bounds', () => {
   const folder = mkdtempSync(join(tmpdir(), 'server-windows-'));
   try {
-    writeFileSync(join(folder, 'good.mp4'), SOUND_LATE_WINDOW);
+    writeFileSync(join(folder, 'window.mp4'), SOUND_LATE_WINDOW);
     writeFileSync(join(folder, 'early.mp4'), shorterEdit(SOUND_LATE_WINDOW, EARLIER_SEC));
+    const ftyp = topBoxes(SOUND_LATE_WINDOW).find((box) => box.type === 'ftyp');
+    writeFileSync(join(folder, 'broken.mp4'), SOUND_LATE_WINDOW.subarray(0, ftyp.end));
     const manifest = (windows) => writeFileSync(join(folder, 'windows.json'), JSON.stringify({ windows }));
-    const good = { file: 'good.mp4', window: 'good', expected: bounds(SOUND_START_SEC) };
+    const fixture = JSON.parse(readFileSync(FIXTURE, 'utf8'));
+    const [dated, undated] = fixture.windows;
     const run = (...args) => {
       const ran = spawnSync(process.execPath, [SCRIPT, ...args], { encoding: 'utf8' });
       return { code: ran.status, out: ran.stdout, err: ran.stderr };
     };
+    const summary = (placed, within, notDated, unreadable) =>
+      `placed: ${placed} windows where their edit lists place them; dated: ${within} also within the bounds of their source; ` +
+      `not dated: ${notDated}; unreadable bounds: ${unreadable}\n`;
 
-    manifest([good, { file: 'good.mp4', window: 'undated', expected: null }]);
+    // The windows as the server's test writes them.
+    writeFileSync(join(folder, 'windows.json'), JSON.stringify(fixture));
     const passed = run(folder);
-    assert.deepEqual([passed.code, passed.out], [
-      0,
-      'ok good\nok undated (dates not checked)\n2/2 windows played where their edit lists place them, 1 of them within the bounds of their source\n',
-    ]);
+    assert.deepEqual(
+      [passed.code, passed.out],
+      [0, `ok dated\nok undated (dates not checked: a reason)\n${summary('2/2', '1/1', 1, 0)}`],
+    );
 
-    manifest([good, { file: 'early.mp4', window: 'early', expected: bounds(SOUND_START_SEC) }]);
+    // Out of its bounds, or not placed at all: each counted as it is.
+    const early = { ...dated, file: 'early.mp4', window: 'early' };
+    const broken = { ...dated, file: 'broken.mp4', window: 'broken' };
+    manifest([dated, early, broken, undated]);
     const failed = run(folder);
     assert.equal(failed.code, 1);
     assert.match(
       failed.out,
-      /^FAILED early \(early\.mp4\):\n {2}first read of \d+ bytes: `soun` start 0\.8436 s, not within 0\.9016\.\.0\.9056 s\n {2}first read of \d+ bytes: the sound starts 0\.8436 s/m,
+      /^ok dated\nFAILED early \(early\.mp4\):\n {2}first read of \d+ bytes: `soun` start 0\.8436 s, not within 0\.8900\.\.0\.9100 s\n {2}first read of \d+ bytes: the sound starts 0\.8436 s/,
     );
-    assert.match(failed.out, /\n1\/2 windows played where their edit lists place them, 2 of them within the bounds of their source\n$/);
+    assert.ok(failed.out.includes('\nFAILED broken (broken.mp4):\n  no `moov`\nok undated'), failed.out);
+    assert.ok(failed.out.endsWith(`\n${summary('3/4', '1/3', 1, 0)}`), failed.out);
+
+    // Out of its bounds only: placed, and still failed.
+    manifest([dated, early]);
+    const outside = run(folder);
+    assert.equal(outside.code, 1);
+    assert.ok(outside.out.endsWith(`\n${summary('2/2', '1/2', 0, 0)}`), outside.out);
+
+    // Bounds the script cannot read fail, and are not taken for no bounds.
+    const renamed = { ...dated, expected: { video: dated.expected.vide, sound: dated.expected.soun, gaps: dated.expected.gap } };
+    manifest([renamed, undated]);
+    const unreadable = run(folder);
+    assert.deepEqual(
+      [unreadable.code, unreadable.out],
+      [
+        1,
+        'FAILED window 0: expected is { gaps, sound, video }, not { gap, soun, vide }\n' +
+          `ok undated (dates not checked: a reason)\n${summary('1/2', '0/0', 1, 1)}`,
+      ],
+    );
 
     manifest([]);
     const empty = run(folder);

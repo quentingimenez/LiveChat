@@ -5,11 +5,12 @@
  * `crates/lc-media/tests/window_form_ffmpeg.rs` checks on the server side.
  *
  * That test writes its windows, and where each may place its tracks
- * (`windows.json`: `[low, high]` seconds for each edge of `vide` and `soun`,
- * and for how long after its picture its sound starts, or `null` for a window
- * whose dates it does not check), into the folder that `LC_WINDOW_FORMS_DIR`
- * names; the `media-ffmpeg` workflow then runs this script on it, with
- * production's ffmpeg. For each window:
+ * (`windows.json`, see `readEntry`: `[low, high]` seconds for each edge of
+ * `vide` and `soun`, and for how long after its picture its sound starts, or
+ * why it does not check the dates of a window), into the folder that
+ * `LC_WINDOW_FORMS_DIR` names; the `media-ffmpeg` workflow then runs this
+ * script on it, with production's ffmpeg. A window whose entry is not one of
+ * those fails, as a window that plays out of place does. For each window:
  *
  * - `sourceBufferType` takes it as a fragmented MP4 with a picture and a sound,
  *   whatever was received after its header, and waits while the header is
@@ -233,10 +234,17 @@ const range = ([low, high]) => `${low.toFixed(4)}..${high.toFixed(4)}`;
  * `readers`: the player's, unless a test checks that faulty ones are seen.
  */
 export function checkWindow(bytes, expected, readers = PLAYER) {
+  return examine(bytes, expected, readers).wrong;
+}
+
+// What is wrong with the window `bytes` (`wrong`), and how much of it is a
+// track out of its bounds (`outside`).
+function examine(bytes, expected, readers = PLAYER) {
   const wrong = [];
+  let outside = 0;
   const moovEnd = topBoxes(bytes).find((box) => box.type === 'moov')?.end;
   if (!moovEnd) {
-    return ['no `moov`'];
+    return { wrong: ['no `moov`'], outside };
   }
   for (const length of [0, 8, moovEnd - 1]) {
     const type = readers.sourceBufferType('video/mp4', bytes.subarray(0, length));
@@ -259,7 +267,7 @@ export function checkWindow(bytes, expected, readers = PLAYER) {
   try {
     file = trackSpans(bytes, fileEdit);
   } catch (error) {
-    return [...wrong, error.message];
+    return { wrong: [...wrong, error.message], outside };
   }
   for (const firstRead of [moovEnd - 1, Math.min(moovEnd + HEAD_PAST_MOOV, bytes.length), bytes.length]) {
     const read = `first read of ${firstRead} bytes`;
@@ -283,6 +291,7 @@ export function checkWindow(bytes, expected, readers = PLAYER) {
         const bounds = expected?.[handler]?.[edge];
         if (bounds && !within(got[edge], bounds)) {
           wrong.push(`${read}: \`${handler}\` ${edge} ${got[edge].toFixed(4)} s, not within ${range(bounds)} s`);
+          outside += 1;
         }
       }
     }
@@ -290,10 +299,63 @@ export function checkWindow(bytes, expected, readers = PLAYER) {
       const gap = spans.soun.start - spans.vide.start;
       if (!within(gap, expected.gap)) {
         wrong.push(`${read}: the sound starts ${gap.toFixed(4)} s after the picture, not within ${range(expected.gap)} s`);
+        outside += 1;
       }
     }
   }
-  return wrong;
+  return { wrong, outside };
+}
+
+const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+const keysOf = (object) => Object.keys(object).sort();
+const hasKeys = (value, keys) => isObject(value) && keysOf(value).join() === [...keys].sort().join();
+const isPair = (value) => Array.isArray(value) && value.length === 2 && value.every(Number.isFinite) && value[0] <= value[1];
+// `{ keys }` for an object, else the JSON of `value`.
+const shown = (value) => (isObject(value) ? `{ ${keysOf(value).join(', ')} }` : JSON.stringify(value));
+
+/**
+ * A window of `windows.json`, as `manifest_entry` writes it in
+ * `crates/lc-media/tests/window_form_ffmpeg.rs` (the fixture
+ * `apps/lc-overlay/dev/tests/fixtures/server-windows.json` holds one of each):
+ * its `file`, its name (`window`), and either `expected`, where its tracks may
+ * be (`vide` and `soun`, each a `start` and an `end`, and `gap`, each
+ * `[low, high]`), or `undated`, why its dates are not checked. Gives
+ * `{ file, name, expected }`, `{ file, name, undated }`, or `{ wrong }` for
+ * anything else: bounds left out or renamed are not taken for no bounds.
+ */
+export function readEntry(entry) {
+  const dated = hasKeys(entry, ['file', 'window', 'expected']);
+  if (!dated && !hasKeys(entry, ['file', 'window', 'undated'])) {
+    return { wrong: `${shown(entry)}, not { expected, file, window } or { file, undated, window }` };
+  }
+  const { file, window: name } = entry;
+  if (typeof file !== 'string' || typeof name !== 'string') {
+    return { wrong: `file ${JSON.stringify(file)} and window ${JSON.stringify(name)}, not two names` };
+  }
+  if (!dated) {
+    const { undated } = entry;
+    return typeof undated === 'string' && undated.trim() !== ''
+      ? { file, name, undated }
+      : { wrong: `undated ${JSON.stringify(undated)}, not why its dates are not checked` };
+  }
+  const { expected } = entry;
+  if (!hasKeys(expected, ['vide', 'soun', 'gap'])) {
+    return { wrong: `expected is ${shown(expected)}, not { gap, soun, vide }` };
+  }
+  for (const handler of ['vide', 'soun']) {
+    if (!hasKeys(expected[handler], ['start', 'end'])) {
+      return { wrong: `expected.${handler} is ${shown(expected[handler])}, not { end, start }` };
+    }
+    for (const edge of ['start', 'end']) {
+      if (!isPair(expected[handler][edge])) {
+        return { wrong: `expected.${handler}.${edge} is ${shown(expected[handler][edge])}, not [low, high]` };
+      }
+    }
+  }
+  if (!isPair(expected.gap)) {
+    return { wrong: `expected.gap is ${shown(expected.gap)}, not [low, high]` };
+  }
+  return { file, name, expected };
 }
 
 /** Checks the windows of `folder`: the exit code of the script. */
@@ -307,20 +369,35 @@ export function main(folder) {
     console.error(`${folder}: no window to play`);
     return 1;
   }
-  let failed = 0;
-  let dated = 0;
-  for (const window of windows) {
-    dated += window.expected ? 1 : 0;
-    const wrong = checkWindow(new Uint8Array(readFileSync(join(folder, window.file))), window.expected);
-    if (wrong.length === 0) {
-      console.log(`ok ${window.window}${window.expected ? '' : ' (dates not checked)'}`);
-    } else {
-      failed += 1;
-      console.log(`FAILED ${window.window} (${window.file}):\n  ${wrong.join('\n  ')}`);
+  const count = { placed: 0, dated: 0, within: 0, undated: 0, unreadable: 0 };
+  windows.forEach((entry, index) => {
+    const window = readEntry(entry);
+    if (window.wrong) {
+      count.unreadable += 1;
+      console.log(`FAILED window ${index}: ${window.wrong}`);
+      return;
     }
-  }
-  console.log(`${windows.length - failed}/${windows.length} windows played where their edit lists place them, ${dated} of them within the bounds of their source`);
-  return failed === 0 ? 0 : 1;
+    const { wrong, outside } = examine(new Uint8Array(readFileSync(join(folder, window.file))), window.expected ?? null);
+    count.placed += wrong.length === outside ? 1 : 0;
+    if (window.expected) {
+      count.dated += 1;
+      count.within += wrong.length === 0 ? 1 : 0;
+    } else {
+      count.undated += 1;
+    }
+    if (wrong.length === 0) {
+      console.log(`ok ${window.name}${window.expected ? '' : ` (dates not checked: ${window.undated})`}`);
+    } else {
+      console.log(`FAILED ${window.name} (${window.file}):\n  ${wrong.join('\n  ')}`);
+    }
+  });
+  console.log(
+    `placed: ${count.placed}/${windows.length} windows where their edit lists place them; ` +
+      `dated: ${count.within}/${count.dated} also within the bounds of their source; ` +
+      `not dated: ${count.undated}; unreadable bounds: ${count.unreadable}`,
+  );
+  // Every window placed, and each dated one within its bounds.
+  return count.placed === windows.length && count.within === count.dated ? 0 : 1;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

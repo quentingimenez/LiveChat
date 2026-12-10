@@ -1,0 +1,18 @@
+{
+  "windows": [
+    {
+      "file": "window.mp4",
+      "window": "dated",
+      "expected": {
+        "vide": { "start": [-0.01, 0.01], "end": [0.0, 10.0] },
+        "soun": { "start": [0.89, 0.91], "end": [0.0, 10.0] },
+        "gap": [0.89, 0.91]
+      }
+    },
+    {
+      "file": "window.mp4",
+      "window": "undated",
+      "undated": "a reason"
+    }
+  ]
+}

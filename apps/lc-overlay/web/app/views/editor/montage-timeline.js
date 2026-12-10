@@ -850,10 +850,17 @@ export function createMontageTimeline({
   }
 
   // --- Context menu --------------------------------------------------------
+  // Closes the menu and stops its listeners: an action chosen in it closes
+  // it as surely as a click outside.
+  let stopMenuDismiss = null;
   function closeContextMenu() {
     if (contextMenu) {
       contextMenu.remove();
       contextMenu = null;
+    }
+    if (stopMenuDismiss) {
+      stopMenuDismiss();
+      stopMenuDismiss = null;
     }
   }
 
@@ -911,11 +918,13 @@ export function createMontageTimeline({
         return;
       }
       closeContextMenu();
-      document.removeEventListener('pointerdown', dismiss, true);
-      document.removeEventListener('keydown', dismiss, true);
     };
     document.addEventListener('pointerdown', dismiss, true);
     document.addEventListener('keydown', dismiss, true);
+    stopMenuDismiss = () => {
+      document.removeEventListener('pointerdown', dismiss, true);
+      document.removeEventListener('keydown', dismiss, true);
+    };
   }
 
   // --- Scrubbing -----------------------------------------------------------
@@ -1298,8 +1307,19 @@ export function createMontageTimeline({
   // every row takes its item's state and the file the server now signs; an
   // import that ends becomes pickable, a media imported again waits, and one
   // whose import failed, or gone from the whole list, leaves the list.
+  //
+  // One list at a time: asked again, the list on screen closes and only the
+  // last request in flight shows its own. Nothing shows once the editor is
+  // closed, whatever the server answers.
   let closeBoardPicker = null;
+  let boardPickerRequest = null;
   async function openBoardPicker() {
+    if (closeBoardPicker) {
+      closeBoardPicker();
+    }
+    const request = {};
+    boardPickerRequest = request;
+    const stale = () => disposed || request !== boardPickerRequest;
     let entries;
     try {
       const body = await apiForGuild(guildId, 'GET', '/overlay/media-board/items?limit=200');
@@ -1308,7 +1328,12 @@ export function createMontageTimeline({
         .map((item) => ({ source: sourceFromItem(item), importing: Boolean(item.processing) }))
         .filter((entry) => entry.source);
     } catch (error) {
-      notify(error.message || 'Impossible de charger le board.', true);
+      if (!stale()) {
+        notify(error.message || 'Impossible de charger le board.', true);
+      }
+      return;
+    }
+    if (stale()) {
       return;
     }
     if (entries.length === 0) {

@@ -1103,7 +1103,9 @@ test('le choix d’un média du board : un média en import attend, un import é
 });
 
 // Opens the board picker of a montage whose board lists `items`.
-async function openBoardPickerWith(items) {
+// `listing()`, when given, answers the board list read by the picker (a
+// slow or failing server); `request()` asks for the list without waiting.
+async function openBoardPickerWith(items, { listing = null } = {}) {
   resetWorld();
   state.info = { permissions: { addMedia: true } };
   const files = localFiles(['micro.flac']);
@@ -1113,7 +1115,7 @@ async function openBoardPickerWith(items) {
       return new Promise(() => {});
     }
     if (command === 'guild_api' && payload.method === 'GET' && payload.path.startsWith('/overlay/media-board/items?')) {
-      return { ok: true, status: 200, body: { items } };
+      return listing ? listing() : { ok: true, status: 200, body: { items } };
     }
     return { ok: true, status: 200, body: {} };
   };
@@ -1124,14 +1126,30 @@ async function openBoardPickerWith(items) {
   await flush();
   const editor = openedEditor();
   const root = dom.document.getElementById('dialog-root');
-  const open = async () => {
+  const request = () => {
     const inner = editor.querySelector('.montage-inner');
     inner.dispatchEvent({ type: 'contextmenu', target: inner, clientX: 10, clientY: 10, preventDefault() {} });
     root.querySelector('.montage-menu').querySelectorAll('button').find((node) => node.textContent === 'Ajouter un média du board…').click();
+  };
+  const open = async () => {
+    request();
     await flush();
     return root.querySelector('.montage-board-picker');
   };
-  return { editor, open };
+  return { editor, open, request };
+}
+
+function closeEditor(editor) {
+  editor.querySelectorAll('button').find((node) => node.getAttribute('aria-label') === 'Fermer l’éditeur').click();
+  editor.querySelectorAll('button').find((node) => node.textContent === 'Abandonner').click();
+}
+
+function gate() {
+  let open;
+  const opened = new Promise((resolve) => {
+    open = resolve;
+  });
+  return { opened, open };
 }
 
 function boardAudio(id, title, extra) {
@@ -1151,14 +1169,17 @@ function documentEventBus() {
   const document = dom.document;
   const saved = [document.addEventListener, document.removeEventListener, document.dispatchEvent];
   const listeners = new Map();
-  document.addEventListener = (type, listener) => {
-    listeners.set(type, [...(listeners.get(type) || []), listener]);
+  const capture = (options) => options === true || Boolean(options && options.capture);
+  document.addEventListener = (type, listener, options) => {
+    listeners.set(type, [...(listeners.get(type) || []), { listener, capture: capture(options) }]);
   };
-  document.removeEventListener = (type, listener) => {
-    listeners.set(type, (listeners.get(type) || []).filter((entry) => entry !== listener));
+  // Like the DOM: a listener goes away only with the capture flag it came with.
+  document.removeEventListener = (type, listener, options) => {
+    const kept = (entry) => entry.listener !== listener || entry.capture !== capture(options);
+    listeners.set(type, (listeners.get(type) || []).filter(kept));
   };
   document.dispatchEvent = (event) => {
-    for (const listener of [...(listeners.get(event.type) || [])]) {
+    for (const { listener } of [...(listeners.get(event.type) || [])]) {
       listener(event);
     }
     return true;
@@ -1276,8 +1297,7 @@ test('la liste se ferme quand son dernier import échoue, ou avec l’éditeur',
 
     assert.ok(await open(), 'la liste se rouvre');
     assert.equal(bus.count('livechat:items'), 1);
-    editor.querySelectorAll('button').find((node) => node.getAttribute('aria-label') === 'Fermer l’éditeur').click();
-    editor.querySelectorAll('button').find((node) => node.textContent === 'Abandonner').click();
+    closeEditor(editor);
     await flush();
     assert.equal(openedEditor(), null);
     assert.equal(root.querySelector('.montage-board-picker'), null, 'l’éditeur fermé emporte sa liste');
@@ -1285,6 +1305,126 @@ test('la liste se ferme quand son dernier import échoue, ou avec l’éditeur',
   } finally {
     bus.restore();
     state.items = [];
+  }
+});
+
+// The timeline's menu listens to the document while it is open (a click
+// outside or Escape closes it): once an action is chosen, nothing of it
+// listens any more.
+test('le menu de la timeline ne laisse aucun écouteur une fois l’action choisie', async () => {
+  const bus = documentEventBus();
+  try {
+    const { open } = await openBoardPickerWith([boardAudio('item-5', 'Jingle', {})]);
+    const counts = () => ({ pointerdown: bus.count('pointerdown'), keydown: bus.count('keydown') });
+    const before = counts();
+    const picker = await open();
+    assert.deepEqual(counts(), { ...before, keydown: before.keydown + 1 }, 'seule la liste ouverte écoute');
+    picker.querySelectorAll('button').find((node) => node.getAttribute('aria-label') === 'Fermer').click();
+    assert.deepEqual(counts(), before, 'la liste fermée, plus rien');
+  } finally {
+    bus.restore();
+  }
+});
+
+// The menu stays reachable while the list is open: asked again, the list
+// replaces the one on screen instead of stacking on it, and of two requests
+// in flight only the last one shows. The editor closed, nothing is left.
+test('demandée à nouveau, la liste remplace la première au lieu de s’empiler', async () => {
+  const bus = documentEventBus();
+  try {
+    const jingle = boardAudio('item-5', 'Jingle', {});
+    let slow = null;
+    const { editor, open, request } = await openBoardPickerWith([jingle], {
+      listing: async () => {
+        if (slow) {
+          await slow.opened;
+        }
+        return { ok: true, status: 200, body: { items: [jingle] } };
+      },
+    });
+    const root = dom.document.getElementById('dialog-root');
+    const pickers = () => root.querySelectorAll('.montage-board-picker');
+    const keys = bus.count('keydown');
+    const first = await open();
+    const second = await open();
+    assert.notEqual(second, first);
+    assert.equal(pickers().length, 1, 'une seule liste à l’écran');
+    assert.equal(pickers()[0], second, 'la dernière demandée');
+    assert.equal(bus.count('keydown'), keys + 1, 'Échap ne ferme qu’une liste');
+    assert.equal(bus.count('livechat:items'), 1, 'une seule liste suit le board');
+
+    slow = gate();
+    request();
+    request();
+    await flush();
+    assert.equal(pickers().length, 0, 'redemandée, l’ancienne liste se ferme');
+    slow.open();
+    await flush();
+    assert.equal(pickers().length, 1, 'deux demandes en vol, une seule liste');
+    assert.equal(bus.count('keydown'), keys + 1);
+    assert.equal(bus.count('livechat:items'), 1);
+
+    closeEditor(editor);
+    await flush();
+    assert.equal(openedEditor(), null);
+    assert.equal(pickers().length, 0, 'l’éditeur fermé ne laisse aucune liste');
+    assert.equal(bus.count('livechat:items'), 0);
+  } finally {
+    bus.restore();
+  }
+});
+
+// A board list that cannot be read says why, or that the board could not be
+// loaded when the error has no words; no list opens.
+test('une liste du board illisible le dit, sans s’ouvrir', async () => {
+  for (const [message, said] of [
+    ['Le serveur est injoignable.', 'Le serveur est injoignable.'],
+    ['', 'Impossible de charger le board.'],
+  ]) {
+    const { open } = await openBoardPickerWith([], {
+      listing: async () => {
+        throw new Error(message);
+      },
+    });
+    assert.equal(await open(), null, 'aucune liste');
+    assert.deepEqual(errorToasts(), [said]);
+  }
+});
+
+// Closed while the board list loads (a slow server): once the answer comes,
+// the editor creates nothing more, neither a list nor a message, whatever
+// the answer.
+test('fermé pendant la lecture du board, l’éditeur n’ouvre plus rien', async () => {
+  const bus = documentEventBus();
+  try {
+    const jingle = boardAudio('item-5', 'Jingle', {});
+    const answers = [
+      ['une liste', { ok: true, status: 200, body: { items: [jingle] } }],
+      ['un board vide', { ok: true, status: 200, body: { items: [] } }],
+      ['une erreur', { ok: false, status: 500, body: { error: 'internal' } }],
+    ];
+    for (const [name, answer] of answers) {
+      const slow = gate();
+      const { editor, request } = await openBoardPickerWith([jingle], {
+        listing: async () => {
+          await slow.opened;
+          return answer;
+        },
+      });
+      request();
+      await flush();
+      closeEditor(editor);
+      await flush();
+      assert.equal(openedEditor(), null);
+      slow.open();
+      await flush();
+      const root = dom.document.getElementById('dialog-root');
+      assert.equal(root.querySelector('.montage-board-picker'), null, `${name} : aucune liste`);
+      assert.equal(bus.count('livechat:items'), 0, `${name} : rien n’écoute le board`);
+      assert.deepEqual(errorToasts(), [], `${name} : aucun message`);
+    }
+  } finally {
+    bus.restore();
   }
 });
 

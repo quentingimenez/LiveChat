@@ -1648,7 +1648,41 @@ fn a_sound_starting_during_a_preview_is_heard_as_late_as_without_one() {
              (first {first}, onset {onset}): {:?}",
             &off[..off.len().min(40)]
         );
+        // Then the headphones get the sound as they would alone, with the
+        // preview at its gain: mixed beside the microphone's frames.
+        let sound = alone[heard_alone + 480];
+        let both = over[onset + 480];
+        assert!(
+            (both - (sound + 0.25)).abs() < 0.02,
+            "start {start} every {period} ms: {both} over the preview, {sound} alone"
+        );
     }
+}
+
+#[test]
+fn a_preview_moves_on_with_the_clock_without_any_output() {
+    // No microphone and no headphones: the engine keeps time on the clock,
+    // and a preview of 200 ms ends after 200 ms of it, as if heard.
+    let mut core = Core::new(Settings::default(), QPC);
+    core.preview().play("p", clip_of(9_600, tone), 1.0);
+    let mut now = 1;
+    core.tick(tick(now, None, None));
+    while now < 151 {
+        now += 10;
+        core.tick(tick(now, None, None));
+    }
+    assert!(
+        core.preview_ref().is_active(),
+        "ended after 150 ms of the clock"
+    );
+    while now < 261 {
+        now += 10;
+        core.tick(tick(now, None, None));
+    }
+    assert!(
+        !core.preview_ref().is_active(),
+        "still playing after 260 ms of the clock"
+    );
 }
 
 #[test]

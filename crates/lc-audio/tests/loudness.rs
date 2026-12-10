@@ -163,6 +163,44 @@ fn less_than_20_s_of_speech_gives_none() {
     assert_near(lufs, -23.0, 0.2, "21 s of sine");
 }
 
+/// A meter whose window holds exactly `blocks` blocks of speech (a hop
+/// each): phrases of a 1 kHz sine at −23 LUFS, each between two pauses
+/// (the first block comes once 400 ms were heard: the leading pause gives
+/// the first phrase the edge blocks the others get).
+fn spoken_blocks(blocks: usize) -> VoiceLoudness {
+    let rate = 48_000;
+    let pause = rate as usize / 2;
+    let phrase = |hops: usize| {
+        let mut spoken = vec![0.0; pause];
+        spoken.extend(sine(rate, 0.1, hops as f32 / 10.0));
+        spoken.extend(std::iter::repeat_n(0.0, pause));
+        spoken
+    };
+    let count = |meter: &VoiceLoudness| (meter.speech_seconds() * 10.0).round() as usize;
+    // A phrase brings its hops and the blocks across its edges.
+    let mut probe = VoiceLoudness::new(rate);
+    push_all(&mut probe, rate, &phrase(10), true);
+    let edges = count(&probe) - 10;
+    let mut meter = VoiceLoudness::new(rate);
+    while blocks - count(&meter) >= (10 + edges) + (1 + edges) {
+        push_all(&mut meter, rate, &phrase(10), true);
+    }
+    let last = blocks - count(&meter) - edges;
+    push_all(&mut meter, rate, &phrase(last), true);
+    assert_eq!(count(&meter), blocks, "the phrases did not add up");
+    meter
+}
+
+#[test]
+fn the_estimate_comes_with_the_200th_block_of_speech() {
+    // 20 s of speech is 200 blocks: the estimate comes with the 200th, not
+    // one later.
+    assert_eq!(spoken_blocks(199).estimate(), None);
+    let enough = spoken_blocks(200);
+    assert_eq!(enough.speech_seconds(), 20.0);
+    assert!(enough.estimate().is_some(), "none after 20 s of speech");
+}
+
 #[test]
 fn silences_between_phrases_do_not_lower_the_estimate() {
     let continuous = integrated_lufs(&sine(48_000, 0.1, 30.0), 48_000).expect("continuous");

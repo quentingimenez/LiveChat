@@ -51,10 +51,16 @@ dans `lc-win-audio`, `lc-mic-apo` et l'assistant.
   écriture. Elle commence deux anneaux devant l'ancienne position d'écriture : une instance
   précédente bloquée plus d'une seconde qui range sa position de lecture en retard la remet
   plus d'un anneau en arrière, et le lecteur saute alors au direct au lieu de rejouer
-  l'anneau. Le battement d'un slot ne recule jamais (`fetch_max`) : une instance bloquée
-  depuis sa lecture de l'horloge (au début d'un bloc ou d'une prise de slot) ne fait pas
-  paraître périmé le slot qu'une autre vient de prendre, qu'une troisième prendrait sinon
-  (modèles loom de `lc-mic-ring`).
+  l'anneau. Le battement d'un slot ne recule jamais : une instance bloquée depuis sa lecture
+  de l'horloge (au début d'un bloc ou d'une prise de slot) ne fait pas paraître périmé le
+  slot qu'une autre vient de prendre, qu'une troisième prendrait sinon. Une instance bloquée
+  voit les battements frais en avance sur son horloge d'autant qu'elle a été bloquée :
+  jusqu'à une minute d'avance (`READER_STALL_MS`), c'est un battement. Au-delà, c'est une
+  valeur d'une section corrompue ou hostile : le slot (et le tap qu'il tient) se reprend, et
+  le battement suivant la ramène à l'horloge de son auteur. Une prise de slot en cours n'est
+  reprise qu'après une minute sans battement : reprise plus tôt, l'instance bloquée en pleine
+  prise la terminerait par-dessus celle qui l'a reprise (bail, format, compteurs). Modèles
+  loom et tests de `lc-mic-ring`.
 - **Micro intact par défaut** : sans producteur vivant (battement de plus de 250 ms), si le
   format n'est pas du float, si le slot ne peut pas être pris, ou si l'interrupteur `Disabled`
   est posé, le micro passe bit pour bit.
@@ -191,8 +197,10 @@ L'état est relu, une lecture à la fois et jamais à un simple rafraîchissemen
 - quand Windows change les micros pendant que l'onglet est affiché : l'overlay émet alors
   `overlay://mic-devices-changed` vers la fenêtre board.
 
-Une lecture partie avant la réponse d'une action de la section (installation, réparation…)
-ne remplace pas cette réponse, plus récente qu'elle.
+Une relecture demandée pendant une lecture (Windows a pu changer les micros après son
+départ) en relance une seule à la fin de celle-ci, quel que soit le nombre de demandes. Une
+lecture partie avant la réponse d'une action de la section (installation, réparation…) ne
+remplace pas cette réponse, plus récente qu'elle.
 
 Le suivi des changements (`lc_win_audio::CaptureWatch`) démarre avec la soundboard et
 s'arrête à la sortie de l'overlay. Il tourne sur un fil à lui, dans l'appartement COM
@@ -223,9 +231,12 @@ multithread :
   désenregistrement est libéré, constaté en test) : le fil le garde vivant tant qu'il est
   enregistré.
 
-Si le client ne peut pas s'enregistrer, l'overlay le note dans `overlay.log` (« changements
-des micros non suivis ») et l'onglet se contente des relectures à l'affichage et au retour au
-premier plan.
+L'overlay n'attend jamais le service audio. Le suivi démarre aussitôt et le client
+s'enregistre sur son fil : s'il ne le peut pas, l'overlay le note dans `overlay.log`
+(« changements des micros non suivis ») dès que le fil le sait, et l'onglet se contente des
+relectures à l'affichage et au retour au premier plan. L'arrêt attend le fil deux secondes
+au plus : un fil coincé dans un appel que le service ne rend pas est laissé derrière, et
+l'overlay le note (« suivi des micros mal arrêté »).
 
 Ce que le suivi ne voit pas : l'enregistrement du composant (CLSID, DLL) et la liste des micros
 équipés que tient l'assistant. Seuls l'assistant, lancé par la section (sa réponse remplace
@@ -283,7 +294,13 @@ de la fenêtre au premier plan.
     Windows, appellent directement le client de notification (micros notés, sorties, ID
     courts et propriétés autres que les effets ignorés), regroupent une rafale de changements
     en un seul, enregistrent le client auprès du vrai énumérateur puis vérifient qu'il ne l'est
-    plus après l'arrêt (Windows refuse alors de le désenregistrer une seconde fois), et
+    plus après l'arrêt (Windows répond alors `E_NOTFOUND` à un second désenregistrement, la
+    réponse documentée depuis Windows Vista et Windows Server 2008 ; toute autre réponse fait
+    échouer le test), remplacent le service audio par un service lent, qui refuse ou qui
+    panique (le suivi démarre sans l'attendre, le refus arrive à `on_failure`, l'arrêt rend la
+    main au bout de deux secondes et remonte la fin refusée ou la panique), vérifient que
+    chaque événement et chaque clé fermés ne désignent plus leur objet (`CompareObjectHandles`
+    sur une copie du handle, insensible aux handles des autres tests), et
     surveillent une copie volatile de la clé de capture sous `HKCU` : une
     réécriture des `FxProperties` est signalée une fois, les autres écritures jamais, et une
     clé absente au départ, ou supprimée puis refaite, est suivie dès le changement suivant que

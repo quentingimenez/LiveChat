@@ -1470,26 +1470,24 @@ mod tests {
             })
             .unwrap();
         let (reply, answer) = mpsc::channel();
-        // The loop reads the shutdown on its next pass, mid-sound.
-        let queued = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(20));
-            sender.send(Command::Shutdown(reply)).unwrap();
-            sender
-        });
+        let mut mid_sound = ShutdownMidSound {
+            io: &mut io,
+            shutdown: Some((sender, reply)),
+            sent_at: None,
+        };
         let shared = Mutex::new(Playback::idle(SoundboardMode::Cut));
-        // The fake clock moves only when the loop sleeps: wait for the
-        // shutdown in real time between ticks.
-        let mut slow = SlowIo(&mut io);
         run(
-            &mut slow,
+            &mut mid_sound,
             &receiver,
             config(settings),
             &shared,
             &Meter::default(),
             &|_view| {},
         );
-        answer.recv_timeout(Duration::from_secs(1)).unwrap();
-        drop(queued.join().unwrap());
+        let sent_at = mid_sound.sent_at.expect("the shutdown went out mid-sound");
+        answer.try_recv().expect("the loop answered the shutdown");
+        // Read on the loop's next pass: no tick after it.
+        assert_eq!(io.now, sent_at);
         let f13 = lc_win_audio::keys::scan_code("F13").unwrap();
         assert_eq!(*keys.lock().unwrap(), [(f13, true), (f13, false)]);
         let view = io.ring.as_ref().unwrap().view();
@@ -1499,34 +1497,53 @@ mod tests {
         assert!(!io.opened.last().unwrap().1, "the ring is let go");
     }
 
-    /// [`FakeIo`] whose sleeps also take real time.
-    struct SlowIo<'a>(&'a mut FakeIo);
+    /// [`FakeIo`] that queues a shutdown between two ticks once the sound
+    /// plays: key pressed, voice muted, producer playing.
+    struct ShutdownMidSound<'a> {
+        io: &'a mut FakeIo,
+        shutdown: Option<(Sender<Command>, Sender<()>)>,
+        /// Fake time the shutdown was queued at.
+        sent_at: Option<u64>,
+    }
 
-    impl Io for SlowIo<'_> {
+    impl Io for ShutdownMidSound<'_> {
         fn now_ms(&self) -> u64 {
-            self.0.now_ms()
+            self.io.now_ms()
         }
         fn now_qpc(&self) -> u64 {
-            self.0.now_qpc()
+            self.io.now_qpc()
         }
         fn qpc_frequency(&self) -> u64 {
-            self.0.qpc_frequency()
+            self.io.qpc_frequency()
         }
         fn sleep(&mut self, duration: Duration) {
-            std::thread::sleep(Duration::from_millis(1));
-            self.0.sleep(duration);
+            self.io.sleep(duration);
+            let pressed = self.io.keys.lock().unwrap().iter().any(|(_, down)| *down);
+            let ring = self.io.ring.as_ref().unwrap();
+            let state = snapshot(&ring.view(), self.io.now);
+            if pressed && state.voice_muted && state.producer_playing {
+                if let Some((sender, reply)) = self.shutdown.take() {
+                    sender.send(Command::Shutdown(reply)).unwrap();
+                    self.sent_at = Some(self.io.now);
+                }
+            }
         }
         fn prepare(&mut self, now_ms: u64, mic: bool, monitor: Option<Option<&str>>) {
-            self.0.prepare(now_ms, mic, monitor);
+            if !mic {
+                // Idle without the shutdown sent: the loop may end, and the
+                // test fail instead of waiting forever.
+                self.shutdown = None;
+            }
+            self.io.prepare(now_ms, mic, monitor);
         }
         fn io(&mut self) -> (Option<View<'_>>, Option<&mut dyn MonitorSink>) {
-            self.0.io()
+            self.io.io()
         }
         fn key_down(&self, key: ScanKey) -> bool {
-            self.0.key_down(key)
+            self.io.key_down(key)
         }
         fn send_key(&mut self, key: ScanKey, down: bool) {
-            self.0.send_key(key, down);
+            self.io.send_key(key, down);
         }
     }
 

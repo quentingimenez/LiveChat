@@ -4,9 +4,11 @@
 //! APO taps the user's voice for the soundboard's meter; nothing is read.
 #![allow(unsafe_code)]
 
-use windows::core::HSTRING;
+use windows::core::{HRESULT, HSTRING};
+use windows::Win32::Foundation::RPC_E_DISCONNECTED;
 use windows::Win32::Media::Audio::{
     IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator,
+    AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_E_RESOURCES_INVALIDATED, AUDCLNT_E_SERVICE_NOT_RUNNING,
     AUDCLNT_SHAREMODE_SHARED,
 };
 use windows::Win32::System::Com::{
@@ -15,8 +17,39 @@ use windows::Win32::System::Com::{
 
 use crate::com::ComScope;
 
+/// `HRESULT_FROM_WIN32(RPC_S_SERVER_UNAVAILABLE)`: the audio service's
+/// process went away.
+const RPC_SERVER_UNAVAILABLE: HRESULT = HRESULT::from_win32(1722);
+
 /// The stream's buffer (100 ns units): 200 ms, room for a late drain.
 const BUFFER_HNS: i64 = 2_000_000;
+
+/// Why [`CaptureStream::drain`] stopped short.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrainError {
+    /// The stream will never capture again: the audio service stopped or
+    /// restarted (a change of the microphone component restarts it), the
+    /// endpoint went away or was reset. Only a new stream captures.
+    Lost(HRESULT),
+    /// A failure that may pass: the rest is left for the next call.
+    Passing(HRESULT),
+}
+
+impl DrainError {
+    /// What `code`, the failure of a call on the stream, says of it.
+    pub fn of(code: HRESULT) -> DrainError {
+        let lost = code == AUDCLNT_E_DEVICE_INVALIDATED
+            || code == AUDCLNT_E_SERVICE_NOT_RUNNING
+            || code == AUDCLNT_E_RESOURCES_INVALIDATED
+            || code == RPC_E_DISCONNECTED
+            || code == RPC_SERVER_UNAVAILABLE;
+        if lost {
+            DrainError::Lost(code)
+        } else {
+            DrainError::Passing(code)
+        }
+    }
+}
 
 /// An open capture stream. Lives on the thread that opened it (its own COM
 /// scope); stopped and released when dropped.
@@ -62,33 +95,23 @@ impl CaptureStream {
     }
 
     /// Throws away every packet captured since the last call. A failure
-    /// (endpoint unplugged…) leaves the rest for the next call.
-    pub fn drain(&mut self) {
+    /// stops there and says whether the stream is lost ([`DrainError`]).
+    pub fn drain(&mut self) -> Result<(), DrainError> {
+        let failed = |error: windows::core::Error| DrainError::of(error.code());
         loop {
             // SAFETY: a started stream of this thread.
-            match unsafe { self.capture.GetNextPacketSize() } {
-                Ok(0) => return,
-                Ok(_) => {}
-                Err(error) => {
-                    tracing::debug!(error = %error.message(), "micro du vu-mètre illisible");
-                    return;
-                }
+            if unsafe { self.capture.GetNextPacketSize() }.map_err(failed)? == 0 {
+                return Ok(());
             }
             let mut data = std::ptr::null_mut();
             let (mut frames, mut flags) = (0u32, 0u32);
             // SAFETY: out-pointers to locals; the buffer is released at once
             // with the frame count `GetBuffer` gave, never read.
             unsafe {
-                if self
-                    .capture
+                self.capture
                     .GetBuffer(&mut data, &mut frames, &mut flags, None, None)
-                    .is_err()
-                {
-                    return;
-                }
-                if self.capture.ReleaseBuffer(frames).is_err() {
-                    return;
-                }
+                    .map_err(failed)?;
+                self.capture.ReleaseBuffer(frames).map_err(failed)?;
             }
         }
     }
@@ -104,7 +127,10 @@ impl Drop for CaptureStream {
 
 #[cfg(test)]
 mod tests {
-    use super::CaptureStream;
+    use windows::Win32::Foundation::{E_FAIL, E_OUTOFMEMORY};
+    use windows::Win32::Media::Audio::{AUDCLNT_E_BUFFER_ERROR, AUDCLNT_E_OUT_OF_ORDER};
+
+    use super::*;
 
     /// No real microphone is opened by the tests: only an endpoint that
     /// does not exist.
@@ -112,5 +138,28 @@ mod tests {
     fn an_unknown_microphone_does_not_open() {
         let opened = CaptureStream::open("{0.0.1.00000000}.{not-a-device}");
         assert!(opened.is_err());
+    }
+
+    /// After a restart of the audio service a stream answers one of these
+    /// forever: only they say it is lost; any other failure may pass.
+    #[test]
+    fn a_drain_tells_a_dead_stream_from_a_failure_that_may_pass() {
+        for code in [
+            AUDCLNT_E_DEVICE_INVALIDATED,
+            AUDCLNT_E_SERVICE_NOT_RUNNING,
+            AUDCLNT_E_RESOURCES_INVALIDATED,
+            RPC_E_DISCONNECTED,
+            HRESULT(0x8007_06BA_u32 as i32),
+        ] {
+            assert_eq!(DrainError::of(code), DrainError::Lost(code), "{code}");
+        }
+        for code in [
+            E_FAIL,
+            E_OUTOFMEMORY,
+            AUDCLNT_E_BUFFER_ERROR,
+            AUDCLNT_E_OUT_OF_ORDER,
+        ] {
+            assert_eq!(DrainError::of(code), DrainError::Passing(code), "{code}");
+        }
     }
 }

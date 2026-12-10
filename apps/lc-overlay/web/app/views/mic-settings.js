@@ -19,6 +19,9 @@ import { renderView } from './view.js';
 
 let micRunning = null;
 let micTesting = false;
+// Changes of the component done: each restarted the audio service, which
+// ends every capture stream open before it (the level meter's too).
+let micChangesDone = 0;
 // The IDs ticked in the list, or null while it follows the shell's view.
 let micPicks = null;
 
@@ -74,6 +77,7 @@ async function runMicAction(item) {
     const response = await invoke('mic_setup_run', { payload });
     if (response && response.ok) {
       micPicks = null;
+      micChangesDone += 1;
     }
     if (response && response.view) {
       setMicView(response.view);
@@ -175,9 +179,10 @@ function deviceList(model) {
 
 // Whether the LiveChat microphone can carry the soundboard, for the
 // « Soundboard » section: `null` while its state is read (or unreadable),
-// else `{ installed, disabled, endpoint }` (on a microphone at least; off or
-// in need of a repair; the microphone « Suivre ma voix » listens to, as the
-// shell chose it, or `null`).
+// else `{ installed, disabled, endpoint, changesDone }` (on a microphone at
+// least; off or in need of a repair; the microphone « Suivre ma voix »
+// listens to, as the shell chose it, or `null`; how many changes of the
+// component were done, each restarting the audio service).
 export function micApoState() {
   const view = micView();
   if (!view || typeof view !== 'object' || view.unavailableReason === 'status_failed') {
@@ -188,6 +193,7 @@ export function micApoState() {
     installed: Boolean(view.available && view.installed && devices.some((device) => device && device.equipped)),
     disabled: Boolean(view.disabled || view.needsRepair),
     endpoint: view.voiceEndpoint ?? null,
+    changesDone: micChangesDone,
   };
 }
 

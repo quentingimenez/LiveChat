@@ -14,7 +14,9 @@
 // microphone while it runs starts it again (stop, then start), also when
 // Windows changes the microphone the voice is heard on (the state read again
 // on `overlay://mic-devices-changed` and on the window's focus while the page
-// shows, never elsewhere), but not when the choice stays. Also the
+// shows, never elsewhere), but not when the choice stays; and after a change
+// of the LiveChat microphone done (it restarts the audio service, killing
+// the stream), not after one refused. Also the
 // « ▶ Jouer » list of the active guild's sounds, a preview heard in the
 // headphones only (`soundboard_preview`, never `soundboard_play`).
 
@@ -41,6 +43,8 @@ let stopGate;
 // When set, `mic_setup_status` fails (the page then knows nothing of the
 // LiveChat microphone).
 let micFails;
+// The answer of `mic_setup_run` (a change of the LiveChat microphone).
+let runAnswer;
 const commands = [];
 // A microphone the LiveChat component is on, as the shell lists it.
 const equippedMic = (id, name) => ({ id, name, default: false, equipped: true, lost: false, unplugged: false });
@@ -89,6 +93,8 @@ const { view, byId, emitDocument, emitWindow, emitShell } = installFakeSettingsD
   switch (command) {
     case 'soundboard_outputs_get':
       return { outputs: [] };
+    case 'mic_setup_run':
+      return runAnswer;
     case 'mic_setup_status':
       if (micFails) {
         throw 'mic_setup_status: état illisible';
@@ -724,6 +730,67 @@ test('microphones changed under the same choice start nothing', async () => {
   assert.equal(count('mic_setup_status'), reads + 2);
   assert.equal(count('soundboard_meter_start'), 1, 'the same choice starts the meter again');
   assert.equal(count('soundboard_meter_stop'), 0);
+});
+
+// The first node under the view that `match` accepts.
+function findNode(match, node = view) {
+  for (const child of node.children || []) {
+    if (child && typeof child === 'object') {
+      if (match(child)) {
+        return child;
+      }
+      const found = findNode(match, child);
+      if (found) {
+        return found;
+      }
+    }
+  }
+  return null;
+}
+
+async function dispatch(node, type) {
+  assert.ok(node, `no node for ${type}`);
+  await Promise.all((node.listeners[type] || []).map((handler) => handler({ target: node, preventDefault() {} })));
+  await wait(0);
+}
+
+// Ticks a microphone of « Micro (soundboard) », then « Appliquer »: the
+// shell answers `runAnswer`.
+async function applyTicks(id, checked) {
+  const box = findNode((node) => node.attributes['data-mic-device'] === id);
+  assert.ok(box, `no box for ${id}`);
+  box.checked = checked;
+  await dispatch(box, 'change');
+  await dispatch(
+    findNode((node) => 'data-mic-apply' in node.attributes),
+    'click',
+  );
+  await wait(80);
+}
+
+// A change of the LiveChat microphone restarts the audio service, which
+// kills the stream the meter holds open: a change done starts the meter
+// again, even when the microphone it follows stays the same (another one
+// equipped, a repair); a change refused (UAC) changed nothing and starts
+// nothing.
+test('a microphone change done starts the meter again, a refused one does not', async () => {
+  const other = { ...equippedMic('other-mic', 'Autre micro'), equipped: false };
+  micView = installedOn(equippedMic('mic', 'Micro'), other);
+  await loadMicSetup();
+  await wait(80);
+  assert.equal(count('soundboard_meter_start'), 1, 'the same choice started the meter again');
+  runAnswer = { ok: true, view: installedOn(...BOTH) };
+  await applyTicks('other-mic', true);
+  assert.equal(count('mic_setup_run'), 1, 'the change is not sent');
+  assert.equal(count('soundboard_meter_stop'), 1, 'the meter is not stopped after the change');
+  assert.equal(count('soundboard_meter_start'), 2, 'the meter is not started again after the change');
+  const order = commands.map((call) => call.name);
+  assert.ok(order.indexOf('mic_setup_run') < order.lastIndexOf('soundboard_meter_start'), 'started before the change ended');
+  runAnswer = { ok: false, reason: 'cancelled', view: installedOn(...BOTH) };
+  await applyTicks('other-mic', false);
+  assert.equal(count('mic_setup_run'), 2, 'the refused change is not sent');
+  assert.equal(count('soundboard_meter_start'), 2, 'a refused change started the meter again');
+  assert.equal(count('soundboard_meter_stop'), 1);
 });
 
 test('a microphone change elsewhere than the settings page reads nothing for it', async () => {

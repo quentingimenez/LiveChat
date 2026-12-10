@@ -249,9 +249,10 @@ impl SoundboardState {
 
     /// Starts the meter, or renews its lease ([`meter::Meter::start`]),
     /// while the board is on screen (`shown`). `find` (the helper, slow)
-    /// gives the APO's microphone, `open` opens it on the meter's thread.
-    /// Off screen, before or after the helper, nothing runs nor opens and a
-    /// running meter ends: [`meter::MeterVoice::OffScreen`].
+    /// gives the APO's microphone, `open` opens it on the meter's thread
+    /// (again when the stream is lost). Off screen, before or after the
+    /// helper, nothing runs nor opens and a running meter ends:
+    /// [`meter::MeterVoice::OffScreen`].
     pub fn start_meter<S, F>(
         &self,
         shown: impl Fn() -> bool,
@@ -260,9 +261,7 @@ impl SoundboardState {
     ) -> meter::MeterVoice
     where
         S: meter::Drain,
-        F: FnOnce(Result<String, meter::MeterVoice>) -> Result<S, meter::MeterVoice>
-            + Send
-            + 'static,
+        F: Fn(Result<String, meter::MeterVoice>) -> Result<S, meter::MeterVoice> + Send + 'static,
     {
         if !shown() {
             self.meter.stop();
@@ -275,7 +274,7 @@ impl SoundboardState {
             return meter::MeterVoice::OffScreen;
         }
         let off = endpoint.as_ref().err().copied();
-        self.meter.start(off, move || open(endpoint))
+        self.meter.start(off, move || open(endpoint.clone()))
     }
 
     /// A sound is audible in the microphone, its linger included.
@@ -1354,7 +1353,9 @@ mod tests {
     struct Mic(Arc<AtomicBool>);
 
     impl meter::Drain for Mic {
-        fn drain(&mut self) {}
+        fn drain(&mut self) -> Result<(), meter::DrainFault> {
+            Ok(())
+        }
     }
 
     impl Drop for Mic {
@@ -1367,13 +1368,13 @@ mod tests {
     fn open_mic(
         opens: &Arc<AtomicUsize>,
         closed: &Arc<AtomicBool>,
-    ) -> impl FnOnce(Result<String, meter::MeterVoice>) -> Result<Mic, meter::MeterVoice> + Send + 'static
+    ) -> impl Fn(Result<String, meter::MeterVoice>) -> Result<Mic, meter::MeterVoice> + Send + 'static
     {
         let (opens, closed) = (Arc::clone(opens), Arc::clone(closed));
         move |endpoint| {
             assert_eq!(endpoint.as_deref(), Ok("mic"));
             opens.fetch_add(1, Ordering::SeqCst);
-            Ok(Mic(closed))
+            Ok(Mic(Arc::clone(&closed)))
         }
     }
 

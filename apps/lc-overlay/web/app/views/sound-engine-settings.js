@@ -355,20 +355,22 @@ function endPolling() {
   meter.bars = { voice: idleMeter(), sound: idleMeter() };
 }
 
-// The LiveChat microphone as far as the meter cares: installed, on, and on
-// which microphone; `null` while its state is unknown or read again.
+// The LiveChat microphone as far as the meter cares: installed, on, on
+// which microphone, and how many changes of it were done (each restarted
+// the audio service, ending the stream the meter held); `null` while its
+// state is unknown or read again.
 function apoKey() {
   if (micStateReading()) {
     return null;
   }
   const apo = micApoState();
-  return apo ? JSON.stringify([apo.installed, apo.disabled, apo.endpoint]) : null;
+  return apo ? JSON.stringify([apo.installed, apo.disabled, apo.endpoint, apo.changesDone]) : null;
 }
 
-// The LiveChat microphone was installed, turned on or off, or moved since
-// the meter started: started again, the shell opens or closes the
-// microphone and says whether the voice is measured. A state learned only
-// after the start is no change.
+// The LiveChat microphone was installed, turned on or off, moved, or changed
+// in any way since the meter started: started again, the shell opens or
+// closes the microphone and says whether the voice is measured. A state
+// learned only after the start is no change.
 function followApo() {
   if (!meter.running) {
     return;

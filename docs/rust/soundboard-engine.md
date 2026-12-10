@@ -233,6 +233,13 @@ réglage par son. Ce gain se choisit de deux façons (`soundboard.micMode`).
   réduit : le prochain `soundboard_levels_get` l'arrête et referme le micro, sans attendre la
   page. Tableau revenu (focus ou page de nouveau visible) : la page relance le vu-mètre, qui
   rouvre le micro. Détails dans les commandes, plus bas.
+- Un flux perdu pendant que le vu-mètre tourne (service audio redémarré par un changement du
+  composant micro, micro réinitialisé : `AUDCLNT_E_DEVICE_INVALIDATED`,
+  `AUDCLNT_E_SERVICE_NOT_RUNNING`…) se referme et se rouvre après une attente de 0,5 s,
+  doublée à chaque ouverture ratée jusqu'à 8 s : jamais de boucle rapide. Une autre erreur
+  laisse le flux ouvert, sauf si elle revient à chaque vidage pendant 1 s. Un changement du
+  composant réussi (`mic_setup_run`) relance aussi le vu-mètre depuis la page, même quand le
+  micro suivi reste le même.
 
 ### Les aperçus
 

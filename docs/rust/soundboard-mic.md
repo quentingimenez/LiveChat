@@ -37,10 +37,15 @@ dans `lc-win-audio`, `lc-mic-apo` et l'assistant.
   (`LAYOUT_VERSION`) : l'APO d'une version précédente crée l'ancienne section, que l'overlay ne
   trouve pas, et la section de réglages demande « Réparer ». L'en-tête porte aussi, après la
   version, une empreinte de la disposition (`LAYOUT_HASH`, calculée à la compilation : nom,
-  position et taille de chaque champ, tailles qui placent les slots et les anneaux). Une section
-  de la même version disposée autrement, laissée par une compilation entre deux sorties, est
-  traitée comme une section d'une autre version : l'APO la réinitialise, l'overlay la refuse
-  comme incompatible.
+  position et taille de chaque champ, tailles qui placent les slots et les anneaux, et constantes
+  du protocole `PROTOCOL` : bits du bail, de `playing` et de `tap_owner`, codage `f32` du gain et
+  des échantillons, unité de l'horloge, délais des battements). La compilation vérifie que les
+  champs listés couvrent chaque octet de l'en-tête et d'un slot : aucun champ ajouté n'échappe à
+  l'empreinte. Une section de la même version disposée autrement, laissée par une compilation
+  entre deux sorties, est traitée comme une section d'une autre version : l'APO la réinitialise
+  au premier flux (`tests/section_laid_out_otherwise.rs`), l'overlay la refuse comme
+  incompatible ; une section de la même disposition est gardée telle quelle
+  (`tests/section_kept.rs`).
 - **Plusieurs micros** : chaque micro équipé ouvert par une application a sa propre instance
   de l'APO dans audiodg, une par mode de traitement (une application en mode communication à
   côté d'une autre en mode par défaut) ; chaque instance prend un slot de lecteur de la même

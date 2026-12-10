@@ -11,9 +11,12 @@ use lc_mic_apo::config::{TEST_SECTION_ENV, TEST_SECTION_PREFIX};
 use lc_mic_ring::atomic::AtomicU32 as RingCell;
 use lc_mic_ring::install::{APO_CLSID_U128, REGISTRY_KEY, VALUE_DISABLED, VALUE_USER_SID};
 use lc_mic_ring::{
-    Header, View, RINGS_SAMPLES, RING_OFFSET, SECTION_BYTES, TAP_OFFSET, TAP_SAMPLES,
+    header_layout, set_gain, set_voice_muted, Field, Header, View, RINGS_SAMPLES, RING_OFFSET,
+    SECTION_BYTES, TAP_OFFSET, TAP_SAMPLES,
 };
-use windows::Win32::Foundation::{CloseHandle, HANDLE, S_FALSE, S_OK};
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, INVALID_HANDLE_VALUE, S_FALSE, S_OK,
+};
 use windows::Win32::Media::Audio::Apo::{
     APOInitSystemEffects2, IAudioMediaType, IAudioMediaType_Impl, IAudioProcessingObject,
     IAudioProcessingObjectConfiguration, IAudioProcessingObjectRT, APO_BUFFER_FLAGS,
@@ -24,8 +27,8 @@ use windows::Win32::Media::Audio::WAVEFORMATEX;
 use windows::Win32::Media::Multimedia::{KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, WAVE_FORMAT_IEEE_FLOAT};
 use windows::Win32::System::Com::IClassFactory;
 use windows::Win32::System::Memory::{
-    MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, FILE_MAP_READ, FILE_MAP_WRITE,
-    MEMORY_MAPPED_VIEW_ADDRESS,
+    CreateFileMappingW, MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, FILE_MAP_READ,
+    FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READWRITE,
 };
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegDeleteTreeW, RegDeleteValueW,
@@ -369,6 +372,36 @@ impl ProducerSection {
         })
     }
 
+    /// Creates the section before any APO of this process maps it, as an
+    /// earlier audiodg (or another build) would have left it: zeroed until
+    /// the test writes it.
+    pub fn create(name: &str) -> ProducerSection {
+        let size = u32::try_from(SECTION_BYTES).unwrap();
+        let handle = unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                None,
+                PAGE_READWRITE,
+                0,
+                size,
+                &HSTRING::from(name),
+            )
+        }
+        .unwrap();
+        assert_ne!(
+            unsafe { GetLastError() },
+            ERROR_ALREADY_EXISTS,
+            "{name} existed"
+        );
+        let access = FILE_MAP_READ | FILE_MAP_WRITE;
+        let view = unsafe { MapViewOfFile(handle, access, 0, 0, SECTION_BYTES) };
+        assert!(!view.Value.is_null(), "{name} could not be mapped");
+        ProducerSection {
+            handle,
+            base: view.Value,
+        }
+    }
+
     pub fn view(&self) -> View<'_> {
         let start = self.base.cast::<u8>().cast_const();
         unsafe {
@@ -397,6 +430,40 @@ impl Drop for ProducerSection {
 /// the APO must judge those beats with the same.
 pub fn now_ms() -> u64 {
     lc_win_audio::now_ms()
+}
+
+/// The atomic named `name` of the header (`slot: None`) or of reader slot
+/// `slot`, as another process finds it in the section.
+pub fn ring_field<'a>(view: &View<'a>, name: &str, slot: Option<usize>) -> Field<'a> {
+    header_layout()
+        .iter()
+        .enumerate()
+        .filter(|(_, (field, _))| *field == name)
+        .nth(slot.unwrap_or(0))
+        .map(|(index, _)| view.fields()[index])
+        .unwrap_or_else(|| panic!("no field {name}"))
+}
+
+/// A process other than this one, whose readers hold slots.
+pub const OTHER_PID: u32 = 0xa11e;
+
+/// What an earlier audiodg (or another build) leaves in a section: the
+/// voice muted, gain 2, a producer beat, a tap position, and the first
+/// `slots` slots held by live readers of `OTHER_PID`.
+pub fn leave_state(view: &View<'_>, slots: usize) {
+    set_voice_muted(view, true);
+    set_gain(view, 2.0);
+    // Ahead of the clock, within `BEAT_AHEAD_MS`: fresh for six seconds.
+    let beat = now_ms() + 5_000;
+    ring_field(view, "producer_heartbeat_ms", None).store(beat);
+    ring_field(view, "tap_write_pos", None).store(1_234);
+    for slot in 0..slots {
+        let lease = u64::from(OTHER_PID) << 32 | (slot as u64 + 1);
+        ring_field(view, "lease", Some(slot)).store(lease);
+        ring_field(view, "rate", Some(slot)).store(48_000);
+        ring_field(view, "channels", Some(slot)).store(2);
+        ring_field(view, "heartbeat_ms", Some(slot)).store(beat);
+    }
 }
 
 /// What [`feed`] did.

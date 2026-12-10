@@ -467,8 +467,12 @@ le fichier signé de sa fin d'import ; un média importé à nouveau attend ; un
 import échoué, ou un média absent de la liste complète, quitte la liste (une
 première page seule ne dit rien des médias qu'elle n'a pas). Redemandé, le
 sélecteur remplace celui ouvert ; l'éditeur fermé pendant la lecture de la
-liste, rien ne s'ouvre ni ne s'affiche. Toujours présent, `false` pour un
-asset `READY` ou `PROCESSING`.
+liste, rien ne s'ouvre ni ne s'affiche. Échap ferme la couche du dessus, une
+par appui : le menu de la timeline, le sélecteur, la question avant de
+fermer, puis l'éditeur (le cadre de l'éditeur route la touche). Une liste en
+cours de lecture ne s'ouvre plus après un Échap ni sous un voile (question,
+message d'attente) : le voile ferme d'abord le menu et le sélecteur. Toujours
+présent, `false` pour un asset `READY` ou `PROCESSING`.
 
 `createdByAuthorId` est l'identité **stable** de l'auteur et `createdByName` son
 nom **courant** : un membre et son compte Discord lié produisent une seule

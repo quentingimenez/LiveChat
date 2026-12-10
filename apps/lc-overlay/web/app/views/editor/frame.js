@@ -37,7 +37,7 @@ function isTyping(target) {
 // controls; the editor fills them once its media is loaded.
 export function openEditorFrame({ title, titleValue = '', rename = null }) {
   const root = document.getElementById('dialog-root');
-  let editor = null; // { onKey(event, typing) -> handled, isDirty(), undo(), redo(), canUndo(), canRedo(), destroy() }
+  let editor = null; // { onKey(event, typing) -> handled, isDirty(), undo(), redo(), canUndo(), canRedo(), destroy(), closeLayers()? }
   let closed = false;
   // Called once when the frame closes, before any editor is built (a media
   // still being imported keeps the frame waiting).
@@ -93,11 +93,20 @@ export function openEditorFrame({ title, titleValue = '', rename = null }) {
     node.remove();
   }
 
+  // Covers the editor with the veil. What the editor opened over itself (the
+  // timeline's menu, the board list) closes first: the veil is on top.
+  function cover(content) {
+    if (editor && editor.closeLayers) {
+      editor.closeLayers();
+    }
+    veil.replaceChildren(content);
+    veil.hidden = false;
+  }
+
   // Shows one dialog over the editor. The first button takes the focus; Échap
   // closes the veil without running anything.
   function showVeil(content) {
-    veil.replaceChildren(content);
-    veil.hidden = false;
+    cover(content);
     const target = veil.querySelector('button');
     (target || node).focus();
   }
@@ -268,8 +277,7 @@ export function openEditorFrame({ title, titleValue = '', rename = null }) {
         veil.hidden = true;
         return;
       }
-      veil.replaceChildren(h('div', { class: 'editor-confirm' }, h('p', null, text)));
-      veil.hidden = false;
+      cover(h('div', { class: 'editor-confirm' }, h('p', null, text)));
     },
     // A confirmation over the editor; `action` runs only once confirmed.
     confirm: askConfirm,

@@ -850,8 +850,9 @@ export function createMontageTimeline({
   }
 
   // --- Context menu --------------------------------------------------------
-  // Closes the menu and stops its listeners: an action chosen in it closes
-  // it as surely as a click outside.
+  // Closes the menu and stops its listener: an action chosen in it closes it
+  // as surely as a click outside. Escape reaches it through the editor's
+  // frame ([`closeTopLayer`]), which handles every key first.
   let stopMenuDismiss = null;
   function closeContextMenu() {
     if (contextMenu) {
@@ -911,20 +912,13 @@ export function createMontageTimeline({
     menu.style.top = `${Math.max(8, Math.min(event.clientY, window.innerHeight - height - 8))}px`;
     contextMenu = menu;
     const dismiss = (dismissEvent) => {
-      if (dismissEvent.type === 'keydown' && dismissEvent.key !== 'Escape') {
-        return;
-      }
       if (dismissEvent.target instanceof Node && menu.contains(dismissEvent.target)) {
         return;
       }
       closeContextMenu();
     };
     document.addEventListener('pointerdown', dismiss, true);
-    document.addEventListener('keydown', dismiss, true);
-    stopMenuDismiss = () => {
-      document.removeEventListener('pointerdown', dismiss, true);
-      document.removeEventListener('keydown', dismiss, true);
-    };
+    stopMenuDismiss = () => document.removeEventListener('pointerdown', dismiss, true);
   }
 
   // --- Scrubbing -----------------------------------------------------------
@@ -1348,14 +1342,8 @@ export function createMontageTimeline({
     const rows = entries.map((entry) => ({ ...entry, button: null, length: null }));
     const close = () => {
       panel.remove();
-      document.removeEventListener('keydown', onKey, true);
       document.removeEventListener('livechat:items', onItems);
       closeBoardPicker = null;
-    };
-    const onKey = (event) => {
-      if (event.key === 'Escape') {
-        close();
-      }
     };
     const pick = async (source) => {
       close();
@@ -1425,9 +1413,35 @@ export function createMontageTimeline({
       list,
     );
     (document.getElementById('dialog-root') || document.body).append(panel);
-    document.addEventListener('keydown', onKey, true);
     document.addEventListener('livechat:items', onItems);
     closeBoardPicker = close;
+  }
+
+  // --- Layers over the editor ---------------------------------------------
+  // The menu and the board list lie over the editor. Escape, routed by the
+  // editor's frame, closes the one on top, one per press: true when it did.
+  // A list still loading will not show: the key goes on to the editor.
+  function closeTopLayer() {
+    if (contextMenu) {
+      closeContextMenu();
+      return true;
+    }
+    if (closeBoardPicker) {
+      closeBoardPicker();
+      return true;
+    }
+    boardPickerRequest = null;
+    return false;
+  }
+
+  // The frame covers the editor (a question, a busy message): every layer
+  // closes, and a list still loading will not show over the cover.
+  function closeLayers() {
+    closeContextMenu();
+    if (closeBoardPicker) {
+      closeBoardPicker();
+    }
+    boardPickerRequest = null;
   }
 
   function addItemSource(source) {
@@ -1555,5 +1569,7 @@ export function createMontageTimeline({
     composePayload,
     pendingImports,
     setSourcePeaks,
+    closeTopLayer,
+    closeLayers,
   };
 }

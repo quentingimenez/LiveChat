@@ -1713,6 +1713,7 @@ export async function createAvEditor({ src, file = {}, kind, durationHint, artwo
         restore(historyIndex + 1);
       }
     },
+    closeLayers: () => montageTimeline.closeLayers(),
     isDirty: () =>
       history[historyIndex] !== history[0] ||
       displayScale !== initialScale ||
@@ -1738,6 +1739,11 @@ export async function createAvEditor({ src, file = {}, kind, durationHint, artwo
     // the temporary uploads, so closing the editor must not delete them.
     keepSources: (itemIds) => montageTimeline.keepSources(itemIds),
     onKey(event, typing) {
+      // What lies over the editor (the timeline's menu, the board list)
+      // takes Escape first, one layer per press.
+      if (event.key === 'Escape' && montageTimeline.closeTopLayer()) {
+        return true;
+      }
       if (typing) {
         return false;
       }

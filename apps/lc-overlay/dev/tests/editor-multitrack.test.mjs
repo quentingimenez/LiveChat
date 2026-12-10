@@ -925,6 +925,7 @@ test('un son muet ou une sortie GIF coupe le son de l’élément média', async
 // --- openMontageFromFiles (editor/index.js) -----------------------------------
 
 const { openMediaEditor, openMontageFromFiles } = await import('../../web/app/views/editor/index.js');
+const { openEditorFrame } = await import('../../web/app/views/editor/frame.js');
 
 // Local files: each object URL gets the file's metadata, and the upload queue
 // never hears back, so the files stay pending.
@@ -1126,17 +1127,63 @@ async function openBoardPickerWith(items, { listing = null } = {}) {
   await flush();
   const editor = openedEditor();
   const root = dom.document.getElementById('dialog-root');
-  const request = () => {
-    const inner = editor.querySelector('.montage-inner');
-    inner.dispatchEvent({ type: 'contextmenu', target: inner, clientX: 10, clientY: 10, preventDefault() {} });
-    root.querySelector('.montage-menu').querySelectorAll('button').find((node) => node.textContent === 'Ajouter un média du board…').click();
-  };
+  const request = () => askForBoardList(editor);
   const open = async () => {
     request();
     await flush();
     return root.querySelector('.montage-board-picker');
   };
   return { editor, open, request };
+}
+
+function openTimelineMenu(editor) {
+  const inner = editor.querySelector('.montage-inner');
+  inner.dispatchEvent({ type: 'contextmenu', target: inner, clientX: 10, clientY: 10, preventDefault() {} });
+  return dom.document.getElementById('dialog-root').querySelector('.montage-menu');
+}
+
+function askForBoardList(editor) {
+  openTimelineMenu(editor)
+    .querySelectorAll('button')
+    .find((node) => node.textContent === 'Ajouter un média du board…')
+    .click();
+}
+
+// A key, as the document hears it (the bus of `documentEventBus` carries it
+// to the editor's frame).
+function pressKey(key) {
+  dom.document.dispatchEvent({ type: 'keydown', key, target: null, preventDefault() {}, stopPropagation() {} });
+}
+
+function pressEscape() {
+  pressKey('Escape');
+}
+
+// The editor of a board media, untouched: closing it loses nothing.
+async function openBoardMediaEditor({ listing }) {
+  resetWorld();
+  state.info = { permissions: { addMedia: true } };
+  globalThis.fetch = async (url) => {
+    fetched.push(String(url));
+    return { ok: true, arrayBuffer: async () => new ArrayBuffer(8) };
+  };
+  window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+    const payload = (args && args.payload) || {};
+    if (command === 'guild_api' && payload.method === 'GET' && payload.path.startsWith('/overlay/media-board/items?')) {
+      return listing();
+    }
+    return { ok: true, status: 200, body: {} };
+  };
+  const item = {
+    id: 'item-1',
+    title: 'Concert',
+    mediaUrl: 'https://overlay.test/concert.flac',
+    media: { kind: 'audio', durationSec: 6, mime: 'audio/flac' },
+    canEdit: false,
+  };
+  await openMediaEditor(item, 'Concert');
+  await flush();
+  return openedEditor();
 }
 
 function closeEditor(editor) {
@@ -1314,11 +1361,17 @@ test('la liste se ferme quand son dernier import échoue, ou avec l’éditeur',
 test('le menu de la timeline ne laisse aucun écouteur une fois l’action choisie', async () => {
   const bus = documentEventBus();
   try {
-    const { open } = await openBoardPickerWith([boardAudio('item-5', 'Jingle', {})]);
+    const { editor, open } = await openBoardPickerWith([boardAudio('item-5', 'Jingle', {})]);
     const counts = () => ({ pointerdown: bus.count('pointerdown'), keydown: bus.count('keydown') });
     const before = counts();
+    // Escape reaches the menu and the list through the editor's frame: they
+    // listen to no key of their own.
+    assert.ok(openTimelineMenu(editor));
+    assert.deepEqual(counts(), { ...before, pointerdown: before.pointerdown + 1 }, 'le menu ouvert attend un clic à côté');
+    pressEscape();
+    assert.deepEqual(counts(), before, 'fermé par Échap, plus rien');
     const picker = await open();
-    assert.deepEqual(counts(), { ...before, keydown: before.keydown + 1 }, 'seule la liste ouverte écoute');
+    assert.deepEqual(counts(), before, 'l’action choisie, plus rien');
     picker.querySelectorAll('button').find((node) => node.getAttribute('aria-label') === 'Fermer').click();
     assert.deepEqual(counts(), before, 'la liste fermée, plus rien');
   } finally {
@@ -1350,7 +1403,7 @@ test('demandée à nouveau, la liste remplace la première au lieu de s’empile
     assert.notEqual(second, first);
     assert.equal(pickers().length, 1, 'une seule liste à l’écran');
     assert.equal(pickers()[0], second, 'la dernière demandée');
-    assert.equal(bus.count('keydown'), keys + 1, 'Échap ne ferme qu’une liste');
+    assert.equal(bus.count('keydown'), keys, 'la liste n’écoute pas le clavier');
     assert.equal(bus.count('livechat:items'), 1, 'une seule liste suit le board');
 
     slow = gate();
@@ -1361,7 +1414,7 @@ test('demandée à nouveau, la liste remplace la première au lieu de s’empile
     slow.open();
     await flush();
     assert.equal(pickers().length, 1, 'deux demandes en vol, une seule liste');
-    assert.equal(bus.count('keydown'), keys + 1);
+    assert.equal(bus.count('keydown'), keys);
     assert.equal(bus.count('livechat:items'), 1);
 
     closeEditor(editor);
@@ -1372,6 +1425,215 @@ test('demandée à nouveau, la liste remplace la première au lieu de s’empile
   } finally {
     bus.restore();
   }
+});
+
+// Escape closes the layer on top only, one per press: the timeline's menu,
+// then the board list; then the edited editor asks before closing, and the
+// next press takes the question away.
+test('Échap ferme la couche du dessus : le menu, la liste, puis l’éditeur demande', async () => {
+  const bus = documentEventBus();
+  try {
+    const jingle = boardAudio('item-5', 'Jingle', {});
+    let slow = null;
+    const { editor, open, request } = await openBoardPickerWith([jingle], {
+      listing: async () => {
+        if (slow) {
+          await slow.opened;
+        }
+        return { ok: true, status: 200, body: { items: [jingle] } };
+      },
+    });
+    const root = dom.document.getElementById('dialog-root');
+    const veil = editor.querySelector('.editor-veil');
+    assert.ok(openTimelineMenu(editor));
+    pressKey('ArrowRight');
+    assert.ok(root.querySelector('.montage-menu'), 'une autre touche laisse le menu');
+    pressEscape();
+    assert.equal(root.querySelector('.montage-menu'), null, 'le menu se ferme');
+    assert.ok(openedEditor(), 'l’éditeur reste ouvert');
+    assert.equal(veil.hidden, true, 'sans rien demander');
+
+    slow = gate();
+    request();
+    await flush();
+    pressKey('ArrowRight');
+    slow.open();
+    await flush();
+    assert.ok(root.querySelector('.montage-board-picker'), 'une autre touche n’annule pas la liste');
+    pressKey('ArrowRight');
+    assert.ok(root.querySelector('.montage-board-picker'), 'ni ne la ferme');
+    slow = null;
+    assert.ok(await open());
+    pressEscape();
+    assert.equal(root.querySelector('.montage-board-picker'), null, 'la liste se ferme');
+    assert.ok(openedEditor());
+    assert.equal(veil.hidden, true);
+    assert.equal(bus.count('livechat:items'), 0);
+
+    pressEscape();
+    assert.equal(veil.hidden, false, 'l’éditeur modifié demande avant de fermer');
+    assert.match(veil.textContent, /Abandonner les modifications/);
+    pressEscape();
+    assert.equal(veil.hidden, true, 'Échap retire la question');
+    assert.ok(openedEditor());
+  } finally {
+    bus.restore();
+  }
+});
+
+// An untouched editor closes on Escape at once: the menu and the list over
+// it still close first, one per press. Asked while the list loads, Escape
+// closes the editor and nothing opens afterwards.
+test('éditeur intact : Échap ferme le menu, la liste, puis l’éditeur, sans rien rouvrir', async () => {
+  const bus = documentEventBus();
+  try {
+    let slow = null;
+    const listing = async () => {
+      if (slow) {
+        await slow.opened;
+      }
+      return { ok: true, status: 200, body: { items: [boardAudio('item-5', 'Jingle', {})] } };
+    };
+    const editor = await openBoardMediaEditor({ listing });
+    const root = dom.document.getElementById('dialog-root');
+    assert.ok(openTimelineMenu(editor));
+    pressEscape();
+    assert.equal(root.querySelector('.montage-menu'), null);
+    assert.ok(openedEditor(), 'le menu fermé, l’éditeur reste');
+    askForBoardList(editor);
+    await flush();
+    assert.ok(root.querySelector('.montage-board-picker'));
+    pressEscape();
+    assert.equal(root.querySelector('.montage-board-picker'), null);
+    assert.ok(openedEditor(), 'la liste fermée, l’éditeur reste');
+
+    slow = gate();
+    askForBoardList(editor);
+    await flush();
+    pressEscape();
+    await flush();
+    assert.equal(openedEditor(), null, 'rien à perdre : l’éditeur se ferme');
+    slow.open();
+    await flush();
+    assert.equal(root.querySelector('.montage-board-picker'), null, 'aucune liste après lui');
+    assert.equal(bus.count('livechat:items'), 0);
+    assert.deepEqual(errorToasts(), []);
+  } finally {
+    bus.restore();
+  }
+});
+
+// Escape pressed while the board list loads cancels it, even when the key
+// goes to something else on screen (here, the range being selected).
+test('Échap pendant la lecture du board l’annule, même pris par une sélection', async () => {
+  const bus = documentEventBus();
+  try {
+    const jingle = boardAudio('item-5', 'Jingle', {});
+    const slow = gate();
+    const { editor, request } = await openBoardPickerWith([jingle], {
+      listing: async () => {
+        await slow.opened;
+        return { ok: true, status: 200, body: { items: [jingle] } };
+      },
+    });
+    const root = dom.document.getElementById('dialog-root');
+    const veil = editor.querySelector('.editor-veil');
+    pressKey('i');
+    await flush();
+    request();
+    await flush();
+    pressEscape();
+    await flush();
+    assert.equal(veil.hidden, true, 'Échap est pris par la sélection : rien n’est demandé');
+    assert.ok(openedEditor());
+    slow.open();
+    await flush();
+    assert.equal(root.querySelector('.montage-board-picker'), null, 'la liste ne s’ouvre plus');
+    assert.equal(bus.count('livechat:items'), 0);
+  } finally {
+    bus.restore();
+  }
+});
+
+// The question asked before closing an edited editor stays on top: a list
+// still loading when it shows, by Escape or by the close button, never opens,
+// not even once the editing goes on; a list already open closes under it.
+test('la question avant de fermer reste au-dessus : aucune liste ne s’ouvre sur elle', async () => {
+  const bus = documentEventBus();
+  try {
+    const jingle = boardAudio('item-5', 'Jingle', {});
+    let slow = null;
+    const { editor, open, request } = await openBoardPickerWith([jingle], {
+      listing: async () => {
+        if (slow) {
+          await slow.opened;
+        }
+        return { ok: true, status: 200, body: { items: [jingle] } };
+      },
+    });
+    const root = dom.document.getElementById('dialog-root');
+    const veil = editor.querySelector('.editor-veil');
+    const closeButton = () => editor.querySelectorAll('button').find((node) => node.getAttribute('aria-label') === 'Fermer l’éditeur').click();
+    const goOn = () => veil.querySelectorAll('button').find((node) => node.textContent === 'Continuer l’édition').click();
+    for (const [name, ask] of [
+      ['Échap', pressEscape],
+      ['le bouton Fermer', closeButton],
+    ]) {
+      slow = gate();
+      request();
+      await flush();
+      ask();
+      assert.equal(veil.hidden, false, `${name} : la question s’affiche`);
+      slow.open();
+      await flush();
+      assert.equal(root.querySelector('.montage-board-picker'), null, `${name} : aucune liste par-dessus`);
+      assert.equal(bus.count('livechat:items'), 0, `${name} : rien n’écoute le board`);
+      goOn();
+      await flush();
+      assert.equal(veil.hidden, true);
+      assert.equal(root.querySelector('.montage-board-picker'), null, `${name} : ni après`);
+      assert.ok(openedEditor());
+    }
+    slow = null;
+    assert.ok(await open());
+    closeButton();
+    assert.equal(veil.hidden, false);
+    assert.equal(root.querySelector('.montage-board-picker'), null, 'la liste ouverte se ferme sous la question');
+    assert.equal(bus.count('livechat:items'), 0);
+    goOn();
+    assert.ok(openTimelineMenu(editor));
+    closeButton();
+    assert.equal(root.querySelector('.montage-menu'), null, 'le menu aussi');
+  } finally {
+    bus.restore();
+  }
+});
+
+// Whatever covers the editor (a question, a busy message) comes on top of it:
+// what the editor opened over itself closes first. An editor without such
+// layers (the image editor) is covered as before.
+test('un voile sur l’éditeur ferme d’abord ce que l’éditeur a ouvert au-dessus', () => {
+  resetWorld();
+  const frame = openEditorFrame({ title: 'Concert' });
+  let closed = 0;
+  const editor = { isDirty: () => true, canUndo: () => false, canRedo: () => false };
+  frame.setEditor({ ...editor, closeLayers: () => (closed += 1) });
+  frame.setBusy('Enregistrement de la taille…');
+  assert.equal(closed, 1, 'le message d’attente');
+  const veil = dom.document.getElementById('dialog-root').querySelector('.editor-veil');
+  assert.equal(veil.hidden, false);
+  assert.equal(veil.querySelector('.editor-confirm').textContent, 'Enregistrement de la taille…');
+  frame.setBusy(null);
+  assert.equal(closed, 1, 'retiré, il ne ferme rien');
+  frame.confirm({ title: 'Remplacer', text: 'Écrase le média.', confirmLabel: 'Remplacer' }, () => {});
+  assert.equal(closed, 2, 'une question');
+  frame.requestClose();
+  assert.equal(closed, 3, 'la question avant de fermer');
+  frame.setEditor(editor);
+  frame.setBusy('Préparation de l’image…');
+  frame.requestClose();
+  frame.close();
+  assert.equal(closed, 3);
 });
 
 // A board list that cannot be read says why, or that the board could not be

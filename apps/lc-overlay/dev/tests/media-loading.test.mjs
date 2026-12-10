@@ -4,12 +4,15 @@
 // - never before the media showed anything (the first load keeps its look);
 // - on a seek (paused or not), a stall, and a live reconnecting, then leaves
 //   as soon as the media plays again;
-// - the live reconnection itself still reloads the relay and plays.
+// - the live reconnection itself still reloads the relay and plays;
+// - every media that shows a picture has it, the videos of a tweet card too;
+//   a sound without picture has nothing to put it on and shows none.
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { LOADING_DELAY_MS, attachLoadingIndicator, isWaitingForData } from '../../web/app/core/media-loading.js';
+import { createOverlayLegacyTweetCardRendererUtils } from '../../web/dist/renderer/overlay/legacy-tweet-card-renderer.js';
 import {
   LIVE_RECONNECT_DELAY_MS,
   createOverlayLegacyMediaRenderUtils,
@@ -24,6 +27,7 @@ class FakeNode {
     this.classes = new Set();
     this.listeners = {};
     this.style = {};
+    this.dataset = {};
     this.className = '';
     const node = this;
     this.classList = {
@@ -48,6 +52,11 @@ class FakeNode {
 
   setAttribute(name, value) {
     this.attributes[name] = value;
+  }
+
+  // A text node has no links.
+  querySelectorAll() {
+    return [];
   }
 
   addEventListener(name, handler) {
@@ -468,4 +477,147 @@ test('the spinner runs on the timers of the page by default', async (t) => {
   live.element.readyState = 4;
   live.element.dispatch('playing');
   assert.equal(live.spinner.classes.has('is-visible'), false);
+});
+
+// The page document: its videos are fake media. As the DOM, it makes no
+// element of an invalid name.
+const pageDocument = {
+  createElement(tagName) {
+    if (!/^[a-z][a-z0-9-]*$/i.test(tagName)) {
+      throw new Error(`InvalidCharacterError: "${tagName}"`);
+    }
+    return tagName === 'video' ? new FakeMedia() : new FakeNode(tagName);
+  },
+};
+
+// The real render path of a sound, with its picture or without.
+async function renderSound({ artworkUrl = null, attached = true } = {}) {
+  const element = new FakeMedia();
+  element.tagName = 'audio';
+  const container = new FakeNode();
+  const clock = fakeTimers();
+  const state = {};
+  // The picture of a sound is made by the page's own document.
+  const previous = globalThis.document;
+  globalThis.document = pageDocument;
+  try {
+    await createOverlayLegacyMediaRenderUtils().renderMedia({
+      payload: {
+        jobId: 'job-1',
+        media: { kind: 'audio', url: 'https://api.test/overlay/media/a1?sig=a', ...(artworkUrl ? { artworkUrl } : {}) },
+      },
+      state,
+      document: fakeDocument,
+      buildAuthorizedMediaUrl: (url) => url,
+      setActiveObjectUrl: () => {},
+      createMediaElement: () => element,
+      attachMediaDiagnostics: () => {},
+      ensureMediaFrame: () => container,
+      mediaLayer: container,
+      attachMediaElement: ({ targetContainer, element: media }) => {
+        targetContainer.appendChild(media);
+        return attached;
+      },
+      scheduleMediaHeaderLayout: () => {},
+      applyVolume: () => {},
+      setActivePlayableElement: (next) => {
+        state.activePlayableElement = next;
+      },
+      applyMediaStartOffset: () => {},
+      resolveStartOffsetSec: () => null,
+      resumeCountdown: () => {},
+      pauseCountdown: () => {},
+      setPlaybackState: () => {},
+      clearOverlay: () => {},
+      logAutoplayError: () => {},
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout,
+    });
+  } finally {
+    globalThis.document = previous;
+  }
+  const spinner = () => container.children.find((child) => child.className === 'overlay-media-loading');
+  const artwork = container.children.find((child) => child.className === 'overlay-media-artwork');
+  return { element, container, clock, spinner, artwork };
+}
+
+test('a sound with its picture shows the spinner over the picture', async () => {
+  const sound = await renderSound({ artworkUrl: 'https://api.test/overlay/media/a1/artwork' });
+  assert.equal(sound.container.children[0], sound.artwork, 'the picture is what the sound shows');
+  assert.ok(sound.spinner());
+  sound.element.start();
+
+  sound.element.seeking = true;
+  sound.element.dispatch('seeking');
+  sound.clock.run(LOADING_DELAY_MS);
+
+  assert.equal(sound.spinner().classes.has('is-visible'), true);
+});
+
+test('a sound without picture shows no spinner: nothing of it is on screen', async () => {
+  const sound = await renderSound();
+
+  assert.equal(sound.spinner(), undefined);
+  assert.equal(sound.clock.timers.length, 0);
+});
+
+test('a sound whose picture fails takes the spinner away with it', async () => {
+  const sound = await renderSound({ artworkUrl: 'https://api.test/overlay/media/a1/artwork' });
+
+  sound.artwork.dispatch('error');
+
+  assert.equal(sound.spinner(), undefined);
+  assert.ok(!sound.container.children.includes(sound.artwork));
+});
+
+test('a picture that fails after its sound could not be attached throws nothing', async () => {
+  const sound = await renderSound({ artworkUrl: 'https://api.test/overlay/media/a1/artwork', attached: false });
+  assert.equal(sound.spinner(), undefined);
+
+  sound.artwork.dispatch('error');
+
+  assert.ok(!sound.container.children.includes(sound.artwork));
+});
+
+test('a video of a tweet card shows the spinner over its own picture', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const previous = { document: globalThis.document, DOMParser: globalThis.DOMParser };
+  globalThis.document = pageDocument;
+  globalThis.DOMParser = class {
+    parseFromString() {
+      return { body: { textContent: 'A tweet' } };
+    }
+  };
+  let card;
+  try {
+    card = createOverlayLegacyTweetCardRendererUtils({ getInlineVideoRoleLabel: () => '' }).createTweetCardDom({
+      model: { html: '<p>A tweet</p>', videos: [{ url: 'https://video.test/1.mp4' }, { url: 'https://video.test/2.mp4' }] },
+    });
+  } finally {
+    Object.assign(globalThis, previous);
+  }
+  const [first, second] = card.inlineVideoElements;
+  const spinnerOf = (video) => video.parent.children.find((child) => child.className === 'overlay-media-loading');
+  assert.ok(spinnerOf(first) && spinnerOf(second), 'each video has its own');
+  assert.equal(first.parent.className, 'overlay-tweet-inline-frame', 'over the video, not its label');
+  assert.equal(first.parent.children[0], first);
+  first.start();
+
+  first.readyState = 2;
+  first.dispatch('waiting');
+  t.mock.timers.tick(LOADING_DELAY_MS);
+
+  assert.equal(spinnerOf(first).classes.has('is-visible'), true);
+  assert.equal(spinnerOf(second).classes.has('is-visible'), false);
+  first.readyState = 4;
+  first.dispatch('playing');
+  assert.equal(spinnerOf(first).classes.has('is-visible'), false);
+
+  // A wait that ends before the delay shows nothing.
+  first.readyState = 2;
+  first.dispatch('waiting');
+  first.readyState = 4;
+  first.dispatch('playing');
+  t.mock.timers.tick(LOADING_DELAY_MS);
+  assert.equal(spinnerOf(first).classes.has('is-visible'), false);
 });

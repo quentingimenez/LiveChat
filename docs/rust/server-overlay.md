@@ -290,16 +290,35 @@ sig = HMAC-SHA256(MEDIA_URL_SECRET, "assetId|clientId|exp")
   tampon Media Source, chacune à sa position absolue
   (`apps/lc-overlay/web/app/core/progressive-player.js`). L'élément `<video>`
   ne change jamais de source : une position déjà reçue rejoue sans requête, une
-  autre ouvre une fenêtre pendant que la dernière image reste affichée. Quand le
-  navigateur manque de place, il oublie la partie la plus éloignée de la tête de
-  lecture, redemandée si on y revient. L'overlay coupe une fenêtre dont il n'a
-  plus besoin (seek ailleurs, données déjà reçues devant elle, média arrêté), ce
-  qui arrête sa sortie côté serveur. Fenêtre refusée (`503`, erreur réseau ou
-  réponse sans média) : la même est redemandée 5 fois à 1 s d'intervalle, puis
-  le flux est lu depuis son début ; un flux coupé après avoir apporté du média
-  reprend là où il s'est arrêté. Un fichier complet (asset devenu `READY`,
-  servi par `cs == 0`) n'est pas fragmenté : l'élément le lit alors
-  directement, à la position en cours ;
+  autre ouvre une fenêtre pendant que la dernière image reste affichée. La suite
+  des données reçues autour de la position n'est demandée qu'à 15 s de leur fin
+  (`CONTINUE_AHEAD_SEC`) : un retour en arrière dans une longue partie reçue
+  n'ouvre pas de sortie inutile. Quand le navigateur manque de place, il oublie
+  la partie la plus éloignée de la tête de lecture, redemandée si on y revient.
+  L'overlay coupe une fenêtre dont il n'a plus besoin (seek ailleurs, données
+  déjà reçues devant elle, média arrêté), ce qui arrête sa sortie côté serveur ;
+- une piste qui démarre en retard dans une fenêtre (`delay_moov` : l'image d'une
+  fenêtre réencodée, un son en retard dans la source) commence par une entrée
+  vide de liste d'édition (`elst`, media time -1). Chromium ignore une liste de
+  plus d'une entrée et jouerait cette piste trop tôt : l'overlay retire ces
+  entrées vides et ajoute leur durée au `tfdt` de chaque fragment de la piste
+  (`apps/lc-overlay/web/app/core/mp4-timeline.js`), ce qui place la piste où
+  ffprobe la place ;
+- échecs : toute réponse autre que `416` (fin du média), un flux sans média ou
+  une erreur réseau avant le premier média redemande la même fenêtre 5 fois à
+  1 s d'intervalle, puis le flux est lu depuis son début ; celui-ci a 60 s pour
+  atteindre la position, sinon la lecture reprend au début. Un flux coupé après
+  avoir apporté du média reprend là où il s'est arrêté, même de longueur
+  inconnue : seule la fin normale de la réponse termine une fenêtre. Un flux
+  illisible (codec, type) ou refusé jusqu'au bout termine l'élément en erreur
+  (`endOfStream('decode' | 'network')`), comme une source qu'il ne peut pas
+  charger : le diagnostic « Media element error » le signale et l'indicateur de
+  chargement disparaît ;
+- un fichier complet (asset devenu `READY`, servi par `cs == 0`) n'est pas
+  fragmenté : tant que la position est dans les données reçues, l'élément les
+  lit sans changer de source ; il passe au fichier quand la position les quitte
+  (seek ailleurs, fin des données atteinte). La dernière image reste affichée
+  (copie en `poster`) jusqu'à la première image du fichier à cette position ;
 - **liaison à la lecture en cours (AUD-A2-004)** : une signature valide ne suffit
   plus ; le handler exige qu'un `playback_jobs` de la guilde du client référence
   l'asset (n'importe quel statut), sinon `403 {"error":"forbidden"}`. Parité

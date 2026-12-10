@@ -4,9 +4,16 @@
 // - the element never changes source, so a seek never blanks the picture;
 // - a position received once plays again without a request;
 // - a position the browser dropped to make room is fetched again;
-// - refused windows are retried, then the stream plays from its start;
-// - the stream is declared ended only when nothing is missing up to the end;
-// - the complete file of a media whose ingestion ended is handed over.
+// - refused windows are retried, then the stream plays from its start, which
+//   gives up the position after a while;
+// - what follows the received part is fetched once the playback nears it;
+// - the stream is declared ended only when nothing is missing up to the end,
+//   never on a cut;
+// - a track that starts late plays in time with the other (real ffmpeg
+//   windows, read as Chromium reads them);
+// - a stream that cannot be played makes the element fail;
+// - the complete file of a media whose ingestion ended is handed over, but
+//   only once the position is no longer in memory.
 
 import assert from 'node:assert/strict';
 import test, { afterEach } from 'node:test';
@@ -15,7 +22,10 @@ import { createProgressivePlayer } from '../../web/app/core/progressive-player.j
 import {
   FRAGMENTED_HEAD,
   FakeMediaElement,
+  PICTURE_LATE_WINDOW,
   PLAIN_HEAD,
+  SEEK_WINDOW,
+  SOUND_LATE_WINDOW,
   createFakeEnv,
   flush,
   mediaChunk,
@@ -32,15 +42,22 @@ afterEach(async () => {
   assert.deepEqual(unhandled.splice(0), []);
 });
 
-function startPlayer({ baseSec = 0, durationSec = 90, supported = true, holdOpen = false } = {}) {
-  const fake = createFakeEnv({ supported });
+function startPlayer({
+  baseSec = 0,
+  durationSec = 90,
+  supported = true,
+  holdOpen = false,
+  parseMp4 = false,
+  url = MEDIA_URL,
+} = {}) {
+  const fake = createFakeEnv({ supported, parseMp4 });
   const element = new FakeMediaElement(fake);
   element.holdOpen = holdOpen;
   const logs = [];
   const direct = [];
   const player = createProgressivePlayer({
     element,
-    url: MEDIA_URL,
+    url,
     baseSec,
     durationSec,
     env: fake.env,
@@ -269,15 +286,22 @@ test('a seek clears the retry of a window it no longer needs', async () => {
   assert.deepEqual(t.fake.requests.slice(2).map(startCsOf), [1000]);
 });
 
-test('an expired or forbidden window is not retried', async () => {
-  const t = startPlayer();
-  await serve(t.fake, 0, { chunks: [mediaChunk(0, 10)] });
-  t.player.seek(60);
-  await serve(t.fake, 1, { status: 403 });
+test('a window refused with any other answer than its end is retried', async () => {
+  // As the element did with each window before the player: an expired
+  // address, a missing media or a server error may not last.
+  for (const status of [403, 404, 500]) {
+    const t = startPlayer();
+    await serve(t.fake, 0, { chunks: [mediaChunk(0, 10)] });
+    t.player.seek(60);
+    await serve(t.fake, 1, { status });
 
-  assert.equal(t.fake.timers.filter((timer) => !timer.cleared).length, 0);
-  assert.ok(t.logs.some((line) => /HTTP 403/.test(line)));
-  assert.equal(t.fake.requests[1].body.cancelled, true);
+    assert.deepEqual(t.logs, [`progressive window 6000 refused (HTTP ${status}): retry 1`]);
+    assert.equal(t.fake.requests[1].body.cancelled, true);
+    assert.equal(t.mediaSource.endOfStreamErrors.length, 0, `${status}: not failed yet`);
+    t.fake.runTimers(1000);
+    await flush();
+    assert.equal(startCsOf(t.fake.requests[2]), 6000, `${status}`);
+  }
 });
 
 test('a window that reaches the end of the media ends the stream', async () => {
@@ -294,6 +318,12 @@ test('a window that stops early is followed by one where it stopped', async () =
   await serve(t.fake, 0, { chunks: [mediaChunk(0, 30)], end: true });
 
   assert.equal(t.mediaSource.endOfStreamCalls, 0);
+  assert.equal(t.fake.requests.length, 1, 'thirty seconds ahead: the next window waits');
+
+  t.element.time = 15;
+  t.element.dispatch('timeupdate');
+  await flush();
+
   assert.deepEqual(t.fake.requests.slice(1).map(startCsOf), [3000]);
 });
 
@@ -350,7 +380,14 @@ test('a window reaching data received earlier gives way to one after that data',
   await flush();
 
   assert.deepEqual(ranges(t.buffer), [[0, 10], [20, 90]]);
-  assert.equal(startCsOf(t.fake.requests[t.fake.requests.length - 1]), 9000);
+  assert.equal(t.fake.requests[window].aborted, true, 'it would fetch what is received');
+  assert.equal(t.fake.requests.length, window + 1, 'seventy seconds ahead: the next window waits');
+
+  t.element.time = 75;
+  t.element.dispatch('timeupdate');
+  await flush();
+
+  assert.deepEqual(t.fake.requests.slice(window + 1).map(startCsOf), [9000]);
 });
 
 test('the complete file of a media whose ingestion ended is played directly', async () => {
@@ -404,16 +441,17 @@ test('the start position is applied once the metadata is known', async () => {
 
 test('a stall with nothing being fetched asks again for the position', async () => {
   const t = startPlayer({ durationSec: 90 });
-  await serve(t.fake, 0, { chunks: [mediaChunk(0, 30)] });
-  t.player.seek(60);
-  await serve(t.fake, 1, { status: 403 });
-  assert.equal(t.fake.requests.length, 2);
+  // Thirty seconds ahead of the position: nothing more is fetched for now.
+  await serve(t.fake, 0, { chunks: [mediaChunk(0, 30)], end: true });
+  assert.equal(t.fake.requests.length, 1);
 
+  // The playback moved without the player (a seek of the element itself).
+  t.element.currentTime = 60;
   t.element.dispatch('waiting');
   await flush();
 
-  assert.equal(t.fake.requests.length, 3);
-  assert.equal(startCsOf(t.fake.requests[2]), 6000);
+  assert.equal(t.fake.requests.length, 2);
+  assert.equal(startCsOf(t.fake.requests[1]), 6000);
 });
 
 test('without Media Source Extensions there is no player', () => {
@@ -822,6 +860,7 @@ test('a released player ignores the events of its element', async () => {
   t.element.time = 0;
 
   t.element.dispatch('waiting');
+  t.element.dispatch('timeupdate');
   t.element.loadMetadata();
   await flush();
 
@@ -885,4 +924,435 @@ test('the stream from its start that stops early is not taken for a refusal', as
   assert.equal(t.logs[t.logs.length - 1], 'progressive window unavailable: playing from the start');
   assert.equal(t.fake.timers.filter((timer) => !timer.ran && !timer.cleared).length, 0);
   assert.equal(startCsOf(t.fake.requests[8]), 0, 'only the stream from its start is fetched');
+});
+
+// Streams `bytes` as the answer of request `index`, in chunks of `size` bytes.
+async function serveBytes(fake, index, bytes, { size = 1000, end = true } = {}) {
+  await flush();
+  const stream = fake.requests[index].respond(200);
+  for (let at = 0; at < bytes.length; at += size) {
+    stream.push(bytes.subarray(at, at + size));
+    await flush();
+  }
+  if (end) {
+    stream.end();
+  }
+  await flush();
+  return stream;
+}
+
+const PICTURE = 1;
+const SOUND = 2;
+
+function near(actual, expected, label) {
+  assert.ok(Math.abs(actual - expected) < 0.001, `${label}: ${actual} instead of ${expected}`);
+}
+
+test('a sound that starts late plays in time with its picture', async () => {
+  const t = startPlayer({ durationSec: 3, parseMp4: true });
+  // Small chunks: some end inside a fragment, some hold nothing else.
+  await serveBytes(t.fake, 0, SOUND_LATE_WINDOW, { size: 64 });
+
+  // Where ffprobe starts it (see mp4-timeline.test.mjs).
+  near(t.buffer.rangesOfTrack(SOUND)[0][0], 0.90356, 'sound');
+  near(t.buffer.rangesOfTrack(PICTURE)[0][0], 0, 'picture');
+  assert.deepEqual(t.logs, []);
+  assert.equal(t.fake.requests.length, 1);
+  assert.equal(t.mediaSource.endOfStreamCalls, 1, 'the window brought the whole media');
+  // A chunk holding only the start of a fragment waits for the rest: nothing
+  // is appended.
+  assert.ok(t.buffer.appends.every((append) => append.bytes.length > 0));
+});
+
+test('a window whose picture starts late is not taken for a refusal', async () => {
+  const t = startPlayer({ durationSec: 3, parseMp4: true });
+  await serveBytes(t.fake, 0, PICTURE_LATE_WINDOW);
+
+  near(t.buffer.rangesOfTrack(PICTURE)[0][0], 0.5, 'picture');
+  assert.deepEqual(t.logs, []);
+  assert.equal(t.fake.requests.length, 1);
+  assert.equal(t.mediaSource.endOfStreamCalls, 1, 'nothing is missing from the start to the end');
+});
+
+test('a window entered between two frames feeds its position', async () => {
+  const t = startPlayer({ baseSec: 0.34, durationSec: 10, parseMp4: true });
+  await serveBytes(t.fake, 0, SEEK_WINDOW, { size: 777, end: false });
+
+  near(t.buffer.rangesOfTrack(PICTURE)[0][0], 0.34 + 1 / 30, 'picture');
+  assert.equal(t.fake.requests.length, 1, 'the window is kept');
+  assert.equal(t.fake.requests[0].aborted, false);
+  assert.deepEqual(t.logs, []);
+});
+
+test('a window whose media begins after its start is not taken for a refusal', async () => {
+  const t = startPlayer({ durationSec: 20 });
+  await serve(t.fake, 0, { chunks: [mediaChunk(0.0667, 10), mediaChunk(10, 20)], end: true });
+
+  assert.deepEqual(t.logs, []);
+  assert.equal(t.fake.requests.length, 1);
+  assert.equal(t.mediaSource.endOfStreamCalls, 1, 'nothing is missing from the start to the end');
+});
+
+test('a part missing inside a window is fetched again', async () => {
+  // Between two appends, and inside one.
+  for (const chunks of [[mediaChunk(0, 5), mediaChunk(6, 20)], [mediaChunk(0, 5, { more: [[6, 20]] })]]) {
+    const t = startPlayer({ durationSec: 90 });
+    await serve(t.fake, 0, { chunks });
+
+    // The playback would stop at 5: a window fills what follows.
+    assert.equal(t.fake.requests[0].aborted, true);
+    assert.deepEqual(t.fake.requests.slice(1).map(startCsOf), [500]);
+  }
+});
+
+test('a position inside a part missing from a window is not taken for received', async () => {
+  const t = startPlayer({ durationSec: 90 });
+  await serve(t.fake, 0, { chunks: [mediaChunk(0, 5), mediaChunk(6, 20)] });
+  t.player.seek(60);
+  await serve(t.fake, 2, { chunks: [mediaChunk(0, 10)] });
+
+  t.player.seek(5.5);
+  await flush();
+
+  assert.deepEqual(t.fake.requests.map(startCsOf), [0, 500, 6000, 550]);
+});
+
+test('a cut stream of unknown length goes on where it stopped, without ending', async () => {
+  const t = startPlayer({ durationSec: null });
+  const stream = await serve(t.fake, 0, { chunks: [mediaChunk(0, 10)] });
+
+  stream.fail(new TypeError('network'));
+  await flush();
+
+  assert.equal(t.mediaSource.endOfStreamCalls, 0, 'a cut is not the end of the media');
+  assert.deepEqual(t.fake.requests.map(startCsOf), [0, 1000]);
+  assert.deepEqual(t.logs, []);
+});
+
+test('a stream that cannot be played makes the element fail', async () => {
+  const codec = startPlayer();
+  await serve(codec.fake, 0, { head: withVideoEntry('ac-3'), chunks: [mediaChunk(0, 4)] });
+  assert.deepEqual(codec.mediaSource.endOfStreamErrors, ['decode']);
+  assert.notEqual(codec.element.error, null, 'the element reports it, and its spinner goes');
+
+  const type = startPlayer({ supported: false });
+  await serve(type.fake, 0, { chunks: [mediaChunk(0, 4)] });
+  assert.deepEqual(type.mediaSource.endOfStreamErrors, ['decode']);
+
+  const refused = startPlayer();
+  for (let attempt = 0; attempt <= 5; attempt += 1) {
+    await serve(refused.fake, attempt, { status: 404 });
+    refused.fake.runTimers(1000);
+  }
+  await flush();
+  assert.equal(refused.logs[refused.logs.length - 1], 'progressive stream unavailable (HTTP 404)');
+  assert.deepEqual(refused.mediaSource.endOfStreamErrors, ['network']);
+  assert.notEqual(refused.element.error, null);
+});
+
+test('a media that starts past its end makes the element fail', async () => {
+  const t = startPlayer({ baseSec: 95, durationSec: 90 });
+  await serve(t.fake, 0, { status: 416 });
+
+  assert.deepEqual(unhandled.splice(0), []);
+  assert.deepEqual(t.logs, ['progressive stream starts past its end']);
+  assert.deepEqual(t.mediaSource.endOfStreamErrors, ['network'], 'nothing to play: it does not wait forever');
+  assert.equal(t.fake.requests.length, 1);
+});
+
+test('a failure before the source opens is reported once it opens', async () => {
+  const t = startPlayer({ holdOpen: true });
+  for (let attempt = 0; attempt <= 5; attempt += 1) {
+    await serve(t.fake, attempt, { status: 500 });
+    t.fake.runTimers(1000);
+  }
+  await flush();
+  assert.deepEqual(t.mediaSource.endOfStreamErrors, []);
+
+  t.element.mediaSource.open();
+  await flush();
+
+  assert.deepEqual(t.mediaSource.endOfStreamErrors, ['network']);
+});
+
+// The position 5 is in memory; the window after it is refused until the
+// stream from the start comes back as the complete file: the media became
+// ready meanwhile (R3 of the review).
+async function completeWhileInMemory() {
+  const t = startPlayer();
+  await serve(t.fake, 0, { chunks: [mediaChunk(0, 10)] });
+  t.player.seek(60);
+  await serve(t.fake, 1, { chunks: [mediaChunk(0, 10)] });
+  t.player.seek(5);
+  await flush();
+  for (let attempt = 2; attempt <= 7; attempt += 1) {
+    await serve(t.fake, attempt, { status: 503 });
+    t.fake.runTimers(1000);
+  }
+  await flush();
+  const last = t.fake.requests.length - 1;
+  assert.equal(startCsOf(t.fake.requests[last]), 0, 'the stream from its start');
+  await serve(t.fake, last, { head: PLAIN_HEAD });
+  return Object.assign(t, { last });
+}
+
+test('a complete file is not loaded while the position is in memory', async () => {
+  const t = await completeWhileInMemory();
+
+  assert.deepEqual(t.direct, [], 'the received position plays from memory');
+  assert.deepEqual(t.element.srcHistory, [t.player.objectUrl], 'the source, and the picture, stay');
+  assert.equal(t.fake.requests[t.last].body.cancelled, true);
+
+  // The playback reaches the end of what was received (a quarter of a second
+  // before it): the file takes over.
+  t.element.time = 9.74;
+  t.element.dispatch('timeupdate');
+  await flush();
+  assert.deepEqual(t.direct, []);
+
+  t.element.time = 9.75;
+  t.element.dispatch('timeupdate');
+  await flush();
+
+  assert.deepEqual(t.direct, [{ url: MEDIA_URL, positionSec: 9.75 }]);
+  assert.equal(t.fake.requests.length, t.last + 1, 'no window of a complete media is fetched');
+});
+
+test('a complete media received up to its end plays to its end from memory', async () => {
+  const t = startPlayer({ durationSec: 30 });
+  await serve(t.fake, 0, { chunks: [mediaChunk(0, 10)] });
+  t.player.seek(25);
+  // An eighth of a second short of the end reaches it.
+  await serve(t.fake, 1, { chunks: [mediaChunk(0, 4.875)] });
+  t.player.seek(5);
+  await flush();
+  // What follows 10 reopens the stream, then the media is complete.
+  await serve(t.fake, 2, { chunks: [mediaChunk(0, 2)], end: true });
+  assert.equal(startCsOf(t.fake.requests[3]), 1200);
+  await serve(t.fake, 3, { head: PLAIN_HEAD });
+  assert.deepEqual(t.direct, [], 'the position is in memory');
+  assert.equal(t.mediaSource.readyState, 'open');
+
+  t.player.seek(29.8);
+  await flush();
+
+  assert.deepEqual(t.direct, [], 'nothing is missing up to the end');
+  assert.equal(t.mediaSource.readyState, 'ended');
+});
+
+test('the last moments of a media are fetched before its stream ends', async () => {
+  const t = startPlayer({ durationSec: 30 });
+  await serve(t.fake, 0, { chunks: [mediaChunk(0, 10)] });
+
+  // A seek into the last eighth of a second, never received.
+  t.player.seek(29.9);
+  await flush();
+
+  assert.equal(t.mediaSource.readyState, 'open', 'the end waits for them');
+  assert.equal(startCsOf(t.fake.requests[1]), 2990);
+  await serve(t.fake, 1, { chunks: [mediaChunk(0, 0.1)] });
+  assert.equal(t.mediaSource.readyState, 'ended');
+});
+
+test('a buffer the browser will not create makes the element fail', async () => {
+  const t = startPlayer();
+  t.mediaSource.addSourceBuffer = () => {
+    throw new Error('NotSupportedError');
+  };
+  await serve(t.fake, 0, { chunks: [mediaChunk(0, 4)] });
+
+  assert.deepEqual(unhandled.splice(0), []);
+  assert.deepEqual(t.logs, ['progressive stream failed: NotSupportedError']);
+  assert.deepEqual(t.mediaSource.endOfStreamErrors, ['network']);
+});
+
+test('a window stopped while the buffer gets ready for it appends nothing', async () => {
+  const t = startPlayer();
+  const first = await serve(t.fake, 0, { chunks: [mediaChunk(0, 10)] });
+  // Room is being made when the next window gets its header.
+  t.buffer.capacitySec = 10;
+  t.element.time = 8;
+  t.buffer.holdUpdates = true;
+  first.push(mediaChunk(10, 11));
+  await flush();
+  t.player.seek(60);
+  await serve(t.fake, 1);
+  const appended = t.buffer.appends.length;
+
+  // That window stops before the buffer is ready for it.
+  t.player.seek(100);
+  t.buffer.holdUpdates = false;
+  t.buffer.release();
+  await flush();
+
+  assert.equal(t.buffer.appends.length, appended);
+  assert.equal(t.fake.requests[1].aborted, true);
+  assert.equal(startCsOf(t.fake.requests[2]), 10000);
+});
+
+test('a seek outside memory once the media is complete plays the file there', async () => {
+  const t = await completeWhileInMemory();
+
+  t.player.seek(40);
+  await flush();
+
+  assert.deepEqual(t.direct, [{ url: MEDIA_URL, positionSec: 40 }]);
+  assert.equal(t.fake.requests.length, t.last + 1);
+});
+
+test('the complete file is the media from its start, whatever the window', async () => {
+  const t = startPlayer({ baseSec: 45, url: `${MEDIA_URL}&startCs=4500` });
+  await flush();
+  assert.equal(startCsOf(t.fake.requests[0]), 4500);
+  await serve(t.fake, 0, { head: PLAIN_HEAD });
+
+  assert.deepEqual(t.direct, [{ url: MEDIA_URL, positionSec: 45 }]);
+});
+
+test('a source closed while a window gets ready leaves no error behind', async () => {
+  const t = startPlayer();
+  const first = await serve(t.fake, 0, { chunks: [mediaChunk(0, 10)] });
+  // The buffer is full: room is being made when the next window gets its
+  // header.
+  t.buffer.capacitySec = 10;
+  t.element.time = 8;
+  t.buffer.holdUpdates = true;
+  first.push(mediaChunk(10, 11));
+  await flush();
+  assert.deepEqual(t.buffer.removals, [[0, 3]]);
+  t.player.seek(60);
+  await serve(t.fake, 1);
+
+  // The element is released before the buffer is ready for that window.
+  t.mediaSource.close();
+  t.buffer.release();
+  await flush();
+
+  assert.deepEqual(unhandled.splice(0), []);
+  assert.deepEqual(t.logs, []);
+});
+
+// The position 150 is far from the start; every window there is refused.
+async function fallbackTo150() {
+  const t = startPlayer({ durationSec: 200 });
+  await serve(t.fake, 0, { chunks: [mediaChunk(0, 10)] });
+  t.player.seek(150);
+  for (let attempt = 1; attempt <= 6; attempt += 1) {
+    await serve(t.fake, attempt, { status: 503 });
+    t.fake.runTimers(1000);
+  }
+  await flush();
+  assert.equal(t.player.fallback, true);
+  return t;
+}
+
+test('the stream from the start that does not reach the position in time plays from the start', async () => {
+  const t = await fallbackTo150();
+  await serve(t.fake, 7, { chunks: [mediaChunk(0, 40)] });
+  assert.equal(t.element.currentTime, 150, 'the picture waits at the position');
+
+  t.fake.runTimers(60000);
+  await flush();
+
+  assert.equal(t.element.currentTime, 0);
+  assert.equal(t.logs[t.logs.length - 1], 'progressive position not reached in time: playing from the start');
+  assert.equal(t.fake.requests[7].aborted, false, 'the stream from its start goes on');
+});
+
+test('the stream from the start that reaches the position in time stays there', async () => {
+  const t = await fallbackTo150();
+  await serve(t.fake, 7, { chunks: [mediaChunk(0, 160)] });
+
+  t.fake.runTimers(60000);
+  await flush();
+
+  assert.equal(t.element.currentTime, 150);
+  assert.ok(!t.logs.some((line) => /not reached in time/.test(line)));
+});
+
+test('a seek during the wait gives the stream from the start its delay again', async () => {
+  const t = await fallbackTo150();
+  await serve(t.fake, 7, { chunks: [mediaChunk(0, 40)] });
+  const before = t.fake.timers.length;
+
+  t.player.seek(120);
+  await flush();
+  const armed = t.fake.timers.filter((timer) => timer.delayMs === 60000 && !timer.cleared);
+
+  assert.equal(armed.length, 1, 'one delay');
+  assert.ok(t.fake.timers.indexOf(armed[0]) >= before, 'from the last seek');
+  assert.equal(t.element.currentTime, 120);
+});
+
+test('releasing the element cancels the wait of the stream from the start', async () => {
+  const t = await fallbackTo150();
+  assert.ok(t.fake.timers.some((timer) => timer.delayMs === 60000 && !timer.cleared));
+
+  t.element.removeAttribute('src');
+  await flush();
+
+  assert.ok(t.fake.timers.filter((timer) => timer.delayMs === 60000).every((timer) => timer.cleared));
+});
+
+// Seen in Chromium: the ranges hold the bytes of an append before the event
+// that says it ended; the playback moved in between.
+async function appendNotEnded() {
+  const t = startPlayer({ durationSec: 90 });
+  const stream = await serve(t.fake, 0, { chunks: [mediaChunk(0, 5)] });
+  t.buffer.holdUpdateEnd = true;
+  stream.push(mediaChunk(5, 6));
+  await flush();
+  assert.deepEqual(ranges(t.buffer), [[0, 6]]);
+  return t;
+}
+
+test('the playback moving while an append ends keeps the window feeding it', async () => {
+  const t = await appendNotEnded();
+
+  t.element.time = 1;
+  t.element.dispatch('timeupdate');
+  await flush();
+  assert.equal(t.fake.requests.length, 1, 'no window where this one goes on');
+  assert.equal(t.fake.requests[0].aborted, false);
+
+  t.buffer.holdUpdateEnd = false;
+  t.buffer.release();
+  await flush();
+  assert.equal(t.fake.requests.length, 1);
+  assert.equal(t.fake.requests[0].aborted, false);
+});
+
+test('a seek while an append ends is served once it ended', async () => {
+  const t = await appendNotEnded();
+
+  t.player.seek(60);
+  await flush();
+  t.buffer.holdUpdateEnd = false;
+  t.buffer.release();
+  await flush();
+
+  assert.equal(t.fake.requests[0].aborted, true);
+  assert.deepEqual(t.fake.requests.slice(1).map(startCsOf), [6000]);
+});
+
+test('what follows the received part is fetched once the playback nears it', async () => {
+  const t = startPlayer({ durationSec: 200 });
+  await serve(t.fake, 0, { chunks: [mediaChunk(0, 40)] });
+  t.player.seek(100);
+  await serve(t.fake, 1, { chunks: [mediaChunk(0, 5)] });
+
+  t.player.seek(5);
+  await flush();
+  assert.equal(t.fake.requests.length, 2, 'thirty-five seconds are in memory: nothing is fetched yet');
+  assert.equal(t.fake.requests[1].aborted, true, 'the window the position left is stopped');
+
+  t.element.time = 24.99;
+  t.element.dispatch('timeupdate');
+  await flush();
+  assert.equal(t.fake.requests.length, 2);
+
+  t.element.time = 25;
+  t.element.dispatch('timeupdate');
+  await flush();
+  assert.deepEqual(t.fake.requests.slice(2).map(startCsOf), [4000]);
 });

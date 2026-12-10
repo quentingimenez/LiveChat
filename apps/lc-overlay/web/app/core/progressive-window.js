@@ -23,6 +23,11 @@ const WINDOW_END_TOLERANCE_SEC = 0.25;
 // Data reaching this close to the end of the media reaches the end.
 export const MEDIA_END_TOLERANCE_SEC = 0.125;
 
+// What follows the received data around the position is fetched once the
+// playback comes this close to its end: a seek back into a long received part
+// does not start a window (an encoder on the server) it may never need.
+export const CONTINUE_AHEAD_SEC = 15;
+
 /**
  * Return `url` with its `startCs` query parameter set to the integer
  * `startCs`. A value at or below zero removes the parameter.
@@ -58,11 +63,16 @@ export function windowUrl(url, startCs) {
  * A position just past the end of a range counts: the window feeding it is
  * about to append it.
  *
+ * `gaps` are parts where none of the tracks has media, found at the start of
+ * a window (see `progressive-player.js`): a position there plays from the
+ * media that follows, so it belongs to the range beginning where the gap ends.
+ *
  * @param {TimeRanges | null} buffered `null` before any data
  * @param {number} sec
+ * @param {{ startSec: number, endSec: number }[]} [gaps]
  * @returns {{ startSec: number, endSec: number } | null}
  */
-export function bufferedRangeAt(buffered, sec) {
+export function bufferedRangeAt(buffered, sec, gaps = []) {
   for (let index = 0; index < (buffered?.length ?? 0); index += 1) {
     const startSec = buffered.start(index);
     const endSec = buffered.end(index);
@@ -70,7 +80,9 @@ export function bufferedRangeAt(buffered, sec) {
       return { startSec, endSec };
     }
   }
-  return null;
+  const gap = gaps.find((entry) => sec >= entry.startSec && sec < entry.endSec);
+  const after = gap ? bufferedRangeAt(buffered, gap.endSec) : null;
+  return after === null ? null : { startSec: gap.startSec, endSec: after.endSec };
 }
 
 /**
@@ -83,22 +95,26 @@ export function bufferedRangeAt(buffered, sec) {
  *   the position itself when it was never received (or was dropped). After
  *   every window was refused (`fallback`), only the stream from its start can
  *   be fetched;
+ * - `wait`: the received data around the position lasts more than
+ *   `CONTINUE_AHEAD_SEC`; what follows it is fetched later, a window still
+ *   being fetched elsewhere is stopped;
  * - `none`: everything from the position to the end of the media is received;
  *   a window still being fetched elsewhere is stopped.
  *
  * @param {{
  *   buffered: TimeRanges | null,
+ *   gaps?: { startSec: number, endSec: number }[],
  *   positionSec: number,
  *   endSec: number,
  *   active: { frontierSec: number } | null,
  *   fallback: boolean,
  * }} input `positionSec` is at least 0; `endSec` is the end of the media
- *   (`Infinity` when unknown);
+ *   (`Infinity` when unknown); `gaps` as for `bufferedRangeAt`;
  *   `active.frontierSec` is where the current window appends next.
- * @returns {{ kind: 'keep' } | { kind: 'none' } | { kind: 'start', startCs: number }}
+ * @returns {{ kind: 'keep' } | { kind: 'wait' } | { kind: 'none' } | { kind: 'start', startCs: number }}
  */
-export function planFetch({ buffered, positionSec, endSec, active, fallback }) {
-  const range = bufferedRangeAt(buffered, positionSec);
+export function planFetch({ buffered, gaps = [], positionSec, endSec, active, fallback }) {
+  const range = bufferedRangeAt(buffered, positionSec, gaps);
   const needSec = range === null ? positionSec : range.endSec >= endSec - MEDIA_END_TOLERANCE_SEC ? null : range.endSec;
   if (active) {
     const frontier = active.frontierSec;
@@ -112,6 +128,9 @@ export function planFetch({ buffered, positionSec, endSec, active, fallback }) {
   }
   if (needSec === null) {
     return { kind: 'none' };
+  }
+  if (needSec - positionSec > CONTINUE_AHEAD_SEC) {
+    return { kind: 'wait' };
   }
   // Rounded down: the window overlaps what was received instead of leaving
   // a gap the player would stop at.

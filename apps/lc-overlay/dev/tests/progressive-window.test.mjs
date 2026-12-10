@@ -9,6 +9,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
+  CONTINUE_AHEAD_SEC,
   bufferedRangeAt,
   nextWindowRetry,
   planFetch,
@@ -136,8 +137,58 @@ test('everything_received_up_to_the_end_needs_nothing', () => {
     { kind: 'none' },
   );
   assert.deepEqual(
-    planFetch({ buffered: ranges([60, 89.85]), positionSec: 62, endSec: 90, active: null, fallback: false }),
+    planFetch({ buffered: ranges([60, 89.85]), positionSec: 75, endSec: 90, active: null, fallback: false }),
     { kind: 'start', startCs: 8985 },
+  );
+});
+
+test('what_follows_a_long_received_part_waits_for_the_playback', () => {
+  const buffered = ranges([0, 40]);
+  // Fifteen seconds before the end of the received part, it is fetched.
+  assert.equal(CONTINUE_AHEAD_SEC, 15);
+  assert.deepEqual(planFetch({ buffered, positionSec: 25, endSec: 90, active: null, fallback: false }), {
+    kind: 'start',
+    startCs: 4000,
+  });
+  assert.deepEqual(planFetch({ buffered, positionSec: 24.99, endSec: 90, active: null, fallback: false }), {
+    kind: 'wait',
+  });
+  // A window already feeding it is kept; one elsewhere is not.
+  assert.deepEqual(
+    planFetch({ buffered, positionSec: 5, endSec: 90, active: { frontierSec: 40 }, fallback: false }),
+    { kind: 'keep' },
+  );
+  assert.deepEqual(
+    planFetch({ buffered, positionSec: 5, endSec: 90, active: { frontierSec: 70 }, fallback: false }),
+    { kind: 'wait' },
+  );
+  // Of an unknown length too.
+  assert.deepEqual(
+    planFetch({ buffered, positionSec: 5, endSec: Number.POSITIVE_INFINITY, active: null, fallback: false }),
+    { kind: 'wait' },
+  );
+});
+
+test('a_position_before_the_media_of_its_window_belongs_to_it', () => {
+  // The window at 10 began its media at 10.0667 (a track that starts late).
+  const buffered = ranges([0, 5], [10.0667, 30]);
+  const gaps = [{ startSec: 10, endSec: 10.0667 }];
+  assert.deepEqual(bufferedRangeAt(buffered, 10, gaps), { startSec: 10, endSec: 30 });
+  assert.deepEqual(bufferedRangeAt(buffered, 10.03, gaps), { startSec: 10, endSec: 30 });
+  assert.equal(bufferedRangeAt(buffered, 10.03), null);
+  assert.equal(bufferedRangeAt(buffered, 9.99, gaps), null);
+  assert.equal(bufferedRangeAt(buffered, 35, gaps), null, 'past the media that follows it');
+  // A gap whose media the browser dropped holds nothing.
+  assert.equal(bufferedRangeAt(ranges([0, 5]), 10.03, gaps), null);
+  // Its window is not fetched again: what follows it is.
+  const short = ranges([0, 5], [10.0667, 20]);
+  assert.deepEqual(planFetch({ buffered: short, gaps, positionSec: 10, endSec: 90, active: null, fallback: false }), {
+    kind: 'start',
+    startCs: 2000,
+  });
+  assert.deepEqual(
+    planFetch({ buffered: short, gaps, positionSec: 10, endSec: 90, active: { frontierSec: 20 }, fallback: false }),
+    { kind: 'keep' },
   );
 });
 
@@ -208,7 +259,7 @@ class FakeContainer {
 globalThis.HTMLElement = FakeContainer;
 
 // The real render path, with fake Media Source Extensions.
-async function renderPayload(mediaPayload, { env, attached = true, state = {} } = {}) {
+async function renderPayload(mediaPayload, { env, attached = true, state = {}, document } = {}) {
   const fake = createFakeEnv();
   const element = new FakeMediaElement(fake);
   const appliedOffsets = [];
@@ -217,6 +268,7 @@ async function renderPayload(mediaPayload, { env, attached = true, state = {} } 
   await renderMedia({
     payload: { jobId: 'job-1', media: mediaPayload },
     state,
+    document,
     progressiveEnv: env === undefined ? fake.env : env,
     buildAuthorizedMediaUrl: (url) => url,
     setActiveObjectUrl: () => {},
@@ -365,7 +417,113 @@ test('a_progressive_player_reports_through_the_media_log', async () => {
   fake.requests[0].respond(403);
   await flush();
 
-  assert.deepEqual(warnings, ['progressive stream failed: HTTP 403']);
+  assert.deepEqual(warnings, ['progressive window 1234 refused (HTTP 403): retry 1']);
+});
+
+// A page that copies the picture on screen: `canvas.toDataURL` gives
+// `copy-of-<width>x<height>` (or throws `refusal`).
+function copyingDocument({ refusal = null } = {}) {
+  const canvases = [];
+  return {
+    canvases,
+    createElement(tagName) {
+      if (tagName !== 'canvas') {
+        return { className: '', setAttribute() {}, classList: { add() {}, remove() {} } };
+      }
+      const canvas = {
+        width: 0,
+        height: 0,
+        drawn: [],
+        // As a canvas: no context of an unknown kind.
+        getContext: (kind) => (kind === '2d' ? { drawImage: (source, ...box) => canvas.drawn.push({ source, box }) } : null),
+        toDataURL(type) {
+          if (refusal) {
+            throw refusal;
+          }
+          return `data:${type};copy-of-${canvas.width}x${canvas.height}`;
+        },
+      };
+      canvases.push(canvas);
+      return canvas;
+    },
+  };
+}
+
+// The progressive media at 40 s showed a 640x360 picture; the window there
+// answers with the complete file.
+async function completeFileOverPicture(document, { videoWidth = 640, videoHeight = 360 } = {}) {
+  const rendered = await renderPayload({ ...progressivePayload, url: MEDIA_URL, progressiveStartCs: 0 }, { document });
+  await flush();
+  rendered.element.videoWidth = videoWidth;
+  rendered.element.videoHeight = videoHeight;
+  rendered.state.progressive.player.seek(40);
+  const stream = rendered.fake.requests[rendered.fake.requests.length - 1].respond(200);
+  stream.push(PLAIN_HEAD);
+  await flush();
+  return rendered;
+}
+
+test('a_complete_file_keeps_the_last_picture_until_it_shows_its_own', async () => {
+  const document = copyingDocument();
+  const { element } = await completeFileOverPicture(document);
+
+  // A new source blanks the element until its first picture: the last one
+  // stays on screen as its poster meanwhile.
+  assert.equal(element.src, MEDIA_URL);
+  assert.equal(element.poster, 'data:image/jpeg;copy-of-640x360');
+  assert.deepEqual(document.canvases[0].drawn, [{ source: element, box: [0, 0, 640, 360] }]);
+  const listeners = (name) => (element.listeners[name] ?? []).length;
+  const before = { seeked: listeners('seeked'), loadeddata: listeners('loadeddata') };
+  element.time = 0;
+  element.dispatch('loadedmetadata');
+  element.dispatch('loadeddata');
+  assert.equal(element.poster, 'data:image/jpeg;copy-of-640x360', 'still loading the position');
+
+  element.dispatch('seeked');
+  assert.equal(element.poster, undefined, 'the file shows its own picture');
+  assert.deepEqual({ seeked: listeners('seeked'), loadeddata: listeners('loadeddata') }, before, 'nothing left behind');
+});
+
+test('a_complete_file_from_the_start_drops_the_copy_with_its_first_picture', async () => {
+  const document = copyingDocument();
+  const { fake, element, state } = await renderPayload(
+    { ...progressivePayload, url: MEDIA_URL, progressiveStartCs: 0 },
+    { document },
+  );
+  await flush();
+  element.videoWidth = 320;
+  element.videoHeight = 180;
+  fake.requests[0].respond(200).push(PLAIN_HEAD);
+  await flush();
+  assert.equal(state.progressive, null);
+  assert.equal(element.poster, 'data:image/jpeg;copy-of-320x180');
+  const listeners = () => (element.listeners.loadeddata ?? []).length;
+  const before = listeners();
+
+  element.dispatch('loadedmetadata');
+  element.dispatch('loadeddata');
+
+  assert.equal(element.poster, undefined);
+  assert.equal(listeners(), before, 'nothing left behind');
+});
+
+test('a_complete_file_without_a_picture_to_copy_plays_at_once', async () => {
+  // A sound (no picture), and a picture the page may not read.
+  // No poster at all: the page would make one of any value (`undefined`
+  // included) an image to load.
+  for (const size of [{ videoWidth: 0 }, { videoHeight: 0 }]) {
+    const sound = copyingDocument();
+    const silent = await completeFileOverPicture(sound, size);
+    assert.equal(silent.element.src, MEDIA_URL);
+    assert.equal(sound.canvases.length, 0, JSON.stringify(size));
+    assert.equal('poster' in silent.element, false);
+  }
+
+  const refusing = copyingDocument({ refusal: new Error('SecurityError') });
+  const tainted = await completeFileOverPicture(refusing);
+  assert.equal(tainted.element.src, MEDIA_URL);
+  assert.equal('poster' in tainted.element, false);
+  assert.deepEqual(tainted.errors, []);
 });
 
 test('a_complete_file_from_the_start_is_not_sought', async () => {

@@ -12,7 +12,7 @@
 
 const textDecoder = new TextDecoder('latin1');
 
-function readUint32(bytes, offset) {
+export function readUint32(bytes, offset) {
   return ((bytes[offset] << 24) | (bytes[offset + 1] << 16) | (bytes[offset + 2] << 8) | bytes[offset + 3]) >>> 0;
 }
 
@@ -23,7 +23,7 @@ function readUint32(bytes, offset) {
  * or `null`. `broken` when a size cannot be a header box (smaller than its
  * header, or a 64-bit or open size, which only media payloads use).
  */
-function childBoxes(bytes, start, end) {
+export function childBoxes(bytes, start, end) {
   const boxes = [];
   let offset = start;
   while (offset < end) {
@@ -44,7 +44,7 @@ function childBoxes(bytes, start, end) {
   return { boxes, partial: null, broken: false };
 }
 
-function findChild(bytes, parent, type, skip = 0) {
+export function findChild(bytes, parent, type, skip = 0) {
   return childBoxes(bytes, parent.body + skip, parent.end).boxes.find((box) => box.type === type) || null;
 }
 

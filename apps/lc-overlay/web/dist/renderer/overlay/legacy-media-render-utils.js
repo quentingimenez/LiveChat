@@ -81,17 +81,51 @@ function resolveJobId(jobId) {
 // Delay before a live reconnects to the server's relay after its stream broke
 // (the relay restarts the platform stream and serves it again).
 export const LIVE_RECONNECT_DELAY_MS = 1500;
+// A copy of the picture on screen, as an image URL, or `null` for a media
+// without one (a sound) or one the page may not read.
+function copyOfPicture(params, element) {
+    const page = params.document ?? globalThis.document;
+    const width = element.videoWidth;
+    const height = element.videoHeight;
+    if (!page || !(width > 0) || !(height > 0)) {
+        return null;
+    }
+    try {
+        const canvas = page.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        canvas.getContext('2d').drawImage(element, 0, 0, width, height);
+        return canvas.toDataURL('image/jpeg');
+    }
+    catch {
+        return null;
+    }
+}
 // The server served the complete file of a progressive media (its ingestion
 // ended): the element plays it as any ready media, from `positionSec`, and a
 // later seek moves inside it.
+//
+// A new source blanks the element until it shows a picture of its own: the
+// last picture stays on screen meanwhile, as the poster of the element.
 function playDirect(params, state, element, srcUrl, positionSec) {
     if (state.activePlayableElement !== element) {
         return;
     }
     state.progressive = null;
+    const poster = copyOfPicture(params, element);
+    if (poster !== null) {
+        element.poster = poster;
+    }
+    // The picture of the file, at the position, is on screen: once sought,
+    // else once loaded (a seek shows the start of the file first).
+    const shown = () => element.removeAttribute('poster');
     element.addEventListener('loadedmetadata', () => {
         if (element.currentTime !== positionSec) {
             element.currentTime = positionSec;
+            element.addEventListener('seeked', shown, { once: true });
+        }
+        else {
+            element.addEventListener('loadeddata', shown, { once: true });
         }
     }, { once: true });
     element.src = srcUrl;
@@ -251,9 +285,13 @@ export function createOverlayLegacyMediaRenderUtils() {
             element.src = mediaUrl;
         }
         let relayout = null;
+        let loading = null;
+        // What the media shows on screen: a sound shows its picture, if any.
+        let shown = mediaPayload.kind !== 'audio';
         // An audio with a picture shows it while it plays. It comes first so
         // the header layout measures it as the media.
         if (mediaPayload.kind === 'audio' && typeof mediaPayload.artworkUrl === 'string' && mediaPayload.artworkUrl !== '') {
+            shown = true;
             const artwork = document.createElement('img');
             artwork.className = 'overlay-media-artwork';
             artwork.alt = '';
@@ -262,6 +300,8 @@ export function createOverlayLegacyMediaRenderUtils() {
             }, { once: true });
             artwork.addEventListener('error', () => {
                 artwork.remove();
+                // Nothing of the sound is left on screen for the spinner.
+                loading?.node.remove();
                 params.scheduleMediaHeaderLayout();
             }, { once: true });
             artwork.src = params.buildAuthorizedMediaUrl(mediaPayload.artworkUrl);
@@ -286,11 +326,11 @@ export function createOverlayLegacyMediaRenderUtils() {
         if (mediaPayload.kind === 'image') {
             return applyDisplayScale(params, element, targetContainer, mediaPayload);
         }
-        // Every played media shows a spinner over its last picture while it
-        // waits for data; it comes after the media, which the header layout
+        // Every played media that shows a picture has a spinner over it while
+        // it waits for data; it comes after the media, which the header layout
         // measures as the first child.
         const loadingDocument = params.document ?? globalThis.document;
-        const loading = loadingDocument
+        loading = loadingDocument && shown
             ? attachLoadingIndicator({
                 element,
                 container: targetContainer,

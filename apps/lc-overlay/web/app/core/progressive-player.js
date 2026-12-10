@@ -10,20 +10,29 @@
  * - a position already received plays at once, without a request;
  * - any other position is fetched as a new window while the element keeps
  *   its last picture (it is only seeking);
+ * - what follows the received data is fetched once the playback nears it;
  * - when the browser needs room, it drops what lies farthest from the playback
  *   position; a position dropped that way is fetched again when played.
  *
- * A window can be refused for a while (HTTP 503, no free encoder): it is
- * retried, then the stream is fetched from its start, which reaches every
- * position. A complete file (the ingestion ended before the request) cannot
- * be appended: the element is handed over to it (`onDirect`), as for a media
- * that was ready from the start.
+ * Each window keeps the tracks that start late where they start
+ * (`mp4-timeline.js`): Chromium would play them early.
+ *
+ * A window can be refused for a while (an encoder busy, an answer that may
+ * not last): it is retried, then the stream is fetched from its start, which
+ * reaches every position, slowly: after a minute without reaching it, the play
+ * goes on from the start. A stream that cannot be played makes the element
+ * fail, as a source it cannot load would.
+ *
+ * A complete file (the ingestion ended meanwhile) cannot be appended: what is
+ * in memory still plays from there, and the element is handed over to the
+ * file (`onDirect`) once the position leaves it.
  *
  * The DOM and network objects are injected (`env`), so the Node unit tests
  * drive the real player with fakes.
  */
 
 import { sourceBufferType } from './mp4-init.js';
+import { alignLateTracks } from './mp4-timeline.js';
 import {
   MEDIA_END_TOLERANCE_SEC,
   bufferedRangeAt,
@@ -41,6 +50,11 @@ const EARLY_END_TOLERANCE_SEC = 1.5;
 const QUOTA_RETRY_MS = 1000;
 // Seconds kept behind the playback position when nothing else can be dropped.
 const KEEP_BEHIND_SEC = 5;
+// How long the stream from the start may take to reach the position before
+// the play goes on from the start.
+export const FALLBACK_TARGET_TIMEOUT_MS = 60000;
+// A playback this close to the end of the data in memory has reached it.
+const MEMORY_END_SEC = 0.25;
 
 function rangesOf(buffered) {
   const ranges = [];
@@ -92,13 +106,21 @@ export function createProgressivePlayer(options) {
   let destroyed = false;
   // Every window was refused: only the stream from its start is fetched.
   let fallback = false;
+  // Started when the stream from the start has to reach the position.
+  let fallbackTimer = null;
+  // The server serves the complete file: nothing more is appended.
+  let complete = false;
   // End of the media, once a window reached it.
   let knownEndSec = null;
   const endSec = () => knownEndSec ?? durationSec;
+  // Parts where no track has media, at the start of a window: the browser
+  // plays them from the media that follows.
+  const gaps = [];
   // Position asked before the element knew its metadata.
   let pendingPositionSec = baseSec;
   // The window being fetched or waiting for its retry:
-  // { startCs, frontierSec, controller, retryTimer, attempt }.
+  // { startCs, frontierSec, controller, retryTimer, attempt, appended,
+  //   appending, align }.
   let current = null;
   let quotaTimer = null;
   let chain = Promise.resolve();
@@ -116,6 +138,10 @@ export function createProgressivePlayer(options) {
 
   function position() {
     return pendingPositionSec ?? element.currentTime;
+  }
+
+  function rangeAtPosition() {
+    return bufferedRangeAt(sourceBuffer?.buffered ?? null, position(), gaps);
   }
 
   function isCurrent(window) {
@@ -139,14 +165,29 @@ export function createProgressivePlayer(options) {
       controller: new env.AbortController(),
       retryTimer: null,
       attempt,
+      // Some of its media was appended.
+      appended: false,
+      // Moves its late tracks (`null`: appended as it comes).
+      align: null,
     };
     current = window;
-    void runWindow(window);
+    runWindow(window).catch((error) => fail(window, error.message));
   }
 
   function replan() {
+    // The browser shows the bytes of an append in its ranges before it says
+    // the append ended: the frontier is behind them until then, and the
+    // window plans again once it moved it.
+    if (current?.appending) {
+      return;
+    }
+    if (complete) {
+      playFromMemory();
+      return;
+    }
     const plan = planFetch({
       buffered: sourceBuffer?.buffered ?? null,
+      gaps,
       positionSec: position(),
       endSec: endSec(),
       active: current,
@@ -154,9 +195,44 @@ export function createProgressivePlayer(options) {
     });
     if (plan.kind === 'start') {
       startWindow(plan.startCs);
-    } else if (plan.kind === 'none') {
+    } else if (plan.kind !== 'keep') {
       stopCurrent();
+    }
+    if (plan.kind === 'none') {
       void maybeEndOfStream();
+    }
+    if (fallback) {
+      watchFallback();
+    }
+  }
+
+  // The stream from its start has a minute to reach the position; then the
+  // play goes on from the start, as it did before the player kept windows.
+  function watchFallback() {
+    if (rangeAtPosition() !== null) {
+      env.clearTimeout(fallbackTimer);
+      fallbackTimer = null;
+      return;
+    }
+    if (fallbackTimer !== null) {
+      return;
+    }
+    fallbackTimer = env.setTimeout(() => {
+      fallbackTimer = null;
+      log('progressive position not reached in time: playing from the start');
+      element.currentTime = 0;
+      replan();
+    }, FALLBACK_TARGET_TIMEOUT_MS);
+  }
+
+  // The media is complete: what is in memory plays from there; the file
+  // takes over once the position leaves it, or reaches its end.
+  function playFromMemory() {
+    const range = rangeAtPosition();
+    if (range !== null && range.endSec >= endSec() - MEDIA_END_TOLERANCE_SEC) {
+      void maybeEndOfStream();
+    } else if (range === null || position() >= range.endSec - MEMORY_END_SEC) {
+      handOver();
     }
   }
 
@@ -170,9 +246,20 @@ export function createProgressivePlayer(options) {
       }
       const at = position();
       const lastSec = endSec() - MEDIA_END_TOLERANCE_SEC;
-      const range = bufferedRangeAt(sourceBuffer.buffered, at);
+      const range = bufferedRangeAt(sourceBuffer.buffered, at, gaps);
       if ((range !== null && range.endSec >= lastSec) || at >= lastSec) {
         mediaSource.endOfStream();
+      }
+    });
+  }
+
+  // The element fails as with a source it cannot load: it reports the error
+  // (diagnostics) and its spinner goes. A source not open yet fails once open.
+  async function failStream(error) {
+    await opened;
+    await exclusive(() => {
+      if (!destroyed && mediaSource.readyState === 'open') {
+        mediaSource.endOfStream(error);
       }
     });
   }
@@ -201,14 +288,16 @@ export function createProgressivePlayer(options) {
       return;
     }
     log(`progressive stream unavailable (${reason})`);
+    void failStream('network');
   }
 
-  function fail(window, message) {
+  function fail(window, message, error = 'network') {
     if (!isCurrent(window)) {
       return;
     }
     stopCurrent();
     log(`progressive stream failed: ${message}`);
+    void failStream(error);
   }
 
   // The window begins past the end of the media (HTTP 416).
@@ -218,11 +307,16 @@ export function createProgressivePlayer(options) {
     }
     current = null;
     knownEndSec = window.startCs / 100;
+    if (!sourceBuffer) {
+      // Nothing was received before that end: there is nothing to play.
+      log('progressive stream starts past its end');
+      void failStream('network');
+      return;
+    }
     void maybeEndOfStream();
   }
 
-  // The media itself is served (its ingestion ended): it cannot be appended,
-  // so the element plays it directly, from the current position.
+  // The element plays the file itself, from the current position.
   function handOver() {
     const at = position();
     destroy();
@@ -230,7 +324,8 @@ export function createProgressivePlayer(options) {
   }
 
   // Readies the buffer for the first bytes of `window`: `null` while the
-  // response must be read further to know its type, else whether to append.
+  // response must be read further to know its type, `false` when nothing is
+  // to be appended, else the bytes to append first.
   async function prepare(window, contentType, head) {
     await opened;
     const type = sourceBufferType(contentType, head);
@@ -242,15 +337,17 @@ export function createProgressivePlayer(options) {
     }
     if (typeof type !== 'string') {
       if (type.plain) {
-        handOver();
+        current = null;
+        complete = true;
+        replan();
       } else {
-        fail(window, 'unsupported codecs');
+        fail(window, 'unsupported codecs', 'decode');
       }
       return false;
     }
     if (!sourceBuffer) {
       if (!env.MediaSource.isTypeSupported(type)) {
-        fail(window, `unsupported type ${type}`);
+        fail(window, `unsupported type ${type}`, 'decode');
         return false;
       }
       sourceBuffer = mediaSource.addSourceBuffer(type);
@@ -269,7 +366,13 @@ export function createProgressivePlayer(options) {
       sourceBuffer.abort();
       sourceBuffer.timestampOffset = offsetSec;
     });
-    return isCurrent(window);
+    if (!isCurrent(window)) {
+      return false;
+    }
+    // `null` for a MP3, which has no MP4 header.
+    const aligned = alignLateTracks(head);
+    window.align = aligned?.push ?? null;
+    return aligned?.head ?? head;
   }
 
   // Resolves once `operation` (an append or a removal) finished; rejects when
@@ -330,10 +433,13 @@ export function createProgressivePlayer(options) {
   // them for lack of it. False when the window stopped meanwhile.
   async function appendChunk(window, bytes) {
     for (;;) {
+      // Until its frontier moved (`runWindow`).
+      window.appending = true;
       try {
         await exclusive(() => update(() => sourceBuffer.appendBuffer(bytes)));
         break;
       } catch (error) {
+        window.appending = false;
         if (error.name !== 'QuotaExceededError') {
           throw error;
         }
@@ -349,16 +455,30 @@ export function createProgressivePlayer(options) {
     return isCurrent(window);
   }
 
-  // Where `window` appends next, after an append: the end of the range it
-  // fills. A window that reached data received earlier would only fetch it
-  // again: it then stands where that data begins, and the next plan replaces
-  // it with a window after that data.
+  // Where `window` appends next, after an append: the end of the last range
+  // its media made or extended (`before`: the ranges before the append). A
+  // window that reached data received earlier would only fetch it again: it
+  // then stands where that data begins, and the next plan replaces it with a
+  // window after that data. A part missing inside the window leaves the
+  // range before it as it was: the next plan fetches it again.
+  //
+  // The first media of a window may begin after its start, where no track
+  // has media yet (a track that starts late, in a browser that does not move
+  // the start of its range back): that part is a gap, played from the media
+  // that follows.
   function advanceFrontier(window, before) {
-    const nextStart = before.map((range) => range.startSec).find((startSec) => startSec > window.frontierSec);
-    const range = bufferedRangeAt(sourceBuffer.buffered, window.frontierSec);
-    if (range !== null) {
-      window.frontierSec = range.endSec > nextStart ? nextStart : range.endSec;
+    const made = rangesOf(sourceBuffer.buffered).filter(
+      (range) => !before.some((old) => old.startSec <= range.startSec && range.endSec <= old.endSec),
+    );
+    if (made.length === 0) {
+      return;
     }
+    if (!window.appended && made[0].startSec > window.frontierSec) {
+      gaps.push({ startSec: window.frontierSec, endSec: made[0].startSec });
+    }
+    const { endSec } = made[made.length - 1];
+    const nextStart = before.map((old) => old.startSec).find((startSec) => startSec > window.frontierSec);
+    window.frontierSec = endSec > nextStart ? nextStart : endSec;
   }
 
   async function runWindow(window) {
@@ -373,18 +493,16 @@ export function createProgressivePlayer(options) {
       void response.body.cancel().catch(() => {});
       if (response.status === 416) {
         reachedEnd(window);
-      } else if (response.status === 503) {
-        refused(window, 'HTTP 503');
       } else {
-        // Only a refused window comes back; any other answer will not change.
-        fail(window, `HTTP ${response.status}`);
+        // Before the player, the element retried every window that failed:
+        // an encoder busy (503), an address or a media that may come back.
+        refused(window, `HTTP ${response.status}`);
       }
       return;
     }
     const contentType = response.headers.get('content-type');
     const reader = response.body.getReader();
     let head = null;
-    let appended = false;
     for (;;) {
       // `null`: the stream was cut.
       const result = await reader.read().catch(() => null);
@@ -393,13 +511,18 @@ export function createProgressivePlayer(options) {
         void reader.cancel().catch(() => {});
         return;
       }
-      if (result === null && !appended) {
-        refused(window, 'read');
+      if (result === null) {
+        if (!window.appended) {
+          refused(window, 'read');
+          return;
+        }
+        // A cut is not the end of the media: what the stream brought is kept
+        // and the next window starts where it stopped.
+        current = null;
+        replan();
         return;
       }
-      // A stream cut after some media ends early: what it brought is kept and
-      // the next window starts where it stopped.
-      if (result === null || result.done) {
+      if (result.done) {
         break;
       }
       let chunk = result.value;
@@ -409,12 +532,18 @@ export function createProgressivePlayer(options) {
         if (ready === null) {
           continue;
         }
-        if (!ready) {
+        if (ready === false) {
           void reader.cancel().catch(() => {});
           return;
         }
-        chunk = head;
+        chunk = ready;
         head = false;
+      } else if (window.align) {
+        chunk = window.align(chunk);
+      }
+      // A fragment held until its end arrives.
+      if (chunk.length === 0) {
+        continue;
       }
       const before = rangesOf(sourceBuffer.buffered);
       const frontierBefore = window.frontierSec;
@@ -427,18 +556,19 @@ export function createProgressivePlayer(options) {
         return;
       }
       advanceFrontier(window, before);
+      window.appending = false;
       // Only media counts: a header alone does not move the frontier.
       if (window.frontierSec > frontierBefore) {
-        appended = true;
+        window.appended = true;
         window.attempt = 0;
       }
       replan();
     }
-    finished(window, appended);
+    finished(window);
   }
 
-  function finished(window, appended) {
-    if (!appended) {
+  function finished(window) {
+    if (!window.appended) {
       refused(window, 'empty');
       return;
     }
@@ -466,8 +596,10 @@ export function createProgressivePlayer(options) {
     destroyed = true;
     stopCurrent();
     env.clearTimeout(quotaTimer);
+    env.clearTimeout(fallbackTimer);
     element.removeEventListener('loadedmetadata', onLoadedMetadata);
     element.removeEventListener('waiting', replan);
+    element.removeEventListener('timeupdate', replan);
     env.URL.revokeObjectURL(objectUrl);
   }
 
@@ -479,6 +611,9 @@ export function createProgressivePlayer(options) {
       pendingPositionSec = positionSec;
     }
     element.currentTime = positionSec;
+    // A new position gives the stream from the start its whole delay.
+    env.clearTimeout(fallbackTimer);
+    fallbackTimer = null;
     replan();
   }
 
@@ -486,7 +621,9 @@ export function createProgressivePlayer(options) {
   // Released element (stop, next media): the stream stops with it.
   mediaSource.addEventListener('sourceclose', destroy);
   element.addEventListener('loadedmetadata', onLoadedMetadata, { once: true });
+  // A stall, and the playback nearing the end of what was received.
   element.addEventListener('waiting', replan);
+  element.addEventListener('timeupdate', replan);
   element.src = objectUrl;
   startWindow(Math.round(baseSec * 100));
 

@@ -1,3 +1,4 @@
+import { attachLoadingIndicator } from '../../../app/core/media-loading.js';
 function applyExternalLinkAttributes(root) {
     const links = root.querySelectorAll('a[href]');
     links.forEach((link) => {
@@ -48,7 +49,19 @@ export function createOverlayLegacyTweetCardRendererUtils(options) {
         if (typeof inlineVideo.isVertical === 'boolean') {
             videoNode.dataset.vertical = inlineVideo.isVertical ? '1' : '0';
         }
-        inlineItemNode.appendChild(videoNode);
+        // The frame holds the video and its spinner (over the video, not its
+        // label) while it waits for data.
+        const frameNode = document.createElement('div');
+        frameNode.className = 'overlay-tweet-inline-frame';
+        frameNode.appendChild(videoNode);
+        attachLoadingIndicator({
+            element: videoNode,
+            container: frameNode,
+            document,
+            setTimeout: (callback, delayMs) => setTimeout(callback, delayMs),
+            clearTimeout: (id) => clearTimeout(id)
+        });
+        inlineItemNode.appendChild(frameNode);
         return {
             inlineItemNode,
             videoNode

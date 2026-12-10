@@ -191,6 +191,25 @@ store.refreshRealtime();
 // The microphone banner follows the state the settings section changes.
 onMicView(() => repaint());
 
+function soundboardShows() {
+  return state.page === 'guild' && Boolean(state.activeGuildId) && state.tab === 'soundboard';
+}
+
+// Windows may change the microphones at any time (one unplugged, the
+// component taken off by a driver update): the banner's state is read again
+// each time the tab shows (the router calls this) and when the window comes
+// back to the front while it shows, one read at a time. A change while the
+// tab shows and the window keeps the focus waits for one of those.
+export function soundboardShown() {
+  loadMicView();
+}
+
+window.addEventListener('focus', () => {
+  if (soundboardShows()) {
+    loadMicView();
+  }
+});
+
 // « Régler » of the microphone banner opens the settings on the microphone
 // section: the router gives the way there, so this module never imports the
 // settings page.

@@ -13,7 +13,7 @@ import { renderQueue } from './queue.js';
 import { MIC_SECTION_TITLE } from '../core/mic-setup.js';
 import { mountSettingsNav, openSettingsAt, renderSettings, revealSection } from './settings.js';
 import { followMeterPage } from './sound-engine-settings.js';
-import { closeSoundboardDetail, renderSoundboard, setMicSettingsOpener, subscribeSoundboard } from './soundboard.js';
+import { closeSoundboardDetail, renderSoundboard, setMicSettingsOpener, soundboardShown, subscribeSoundboard } from './soundboard.js';
 
 // Identity of the view currently in #view. Repainting the same view keeps its
 // position; a real change (page, guild, tab, admin section) starts at the top.
@@ -66,6 +66,9 @@ export function renderView() {
       ),
     );
   } else if (state.tab === 'soundboard') {
+    if (nextView !== previousView) {
+      soundboardShown();
+    }
     view.replaceChildren(renderSoundboard());
   } else if (state.tab === 'queue') {
     view.replaceChildren(renderQueue());

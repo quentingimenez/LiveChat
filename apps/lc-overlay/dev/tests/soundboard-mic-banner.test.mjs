@@ -9,8 +9,10 @@
 // on the microphone section; the sounds stay playable meanwhile, the banner
 // goes as soon as the state the settings section sets is fine, a
 // read-only session sees it too, and an answer that cannot be read is
-// asked for once, not at every repaint. The tab used to say nothing at
-// all.
+// asked for once, not at every repaint. The state is read again when the
+// window comes back to the front while the tab shows (Windows may have
+// changed the microphones meanwhile), one read at a time, and not while
+// another tab shows. The tab used to say nothing at all.
 //
 // soundboard.js runs for real over helpers/fake-editor-dom.mjs; only the
 // shell answers are stand-ins (helpers/soundboard-harness.mjs).
@@ -45,6 +47,7 @@ const harness = await createSoundboardHarness();
 after(() => harness.done());
 const { shell, view, viewRoot, open, settle, pad } = harness;
 const { setMicView } = await import('../../web/app/core/mic-state.js');
+const { state } = await import('../../web/app/core/state.js');
 
 const banner = () => viewRoot.querySelector('.sb-mic');
 
@@ -131,4 +134,34 @@ test('a read-only session sees the banner too', async () => {
   await open({ sessionMode: 'invite_read_only' });
   assert.ok(viewRoot.querySelector('.sb-readonly'), 'not a read-only session');
   assert.ok(banner());
+});
+
+test('the window back in front reads the state again while the tab shows, one read at a time', async () => {
+  const reads = () => shell.commands.filter((entry) => entry.name === 'mic_setup_status').length;
+  setMicView(equipped());
+  shell.answers.set('mic_setup_status', equipped());
+  await open();
+  assert.equal(banner(), null);
+  // Windows takes the component off the microphone while another window is
+  // in front.
+  shell.answers.set('mic_setup_status', micState({ installed: true, needsRepair: true }));
+  const before = reads();
+  window.dispatch('focus');
+  window.dispatch('focus');
+  await harness.settleMany(5);
+  assert.equal(reads(), before + 1, 'one read for both');
+  assert.ok(banner(), 'the banner does not say it');
+
+  state.tab = 'board';
+  window.dispatch('focus');
+  await harness.settleMany(5);
+  assert.equal(reads(), before + 1, 'read while another tab shows');
+  state.tab = 'soundboard';
+
+  // The settings page keeps the guild's tab for the way back.
+  state.page = 'settings';
+  window.dispatch('focus');
+  await harness.settleMany(5);
+  assert.equal(reads(), before + 1, 'read while the settings page shows');
+  state.page = 'guild';
 });

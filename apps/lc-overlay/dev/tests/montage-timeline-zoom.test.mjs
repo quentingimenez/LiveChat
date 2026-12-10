@@ -258,3 +258,20 @@ test('vu en entier, un projet ne défile pas ; zoomé, il défile au-delà de sa
     assert.ok(parseFloat(inner.style.width) > edge, `${durationSec} s zoomé : de la place après la fin du projet`);
   }
 });
+
+test('un projet qui finit dans la marge de fin de la partie visible défile quand même', () => {
+  // Its end inside the last 24 px (the room the whole-project zoom leaves):
+  // without scrolling there would be no room to drop a clip after it.
+  const { timeline, clip, scroll, inner, zoom } = open(12);
+  let value = 0;
+  for (; value <= 100; value += 1) {
+    setZoom(zoom, value);
+    const edge = rightEdge(timeline, clip);
+    if (edge > scroll.clientWidth - 24 && edge <= scroll.clientWidth) {
+      break;
+    }
+  }
+  assert.ok(value <= 100, 'un zoom place la fin du projet dans la marge');
+  const edge = rightEdge(timeline, clip);
+  assert.ok(parseFloat(inner.style.width) >= edge + 240, `fin à ${edge} px sur ${scroll.clientWidth} : la place après la fin`);
+});

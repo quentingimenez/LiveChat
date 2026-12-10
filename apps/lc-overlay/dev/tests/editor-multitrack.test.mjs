@@ -44,7 +44,7 @@
 import assert from 'node:assert/strict';
 import { after, test } from 'node:test';
 
-import { addClip, addSource, createMontage, placeFileLanes } from '../../web/app/views/editor/montage-model.js';
+import { MAX_SOURCES, addClip, addSource, createMontage, placeFileLanes } from '../../web/app/views/editor/montage-model.js';
 import { state } from '../../web/app/core/state.js';
 import { installFakeEditorDom } from './helpers/fake-editor-dom.mjs';
 
@@ -1051,6 +1051,7 @@ test('le choix d’un média du board : un média en import attend, un import é
   const listed = [
     audio('item-6', 'Live en cours', { processing: true }),
     audio('item-7', 'Lien mort', { failed: true }),
+    audio('item-8', 'Capture', { media: { kind: 'image', mime: 'image/png' } }),
     audio('item-5', 'Jingle', {}),
   ];
   window.__TAURI_INTERNALS__.invoke = async (command, args) => {
@@ -1066,6 +1067,9 @@ test('le choix d’un média du board : un média en import attend, un import é
   for (const item of listed) {
     dom.setMediaMetadata(item.mediaUrl, item.processing ? { error: true } : { durationSec: 6, videoWidth: 0 });
   }
+  // The file is a little longer than the board says: the clip takes the
+  // length read on the file.
+  dom.setMediaMetadata(listed[3].mediaUrl, { durationSec: 7.5, videoWidth: 0 });
   await openMontageFromFiles(files, { labels: ['Micro'] });
   await flush();
   const editor = openedEditor();
@@ -1081,7 +1085,7 @@ test('le choix d’un média du board : un média en import attend, un import é
       ['Live en cours', 'Import en cours'],
       ['Jingle', '0:06.0'],
     ],
-    'le média en import est listé avec son état, l’import échoué n’est pas proposé',
+    'le média en import est listé avec son état, l’import échoué et l’image ne sont pas proposés',
   );
   const [importing, ready] = picks;
   assert.equal(importing.disabled, true, 'un média en import ne se choisit pas encore');
@@ -1093,7 +1097,99 @@ test('le choix d’un média du board : un média en import attend, un import é
   assert.deepEqual(dom.toasts().filter((toast) => toast.error), [], 'aucune erreur de lecture');
   ready.click();
   await flush();
-  assert.equal(editor.querySelectorAll('.montage-clip').length, 1, 'le média prêt est posé');
+  const clips = editor.querySelectorAll('.montage-clip');
+  assert.equal(clips.length, 1, 'le média prêt est posé');
+  assert.match(clips[0].querySelector('.montage-clip-meta').textContent, /· 7,5 s$/, 'le clip a la durée du fichier');
+});
+
+// Opens the board picker of a montage whose board lists `items`.
+async function openBoardPickerWith(items) {
+  resetWorld();
+  state.info = { permissions: { addMedia: true } };
+  const files = localFiles(['micro.flac']);
+  window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+    const payload = (args && args.payload) || {};
+    if (command.startsWith('media_upload')) {
+      return new Promise(() => {});
+    }
+    if (command === 'guild_api' && payload.method === 'GET' && payload.path.startsWith('/overlay/media-board/items?')) {
+      return { ok: true, status: 200, body: { items } };
+    }
+    return { ok: true, status: 200, body: {} };
+  };
+  for (const item of items) {
+    dom.setMediaMetadata(item.mediaUrl, { durationSec: 6, videoWidth: 0 });
+  }
+  await openMontageFromFiles(files, { labels: ['Micro'] });
+  await flush();
+  const editor = openedEditor();
+  const root = dom.document.getElementById('dialog-root');
+  const open = async () => {
+    const inner = editor.querySelector('.montage-inner');
+    inner.dispatchEvent({ type: 'contextmenu', target: inner, clientX: 10, clientY: 10, preventDefault() {} });
+    root.querySelector('.montage-menu').querySelectorAll('button').find((node) => node.textContent === 'Ajouter un média du board…').click();
+    await flush();
+    return root.querySelector('.montage-board-picker');
+  };
+  return { editor, open };
+}
+
+function boardAudio(id, title, extra) {
+  return {
+    id,
+    title,
+    processing: false,
+    mediaUrl: `https://overlay.test/board/${id}?sig=listed`,
+    media: { kind: 'audio', mime: 'audio/mpeg', durationSec: 6 },
+    ...extra,
+  };
+}
+
+test('un board sans média utilisable ne propose rien et le dit', async () => {
+  const { open } = await openBoardPickerWith([
+    boardAudio('item-7', 'Lien mort', { failed: true }),
+    boardAudio('item-8', 'Capture', { media: { kind: 'image', mime: 'image/png' } }),
+  ]);
+  assert.equal(await open(), null, 'aucune liste ne s’ouvre');
+  assert.deepEqual(
+    dom.toasts().filter((toast) => toast.error).map((toast) => toast.message),
+    ['Aucun média vidéo ou audio utilisable sur le board.'],
+  );
+});
+
+test('un média du board lu après la fermeture de l’éditeur n’y est pas posé', async () => {
+  const jingle = boardAudio('item-5', 'Jingle', {});
+  const { editor, open } = await openBoardPickerWith([jingle]);
+  let release;
+  dom.setMediaMetadata(jingle.mediaUrl, { durationSec: 6, videoWidth: 0, hold: new Promise((resolve) => (release = resolve)) });
+  (await open()).querySelector('.pick').click();
+  await flush();
+  // The timeline leaves the editor when it closes: kept here to look into it.
+  const timeline = editor.querySelector('.montage-tl');
+  editor.querySelectorAll('button').find((node) => node.getAttribute('aria-label') === 'Fermer l’éditeur').click();
+  editor.querySelectorAll('button').find((node) => node.textContent === 'Abandonner').click();
+  await flush();
+  assert.equal(openedEditor(), null, 'l’éditeur est fermé pendant la lecture du fichier');
+  release();
+  await flush();
+  assert.equal(timeline.querySelectorAll('.montage-clip').length, 0, 'rien n’est posé dans un éditeur fermé');
+  assert.deepEqual(dom.toasts(), []);
+});
+
+test('un média du board choisi au-delà de la limite de médias n’est pas posé', async () => {
+  const { editor, open } = await openBoardPickerWith([boardAudio('item-5', 'Jingle', {})]);
+  let picks = 0;
+  while (dom.toasts().length === 0 && picks <= MAX_SOURCES) {
+    (await open()).querySelector('.pick').click();
+    await flush();
+    picks += 1;
+  }
+  assert.deepEqual(
+    dom.toasts().map((toast) => [toast.message, toast.error]),
+    [[`Un montage est limité à ${MAX_SOURCES} médias.`, true]],
+  );
+  assert.equal(picks, MAX_SOURCES + 1, 'chaque choix avant la limite est posé');
+  assert.equal(editor.querySelectorAll('.montage-clip').length, MAX_SOURCES);
 });
 
 // --- from the files to the board -------------------------------------------------

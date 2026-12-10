@@ -248,6 +248,8 @@ test('zoomée au plus serré, la règle d’un média long ne répète aucun lib
     const texts = labelTexts(ruler);
     assert.equal(new Set(texts).size, texts.length, `libellés distincts : ${texts.join(', ')}`);
     assertMatchesContent(ruler, scrollLeft, scroll.clientWidth, scale());
+    // Still the finest whole step: a label every second, not every two.
+    assert.equal(readRuler(ruler).step, 1, `un libellé par seconde : ${texts.join(', ')}`);
   }
 });
 

@@ -446,7 +446,16 @@ test('une carte en préparation garde sa lecture et perd l’indicateur au recha
   const mark = thumb.querySelector('.card-processing');
   assert.ok(mark, 'la vignette signale la préparation');
   assert.equal(mark.getAttribute('aria-hidden'), 'true');
+  assert.doesNotMatch(mark.className, /\bis-failed\b/, 'une préparation n’est pas un échec');
+  // Inline elements of the strip (a browser refuses an element without a tag).
+  assert.equal(mark.querySelector('.card-processing-spinner').tagName, 'SPAN');
+  assert.equal(mark.querySelector('.card-processing-label').tagName, 'SPAN');
   assert.equal(mark.querySelector('.card-processing-label').textContent, 'En cours…');
+
+  // Rendered again in the same state, the mark stays: its spinner does not
+  // start its turn over on every board render.
+  renderView();
+  assert.equal(thumb.querySelector('.card-processing'), mark, 'le bandeau garde son nœud');
   assert.equal(
     thumb.getAttribute('aria-label'),
     'Détails de Extrait progressif (média en cours de préparation)',

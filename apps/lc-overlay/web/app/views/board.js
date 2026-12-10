@@ -254,12 +254,12 @@ function syncProcessing(card, item) {
   // events, so a tip on it would never open. The board's tooltip reads
   // `data-tip` and screen readers `aria-description`; a `title` would be
   // turned into them once (core/tooltip.js), the description then staying
-  // when the state changes. Both are written here, and leave with the state.
-  const tip = thumb.getAttribute('data-tip');
+  // when the state changes. Both are written here, and leave with the state
+  // (the thumbnail has no other tip).
   if (shown) {
     thumb.setAttribute('data-tip', shown.hint);
     thumb.setAttribute('aria-description', shown.hint);
-  } else if (tip === PROCESSING_HINT || tip === FAILED_HINT) {
+  } else {
     thumb.removeAttribute('data-tip');
     thumb.removeAttribute('aria-description');
   }

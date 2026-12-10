@@ -8,7 +8,7 @@
 // temporaire, avec un Dockerfile de fixture et un faux curl. Le câblage (épingles
 // du vrai Dockerfile, workflows qui passent par le script) est vérifié par
 // scripts/release/tests/ProductionYtdlp.Tests.ps1.
-import test from 'node:test';
+import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -19,6 +19,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  rmSync,
   statSync,
   writeFileSync,
 } from 'node:fs';
@@ -36,12 +37,19 @@ const sha256 = (text) => createHash('sha256').update(text).digest('hex');
 const pinning = (version, hash) =>
   `FROM debian:bookworm-slim\nARG YTDLP_VERSION=${version}\nARG YTDLP_SHA256=${hash}\n`;
 
+// The temporary trees, removed once every test has run.
+const roots = [];
+after(() => {
+  for (const root of roots) rmSync(root, { recursive: true, force: true });
+});
+
 // A copy of the script in a temporary tree of its own. Its Dockerfile is
 // `dockerfile(hash)`, `hash` being the one of the genuine binary; its curl
 // "downloads" that binary, or another one when `tampered`. Both binaries leave
 // a mark in `ran` when they run.
 function install({ dockerfile, tampered = false }) {
   const root = mkdtempSync(join(tmpdir(), 'ytdlp-'));
+  roots.push(root);
   mkdirSync(join(root, 'scripts/ci'), { recursive: true });
   mkdirSync(join(root, 'deploy'));
   mkdirSync(join(root, 'bin'));

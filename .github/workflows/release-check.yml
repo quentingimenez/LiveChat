@@ -41,16 +41,10 @@ jobs:
       # `sparse-checkout: scripts/ci` (mode cone : fichiers de la racine, ceux
       # de scripts/ et scripts/ci). Ce step les lance depuis le même checkout
       # du head : un test qui lit un autre fichier échoue dans sa propre PR, et
-      # non dans toutes les PR après son merge (ProductionYtdlp.Tests.ps1).
+      # non dans toutes les PR après son merge. Le script et ce step sont
+      # gardés par scripts/release/tests/CiGateView.Tests.ps1.
       - name: Test the CI gate as ci-gate checks it out
-        run: |
-          set -euo pipefail
-          view="$RUNNER_TEMP/ci-gate-view"
-          git worktree add --quiet --no-checkout --detach "$view" HEAD
-          git -C "$view" sparse-checkout set --cone scripts/ci
-          git -C "$view" checkout --quiet --detach HEAD
-          (cd "$view" && node --test scripts/ci/tests/*.test.mjs)
-          git worktree remove --force "$view"
+        run: bash scripts/release/test-ci-gate-view.sh
 
       - name: Test the Bombadil runners
         working-directory: tools/bombadil

@@ -1,17 +1,14 @@
-# Guards for the yt-dlp of CI and for what ci-gate can test.
+# Guards for the yt-dlp of CI.
 #
 # Protected here:
 # - media-ffmpeg and the nightly `ignored` job install yt-dlp with
 #   scripts/ci/install-production-ytdlp.sh, at the version and SHA-256 pinned in
 #   deploy/server.Dockerfile, never the yt-dlp of the distribution: the merge of
 #   yt-dlp is tested with the one production runs;
-# - the Dockerfile pins both values once, in the form the script reads;
-# - ci-gate runs scripts/ci/tests from a checkout of the base branch reduced to
-#   the root and scripts/ci: release-check runs the same tests from such a
-#   checkout of the head, so that a test reading another file fails in its own
-#   pull request, not in every pull request after its merge.
+# - the Dockerfile pins both values once, in the form the script reads.
 # The script itself is tested by scripts/ci/tests/install-production-ytdlp.test.mjs,
-# which reads nothing outside scripts/ci; these checks read the real files.
+# which reads nothing outside scripts/ci (CiGateView.Tests.ps1); these checks
+# read the real files.
 
 function Get-WorkflowText {
     param([string]$Name)
@@ -54,14 +51,4 @@ Test-Case 'media-ffmpeg and the nightly install the yt-dlp of production, never 
             Assert-True ($line -notmatch '\byt-dlp\b') "${name} installs the yt-dlp of the distribution: $($line.Trim())"
         }
     }
-}
-
-Test-Case 'release-check runs the CI script tests from the checkout ci-gate makes' {
-    $gate = Get-StepBlock (Get-WorkflowText 'ci-gate.yml') 'Checkout gate scripts (base)'
-    Assert-True ($gate -match '(?m)^\s+sparse-checkout: scripts/ci\r?$') 'ci-gate no longer checks out scripts/ci alone: update the reduced checkout of release-check with it'
-    Assert-True ($gate -notmatch 'sparse-checkout-cone-mode') 'ci-gate left the cone mode: update the reduced checkout of release-check with it'
-    $step = Get-StepBlock (Get-WorkflowText 'release-check.yml') 'Test the CI gate as ci-gate checks it out'
-    Assert-True ($step.Length -gt 0) 'release-check must test scripts/ci from a checkout reduced as ci-gate reduces it'
-    Assert-True ($step.Contains('git -C "$view" sparse-checkout set --cone scripts/ci')) 'the reduced checkout must keep scripts/ci alone, in cone mode'
-    Assert-True ($step.Contains('node --test scripts/ci/tests/*.test.mjs')) 'the reduced checkout must run the tests ci-gate runs'
 }

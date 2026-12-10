@@ -569,6 +569,13 @@ paramétrable en interne (`run_command_with_limit`, privé) pour les tests.
     82,5 %. L'édition de 48 min ci-dessus sortait à 1,79 Gio (vidéo à
     5,18 Mb/s, le plafond d'alors), rendue en 12 min ; image du milieu face à
     la même image de la source : SSIM 0,97, PSNR 46 dB.
+  - NVENC tient ce plafond moins serré que libx264 : un rendu NVENC d'édition
+    ou de montage au-delà de la limite (coupé par `-fs`,
+    `transcode::render_past_size_limit`) est réencodé en libx264, comme après
+    un échec de NVENC, au lieu d'être refusé. Un rendu libx264 au-delà de la
+    limite n'est pas retenté : `FILE_TOO_LARGE`. Le conteneur de
+    `deploy/docker-compose.yml` ne réserve aucun GPU : ce cas ne touche pas la
+    production aujourd'hui. Test : `tests/nvenc_size_fallback.rs` (ffmpeg de
     test, Unix).
   - Garde-fou (`transcode::size_guard_args`) : `-fs <limite + 1>` sur toute
     sortie (vidéo, MP3, GIF). ffmpeg s'arrête au premier octet au-delà de la

@@ -32,8 +32,8 @@ use crate::config::{MediaConfig, VideoEncoder};
 use crate::error::{MediaError, MediaErrorCode, MediaResult};
 use crate::process;
 use crate::transcode::{
-    has_nvenc, resolve_video_encoder, size_guard_args, transcode_budget, video_bitrate_cap,
-    video_cap_args, video_size_cap_args, AUDIO_BITRATE,
+    has_nvenc, render_past_size_limit, resolve_video_encoder, size_guard_args, transcode_budget,
+    video_bitrate_cap, video_cap_args, video_size_cap_args, AUDIO_BITRATE, NVENC_ENCODER,
 };
 
 /// Slowest accepted playback speed.
@@ -1406,7 +1406,8 @@ fn reverse_concat_list(names: &[String]) -> String {
 
 /// Runs the edit and writes `output` (its extension must be
 /// [`EditPlan::output_extension`]). A failed NVENC encode is tried again with
-/// libx264, like the normalizer.
+/// libx264, like the normalizer, and so is an NVENC render past the size
+/// limit ([`render_past_size_limit`]).
 ///
 /// A long reversed video is cut into pieces written next to `output`; they
 /// are removed afterwards.
@@ -1524,13 +1525,18 @@ async fn encode_edit(
         MediaErrorCode::TranscodeFailed,
     )
     .await;
-    let Err(error) = first else {
-        return Ok(());
-    };
-    if encoder != "h264_nvenc" {
-        return Err(error);
+    if encoder != NVENC_ENCODER {
+        return first.map(|_| ());
     }
-    tracing::warn!(%error, "échec NVENC pendant une édition, nouvelle tentative en libx264");
+    match first {
+        Ok(_) if !render_past_size_limit(output, config.download.max_size_bytes) => return Ok(()),
+        Ok(_) => tracing::warn!(
+            "rendu NVENC trop lourd pendant une édition, nouvelle tentative en libx264"
+        ),
+        Err(error) => {
+            tracing::warn!(%error, "échec NVENC pendant une édition, nouvelle tentative en libx264");
+        }
+    }
     let (encoder, preset) = resolve_video_encoder(&config.video, false);
     let args = edit_args(
         input_options,

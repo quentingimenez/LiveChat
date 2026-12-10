@@ -40,8 +40,9 @@ use crate::edit::EditRecipe;
 use crate::error::{MediaError, MediaErrorCode, MediaResult};
 use crate::process;
 use crate::transcode::{
-    audio_level_filter, has_nvenc, level_from_measurement, resolve_video_encoder, size_guard_args,
-    transcode_budget, video_size_cap_args, AudioLevel, AUDIO_BITRATE, LOUDNESS_FILTER,
+    audio_level_filter, has_nvenc, level_from_measurement, render_past_size_limit,
+    resolve_video_encoder, size_guard_args, transcode_budget, video_size_cap_args, AudioLevel,
+    AUDIO_BITRATE, LOUDNESS_FILTER,
 };
 
 /// Most clips accepted in one montage.
@@ -738,10 +739,11 @@ pub async fn measure_compose_level(
 }
 
 /// Renders the montage into `output`, retrying a failed NVENC encode with
-/// libx264 like the normalizer and the editor. A normalized montage has its
-/// mix measured first (see [`measure_compose_level`]). Each ffmpeg run gets
-/// the budget of a normalization of the media it goes through
-/// ([`ComposePlan::work_sec`]), not the download timeout.
+/// libx264 like the normalizer and the editor, and an NVENC render past the
+/// size limit ([`render_past_size_limit`]) like the editor. A normalized
+/// montage has its mix measured first (see [`measure_compose_level`]). Each
+/// ffmpeg run gets the budget of a normalization of the media it goes
+/// through ([`ComposePlan::work_sec`]), not the download timeout.
 pub async fn apply_compose(
     sources: &[ComposeSource],
     output: &Path,
@@ -774,13 +776,18 @@ pub async fn apply_compose(
         MediaErrorCode::TranscodeFailed,
     )
     .await;
-    let Err(error) = first else {
-        return Ok(());
-    };
     if encoder != crate::transcode::NVENC_ENCODER {
-        return Err(error);
+        return first.map(|_| ());
     }
-    tracing::warn!(%error, "échec NVENC pendant un montage, nouvelle tentative en libx264");
+    match first {
+        Ok(_) if !render_past_size_limit(output, config.download.max_size_bytes) => return Ok(()),
+        Ok(_) => tracing::warn!(
+            "rendu NVENC trop lourd pendant un montage, nouvelle tentative en libx264"
+        ),
+        Err(error) => {
+            tracing::warn!(%error, "échec NVENC pendant un montage, nouvelle tentative en libx264");
+        }
+    }
     let (encoder, preset) = resolve_video_encoder(&config.video, false);
     let args = build_compose_args(
         sources,

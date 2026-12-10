@@ -112,6 +112,14 @@ pub fn video_cap_args(cap: Option<u64>) -> Vec<String> {
     }
 }
 
+/// True when the render at `path` is larger than `max_size_bytes`: its size
+/// guard ([`size_guard_args`]) cut it just past the limit. NVENC holds the
+/// cap's peak less tightly than libx264: the edit and the montage then encode
+/// again with libx264. A file that cannot be read is not past the limit.
+pub fn render_past_size_limit(path: &Path, max_size_bytes: u64) -> bool {
+    std::fs::metadata(path).is_ok_and(|file| file.len() > max_size_bytes)
+}
+
 /// `-fs`, placed before an output path: ffmpeg stops writing at the first
 /// byte past `max_size_bytes` instead of encoding the rest of a render the
 /// size check will refuse. The cut file is larger than the limit, so the

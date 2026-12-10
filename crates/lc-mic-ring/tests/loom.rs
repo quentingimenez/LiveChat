@@ -14,7 +14,10 @@
 //!   and never hears nor gets "playing" from what was made for the former.
 //! - A new reader claiming a slot while the former one, stalled past its
 //!   timeout, ends a block: the former's read position never sets the new
-//!   reader back over the former's samples.
+//!   reader back over the former's samples, nor its heartbeat the new
+//!   reader's slot back to stale (a third instance would take it).
+//! - A claimer stalled past the timeout after reading the clock, racing a
+//!   fresh claim: its old time never makes the fresh slot look stale.
 #![cfg(loom)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -223,10 +226,19 @@ fn a_former_reader_ending_a_block_late_never_sets_the_new_one_back() {
         late.join().unwrap();
         let mut reader = claimer.join().unwrap();
         assert_eq!(reader.slot(), index);
-        // Nothing was made for the new reader yet: it hears nothing. (The
-        // producer beats; the new reader's own block then beats its slot,
-        // which the late block may have dated back.)
-        let _ = beat(&view, now);
+        // The late block never dates the new reader's slot back: the slot
+        // stays live, and a third instance takes another one.
+        assert!(
+            beat(&view, now)[index].is_some(),
+            "the new reader's slot looks stale"
+        );
+        let third = Reader::claim(&view, now, RATE, 1).unwrap();
+        assert_ne!(
+            third.slot(),
+            index,
+            "a third instance took the new reader's slot"
+        );
+        // Nothing was made for the new reader yet: it hears nothing.
         let mut buf = [0.0f32; 2];
         assert_eq!(
             process_block(&view, &mut reader, now, &mut buf),
@@ -242,6 +254,44 @@ fn a_former_reader_ending_a_block_late_never_sets_the_new_one_back() {
             Block::Mixed { injected: 2 }
         );
         assert!(buf.iter().all(|&s| s > 0.0), "{buf:?}");
+    });
+}
+
+#[test]
+fn a_claimer_stalled_past_the_timeout_never_dates_a_fresh_claim_back() {
+    model(|| {
+        let owned = ring();
+        let view = owned.view();
+        let now = 2 + READER_TIMEOUT_MS;
+        // Every slot but the last two is held, live at `now`.
+        let _held: Vec<Reader> = (2..MAX_READERS)
+            .map(|_| Reader::claim(&view, now, RATE, 1).unwrap())
+            .collect();
+        // One claimer read the clock at 1 and stalled; the other claims at
+        // `now`.
+        let stalled = {
+            let owned = owned.clone();
+            thread::spawn(move || Reader::claim(&owned.view(), 1, RATE, 1).map(|r| r.slot()))
+        };
+        let fresh = {
+            let owned = owned.clone();
+            thread::spawn(move || Reader::claim(&owned.view(), now, RATE, 1).unwrap().slot())
+        };
+        let _ = stalled.join().unwrap();
+        let fresh = fresh.join().unwrap();
+        assert!(
+            beat(&view, now)[fresh].is_some(),
+            "the fresh claim looks stale"
+        );
+        // The stalled claimer's slot may be live too (the fresh one beat it
+        // before losing it): a third instance then finds none.
+        if let Some(third) = Reader::claim(&view, now, RATE, 1) {
+            assert_ne!(
+                third.slot(),
+                fresh,
+                "a third instance took the fresh claim's slot"
+            );
+        }
     });
 }
 

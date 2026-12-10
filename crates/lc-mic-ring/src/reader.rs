@@ -99,8 +99,10 @@ impl Reader {
             // Beat before taking the lease: a racer that sees the new lease
             // (it loads the lease, then the heartbeat) also sees a live slot
             // and cannot take it over in turn. Beating a slot someone else
-            // wins is harmless: the winner beats it too.
-            slot.heartbeat_ms.store(now_ms, Ordering::Release);
+            // wins is harmless: the winner beats it too. Never back in time:
+            // a claimer stalled since it read the clock would make a fresh
+            // claim look stale.
+            slot.heartbeat_ms.fetch_max(now_ms, Ordering::Release);
             if slot
                 .lease
                 .compare_exchange(
@@ -335,7 +337,9 @@ pub fn process_block(view: &View<'_>, reader: &mut Reader, now_ms: u64, buf: &mu
     };
     let frames = buf.len().checked_div(channels).unwrap_or(0);
     let frames_u64 = frames as u64;
-    slot.heartbeat_ms.store(now_ms, Ordering::Release);
+    // Never back in time: a former reader stalled past its timeout would
+    // make the slot of the reader that took it over look stale.
+    slot.heartbeat_ms.fetch_max(now_ms, Ordering::Release);
     slot.process_calls.fetch_add(1, Ordering::Relaxed);
     slot.frames.fetch_add(frames_u64, Ordering::Relaxed);
     slot.peak_in_bits

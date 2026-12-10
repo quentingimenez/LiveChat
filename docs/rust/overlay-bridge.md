@@ -742,10 +742,15 @@ après les correctifs `AUD-A6-002/003/004/005/008/015` (task-43).
 - CSP resserrée (les deux configs `tauri.conf.json` et `tauri.beta.conf.json`) :
   `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline';
   img-src 'self' data: blob: http: https:; media-src 'self' blob: http: https:;
-  connect-src 'self' ipc: http://ipc.localhost http: https:; frame-src 'none';
+  connect-src 'self' blob: ipc: http://ipc.localhost http: https:; frame-src 'none';
   object-src 'none'`.
   - `http:`/`https:` restent nécessaires aux URLs média signées et aux appels
     REST board dynamiques (API_URL inconnue à la compilation) ;
+  - `blob:` dans `connect-src` : l'aperçu mixé de l'éditeur de montage lit par
+    `fetch()` les octets de chaque source, un fichier local (piste de replay,
+    fichier choisi) par son URL d'objet. Sans lui, le clip a sa durée (lue par
+    `media-src`) mais ni onde ni son. Une URL d'objet reste interdite aux
+    scripts et aux cadres (`dev/tests/editor-local-files-csp.test.mjs`) ;
   - plus de `asset:`/`http://asset.localhost` (protocole asset non utilisé) ;
   - plus de `ws:`/`wss:` : le WebSocket v2 est ouvert par le superviseur Rust,
     pas par la webview.

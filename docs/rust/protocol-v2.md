@@ -976,7 +976,9 @@ un échec.
 - `startCs` (centièmes de seconde) remplace `startOffsetSec`/`#t=` pour un média progressif :
   il demande une **fenêtre** du même média qui démarre déjà à cette position (le flux grandissant
   n'a pas de taille connue, donc pas de `Range`). Il n'est pas couvert par la signature :
-  il choisit une position, pas un accès.
+  il choisit une position, pas un accès. Le client lit ces fenêtres lui-même (`fetch` + Media
+  Source Extensions) et garde ce qu'il a reçu pendant la lecture : une position déjà reçue ne
+  redemande pas de fenêtre, tant que le navigateur ne l'a pas oubliée faute de place.
 - `MEDIA_URL_SECRET` : secret serveur (env, `docs/rust/migration-plan.md:150`), jamais exposé.
 - Le jeton `?token=` v1 est supprimé ; les URLs signées sont la seule authentification du média.
 
@@ -1009,7 +1011,10 @@ invalide → `416` (parité v1 `overlayRoutes.ts:147-198,317+`). Pour un média 
 `startCs` ajoute : `400 {"error":"media_bad_position"}` s'il n'est pas un entier,
 `416 {"error":"media_position_out_of_range"}` s'il atteint une durée connue, et
 `503 {"error":"media_window_unavailable"}` avec `Retry-After: 1` quand la fenêtre est
-refusée (momentanément) ; l'overlay retente alors la lecture.
+refusée (momentanément) ; l'overlay redemande alors la même fenêtre (5 fois, à 1 s
+d'intervalle), puis lit le flux depuis son début. Il traite de même `404` et `5xx` ; un
+`403` (adresse refusée ou expirée, jamais ré-autorisée) termine la lecture en erreur sans
+nouvel essai. Seul `416` marque la fin du média.
 
 > **Décision gelée (rév. 2, §15.1)** : TTL **adaptatif** (formule §8.1). Un `HEAD`/`Range` arrivant
 > après `exp` reçoit `403 media_url_expired` et n'est **jamais** ré-autorisé en silence. Une pause

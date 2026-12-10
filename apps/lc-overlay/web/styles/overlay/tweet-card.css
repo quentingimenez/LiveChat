@@ -85,6 +85,14 @@
   align-items: stretch;
 }
 
+/* Holds a video and its spinner (base.css), centered over the video. */
+.overlay-tweet-inline-frame {
+  position: relative;
+  width: 100%;
+  display: flex;
+  justify-content: center;
+}
+
 .overlay-tweet-inline-video {
   width: min(36vw, 420px);
   max-height: min(64vh, 760px);

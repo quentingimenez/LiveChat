@@ -5,7 +5,6 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { planSeek } from '../../web/app/core/progressive-window.js';
 import { createOverlayLegacyPlaybackUtils } from '../../web/dist/renderer/overlay/legacy-playback-utils.js';
 
 const source = readFileSync(new URL('../../web/overlay.js', import.meta.url), 'utf8');
@@ -48,7 +47,7 @@ function startOverlay() {
       },
     },
     __overlayLegacyPlaybackUtils: createOverlayLegacyPlaybackUtils(),
-    __overlayLegacyMediaOffsetUtils: { planSeek },
+    __overlayLegacyMediaOffsetUtils: {},
     __overlayCreatePlacementEditor: () => ({}),
     livechatOverlay: { onPlacement() {} },
   };

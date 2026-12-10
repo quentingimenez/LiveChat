@@ -674,6 +674,12 @@
                       "category":  "local"
                   },
                   {
+                      "file":  "crates/lc-media/tests/window_form_ffmpeg.rs",
+                      "function":  "windows_have_the_form_the_overlay_aligns",
+                      "filter":  "windows_have_the_form_the_overlay_aligns",
+                      "category":  "local"
+                  },
+                  {
                       "file":  "xtask/src/loadtest.rs",
                       "function":  "loadtest_guard_helper",
                       "filter":  "loadtest::tests::loadtest_guard_helper",

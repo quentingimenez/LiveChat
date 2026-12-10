@@ -286,6 +286,74 @@ sig = HMAC-SHA256(MEDIA_URL_SECRET, "assetId|clientId|exp")
   progressif grandissant n'a pas de taille connue (`Accept-Ranges: none`), donc
   un `Range` ne peut pas y chercher : la route ouvre une nouvelle sortie à
   `startCs` (ou remuxe une fenêtre du fichier pour un asset `READY`) ;
+- l'overlay lit ces fenêtres lui-même (`fetch`) et les ajoute toutes à un seul
+  tampon Media Source, chacune à sa position absolue
+  (`apps/lc-overlay/web/app/core/progressive-player.js`). L'élément `<video>`
+  ne change jamais de source : une position déjà reçue rejoue sans requête, une
+  autre ouvre une fenêtre pendant que la dernière image reste affichée. La suite
+  des données reçues autour de la position n'est demandée qu'à 15 s de leur fin
+  (`CONTINUE_AHEAD_SEC`) : un retour en arrière dans une longue partie reçue
+  n'ouvre pas de sortie inutile. Quand le navigateur manque de place, il oublie
+  la partie la plus éloignée de la tête de lecture, redemandée si on y revient.
+  L'overlay coupe une fenêtre dont il n'a plus besoin (seek ailleurs, données
+  déjà reçues devant elle, média arrêté), ce qui arrête sa sortie côté serveur ;
+- une piste qui démarre en retard dans une fenêtre (`delay_moov` : l'image d'une
+  fenêtre réencodée, un son en retard dans la source) commence par une entrée
+  vide de liste d'édition (`elst`, media time -1). Chromium ignore une liste de
+  plus d'une entrée et jouerait cette piste trop tôt : l'overlay retire ces
+  entrées vides et ajoute leur durée au `tfdt` de chaque fragment de la piste
+  (`apps/lc-overlay/web/app/core/mp4-timeline.js`), ce qui place la piste où
+  ffprobe la place. Un `tfdt` de 32 bits que ce délai ferait déborder passe
+  en 64 bits (le décalage des données du fragment suit) ; une boîte dont la
+  taille est écrite en 64 bits est lue comme telle. Quand aucune piste n'a de
+  média au début d'une fenêtre (fenêtre entrée avant une image qui commence
+  tard, sur une image clé), Chromium attend sur place indéfiniment hors du
+  début du média : l'overlay déplace la position au début du média ;
+- contrat entre les fenêtres du serveur et cet alignement : chaque piste a au
+  plus une liste d'édition, faite d'une entrée qui commence le média (media
+  time ≥ 0), seule ou après des entrées vides qui durent au moins une
+  demi-unité de la piste ; chaque fragment de piste a un `tfdt` et compte ses
+  données depuis son `moof` (`default-base-is-moof`) ; les boîtes jusqu'à la
+  fin du `moov`, et celles dans `moov` et `moof`, ont une taille de 32 bits, et
+  aucune boîte ne court jusqu'à la fin du flux (taille 0). Le test
+  `crates/lc-media/tests/window_form_ffmpeg.rs` le vérifie sur les fenêtres
+  écrites par le pipeline du serveur pour chaque entrée qu'il lit (fichier
+  entier, pipe, source fragmentée entrée sur une image clé, son à part, sortie
+  normalisée, carte incrustée), avec le ffmpeg de production (5.1) dans le
+  workflow `media-ffmpeg` : chaque fenêtre a son image et son son, chaque piste
+  commence et finit où la source l'a (à une image, au priming du son et à une
+  trame AAC près pour le ffmpeg de production), et son son démarre après son
+  image comme dans la source, à quelques millisecondes près au début d'une
+  sortie et à une demi-image près pour une fenêtre entre deux images (sauf avec
+  le son dans un fichier qui ne démarre pas avec celui de l'image : défaut
+  connu). Le même job joue ensuite ces fenêtres comme le lecteur, avec les vrais
+  `sourceBufferType` et `appendedStream`
+  (`apps/lc-overlay/dev/check-server-windows.mjs`, testé par
+  `check-server-windows.test.mjs`) : chacune est reconnue fragmentée quelle que
+  soit la part reçue après son en-tête, chaque piste, une fois alignée, commence
+  et finit où les listes d'édition de la fenêtre la placent, et dans les mêmes
+  bornes que côté serveur. Un son
+  seul est diffusé en MP3, hors de ce
+  contrat : `alignLateTracks` le laisse tel quel. Changer les formes traitées par
+  `mp4-timeline.js`, les arguments des fenêtres (`build_fragmented_args`) ou
+  le ffmpeg de production oblige à regarder l'autre côté ;
+- échecs : un `403` (adresse signée refusée ou expirée, jamais ré-autorisée)
+  termine l'élément en erreur sans nouvel essai. Toute autre réponse que `416`
+  (fin du média), un flux sans média ou
+  une erreur réseau avant le premier média redemande la même fenêtre 5 fois à
+  1 s d'intervalle, puis le flux est lu depuis son début ; celui-ci a 60 s pour
+  atteindre la position, sinon la lecture reprend au début. Un flux coupé après
+  avoir apporté du média reprend là où il s'est arrêté, même de longueur
+  inconnue : seule la fin normale de la réponse termine une fenêtre. Un flux
+  illisible (codec, type) ou refusé jusqu'au bout termine l'élément en erreur
+  (`endOfStream('decode' | 'network')`), comme une source qu'il ne peut pas
+  charger : le diagnostic « Media element error » le signale et l'indicateur de
+  chargement disparaît ;
+- un fichier complet (asset devenu `READY`, servi par `cs == 0`) n'est pas
+  fragmenté : tant que la position est dans les données reçues, l'élément les
+  lit sans changer de source ; il passe au fichier quand la position les quitte
+  (seek ailleurs, fin des données atteinte). La dernière image reste affichée
+  (copie en `poster`) jusqu'à la première image du fichier à cette position ;
 - **liaison à la lecture en cours (AUD-A2-004)** : une signature valide ne suffit
   plus ; le handler exige qu'un `playback_jobs` de la guilde du client référence
   l'asset (n'importe quel statut), sinon `403 {"error":"forbidden"}`. Parité

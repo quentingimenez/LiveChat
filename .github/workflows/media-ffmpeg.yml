@@ -5,6 +5,10 @@ name: media-ffmpeg
 # (deploy/server.Dockerfile, DEBIAN_RELEASE), whose ffmpeg is 5.1, while
 # ubuntu-latest ships 6.1. `ci-gate` waits for every check run created on the
 # PR, so this path-filtered workflow gates the merge on its own.
+# The overlay's MP4 readers are here too: the job plays the server's windows
+# through them (crates/lc-media/tests/window_form_ffmpeg.rs, then
+# apps/lc-overlay/dev/check-server-windows.mjs), in the order the player calls
+# them (progressive-player.js).
 on:
   push:
     branches: [main]
@@ -13,6 +17,10 @@ on:
       - "apps/lc-server/src/media/**"
       - "apps/lc-server/src/http/overlay/media*.rs"
       - "apps/lc-server/src/http/overlay/ingestion*.rs"
+      - "apps/lc-overlay/web/app/core/mp4-init.js"
+      - "apps/lc-overlay/web/app/core/mp4-timeline.js"
+      - "apps/lc-overlay/web/app/core/progressive-player.js"
+      - "apps/lc-overlay/dev/check-server-windows.mjs"
       - "Cargo.lock"
       - "deploy/server.Dockerfile"
       - "scripts/release/ignored-nightly-tests.json"
@@ -23,6 +31,10 @@ on:
       - "apps/lc-server/src/media/**"
       - "apps/lc-server/src/http/overlay/media*.rs"
       - "apps/lc-server/src/http/overlay/ingestion*.rs"
+      - "apps/lc-overlay/web/app/core/mp4-init.js"
+      - "apps/lc-overlay/web/app/core/mp4-timeline.js"
+      - "apps/lc-overlay/web/app/core/progressive-player.js"
+      - "apps/lc-overlay/dev/check-server-windows.mjs"
       - "Cargo.lock"
       - "deploy/server.Dockerfile"
       - "scripts/release/ignored-nightly-tests.json"
@@ -78,9 +90,19 @@ jobs:
         with:
           tool: nextest@0.9.151
       # The filter comes from the manifest so a new `local` test is picked up.
+      # window_form_ffmpeg.rs writes its windows into LC_WINDOW_FORMS_DIR.
       - name: Run the local ignored tests
         run: |
           set -euo pipefail
           FILTER="$(jq -r '[.tests[] | select(.category=="local") | "test(=\(.filter))"] | join(" or ")' scripts/release/ignored-nightly-tests.json)"
           test -n "$FILTER"
+          export LC_WINDOW_FORMS_DIR="$GITHUB_WORKSPACE/target/window-forms"
           cargo nextest run -p lc-media -p lc-server --locked --run-ignored only --no-fail-fast -E "$FILTER"
+      # Same Node as the overlay's JS tests (overlay-tauri.yml).
+      - name: Setup Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+      # The overlay's own readers play the windows of production's ffmpeg.
+      - name: Play the server's windows through the overlay
+        run: node apps/lc-overlay/dev/check-server-windows.mjs "$GITHUB_WORKSPACE/target/window-forms"

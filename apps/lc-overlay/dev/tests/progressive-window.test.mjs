@@ -1,99 +1,47 @@
-// Progressive windows: a growing stream begins at its `startCs` and can only
-// seek inside what it has already buffered. These tests pin the pure decisions
-// the overlay makes for such a media: URL rewriting, playability, absolute
-// position, refusal retries, the seek plan and the play-start offset rule.
+// Progressive windows: a growing stream begins at its `startCs` and has no
+// byte ranges, so the overlay fetches windows and keeps them in one buffer.
+// These tests pin the pure decisions behind it (URL rewriting, the received
+// range holding a position, which window to fetch next, refusal retries, the
+// payload base) and how the render path plays such a media: through the
+// progressive player, never with the legacy start offset applied again.
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
-  fallbackSeekTarget,
-  isPlayable,
-  mediaPosition,
+  CONTINUE_AHEAD_SEC,
+  bufferedRangeAt,
   nextWindowRetry,
-  planSeek,
+  planFetch,
   progressiveBaseSec,
   windowUrl,
 } from '../../web/app/core/progressive-window.js';
 import { createOverlayLegacyMediaRenderUtils } from '../../web/dist/renderer/overlay/legacy-media-render-utils.js';
+import { FakeMediaElement, PLAIN_HEAD, createFakeEnv, flush, timeRanges } from './helpers/fake-media-source.mjs';
 
 const { renderMedia } = createOverlayLegacyMediaRenderUtils();
 
 // Signed media URL as the server emits it: `startCs` is not part of the
-// signature, every other parameter must survive a window reload.
+// signature, every other parameter must survive a new window.
 const MEDIA_URL =
   'https://api.test/overlay/media/asset-1?clientId=client-1&exp=1735689600&sig=signature';
 
-function timeRanges(...ranges) {
-  return {
-    length: ranges.length,
-    start: (index) => ranges[index][0],
-    end: (index) => ranges[index][1],
-  };
+function ranges(...spans) {
+  return timeRanges(spans);
 }
-
-class FakeElement {
-  constructor() {
-    this.listeners = {};
-    this.srcHistory = [];
-    this.currentTime = 0;
-    this.paused = false;
-    this.playCalls = 0;
-    this.loadCalls = 0;
-    this.buffered = { length: 0, start: () => 0, end: () => 0 };
-  }
-
-  set src(value) {
-    this.srcHistory.push(value);
-  }
-
-  get src() {
-    return this.srcHistory[this.srcHistory.length - 1];
-  }
-
-  get currentSrc() {
-    return this.src || '';
-  }
-
-  addEventListener(name, handler) {
-    (this.listeners[name] ||= []).push(handler);
-  }
-
-  removeEventListener(name, handler) {
-    const handlers = this.listeners[name] || [];
-    const index = handlers.indexOf(handler);
-    if (index >= 0) {
-      handlers.splice(index, 1);
-    }
-  }
-
-  dispatch(name) {
-    for (const handler of [...(this.listeners[name] || [])]) {
-      handler();
-    }
-  }
-
-  load() {
-    this.loadCalls += 1;
-  }
-
-  play() {
-    this.playCalls += 1;
-    return Promise.resolve();
-  }
-}
-
-globalThis.HTMLElement = FakeElement;
 
 test('window_url_sets_and_replaces_start_cs', () => {
   // `clientId`, `exp` and `sig` are kept, the `#t=` fragment is dropped, and
   // an existing `startCs` is replaced instead of duplicated.
   assert.equal(windowUrl(`${MEDIA_URL}&startCs=900#t=9`, 1234), `${MEDIA_URL}&startCs=1234`);
   assert.equal(windowUrl(MEDIA_URL, 1234), `${MEDIA_URL}&startCs=1234`);
+  assert.equal(windowUrl(MEDIA_URL, 1234.4), `${MEDIA_URL}&startCs=1234`);
 });
 
 test('window_url_zero_removes_start_cs', () => {
   assert.equal(windowUrl(`${MEDIA_URL}&startCs=900`, 0), MEDIA_URL);
+  assert.equal(windowUrl(`${MEDIA_URL}&startCs=900`, -5), MEDIA_URL);
+  assert.equal(windowUrl(`${MEDIA_URL}&startCs=900`, Number.NaN), MEDIA_URL);
   assert.equal(
     windowUrl('https://api.test/overlay/media/a?startCs=5&clientId=c', 0),
     'https://api.test/overlay/media/a?clientId=c',
@@ -104,53 +52,172 @@ test('window_url_keeps_an_invalid_url_unchanged', () => {
   assert.equal(windowUrl('not a url', 1234), 'not a url');
 });
 
-test('a_target_inside_buffered_is_playable', () => {
-  const element = { buffered: timeRanges([0, 5], [10, 20]) };
-  assert.equal(isPlayable(element, 4.5, 0), true);
-  // The stream grows under the player: the end keeps a small tolerance.
-  assert.equal(isPlayable(element, 5.2, 0), true);
-  assert.equal(isPlayable(element, 5.3, 0), false);
-  // The target is relative to the window the element currently starts at.
-  assert.equal(isPlayable(element, 14, 10), true);
-  // No buffered range: nothing can be played without a window.
-  assert.equal(isPlayable({}, 1, 0), false);
-  assert.equal(isPlayable({ buffered: timeRanges() }, 1, 0), false);
+test('the_range_holding_a_position_is_found', () => {
+  const held = ranges([0, 5], [10, 20]);
+  assert.deepEqual(bufferedRangeAt(held, 0), { startSec: 0, endSec: 5 });
+  assert.deepEqual(bufferedRangeAt(held, 14), { startSec: 10, endSec: 20 });
+  // The window feeding a range is about to append what follows its end.
+  assert.deepEqual(bufferedRangeAt(held, 5.25), { startSec: 0, endSec: 5 });
+  assert.equal(bufferedRangeAt(held, 5.3), null);
+  assert.equal(bufferedRangeAt(held, 9.9), null);
+  assert.equal(bufferedRangeAt(held, 20.3), null);
 });
 
-test('a_target_past_buffered_needs_a_window', () => {
-  const element = { buffered: timeRanges([0, 5]) };
-  assert.equal(isPlayable(element, 18.5, 10), false);
-
-  const plan = planSeek({ progressive: { url: MEDIA_URL, baseSec: 10 }, element }, 18500);
-  assert.equal(plan.kind, 'window');
-  assert.equal(plan.baseSec, 18.5);
-  assert.equal(new URL(plan.url).searchParams.get('startCs'), '1850');
+test('no_range_holds_a_position_without_data', () => {
+  // `null`: the buffer does not exist before the first window answers.
+  assert.equal(bufferedRangeAt(null, 1), null);
+  assert.equal(bufferedRangeAt(ranges(), 1), null);
+  assert.equal(bufferedRangeAt(ranges([0, 5]), Number.NaN), null);
 });
 
-test('a_target_before_the_window_base_needs_a_window', () => {
-  const element = { buffered: timeRanges([0, 5]) };
-  assert.equal(isPlayable(element, 8, 10), false);
-
-  const plan = planSeek({ progressive: { url: MEDIA_URL, baseSec: 10 }, element }, 8000);
-  assert.equal(plan.kind, 'window');
-  assert.equal(plan.baseSec, 8);
-  assert.equal(new URL(plan.url).searchParams.get('startCs'), '800');
+test('a_position_never_received_starts_a_window_there', () => {
+  assert.deepEqual(
+    planFetch({ buffered: ranges([0, 10]), positionSec: 60, endSec: 90, active: null, fallback: false }),
+    { kind: 'start', startCs: 6000 },
+  );
+  // Rounded down: the window overlaps what was received instead of leaving a
+  // gap the playback would stop at.
+  assert.deepEqual(
+    planFetch({ buffered: ranges(), positionSec: 12.345, endSec: 90, active: null, fallback: false }),
+    { kind: 'start', startCs: 1234 },
+  );
+  assert.deepEqual(
+    planFetch({ buffered: null, positionSec: 0, endSec: 90, active: null, fallback: false }),
+    { kind: 'start', startCs: 0 },
+  );
 });
 
-test('a_seek_inside_the_current_window_sets_the_relative_position', () => {
-  const element = { buffered: timeRanges([0, 5]) };
-  const plan = planSeek({ progressive: { url: MEDIA_URL, baseSec: 10 }, element }, 12500);
-  assert.deepEqual(plan, { kind: 'seek', currentTime: 2.5 });
+test('a_received_position_starts_a_window_where_its_range_stops', () => {
+  assert.deepEqual(
+    planFetch({ buffered: ranges([0, 10], [60, 70]), positionSec: 5, endSec: 90, active: { frontierSec: 70 }, fallback: false }),
+    { kind: 'start', startCs: 1000 },
+  );
 });
 
-test('a_seek_without_progressive_state_keeps_the_absolute_position', () => {
-  const plan = planSeek({ progressive: null, element: {} }, 12345);
-  assert.deepEqual(plan, { kind: 'seek', currentTime: 12.345 });
+test('the_window_feeding_the_position_is_kept', () => {
+  const buffered = ranges([0, 10], [60, 70]);
+  assert.deepEqual(
+    planFetch({ buffered, positionSec: 62, endSec: 90, active: { frontierSec: 70 }, fallback: false }),
+    { kind: 'keep' },
+  );
+  assert.deepEqual(
+    planFetch({ buffered, positionSec: 62, endSec: 90, active: { frontierSec: 70.25 }, fallback: false }),
+    { kind: 'keep' },
+  );
+  assert.deepEqual(
+    planFetch({ buffered, positionSec: 62, endSec: 90, active: { frontierSec: 70.3 }, fallback: false }),
+    { kind: 'start', startCs: 7000 },
+  );
+  // A window just starting at the position feeds it.
+  assert.deepEqual(
+    planFetch({ buffered: ranges(), positionSec: 40, endSec: 90, active: { frontierSec: 40 }, fallback: false }),
+    { kind: 'keep' },
+  );
 });
 
-test('position_adds_the_window_base', () => {
-  assert.equal(mediaPosition({ currentTime: 3.5 }, 12), 15.5);
-  assert.equal(mediaPosition({ currentTime: 0 }, 0), 0);
+test('everything_received_up_to_the_end_needs_nothing', () => {
+  assert.deepEqual(
+    planFetch({ buffered: ranges([60, 89.95]), positionSec: 62, endSec: 90, active: null, fallback: false }),
+    { kind: 'none' },
+  );
+  // A window still feeding another place is stopped, even one at the start.
+  assert.deepEqual(
+    planFetch({ buffered: ranges([0, 10], [60, 90]), positionSec: 62, endSec: 90, active: { frontierSec: 10 }, fallback: false }),
+    { kind: 'none' },
+  );
+  for (const fallback of [false, true]) {
+    assert.deepEqual(
+      planFetch({ buffered: ranges([0, 90]), positionSec: 5, endSec: 90, active: { frontierSec: 0 }, fallback }),
+      { kind: 'none' },
+    );
+  }
+  // An eighth of a second short of the end reaches it.
+  assert.deepEqual(
+    planFetch({ buffered: ranges([60, 89.875]), positionSec: 62, endSec: 90, active: null, fallback: false }),
+    { kind: 'none' },
+  );
+  assert.deepEqual(
+    planFetch({ buffered: ranges([60, 89.85]), positionSec: 75, endSec: 90, active: null, fallback: false }),
+    { kind: 'start', startCs: 8985 },
+  );
+});
+
+test('what_follows_a_long_received_part_waits_for_the_playback', () => {
+  const buffered = ranges([0, 40]);
+  // Fifteen seconds before the end of the received part, it is fetched.
+  assert.equal(CONTINUE_AHEAD_SEC, 15);
+  assert.deepEqual(planFetch({ buffered, positionSec: 25, endSec: 90, active: null, fallback: false }), {
+    kind: 'start',
+    startCs: 4000,
+  });
+  assert.deepEqual(planFetch({ buffered, positionSec: 24.99, endSec: 90, active: null, fallback: false }), {
+    kind: 'wait',
+  });
+  // A window already feeding it is kept; one elsewhere is not.
+  assert.deepEqual(
+    planFetch({ buffered, positionSec: 5, endSec: 90, active: { frontierSec: 40 }, fallback: false }),
+    { kind: 'keep' },
+  );
+  assert.deepEqual(
+    planFetch({ buffered, positionSec: 5, endSec: 90, active: { frontierSec: 70 }, fallback: false }),
+    { kind: 'wait' },
+  );
+  // Of an unknown length too.
+  assert.deepEqual(
+    planFetch({ buffered, positionSec: 5, endSec: Number.POSITIVE_INFINITY, active: null, fallback: false }),
+    { kind: 'wait' },
+  );
+});
+
+test('a_position_before_the_media_of_its_window_belongs_to_it', () => {
+  // The window at 10 began its media at 10.0667 (a track that starts late).
+  const buffered = ranges([0, 5], [10.0667, 30]);
+  const gaps = [{ startSec: 10, endSec: 10.0667 }];
+  assert.deepEqual(bufferedRangeAt(buffered, 10, gaps), { startSec: 10, endSec: 30 });
+  assert.deepEqual(bufferedRangeAt(buffered, 10.03, gaps), { startSec: 10, endSec: 30 });
+  assert.equal(bufferedRangeAt(buffered, 10.03), null);
+  assert.equal(bufferedRangeAt(buffered, 9.99, gaps), null);
+  assert.equal(bufferedRangeAt(buffered, 35, gaps), null, 'past the media that follows it');
+  // A gap whose media the browser dropped holds nothing.
+  assert.equal(bufferedRangeAt(ranges([0, 5]), 10.03, gaps), null);
+  // Its window is not fetched again: what follows it is.
+  const short = ranges([0, 5], [10.0667, 20]);
+  assert.deepEqual(planFetch({ buffered: short, gaps, positionSec: 10, endSec: 90, active: null, fallback: false }), {
+    kind: 'start',
+    startCs: 2000,
+  });
+  assert.deepEqual(
+    planFetch({ buffered: short, gaps, positionSec: 10, endSec: 90, active: { frontierSec: 20 }, fallback: false }),
+    { kind: 'keep' },
+  );
+});
+
+test('an_unknown_end_keeps_fetching', () => {
+  assert.deepEqual(
+    planFetch({ buffered: ranges([0, 10]), positionSec: 2, endSec: Number.POSITIVE_INFINITY, active: null, fallback: false }),
+    { kind: 'start', startCs: 1000 },
+  );
+});
+
+test('after_every_refusal_only_the_stream_start_is_fetched', () => {
+  assert.deepEqual(
+    planFetch({ buffered: ranges([0, 10]), positionSec: 60, endSec: 90, active: null, fallback: true }),
+    { kind: 'start', startCs: 0 },
+  );
+  // The stream from its start reaches any later position, slowly: kept.
+  assert.deepEqual(
+    planFetch({ buffered: ranges([0, 10]), positionSec: 60, endSec: 90, active: { frontierSec: 10 }, fallback: true }),
+    { kind: 'keep' },
+  );
+  assert.deepEqual(
+    planFetch({ buffered: ranges([0, 30]), positionSec: 5, endSec: 90, active: { frontierSec: 30.25 }, fallback: true }),
+    { kind: 'keep' },
+  );
+  // A position behind what it reached was dropped: the stream starts again.
+  assert.deepEqual(
+    planFetch({ buffered: ranges([20, 40]), positionSec: 5, endSec: 90, active: { frontierSec: 40 }, fallback: true }),
+    { kind: 'start', startCs: 0 },
+  );
 });
 
 test('progressive_base_reads_the_payload', () => {
@@ -179,24 +246,37 @@ test('refused_windows_are_retried_then_given_up', () => {
   assert.equal(nextWindowRetry(1.5), null);
 });
 
-// The real render path on a minimal fake media element: a progressive payload
-// already begins at its offset, so applying the offset again would skip it.
-async function renderPayload(mediaPayload) {
-  const element = new FakeElement();
-  const state = {};
+class FakeContainer {
+  constructor() {
+    this.children = [];
+  }
+
+  appendChild(child) {
+    this.children.push(child);
+    return child;
+  }
+}
+globalThis.HTMLElement = FakeContainer;
+
+// The real render path, with fake Media Source Extensions.
+async function renderPayload(mediaPayload, { env, attached = true, state = {}, document } = {}) {
+  const fake = createFakeEnv();
+  const element = new FakeMediaElement(fake);
   const appliedOffsets = [];
-  const timers = [];
-  const clearedTimers = [];
+  const errors = [];
+  const warnings = [];
   await renderMedia({
     payload: { jobId: 'job-1', media: mediaPayload },
     state,
+    document,
+    progressiveEnv: env === undefined ? fake.env : env,
     buildAuthorizedMediaUrl: (url) => url,
     setActiveObjectUrl: () => {},
     createMediaElement: () => element,
     attachMediaDiagnostics: () => {},
-    ensureMediaFrame: () => new FakeElement(),
-    mediaLayer: new FakeElement(),
-    attachMediaElement: () => true,
+    ensureMediaFrame: () => new FakeContainer(),
+    mediaLayer: new FakeContainer(),
+    attachMediaElement: () => attached,
     scheduleMediaHeaderLayout: () => {},
     applyVolume: () => {},
     setActivePlayableElement: (next) => {
@@ -208,53 +288,39 @@ async function renderPayload(mediaPayload) {
     pauseCountdown: () => {},
     setPlaybackState: () => {},
     clearOverlay: () => {},
-    logAutoplayError: () => {},
-    setTimeout: (callback, delayMs) => {
-      timers.push({ id: timers.length + 1, callback, delayMs });
-      return timers.length;
-    },
-    clearTimeout: (timeoutId) => {
-      clearedTimers.push(timeoutId);
-    },
+    logAutoplayError: (...args) => errors.push(args),
+    logMediaWarning: (message) => warnings.push(message),
+    setTimeout: fake.env.setTimeout,
+    clearTimeout: fake.env.clearTimeout,
   });
-  return { element, state, appliedOffsets, timers, clearedTimers };
+  return { fake, element, state, appliedOffsets, errors, warnings };
 }
 
-// Drive the real fallback path: five refused windows retried, then the sixth
-// refusal makes the stream play from its start.
-async function renderFallback() {
-  const rendered = await renderPayload({
-    kind: 'video',
-    url: `${MEDIA_URL}&startCs=1234`,
-    progressiveStartCs: 1234,
-  });
-  for (let attempt = 1; attempt <= 5; attempt += 1) {
-    rendered.element.dispatch('error');
-    assert.equal(rendered.state.progressive.attempt, attempt);
-    rendered.timers[rendered.timers.length - 1].callback();
-  }
-  rendered.element.dispatch('error');
-  assert.equal(rendered.state.progressive.fallback, true);
-  return rendered;
-}
+const progressivePayload = {
+  kind: 'video',
+  url: `${MEDIA_URL}&startCs=1234`,
+  startOffsetCs: 1234,
+  startOffsetSec: 12,
+  progressiveStartCs: 1234,
+  durationSec: 90,
+};
 
-test('a_progressive_payload_does_not_apply_the_start_offset', async () => {
-  const { state, appliedOffsets } = await renderPayload({
-    kind: 'video',
-    url: `${MEDIA_URL}&startCs=1234`,
-    startOffsetCs: 1234,
-    startOffsetSec: 12,
-    progressiveStartCs: 1234,
-  });
+test('a_progressive_payload_plays_through_its_player_without_the_start_offset', async () => {
+  const { fake, element, state, appliedOffsets } = await renderPayload(progressivePayload);
+  await flush();
 
   assert.deepEqual(appliedOffsets, []);
   assert.equal(state.progressive.url, `${MEDIA_URL}&startCs=1234`);
   assert.equal(state.progressive.baseSec, 12.34);
-  assert.equal(state.progressive.attempt, 0);
+  assert.ok(state.progressive.player, 'the player keeps what it receives');
+  assert.deepEqual(element.srcHistory, [state.progressive.player.objectUrl]);
+  assert.equal(fake.requests.length, 1);
+  assert.equal(fake.requests[0].url, `${MEDIA_URL}&startCs=1234`);
+  assert.equal(element.playCalls, 1);
 });
 
 test('a_non_progressive_payload_still_applies_the_start_offset', async () => {
-  const { state, appliedOffsets } = await renderPayload({
+  const { fake, element, state, appliedOffsets } = await renderPayload({
     kind: 'video',
     url: MEDIA_URL,
     startOffsetCs: 1234,
@@ -263,153 +329,255 @@ test('a_non_progressive_payload_still_applies_the_start_offset', async () => {
 
   assert.deepEqual(appliedOffsets, [12.34]);
   assert.equal(state.progressive, null);
+  assert.deepEqual(element.srcHistory, [MEDIA_URL]);
+  assert.equal(fake.FakeMediaSource.instances.length, 0);
 });
 
-test('a_refused_window_is_retried_with_the_same_source', async () => {
-  const { element, state, timers } = await renderPayload({
-    kind: 'video',
-    url: `${MEDIA_URL}&startCs=1234`,
-    progressiveStartCs: 1234,
+test('a_progressive_payload_without_media_source_plays_the_stream_as_it_comes', async () => {
+  const { element, state, appliedOffsets } = await renderPayload(progressivePayload, { env: null });
+
+  assert.deepEqual(element.srcHistory, [`${MEDIA_URL}&startCs=1234`]);
+  assert.equal(state.progressive.player, null);
+  assert.equal(state.progressive.baseSec, 12.34);
+  assert.deepEqual(appliedOffsets, []);
+});
+
+test('a_new_render_stops_the_previous_player', async () => {
+  const first = await renderPayload(progressivePayload);
+  await flush();
+  const previous = first.state.progressive.player;
+
+  await renderPayload({ kind: 'video', url: MEDIA_URL }, { state: first.state });
+  previous.seek(60);
+  await flush();
+
+  assert.equal(first.fake.requests[0].aborted, true);
+  assert.equal(first.fake.requests.length, 1, 'the old player fetches nothing more');
+  assert.ok(first.fake.revoked.includes(previous.objectUrl));
+});
+
+test('a_media_that_could_not_be_attached_stops_its_player', async () => {
+  const { fake, state } = await renderPayload(progressivePayload, { attached: false });
+  await flush();
+
+  assert.equal(state.progressive, null);
+  assert.equal(fake.requests.length === 0 || fake.requests[0].aborted, true);
+  assert.equal(fake.revoked.length, 1);
+});
+
+test('a_complete_file_is_played_directly_from_the_position', async () => {
+  const { fake, element, state } = await renderPayload({ ...progressivePayload, url: MEDIA_URL, progressiveStartCs: 0 });
+  await flush();
+  // The media was moved to 40 s before anything arrived; the window asked
+  // there answers with the complete file.
+  state.progressive.player.seek(40);
+  const stream = fake.requests[fake.requests.length - 1].respond(200);
+  stream.push(PLAIN_HEAD);
+  await flush();
+
+  assert.equal(state.progressive, null, 'a complete file seeks by itself');
+  assert.equal(element.src, MEDIA_URL);
+  element.time = 0;
+  element.dispatch('loadedmetadata');
+  assert.equal(element.currentTime, 40);
+  assert.equal(element.playCalls, 2);
+});
+
+test('a_complete_file_arriving_after_the_media_left_is_ignored', async () => {
+  const { fake, element, state } = await renderPayload({ ...progressivePayload, url: MEDIA_URL, progressiveStartCs: 0 });
+  await flush();
+  const progressive = state.progressive;
+  state.activePlayableElement = null;
+  const stream = fake.requests[0].respond(200);
+  stream.push(PLAIN_HEAD);
+  await flush();
+
+  assert.equal(state.progressive, progressive);
+  assert.equal(element.src, progressive.player.objectUrl);
+  assert.equal(element.playCalls, 1);
+});
+
+test('a_complete_file_stays_paused_when_the_guild_is_paused', async () => {
+  const { fake, element, state } = await renderPayload({ ...progressivePayload, url: MEDIA_URL, progressiveStartCs: 0 }, {
+    state: { guildPaused: true },
   });
-  const windowUrl = element.src;
+  await flush();
+  const stream = fake.requests[0].respond(200);
+  stream.push(PLAIN_HEAD);
+  await flush();
 
-  element.dispatch('error');
-  assert.equal(state.progressive.attempt, 1);
-  assert.equal(timers.length, 1);
-  assert.equal(timers[0].delayMs, 1000);
-  assert.equal(element.loadCalls, 0, 'the reload waits for the retry delay');
-
-  timers[0].callback();
-  assert.equal(element.src, windowUrl);
-  assert.equal(element.loadCalls, 1, 'the same window is loaded again');
+  assert.equal(element.src, MEDIA_URL);
+  assert.equal(element.playCalls, 0);
 });
 
-test('a_window_refused_every_time_falls_back_to_the_stream_start', async () => {
-  const warnings = [];
-  const originalWarn = console.warn;
-  console.warn = (...args) => warnings.push(args.join(' '));
-  try {
-    const { element, state, timers } = await renderPayload({
-      kind: 'video',
-      url: `${MEDIA_URL}&startCs=1234`,
-      progressiveStartCs: 1234,
-    });
+test('a_progressive_player_reports_through_the_media_log', async () => {
+  const { fake, warnings } = await renderPayload(progressivePayload);
+  await flush();
 
-    for (let attempt = 1; attempt <= 5; attempt += 1) {
-      element.dispatch('error');
-      assert.equal(state.progressive.attempt, attempt);
-      const timer = timers[timers.length - 1];
-      assert.equal(timer.delayMs, 1000);
-      timer.callback();
-    }
-    // The sixth refusal gives up on windows.
-    element.dispatch('error');
-    assert.equal(state.progressive.fallback, true);
-    assert.equal(state.progressive.baseSec, 0);
-    assert.equal(element.src, MEDIA_URL);
-    assert.equal(element.loadCalls, 6, 'five retries then the fallback load');
+  fake.requests[0].respond(403);
+  await flush();
 
-    element.dispatch('canplay');
-    assert.match(warnings[warnings.length - 1], /progressive window unavailable: playing from the start/);
-  } finally {
-    console.warn = originalWarn;
-  }
+  assert.deepEqual(warnings, ['progressive stream failed: HTTP 403, address refused']);
 });
 
-test('fallback_target_waits_for_the_target_to_be_buffered', () => {
-  const element = { buffered: timeRanges([0, 5]), src: MEDIA_URL, currentSrc: MEDIA_URL };
-  assert.equal(fallbackSeekTarget({ fallback: true, targetSec: 12.34 }, element), null);
-
-  element.buffered = timeRanges([0, 20]);
-  assert.equal(fallbackSeekTarget({ fallback: true, targetSec: 12.34 }, element), 12.34);
-});
-
-test('fallback_target_needs_the_fallback_state', () => {
-  const element = { buffered: timeRanges([0, 20]), src: MEDIA_URL, currentSrc: MEDIA_URL };
-  assert.equal(fallbackSeekTarget({ fallback: false, targetSec: 12.34 }, element), null);
-  assert.equal(fallbackSeekTarget({ targetSec: 12.34 }, element), null);
-  assert.equal(fallbackSeekTarget(null, element), null);
-});
-
-test('fallback_target_is_not_applied_on_a_window_source', () => {
-  const element = {
-    buffered: timeRanges([0, 20]),
-    src: `${MEDIA_URL}&startCs=5000`,
-    currentSrc: `${MEDIA_URL}&startCs=5000`,
+// A page that copies the picture on screen: `canvas.toDataURL` gives
+// `copy-of-<width>x<height>` (or throws `refusal`).
+function copyingDocument({ refusal = null } = {}) {
+  const canvases = [];
+  return {
+    canvases,
+    createElement(tagName) {
+      if (tagName !== 'canvas') {
+        return { className: '', setAttribute() {}, classList: { add() {}, remove() {} } };
+      }
+      const canvas = {
+        width: 0,
+        height: 0,
+        drawn: [],
+        // As a canvas: no context of an unknown kind.
+        getContext: (kind) => (kind === '2d' ? { drawImage: (source, ...box) => canvas.drawn.push({ source, box }) } : null),
+        toDataURL(type) {
+          if (refusal) {
+            throw refusal;
+          }
+          return `data:${type};copy-of-${canvas.width}x${canvas.height}`;
+        },
+      };
+      canvases.push(canvas);
+      return canvas;
+    },
   };
-  assert.equal(fallbackSeekTarget({ fallback: true, targetSec: 12.34 }, element), null);
+}
+
+// The progressive media at 40 s showed a 640x360 picture; the window there
+// answers with the complete file.
+async function completeFileOverPicture(document, { videoWidth = 640, videoHeight = 360 } = {}) {
+  const rendered = await renderPayload({ ...progressivePayload, url: MEDIA_URL, progressiveStartCs: 0 }, { document });
+  await flush();
+  rendered.element.videoWidth = videoWidth;
+  rendered.element.videoHeight = videoHeight;
+  rendered.state.progressive.player.seek(40);
+  const stream = rendered.fake.requests[rendered.fake.requests.length - 1].respond(200);
+  stream.push(PLAIN_HEAD);
+  await flush();
+  return rendered;
+}
+
+test('a_complete_file_keeps_the_last_picture_until_it_shows_its_own', async () => {
+  const document = copyingDocument();
+  const { element } = await completeFileOverPicture(document);
+
+  // A new source blanks the element until its first picture: the last one
+  // stays on screen as its poster meanwhile.
+  assert.equal(element.src, MEDIA_URL);
+  assert.equal(element.poster, 'data:image/jpeg;copy-of-640x360');
+  assert.deepEqual(document.canvases[0].drawn, [{ source: element, box: [0, 0, 640, 360] }]);
+  const listeners = (name) => (element.listeners[name] ?? []).length;
+  const before = { seeked: listeners('seeked'), loadeddata: listeners('loadeddata') };
+  element.time = 0;
+  element.dispatch('loadedmetadata');
+  element.dispatch('loadeddata');
+  assert.equal(element.poster, 'data:image/jpeg;copy-of-640x360', 'still loading the position');
+
+  element.dispatch('seeked');
+  assert.equal(element.poster, undefined, 'the file shows its own picture');
+  assert.deepEqual({ seeked: listeners('seeked'), loadeddata: listeners('loadeddata') }, before, 'nothing left behind');
 });
 
-test('a_stale_fallback_canplay_does_not_seek_a_new_window', async () => {
-  // A seek loaded a window (with `startCs`) on the element while the fallback
-  // `canplay` was pending: the absolute target would land on the window's own
-  // timeline, so the listener must not apply it.
-  const { element, state } = await renderFallback();
-  element.buffered = timeRanges([0, 20]);
-  element.currentTime = 0;
-  element.src = `${MEDIA_URL}&startCs=5000`;
+test('a_complete_file_from_the_start_drops_the_copy_with_its_first_picture', async () => {
+  const document = copyingDocument();
+  const { fake, element, state } = await renderPayload(
+    { ...progressivePayload, url: MEDIA_URL, progressiveStartCs: 0 },
+    { document },
+  );
+  await flush();
+  element.videoWidth = 320;
+  element.videoHeight = 180;
+  fake.requests[0].respond(200).push(PLAIN_HEAD);
+  await flush();
+  assert.equal(state.progressive, null);
+  assert.equal(element.poster, 'data:image/jpeg;copy-of-320x180');
+  const listeners = () => (element.listeners.loadeddata ?? []).length;
+  const before = listeners();
 
-  element.dispatch('canplay');
+  element.dispatch('loadedmetadata');
+  element.dispatch('loadeddata');
 
-  assert.equal(state.progressive.fallback, true);
-  assert.equal(element.currentTime, 0);
+  assert.equal(element.poster, undefined);
+  assert.equal(listeners(), before, 'nothing left behind');
 });
 
-test('fallback_reaches_the_wanted_position_once_it_is_buffered', async () => {
-  const { element, state, timers, clearedTimers } = await renderFallback();
-  const targetSec = state.progressive.targetSec;
-  assert.equal(targetSec, 12.34);
+test('a_complete_file_without_a_picture_to_copy_plays_at_once', async () => {
+  // A sound (no picture), and a picture the page may not read.
+  // No poster at all: the page would make one of any value (`undefined`
+  // included) an image to load.
+  for (const size of [{ videoWidth: 0 }, { videoHeight: 0 }]) {
+    const sound = copyingDocument();
+    const silent = await completeFileOverPicture(sound, size);
+    assert.equal(silent.element.src, MEDIA_URL);
+    assert.equal(sound.canvases.length, 0, JSON.stringify(size));
+    assert.equal('poster' in silent.element, false);
+  }
 
-  // Playing from 0 keeps going while the target is not buffered: nothing is
-  // paused, the guild countdown keeps driving the play.
-  element.dispatch('progress');
-  assert.equal(element.currentTime, 0);
-
-  element.buffered = timeRanges([0, targetSec + 2]);
-  element.dispatch('timeupdate');
-
-  assert.equal(element.currentTime, targetSec);
-  assert.equal((element.listeners.progress || []).length, 0, 'the progress listener is removed');
-  assert.equal((element.listeners.timeupdate || []).length, 0, 'the timeupdate listener is removed');
-  const watchTimer = timers.find((timer) => timer.delayMs === 60000);
-  assert.ok(watchTimer, 'the fallback waits at most a minute');
-  assert.ok(clearedTimers.includes(watchTimer.id), 'the give-up timer is cleared');
+  const refusing = copyingDocument({ refusal: new Error('SecurityError') });
+  const tainted = await completeFileOverPicture(refusing);
+  assert.equal(tainted.element.src, MEDIA_URL);
+  assert.equal('poster' in tainted.element, false);
+  assert.deepEqual(tainted.errors, []);
 });
 
-test('fallback_seeks_to_the_latest_seek_target', async () => {
-  const { element, state } = await renderFallback();
-  // A seek during the fallback (onSeek) updates the wanted position.
-  state.progressive.targetSec = 20;
-  element.buffered = timeRanges([0, 21]);
+test('a_complete_file_from_the_start_is_not_sought', async () => {
+  const { fake, element } = await renderPayload({ ...progressivePayload, url: MEDIA_URL, progressiveStartCs: 0 });
+  await flush();
+  const stream = fake.requests[0].respond(200);
+  stream.push(PLAIN_HEAD);
+  await flush();
+  const seeksBefore = element.seeks.length;
 
-  element.dispatch('progress');
+  element.dispatch('loadedmetadata');
+  element.dispatch('loadedmetadata');
 
-  assert.equal(element.currentTime, 20);
+  assert.equal(element.src, MEDIA_URL);
+  assert.equal(element.seeks.length, seeksBefore);
 });
 
-test('fallback_stops_waiting_after_a_minute', async () => {
-  const { element, state, timers } = await renderFallback();
-  const watchTimer = timers.find((timer) => timer.delayMs === 60000);
-  assert.ok(watchTimer);
+test('a_complete_file_seeks_once_to_the_position', async () => {
+  const { fake, element, state } = await renderPayload({ ...progressivePayload, url: MEDIA_URL, progressiveStartCs: 0 });
+  await flush();
+  state.progressive.player.seek(40);
+  const stream = fake.requests[fake.requests.length - 1].respond(200);
+  stream.push(PLAIN_HEAD);
+  await flush();
 
-  watchTimer.callback();
-  assert.equal((element.listeners.progress || []).length, 0);
+  element.time = 0;
+  element.dispatch('loadedmetadata');
+  element.time = 5;
+  element.dispatch('loadedmetadata');
 
-  element.buffered = timeRanges([0, state.progressive.targetSec + 1]);
-  element.dispatch('progress');
-  assert.equal(element.currentTime, 0, 'the target is abandoned after the one-minute wait');
+  assert.equal(element.currentTime, 5, 'a later load keeps its own position');
 });
 
-test('fallback_stops_when_a_new_play_replaces_the_progressive_state', async () => {
-  const { element, state } = await renderFallback();
-  const fallbackProgressive = state.progressive;
-  state.progressive = { url: MEDIA_URL, baseSec: 50, attempt: 0, targetSec: 50, fallback: true };
-  element.buffered = timeRanges([0, 60]);
+test('a_complete_file_that_cannot_play_is_logged', async () => {
+  const { fake, element, errors } = await renderPayload({ ...progressivePayload, url: MEDIA_URL, progressiveStartCs: 0 });
+  await flush();
+  const refusal = new Error('NotAllowedError');
+  element.play = () => Promise.reject(refusal);
+  const stream = fake.requests[0].respond(200);
+  stream.push(PLAIN_HEAD);
+  await flush();
 
-  element.dispatch('progress');
+  assert.deepEqual(errors, [['Complete media play failed:', refusal]]);
+});
 
-  assert.equal(fallbackProgressive.fallback, true);
-  assert.equal(element.currentTime, 0, 'the listener only follows the state object it was started for');
-  assert.equal((element.listeners.progress || []).length, 0);
-  assert.equal((element.listeners.timeupdate || []).length, 0);
+test('a_stream_played_without_player_is_replaced_and_dropped_cleanly', async () => {
+  const first = await renderPayload(progressivePayload, { env: null });
+  assert.equal(first.state.progressive.player, null);
+
+  await renderPayload({ kind: 'video', url: MEDIA_URL }, { state: first.state });
+  assert.equal(first.state.progressive, null);
+
+  for (const payload of [{ kind: 'video', url: MEDIA_URL }, progressivePayload]) {
+    const { state } = await renderPayload(payload, { env: null, attached: false });
+    assert.equal(state.progressive, null);
+  }
 });

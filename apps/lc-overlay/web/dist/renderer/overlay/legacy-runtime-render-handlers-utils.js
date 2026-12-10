@@ -152,6 +152,7 @@ export function createOverlayLegacyRuntimeRenderHandlersUtils() {
                 setPlaybackState: params.setPlaybackState,
                 clearOverlay: params.clearOverlay,
                 logAutoplayError: params.logError,
+                logMediaWarning: params.diagnosticsUtils.logWarning,
                 state: params.state,
                 requestGuildPause: params.requestGuildPause,
             });

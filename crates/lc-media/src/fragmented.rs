@@ -392,6 +392,8 @@ pub fn build_fragmented_args(job: &FragmentedJob) -> Vec<String> {
                 // A window can only enter a fragment that starts with a keyframe.
                 // The header waits for the first fragment, to tell when each
                 // track starts: a picture or a sound that starts late stays late.
+                // The overlay places such a track itself and relies on the form
+                // of these windows: see tests/window_form_ffmpeg.rs.
                 "frag_keyframe+empty_moov+delay_moov+default_base_moof",
                 "-frag_duration",
                 "500000",

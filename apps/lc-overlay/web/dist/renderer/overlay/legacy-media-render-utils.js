@@ -1,4 +1,6 @@
-import { fallbackSeekTarget, isPlayable, nextWindowRetry, progressiveBaseSec, windowUrl } from '../../../app/core/progressive-window.js';
+import { attachLoadingIndicator } from '../../../app/core/media-loading.js';
+import { createProgressivePlayer } from '../../../app/core/progressive-player.js';
+import { progressiveBaseSec } from '../../../app/core/progressive-window.js';
 /**
  * Box of a picture shown at `scalePercent` of its natural size, kept inside
  * `maxWidth` × `maxHeight` with its aspect ratio. `capped` tells whether the
@@ -76,28 +78,64 @@ function resolveJobId(jobId) {
     }
     return jobId;
 }
-// Positive `startCs` carried by the element source, or 0 when it has none.
-// Only a refused window is retried, never a failure of the stream from its
-// start (which the diagnostics keep handling as before).
-function currentWindowStartCs(url) {
-    if (typeof url !== 'string' || url === '') {
-        return 0;
-    }
-    try {
-        const value = Number(new URL(url).searchParams.get('startCs'));
-        return Number.isInteger(value) && value > 0 ? value : 0;
-    }
-    catch {
-        return 0;
-    }
-}
 // Delay before a live reconnects to the server's relay after its stream broke
 // (the relay restarts the platform stream and serves it again).
 export const LIVE_RECONNECT_DELAY_MS = 1500;
-// The fallback stream plays from 0 while the wanted position is not buffered
-// yet. After a minute the overlay stops trying to seek it there: the countdown
-// is driven by the guild, the play itself must not wait any longer.
-const FALLBACK_TARGET_TIMEOUT_MS = 60000;
+// A copy of the picture on screen, as an image URL, or `null` for a media
+// without one (a sound) or one the page may not read.
+function copyOfPicture(params, element) {
+    const page = params.document ?? globalThis.document;
+    const width = element.videoWidth;
+    const height = element.videoHeight;
+    if (!page || !(width > 0) || !(height > 0)) {
+        return null;
+    }
+    try {
+        const canvas = page.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        canvas.getContext('2d').drawImage(element, 0, 0, width, height);
+        return canvas.toDataURL('image/jpeg');
+    }
+    catch {
+        return null;
+    }
+}
+// The server served the complete file of a progressive media (its ingestion
+// ended): the element plays it as any ready media, from `positionSec`, and a
+// later seek moves inside it.
+//
+// A new source blanks the element until it shows a picture of its own: the
+// last picture stays on screen meanwhile, as the poster of the element.
+function playDirect(params, state, element, srcUrl, positionSec) {
+    if (state.activePlayableElement !== element) {
+        return;
+    }
+    state.progressive = null;
+    const poster = copyOfPicture(params, element);
+    if (poster !== null) {
+        element.poster = poster;
+    }
+    // The picture of the file, at the position, is on screen: once sought,
+    // else once loaded (a seek shows the start of the file first).
+    const shown = () => element.removeAttribute('poster');
+    element.addEventListener('loadedmetadata', () => {
+        if (element.currentTime !== positionSec) {
+            element.currentTime = positionSec;
+            element.addEventListener('seeked', shown, { once: true });
+        }
+        else {
+            element.addEventListener('loadeddata', shown, { once: true });
+        }
+    }, { once: true });
+    element.src = srcUrl;
+    if (state.guildPaused === true) {
+        return;
+    }
+    Promise.resolve(element.play()).catch((error) => {
+        params.logAutoplayError('Complete media play failed:', error);
+    });
+}
 export function createOverlayLegacyMediaRenderUtils() {
     // Space left in the display zone for the media itself: the zone minus the
     // header (author chip + countdown) and the caption footer.
@@ -192,8 +230,9 @@ export function createOverlayLegacyMediaRenderUtils() {
             return null;
         }
         const state = params.state && typeof params.state === 'object' ? params.state : {};
-        // A new media render supersedes the progressive window of the previous
+        // A new media render supersedes the progressive player of the previous
         // one; a play that renders no media resets it at the next render.
+        state.progressive?.player?.destroy();
         state.progressive = null;
         const mediaUrl = params.buildAuthorizedMediaUrl(mediaPayload.url);
         params.setActiveObjectUrl(null);
@@ -203,7 +242,6 @@ export function createOverlayLegacyMediaRenderUtils() {
             mediaKind: mediaPayload.kind,
             jobId: resolveJobId(params.payload?.jobId),
         });
-        element.src = mediaUrl;
         // A video with black bands shows only its picture; the file keeps them.
         if (mediaPayload.kind === 'video') {
             const viewBox = cropViewBox(mediaPayload.crop);
@@ -215,10 +253,45 @@ export function createOverlayLegacyMediaRenderUtils() {
         if (!(targetContainer instanceof HTMLElement)) {
             return null;
         }
+        // A live is played from where its stream is now: it has no offset, no
+        // end and no pause of its own (see docs/directs-live.md).
+        const isLive = mediaPayload.kind === 'live';
+        const schedule = typeof params.setTimeout === 'function' ? params.setTimeout : setTimeout;
+        const cancelScheduled = typeof params.clearTimeout === 'function' ? params.clearTimeout : clearTimeout;
+        // A media still being received plays through its own player, which
+        // keeps every window it fetched: the element never changes source.
+        const progressiveBase = isLive ? null : progressiveBaseSec(mediaPayload);
+        if (progressiveBase !== null) {
+            const player = createProgressivePlayer({
+                element,
+                url: mediaUrl,
+                baseSec: progressiveBase,
+                durationSec: mediaPayload.durationSec,
+                // The page itself provides Media Source, `fetch` and timers.
+                env: params.progressiveEnv || globalThis,
+                onDirect: (srcUrl, positionSec) => {
+                    playDirect(params, state, element, srcUrl, positionSec);
+                },
+                log: params.logMediaWarning,
+            });
+            // Without Media Source Extensions the stream plays as it comes,
+            // without seeking.
+            if (player === null) {
+                element.src = mediaUrl;
+            }
+            state.progressive = { url: mediaUrl, baseSec: progressiveBase, player };
+        }
+        else {
+            element.src = mediaUrl;
+        }
         let relayout = null;
+        let loading = null;
+        // What the media shows on screen: a sound shows its picture, if any.
+        let shown = mediaPayload.kind !== 'audio';
         // An audio with a picture shows it while it plays. It comes first so
         // the header layout measures it as the media.
         if (mediaPayload.kind === 'audio' && typeof mediaPayload.artworkUrl === 'string' && mediaPayload.artworkUrl !== '') {
+            shown = true;
             const artwork = document.createElement('img');
             artwork.className = 'overlay-media-artwork';
             artwork.alt = '';
@@ -227,6 +300,8 @@ export function createOverlayLegacyMediaRenderUtils() {
             }, { once: true });
             artwork.addEventListener('error', () => {
                 artwork.remove();
+                // Nothing of the sound is left on screen for the spinner.
+                loading?.node.remove();
                 params.scheduleMediaHeaderLayout();
             }, { once: true });
             artwork.src = params.buildAuthorizedMediaUrl(mediaPayload.artworkUrl);
@@ -242,6 +317,8 @@ export function createOverlayLegacyMediaRenderUtils() {
             onMediaReady: params.scheduleMediaHeaderLayout,
         });
         if (!attached) {
+            state.progressive?.player?.destroy();
+            state.progressive = null;
             return relayout;
         }
         params.scheduleMediaHeaderLayout();
@@ -249,9 +326,19 @@ export function createOverlayLegacyMediaRenderUtils() {
         if (mediaPayload.kind === 'image') {
             return applyDisplayScale(params, element, targetContainer, mediaPayload);
         }
-        // A live is played from where its stream is now: it has no offset, no
-        // end and no pause of its own (see docs/directs-live.md).
-        const isLive = mediaPayload.kind === 'live';
+        // Every played media that shows a picture has a spinner over it while
+        // it waits for data; it comes after the media, which the header layout
+        // measures as the first child.
+        const loadingDocument = params.document ?? globalThis.document;
+        loading = loadingDocument && shown
+            ? attachLoadingIndicator({
+                element,
+                container: targetContainer,
+                document: loadingDocument,
+                setTimeout: schedule,
+                clearTimeout: cancelScheduled,
+            })
+            : null;
         // A video takes the scale before it plays: its first frame already has
         // the size the overlay will show.
         if (mediaPayload.kind === 'video' || isLive) {
@@ -259,21 +346,10 @@ export function createOverlayLegacyMediaRenderUtils() {
         }
         const playableElement = element;
         params.setActivePlayableElement(playableElement);
-        if (!isLive) {
-            const progressiveBase = progressiveBaseSec(mediaPayload);
-            if (progressiveBase === null) {
-                params.applyMediaStartOffset(playableElement, params.resolveStartOffsetSec(mediaPayload));
-            }
-            else {
-                // The stream already begins at that position: seeking again
-                // with the legacy offset would skip a second time inside it.
-                state.progressive = {
-                    url: mediaPayload.url,
-                    baseSec: progressiveBase,
-                    attempt: 0,
-                    targetSec: progressiveBase
-                };
-            }
+        // A progressive stream already begins at its position: seeking again
+        // with the legacy offset would skip a second time inside it.
+        if (!isLive && progressiveBase === null) {
+            params.applyMediaStartOffset(playableElement, params.resolveStartOffsetSec(mediaPayload));
         }
         const requestGuildPause = typeof params.requestGuildPause === 'function' ? params.requestGuildPause : null;
         playableElement.addEventListener('playing', () => {
@@ -313,144 +389,6 @@ export function createOverlayLegacyMediaRenderUtils() {
                 requestGuildPause(true);
             }
         });
-        // A window can be refused for a while (HTTP 503, no free encoder). The
-        // same window is retried a few times, then the stream falls back to its
-        // start and seeks back once enough is buffered. This is not a media
-        // failure: diagnostics keep logging, and the overlay keeps the play.
-        const schedule = typeof params.setTimeout === 'function' ? params.setTimeout : setTimeout;
-        const playAfterWindowReload = () => {
-            if (state.guildPaused === true) {
-                return;
-            }
-            Promise.resolve(playableElement.play()).catch((error) => {
-                params.logAutoplayError('Progressive window play failed:', error);
-            });
-        };
-        playableElement.addEventListener('error', () => {
-            if (!state.progressive || state.progressive.fallback === true || state.progressive.retryTimer != null) {
-                return;
-            }
-            if (state.activePlayableElement !== playableElement) {
-                return;
-            }
-            const currentSrc = typeof playableElement.currentSrc === 'string' && playableElement.currentSrc !== ''
-                ? playableElement.currentSrc
-                : playableElement.src;
-            const windowStartCs = currentWindowStartCs(currentSrc);
-            const windowBaseCs = Math.round(Number(state.progressive.baseSec) * 100);
-            // A failure of the stream from its start (no `startCs`) keeps the
-            // existing diagnostics path; an error left over from another window
-            // does not count against the current one.
-            if (windowStartCs <= 0 || windowStartCs !== windowBaseCs) {
-                return;
-            }
-            state.progressive.attempt += 1;
-            const delay = nextWindowRetry(state.progressive.attempt);
-            if (delay !== null) {
-                const retryTimer = schedule(() => {
-                    if (state.progressive?.retryTimer !== retryTimer || state.activePlayableElement !== playableElement) {
-                        return;
-                    }
-                    state.progressive.retryTimer = null;
-                    try {
-                        if (typeof playableElement.load === 'function') {
-                            playableElement.load();
-                        }
-                    }
-                    catch (error) {
-                        params.logAutoplayError('Progressive window reload failed:', error);
-                        return;
-                    }
-                    playAfterWindowReload();
-                }, delay);
-                state.progressive.retryTimer = retryTimer;
-                return;
-            }
-            // Every retry was refused (a server without an encoder refuses
-            // every video window): play the stream from its start.
-            state.progressive.attempt = 0;
-            state.progressive.baseSec = 0;
-            state.progressive.fallback = true;
-            state.progressive.retryTimer = null;
-            const fallbackProgressive = state.progressive;
-            const cancelScheduled = typeof params.clearTimeout === 'function'
-                ? params.clearTimeout
-                : typeof clearTimeout === 'function' ? clearTimeout : () => { };
-            let fallbackWatchTimer = null;
-            const stopFallbackWatch = () => {
-                if (typeof playableElement.removeEventListener === 'function') {
-                    playableElement.removeEventListener('progress', onFallbackProgress);
-                    playableElement.removeEventListener('timeupdate', onFallbackProgress);
-                }
-                if (fallbackWatchTimer !== null) {
-                    cancelScheduled(fallbackWatchTimer);
-                    fallbackWatchTimer = null;
-                }
-            };
-            const seekFallbackTarget = () => {
-                const targetSec = fallbackSeekTarget(state.progressive, playableElement);
-                if (targetSec === null) {
-                    return false;
-                }
-                try {
-                    playableElement.currentTime = targetSec;
-                }
-                catch (error) {
-                    params.logAutoplayError('Progressive fallback seek failed:', error);
-                }
-                stopFallbackWatch();
-                return true;
-            };
-            const onFallbackProgress = () => {
-                if (state.progressive !== fallbackProgressive || state.progressive.fallback !== true || state.activePlayableElement !== playableElement) {
-                    stopFallbackWatch();
-                    return;
-                }
-                seekFallbackTarget();
-            };
-            playableElement.addEventListener('canplay', () => {
-                if (state.progressive !== fallbackProgressive || state.progressive.fallback !== true || state.activePlayableElement !== playableElement) {
-                    return;
-                }
-                // The fallback listener may only apply the absolute target on
-                // the fallback stream itself: a seek can have loaded a window
-                // on this element while the fallback `canplay` was pending.
-                const currentSrc = typeof playableElement.currentSrc === 'string' && playableElement.currentSrc !== ''
-                    ? playableElement.currentSrc
-                    : playableElement.src;
-                if (currentWindowStartCs(currentSrc) > 0) {
-                    return;
-                }
-                // First chance to reach the target; the `progress` listener
-                // keeps waiting when the target is not buffered yet.
-                const targetSec = Number(state.progressive.targetSec);
-                if (Number.isFinite(targetSec) && isPlayable(playableElement, targetSec, 0)) {
-                    try {
-                        playableElement.currentTime = targetSec;
-                    }
-                    catch (error) {
-                        params.logAutoplayError('Progressive fallback seek failed:', error);
-                    }
-                    stopFallbackWatch();
-                    return;
-                }
-                console.warn('progressive window unavailable: playing from the start');
-            }, { once: true });
-            playableElement.addEventListener('progress', onFallbackProgress);
-            playableElement.addEventListener('timeupdate', onFallbackProgress);
-            fallbackWatchTimer = schedule(stopFallbackWatch, FALLBACK_TARGET_TIMEOUT_MS);
-            try {
-                playableElement.src = windowUrl(state.progressive.url, 0);
-                if (typeof playableElement.load === 'function') {
-                    playableElement.load();
-                }
-            }
-            catch (error) {
-                params.logAutoplayError('Progressive fallback failed:', error);
-                return;
-            }
-            playAfterWindowReload();
-        });
         const startPaused = params.payload?.paused === true || state.guildPaused === true;
         if (startPaused) {
             state.guildPaused = true;
@@ -471,13 +409,15 @@ export function createOverlayLegacyMediaRenderUtils() {
             // The end of the stream is not the end of the live: the relay
             // restarts it, or the server stops the job (platform ended, Stop,
             // guard). Only that stop clears the overlay.
-            const schedule = typeof params.setTimeout === 'function' ? params.setTimeout : setTimeout;
             let reconnecting = false;
             const reconnect = () => {
                 if (reconnecting || state.activePlayableElement !== playableElement) {
                     return;
                 }
                 reconnecting = true;
+                // The element reports nothing during the delay: the spinner is
+                // held until the stream plays again.
+                loading?.hold();
                 schedule(() => {
                     reconnecting = false;
                     if (state.activePlayableElement !== playableElement) {

@@ -33,10 +33,7 @@ pub fn capture_devices() -> Result<Vec<CaptureDevice>, String> {
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(|e| e.message())?;
         // No default device is not an error: the list just has none marked.
-        let default = enumerator
-            .GetDefaultAudioEndpoint(eCapture, eConsole)
-            .ok()
-            .and_then(|device| device_id(&device).ok());
+        let default = default_id(&enumerator);
         let collection = enumerator
             .EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE)
             .map_err(|e| e.message())?;
@@ -60,6 +57,28 @@ pub fn capture_devices() -> Result<Vec<CaptureDevice>, String> {
     }
 }
 
+/// The default recording device (console role), as `GetId` names it;
+/// `None` when Windows has none. No microphone is opened.
+pub fn default_capture_endpoint() -> Option<String> {
+    let _com = ComScope::new(COINIT_MULTITHREADED);
+    // SAFETY: COM is initialised on this thread for the whole function; every
+    // interface is released when dropped.
+    unsafe {
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+        default_id(&enumerator)
+    }
+}
+
+/// # Safety
+/// COM must be initialised on this thread.
+unsafe fn default_id(enumerator: &IMMDeviceEnumerator) -> Option<String> {
+    enumerator
+        .GetDefaultAudioEndpoint(eCapture, eConsole)
+        .ok()
+        .and_then(|device| device_id(&device).ok())
+}
+
 /// # Safety
 /// COM must be initialised on this thread.
 pub(crate) unsafe fn device_id(device: &IMMDevice) -> windows::core::Result<String> {
@@ -76,4 +95,31 @@ pub(crate) unsafe fn friendly_name(device: &IMMDevice) -> Option<String> {
     let value = store.GetValue(&PKEY_Device_FriendlyName).ok()?;
     let name = value.to_string();
     (!name.is_empty()).then_some(name)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_default_microphone_is_one_of_the_microphones() {
+        // Read without opening a microphone; none on a machine without one.
+        let devices = capture_devices().unwrap();
+        let default = default_capture_endpoint();
+        assert_eq!(default.is_some(), !devices.is_empty());
+        if let Some(id) = &default {
+            // A capture endpoint (`{0.0.0.` names an output), one of those
+            // Windows lists as active.
+            assert!(id.starts_with("{0.0.1."), "{id}");
+            assert!(devices.iter().any(|device| &device.id == id), "{id}");
+        }
+        // The list marks it, and only it.
+        let marked: Vec<String> = devices
+            .into_iter()
+            .filter(|device| device.default)
+            .map(|device| device.id)
+            .collect();
+        assert_eq!(marked, default.into_iter().collect::<Vec<_>>());
+    }
 }

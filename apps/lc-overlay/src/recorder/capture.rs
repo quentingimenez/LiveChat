@@ -1,12 +1,12 @@
-//! The capture threads of the recorder (Windows): the clean microphone read
-//! from the APO's tap (A1), the soundboard's mix read from its engine's tap
-//! (A2) and one process loopback per application with an audio session
-//! (A3–A8), every block stamped by the performance counter and placed on
-//! the recorder's timeline.
+//! The capture threads of the recorder (Windows): the Windows default
+//! microphone, held open while the recorder runs (A1), the soundboard's mix
+//! read from its engine's tap (A2) and one process loopback per application
+//! with an audio session (A3–A8), every block stamped by the performance
+//! counter and placed on the recorder's timeline.
 //!
-//! The decisions (which processes to capture, stamps, retries, lanes) are
-//! the pure functions of [`super::sources`] and `lc-recorder`; this module
-//! only runs them against Windows.
+//! The decisions (which microphone and processes to capture, stamps,
+//! retries, lanes) are the pure functions of [`super::sources`] and
+//! `lc-recorder`; this module only runs them against Windows.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,18 +19,22 @@ use lc_recorder::{
     plan_captures, qpc_to_ticks, Clock, LaneStatus, Process, Recorder, StreamId, Track,
 };
 use lc_win_audio::{
-    now_ms, process_path, processes, qpc_frequency, qpc_now, render_sessions, MicLink,
-    ProcessLoopback,
+    default_capture_endpoint, now_ms, process_path, processes, qpc_frequency, qpc_now,
+    render_sessions, soundboard_endpoint, MicCapture, MicLink, ProcessLoopback,
 };
 
 use super::sources::{
-    app_key, app_label, capture_changes, replay_end, AppStream, MicTap, MixReader, Retry,
+    app_key, app_label, capture_changes, mic_source, replay_end, AppStream, HeldCapture, MicHolder,
+    MicStream, MicTap, MixReader, Retry,
 };
 
 /// The tap is read this often (it holds about five seconds).
 const MIC_POLL: Duration = Duration::from_millis(20);
 /// The APO's section is looked for again this often while it is missing.
 const MIC_RETRY: Duration = Duration::from_secs(2);
+/// The default microphone, and the one the soundboard's component is on,
+/// are checked this often.
+const MIC_CHECK: Duration = Duration::from_secs(1);
 /// The soundboard's tap is read this often (it holds two seconds).
 const MIX_POLL: Duration = Duration::from_millis(20);
 /// The soundboard is asked for a tap again this often while it has none
@@ -99,7 +103,7 @@ impl Engine {
     pub fn start(seconds: u32, mix: impl Fn() -> Option<MixTap> + Send + 'static) -> Engine {
         let shared = Arc::new(Shared::new(seconds));
         let threads = [
-            spawn("recorder-mic", &shared, mic),
+            spawn("recorder-mic", &shared, microphone),
             spawn("recorder-mix", &shared, move |shared| {
                 soundboard(shared, &mix)
             }),
@@ -154,38 +158,116 @@ fn spawn(
         .ok()
 }
 
-/// A1: the clean microphone, which the APO writes while an application
-/// uses the microphone.
-fn mic(shared: &Arc<Shared>) {
-    let mut link: Option<MicLink> = None;
-    let mut tap = MicTap::default();
+/// A1: the Windows default microphone, held open while the recorder runs,
+/// whether an application uses it or not ([`MicHolder`]). The soundboard's
+/// is read from the copy its component writes, without the soundboard's
+/// sounds (holding it open keeps the component writing), or from its
+/// packets while that copy stands still; another one is recorded as
+/// Windows gives it. The source is checked again every [`MIC_CHECK`].
+fn microphone(shared: &Arc<Shared>) {
+    let mut holder = MicHolder::<MicCapture>::default();
+    let mut copy = CopyReader::default();
+    let mut restart = || shared.recorder().end_stream(StreamId::Mic);
+    let mut checked: Option<Instant> = None;
     loop {
-        if link.is_none() {
-            match MicLink::open() {
-                Ok(opened) => {
-                    link = Some(opened);
-                    tap.restart();
-                }
-                Err(_) => {
-                    if !shared.wait(MIC_RETRY) {
-                        return;
-                    }
-                    continue;
-                }
+        if checked.is_none_or(|at| at.elapsed() >= MIC_CHECK) {
+            checked = Some(Instant::now());
+            let wanted = mic_source(
+                default_capture_endpoint().as_deref(),
+                soundboard_endpoint().as_deref(),
+            );
+            let open = |id: &str, record| start_mic(shared, id, record);
+            if let Err(error) = holder.follow(wanted, now_ms(), open, &mut restart) {
+                tracing::debug!(%error, "enregistreur : capture du micro refusée");
+            }
+            if !holder.reads_copy() {
+                copy.close();
             }
         }
-        if let Some(open) = &link {
-            tap.read(
-                &open.view(),
-                now_ticks,
-                shared.clock,
-                &mut shared.recorder(),
-            );
-        }
-        if !shared.wait(MIC_POLL) {
+        let pause = if holder.reads_copy() {
+            let samples = copy.fetch();
+            let now = now_ticks();
+            if holder.copy(samples, now_ms(), &mut restart) {
+                copy.tap.place(now, shared.clock, &mut shared.recorder());
+            }
+            MIC_POLL
+        } else {
+            checked.map_or(MIC_CHECK, |at| MIC_CHECK.saturating_sub(at.elapsed()))
+        };
+        if !shared.wait(pause) {
             return;
         }
     }
+}
+
+impl HeldCapture for MicCapture {
+    fn is_running(&self) -> bool {
+        MicCapture::is_running(self)
+    }
+}
+
+/// The copy of the soundboard's microphone its component writes (the APO's
+/// tap).
+#[derive(Default)]
+struct CopyReader {
+    link: Option<MicLink>,
+    tap: MicTap,
+    /// The section is not looked for again before then.
+    next_open: Option<Instant>,
+}
+
+impl CopyReader {
+    /// Takes what the copy gave since the last call: none while its section
+    /// is missing, looked for again every [`MIC_RETRY`].
+    fn fetch(&mut self) -> usize {
+        if self.link.is_none() {
+            if self.next_open.is_some_and(|at| Instant::now() < at) {
+                return 0;
+            }
+            match MicLink::open() {
+                Ok(opened) => {
+                    self.link = Some(opened);
+                    self.tap.restart();
+                    self.next_open = None;
+                }
+                Err(_) => {
+                    self.next_open = Some(Instant::now() + MIC_RETRY);
+                    return 0;
+                }
+            }
+        }
+        self.link
+            .as_ref()
+            .map_or(0, |link| self.tap.fetch(&link.view()))
+    }
+
+    fn close(&mut self) {
+        self.link = None;
+        self.next_open = None;
+    }
+}
+
+/// Opens microphone `id`. Its packets go to lane A1 while `record` is set,
+/// read with the recorder locked; else the stream only keeps the
+/// soundboard's component running.
+fn start_mic(
+    shared: &Arc<Shared>,
+    id: &str,
+    record: Arc<AtomicBool>,
+) -> Result<MicCapture, String> {
+    let mut stream = MicStream::default();
+    let sink = Arc::clone(shared);
+    MicCapture::start(id, move |packet| {
+        let mut recorder = sink.recorder();
+        stream.offer(
+            record.load(Ordering::Relaxed),
+            packet.ticks,
+            packet.discontinuity,
+            packet.samples,
+            sink.clock,
+            &mut recorder,
+        );
+    })
 }
 
 /// A2: the soundboard's mix, read from its engine's tap. A tap is asked for
@@ -277,7 +359,7 @@ fn apps(shared: &Arc<Shared>) {
                 if shared.stopping() {
                     return;
                 }
-                if !retry.allows(pid, now) {
+                if !retry.allows(&pid, now) {
                     continue;
                 }
                 let exe = wanted.exes.get(&pid).map_or("", String::as_str);

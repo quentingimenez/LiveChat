@@ -16,7 +16,7 @@ export const RECORDER_SECONDS = [5, 10, 15, 30, 45, 60, 90, 120];
 export const RECORDER_HINT =
   'Le micro, la soundboard et chaque appli qui joue du son (jeu, Discord…) sont gardés en mémoire, chacun sur sa piste. Rien n’est écrit sur le disque ni envoyé tant que tu ne sauves pas.';
 export const RECORDER_MIC_HINT =
-  'Le micro n’est entendu que pendant qu’une appli l’utilise (Discord, OBS…), avec le composant micro de LiveChat installé.';
+  'Le micro par défaut de Windows est écouté en continu, même quand aucune appli ne l’utilise.';
 export const RECORDER_SAVE_HINT =
   'Ouvre dans l’éditeur de montage les pistes qui ont du son, une par source : coupe, règle les volumes, puis ajoute le résultat au board.';
 

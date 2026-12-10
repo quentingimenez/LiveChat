@@ -109,12 +109,18 @@ export function renderRecorder(settings) {
       loadRecorderStatus();
     },
   });
+  // The select keeps the focus after a choice, so the page is not
+  // repainted: its hint is rewritten here.
+  const durationText = hint(durationHint(recorder.seconds));
   const seconds = h(
     'select',
     {
       id: 'settings-recorder-seconds',
       class: 'field',
-      onChange: (event) => applyPatch(recorderSecondsPatch(event.target.value)),
+      onChange: (event) => {
+        durationText.querySelector('.settings-hint').textContent = durationHint(Number(event.target.value));
+        return applyPatch(recorderSecondsPatch(event.target.value));
+      },
     },
     recorderSecondsOptions(recorder.seconds).map((value) => h('option', { value: String(value) }, formatSeconds(value))),
   );
@@ -126,7 +132,7 @@ export function renderRecorder(settings) {
   );
   return section(RECORDER_SECTION_TITLE, [
     switchRow('Garder les dernières secondes', enabled, 'settings-recorder-enabled', RECORDER_HINT),
-    controlRow('Durée', [seconds, hint(durationHint(recorder.seconds))], 'settings-recorder-seconds'),
+    controlRow('Durée', [seconds, durationText], 'settings-recorder-seconds'),
     controlRow('État', [h('span', { id: STATUS_ID, role: 'status' }, recorderStatusText(status)), hint(RECORDER_MIC_HINT)]),
     controlRow('Replay', [save, hint(RECORDER_SAVE_HINT)]),
   ]);

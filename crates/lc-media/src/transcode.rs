@@ -54,10 +54,17 @@ pub const MIN_CAPPED_VIDEO_BITS_PER_SEC: u64 = 300_000;
 /// A size cap at least this high (bits per second) is left out: no H.264
 /// encode of the overlay's media reaches it, the render stays as it was.
 pub const UNCAPPED_VIDEO_BITS_PER_SEC: u64 = 100_000_000;
+/// Seconds of the peak bitrate the encoder's buffer holds (`-bufsize`). The
+/// buffer starts nearly full (90 % with libx264): an encode may spend it on
+/// top of the peak bitrate over its length, which a short output feels most.
+pub const CAP_BUFFER_SEC: u64 = 2;
 
 /// Peak video bitrate, in bits per second, that keeps a render of
 /// `output_sec` seconds, with `audio_bits_per_sec` of audio, under
-/// `max_size_bytes` (`MEDIA_MAX_SIZE_MB`).
+/// `max_size_bytes` (`MEDIA_MAX_SIZE_MB`): what the limit leaves after the
+/// audio, spread over the output and the encoder's buffer
+/// ([`CAP_BUFFER_SEC`]). Over the output alone, 8 s of 1080p under 3 MB
+/// weighed 3 037 198 bytes.
 ///
 /// `None` when no cap is needed: a length unknown or not positive (nothing
 /// to spread the limit over; the size guard still holds), or a cap so high
@@ -71,8 +78,9 @@ pub fn video_bitrate_cap(
     if !(output_sec.is_finite() && output_sec > 0.0) {
         return None;
     }
-    let total = max_size_bytes as f64 * 8.0 * SIZE_CAP_SHARE / output_sec;
-    let video = total - audio_bits_per_sec as f64;
+    let bits = max_size_bytes as f64 * 8.0 * SIZE_CAP_SHARE;
+    let video =
+        (bits - audio_bits_per_sec as f64 * output_sec) / (output_sec + CAP_BUFFER_SEC as f64);
     if video >= UNCAPPED_VIDEO_BITS_PER_SEC as f64 {
         return None;
     }
@@ -83,21 +91,22 @@ pub fn video_bitrate_cap(
 /// `-maxrate`/`-bufsize` of [`video_bitrate_cap`] for an H.264 render of
 /// `output_sec` seconds: libx264 then constrains its CRF, and NVENC its
 /// constant-quality VBR ([`nvenc_quality_args`], `-rc vbr`, the mode whose
-/// peak `-maxrate` sets), to that peak over a two-second buffer. Empty when
-/// no cap is needed.
+/// peak `-maxrate` sets), to that peak over a buffer of [`CAP_BUFFER_SEC`].
+/// Empty when no cap is needed.
 pub fn video_size_cap_args(max_size_bytes: u64, output_sec: f64, with_audio: bool) -> Vec<String> {
     let audio = if with_audio { AUDIO_BITS_PER_SEC } else { 0 };
     video_cap_args(video_bitrate_cap(max_size_bytes, output_sec, audio))
 }
 
-/// `-maxrate` at `cap` over a two-second `-bufsize`; empty without a cap.
+/// `-maxrate` at `cap` over a `-bufsize` of [`CAP_BUFFER_SEC`]; empty without
+/// a cap.
 pub fn video_cap_args(cap: Option<u64>) -> Vec<String> {
     match cap {
         Some(cap) => vec![
             "-maxrate".to_string(),
             cap.to_string(),
             "-bufsize".to_string(),
-            cap.saturating_mul(2).to_string(),
+            cap.saturating_mul(CAP_BUFFER_SEC).to_string(),
         ],
         None => Vec::new(),
     }
@@ -1595,23 +1604,27 @@ mod tests {
     }
 
     /// The peak video bitrate that holds a render to the size limit: 90 % of
-    /// the limit spread over the output's length, less the audio; nothing for
-    /// a cap no encode reaches or a length it cannot be spread over; never
-    /// below the floor, never negative, for a limit too low.
+    /// the limit less the audio, spread over the output's length and the
+    /// encoder's two-second buffer; nothing for a cap no encode reaches or a
+    /// length it cannot be spread over; never below the floor, never
+    /// negative, for a limit too low.
     #[test]
     fn the_size_cap_spreads_the_limit_over_the_output_and_stays_defined() {
         const GIB: u64 = 1024 * 1024 * 1024;
         // An hour under 2 GiB, with and without its audio.
         assert_eq!(
             video_bitrate_cap(2 * GIB, 3_600.0, 192_000),
-            Some(4_102_967)
+            Some(4_100_689)
         );
-        assert_eq!(video_bitrate_cap(2 * GIB, 3_600.0, 0), Some(4_294_967));
-        // The edge of the uncapped zone: 90 % of 125 MB over 9 s is 100 Mb/s
-        // exactly, left out; one more second of output is capped.
+        assert_eq!(video_bitrate_cap(2 * GIB, 3_600.0, 0), Some(4_292_582));
+        // The edge of the uncapped zone: 90 % of 125 MB over 7 s and the
+        // buffer is 100 Mb/s exactly, left out; one more second is capped.
         let limit = 125_000_000;
-        assert_eq!(video_bitrate_cap(limit, 9.0, 0), None);
-        assert_eq!(video_bitrate_cap(limit, 10.0, 0), Some(90_000_000));
+        assert_eq!(video_bitrate_cap(limit, 7.0, 0), None);
+        assert_eq!(video_bitrate_cap(limit, 8.0, 0), Some(90_000_000));
+        // A short output: the buffer weighs as much as the output's length.
+        // 3 MB over 8 s: 2.0064 Mb/s, where the output alone gave 2.508.
+        assert_eq!(video_bitrate_cap(3_000_000, 8.0, 192_000), Some(2_006_400));
         // A short render under 2 GiB is not touched.
         assert_eq!(video_bitrate_cap(2 * GIB, 30.0, 192_000), None);
         // A limit too low for the length: the floor, not a negative rate.
@@ -1620,7 +1633,7 @@ mod tests {
             Some(MIN_CAPPED_VIDEO_BITS_PER_SEC)
         );
         // Just above the floor, the computed rate is kept.
-        assert_eq!(video_bitrate_cap(500_000, 10.0, 0), Some(360_000));
+        assert_eq!(video_bitrate_cap(600_000, 10.0, 0), Some(360_000));
         // No length to spread the limit over: no cap, no division by zero.
         for output_sec in [0.0, -0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             assert_eq!(
@@ -1643,12 +1656,13 @@ mod tests {
         const GIB: u64 = 1024 * 1024 * 1024;
         assert_eq!(
             video_size_cap_args(2 * GIB, 3_600.0, true),
-            ["-maxrate", "4102967", "-bufsize", "8205934"]
+            ["-maxrate", "4100689", "-bufsize", "8201378"]
         );
         assert_eq!(
             video_size_cap_args(2 * GIB, 3_600.0, false),
-            ["-maxrate", "4294967", "-bufsize", "8589934"]
+            ["-maxrate", "4292582", "-bufsize", "8585164"]
         );
+        assert_eq!(CAP_BUFFER_SEC, 2);
         assert!(video_size_cap_args(2 * GIB, 30.0, true).is_empty());
         assert_eq!(size_guard_args(2 * GIB), ["-fs", "2147483649"]);
         assert_eq!(size_guard_args(u64::MAX), ["-fs", &u64::MAX.to_string()]);

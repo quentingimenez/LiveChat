@@ -551,18 +551,25 @@ paramétrable en interne (`run_command_with_limit`, privé) pour les tests.
   (48 min de sortie) pesait déjà 3,3 Go à 7 min d'encodage, et elle était
   refusée au bout de 9 min.
   - Plafond de débit (`transcode::video_size_cap_args`) : `-maxrate` = 90 % de
-    la limite répartis sur la durée de **sortie** (après coupes et vitesse ;
-    la durée du montage), moins les 192 kb/s de l'audio s'il y en a ;
-    `-bufsize` = 2 × `-maxrate`. libx264 garde son CRF sous ce plafond, NVENC
-    son VBR à qualité constante (`-rc vbr -cq 23`, mode où `-maxrate` borne le
-    débit de crête). Plafond d'au moins 100 Mb/s : omis, le rendu est inchangé
-    (avec 2 Go, toute sortie de moins de 2 min 34 environ). Durée nulle,
-    négative ou non finie : pas de plafond. Limite trop basse pour la durée :
-    plancher de 300 kb/s, jamais une valeur négative. Une heure de vidéo avec
-    son sous 2 Go : 4,1 Mb/s. Mesure (10/12, libx264) : l'édition de 48 min
-    ci-dessus sort à 1,79 Gio (vidéo à 5,18 Mb/s pour un plafond de
-    5,18 Mb/s), rendue en 12 min ; image du milieu face à la même image de
-    la source : SSIM 0,97, PSNR 46 dB.
+    la limite, moins les 192 kb/s de l'audio s'il y en a sur toute la durée,
+    répartis sur la durée de **sortie** (après coupes et vitesse ; la durée
+    du montage) **plus 2 s** (`transcode::CAP_BUFFER_SEC`) ; `-bufsize` =
+    2 × `-maxrate`. Le tampon de l'encodeur part presque plein (90 % avec
+    libx264) : il s'ajoute au débit de crête sur la durée, ce qui pèse sur une
+    sortie courte. Réparti sur la seule durée de sortie, le plafond laissait
+    8 s de 1080p peser 3 037 198 octets pour une limite de 3 000 000, refusés.
+    libx264 garde son CRF sous ce plafond, NVENC son VBR à qualité constante
+    (`-rc vbr -cq 23`, mode où `-maxrate` borne le débit de crête). Plafond
+    d'au moins 100 Mb/s : omis, le rendu est inchangé (avec 2 Go, toute
+    sortie de moins de 2 min 32 environ). Durée nulle, négative ou non finie :
+    pas de plafond. Limite trop basse pour la durée : plancher de 300 kb/s,
+    jamais une valeur négative. Une heure de vidéo avec son sous 2 Go :
+    4,1 Mb/s. Mesures (10/12, libx264, bruit 1080p, `edit_ffmpeg`) : 8 s sous
+    3 Mo à 81,8 % de la limite, 14,4 s sous 4 Mio à 84,4 %, 30 s sous 8 Mo à
+    82,5 %. L'édition de 48 min ci-dessus sortait à 1,79 Gio (vidéo à
+    5,18 Mb/s, le plafond d'alors), rendue en 12 min ; image du milieu face à
+    la même image de la source : SSIM 0,97, PSNR 46 dB.
+    test, Unix).
   - Garde-fou (`transcode::size_guard_args`) : `-fs <limite + 1>` sur toute
     sortie (vidéo, MP3, GIF). ffmpeg s'arrête au premier octet au-delà de la
     limite au lieu d'encoder tout le média ; le fichier coupé dépasse la

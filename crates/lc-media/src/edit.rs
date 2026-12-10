@@ -1655,10 +1655,13 @@ mod tests {
         assert_eq!(plan.output_duration_sec, 2_880.0);
         let args = args_for(&plan);
         let cap: u64 = value_of(&args, "-maxrate").parse().unwrap();
-        // 90 % of 2 GiB over 48 minutes, less the 192 kb/s of the audio.
-        assert_eq!(cap, 5_176_709);
+        // 90 % of 2 GiB less the 192 kb/s of the audio, over 48 minutes and
+        // the encoder's two-second buffer.
+        assert_eq!(cap, 5_173_116);
         assert_eq!(value_of(&args, "-bufsize"), (2 * cap).to_string());
-        let output_bits = (cap + 192_000) as f64 * plan.output_duration_sec;
+        // The output at its peak, its full buffer spent on top.
+        let output_bits =
+            cap as f64 * (plan.output_duration_sec + 2.0) + 192_000.0 * plan.output_duration_sec;
         assert!(output_bits < max_size as f64 * 8.0, "{output_bits}");
         assert_size_guard(&args, max_size);
 
@@ -1695,8 +1698,8 @@ mod tests {
             ..video(3_900.0)
         };
         let silent = args_for(&recipe(r#"{"speed":1.25}"#).plan(&silent).unwrap());
-        // 90 % of 2 GiB over 52 minutes, all of it for the picture.
-        assert_eq!(value_of(&silent, "-maxrate"), "4955731");
+        // 90 % of 2 GiB over 52 minutes and the buffer, all for the picture.
+        assert_eq!(value_of(&silent, "-maxrate"), "4952556");
 
         let audio = args_for(&recipe("{}").plan(&audio(3_900.0)).unwrap());
         assert_eq!(value_of(&audio, "-c:a"), "libmp3lame");
@@ -2229,13 +2232,13 @@ mod tests {
             .expect("capped");
         assert_eq!(
             args[at + 1],
-            "6393170",
+            "6389893",
             "2 × 90 % of 2 GiB over 65 min, minus the PCM"
         );
-        assert_eq!(args[at + 2..at + 4], ["-bufsize", "12786340"]);
+        assert_eq!(args[at + 2..at + 4], ["-bufsize", "12779786"]);
         assert!(args
             .join(" ")
-            .ends_with("-maxrate 6393170 -bufsize 12786340 piece.mkv"));
+            .ends_with("-maxrate 6389893 -bufsize 12779786 piece.mkv"));
         let mut silent_source = video(3_900.0);
         silent_source.has_audio = false;
         let silent = recipe(r#"{"reverse":true}"#).plan(&silent_source).unwrap();
@@ -2244,7 +2247,7 @@ mod tests {
             .iter()
             .position(|arg| arg == "-maxrate")
             .expect("capped");
-        assert_eq!(args[at + 1], "7929170", "no sound to count");
+        assert_eq!(args[at + 1], "7925106", "no sound to count");
         // A short reversed video keeps its near-lossless pieces.
         let short = recipe(r#"{"reverse":true}"#).plan(&video(60.0)).unwrap();
         assert!(!piece_args(&short).iter().any(|arg| arg == "-maxrate"));

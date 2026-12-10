@@ -619,18 +619,32 @@ async fn a_long_video_is_reversed_in_pieces() {
 /// 20 s of 640×360 noise at 30 fps, with a sine track: x264 cannot squeeze
 /// it, an ultrafast encode of it weighs tens of megabytes.
 fn noisy_video(config: &MediaConfig, directory: &Path) -> PathBuf {
-    let path = directory.join("noisy.mp4");
+    noisy_video_sized(config, directory, "noisy.mp4", 20, "640x360")
+}
+
+/// `seconds` of noise of `size` with a sine track: no encoder at a sane
+/// quality compresses it, so a size cap always binds.
+fn noisy_video_sized(
+    config: &MediaConfig,
+    directory: &Path,
+    name: &str,
+    seconds: u32,
+    size: &str,
+) -> PathBuf {
+    let path = directory.join(name);
+    let picture = format!("testsrc2=duration={seconds}:size={size}:rate=30,noise=alls=40:allf=t");
+    let sound = format!("sine=frequency=440:duration={seconds}");
     ffmpeg(
         config,
         &[
             "-f",
             "lavfi",
             "-i",
-            "testsrc2=duration=20:size=640x360:rate=30,noise=alls=40:allf=t",
+            &picture,
             "-f",
             "lavfi",
             "-i",
-            "sine=frequency=440:duration=20",
+            &sound,
             "-c:v",
             "libx264",
             "-preset",
@@ -679,6 +693,33 @@ async fn an_edit_is_capped_to_fit_the_size_limit() {
     assert!(size <= limit, "{size} octets pour une limite de {limit}");
     assert_duration(&probed, 14.4);
     assert!(probed.has_video && probed.has_audio);
+
+    // Short outputs too: the encoder starts with its buffer 90 % full, close
+    // to two seconds of the peak bitrate on top of the rest. Spread over the
+    // output alone, the limit let 8 s of 1080p weigh 3 037 198 bytes for a
+    // limit of 3 000 000, refused.
+    let video = noisy_video_sized(
+        &config,
+        directory.path(),
+        "noisy-1080p.mp4",
+        30,
+        "1920x1080",
+    );
+    for (recipe, output_sec, limit) in [
+        (r#"{"segments":[[0,8]]}"#, 8.0, 3_000_000_u64),
+        (NOISY_EDIT, 14.4, 4 * 1024 * 1024),
+        (r#"{"segments":[[0,30]]}"#, 30.0, 8_000_000),
+    ] {
+        let mut capped = config.clone();
+        capped.download.max_size_bytes = limit;
+        let pipeline = MediaPipeline::new(capped).unwrap();
+        let (probed, path, _kept) = render(&pipeline, &video, MediaKind::Video, recipe).await;
+        let size = std::fs::metadata(&path).unwrap().len();
+        let share = 100.0 * size as f64 / limit as f64;
+        println!("{output_sec} s en 1080p : {size} octets, {share:.1} % de {limit}");
+        assert!(size <= limit, "{output_sec} s : {size} octets pour {limit}");
+        assert_duration(&probed, output_sec);
+    }
 }
 
 /// An edit that cannot fit even at the lowest peak bitrate: ffmpeg stops at

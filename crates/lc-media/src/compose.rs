@@ -1268,9 +1268,9 @@ mod tests {
             &sources,
             "libx264",
         );
-        // 90 % of 2 GiB over an hour, less the 192 kb/s of the audio.
-        assert_eq!(value_of(&long, "-maxrate"), "4102967");
-        assert_eq!(value_of(&long, "-bufsize"), "8205934");
+        // 90 % of 2 GiB less the audio, over an hour and the 2 s buffer.
+        assert_eq!(value_of(&long, "-maxrate"), "4100689");
+        assert_eq!(value_of(&long, "-bufsize"), "8201378");
         guard(&long);
         let nvenc = render(
             vec![clip(0, ComposeTrack::Video, 0.0, 0.0, MAX_PROJECT_SEC)],
@@ -1278,7 +1278,7 @@ mod tests {
             crate::transcode::NVENC_ENCODER,
         );
         assert_eq!(value_of(&nvenc, "-rc"), "vbr");
-        assert_eq!(value_of(&nvenc, "-maxrate"), "4102967");
+        assert_eq!(value_of(&nvenc, "-maxrate"), "4100689");
 
         let short = render(
             vec![clip(0, ComposeTrack::Video, 0.0, 0.0, 30.0)],

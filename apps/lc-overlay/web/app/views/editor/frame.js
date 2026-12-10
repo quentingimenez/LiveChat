@@ -39,6 +39,8 @@ export function openEditorFrame({ title, titleValue = '', rename = null }) {
   const root = document.getElementById('dialog-root');
   let editor = null; // { onKey(event, typing) -> handled, isDirty(), undo(), redo(), canUndo(), canRedo(), destroy(), closeLayers()? }
   let closed = false;
+  // A busy message covers the editor: work is being saved or sent.
+  let busy = false;
   // Called once when the frame closes, before any editor is built (a media
   // still being imported keeps the frame waiting).
   const closeHandlers = new Set();
@@ -163,7 +165,11 @@ export function openEditorFrame({ title, titleValue = '', rename = null }) {
     }
     event.stopPropagation();
     if (!veil.hidden) {
-      if (event.key === 'Escape') {
+      // A busy message holds every key until its work is done: nothing under
+      // it may change what is being saved. A dialog closes on Escape.
+      if (busy) {
+        event.preventDefault();
+      } else if (event.key === 'Escape') {
         event.preventDefault();
         hideVeil();
       }
@@ -271,8 +277,10 @@ export function openEditorFrame({ title, titleValue = '', rename = null }) {
         ),
       );
     },
-    // A blocking message over the whole editor (export in progress, failure).
+    // A blocking message over the whole editor while work is saved or sent.
+    // Only `setBusy(null)` (or closing) takes it away.
     setBusy(text) {
+      busy = Boolean(text);
       if (!text) {
         veil.hidden = true;
         return;

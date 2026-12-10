@@ -1854,7 +1854,9 @@ test('les pistes envoyées, le montage part sur le board sous son titre et l’�
   assert.equal(body.recipe.normalize, true, 'plusieurs pistes mixées : le serveur égalise le volume');
   // While the server answers, nothing can be sent twice.
   assert.equal(editor.querySelector('.editor-actions').querySelectorAll('button').length, 0);
-  assert.equal(editor.querySelector('.editor-status').textContent, 'Envoi du montage…');
+  const veil = editor.querySelector('.editor-veil');
+  assert.equal(veil.hidden, false, 'le message couvre l’éditeur');
+  assert.equal(veil.textContent, 'Envoi du montage…');
 
   answer({ ok: true, status: 202, body: { ingestionId: 'ingestion-1' } });
   await flush();
@@ -1879,6 +1881,148 @@ test('un montage refusé par le serveur le dit et l’éditeur reste ouvert pour
   assert.equal(errors.length, 1);
   assert.ok(errors[0].message, 'le refus est expliqué');
   assert.equal(saveButton(editor).disabled, false, 'le bouton revient pour réessayer');
+});
+
+// A montage of one sent file, whose board list answers when `holdList()`'s
+// gate opens (at once without it), and whose sends wait for `answer`.
+async function openSendableMontage() {
+  resetWorld();
+  state.info = { permissions: { addMedia: true } };
+  const jingle = boardAudio('item-5', 'Jingle', {});
+  const sends = { answer: null };
+  const { files, server } = filesWithServer(['micro.flac'], {
+    compose: () =>
+      new Promise((resolve) => {
+        sends.answer = resolve;
+      }),
+  });
+  let held = null;
+  const upstream = window.__TAURI_INTERNALS__.invoke;
+  window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+    const payload = (args && args.payload) || {};
+    if (command === 'guild_api' && payload.method === 'GET' && payload.path.startsWith('/overlay/media-board/items?')) {
+      if (held) {
+        await held.opened;
+      }
+      return { ok: true, status: 200, body: { items: [jingle] } };
+    }
+    return upstream(command, args);
+  };
+  dom.setMediaMetadata(jingle.mediaUrl, { durationSec: 6, videoWidth: 0 });
+  await openMontageFromFiles(files, { title: 'Live' });
+  await flush();
+  return {
+    editor: openedEditor(),
+    server,
+    sends,
+    holdList: () => (held = gate()),
+  };
+}
+
+// Whether the frame holds `key` (its default action does not happen).
+function keyHeld(key) {
+  let held = false;
+  dom.document.dispatchEvent({
+    type: 'keydown',
+    key,
+    target: null,
+    preventDefault() {
+      held = true;
+    },
+    stopPropagation() {},
+  });
+  return held;
+}
+
+const REFUSED = { ok: false, status: 422, body: { error: 'invalid_recipe', message: 'Recette refusée.' } };
+
+// While the montage is sent, its message covers the editor: a board list
+// asked just before does not open over it, and no key lifts the message or
+// reaches what lies under it, so nothing changes the montage being sent.
+test('pendant l’envoi du montage, aucune liste ne s’ouvre et aucune touche ne lève le message', async () => {
+  const bus = documentEventBus();
+  try {
+    const { editor, server, sends, holdList } = await openSendableMontage();
+    const root = dom.document.getElementById('dialog-root');
+    const veil = editor.querySelector('.editor-veil');
+    const list = holdList();
+    askForBoardList(editor);
+    await flush();
+    saveButton(editor).click();
+    await flush();
+    assert.equal(server.composes.length, 1);
+    assert.equal(veil.hidden, false);
+    list.open();
+    await flush();
+    assert.equal(root.querySelector('.montage-board-picker'), null, 'la liste demandée juste avant ne s’ouvre pas');
+    assert.equal(bus.count('livechat:items'), 0);
+    for (const key of ['Escape', 'Tab', 'Enter', 's']) {
+      assert.equal(keyHeld(key), true, `${key} est retenue`);
+    }
+    assert.equal(veil.hidden, false, 'Échap ne lève pas le message');
+    assert.equal(veil.textContent, 'Envoi du montage…');
+    sends.answer({ ok: true, status: 202, body: { ingestionId: 'ingestion-1' } });
+    await flush();
+    assert.equal(openedEditor(), null);
+    assert.equal(root.querySelector('.montage-board-picker'), null);
+    assert.deepEqual(errorToasts(), []);
+  } finally {
+    bus.restore();
+  }
+});
+
+// A refused send gives the editor back as it was: the list open when the
+// send started closed under the message, a list asked before it does not
+// come back, and the editor works again (keys, the list, Escape).
+test('un envoi refusé rend l’éditeur utilisable, sans la liste demandée avant', async () => {
+  const bus = documentEventBus();
+  try {
+    const { editor, server, sends, holdList } = await openSendableMontage();
+    const root = dom.document.getElementById('dialog-root');
+    const veil = editor.querySelector('.editor-veil');
+    askForBoardList(editor);
+    await flush();
+    assert.ok(root.querySelector('.montage-board-picker'));
+    saveButton(editor).click();
+    await flush();
+    assert.equal(root.querySelector('.montage-board-picker'), null, 'la liste ouverte se ferme sous le message');
+    sends.answer(REFUSED);
+    await flush();
+    assert.equal(veil.hidden, true, 'le message se retire');
+    assert.deepEqual(errorToasts(), ['Recette refusée.']);
+    assert.equal(saveButton(editor).disabled, false);
+
+    const list = holdList();
+    askForBoardList(editor);
+    await flush();
+    saveButton(editor).click();
+    await flush();
+    list.open();
+    await flush();
+    sends.answer(REFUSED);
+    await flush();
+    assert.equal(server.composes.length, 2);
+    assert.equal(veil.hidden, true);
+    assert.equal(root.querySelector('.montage-board-picker'), null, 'la liste demandée avant l’envoi ne revient pas');
+    assert.equal(bus.count('livechat:items'), 0);
+
+    assert.equal(keyHeld('Tab'), false, 'les touches passent à nouveau');
+    const clips = editor.querySelectorAll('.montage-clip').length;
+    askForBoardList(editor);
+    await flush();
+    root.querySelector('.montage-board-picker').querySelectorAll('.pick')[0].click();
+    await flush();
+    assert.equal(editor.querySelectorAll('.montage-clip').length, clips + 1, 'le média choisi est posé');
+    pressEscape();
+    assert.equal(veil.hidden, false, 'Échap demande avant de fermer');
+    assert.equal(keyHeld('Tab'), false, 'sous la question, Tab passe d’un bouton à l’autre');
+    assert.equal(veil.hidden, false, 'sans retirer la question');
+    pressEscape();
+    assert.equal(veil.hidden, true, 'Échap la retire');
+    assert.ok(openedEditor());
+  } finally {
+    bus.restore();
+  }
 });
 
 test('le titre vient du premier fichier, sans son extension, ou du titre donné', async () => {

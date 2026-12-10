@@ -471,8 +471,10 @@ liste, rien ne s'ouvre ni ne s'affiche. Échap ferme la couche du dessus, une
 par appui : le menu de la timeline, le sélecteur, la question avant de
 fermer, puis l'éditeur (le cadre de l'éditeur route la touche). Une liste en
 cours de lecture ne s'ouvre plus après un Échap ni sous un voile (question,
-message d'attente) : le voile ferme d'abord le menu et le sélecteur. Toujours
-présent, `false` pour un asset `READY` ou `PROCESSING`.
+message d'attente) : le voile ferme d'abord le menu et le sélecteur. L'envoi du
+montage affiche un message d'attente, qui retient toutes les touches (Échap
+compris) jusqu'à la réponse : rien ne change le montage pendant son envoi.
+Toujours présent, `false` pour un asset `READY` ou `PROCESSING`.
 
 `createdByAuthorId` est l'identité **stable** de l'auteur et `createdByName` son
 nom **courant** : un membre et son compte Discord lié produisent une seule

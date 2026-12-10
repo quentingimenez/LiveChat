@@ -284,7 +284,8 @@ async function editImage({ frame, item, title, blob, guildId }) {
 
 // Sends the montage the editor holds as a compose job. The editor only closes
 // once the server accepted it: a refused recipe stays fixable and its
-// temporary sources stay alive.
+// temporary sources stay alive. The sending message covers the editor: what
+// lies over it closes, and nothing changes the montage while it is sent.
 async function submitMontage({ editor, frame, guildId, title, refresh }) {
   const payload = editor.montagePayload({ title });
   if (!payload) {
@@ -292,7 +293,7 @@ async function submitMontage({ editor, frame, guildId, title, refresh }) {
     return;
   }
   frame.setActions([]);
-  frame.setStatus('Envoi du montage…');
+  frame.setBusy('Envoi du montage…');
   const result = await submitCompose({
     guildId,
     title: payload.title,
@@ -301,6 +302,7 @@ async function submitMontage({ editor, frame, guildId, title, refresh }) {
     mediaKind: payload.mediaKind,
   });
   if (!result.ok) {
+    frame.setBusy(null);
     notify(result.message, true);
     refresh();
     return;

@@ -24,6 +24,8 @@
 //! - A claim left in progress by an APO that died, freed by two APOs while
 //!   a third claims: it is freed once, and neither frees the live claim in
 //!   progress nor the slot claimed since.
+//! - The APO initialising a fresh section while the overlay checks it: an
+//!   overlay that sees the magic sees the version and the fingerprint too.
 #![cfg(loom)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -32,8 +34,8 @@ use loom::sync::Arc;
 use loom::thread;
 
 use lc_mic_ring::{
-    beat, free_dead_claims, process_block, produce, read_tap, snapshot, Block, OwnedRing, Reader,
-    View, MAX_READERS, READER_TIMEOUT_MS,
+    beat, free_dead_claims, process_block, produce, read_tap, snapshot, Block, LayoutError,
+    OwnedRing, Reader, View, MAX_READERS, READER_TIMEOUT_MS,
 };
 
 const RATE: u32 = 48_000;
@@ -555,5 +557,24 @@ fn freeing_a_dead_claim_never_frees_a_live_or_newer_one() {
         assert!(claim.owns(&view), "the claim lost its slot");
         assert!(held.iter().all(|reader| reader.owns(&view)));
         assert_own_formats(&view, 1, &made);
+    });
+}
+
+#[test]
+fn an_overlay_that_sees_the_magic_sees_the_whole_header() {
+    model(|| {
+        // A fresh section: nothing written yet.
+        let owned = Arc::new(OwnedRing::with_sizes(4, 4));
+        let apo = {
+            let owned = owned.clone();
+            thread::spawn(move || owned.view().reset())
+        };
+        let seen = owned.view().check();
+        apo.join().unwrap();
+        assert!(
+            matches!(seen, Ok(()) | Err(LayoutError::BadMagic(0))),
+            "the overlay saw {seen:?}"
+        );
+        assert_eq!(owned.view().check(), Ok(()));
     });
 }

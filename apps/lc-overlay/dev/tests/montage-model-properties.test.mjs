@@ -9,7 +9,10 @@
 //
 // The recipe is also checked against the rules the server applies before
 // rendering (`ComposeRecipe::plan` in crates/lc-media/src/compose.rs): a
-// montage the editor accepts must never be refused at export.
+// montage the editor accepts must never be refused at export. The one
+// exception is the project's length: the timeline places a media longer than
+// the server's hour, and `montageTooLong` must then flag exactly the montages
+// the server would refuse for it (the editor blocks their export).
 //
 // Runs are seeded: a failure prints the seed and the operation log, and
 // `MONTAGE_PROPERTY_SEED=<seed>` replays it. `MONTAGE_PROPERTY_RUNS` raises the
@@ -35,9 +38,9 @@ import {
   createMontage,
   findSource,
   findTrack,
+  montageTooLong,
   moveClip,
   previewClip,
-  projectDuration,
   removeClip,
   setClipEdit,
   splitAt,
@@ -270,7 +273,6 @@ function checkModel(montage) {
   assert.ok(montage.clips.length <= MAX_CLIPS);
   assert.ok(montage.sources.length <= MAX_SOURCES);
   assert.equal(new Set(montage.sources.map((source) => source.id)).size, montage.sources.length);
-  assert.ok(projectDuration(montage) <= MAX_PROJECT_SEC + FLOAT_SLACK, 'projet trop long');
   for (const track of montage.tracks) {
     assert.ok(track.layer < MAX_LAYERS);
     const lane = montage.clips
@@ -340,6 +342,8 @@ function checkServerContract(montage) {
   assert.equal(used.size, payload.sources.length, 'une source envoyée sans clip');
   const sourcesByIndex = [...new Set(montage.clips.map((clip) => clip.source))];
   const ranges = new Map();
+  const tooLong = montageTooLong(montage);
+  let projectEnd = 0;
   for (const clip of clips) {
     assert.ok(Number.isInteger(clip.source) && clip.source < payload.sources.length);
     const source = findSource(montage, sourcesByIndex[clip.source]);
@@ -365,9 +369,15 @@ function checkServerContract(montage) {
       assert.equal(source.kind, 'video', 'recette : son sur piste vidéo');
     }
     const end = clip.startSec + rendered / clip.speed;
-    assert.ok(end <= MAX_PROJECT_SEC, `recette : fin à ${end} s refusée par le serveur`);
+    projectEnd = Math.max(projectEnd, end);
+    if (!tooLong) {
+      assert.ok(end <= MAX_PROJECT_SEC, `recette : fin à ${end} s refusée par le serveur, montage non signalé trop long`);
+    }
     const key = `${clip.track}:${clip.layer}`;
     ranges.set(key, [...(ranges.get(key) || []), [clip.startSec, end]]);
+  }
+  if (tooLong) {
+    assert.ok(projectEnd > MAX_PROJECT_SEC - FLOAT_SLACK, `montage de ${projectEnd} s bloqué alors que le serveur l’accepte`);
   }
   for (const [key, lane] of ranges) {
     lane.sort((left, right) => left[0] - right[0]);
@@ -422,6 +432,7 @@ test('le générateur atteint vraiment les cas limites', () => {
   let refusals = 0;
   let accepted = 0;
   let crowded = 0;
+  let tooLong = 0;
   for (let seed = 1; seed <= 50; seed += 1) {
     const montage = createMontage();
     const { operation } = generator(seed);
@@ -436,6 +447,7 @@ test('le générateur atteint vraiment les cas limites', () => {
         }
       }
       crowded = Math.max(crowded, montage.clips.length);
+      tooLong += montageTooLong(montage) ? 1 : 0;
       butted += montage.clips.filter((clip) =>
         montage.clips.some(
           (other) =>
@@ -447,9 +459,11 @@ test('le générateur atteint vraiment les cas limites', () => {
       ).length;
     }
   }
-  const stats = JSON.stringify({ accepted, refusals, butted, crowded });
+  const stats = JSON.stringify({ accepted, refusals, butted, crowded, tooLong });
   assert.ok(accepted > 500, stats);
   assert.ok(refusals > 500, stats);
   assert.ok(butted > 500, stats);
   assert.equal(crowded, MAX_CLIPS, stats);
+  // Montages past the server's hour, where the export is blocked.
+  assert.ok(tooLong > 50, stats);
 });

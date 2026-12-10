@@ -13,9 +13,18 @@
 //  - the mix clock drives the playhead (the picture follows it), pausing stops
 //    the mix, its master gain is the server's preview volume, a montage too
 //    heavy to mix says so once, and a mix ready after the start takes over;
-//  - what is decoded: the board media from the bytes already read, the others
-//    from their URL, never an HTTP error page; a single video lane and a sound
-//    lane carrying a video are not decoded; a sound under a video is mixed;
+//  - a sound alone, or sounds on a single lane, too long to decode play from
+//    the media element without any message (only their waveform is missing);
+//    the message comes once a second lane makes the mix needed;
+//  - what is decoded: every source from its URL, the board media too, never
+//    an HTTP error page, and a board source whose signed URL expired from a
+//    fresh one; a single video lane and a sound lane carrying a video are not
+//    decoded; a sound under a video is mixed;
+//  - which URLs are renewed: only a board source's (an uploaded file or a
+//    media without a board card never asks the server, and a refused URL is
+//    not read twice); an expiry is still caught after a clip change; a source
+//    the mix already renewed takes the stage back from that URL; a board
+//    media added to a files montage renews its URL too;
 //  - the stage notes (empty timeline, no clip under the playhead), the source
 //    made when there is no board item, a muted edit or a GIF output silencing
 //    the media element, and no Web Audio at all;
@@ -197,7 +206,6 @@ async function editorWith({ lanes = 2, timelineOptions = {} } = {}) {
   let timeline = null;
   const editor = await createAvEditor({
     src: SOURCE_URL,
-    blob: null,
     kind: 'audio',
     durationHint: 6,
     title: 'Enregistrement',
@@ -282,7 +290,6 @@ test('des fichiers ouverts ensemble arrivent sans média du board, et l’enregi
   dom.setMediaMetadata(SOURCE_URL, { durationSec: 6, videoWidth: 0 });
   const editor = await createAvEditor({
     src: SOURCE_URL,
-    blob: null,
     kind: 'audio',
     durationHint: 6,
     title: 'Enregistrement',
@@ -313,7 +320,7 @@ function video(montage, itemId, mediaUrl = VIDEO_URL) {
 
 // Builds the real editor over `montage` (already filled by the test), its
 // stage playing `src`. Every source URL reports its metadata.
-async function editorOver(montage, { kind = 'audio', src, blob = null, boardItemId = null } = {}) {
+async function editorOver(montage, { kind = 'audio', src, boardItemId = null, renewMediaUrl = null } = {}) {
   for (const source of montage.sources) {
     dom.setMediaMetadata(
       source.mediaUrl,
@@ -327,12 +334,12 @@ async function editorOver(montage, { kind = 'audio', src, blob = null, boardItem
   const frame = dom.createFrame();
   const editor = await createAvEditor({
     src,
-    blob,
     kind,
     durationHint: 6,
     title: 'Enregistrement',
     frame,
     boardItemId,
+    renewMediaUrl,
     onChange: () => {},
     createTimeline: (options) => {
       const { initialSource, initialFiles, ...rest } = options;
@@ -404,6 +411,60 @@ test('un montage trop long pour l’aperçu mixé le dit une fois, en erreur', a
   editor.destroy();
 });
 
+// Longer than the mix budget on its own (about 17 min of stereo at 48 kHz).
+const TOO_LONG_TO_MIX_SEC = 3900;
+
+test('des sons sur une seule piste, trop longs pour l’aperçu mixé, s’ouvrent sans message', async () => {
+  resetWorld();
+  const montage = createMontage();
+  const long = sound(montage, 'upload:0', SOURCE_URL);
+  long.durationSec = TOO_LONG_TO_MIX_SEC;
+  const short = sound(montage, 'upload:1', OTHER_URL);
+  addClip(montage, { sourceId: long.id, track: 'audio', start: 0 });
+  addClip(montage, { sourceId: short.id, track: 'audio', start: TOO_LONG_TO_MIX_SEC + 1 });
+  const { editor, media } = await editorOver(montage, { src: SOURCE_URL });
+  assert.deepEqual(dom.toasts(), [], 'aucun message : le son se lit par l’élément média');
+  assert.deepEqual(fetched, [], 'rien n’est décodé');
+  assert.equal(media.src, SOURCE_URL, 'le son est sur scène');
+  editor.destroy();
+});
+
+test('le message vient, une fois, dès qu’une deuxième piste rend le mixage nécessaire', async () => {
+  resetWorld();
+  const montage = createMontage();
+  const placements = placeFileLanes(montage, [{ name: 'a.flac' }, { name: 'b.flac' }]);
+  const [first, second] = placements;
+  const long = sound(montage, 'upload:0', SOURCE_URL);
+  long.durationSec = TOO_LONG_TO_MIX_SEC;
+  const short = sound(montage, 'upload:1', OTHER_URL);
+  addClip(montage, { sourceId: long.id, track: first.track, layer: first.layer, start: 0 });
+  const tail = addClip(montage, { sourceId: short.id, track: first.track, layer: first.layer, start: TOO_LONG_TO_MIX_SEC + 1 });
+  const { editor, timeline } = await editorOver(montage, { src: SOURCE_URL });
+  assert.deepEqual(dom.toasts(), [], 'une seule piste : pas de message');
+
+  // The short sound goes to the second lane: the two lanes must now be mixed.
+  const moved = addClip(montage, { sourceId: short.id, track: second.track, layer: second.layer, start: 0 });
+  montage.selectedClipId = tail.id;
+  timeline.deleteSelected();
+  await flush();
+  const toasts = dom.toasts();
+  assert.equal(toasts.length, 1, 'deux pistes à mixer, trop longues : le message');
+  assert.equal(toasts[0].error, true);
+  assert.match(toasts[0].message, /aperçu mixé/);
+  assert.deepEqual(fetched, [], 'rien n’est décodé');
+
+  // Said once: after its toast went away, the next change does not bring it
+  // back (an identical toast still shown would only restart).
+  document.getElementById('toasts').replaceChildren();
+  montage.playhead = 3;
+  montage.selectedClipId = moved.id;
+  timeline.splitAtPlayhead();
+  await flush();
+  assert.equal(montage.clips.length, 4, 'les deux clips sous la tête de lecture sont coupés');
+  assert.deepEqual(dom.toasts(), [], 'le message n’est pas répété');
+  editor.destroy();
+});
+
 test('sans Web Audio, régler le volume d’une piste ne casse rien', async () => {
   resetWorld();
   const montage = createMontage();
@@ -426,7 +487,9 @@ test('sans Web Audio, régler le volume d’une piste ne casse rien', async () =
   editor.destroy();
 });
 
-test('le média du board est décodé depuis ses octets déjà lus, les autres depuis leur adresse', async () => {
+// The board media is never read up front any more (it streams from its URL):
+// the mix reads it from its address, in the background, like any source.
+test('le média du board est décodé depuis son adresse, comme les autres sources', async () => {
   resetWorld();
   const montage = createMontage();
   const placements = placeFileLanes(montage, [{ name: 'a.flac' }, { name: 'b.flac' }]);
@@ -434,28 +497,245 @@ test('le média du board est décodé depuis ses octets déjà lus, les autres d
   const other = sound(montage, 'upload:9', OTHER_URL);
   addClip(montage, { sourceId: board.id, track: 'audio', layer: placements[0].layer, start: 0 });
   addClip(montage, { sourceId: other.id, track: 'audio', layer: placements[1].layer, start: 0 });
-  globalThis.fetch = async (url) => {
-    fetched.push(String(url));
-    return { ok: true, arrayBuffer: async () => new ArrayBuffer(16) };
-  };
-  const blob = new Blob([new Uint8Array(8)], { type: 'audio/flac' });
-  const { editor } = await editorOver(montage, { src: SOURCE_URL, blob, boardItemId: 'item-1' });
-  assert.deepEqual(fetched, [OTHER_URL], 'seule l’autre source passe par le réseau');
-  assert.deepEqual(decodedInputs.map((bytes) => bytes.byteLength).sort(), [16, 8].sort());
+  const { editor } = await editorOver(montage, { src: SOURCE_URL, boardItemId: 'item-1' });
+  assert.deepEqual([...fetched].sort(), [OTHER_URL, SOURCE_URL].sort());
+  assert.equal(decodedInputs.length, 2);
   editor.destroy();
 });
 
-test('sans ses octets, le média du board est décodé depuis son adresse', async () => {
+test('une source du board dont l’adresse a expiré est décodée depuis une adresse fraîche', async () => {
   resetWorld();
+  const RENEWED_URL = 'https://overlay.test/micro.flac?sig=renewed';
+  globalThis.fetch = async (url) => {
+    fetched.push(String(url));
+    // The expired URL answers the server's refusal, a few bytes of JSON.
+    return url === SOURCE_URL
+      ? { ok: false, status: 410, arrayBuffer: async () => new ArrayBuffer(3) }
+      : { ok: true, arrayBuffer: async () => new ArrayBuffer(8) };
+  };
+  const renewed = [];
   const montage = createMontage();
   const placements = placeFileLanes(montage, [{ name: 'a.flac' }, { name: 'b.flac' }]);
   const board = addSource(montage, { itemId: 'item-1', title: 'Board', kind: 'audio', durationSec: 6, mediaUrl: SOURCE_URL });
   const other = sound(montage, 'upload:9', OTHER_URL);
   addClip(montage, { sourceId: board.id, track: 'audio', layer: placements[0].layer, start: 0 });
   addClip(montage, { sourceId: other.id, track: 'audio', layer: placements[1].layer, start: 0 });
-  const { editor } = await editorOver(montage, { src: SOURCE_URL, blob: null, boardItemId: 'item-1' });
-  assert.deepEqual([...fetched].sort(), [OTHER_URL, SOURCE_URL].sort());
-  assert.equal(decodedInputs.length, 2);
+  const { editor } = await editorOver(montage, {
+    src: OTHER_URL,
+    boardItemId: 'item-1',
+    renewMediaUrl: async (itemId) => {
+      renewed.push(itemId);
+      return RENEWED_URL;
+    },
+  });
+  assert.deepEqual(renewed, ['item-1'], 'seule la source du board demande une adresse fraîche');
+  assert.deepEqual([...fetched].sort(), [OTHER_URL, RENEWED_URL, SOURCE_URL].sort());
+  assert.deepEqual(decodedInputs.map((bytes) => bytes.byteLength), [8, 8], 'jamais la page d’erreur');
+  assert.equal(board.mediaUrl, RENEWED_URL, 'la source garde l’adresse fraîche');
+  editor.destroy();
+});
+
+test('passer sur un clip du board dont l’adresse a expiré le relit depuis une adresse fraîche', async () => {
+  resetWorld();
+  const RENEWED_URL = 'https://overlay.test/micro.flac?sig=renewed';
+  const renewed = [];
+  const montage = createMontage();
+  const other = sound(montage, 'upload:9', OTHER_URL);
+  const board = addSource(montage, { itemId: 'item-1', title: 'Board', kind: 'audio', durationSec: 6, mediaUrl: SOURCE_URL });
+  addClip(montage, { sourceId: other.id, track: 'audio', start: 0 });
+  const boardClip = addClip(montage, { sourceId: board.id, track: 'audio', start: 6 });
+  assert.ok(boardClip, 'le clip du board suit l’autre sur la même piste');
+  const { editor, timeline, media, frame } = await editorOver(montage, {
+    src: OTHER_URL,
+    boardItemId: 'item-1',
+    renewMediaUrl: async (itemId) => {
+      renewed.push(itemId);
+      return RENEWED_URL;
+    },
+  });
+  assert.equal(media.src, OTHER_URL, 'l’autre clip est sur scène');
+  // The board URL expired while the other clip played; the server signs a
+  // fresh one.
+  dom.setMediaMetadata(SOURCE_URL, { error: true });
+  dom.setMediaMetadata(RENEWED_URL, { durationSec: 6, videoWidth: 0 });
+
+  timeline.element.querySelector(`[data-clip-id="${boardClip.id}"]`).click();
+  await flush();
+
+  assert.deepEqual(renewed, ['item-1'], 'une adresse fraîche est demandée pour le clip du board');
+  assert.equal(media.src, RENEWED_URL, 'le clip du board est lu depuis l’adresse fraîche');
+  assert.equal(board.mediaUrl, RENEWED_URL, 'la source garde l’adresse fraîche');
+  assert.equal(frame.stage.querySelector('h2'), null, 'aucun « média illisible » sur scène');
+  assert.equal(
+    dom.toasts().filter((toast) => toast.error).length,
+    0,
+    'aucune erreur annoncée',
+  );
+  editor.destroy();
+});
+
+// The server's log of the reads of `url` by a media element: each load asks
+// for it once. `ok: false` answers a refusal.
+function servedMedia(url, { ok = true } = {}) {
+  const reads = [];
+  dom.setMediaMetadata(url, {
+    durationSec: 6,
+    videoWidth: 0,
+    get error() {
+      reads.push(url);
+      return !ok;
+    },
+  });
+  return reads;
+}
+
+function errorToasts() {
+  return dom.toasts().filter((toast) => toast.error).map((toast) => toast.message);
+}
+
+// Records the item ids asked for a fresh URL, and answers `url`.
+function renewalsTo(url) {
+  const asked = [];
+  const renewMediaUrl = async (itemId) => {
+    asked.push(itemId);
+    return url;
+  };
+  return { asked, renewMediaUrl };
+}
+
+test('une source envoyée qui ne se lit plus n’est pas redemandée au serveur : l’erreur est dite', async () => {
+  resetWorld();
+  const montage = createMontage();
+  const upload = sound(montage, 'upload:9', OTHER_URL);
+  addClip(montage, { sourceId: upload.id, track: 'audio', start: 0 });
+  const renewals = renewalsTo('https://overlay.test/fresh.flac');
+  const { editor, media } = await editorOver(montage, { src: OTHER_URL, renewMediaUrl: renewals.renewMediaUrl });
+  const reads = servedMedia(OTHER_URL, { ok: false });
+  media.dispatchEvent({ type: 'error' });
+  await flush();
+  assert.deepEqual(renewals.asked, [], 'un fichier envoyé n’a pas d’adresse que le serveur signe');
+  assert.deepEqual(reads, [], 'l’adresse refusée n’est pas relue telle quelle');
+  assert.deepEqual(errorToasts(), ['Impossible de lire ce média.']);
+  editor.destroy();
+});
+
+test('un média ouvert sans carte du board ne demande jamais d’adresse fraîche', async () => {
+  resetWorld();
+  const SIGNED_URL = 'https://overlay.test/son.flac?sig=old';
+  dom.setMediaMetadata(SIGNED_URL, { durationSec: 6, videoWidth: 0 });
+  const renewals = renewalsTo('https://overlay.test/son.flac?sig=new');
+  const editor = await createAvEditor({
+    src: SIGNED_URL,
+    kind: 'audio',
+    durationHint: 6,
+    title: 'Son',
+    frame: dom.createFrame(),
+    onChange: () => {},
+    renewMediaUrl: renewals.renewMediaUrl,
+  });
+  await flush();
+  const media = dom.findCreated((node) => node.tagName === 'AUDIO');
+  media.dispatchEvent({ type: 'error' });
+  await flush();
+  assert.deepEqual(renewals.asked, []);
+  assert.deepEqual(errorToasts(), ['Impossible de lire ce média.']);
+  editor.destroy();
+});
+
+test('passer sur un clip envoyé illisible : son adresse est lue une fois, sans demande au serveur', async () => {
+  resetWorld();
+  const montage = createMontage();
+  const first = sound(montage, 'upload:1', SOURCE_URL);
+  const broken = sound(montage, 'upload:2', OTHER_URL);
+  addClip(montage, { sourceId: first.id, track: 'audio', start: 0 });
+  const brokenClip = addClip(montage, { sourceId: broken.id, track: 'audio', start: 6 });
+  const renewals = renewalsTo('https://overlay.test/fresh.flac');
+  const { editor, timeline } = await editorOver(montage, { src: SOURCE_URL, renewMediaUrl: renewals.renewMediaUrl });
+  const reads = servedMedia(OTHER_URL, { ok: false });
+  timeline.element.querySelector(`[data-clip-id="${brokenClip.id}"]`).click();
+  await flush();
+  assert.deepEqual(reads, [OTHER_URL], 'l’adresse refusée n’est lue qu’une fois');
+  assert.deepEqual(renewals.asked, []);
+  assert.deepEqual(errorToasts(), ['Impossible de lire ce média.']);
+  editor.destroy();
+});
+
+test('après le passage sur un autre clip, une adresse qui expire est encore relue', async () => {
+  resetWorld();
+  const RENEWED_URL = 'https://overlay.test/micro.flac?sig=renewed';
+  const montage = createMontage();
+  const other = sound(montage, 'upload:9', OTHER_URL);
+  const board = addSource(montage, { itemId: 'item-1', title: 'Board', kind: 'audio', durationSec: 6, mediaUrl: SOURCE_URL });
+  addClip(montage, { sourceId: other.id, track: 'audio', start: 0 });
+  const boardClip = addClip(montage, { sourceId: board.id, track: 'audio', start: 6 });
+  const renewals = renewalsTo(RENEWED_URL);
+  const { editor, timeline, media } = await editorOver(montage, {
+    src: OTHER_URL,
+    boardItemId: 'item-1',
+    renewMediaUrl: renewals.renewMediaUrl,
+  });
+  timeline.element.querySelector(`[data-clip-id="${boardClip.id}"]`).click();
+  await flush();
+  assert.equal(media.src, SOURCE_URL, 'le clip du board est sur scène');
+  // Later, its signed URL expires mid-read.
+  dom.setMediaMetadata(RENEWED_URL, { durationSec: 6, videoWidth: 0 });
+  media.dispatchEvent({ type: 'error' });
+  await flush();
+  assert.deepEqual(renewals.asked, ['item-1']);
+  assert.equal(media.src, RENEWED_URL);
+  assert.deepEqual(errorToasts(), []);
+  editor.destroy();
+});
+
+test('une erreur du média quand aucun clip n’est sous la tête ne relit rien et ne dit rien', async () => {
+  resetWorld();
+  const montage = createMontage();
+  const board = addSource(montage, { itemId: 'item-1', title: 'Board', kind: 'audio', durationSec: 6, mediaUrl: SOURCE_URL });
+  // The clip starts at 2 s: the playhead, at 0 s, is over a gap.
+  addClip(montage, { sourceId: board.id, track: 'audio', start: 2 });
+  const renewals = renewalsTo('https://overlay.test/fresh.flac');
+  const { editor, media } = await editorOver(montage, { src: SOURCE_URL, boardItemId: 'item-1', renewMediaUrl: renewals.renewMediaUrl });
+  media.dispatchEvent({ type: 'error' });
+  await flush();
+  assert.deepEqual(renewals.asked, []);
+  assert.equal(media.src, SOURCE_URL);
+  assert.deepEqual(errorToasts(), []);
+  editor.destroy();
+});
+
+test('une source dont le mix a déjà renouvelé l’adresse : l’image reprend depuis celle-ci, sans autre demande', async () => {
+  resetWorld();
+  const RENEWED_URL = 'https://overlay.test/micro.flac?sig=renewed';
+  // The mix reads the board media once its URL has expired: the server
+  // refuses it, the mix gets a fresh URL.
+  globalThis.fetch = async (url) => {
+    fetched.push(String(url));
+    return url === SOURCE_URL
+      ? { ok: false, status: 410, arrayBuffer: async () => new ArrayBuffer(3) }
+      : { ok: true, arrayBuffer: async () => new ArrayBuffer(8) };
+  };
+  const montage = createMontage();
+  const placements = placeFileLanes(montage, [{ name: 'a.flac' }, { name: 'b.flac' }]);
+  const board = addSource(montage, { itemId: 'item-1', title: 'Board', kind: 'audio', durationSec: 6, mediaUrl: SOURCE_URL });
+  const other = sound(montage, 'upload:9', OTHER_URL);
+  // The stage shows the clip of the last sound lane.
+  addClip(montage, { sourceId: other.id, track: 'audio', layer: placements[0].layer, start: 0 });
+  addClip(montage, { sourceId: board.id, track: 'audio', layer: placements[1].layer, start: 0 });
+  const renewals = renewalsTo(RENEWED_URL);
+  dom.setMediaMetadata(RENEWED_URL, { durationSec: 6, videoWidth: 0 });
+  const { editor, media } = await editorOver(montage, {
+    src: SOURCE_URL,
+    boardItemId: 'item-1',
+    renewMediaUrl: renewals.renewMediaUrl,
+  });
+  assert.equal(board.mediaUrl, RENEWED_URL, 'le mix a renouvelé l’adresse de la source');
+  assert.equal(media.src, SOURCE_URL, 'l’élément lit encore l’ancienne adresse, déjà chargée');
+  // A seek past what it buffered: the server refuses the old URL.
+  media.dispatchEvent({ type: 'error' });
+  await flush();
+  assert.equal(media.src, RENEWED_URL, 'l’image reprend depuis l’adresse fraîche de la source');
+  assert.deepEqual(renewals.asked, ['item-1'], 'seule la demande du mix a eu lieu');
+  assert.deepEqual(errorToasts(), []);
   editor.destroy();
 });
 
@@ -567,7 +847,6 @@ test('un éditeur ouvert sans média du board en crée un à partir de son genre
     let timeline = null;
     const editor = await createAvEditor({
       src,
-      blob: null,
       kind: entry.kind,
       durationHint: 6,
       title: entry.title,
@@ -705,6 +984,54 @@ test('openMontageFromFiles refuse sans fichier utilisable ou sans droit d’ajou
   assert.equal(dom.toasts().length, 1);
   assert.equal(dom.toasts()[0].error, true);
   assert.match(dom.toasts()[0].message, /rôle/, 'le refus dit que c’est une question de rôle');
+});
+
+test('dans un montage de fichiers, un média ajouté du board relit son adresse expirée', async () => {
+  resetWorld();
+  state.info = { permissions: { addMedia: true } };
+  const files = localFiles(['micro.flac']);
+  const LISTED_URL = 'https://overlay.test/board/item-5?sig=listed';
+  const RENEWED_URL = 'https://overlay.test/board/item-5?sig=renewed';
+  const listed = {
+    id: 'item-5',
+    title: 'Jingle',
+    processing: false,
+    mediaUrl: LISTED_URL,
+    media: { kind: 'audio', mime: 'audio/mpeg', durationSec: 6 },
+  };
+  const itemReads = [];
+  window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+    const payload = (args && args.payload) || {};
+    if (command.startsWith('media_upload')) {
+      return new Promise(() => {});
+    }
+    if (command === 'guild_api' && payload.method === 'GET' && payload.path.startsWith('/overlay/media-board/items?')) {
+      return { ok: true, status: 200, body: { items: [listed] } };
+    }
+    if (command === 'guild_api' && payload.method === 'GET' && payload.path === '/overlay/media-board/items/item-5') {
+      itemReads.push(payload.path);
+      return { ok: true, status: 200, body: { item: { ...listed, mediaUrl: RENEWED_URL } } };
+    }
+    return { ok: true, status: 200, body: {} };
+  };
+  // The URL of the listing expired before the media is placed.
+  dom.setMediaMetadata(LISTED_URL, { error: true });
+  dom.setMediaMetadata(RENEWED_URL, { durationSec: 6, videoWidth: 0 });
+  await openMontageFromFiles(files, { labels: ['Micro'] });
+  await flush();
+  const editor = openedEditor();
+  const root = dom.document.getElementById('dialog-root');
+  const inner = editor.querySelector('.montage-inner');
+  inner.dispatchEvent({ type: 'contextmenu', target: inner, clientX: 10, clientY: 10, preventDefault() {} });
+  root.querySelector('.montage-menu').querySelectorAll('button').find((node) => node.textContent === 'Ajouter un média du board…').click();
+  await flush();
+  root.querySelector('.montage-board-picker').querySelector('.pick').click();
+  await flush();
+  assert.ok(editor.querySelector('.montage-clip'), 'le média du board est posé, à la durée de la liste');
+  const stage = dom.findCreated((node) => node.tagName === 'AUDIO');
+  assert.equal(stage.src, RENEWED_URL, 'le média du board est relu depuis l’adresse que le serveur signe à nouveau');
+  assert.deepEqual(itemReads, ['/overlay/media-board/items/item-5']);
+  assert.deepEqual(dom.toasts().filter((toast) => toast.error), []);
 });
 
 // --- from the files to the board -------------------------------------------------

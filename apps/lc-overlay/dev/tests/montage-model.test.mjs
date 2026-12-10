@@ -28,6 +28,7 @@ import {
   findTrack,
   isWholeSourceClip,
   montageFileKind,
+  montageTooLong,
   moveClip,
   previewClip,
   projectDuration,
@@ -266,15 +267,28 @@ test('un montage ne dépasse pas le nombre de clips du serveur', () => {
   assert.equal(splitAt(montage, 0.25).length, 0);
 });
 
-test('le projet reste borné à la durée maximale', () => {
+// A media longer than the server's hour is placed whole and stays editable:
+// alone and untouched it saves through the classic edit, which has no length
+// limit. Only a montage past the hour is flagged, for the editor to block its
+// export (the compose job would refuse it).
+test('un média de plus d’une heure se pose entier ; seul un montage de plus d’une heure est signalé', () => {
   const montage = createMontage();
-  const source = videoSource(montage, { duration: 3600 });
-  const clip = addClip(montage, { sourceId: source.id, track: 'video', start: MAX_PROJECT_SEC - 1, outSec: 1 });
-  assert.ok(clip);
-  assert.equal(clip.start, MAX_PROJECT_SEC - 1);
-  // A second one has no room left before the limit: refused, not squeezed in.
-  const tooLate = addClip(montage, { sourceId: source.id, track: 'video', start: MAX_PROJECT_SEC - 1, outSec: 1 });
-  assert.equal(tooLate, null);
+  const source = videoSource(montage, { duration: MAX_PROJECT_SEC + 300 });
+  const clip = addClip(montage, { sourceId: source.id, track: 'video' });
+  assert.ok(clip, 'un média de 65 min se pose');
+  assert.equal(clipEnd(clip), MAX_PROJECT_SEC + 300);
+  assert.equal(isWholeSourceClip(montage, clip), true, 'il reste un clip entier');
+  assert.equal(montageTooLong(montage), true);
+  // The limit itself is allowed: a montage of exactly one hour exports.
+  assert.equal(trimClip(montage, clip.id, 'end', -300), true);
+  assert.equal(projectDuration(montage), MAX_PROJECT_SEC);
+  assert.equal(montageTooLong(montage), false);
+  assert.equal(trimClip(montage, clip.id, 'end', 0.001), true);
+  assert.equal(montageTooLong(montage), true, 'une milliseconde de trop');
+  // A clip placed after the hour is accepted, not squeezed in.
+  const late = addClip(montage, { sourceId: source.id, track: 'audio', start: MAX_PROJECT_SEC + 10, outSec: 1 });
+  assert.ok(late);
+  assert.equal(late.start, MAX_PROJECT_SEC + 10);
 });
 
 test('deux pistes vidéo se superposent, mais pas sur le même calque', () => {
@@ -659,17 +673,20 @@ test('une recette de clip qui n’est pas un objet est ignorée', () => {
   assert.equal(setClipEdit(montage, 'clip-missing', { speed: 2 }), false);
 });
 
-test('un clip ne se déplace ni avant zéro, ni après la durée maximale, ni vers une piste absente', () => {
+test('un clip ne se déplace ni avant zéro, ni vers une piste absente ; après une heure, si', () => {
   const montage = createMontage();
   const source = videoSource(montage, { duration: 10 });
   const clip = addClip(montage, { sourceId: source.id, track: 'video', start: 2, outSec: 4 });
   assert.equal(moveClip(montage, clip.id, -1), false);
   assert.equal(moveClip(montage, clip.id, Number.NaN), false);
-  assert.equal(moveClip(montage, clip.id, MAX_PROJECT_SEC - 1), false);
   assert.equal(moveClip(montage, clip.id, 0, 1), false);
   assert.equal(moveClip(montage, 'clip-missing', 0), false);
   assert.equal(clip.start, 2);
   assert.equal(moveClip(montage, clip.id, MAX_PROJECT_SEC - 4), true);
+  assert.equal(montageTooLong(montage), false);
+  // Past the hour the montage is only flagged: its export is blocked.
+  assert.equal(moveClip(montage, clip.id, MAX_PROJECT_SEC - 1), true);
+  assert.equal(montageTooLong(montage), true);
 
   addTrack(montage, 'video');
   assert.equal(moveClip(montage, clip.id, 1, 1), true);
@@ -739,10 +756,10 @@ test('un échange entre calques pousse ce qu’il recouvre, et rien d’autre', 
   }
 });
 
-test('un échange qui pousserait le projet au-delà de la durée maximale est annulé', () => {
-  for (const [length, allowed] of [
-    [MAX_PROJECT_SEC - 2, true],
-    [MAX_PROJECT_SEC - 1, false],
+test('un échange qui pousse le projet au-delà d’une heure est fait, et le montage signalé', () => {
+  for (const [length, tooLong] of [
+    [MAX_PROJECT_SEC - 2, false],
+    [MAX_PROJECT_SEC - 1, true],
   ]) {
     const montage = createMontage();
     const source = videoSource(montage, { duration: MAX_PROJECT_SEC });
@@ -750,14 +767,10 @@ test('un échange qui pousserait le projet au-delà de la durée maximale est an
     const a = addClip(montage, { sourceId: source.id, track: 'video', start: 0, outSec: 1 });
     const c = addClip(montage, { sourceId: source.id, track: 'video', start: 1, outSec: length });
     const b = addClip(montage, { sourceId: source.id, track: 'video', layer: 1, start: 0, outSec: 2 });
-    const before = montage.clips.map((clip) => [clip.id, clip.start, clip.layer]);
-    assert.equal(swapClips(montage, a.id, b.id), allowed);
-    if (allowed) {
-      assert.equal(clipEnd(c), MAX_PROJECT_SEC);
-    } else {
-      assert.deepEqual(montage.clips.map((clip) => [clip.id, clip.start, clip.layer]), before);
-      assert.equal(montage.selectedClipId, b.id);
-    }
+    assert.equal(swapClips(montage, a.id, b.id), true);
+    assert.equal(clipEnd(c), length + 2, 'le clip suivant est poussé');
+    assert.equal(montageTooLong(montage), tooLong);
+    assert.equal(montage.selectedClipId, b.id);
   }
 });
 

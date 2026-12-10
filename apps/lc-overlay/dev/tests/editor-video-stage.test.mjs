@@ -52,7 +52,6 @@ async function videoEditor({ width = 640, height = 360 } = {}) {
   let timeline = null;
   const editor = await createAvEditor({
     src: VIDEO_URL,
-    blob: null,
     kind: 'video',
     durationHint: 6,
     title: 'Vidéo',

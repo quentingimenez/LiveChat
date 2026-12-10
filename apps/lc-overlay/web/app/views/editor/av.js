@@ -66,7 +66,7 @@ import { createCropOverlay } from './crop-overlay.js';
 import { createDisplayPreview } from './display-preview.js';
 import { choices, facts, section, slider, toggle } from './frame.js';
 import { createMontageMix } from './montage-mix.js';
-import { findClip, findSource } from './montage-model.js';
+import { findClip, findSource, montageTooLong } from './montage-model.js';
 import { createMontagePlayback } from './montage-playback.js';
 import { createMontageTimeline } from './montage-timeline.js';
 import { createPreviewFramePump } from './preview-frames.js';
@@ -85,15 +85,20 @@ function loadMetadata(media) {
   });
 }
 
-// Builds the editor inside `frame`. `src` plays the media (an object URL of
-// `blob` when its bytes could be read). `onChange()` fires after every
-// committed action. `allowDisplayScale` adds the size the media takes on the
-// overlay, with a live preview of it. `onCover(atSec)` adds "use the frame on
-// screen as the video's thumbnail" (only a video edited on the board has one).
+// Builds the editor inside `frame`. `src` plays the media: the signed URL of a
+// board media, streamed, or a local object URL. `file` describes it for the
+// media summary: `{ mime, bytes }`, each optional. `onChange()` fires
+// after every committed action. `allowDisplayScale` adds the size the media
+// takes on the overlay, with a live preview of it. `onCover(atSec)` adds "use
+// the frame on screen as the video's thumbnail" (only a video edited on the
+// board has one). `renewMediaUrl(itemId)` resolves to a fresh URL for the
+// media of a board item, once the signed one has expired (or null).
 // Rejects when the media cannot be played.
-export async function createAvEditor({ src, blob, kind, durationHint, artworkUrl, title, frame, onChange, allowDisplayScale = false, displayScalePercent = null, displayZone = null, onCover = null, boardItemId = null, initialFiles = null, createTimeline = createMontageTimeline }) {
+export async function createAvEditor({ src, file = {}, kind, durationHint, artworkUrl, title, frame, onChange, allowDisplayScale = false, displayScalePercent = null, displayZone = null, onCover = null, boardItemId = null, initialFiles = null, renewMediaUrl = null, createTimeline = createMontageTimeline }) {
   const isVideo = kind === 'video';
-  const media = h(isVideo ? 'video' : 'audio', { src, preload: 'auto', playsinline: true });
+  // CORS mode, set before the source: Web Audio only hears a remote media the
+  // server shares with the overlay (volumes above 100 % go through it).
+  const media = h(isVideo ? 'video' : 'audio', { crossorigin: 'anonymous', src, preload: 'auto', playsinline: true });
   await loadMetadata(media);
   let duration = Number.isFinite(media.duration) && media.duration > 0 ? media.duration : Number(durationHint) || 0;
   if (!(duration > 0)) {
@@ -482,7 +487,7 @@ export async function createAvEditor({ src, blob, kind, durationHint, artworkUrl
   }
 
   function refuseClipEdit() {
-    notify('Ce clip ne tient plus à sa place avec ce réglage : il chevaucherait le clip suivant ou dépasserait la durée du montage.', true);
+    notify('Ce clip ne tient plus à sa place avec ce réglage : il chevaucherait le clip suivant.', true);
   }
 
   // Rebuilds the editor state from a stored `edit` recipe when the clip was
@@ -537,6 +542,96 @@ export async function createAvEditor({ src, blob, kind, durationHint, artworkUrl
     }
   }
 
+  // --- signed URLs ---
+  // A board media streams from a signed URL that expires 45 to 60 minutes
+  // after it was read. Past that, any read the element still has to make (a
+  // seek past what it buffered, another clip of the same media) is refused:
+  // the media is then read again from a fresh URL.
+  let loadingSource = 0;
+
+  // Only a board media has a URL the server can sign again: an uploaded file
+  // plays from a local URL that never expires, and a media opened without a
+  // board item (`edit:`) has nothing to ask for.
+  function renewable(source) {
+    return Boolean(renewMediaUrl) && !source.itemId.startsWith('upload:') && !source.itemId.startsWith('edit:');
+  }
+
+  // Gives `source` a fresh URL. False when there is none, or when the server
+  // gives the same one back: then the URL was not the problem.
+  async function renewSource(source) {
+    if (!renewable(source)) {
+      return false;
+    }
+    let fresh = null;
+    try {
+      fresh = await renewMediaUrl(source.itemId);
+    } catch {
+      // No fresh URL: the failed read stands.
+    }
+    if (destroyed || !fresh || sameUrl(fresh, source.mediaUrl)) {
+      return false;
+    }
+    source.mediaUrl = fresh;
+    return true;
+  }
+
+  async function openUrl(url) {
+    loadingSource += 1;
+    try {
+      media.src = url;
+      media.load();
+      await loadMetadata(media);
+    } finally {
+      loadingSource -= 1;
+    }
+  }
+
+  // Puts `source` in the media element, from a fresh URL when its own has
+  // expired. Rejects when the media cannot be read.
+  async function loadSource(source) {
+    try {
+      await openUrl(source.mediaUrl);
+    } catch (error) {
+      if (!(await renewSource(source))) {
+        throw error;
+      }
+      await openUrl(source.mediaUrl);
+    }
+  }
+
+  // The element stopped on a read the server refused while a clip was on
+  // stage: it reads the media again, and the playback takes it back from the
+  // playhead. The URL it was reading is renewed first, unless the source
+  // already has a newer one (the mix renewed it while the element played).
+  async function recoverStream() {
+    const clip = displayedClip();
+    const source = clip && findSource(montageTimeline.model, clip.source);
+    if (!source) {
+      return;
+    }
+    const wasPlaying = playback.isPlaying();
+    if (wasPlaying) {
+      playback.pause();
+    }
+    const expired = sameUrl(media.src, source.mediaUrl);
+    let readable = !expired || (await renewSource(source));
+    if (readable) {
+      try {
+        await openUrl(source.mediaUrl);
+      } catch {
+        readable = false;
+      }
+    }
+    if (destroyed) {
+      return;
+    }
+    if (!readable) {
+      notify('Impossible de lire ce média.', true);
+      return;
+    }
+    void (wasPlaying ? playback.play() : playback.refresh());
+  }
+
   // Keeps the undo stack of the clip being left, then forgets the clips the
   // montage no longer has. A deleted current clip has no id to save: its stale
   // map entry is pruned instead of being written back.
@@ -579,9 +674,7 @@ export async function createAvEditor({ src, blob, kind, durationHint, artworkUrl
     }
     try {
       if (!sameUrl(media.currentSrc || media.src, source.mediaUrl)) {
-        media.src = source.mediaUrl;
-        media.load();
-        await loadMetadata(media);
+        await loadSource(source);
       }
     } catch {
       if (token === showToken) {
@@ -742,25 +835,21 @@ export async function createAvEditor({ src, blob, kind, durationHint, artworkUrl
         load: loadMixSource,
         masterGain: () => previewVolume(state.activeGuildId),
         onPeaks: (sourceId, peaks) => montageTimeline.setSourcePeaks(sourceId, peaks),
-        onUnavailable: () =>
-          notify('Ce montage est trop long pour l’aperçu mixé : seul le média affiché est entendu.', true),
       })
     : null;
+  let toldMixTooHeavy = false;
 
-  // The board media's bytes are already here; the other sources are read from
-  // their URL (a local file's object URL, or a signed board URL).
+  // Every source is read from its URL (a local file's object URL, or a signed
+  // board URL), in the background: the editor is already open and playing.
   async function loadMixSource(source, context) {
-    let bytes;
-    if (blob && boardItemId && source.itemId === boardItemId) {
-      bytes = await blob.arrayBuffer();
-    } else {
-      const response = await fetch(source.mediaUrl);
-      if (!response.ok) {
-        throw new Error(`HTTP ${response.status}`);
-      }
-      bytes = await response.arrayBuffer();
+    let response = await fetch(source.mediaUrl);
+    if (!response.ok && (await renewSource(source))) {
+      response = await fetch(source.mediaUrl);
     }
-    return context.decodeAudioData(bytes);
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status}`);
+    }
+    return context.decodeAudioData(await response.arrayBuffer());
   }
 
   function mixWanted() {
@@ -789,8 +878,15 @@ export async function createAvEditor({ src, blob, kind, durationHint, artworkUrl
       return;
     }
     const wasReady = montageMix.ready();
-    montageMix
-      .prepare()
+    const prepared = montageMix.prepare();
+    // Too heavy to decode: said once, and only when the mix was needed. A
+    // sound alone, or sounds on one lane, still play from the media element
+    // and only miss their waveform.
+    if (!toldMixTooHeavy && montageMix.tooHeavy() && mixWanted()) {
+      toldMixTooHeavy = true;
+      notify('Ce montage est trop long pour l’aperçu mixé : seul le média affiché est entendu.', true);
+    }
+    prepared
       .then(() => {
         if (!wasReady && montageMix.ready() && playback && playback.isPlaying() && !destroyed) {
           void playback.refresh();
@@ -827,10 +923,10 @@ export async function createAvEditor({ src, blob, kind, durationHint, artworkUrl
     }
   }
 
-  // Volume above 100 % needs a gain node; it only works on bytes read by the
-  // board itself (an object URL), never on a remote URL.
+  // Volume above 100 % needs a gain node. The element reads in CORS mode, so
+  // a remote media is heard through it too.
   function ensureGraph() {
-    if (graph || !blob) {
+    if (graph) {
       return;
     }
     const Context = window.AudioContext || window.webkitAudioContext;
@@ -873,6 +969,12 @@ export async function createAvEditor({ src, blob, kind, durationHint, artworkUrl
       expectedPause = false;
     } else if (playback.isPlaying() && !media.ended) {
       playback.pause();
+    }
+  });
+  // A failed load is handled where it was asked for (`loadSource`).
+  media.addEventListener('error', () => {
+    if (loadingSource === 0 && !destroyed) {
+      void recoverStream();
     }
   });
 
@@ -1186,29 +1288,15 @@ export async function createAvEditor({ src, blob, kind, durationHint, artworkUrl
   // What is being edited, at the bottom of the panel: the file, its weight, its
   // length and the size of its picture. It belongs to the media, not to the
   // open tool, so it stays outside the tool sections and follows the recipe.
-  function sourceName() {
-    if (blob && blob.name) {
-      return blob.name;
-    }
-    const raw = String(src || '');
-    if (!raw || raw.startsWith('data:') || raw.startsWith('blob:')) {
-      return '';
-    }
-    try {
-      const url = new URL(raw, location.href);
-      return decodeURIComponent(url.pathname.split('/').filter(Boolean).pop() || '');
-    } catch {
-      return '';
-    }
-  }
-
+  // The file's facts come from the caller: a URL names no file (a signed
+  // board URL ends with the media's id).
   function mediaFacts() {
     const result = resultPixelSize();
     const summary = displayedDurations();
     return mediaInfoFacts({
-      name: sourceName(),
-      mime: blob ? blob.type : '',
-      bytes: blob && blob.size > 0 ? blob.size : 0,
+      name: '',
+      mime: file.mime || '',
+      bytes: file.bytes || 0,
       kind: mediaType(),
       duration: summary.source,
       resultDuration: summary.result,
@@ -1633,9 +1721,16 @@ export async function createAvEditor({ src, blob, kind, durationHint, artworkUrl
     scaleDirty: () => displayScale !== initialScale,
     displayScalePercent: () => displayScaleForStorage(displayScale),
     recipe: currentRecipe,
+    // A single whole media saves through the classic edit, whatever its
+    // length; a montage goes through the compose job, which stops at 1 h.
     problem: () =>
       pendingImportsText() ||
-      (montageTimeline.model.clips.length === 0 ? 'La timeline est vide.' : avEditProblem(edit, duration)),
+      (montageTimeline.model.clips.length === 0
+        ? 'La timeline est vide.'
+        : avEditProblem(edit, duration) ||
+          (montageTimeline.isEdited() && montageTooLong(montageTimeline.model)
+            ? 'Un montage dure 1 h au plus : raccourcis-le pour l’enregistrer.'
+            : null)),
     output: () => edit.output,
     montageEdited: () => montageTimeline.isEdited(),
     montagePayload: (options) => montageTimeline.composePayload(options),

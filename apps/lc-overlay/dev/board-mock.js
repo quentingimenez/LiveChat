@@ -11,6 +11,10 @@
 // ?update=ready|downloading (état de l'updater au démarrage, visible dans
 // Paramètres → Mise à jour) ; ?autoupdate=off désactive l'installation
 // automatique pour voir le bandeau de mise à jour en haut de la board.
+// ?importing[=<s>] (la première carte est encore en import ; prête après
+// <s> secondes, `__mock.finishImport()` / `__mock.failImport()`),
+// ?longmedia=<url> / ?longsound=<url> / ?longduration=<s> / ?longexpiry=<s>
+// (un long média servi à côté, à l'adresse signée qui expire).
 // Depuis la console : `__mock.emit(event, payload)`,
 // `__mock.removeGuild(guildId, reason)`, `__mock.finishPlaying()`,
 // `__mock.reconnect(guildId)` (coupure puis retour du WebSocket),
@@ -1747,6 +1751,9 @@
       if (!entry) {
         return { ok: false, status: 404, body: { error: 'item_not_found' } };
       }
+      if (entry.longSigned) {
+        entry.mediaUrl = signLong(entry.mediaUrl);
+      }
       return ok({ item: entry });
     }
     if (path.startsWith('/overlay/media-board/items') && method === 'GET') {
@@ -2081,6 +2088,75 @@
   let nextItem = items.length;
   function boardChanged(guildId, change, itemId) {
     setTimeout(() => emit('overlay://board-changed', { guildId: guildId || '111', change, itemId }), 50);
+  }
+
+  // `?longmedia=<url>` and `?longsound=<url>` : the first video card (« Chat
+  // qui tombe ») and the first sound card (« Vine boom ») play that media, a
+  // long recording served on the side (never committed), lasting
+  // `?longduration=<seconds>`. `?longexpiry=<seconds>` signs their URL like
+  // the server, with an `exp` that many seconds ahead, signed again on every
+  // read of the item: a server on the side that refuses an expired `exp`
+  // shows what the editor does once its URL has expired.
+  const longExpiry = Number(new URLSearchParams(location.search).get('longexpiry')) || 0;
+  function signLong(url) {
+    const signed = new URL(url);
+    signed.searchParams.set('exp', String(Math.floor(Date.now() / 1000) + longExpiry));
+    return signed.href;
+  }
+  {
+    const params = new URLSearchParams(location.search);
+    const longDuration = Number(params.get('longduration')) || null;
+    for (const [param, index, mime] of [['longmedia', 0, 'video/mp4'], ['longsound', 2, 'audio/mp4']]) {
+      const url = params.get(param);
+      if (url) {
+        items[index].mediaUrl = new URL(url, location.href).href;
+        items[index].media = { ...items[index].media, mime, durationSec: longDuration ?? items[index].media.durationSec };
+        if (longExpiry) {
+          items[index].mediaUrl = signLong(items[index].mediaUrl);
+          items[index].longSigned = true;
+        }
+      }
+    }
+  }
+
+  // `?importing` : the first card is a media still being imported, as the
+  // server shows a progressive import: its card is on the board with
+  // `processing: true` and its file is refused (404) until it is ready.
+  // `?importing=<seconds>` gets it ready after that delay (15 s by default);
+  // `__mock.finishImport()` gets it ready now, `__mock.failImport()` makes the
+  // import fail (the server then removes the card).
+  let importing = null;
+  function finishImport() {
+    if (!importing) {
+      return;
+    }
+    clearTimeout(importing.timer);
+    importing.item.processing = false;
+    importing.item.mediaUrl = importing.mediaUrl;
+    boardChanged(importing.item.guildId, 'updated', importing.item.id);
+    importing = null;
+  }
+  function failImport() {
+    if (!importing) {
+      return;
+    }
+    clearTimeout(importing.timer);
+    const index = items.indexOf(importing.item);
+    if (index >= 0) {
+      items.splice(index, 1);
+    }
+    boardChanged(importing.item.guildId, 'deleted', importing.item.id);
+    importing = null;
+  }
+  {
+    const param = new URLSearchParams(location.search).get('importing');
+    if (param !== null) {
+      const item = items[0];
+      importing = { item, mediaUrl: item.mediaUrl, timer: null };
+      item.processing = true;
+      item.mediaUrl = new URL('./fixtures/not-ready/' + item.mediaAssetId, location.href).href;
+      importing.timer = setTimeout(finishImport, (Number(param) > 0 ? Number(param) : 15) * 1000);
+    }
   }
   function ingestionList(guildId) {
     return Array.from(ingestions.values())
@@ -2487,7 +2563,7 @@
     return saveReplay().catch((code) => emit('overlay://recorder-save-failed', { code }));
   }
 
-  window.__mock = { emit, removeGuild, finishPlaying, reconnect, restartServer, openSettings: openSettingsPage, finishPlacement, openMultitrack, setShortcutConflicts, settings, previewLayouts, mic, queue, items, guilds, ingestions, invites, pairingCodes, devices, requests, soundboard: soundboardMock, CACHED_UPLOAD_SHA, BOARDED_UPLOAD_SHA };
+  window.__mock = { emit, removeGuild, finishPlaying, finishImport, failImport, reconnect, restartServer, openSettings: openSettingsPage, finishPlacement, openMultitrack, setShortcutConflicts, settings, previewLayouts, mic, queue, items, guilds, ingestions, invites, pairingCodes, devices, requests, soundboard: soundboardMock, CACHED_UPLOAD_SHA, BOARDED_UPLOAD_SHA };
   Object.assign(window.__mock, { saveReplay, pressSaveReplay, recorder });
 
   window.__TAURI_INTERNALS__ = {

@@ -153,6 +153,9 @@ Options de l'URL :
 | `?autoupdate=off` | Désactive l'installation automatique (`autoUpdate: false`) : avec `?update=downloading` ou `?update=ready`, la board affiche le bandeau de mise à jour. Dans le navigateur, l'installation échoue (pas d'installeur) et l'erreur reste dans le bandeau. |
 | `?readonly` | Session en lecture seule (invitation) d'un membre : l'onglet Soundboard se lit et joue ses sons, ses écritures répondent `403 read_only_session`. Avec `?role=guest`, l'onglet explique qu'il est réservé aux membres (`403 member_required`). |
 | `?soundboard=empty` | Aucun média du board de « Les Sardines » n'a de son : la soundboard est vide (état d'accueil de l'onglet). |
+| `?importing`, `?importing=40` | La première carte (« Chat qui tombe ») est un média encore en import, comme l'ingestion progressive du serveur : `processing: true`, route du média en 404. Il devient prêt après 15 s (ou le nombre de secondes donné), avec le `board-changed` `updated` du serveur ; l'éditeur ouvert pendant l'attente se charge alors tout seul. |
+| `?longmedia=<url>`, `?longsound=<url>`, `?longduration=<s>` | La première carte vidéo (« Chat qui tombe ») et la première carte son (« Vine boom ») lisent un long média servi à côté (par exemple un enregistrement de 65 min fait avec ffmpeg, jamais commité), d'une durée de `<s>` secondes : ouverture de l'éditeur en streaming, média de plus d'une heure. Le serveur à côté doit répondre aux requêtes `Range` et envoyer les en-têtes CORS. |
+| `?longexpiry=<s>` | Avec `?longmedia`/`?longsound` : leur adresse porte un `exp` à `<s>` secondes, signé de nouveau à chaque lecture de l'item, comme les adresses du serveur. Un serveur à côté qui refuse un `exp` passé montre comment l'éditeur relit le média depuis une adresse fraîche. |
 
 Depuis la console :
 
@@ -162,6 +165,7 @@ Depuis la console :
 | `__mock.settings` | Objet `SettingsView` simulé (affichage, volumes, raccourcis, disposition, profil). |
 | `__mock.emit(event, payload)` | Émet un événement vers les listeners du board (par exemple `overlay://device-settings` avec une copie). |
 | `__mock.finishPlaying()` | Termine le média à l'antenne et passe au suivant. |
+| `__mock.finishImport()`, `__mock.failImport()` | Avec `?importing` : termine l'import tout de suite, ou le fait échouer (la carte quitte le board, `board-changed` `deleted`). |
 | `__mock.finishPlacement(zone)` | Fait ce que fait l'overlay en fin de placement : enregistre `zone` (`{ x, y, width, height }`) ou annule (`null`), puis émet `overlay://device-settings`. |
 | `__mock.reconnect(guildId)`, `__mock.restartServer()`, `__mock.removeGuild(guildId, reason)` | Simulent les incidents de connexion et les retraits de guilde. |
 | `__mock.soundboard.cache(itemId, état)` | Passe un son de la soundboard à `ready`, `pending` ou `failed` et émet `overlay://soundboard-cache`. |

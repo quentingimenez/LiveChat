@@ -39,6 +39,9 @@ export function openEditorFrame({ title, titleValue = '', rename = null }) {
   const root = document.getElementById('dialog-root');
   let editor = null; // { onKey(event, typing) -> handled, isDirty(), undo(), redo(), canUndo(), canRedo(), destroy() }
   let closed = false;
+  // Called once when the frame closes, before any editor is built (a media
+  // still being imported keeps the frame waiting).
+  const closeHandlers = new Set();
 
   const titleField = createTitleField({ title, value: titleValue, rename });
 
@@ -82,6 +85,10 @@ export function openEditorFrame({ title, titleValue = '', rename = null }) {
     if (editor && editor.destroy) {
       editor.destroy();
     }
+    for (const handler of [...closeHandlers]) {
+      handler();
+    }
+    closeHandlers.clear();
     // Only the editor leaves: a dialog under it (« Ajouter un média ») stays.
     node.remove();
   }
@@ -213,6 +220,11 @@ export function openEditorFrame({ title, titleValue = '', rename = null }) {
     close,
     requestClose,
     isClosed: () => closed,
+    // `handler()` runs when the frame closes. Returns the unsubscribe.
+    onClose(handler) {
+      closeHandlers.add(handler);
+      return () => closeHandlers.delete(handler);
+    },
     setEditor(next) {
       editor = next;
       frame.refreshHistory();
@@ -261,8 +273,12 @@ export function openEditorFrame({ title, titleValue = '', rename = null }) {
     },
     // A confirmation over the editor; `action` runs only once confirmed.
     confirm: askConfirm,
-    showError(text) {
-      stage.replaceChildren(h('div', { class: 'empty' }, h('h2', null, 'Média illisible'), h('p', null, text)));
+    // What the stage says while the editor is not built yet.
+    showWaiting(text) {
+      stage.replaceChildren(h('p', { class: 'editor-loading', role: 'status' }, text));
+    },
+    showError(text, heading = 'Média illisible') {
+      stage.replaceChildren(h('div', { class: 'empty' }, h('h2', null, heading), h('p', null, text)));
       frame.setActions([]);
     },
   };

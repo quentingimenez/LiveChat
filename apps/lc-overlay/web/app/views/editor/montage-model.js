@@ -16,6 +16,11 @@ export const MIN_CLIP_SEC = 0.05;
 // The server refuses a compose whose project lasts less than this
 // (`ComposeRecipe::plan` answers "Le montage est vide").
 export const MIN_PROJECT_SEC = 0.05;
+// The compose job refuses a longer project (`MAX_PROJECT_SEC` in
+// `crates/lc-media/src/compose.rs`). The timeline still places and edits a
+// longer media: a single whole clip saves through the classic edit, which has
+// no length limit, and only the export of a longer montage is blocked
+// (`montageTooLong`).
 export const MAX_PROJECT_SEC = 3600;
 export const MAX_SOURCES = 50;
 export const MAX_CLIPS = 50;
@@ -505,6 +510,11 @@ export function projectDuration(montage) {
   return montage.clips.reduce((longest, clip) => Math.max(longest, clipEnd(clip)), 0);
 }
 
+// Whether the compose job would refuse the montage for its length.
+export function montageTooLong(montage) {
+  return projectDuration(montage) > MAX_PROJECT_SEC;
+}
+
 export function trackClips(montage, track, layer = 0) {
   return montage.clips
     .filter((clip) => clip.track === track && clip.layer === layer)
@@ -531,9 +541,6 @@ export function canPlace(
     return false;
   }
   const end = start + clipDuration(clip);
-  if (end > MAX_PROJECT_SEC) {
-    return false;
-  }
   return !montage.clips.some((other) => {
     if (other.id === ignoreId || other.track !== track || other.layer !== layer) {
       return false;
@@ -598,7 +605,7 @@ export function addClip(
 // Replaces the per-clip recipe with the one the historical editor just built.
 // A null edit removes it, which is what "Réinitialiser" does. The recipe
 // changes the clip's length, so an edit that would make it overlap the next
-// clip or pass the project limit is refused and the model is left untouched.
+// clip is refused and the model is left untouched.
 export function setClipEdit(montage, clipId, edit) {
   const clip = findClip(montage, clipId);
   if (!clip) {
@@ -652,9 +659,6 @@ export function swapClips(montage, firstId, secondId) {
   if (!first || !second || first.track !== second.track) {
     return false;
   }
-  // A swap moves clips but never adds, removes or reorders them in
-  // `montage.clips`: the index is enough to restore them.
-  const saved = montage.clips.map((clip) => ({ start: clip.start, layer: clip.layer }));
   const lanes = new Set([
     `${first.track}:${first.layer}`,
     `${second.track}:${second.layer}`,
@@ -681,10 +685,6 @@ export function swapClips(montage, firstId, secondId) {
         clips[index].start = ms(clipEnd(previous));
       }
     }
-  }
-  if (projectDuration(montage) > MAX_PROJECT_SEC) {
-    montage.clips.forEach((clip, index) => Object.assign(clip, saved[index]));
-    return false;
   }
   montage.selectedClipId = second.id;
   return true;

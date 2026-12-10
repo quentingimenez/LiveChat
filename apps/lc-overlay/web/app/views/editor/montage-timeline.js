@@ -83,6 +83,11 @@ const SNAP_PX = 7;
 // would pass the browser's canvas limit. The canvas is stretched instead.
 const MAX_WAVE_PX = 4096;
 const WAVE_HEIGHT = 30;
+// The ruler is as tall as the title row of the lane labels (montage.css), so
+// each lane sits level with its label.
+const RULER_HEIGHT = 34;
+// Its labels end 4 px above the large ticks, below the playhead's handle.
+const RULER_LABEL_TOP = RULER_HEIGHT - 21;
 // The ruler's ticks are its label colour, faded.
 const MAJOR_TICK_ALPHA = 0.4;
 const MINOR_TICK_ALPHA = 0.2;
@@ -258,7 +263,7 @@ export function createMontageTimeline({
   // browser's size limit and showed as a broken picture.
   function drawRuler() {
     const width = Math.max(1, Math.round(scroll.clientWidth));
-    const height = 24;
+    const height = RULER_HEIGHT;
     const offset = scroll.scrollLeft;
     const ratio = window.devicePixelRatio || 1;
     ruler.width = Math.round(width * ratio);
@@ -293,7 +298,7 @@ export function createMontageTimeline({
       context.lineTo(x, height);
       context.stroke();
       context.globalAlpha = 1;
-      context.fillText(formatDuration(seconds), x + 4, 3);
+      context.fillText(formatDuration(seconds), x + 4, RULER_LABEL_TOP);
     }
     const minor = major / 5;
     context.globalAlpha = MINOR_TICK_ALPHA;

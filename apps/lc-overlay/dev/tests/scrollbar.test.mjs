@@ -4,14 +4,17 @@
 // Le test lit le CSS source (pas de DOM dans les tests de l'overlay) : la
 // sélection des conteneurs, la géométrie du pouce, les tokens des deux thèmes,
 // et les surfaces qui doivent garder leur barre masquée (profil de guilde,
-// colonne d'aperçu).
+// colonne d'aperçu). Chaque zone défilante de l'éditeur de média, frise de la
+// timeline comprise, en fait partie.
 //
 // Il mord : sans la règle ::-webkit-scrollbar-button, les flèches natives
 // reviennent ; un scrollbar-color ajouté désactive tous les pseudo-éléments ;
-// un token remplacé par un hex casse le thème clair.
+// un token remplacé par un hex casse le thème clair ; une zone de l'éditeur
+// qui défile hors de la liste, ou un scrollbar-width posé sur un conteneur
+// dans une autre feuille (la frise avait `thin`), rend la barre native.
 
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import test from 'node:test';
 
 const read = (path) => readFileSync(new URL(`../../web/app/${path}`, import.meta.url), 'utf8');
@@ -24,9 +27,48 @@ const CONTAINERS = [
   '.editor-rail',
   '.editor-panel',
   '.display-preview-scroll',
+  '.montage-tl-body',
+  '.montage-scroll',
+  '.montage-picker',
 ];
 
 const BAR = `:is(${CONTAINERS.join(', ')})`;
+
+// A selector list split on its commas outside parentheses.
+function splitSelectors(list) {
+  const parts = [];
+  let depth = 0;
+  let start = 0;
+  for (let index = 0; index < list.length; index += 1) {
+    const char = list[index];
+    if (char === '(') {
+      depth += 1;
+    } else if (char === ')') {
+      depth -= 1;
+    } else if (char === ',' && depth === 0) {
+      parts.push(list.slice(start, index).trim());
+      start = index + 1;
+    }
+  }
+  parts.push(list.slice(start).trim());
+  return parts;
+}
+
+// Every rule of a stylesheet, @media blocks included: its selectors and its
+// declarations, comments removed.
+function rulesOf(css) {
+  const rules = [];
+  const rule = /([^{}]+)\{([^{}]*)\}/g;
+  let match;
+  while ((match = rule.exec(css)) !== null) {
+    const list = match[1]
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    rules.push({ selectors: splitSelectors(list), body: match[2].replace(/\/\*[\s\S]*?\*\//g, '') });
+  }
+  return rules;
+}
 
 // Declarations of the rule whose selector is exactly `selector`.
 function declarationsOf(css, selector) {
@@ -47,9 +89,59 @@ function declarationsOf(css, selector) {
 const css = read('styles/scrollbar.css');
 const code = css.replace(/\/\*[\s\S]*?\*\//g, '');
 
-test('la barre Atelier couvre les sept conteneurs défilants', () => {
+// The containers the bar really covers: the :is() list of scrollbar.css.
+const SELECTION = (() => {
+  for (const { selectors } of rulesOf(css)) {
+    const match = /^:is\((.*)\)::-webkit-scrollbar$/.exec(selectors.join(', '));
+    if (match) {
+      return splitSelectors(match[1]);
+    }
+  }
+  return assert.fail('règle ::-webkit-scrollbar introuvable');
+})();
+
+test('la barre Atelier couvre chaque conteneur de la liste', () => {
   for (const container of CONTAINERS) {
     assert.ok(code.includes(container), `${container} doit faire partie de la sélection`);
+  }
+});
+
+test("chaque zone défilante de l'éditeur de média porte la barre Atelier", () => {
+  const scrolls = /overflow(?:-[xy])?\s*:[^;]*\b(?:auto|scroll)\b/;
+  const found = new Set();
+  for (const file of ['styles/editor.css', 'styles/montage.css']) {
+    for (const { selectors, body } of rulesOf(read(file))) {
+      if (!scrolls.test(body)) {
+        continue;
+      }
+      for (const selector of selectors) {
+        found.add(selector);
+        assert.ok(SELECTION.includes(selector), `${file} : ${selector} défile avec la barre native`);
+      }
+    }
+  }
+  // The frise of the timeline, the one the editor always shows, is seen.
+  assert.ok(found.has('.montage-scroll'), 'la frise de la timeline doit être lue comme défilante');
+});
+
+test('aucune feuille ne pose de propriété standard sur un conteneur de la barre', () => {
+  const sheets = readdirSync(new URL('../../web/app/styles/', import.meta.url)).filter((name) =>
+    name.endsWith('.css'),
+  );
+  assert.ok(sheets.includes('montage.css'), 'les feuilles de l’éditeur sont lues');
+  for (const sheet of sheets) {
+    for (const { selectors, body } of rulesOf(read(`styles/${sheet}`))) {
+      const targets = selectors.filter((selector) =>
+        SELECTION.some((container) => selector === container || selector.endsWith(` ${container}`)),
+      );
+      if (targets.length > 0) {
+        assert.doesNotMatch(
+          body,
+          /scrollbar-(?:color|width)\s*:/,
+          `${sheet} : ${targets.join(', ')} désactiverait la barre Atelier`,
+        );
+      }
+    }
   }
 });
 

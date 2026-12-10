@@ -25,8 +25,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HANDLE, PROPERTYKEY, WAIT_OBJECT_0,
-    WAIT_TIMEOUT, WIN32_ERROR,
+    CloseHandle, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HANDLE, PROPERTYKEY, WAIT_EVENT,
+    WAIT_OBJECT_0, WAIT_TIMEOUT, WIN32_ERROR,
 };
 use windows::Win32::Media::Audio::{
     EDataFlow, ERole, IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl,
@@ -103,12 +103,14 @@ impl CaptureWatch {
             on_failure,
             Registration::new,
             || {},
+            wait_for,
         )
     }
 
-    /// `start` on `place`, registering the client with `register`;
-    /// `on_ready` runs once the client is registered and the key watched
-    /// (tests stand in for the audio service, and wait for the watch).
+    /// `start` on `place`, registering the client with `register` and
+    /// waiting for its events with `wait`; `on_ready` runs once the client
+    /// is registered and the key watched (tests stand in for the audio
+    /// service and the wait, and wait for the watch).
     fn start_at(
         place: Place,
         quiet: Duration,
@@ -116,6 +118,7 @@ impl CaptureWatch {
         on_failure: impl FnOnce(String) + Send + 'static,
         register: impl FnOnce(IMMNotificationClient) -> Result<Registration, String> + Send + 'static,
         on_ready: impl FnOnce() + Send + 'static,
+        wait: impl FnMut(&[HANDLE], u32) -> WAIT_EVENT + Send + 'static,
     ) -> Result<CaptureWatch, String> {
         let shared = Arc::new(Shared::new()?);
         let (done, ended) = mpsc::sync_channel(1);
@@ -129,6 +132,7 @@ impl CaptureWatch {
                         on_failure,
                         register,
                         on_ready,
+                        wait,
                     };
                     let _told = done.send(watch(&shared, &place, quiet, hooks));
                 }
@@ -583,32 +587,41 @@ impl FxWatch {
 }
 
 /// What the watching thread calls (see `CaptureWatch::start_at`).
-struct Hooks<C, F, R, D> {
+struct Hooks<C, F, R, D, W> {
     on_change: C,
     on_failure: F,
     register: R,
     on_ready: D,
+    wait: W,
+}
+
+/// Waits for one of `handles` at most `ms` milliseconds: the watch's wait.
+fn wait_for(handles: &[HANDLE], ms: u32) -> WAIT_EVENT {
+    // SAFETY: the watch keeps its events open while it waits on them.
+    unsafe { WaitForMultipleObjects(handles, false, ms) }
 }
 
 /// The watching thread: registers, waits, tells, then unregisters; says
 /// whether the client was unregistered.
-fn watch<C, F, R, D>(
+fn watch<C, F, R, D, W>(
     shared: &Arc<Shared>,
     place: &Place,
     quiet: Duration,
-    hooks: Hooks<C, F, R, D>,
+    hooks: Hooks<C, F, R, D, W>,
 ) -> Result<(), String>
 where
     C: FnMut(),
     F: FnOnce(String),
     R: FnOnce(IMMNotificationClient) -> Result<Registration, String>,
     D: FnOnce(),
+    W: FnMut(&[HANDLE], u32) -> WAIT_EVENT,
 {
     let Hooks {
         mut on_change,
         on_failure,
         register,
         on_ready,
+        mut wait,
     } = hooks;
     let _com = ComScope::new(COINIT_MULTITHREADED);
     let client = Client {
@@ -636,10 +649,8 @@ where
             }
             None => std::slice::from_ref(&shared.wake.0),
         };
-        // SAFETY: the events stay open for the wait.
-        let woke = unsafe {
-            WaitForMultipleObjects(handles, false, wait_ms(debounce.wait(Instant::now())))
-        };
+        // The events stay open for the wait.
+        let woke = wait(handles, wait_ms(debounce.wait(Instant::now())));
         if shared.stop.load(Ordering::Acquire) {
             break;
         }
@@ -682,7 +693,7 @@ mod tests {
 
     use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
     use windows::Win32::Foundation::{
-        CompareObjectHandles, DuplicateHandle, DUPLICATE_SAME_ACCESS, ERROR_NOT_FOUND,
+        CompareObjectHandles, DuplicateHandle, DUPLICATE_SAME_ACCESS, ERROR_NOT_FOUND, WAIT_FAILED,
     };
     use windows::Win32::Media::Audio::{eCapture, eConsole, DEVICE_STATE_ACTIVE};
     use windows::Win32::System::Registry::{
@@ -1141,6 +1152,7 @@ mod tests {
             },
             Registration::new,
             move || ready.send(Ok(())).unwrap(),
+            wait_for,
         )
         .unwrap();
         assert_eq!(
@@ -1182,6 +1194,7 @@ mod tests {
             |_| {},
             late_service(released, Duration::from_secs(5)),
             || {},
+            wait_for,
         )
         .unwrap();
         let waited = began.elapsed();
@@ -1205,6 +1218,7 @@ mod tests {
             move |error| failed.send(error).unwrap(),
             |_client| Err("refused".to_owned()),
             move || ready.send(()).unwrap(),
+            wait_for,
         )
         .expect("the start waited for the refusal");
         assert_eq!(
@@ -1246,6 +1260,7 @@ mod tests {
                 })
             },
             || {},
+            wait_for,
         )
         .unwrap();
         assert_eq!(
@@ -1264,9 +1279,43 @@ mod tests {
             |_| {},
             |_client| panic!("the audio service panics (on purpose)"),
             || {},
+            wait_for,
         )
         .unwrap();
         assert_eq!(watch.stop(), Err("the capture watch panicked".to_owned()));
+    }
+
+    #[test]
+    fn a_wait_that_fails_is_told_once_and_the_client_unregistered() {
+        let scratch = Scratch::new();
+        let (failed, failure) = mpsc::channel();
+        let (ready, started) = mpsc::channel::<()>();
+        let mut watch = CaptureWatch::start_at(
+            scratch_place(&scratch),
+            Duration::from_millis(50),
+            || {},
+            move |error| failed.send(error).unwrap(),
+            Registration::new,
+            move || ready.send(()).unwrap(),
+            |_handles: &[HANDLE], _ms| WAIT_FAILED,
+        )
+        .unwrap();
+        started
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the watch never started");
+        assert_eq!(
+            failure.recv_timeout(Duration::from_secs(5)),
+            Ok(format!("wait {WAIT_FAILED:?}")),
+            "a failed wait is not told"
+        );
+        // The watch ended there and unregistered its client: the stop says
+        // so, and nothing more is told.
+        assert_eq!(watch.stop(), Ok(()));
+        assert_eq!(
+            failure.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected),
+            "told twice"
+        );
     }
 
     #[test]
@@ -1280,6 +1329,7 @@ mod tests {
             |_| {},
             late_service(released, Duration::from_secs(10)),
             || {},
+            wait_for,
         )
         .unwrap();
         let began = Instant::now();

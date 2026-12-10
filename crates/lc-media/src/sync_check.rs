@@ -192,6 +192,30 @@ pub(crate) async fn sound_start(config: &MediaConfig, path: &Path) -> f64 {
         .expect("date of the first sample")
 }
 
+/// Date of the earliest packet of the sound of `path`, as dated in the file:
+/// a sound left before zero shows there, where the start ffprobe gives the
+/// stream may not see it.
+pub(crate) async fn first_sound_packet(config: &MediaConfig, path: &Path) -> f64 {
+    let path = path.to_str().expect("utf-8 path");
+    let packets = [
+        "-v",
+        "error",
+        "-select_streams",
+        "a:0",
+        "-show_entries",
+        "packet=pts_time",
+        "-of",
+        "csv=p=0",
+        path,
+    ];
+    let packets = run(&config.tools.ffprobe, &packets).await;
+    String::from_utf8_lossy(&packets)
+        .lines()
+        .filter_map(|line| line.trim().trim_end_matches(',').parse::<f64>().ok())
+        .reduce(f64::min)
+        .unwrap_or_else(|| panic!("no dated sound packet in {path}"))
+}
+
 /// Date of the beep: the date of the first sample, then one sample after the
 /// other.
 async fn beep_date(config: &MediaConfig, path: &Path) -> f64 {

@@ -2004,11 +2004,13 @@ mod tests {
 
     /// Checks that `path`, which starts at `at` seconds of its source, shows
     /// the flash of the source where it has it, plays the beep with it, and
-    /// nothing of the sound before its start but the priming of the encoder.
+    /// nothing of the sound before its start but the priming of the encoder:
+    /// its earliest packet, as the file dates it, whatever start ffprobe gives
+    /// the stream.
     async fn check_apart(config: &MediaConfig, path: &std::path::Path, at: f64, name: &str) {
         let lag = sync_check::picture_lag(config, path).await;
         let flash = sync_check::flash_date(config, path).await;
-        let sound = sync_check::sound_start(config, path).await;
+        let sound = sync_check::first_sound_packet(config, path).await;
         println!(
             "{name}: flash at {flash:.4} s, sound from {sound:.4} s, \
              the picture {lag:+.4} s after the sound"

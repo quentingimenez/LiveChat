@@ -327,7 +327,9 @@ sig = HMAC-SHA256(MEDIA_URL_SECRET, "assetId|clientId|exp")
   sortie et à une demi-image près pour une fenêtre entre deux images. Avec le
   son à part, les deux fichiers sont lus sur une même horloge, celle de l'image :
   les positions comptent depuis le début de l'image, un son qui commence après
-  elle reste en retard et celui d'avant n'est pas joué. Le même job joue ensuite
+  elle reste en retard et celui d'avant n'est pas joué. La fusion de yt-dlp
+  garde de même les dates des deux fichiers (`MERGE_KEEPS_DATES`,
+  `download.rs`), vérifiée dans ce job avec le yt-dlp de production. Le même job joue ensuite
   ces fenêtres comme le lecteur, avec les vrais
   `sourceBufferType` et `appendedStream`
   (`apps/lc-overlay/dev/check-server-windows.mjs`, testé par

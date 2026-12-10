@@ -50,7 +50,7 @@
   --all-features --locked --run-ignored only --no-fail-fast -E "$NEXTEST_FILTER"`
   (FFmpeg et yt-dlp installés par apt). `NEXTEST_FILTER` est posé par le step `Select`
   depuis [`scripts/release/ignored-nightly-tests.json`](../../scripts/release/ignored-nightly-tests.json),
-  qui inventorie et classe les 117 tests ignorés : 93 déterministes exécutés chaque nuit,
+  qui inventorie et classe les 118 tests ignorés : 94 déterministes exécutés chaque nuit,
   24 qui exigent un service externe ou des credentials (tikwm/TikTok, CDN TikTok, X,
   Tenor, Giphy, Imgur, YouTube, Dailymotion, images Brave, test-videos.co.uk,
   gateway Discord, directs réels (relais d'un live TikTok, YouTube ou Twitch)). Le run

@@ -284,6 +284,12 @@
                       "category":  "local"
                   },
                   {
+                      "file":  "crates/lc-media/src/download.rs",
+                      "function":  "a_merge_keeps_a_sound_apart_in_time_with_its_picture",
+                      "filter":  "download::tests::a_merge_keeps_a_sound_apart_in_time_with_its_picture",
+                      "category":  "local"
+                  },
+                  {
                       "file":  "crates/lc-media/src/finalize.rs",
                       "function":  "finalized_estimated_output_reaches_the_exact_level",
                       "filter":  "finalize::tests::finalized_estimated_output_reaches_the_exact_level",

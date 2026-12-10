@@ -126,11 +126,208 @@ impl Drop for CaptureStream {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
-    use windows::Win32::Foundation::{E_FAIL, E_OUTOFMEMORY};
-    use windows::Win32::Media::Audio::{AUDCLNT_E_BUFFER_ERROR, AUDCLNT_E_OUT_OF_ORDER};
+    use std::collections::VecDeque;
+    use std::ffi::c_void;
+    use std::sync::{Arc, Mutex, MutexGuard};
+
+    use windows::Win32::Foundation::{E_FAIL, E_NOTIMPL, E_OUTOFMEMORY, HANDLE};
+    use windows::Win32::Media::Audio::{
+        IAudioCaptureClient_Impl, IAudioClient_Impl, AUDCLNT_E_BUFFER_ERROR,
+        AUDCLNT_E_OUT_OF_ORDER, AUDCLNT_SHAREMODE, WAVEFORMATEX,
+    };
+    use windows_core::{implement, Interface, GUID};
 
     use super::*;
+
+    /// What a fake stream holds and was asked.
+    #[derive(Default)]
+    struct Calls {
+        /// The frame counts of the packets waiting.
+        packets: VecDeque<u32>,
+        /// The call that fails (`"next"`, `"get"` or `"release"`), and how.
+        fails: Option<(&'static str, HRESULT)>,
+        /// The frame counts released, in order.
+        released: Vec<u32>,
+        stopped: bool,
+    }
+
+    /// A started stream without a device: its packets and its failures are
+    /// the test's.
+    #[implement(IAudioClient, IAudioCaptureClient)]
+    struct FakeStream(Arc<Mutex<Calls>>);
+
+    impl FakeStream_Impl {
+        fn answer(&self, call: &str) -> windows_core::Result<MutexGuard<'_, Calls>> {
+            let calls = self.0.lock().unwrap();
+            match calls.fails {
+                Some((failing, code)) if failing == call => Err(code.into()),
+                _ => Ok(calls),
+            }
+        }
+    }
+
+    impl IAudioCaptureClient_Impl for FakeStream_Impl {
+        fn GetBuffer(
+            &self,
+            data: *mut *mut u8,
+            frames: *mut u32,
+            flags: *mut u32,
+            _position: *mut u64,
+            _counter: *mut u64,
+        ) -> windows_core::Result<()> {
+            let count = self.answer("get")?.packets.pop_front().unwrap_or(0);
+            // SAFETY: the caller's out-pointers.
+            unsafe {
+                *data = std::ptr::null_mut();
+                *frames = count;
+                *flags = 0;
+            }
+            Ok(())
+        }
+
+        fn ReleaseBuffer(&self, frames: u32) -> windows_core::Result<()> {
+            self.answer("release")?.released.push(frames);
+            Ok(())
+        }
+
+        fn GetNextPacketSize(&self) -> windows_core::Result<u32> {
+            Ok(self.answer("next")?.packets.front().copied().unwrap_or(0))
+        }
+    }
+
+    impl IAudioClient_Impl for FakeStream_Impl {
+        fn Initialize(
+            &self,
+            _mode: AUDCLNT_SHAREMODE,
+            _flags: u32,
+            _buffer: i64,
+            _period: i64,
+            _format: *const WAVEFORMATEX,
+            _session: *const GUID,
+        ) -> windows_core::Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+
+        fn GetBufferSize(&self) -> windows_core::Result<u32> {
+            Err(E_NOTIMPL.into())
+        }
+
+        fn GetStreamLatency(&self) -> windows_core::Result<i64> {
+            Err(E_NOTIMPL.into())
+        }
+
+        fn GetCurrentPadding(&self) -> windows_core::Result<u32> {
+            Err(E_NOTIMPL.into())
+        }
+
+        fn IsFormatSupported(
+            &self,
+            _mode: AUDCLNT_SHAREMODE,
+            _format: *const WAVEFORMATEX,
+            _closest: *mut *mut WAVEFORMATEX,
+        ) -> HRESULT {
+            E_NOTIMPL
+        }
+
+        fn GetMixFormat(&self) -> windows_core::Result<*mut WAVEFORMATEX> {
+            Err(E_NOTIMPL.into())
+        }
+
+        fn GetDevicePeriod(
+            &self,
+            _default: *mut i64,
+            _minimum: *mut i64,
+        ) -> windows_core::Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+
+        fn Start(&self) -> windows_core::Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+
+        fn Stop(&self) -> windows_core::Result<()> {
+            self.0.lock().unwrap().stopped = true;
+            Ok(())
+        }
+
+        fn Reset(&self) -> windows_core::Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+
+        fn SetEventHandle(&self, _event: HANDLE) -> windows_core::Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+
+        fn GetService(
+            &self,
+            _iid: *const GUID,
+            _out: *mut *mut c_void,
+        ) -> windows_core::Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+    }
+
+    /// A stream over a fake with `packets` waiting and the failure `fails`.
+    fn fake(
+        packets: &[u32],
+        fails: Option<(&'static str, HRESULT)>,
+    ) -> (CaptureStream, Arc<Mutex<Calls>>) {
+        let calls = Arc::new(Mutex::new(Calls {
+            packets: packets.iter().copied().collect(),
+            fails,
+            ..Calls::default()
+        }));
+        let client: IAudioClient = FakeStream(Arc::clone(&calls)).into();
+        let stream = CaptureStream {
+            capture: client.cast().unwrap(),
+            client,
+            _com: ComScope::new(COINIT_MULTITHREADED),
+        };
+        (stream, calls)
+    }
+
+    fn released(calls: &Mutex<Calls>) -> Vec<u32> {
+        calls.lock().unwrap().released.clone()
+    }
+
+    /// Every packet waiting is released at its own size, then the drain
+    /// returns; a stream dropped is stopped.
+    #[test]
+    fn a_drain_releases_every_packet_waiting_then_returns() {
+        let (mut stream, calls) = fake(&[3, 2], None);
+        assert_eq!(stream.drain(), Ok(()));
+        assert_eq!(released(&calls), [3, 2]);
+        assert_eq!(stream.drain(), Ok(()), "none left");
+        assert_eq!(released(&calls), [3, 2]);
+        drop(stream);
+        assert!(calls.lock().unwrap().stopped);
+    }
+
+    /// A failure of any call stops the drain there and tells a lost stream
+    /// from a failure that may pass; what is left waits for the next drain.
+    #[test]
+    fn a_drain_stops_at_a_failure_and_tells_whether_the_stream_is_lost() {
+        for call in ["next", "get", "release"] {
+            for (code, told) in [
+                (
+                    AUDCLNT_E_DEVICE_INVALIDATED,
+                    DrainError::Lost(AUDCLNT_E_DEVICE_INVALIDATED),
+                ),
+                (E_FAIL, DrainError::Passing(E_FAIL)),
+            ] {
+                let (mut stream, calls) = fake(&[3, 2], Some((call, code)));
+                assert_eq!(stream.drain(), Err(told), "{call} {code}");
+                assert_eq!(released(&calls), [], "{call} {code}");
+                calls.lock().unwrap().fails = None;
+                assert_eq!(stream.drain(), Ok(()), "{call} {code}");
+                // A failed release lost its packet; the others still wait.
+                let left: &[u32] = if call == "release" { &[2] } else { &[3, 2] };
+                assert_eq!(released(&calls), left, "{call} {code}");
+            }
+        }
+    }
 
     /// No real microphone is opened by the tests: only an endpoint that
     /// does not exist.

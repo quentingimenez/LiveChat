@@ -12,6 +12,9 @@
 //! - A new reader claiming a slot while the producer beats or writes for
 //!   the former one: it is listed only with its own rate and fresh start,
 //!   and never hears nor gets "playing" from what was made for the former.
+//! - A new reader claiming a slot while the former one, stalled past its
+//!   timeout, ends a block: the former's read position never sets the new
+//!   reader back over the former's samples.
 #![cfg(loom)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -20,6 +23,7 @@ use loom::thread;
 
 use lc_mic_ring::{
     beat, process_block, produce, read_tap, snapshot, Block, OwnedRing, Reader, MAX_READERS,
+    READER_TIMEOUT_MS,
 };
 
 const RATE: u32 = 48_000;
@@ -184,6 +188,60 @@ fn a_new_reader_gets_nothing_a_late_producer_made_for_the_former_one() {
             buf.iter().all(|&s| s >= 0.0),
             "the former reader's samples: {buf:?}"
         );
+    });
+}
+
+#[test]
+fn a_former_reader_ending_a_block_late_never_sets_the_new_one_back() {
+    model(|| {
+        let owned = ring();
+        let view = owned.view();
+        let mut former = Reader::claim(&view, 1, RATE, 1).unwrap();
+        let index = former.slot();
+        // The former reader heard everything made for it...
+        let slot = beat(&view, 1)[index].unwrap();
+        assert_eq!(produce(&view, slot, 2, true, || -0.5), 2);
+        let mut buf = [0.0f32; 2];
+        assert_eq!(
+            process_block(&view, &mut former, 1, &mut buf),
+            Block::Mixed { injected: 2 }
+        );
+        // ...then stalls past its timeout in its next block, while another
+        // reader takes its slot.
+        let now = 2 + READER_TIMEOUT_MS;
+        let late = {
+            let owned = owned.clone();
+            thread::spawn(move || {
+                let mut buf = [0.0f32; 1];
+                process_block(&owned.view(), &mut former, 1, &mut buf);
+            })
+        };
+        let claimer = {
+            let owned = owned.clone();
+            thread::spawn(move || Reader::claim(&owned.view(), now, 16_000, 1).unwrap())
+        };
+        late.join().unwrap();
+        let mut reader = claimer.join().unwrap();
+        assert_eq!(reader.slot(), index);
+        // Nothing was made for the new reader yet: it hears nothing. (The
+        // producer beats; the new reader's own block then beats its slot,
+        // which the late block may have dated back.)
+        let _ = beat(&view, now);
+        let mut buf = [0.0f32; 2];
+        assert_eq!(
+            process_block(&view, &mut reader, now, &mut buf),
+            Block::Mixed { injected: 0 },
+            "the former reader's ring: {buf:?}"
+        );
+        // Then it hears what the producer makes for it, whole.
+        let mine = beat(&view, now)[index].unwrap();
+        assert_eq!(produce(&view, mine, 2, true, || 0.25), 2);
+        let mut buf = [0.0f32; 2];
+        assert_eq!(
+            process_block(&view, &mut reader, now, &mut buf),
+            Block::Mixed { injected: 2 }
+        );
+        assert!(buf.iter().all(|&s| s > 0.0), "{buf:?}");
     });
 }
 

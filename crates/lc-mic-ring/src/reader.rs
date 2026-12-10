@@ -76,9 +76,11 @@ impl Reader {
     /// Claims a free (or stale) slot for a stream of `rate` Hz and
     /// `channels` channels, lowest index first. `None` when the format is
     /// unsupported or every slot is held by a live reader. The reader starts
-    /// a ring ahead of the slot's write position, with the producer idle
+    /// two rings ahead of the slot's write position, with the producer idle
     /// there: it never hears what was written for a former reader, even by
-    /// a producer still writing for it.
+    /// a producer still writing for it, nor replays the ring when that
+    /// reader, stalled past its timeout, stores its read position late (more
+    /// than a ring behind, it is skipped).
     pub fn claim(view: &View<'_>, now_ms: u64, rate: u32, channels: u32) -> Option<Reader> {
         if !supported(rate, channels) {
             return None;
@@ -127,11 +129,11 @@ impl Reader {
                 // position both move under it (see `produce`).
                 slot.playing.fetch_add(PLAYING_CLAIM, Ordering::AcqRel);
                 slot.playing.fetch_and(!STATE_PLAYING, Ordering::AcqRel);
-                let len = view.ring(index).len() as u64;
+                let ahead = (view.ring(index).len() as u64).wrapping_mul(2);
                 let start = slot
                     .write_pos
-                    .fetch_add(len, Ordering::AcqRel)
-                    .wrapping_add(len);
+                    .fetch_add(ahead, Ordering::AcqRel)
+                    .wrapping_add(ahead);
                 slot.read_pos.store(start, Ordering::Release);
                 // The format and the fresh start first, then the lease: a
                 // producer that finds the lease (`beat`) finds them too.

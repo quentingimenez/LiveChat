@@ -23,7 +23,7 @@ const PINS: &[(u32, &str)] = &[
     ),
     (
         2,
-        "8c621c179ea46d426a5b24a4c85d92b0be8f30a9760492a3f4f7b8883995b235",
+        "1bd118da6d6d03b495abfe6aca884a1c794b8ed4ce41d37a6059dbdcc1be8563",
     ),
 ];
 

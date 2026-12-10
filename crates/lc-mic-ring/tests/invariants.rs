@@ -845,9 +845,9 @@ fn snapshot_reports_every_counter_and_the_peaks() {
     assert_eq!(snap.gain, 1.0);
     let s = snap.readers[reader.slot()];
     assert!(s.live && s.playing);
-    // The reader started a ring ahead of the fresh slot, read the one
+    // The reader started two rings ahead of the fresh slot, read the one
     // sample written and asked for one more.
-    assert_eq!((s.write_pos, s.read_pos), (64 + 1, 64 + 1));
+    assert_eq!((s.write_pos, s.read_pos), (2 * 64 + 1, 2 * 64 + 1));
     assert_eq!(
         (s.rate, s.channels, s.process_calls, s.frames),
         (RATE, 2, 1, 2)

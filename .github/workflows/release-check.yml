@@ -5,7 +5,9 @@ name: release-check
 # tooling also runs under Windows PowerShell 5.1 on the maintainer's box), and
 # the Bombadil runners' tests must pass (tools/bombadil/*.test.mjs): the static
 # server answers 404 where a vanished file used to kill its node process, and
-# the exploration options follow BOMBADIL_WIDTH / BOMBADIL_HEIGHT.
+# the exploration options follow BOMBADIL_WIDTH / BOMBADIL_HEIGHT. The tests of
+# the CI gate (scripts/ci/tests) must pass both from the whole checkout and from
+# the checkout reduced to scripts/ci that ci-gate makes.
 on:
   pull_request:
   push:
@@ -34,6 +36,21 @@ jobs:
       # ses tests soit vérifiée dans sa propre PR.
       - name: Test the CI gate
         run: node --test scripts/ci/tests/*.test.mjs
+
+      # ci-gate lance ces tests depuis un checkout de la base avec
+      # `sparse-checkout: scripts/ci` (mode cone : fichiers de la racine, ceux
+      # de scripts/ et scripts/ci). Ce step les lance depuis le même checkout
+      # du head : un test qui lit un autre fichier échoue dans sa propre PR, et
+      # non dans toutes les PR après son merge (ProductionYtdlp.Tests.ps1).
+      - name: Test the CI gate as ci-gate checks it out
+        run: |
+          set -euo pipefail
+          view="$RUNNER_TEMP/ci-gate-view"
+          git worktree add --quiet --no-checkout --detach "$view" HEAD
+          git -C "$view" sparse-checkout set --cone scripts/ci
+          git -C "$view" checkout --quiet --detach HEAD
+          (cd "$view" && node --test scripts/ci/tests/*.test.mjs)
+          git worktree remove --force "$view"
 
       - name: Test the Bombadil runners
         working-directory: tools/bombadil

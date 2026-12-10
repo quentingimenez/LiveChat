@@ -1,7 +1,12 @@
-// Protège scripts/ci/install-production-ytdlp.sh : media-ffmpeg et la nightly
-// installent le yt-dlp de production, à la version et au SHA-256 épinglés dans
-// deploy/server.Dockerfile, refusent tout autre binaire, et passent tous deux
-// par ce script plutôt que par le yt-dlp de la distribution.
+// Protège scripts/ci/install-production-ytdlp.sh : le yt-dlp installé est celui
+// dont la version et le SHA-256 sont épinglés dans le Dockerfile, et aucun autre
+// binaire n'est installé.
+//
+// ci-gate lance ce fichier depuis un checkout réduit à la racine et à
+// scripts/ci : le test ne lit rien d'autre. Le script tourne dans un arbre
+// temporaire, avec un Dockerfile de fixture et un faux curl. Le câblage (épingles
+// du vrai Dockerfile, workflows qui passent par le script) est vérifié par
+// scripts/release/tests/ProductionYtdlp.Tests.ps1.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -20,8 +25,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const REPO = fileURLToPath(new URL('../../../', import.meta.url));
-const SCRIPT = join(REPO, 'scripts/ci/install-production-ytdlp.sh');
+const SCRIPT = fileURLToPath(new URL('../install-production-ytdlp.sh', import.meta.url));
 const VERSION = '2026.10.26';
 const RELEASE = `https://github.com/yt-dlp/yt-dlp/releases/download/${VERSION}/yt-dlp_linux`;
 // The script runs on the Linux runners of GitHub Actions.
@@ -102,22 +106,5 @@ test('sans version ni SHA-256 épinglés, rien n’est téléchargé', linuxOnly
     assert.match(done.run.stderr, /no yt-dlp (version|SHA-256) pinned/);
     assert.equal(done.curl, '', dockerfile);
     assert.equal(existsSync(done.binary), false, dockerfile);
-  }
-});
-
-test('le Dockerfile épingle les deux valeurs que le script lit', () => {
-  const dockerfile = readFileSync(join(REPO, 'deploy/server.Dockerfile'), 'utf8');
-  assert.match(dockerfile, /^ARG YTDLP_VERSION=\d{4}\.\d{2}\.\d{2}(\.\d+)?\r?$/m);
-  assert.match(dockerfile, /^ARG YTDLP_SHA256=[0-9a-f]{64}\r?$/m);
-});
-
-test('media-ffmpeg et la nightly installent yt-dlp par ce script, pas par apt', () => {
-  const step = 'bash scripts/ci/install-production-ytdlp.sh "$RUNNER_TEMP/yt-dlp"';
-  for (const workflow of ['media-ffmpeg.yml', 'verification-nightly.yml']) {
-    const text = readFileSync(join(REPO, '.github/workflows', workflow), 'utf8');
-    assert.ok(text.includes(step), `${workflow} lance le script`);
-    for (const line of text.split(/\r?\n/).filter((line) => line.includes('apt-get install'))) {
-      assert.doesNotMatch(line, /\byt-dlp\b/, `${workflow} : ${line.trim()}`);
-    }
   }
 });

@@ -142,7 +142,7 @@ fn the_real_time_path_never_allocates() {
 
     // Every slot held by a live reader: the APO passes and keeps trying.
     let squatters: Vec<Reader> = (0..MAX_READERS)
-        .filter_map(|_| Reader::claim(&view, common::now_ms(), 48_000, 2))
+        .filter_map(|_| Reader::claim(&view, common::now_ms(), std::process::id(), 48_000, 2))
         .collect();
     let ours = (0..MAX_READERS)
         .find(|&i| !squatters.iter().any(|r| r.slot() == i))

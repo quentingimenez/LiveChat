@@ -811,7 +811,7 @@ mod platform {
             let apo = section.view().unwrap();
             apo.reset();
             let open = || MicLink::open_named(section.name());
-            let mut reader = Reader::claim(&apo, now_ms(), 48_000, 1).unwrap();
+            let mut reader = Reader::claim(&apo, now_ms(), std::process::id(), 48_000, 1).unwrap();
             assert!(play_test_sound_on(open, || true).ok);
             drop(apo_reads(&apo, &mut reader, Duration::from_millis(100)));
             reader.release(&apo);
@@ -825,7 +825,7 @@ mod platform {
                 assert!(Instant::now() < deadline, "still busy: {again:?}");
                 std::thread::sleep(Duration::from_millis(20));
             }
-            let mut later = Reader::claim(&apo, now_ms(), 48_000, 1).unwrap();
+            let mut later = Reader::claim(&apo, now_ms(), std::process::id(), 48_000, 1).unwrap();
             let heard = apo_reads(&apo, &mut later, Duration::from_millis(300));
             assert!(
                 heard.iter().all(|&s| s == 0.0),
@@ -843,7 +843,7 @@ mod platform {
             let apo = section.view().unwrap();
             apo.reset();
             let open = || MicLink::open_named(section.name());
-            let mut reader = Reader::claim(&apo, now_ms(), 48_000, 1).unwrap();
+            let mut reader = Reader::claim(&apo, now_ms(), std::process::id(), 48_000, 1).unwrap();
             assert_eq!(
                 play_test_sound_on(open, || false),
                 MicTestResponse::refused("mic_idle")
@@ -867,7 +867,7 @@ mod platform {
                 "no application reads the microphone"
             );
 
-            let mut reader = Reader::claim(&apo, now_ms(), 48_000, 1).unwrap();
+            let mut reader = Reader::claim(&apo, now_ms(), std::process::id(), 48_000, 1).unwrap();
             let response = play_test_sound_on(open, || true);
             assert_eq!(
                 response,
@@ -921,8 +921,8 @@ mod platform {
             let apo = section.view().unwrap();
             apo.reset();
             let open = || MicLink::open_named(section.name());
-            let mut fast = Reader::claim(&apo, now_ms(), 48_000, 1).unwrap();
-            let mut slow = Reader::claim(&apo, now_ms(), 16_000, 1).unwrap();
+            let mut fast = Reader::claim(&apo, now_ms(), std::process::id(), 48_000, 1).unwrap();
+            let mut slow = Reader::claim(&apo, now_ms(), std::process::id(), 16_000, 1).unwrap();
             let response = play_test_sound_on(open, || true);
             assert_eq!((response.ok, response.readers), (true, 2), "{response:?}");
             let heard = apo_reads_all(

@@ -21,6 +21,9 @@
 //! - A claimer stalled anywhere in its claim, for any time, racing a fresh
 //!   claim of another format (the review's model): the fresh claim keeps
 //!   its slot and its own rate and channels, and every claim ends.
+//! - A claim left in progress by an APO that died, freed by two APOs while
+//!   a third claims: it is freed once, and neither frees the live claim in
+//!   progress nor the slot claimed since.
 #![cfg(loom)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -29,11 +32,13 @@ use loom::sync::Arc;
 use loom::thread;
 
 use lc_mic_ring::{
-    beat, process_block, produce, read_tap, snapshot, Block, OwnedRing, Reader, View, MAX_READERS,
-    READER_TIMEOUT_MS,
+    beat, free_dead_claims, process_block, produce, read_tap, snapshot, Block, OwnedRing, Reader,
+    View, MAX_READERS, READER_TIMEOUT_MS,
 };
 
 const RATE: u32 = 48_000;
+/// The claiming process (a live one: nothing here frees its claims).
+const PID: u32 = 4_242;
 
 fn model(f: impl Fn() + Sync + Send + 'static) {
     let mut builder = loom::model::Builder::new();
@@ -89,12 +94,12 @@ fn two_instances_never_share_the_last_free_slot() {
         let owned = ring();
         let view = owned.view();
         let held: Vec<Reader> = (1..MAX_READERS)
-            .map(|_| Reader::claim(&view, 1, RATE, 1).unwrap())
+            .map(|_| Reader::claim(&view, 1, PID, RATE, 1).unwrap())
             .collect();
         let racers: Vec<_> = (0..2)
             .map(|_| {
                 let owned = owned.clone();
-                thread::spawn(move || Reader::claim(&owned.view(), 1, RATE, 1))
+                thread::spawn(move || Reader::claim(&owned.view(), 1, PID, RATE, 1))
             })
             .collect();
         let won: Vec<Reader> = racers
@@ -122,9 +127,9 @@ fn two_instances_never_share_a_stale_slot() {
         let view = owned.view();
         // Every slot is claimed at 1 ms, then all but slot 0 beat at
         // 4000 ms: at 4500 ms only slot 0 is stale.
-        let stale = Reader::claim(&view, 1, RATE, 1).unwrap();
+        let stale = Reader::claim(&view, 1, PID, RATE, 1).unwrap();
         let mut live: Vec<Reader> = (1..MAX_READERS)
-            .map(|_| Reader::claim(&view, 1, RATE, 1).unwrap())
+            .map(|_| Reader::claim(&view, 1, PID, RATE, 1).unwrap())
             .collect();
         for reader in &mut live {
             process_block(&view, reader, 4000, &mut []);
@@ -132,7 +137,7 @@ fn two_instances_never_share_a_stale_slot() {
         let racers: Vec<_> = (0..2)
             .map(|_| {
                 let owned = owned.clone();
-                thread::spawn(move || Reader::claim(&owned.view(), 4500, RATE, 1))
+                thread::spawn(move || Reader::claim(&owned.view(), 4500, PID, RATE, 1))
             })
             .collect();
         let won: Vec<Reader> = racers
@@ -157,14 +162,14 @@ fn a_beat_lists_a_new_reader_only_with_its_own_rate_and_a_fresh_start() {
     model(|| {
         let owned = ring();
         let view = owned.view();
-        let former = Reader::claim(&view, 1, RATE, 1).unwrap();
+        let former = Reader::claim(&view, 1, PID, RATE, 1).unwrap();
         let index = former.slot();
         let slot = beat(&view, 1)[index].unwrap();
         assert_eq!(produce(&view, slot, 2, true, || 0.5), 2);
         former.release(&view);
         let claimer = {
             let owned = owned.clone();
-            thread::spawn(move || Reader::claim(&owned.view(), 1, 16_000, 1).unwrap())
+            thread::spawn(move || Reader::claim(&owned.view(), 1, PID, 16_000, 1).unwrap())
         };
         // The former reader is gone: whatever the beat lists in its slot is
         // the new one, already as it claimed it.
@@ -191,7 +196,7 @@ fn a_new_reader_gets_nothing_a_late_producer_made_for_the_former_one() {
     model(|| {
         let owned = ring();
         let view = owned.view();
-        let former = Reader::claim(&view, 1, RATE, 1).unwrap();
+        let former = Reader::claim(&view, 1, PID, RATE, 1).unwrap();
         let index = former.slot();
         let slot = beat(&view, 1)[index].unwrap();
         // The producer tops the former reader's ring up while it leaves and
@@ -205,7 +210,7 @@ fn a_new_reader_gets_nothing_a_late_producer_made_for_the_former_one() {
             thread::spawn(move || {
                 let view = owned.view();
                 former.release(&view);
-                Reader::claim(&view, 1, 16_000, 1).unwrap()
+                Reader::claim(&view, 1, PID, 16_000, 1).unwrap()
             })
         };
         producer.join().unwrap();
@@ -239,7 +244,7 @@ fn a_former_reader_ending_a_block_late_never_sets_the_new_one_back() {
     model(|| {
         let owned = ring();
         let view = owned.view();
-        let mut former = Reader::claim(&view, 1, RATE, 1).unwrap();
+        let mut former = Reader::claim(&view, 1, PID, RATE, 1).unwrap();
         let index = former.slot();
         // The former reader heard everything made for it...
         let slot = beat(&view, 1)[index].unwrap();
@@ -261,7 +266,7 @@ fn a_former_reader_ending_a_block_late_never_sets_the_new_one_back() {
         };
         let claimer = {
             let owned = owned.clone();
-            thread::spawn(move || Reader::claim(&owned.view(), now, 16_000, 1).unwrap())
+            thread::spawn(move || Reader::claim(&owned.view(), now, PID, 16_000, 1).unwrap())
         };
         late.join().unwrap();
         let mut reader = claimer.join().unwrap();
@@ -272,7 +277,7 @@ fn a_former_reader_ending_a_block_late_never_sets_the_new_one_back() {
             beat(&view, now)[index].is_some(),
             "the new reader's slot looks stale"
         );
-        let third = Reader::claim(&view, now, RATE, 1).unwrap();
+        let third = Reader::claim(&view, now, PID, RATE, 1).unwrap();
         assert_ne!(
             third.slot(),
             index,
@@ -305,17 +310,17 @@ fn a_claimer_stalled_past_the_timeout_never_dates_a_fresh_claim_back() {
         let now = 2 + READER_TIMEOUT_MS;
         // Every slot but the last two is held, live at `now`.
         let _held: Vec<Reader> = (2..MAX_READERS)
-            .map(|_| Reader::claim(&view, now, RATE, 1).unwrap())
+            .map(|_| Reader::claim(&view, now, PID, RATE, 1).unwrap())
             .collect();
         // One claimer read the clock at 1 and stalled; the other claims at
         // `now`, in another format.
         let stalled = {
             let owned = owned.clone();
-            thread::spawn(move || Reader::claim(&owned.view(), 1, RATE, 2))
+            thread::spawn(move || Reader::claim(&owned.view(), 1, PID, RATE, 2))
         };
         let fresh = {
             let owned = owned.clone();
-            thread::spawn(move || Reader::claim(&owned.view(), now, 16_000, 1))
+            thread::spawn(move || Reader::claim(&owned.view(), now, PID, 16_000, 1))
         };
         let made = [
             (stalled.join().unwrap(), RATE, 2),
@@ -334,7 +339,7 @@ fn a_claimer_stalled_past_the_timeout_never_dates_a_fresh_claim_back() {
         );
         // The stalled claimer's slot may be live too (the fresh one beat it
         // before losing it): a third instance then finds none.
-        if let Some(third) = Reader::claim(&view, now, RATE, 1) {
+        if let Some(third) = Reader::claim(&view, now, PID, RATE, 1) {
             assert_ne!(
                 third.slot(),
                 fresh,
@@ -358,15 +363,15 @@ fn race_on_stopped_clocks(stalled_now: u64, fresh_now: u64, held_at: u64) {
         let owned = ring();
         let view = owned.view();
         let _held: Vec<Reader> = (2..MAX_READERS)
-            .map(|_| Reader::claim(&view, held_at, 48_000, 1).unwrap())
+            .map(|_| Reader::claim(&view, held_at, PID, 48_000, 1).unwrap())
             .collect();
         let stalled = {
             let owned = owned.clone();
-            thread::spawn(move || Reader::claim(&owned.view(), stalled_now, 48_000, 2))
+            thread::spawn(move || Reader::claim(&owned.view(), stalled_now, PID, 48_000, 2))
         };
         let fresh = {
             let owned = owned.clone();
-            thread::spawn(move || Reader::claim(&owned.view(), fresh_now, 16_000, 1))
+            thread::spawn(move || Reader::claim(&owned.view(), fresh_now, PID, 16_000, 1))
         };
         let made = [
             (stalled.join().unwrap(), 48_000, 2),
@@ -405,14 +410,26 @@ fn race_on_one_clock(stall: u64) {
             let owned = owned.clone();
             let clock = clock.clone();
             thread::spawn(move || {
-                Reader::claim(&owned.view(), || clock.load(Ordering::SeqCst), 48_000, 2)
+                Reader::claim(
+                    &owned.view(),
+                    || clock.load(Ordering::SeqCst),
+                    PID,
+                    48_000,
+                    2,
+                )
             })
         };
         let fresh = {
             let owned = owned.clone();
             thread::spawn(move || {
                 clock.store(1 + stall, Ordering::SeqCst);
-                Reader::claim(&owned.view(), || clock.load(Ordering::SeqCst), 16_000, 1)
+                Reader::claim(
+                    &owned.view(),
+                    || clock.load(Ordering::SeqCst),
+                    PID,
+                    16_000,
+                    1,
+                )
             })
         };
         let made = [
@@ -441,7 +458,7 @@ fn a_claimer_stalled_any_time_never_writes_on_a_fresh_claim() {
 fn a_reader_sees_a_published_block_whole_or_not_at_all() {
     model(|| {
         let owned = ring();
-        let mut reader = Reader::claim(&owned.view(), 1, RATE, 1).unwrap();
+        let mut reader = Reader::claim(&owned.view(), 1, PID, RATE, 1).unwrap();
         let slot = beat(&owned.view(), 2)[reader.slot()].unwrap();
         let producer = {
             let owned = owned.clone();
@@ -478,7 +495,7 @@ fn only_one_reader_writes_the_tap() {
         let owned = ring();
         let view = owned.view();
         let readers: Vec<Reader> = (0..2)
-            .map(|_| Reader::claim(&view, 1, RATE, 1).unwrap())
+            .map(|_| Reader::claim(&view, 1, PID, RATE, 1).unwrap())
             .collect();
         let handles: Vec<_> = readers
             .into_iter()
@@ -502,5 +519,41 @@ fn only_one_reader_writes_the_tap() {
         );
         let owner = snapshot(&view, 2).tap_owner.unwrap();
         assert!(readers.iter().any(|reader| reader.slot() == owner));
+    });
+}
+
+/// The header's own fields, before slot 0's lease, in `View::fields`.
+const HEADER_FIELDS: usize = 9;
+/// A process found dead.
+const DEAD: u32 = 0xdead;
+
+#[test]
+fn freeing_a_dead_claim_never_frees_a_live_or_newer_one() {
+    model(|| {
+        let owned = ring();
+        let view = owned.view();
+        // An APO died in the middle of its claim of slot 0; slots 1 to 6
+        // are held, the last one is free.
+        view.fields()[HEADER_FIELDS].store(u64::from(DEAD) << 32 | 1 << 31 | 77);
+        let held: Vec<Reader> = (1..MAX_READERS - 1)
+            .map(|_| Reader::claim(&view, 1, PID, RATE, 1).unwrap())
+            .collect();
+        let freeing: Vec<_> = (0..2)
+            .map(|_| {
+                let owned = owned.clone();
+                thread::spawn(move || free_dead_claims(&owned.view(), |pid| pid == DEAD))
+            })
+            .collect();
+        let claiming = {
+            let owned = owned.clone();
+            thread::spawn(move || Reader::claim(&owned.view(), 1, PID, 16_000, 1))
+        };
+        let freed: usize = freeing.into_iter().map(|t| t.join().unwrap()).sum();
+        let made = [(claiming.join().unwrap(), 16_000, 1)];
+        assert_eq!(freed, 1, "the dead claim was freed {freed} times");
+        let claim = made[0].0.as_ref().expect("the claim found no slot");
+        assert!(claim.owns(&view), "the claim lost its slot");
+        assert!(held.iter().all(|reader| reader.owns(&view)));
+        assert_own_formats(&view, 1, &made);
     });
 }

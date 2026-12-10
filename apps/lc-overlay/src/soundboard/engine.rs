@@ -22,7 +22,7 @@ use lc_audio::loudness::SOUND_MIC_LUFS;
 use lc_audio::mixer::{Mixer, Mode};
 use lc_audio::ptt::PttAction;
 use lc_audio::tap::TapWriter;
-use lc_mic_ring::View;
+use lc_mic_ring::{SlotTrouble, View};
 use lc_win_audio::keys::ScanKey;
 use serde::Serialize;
 
@@ -334,6 +334,9 @@ impl<I: Io> Loop<'_, I> {
             monitor,
             ptt_key_down: user_holds,
         });
+        if let Some(trouble) = report.slot_trouble {
+            log_slot_trouble(trouble);
+        }
         match report.ptt {
             Some(PttAction::Press) => {
                 if let Some(key) = self.config.ptt_key {
@@ -367,6 +370,27 @@ pub struct Meter {
     pub level: Arc<LevelCell>,
     /// A sound is audible in the microphone, its linger included.
     pub audible: AtomicBool,
+}
+
+/// Says in `overlay.log` what keeps the microphones' slots from a new
+/// microphone, once each time it changes.
+fn log_slot_trouble(trouble: SlotTrouble) {
+    let SlotTrouble { stuck_claims, full } = trouble;
+    if stuck_claims > 0 {
+        tracing::warn!(
+            stuck_claims,
+            full,
+            "anneau du micro : prise de slot bloquée (APO arrêté en pleine prise, \
+             libérée au prochain démarrage d'un flux micro)"
+        );
+    } else if full {
+        tracing::warn!(
+            "anneau du micro : tous les slots sont pris, un micro de plus ne reçoit pas \
+             la soundboard"
+        );
+    } else {
+        tracing::info!("anneau du micro : des slots sont de nouveau libres");
+    }
 }
 
 /// The loop only polls its queue while a sound plays (it never waits for a
@@ -897,7 +921,7 @@ mod tests {
             let ring = with_mic.then(OwnedRing::new);
             let reader = ring
                 .as_ref()
-                .map(|ring| Reader::claim(&ring.view(), 1, 48_000, 1).unwrap());
+                .map(|ring| Reader::claim(&ring.view(), 1, std::process::id(), 48_000, 1).unwrap());
             FakeIo {
                 now: 1,
                 ring,
@@ -1345,6 +1369,44 @@ mod tests {
             ..SoundboardSettings::default()
         });
         assert!(!off.monitor && !off.core.monitor);
+    }
+
+    #[test]
+    fn a_claim_stuck_in_the_ring_is_logged_once() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        let folder = tempfile::tempdir().unwrap();
+        let log = crate::logfile::LogHandle::open(folder.path().to_path_buf());
+        let subscriber = tracing_subscriber::registry().with(crate::logfile::layer(log));
+        let mut io = FakeIo::new(true);
+        // An APO stopped in the middle of its claim of slot 1 (its lease
+        // still says so); the overlay's reader holds slot 0.
+        let leases: Vec<usize> = lc_mic_ring::header_layout()
+            .iter()
+            .enumerate()
+            .filter(|(_, (name, _))| *name == "lease")
+            .map(|(index, _)| index)
+            .collect();
+        io.ring.as_ref().unwrap().view().fields()[leases[1]].store(0xdead << 32 | 1 << 31 | 7);
+        tracing::subscriber::with_default(subscriber, || {
+            drive(
+                &mut io,
+                SoundboardSettings::default(),
+                vec![Command::Play {
+                    item_id: "a".into(),
+                    clip: clip(2_500, 0.25),
+                    gain: 1.0,
+                }],
+            );
+        });
+        // No file at all: nothing was logged.
+        let text = std::fs::read_to_string(folder.path().join(crate::logfile::LOG_FILE_NAME))
+            .unwrap_or_default();
+        let told = text
+            .lines()
+            .filter(|line| line.contains("prise de slot bloquée"))
+            .count();
+        assert_eq!(told, 1, "the stuck claim is not logged once:\n{text}");
     }
 
     #[test]

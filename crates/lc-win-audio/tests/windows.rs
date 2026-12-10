@@ -174,7 +174,7 @@ fn what_the_overlay_produces_reaches_the_apo_side() {
     let apo = section.view().unwrap();
     apo.reset();
     let link = MicLink::open_named(section.name()).unwrap();
-    let mut reader = Reader::claim(&apo, now_ms(), 48_000, 1).unwrap();
+    let mut reader = Reader::claim(&apo, now_ms(), std::process::id(), 48_000, 1).unwrap();
 
     let live: Vec<_> = beat(&link.view(), now_ms()).into_iter().flatten().collect();
     assert_eq!(live.len(), 1);
@@ -218,7 +218,7 @@ fn every_apo_reader_hears_what_the_overlay_made_for_it() {
     apo.reset();
     let link = MicLink::open_named(section.name()).unwrap();
     let mut readers: Vec<Reader> = (0..MAX_READERS)
-        .map(|_| Reader::claim(&apo, now_ms(), 48_000, 1).unwrap())
+        .map(|_| Reader::claim(&apo, now_ms(), std::process::id(), 48_000, 1).unwrap())
         .collect();
     let value = |slot: usize| 0.0625 * (slot + 1) as f32;
     let live: Vec<_> = beat(&link.view(), now_ms()).into_iter().flatten().collect();

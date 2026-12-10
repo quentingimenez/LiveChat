@@ -10,7 +10,7 @@ use crate::sync::Ordering;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LiveSlot {
     pub index: usize,
-    pub lease: u32,
+    pub lease: u64,
     pub rate: u32,
 }
 

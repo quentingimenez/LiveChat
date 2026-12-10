@@ -36,7 +36,8 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use lc_mic_ring::{
-    beat, produce, set_gain, set_voice_muted, LiveSlot, View, MAX_GAIN as MIC_MAX_GAIN,
+    beat, produce, set_gain, set_voice_muted, LiveSlot, SlotTrouble, SlotWatch, View,
+    MAX_GAIN as MIC_MAX_GAIN,
 };
 
 use crate::drift::DriftController;
@@ -142,6 +143,9 @@ pub struct TickReport {
     pub monitor_frames: usize,
     /// The headphones wanted sound the monitor buffer did not have.
     pub monitor_underrun: bool,
+    /// What keeps the slots from a new microphone, when it changed since
+    /// the last time it was reported (for the log).
+    pub slot_trouble: Option<SlotTrouble>,
 }
 
 /// The headphones' side.
@@ -216,6 +220,7 @@ pub struct Core {
     preview: Mixer,
     ptt: PttMachine,
     mics: Vec<MicSlot>,
+    slots: SlotWatch,
     monitor: Option<Monitor>,
     tap: Option<Tap>,
     qpc_frequency: u64,
@@ -273,6 +278,7 @@ impl Core {
             ptt: PttMachine::new(settings.ptt_release_ms),
             settings,
             mics: Vec::new(),
+            slots: SlotWatch::default(),
             monitor: None,
             tap: None,
             qpc_frequency,
@@ -390,6 +396,7 @@ impl Core {
         if let Some(view) = ring.as_ref() {
             set_gain(view, self.mic_gain());
             report.mic_readers = self.tick_ring(view, now_ms);
+            report.slot_trouble = self.slots.look(view, now_ms);
             mic_paced = report.mic_readers > 0;
         }
         // The microphone sets the pace while a sound goes to it (its end

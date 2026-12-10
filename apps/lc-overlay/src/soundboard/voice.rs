@@ -675,7 +675,8 @@ mod tests {
     fn two_readers_of_the_tap_get_the_same_samples() {
         let section = OwnedRing::with_sizes(16, 4_800);
         section.view().reset();
-        let mut reader = Reader::claim(&section.view(), 1_000, RATE, 1).expect("a slot");
+        let mut reader =
+            Reader::claim(&section.view(), 1_000, std::process::id(), RATE, 1).expect("a slot");
         // The recorder reads the tap from the start.
         let mut recorder_from = u64::MAX;
         let mut recorded = Vec::new();
@@ -708,7 +709,8 @@ mod tests {
     fn a_reopened_tap_is_read_from_its_newest_sample() {
         let section = OwnedRing::with_sizes(16, 4_800);
         section.view().reset();
-        let mut reader = Reader::claim(&section.view(), 1_000, RATE, 1).expect("a slot");
+        let mut reader =
+            Reader::claim(&section.view(), 1_000, std::process::id(), RATE, 1).expect("a slot");
         let mut voice = VoiceTap::default();
         apo_hears(&section, &mut reader, 0, 480);
         assert!(voice.read(&section.view()).1.is_empty());
@@ -884,7 +886,8 @@ mod tests {
         fn new(missing: usize, polls: usize, level: &Arc<LevelCell>) -> FakeVoiceIo {
             let section = OwnedRing::new();
             section.view().reset();
-            let reader = Reader::claim(&section.view(), 1, RATE, 1).expect("a slot");
+            let reader =
+                Reader::claim(&section.view(), 1, std::process::id(), RATE, 1).expect("a slot");
             FakeVoiceIo {
                 section,
                 reader,

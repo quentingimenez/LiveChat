@@ -201,7 +201,7 @@ pub fn mic_ring(data: &[u8]) {
                 let rate = script.u32() % 400_000;
                 let channels = u32::from(script.byte() % 40);
                 if readers.len() < 6 {
-                    readers.extend(Reader::claim(&view, now, rate, channels));
+                    readers.extend(Reader::claim(&view, now, std::process::id(), rate, channels));
                 }
             }
             3 => {

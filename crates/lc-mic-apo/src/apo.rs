@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use lc_mic_ring::install::APO_CLSID_U128;
-use lc_mic_ring::{process_block, Reader, View};
+use lc_mic_ring::{free_dead_claims, process_block, Reader, View};
 use windows::Win32::Foundation::{E_OUTOFMEMORY, E_POINTER, S_FALSE, S_OK};
 use windows::Win32::Media::Audio::Apo::{
     APOInitBaseStruct, APOInitSystemEffects2, APOInitSystemEffects3, IAudioMediaType,
@@ -297,12 +297,20 @@ impl MicApo {
             Some(_) if !config.disabled => section::get_or_create(&config),
             _ => None,
         };
+        // Off the real-time path: the claims of APOs whose audiodg died
+        // while claiming are freed first, so they never pile up.
+        let freed = view
+            .as_ref()
+            .map_or(0, |view| free_dead_claims(view, section::claimer_dead));
         let reader = match (view.as_ref(), locked.mix) {
-            (Some(view), Some((rate, channels))) => Reader::claim(view, now_ms, rate, channels),
+            (Some(view), Some((rate, channels))) => {
+                Reader::claim(view, now_ms, std::process::id(), rate, channels)
+            }
             _ => None,
         };
         log(&format!(
-            "apo#{}: LockForProcess {:?} max_frames={} mix={:?} disabled={} section={} slot={:?}",
+            "apo#{}: LockForProcess {:?} max_frames={} mix={:?} disabled={} section={} \
+             freed={freed} slot={:?}",
             self.id,
             locked.format,
             locked.max_frames,
@@ -393,7 +401,7 @@ impl MicApo {
             if stream.reader.is_none() && now.saturating_sub(stream.last_claim_ms) >= CLAIM_RETRY_MS
             {
                 stream.last_claim_ms = now;
-                stream.reader = Reader::claim(&view, now_ms, rate, channels);
+                stream.reader = Reader::claim(&view, now_ms, std::process::id(), rate, channels);
             }
             if let Some(reader) = stream.reader.as_mut() {
                 if dst.align_offset(std::mem::align_of::<f32>()) == 0 {
@@ -422,5 +430,22 @@ impl Drop for MicApo {
             stream.release();
         }
         log(&format!("apo#{}: released", self.id));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_apo_reads_the_overlays_clock() {
+        // Read in turn, the overlay's time falls between two of the APO's:
+        // same unit, same source (a clock counting sleep, or another unit,
+        // would be far off).
+        let before = super::now_ms();
+        let overlay = lc_win_audio::now_ms();
+        let after = super::now_ms();
+        assert!(
+            before <= overlay && overlay <= after,
+            "APO {before}..{after} ms, overlay {overlay} ms"
+        );
     }
 }

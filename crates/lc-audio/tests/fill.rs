@@ -51,7 +51,7 @@ fn simulate(ppm: f64, rate: u32, minutes: u64) -> Outcome {
     let ring = OwnedRing::new();
     let view = ring.view();
     view.reset();
-    let mut reader = Reader::claim(&view, 1, rate, 1).unwrap();
+    let mut reader = Reader::claim(&view, 1, std::process::id(), rate, 1).unwrap();
     let mut fill = FillController::new();
     let block = (rate / 100) as usize;
     let apo_period_us = 10_000.0 / (1.0 + ppm * 1e-6);
@@ -177,7 +177,7 @@ fn nothing_is_written_without_a_sound_and_a_start_is_no_starvation() {
     let view = ring.view();
     view.reset();
     let mut fill = FillController::new();
-    let reader = Reader::claim(&view, 10, 48_000, 2).unwrap();
+    let reader = Reader::claim(&view, 10, std::process::id(), 48_000, 2).unwrap();
     let mut calls = 0;
     let idle = tick(&mut fill, &view, &reader, 11, false, || {
         calls += 1;
@@ -197,7 +197,7 @@ fn a_ring_left_empty_while_playing_is_reported() {
     let ring = OwnedRing::with_sizes(1 << 14, 64);
     let view = ring.view();
     view.reset();
-    let mut reader = Reader::claim(&view, 1, 48_000, 1).unwrap();
+    let mut reader = Reader::claim(&view, 1, std::process::id(), 48_000, 1).unwrap();
     let mut fill = FillController::new();
     tick(&mut fill, &view, &reader, 2, true, || 0.1);
     // The APO drains far more than the lead before the next tick.
@@ -216,7 +216,7 @@ fn a_late_tick_raises_the_lead_by_what_was_consumed() {
     let ring = OwnedRing::with_sizes(1 << 14, 64);
     let view = ring.view();
     view.reset();
-    let mut reader = Reader::claim(&view, 1, 48_000, 1).unwrap();
+    let mut reader = Reader::claim(&view, 1, std::process::id(), 48_000, 1).unwrap();
     let mut fill = FillController::new();
     let mut late = None;
     let mut now = 1;

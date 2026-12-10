@@ -18,7 +18,9 @@ use common::{
     TestRegistry, CLSID,
 };
 use lc_mic_ring::install::APO_VERSION;
-use lc_mic_ring::{beat, produce, snapshot, PRODUCER_TIMEOUT_MS};
+use lc_mic_ring::{
+    beat, header_layout, produce, snapshot, Reader, MAX_READERS, PRODUCER_TIMEOUT_MS,
+};
 use windows::Win32::Foundation::{
     CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, HMODULE, S_FALSE, S_OK,
 };
@@ -522,6 +524,76 @@ fn an_apo_released_while_locked_gives_its_slot_back() {
     let held = live_readers(&section);
     drop(apo);
     assert_eq!(live_readers(&section) + 1, held);
+}
+
+/// A console child that waits for its input to close, with no window.
+fn waiting_child() -> std::process::Child {
+    use std::os::windows::process::CommandExt as _;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    std::process::Command::new("findstr")
+        .arg("x")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .unwrap()
+}
+
+/// An audiodg that died in the middle of a claim leaves the slot claimed:
+/// the next stream to lock frees it once the process is proven gone, and
+/// never while it lives.
+#[test]
+fn a_claim_left_by_a_dead_process_is_freed_when_a_stream_locks() {
+    let _serial = serial();
+    let mut claimer = waiting_child();
+    let (first, section) = locked_float(2, 480);
+    let view = section.view();
+    // Every other slot held, as other microphones hold them; the claimer
+    // process left one claim in progress.
+    let squatters: Vec<Reader> = (0..MAX_READERS)
+        .filter_map(|_| Reader::claim(&view, common::now_ms(), std::process::id(), 48_000, 2))
+        .collect();
+    let left = squatters[0].slot();
+    let lease = header_layout()
+        .iter()
+        .enumerate()
+        .filter(|(_, (name, _))| *name == "lease")
+        .nth(left)
+        .map(|(index, _)| view.fields()[index])
+        .unwrap();
+    let claim = u64::from(claimer.id()) << 32 | 1 << 31 | 77;
+    lease.store(claim);
+    let lock = || {
+        let apo = Apo::plain(&apo_factory());
+        apo.initialize();
+        assert_eq!(apo.lock(&float(48_000, 2), 480), S_OK);
+        apo
+    };
+
+    // Its process lives (it may only be stalled): the claim stays.
+    let kept = lock();
+    assert_eq!(lease.load(), claim, "a live process's claim was freed");
+    assert_eq!(kept.unlock(), S_OK);
+
+    // Its process ended: freed, and claimed by the stream.
+    drop(claimer.stdin.take());
+    claimer.wait().unwrap();
+    drop(claimer);
+    let freed = lock();
+    let now = lease.load();
+    assert_eq!(
+        now >> 32,
+        u64::from(std::process::id()),
+        "not claimed again"
+    );
+    assert_eq!(now & 1 << 31, 0, "the claim did not end");
+    assert_eq!(freed.unlock(), S_OK);
+
+    for squatter in &squatters {
+        squatter.release(&view);
+    }
+    assert_eq!(first.unlock(), S_OK);
 }
 
 /// The kill switch the setup helper writes: read at each stream start, it

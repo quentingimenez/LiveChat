@@ -82,7 +82,8 @@ impl Apo {
 
     fn claim(&mut self, view: &View<'_>, now: u64) {
         let channels = u32::try_from(self.channels).unwrap();
-        self.reader = Some(Reader::claim(view, now, self.rate, channels).unwrap());
+        self.reader =
+            Some(Reader::claim(view, now, std::process::id(), self.rate, channels).unwrap());
         self.start = now;
     }
 
@@ -389,7 +390,7 @@ fn a_new_reader_starts_its_lead_afresh() {
     // gets the same slot.
     let gone = apos[0].reader.take().unwrap();
     gone.release(&view);
-    let second = Reader::claim(&view, 141, 16_000, 1).unwrap();
+    let second = Reader::claim(&view, 141, std::process::id(), 16_000, 1).unwrap();
     assert_eq!(second.slot(), gone.slot());
     let before = snapshot(&view, 141).readers[second.slot()].write_pos;
     core.tick(tick(141, view));

@@ -1014,7 +1014,8 @@ mod tests {
         fn new(tap_samples: usize, rate: u32) -> Apo {
             let section = OwnedRing::with_sizes(16, tap_samples);
             section.view().reset();
-            let reader = Reader::claim(&section.view(), 1_000, rate, 1).unwrap();
+            let reader =
+                Reader::claim(&section.view(), 1_000, std::process::id(), rate, 1).unwrap();
             Apo { section, reader }
         }
 
@@ -1027,7 +1028,8 @@ mod tests {
         /// The device moves to another rate: a new stream of the APO.
         fn switch_to(&mut self, rate: u32) {
             self.reader.release(&self.section.view());
-            self.reader = Reader::claim(&self.section.view(), 1_000, rate, 1).unwrap();
+            self.reader =
+                Reader::claim(&self.section.view(), 1_000, std::process::id(), rate, 1).unwrap();
         }
 
         /// Something else rewrites the tap's rate.

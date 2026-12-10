@@ -4,9 +4,9 @@
 //! lock. Every value read from the section is hostile (see `layout`).
 
 use crate::layout::{
-    beaten, fresh, Clock, ReaderSlot, View, LEASE_CLAIMING, MAX_CHANNELS, MAX_GAIN, MAX_RATE,
-    MAX_SAMPLE, MIN_RATE, PLAYING_CLAIM, PRODUCER_TIMEOUT_MS, RAMP_MS, READER_TIMEOUT_MS,
-    STATE_PLAYING,
+    beaten, claimer, fresh, Clock, ReaderSlot, View, LEASE_CLAIMING, LEASE_COUNT, MAX_CHANNELS,
+    MAX_GAIN, MAX_RATE, MAX_SAMPLE, MIN_RATE, PLAYING_CLAIM, PRODUCER_TIMEOUT_MS, RAMP_MS,
+    READER_TIMEOUT_MS, STATE_PLAYING,
 };
 use crate::sync::Ordering;
 
@@ -28,7 +28,7 @@ pub enum Block {
 #[derive(Debug)]
 pub struct Reader {
     slot: usize,
-    lease: u32,
+    lease: u64,
     rate: u32,
     channels: u32,
     /// Length of a ramp in frames (at least 1).
@@ -87,22 +87,31 @@ impl Reader {
     /// another claim: it judges each slot with the clock read after the
     /// slot's beat, takes a slot only if nobody beat it since, and never
     /// takes over a claim in progress, whose claimer may only have stalled.
-    /// One that died while claiming leaves its slot claimed until the
-    /// section is made anew (`ReaderStats::claiming`).
-    pub fn claim(view: &View<'_>, clock: impl Clock, rate: u32, channels: u32) -> Option<Reader> {
-        Reader::claim_on(view, &clock, rate, channels)
+    /// `pid` is the claiming process: a claim whose process died is freed
+    /// by `free_dead_claims`.
+    pub fn claim(
+        view: &View<'_>,
+        clock: impl Clock,
+        pid: u32,
+        rate: u32,
+        channels: u32,
+    ) -> Option<Reader> {
+        Reader::claim_on(view, &clock, pid, rate, channels)
     }
 
-    fn claim_on(view: &View<'_>, clock: &impl Clock, rate: u32, channels: u32) -> Option<Reader> {
+    fn claim_on(
+        view: &View<'_>,
+        clock: &impl Clock,
+        pid: u32,
+        rate: u32,
+        channels: u32,
+    ) -> Option<Reader> {
         if !supported(rate, channels) {
             return None;
         }
         let h = view.header;
-        let mut lease =
-            h.next_lease.fetch_add(1, Ordering::Relaxed).wrapping_add(1) & !LEASE_CLAIMING;
-        if lease == 0 {
-            lease = 1;
-        }
+        let count = h.next_lease.fetch_add(1, Ordering::Relaxed).wrapping_add(1) & LEASE_COUNT;
+        let lease = (u64::from(pid) << 32) | u64::from(count.max(1));
         for (index, slot) in h.readers.iter().enumerate() {
             let current = slot.lease.load(Ordering::Acquire);
             // A claim in progress is never handed on, however long its
@@ -235,7 +244,7 @@ impl Reader {
 
     /// Takes a slot again after losing it, keeping the ramp state.
     fn reclaim(&mut self, view: &View<'_>, clock: &impl Clock) -> bool {
-        match Reader::claim_on(view, clock, self.rate, self.channels) {
+        match Reader::claim_on(view, clock, claimer(self.lease), self.rate, self.channels) {
             Some(fresh) => {
                 self.slot = fresh.slot;
                 self.lease = fresh.lease;
@@ -270,6 +279,30 @@ impl Reader {
             self.gain + step.copysign(delta)
         };
     }
+}
+
+/// Frees the slots whose claim never ended because its claimer died, so
+/// they can be claimed again; returns how many. `dead(pid)` must prove the
+/// process dead: a claim of a process merely stalled still writes its slot.
+/// A claim is freed only as it was seen when `dead` was asked: one that
+/// ended, or a slot claimed anew, since then stays. Not for the real-time
+/// thread: `dead` asks the system.
+pub fn free_dead_claims(view: &View<'_>, mut dead: impl FnMut(u32) -> bool) -> usize {
+    let mut freed = 0usize;
+    for slot in &view.header.readers {
+        let lease = slot.lease.load(Ordering::Acquire);
+        if lease & LEASE_CLAIMING == 0 || !dead(claimer(lease)) {
+            continue;
+        }
+        if slot
+            .lease
+            .compare_exchange(lease, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            freed = freed.saturating_add(1);
+        }
+    }
+    freed
 }
 
 /// Writes the clean microphone (mono average, before any change) to the

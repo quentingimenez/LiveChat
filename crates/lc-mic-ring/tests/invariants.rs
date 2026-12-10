@@ -12,12 +12,15 @@
 use std::cell::{Cell, RefCell};
 
 use lc_mic_ring::{
-    beat, header_layout, is_valid_sid, process_block, produce, read_tap, section_sddl, set_gain,
-    set_voice_muted, snapshot, Block, Field, LayoutError, LiveSlot, OwnedRing, Reader, View,
-    LAYOUT_VERSION, MAX_READERS, PRODUCER_TIMEOUT_MS, RAMP_MS, READER_TIMEOUT_MS, SECTION_NAME,
+    beat, free_dead_claims, header_layout, is_valid_sid, process_block, produce, read_tap,
+    section_sddl, set_gain, set_voice_muted, snapshot, Block, Field, LayoutError, LiveSlot,
+    OwnedRing, Reader, SlotTrouble, SlotWatch, View, LAYOUT_VERSION, MAX_READERS,
+    PRODUCER_TIMEOUT_MS, RAMP_MS, READER_TIMEOUT_MS, SECTION_NAME,
 };
 
 const RATE: u32 = 48_000;
+/// The claiming process (a live one: nothing here frees its claims).
+const PID: u32 = 4_242;
 
 /// A fresh section, reset as the APO does when it creates it.
 fn ring(ring_samples: usize, tap_samples: usize) -> OwnedRing {
@@ -86,7 +89,7 @@ fn field<'a>(view: &View<'a>, name: &str, slot: Option<usize>) -> Field<'a> {
 fn empty_ring_passes_the_microphone_bit_for_bit() {
     let owned = ring(64, 64);
     let view = owned.view();
-    let mut reader = Reader::claim(&view, 1_000, RATE, 2).unwrap();
+    let mut reader = Reader::claim(&view, 1_000, PID, RATE, 2).unwrap();
     let input = [0.25f32, -0.0, f32::MIN_POSITIVE / 2.0, -3.5, 1.0e-30, 0.0];
     let mut buf = input;
     // No producer at all.
@@ -109,7 +112,7 @@ fn empty_ring_passes_the_microphone_bit_for_bit() {
 fn non_finite_microphone_samples_become_silence() {
     let owned = ring(64, 64);
     let view = owned.view();
-    let mut reader = Reader::claim(&view, 1_000, RATE, 1).unwrap();
+    let mut reader = Reader::claim(&view, 1_000, PID, RATE, 1).unwrap();
     let mut buf = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.5];
     process_block(&view, &mut reader, 1_000, &mut buf);
     assert_eq!(buf, [0.0, 0.0, 0.0, 0.5]);
@@ -119,7 +122,7 @@ fn non_finite_microphone_samples_become_silence() {
 fn injected_samples_follow_the_producer_in_order_on_every_channel() {
     let owned = ring(64, 64);
     let view = owned.view();
-    let mut reader = Reader::claim(&view, 1_000, RATE, 2).unwrap();
+    let mut reader = Reader::claim(&view, 1_000, PID, RATE, 2).unwrap();
     let slot = live(&view, 1_000, &reader);
     assert_eq!(slot.rate, RATE);
     assert_eq!(produce(&view, slot, 5, true, counter()), 5);
@@ -146,7 +149,7 @@ fn injected_samples_follow_the_producer_in_order_on_every_channel() {
 fn producer_keeps_the_target_ahead_of_the_lead_reader_and_no_further() {
     let owned = ring(64, 64);
     let view = owned.view();
-    let mut reader = Reader::claim(&view, 1_000, RATE, 1).unwrap();
+    let mut reader = Reader::claim(&view, 1_000, PID, RATE, 1).unwrap();
     assert_eq!(feed(&view, 1_000, 8, true, counter()), 8);
     // Already 8 ahead: nothing more.
     assert_eq!(feed(&view, 1_001, 8, true, counter()), 0);
@@ -159,7 +162,7 @@ fn producer_keeps_the_target_ahead_of_the_lead_reader_and_no_further() {
 fn producer_never_queues_more_than_half_the_ring() {
     let owned = ring(64, 64);
     let view = owned.view();
-    let reader = Reader::claim(&view, 1_000, RATE, 1).unwrap();
+    let reader = Reader::claim(&view, 1_000, PID, RATE, 1).unwrap();
     assert_eq!(feed(&view, 1_000, 1_000, true, counter()), 32);
     assert_eq!(queued(&view, reader.slot()), 32);
 }
@@ -168,7 +171,7 @@ fn producer_never_queues_more_than_half_the_ring() {
 fn a_slot_being_claimed_or_at_a_hostile_rate_is_not_listed() {
     let owned = ring(64, 64);
     let view = owned.view();
-    let reader = Reader::claim(&view, 1_000, RATE, 1).unwrap();
+    let reader = Reader::claim(&view, 1_000, PID, RATE, 1).unwrap();
     let slot = reader.slot();
     let lease = field(&view, "lease", Some(slot)).load();
     assert!(beat(&view, 1_000)[slot].is_some());
@@ -192,7 +195,7 @@ fn a_reader_claimed_as_the_lease_count_wraps_is_listed() {
     let view = owned.view();
     for next in [0x7FFF_FFFE, 0x7FFF_FFFF, 0xFFFF_FFFE, u64::from(u32::MAX)] {
         field(&view, "next_lease", None).store(next);
-        let reader = Reader::claim(&view, 1_000, RATE, 1).unwrap();
+        let reader = Reader::claim(&view, 1_000, PID, RATE, 1).unwrap();
         assert!(
             beat(&view, 1_000)[reader.slot()].is_some(),
             "a lease counted from {next:#x} is never listed"
@@ -207,7 +210,7 @@ fn producer_without_a_live_reader_writes_nothing() {
     let view = owned.view();
     assert_eq!(beat(&view, 1_000), [None; MAX_READERS]);
     assert_eq!(feed(&view, 1_000, 8, true, counter()), 0);
-    let _reader = Reader::claim(&view, 1_000, RATE, 1).unwrap();
+    let _reader = Reader::claim(&view, 1_000, PID, RATE, 1).unwrap();
     // The reader stopped beating long ago.
     let later = 1_000 + READER_TIMEOUT_MS + 1;
     assert_eq!(beat(&view, later), [None; MAX_READERS]);
@@ -218,7 +221,7 @@ fn producer_without_a_live_reader_writes_nothing() {
 fn idle_producer_lets_queued_samples_play_out_without_underruns() {
     let owned = ring(64, 64);
     let view = owned.view();
-    let mut reader = Reader::claim(&view, 1_000, RATE, 1).unwrap();
+    let mut reader = Reader::claim(&view, 1_000, PID, RATE, 1).unwrap();
     feed(&view, 1_000, 2, true, counter());
     feed(&view, 1_001, 2, false, counter());
     let mut buf = [0.0f32; 4];
@@ -235,7 +238,7 @@ fn idle_producer_lets_queued_samples_play_out_without_underruns() {
 fn underruns_count_missing_frames_only_while_playing() {
     let owned = ring(64, 64);
     let view = owned.view();
-    let mut reader = Reader::claim(&view, 1_000, RATE, 1).unwrap();
+    let mut reader = Reader::claim(&view, 1_000, PID, RATE, 1).unwrap();
     feed(&view, 1_000, 3, true, counter());
     let mut buf = [0.0f32; 5];
     process_block(&view, &mut reader, 1_001, &mut buf);
@@ -250,7 +253,7 @@ fn underruns_count_missing_frames_only_while_playing() {
 fn a_producer_that_never_beat_is_silence_not_staleness() {
     let owned = ring(64, 64);
     let view = owned.view();
-    let mut reader = Reader::claim(&view, 1_000, RATE, 1).unwrap();
+    let mut reader = Reader::claim(&view, 1_000, PID, RATE, 1).unwrap();
     let mut buf = [0.1f32; 4];
     assert_eq!(
         process_block(&view, &mut reader, 1_000, &mut buf),
@@ -266,7 +269,7 @@ fn a_producer_that_never_beat_is_silence_not_staleness() {
 fn dead_producer_passes_the_voice_and_counts_stale_frames() {
     let owned = ring(64, 64);
     let view = owned.view();
-    let mut reader = Reader::claim(&view, 1_000, RATE, 1).unwrap();
+    let mut reader = Reader::claim(&view, 1_000, PID, RATE, 1).unwrap();
     feed(&view, 1_000, 8, true, || 0.9);
     let dead = 1_000 + PRODUCER_TIMEOUT_MS + 1;
     let mut buf = [0.1f32; 4];
@@ -280,7 +283,7 @@ fn dead_producer_passes_the_voice_and_counts_stale_frames() {
     // Exactly at the timeout the producer still counts as alive.
     let owned = ring(64, 64);
     let view = owned.view();
-    let mut reader = Reader::claim(&view, 1_000, RATE, 1).unwrap();
+    let mut reader = Reader::claim(&view, 1_000, PID, RATE, 1).unwrap();
     feed(&view, 1_000, 1, true, || 0.9);
     let mut buf = [0.0f32; 1];
     assert_eq!(
@@ -293,7 +296,7 @@ fn dead_producer_passes_the_voice_and_counts_stale_frames() {
 fn muted_voice_comes_back_after_the_producer_dies() {
     let owned = ring(4096, 64);
     let view = owned.view();
-    let mut reader = Reader::claim(&view, 1_000, RATE, 1).unwrap();
+    let mut reader = Reader::claim(&view, 1_000, PID, RATE, 1).unwrap();
     set_voice_muted(&view, true);
     let ramp = (RATE * RAMP_MS / 1000) as usize;
     // Long enough to finish the ramp down while the producer is alive.
@@ -336,7 +339,7 @@ fn muted_voice_comes_back_after_the_producer_dies() {
 fn voice_mute_ramps_down_monotonically_over_the_ramp_length() {
     let owned = ring(4096, 64);
     let view = owned.view();
-    let mut reader = Reader::claim(&view, 1_000, RATE, 1).unwrap();
+    let mut reader = Reader::claim(&view, 1_000, PID, RATE, 1).unwrap();
     feed(&view, 1_000, 0, false, counter());
     set_voice_muted(&view, true);
     let ramp = (RATE * RAMP_MS / 1000) as usize;
@@ -355,7 +358,7 @@ fn voice_mute_ramps_down_monotonically_over_the_ramp_length() {
 fn gain_scales_the_injection_and_is_bounded() {
     let owned = ring(4096, 64);
     let view = owned.view();
-    let mut reader = Reader::claim(&view, 1_000, RATE, 1).unwrap();
+    let mut reader = Reader::claim(&view, 1_000, PID, RATE, 1).unwrap();
     set_gain(&view, 0.5);
     // A gain change ramps like the voice; let it settle first.
     let ramp = (RATE * RAMP_MS / 1000) as usize;
@@ -381,7 +384,7 @@ fn hostile_ring_samples_are_bounded_before_the_gain() {
     // voice goes on, and a huge sample never outgrows `MAX_SAMPLE * gain`.
     let owned = ring(64, 64);
     let view = owned.view();
-    let mut reader = Reader::claim(&view, 1_000, RATE, 1).unwrap();
+    let mut reader = Reader::claim(&view, 1_000, PID, RATE, 1).unwrap();
     set_gain(&view, 0.25);
     feed(&view, 1_000, 0, false, counter());
     let ramp = (RATE * RAMP_MS / 1000) as usize;
@@ -435,7 +438,7 @@ fn readers_at_different_rates_each_get_their_whole_stream_in_both_orders() {
         let view = owned.view();
         let mut readers: Vec<Reader> = rates
             .iter()
-            .map(|&rate| Reader::claim(&view, 1_000, rate, 1).unwrap())
+            .map(|&rate| Reader::claim(&view, 1_000, PID, rate, 1).unwrap())
             .collect();
         let mut sources: Vec<_> = rates.iter().map(|&rate| tagged(rate)).collect();
         let mut made = [0u64; 2];
@@ -482,8 +485,8 @@ fn readers_at_different_rates_each_get_their_whole_stream_in_both_orders() {
 fn two_readers_each_receive_every_sample() {
     let owned = ring(64, 64);
     let view = owned.view();
-    let mut a = Reader::claim(&view, 1_000, RATE, 1).unwrap();
-    let mut b = Reader::claim(&view, 1_000, RATE, 1).unwrap();
+    let mut a = Reader::claim(&view, 1_000, PID, RATE, 1).unwrap();
+    let mut b = Reader::claim(&view, 1_000, PID, RATE, 1).unwrap();
     assert_ne!(a.slot(), b.slot());
     for slot in beat(&view, 1_000).into_iter().flatten() {
         assert_eq!(produce(&view, slot, 4, true, counter()), 4);
@@ -502,8 +505,8 @@ fn a_slow_reader_never_holds_back_a_fast_one() {
     // while the other keeps getting all it asks for.
     let owned = ring(16, 64);
     let view = owned.view();
-    let mut fast = Reader::claim(&view, 1_000, RATE, 1).unwrap();
-    let mut stuck = Reader::claim(&view, 1_000, RATE, 1).unwrap();
+    let mut fast = Reader::claim(&view, 1_000, PID, RATE, 1).unwrap();
+    let mut stuck = Reader::claim(&view, 1_000, PID, RATE, 1).unwrap();
     let mut src = counter();
     for t in 0..10 {
         let now = 1_000 + t;
@@ -533,7 +536,7 @@ fn a_read_position_more_than_a_ring_behind_skips_to_live() {
     // reader that far behind: its samples are overwritten, never replayed.
     let owned = ring(16, 64);
     let view = owned.view();
-    let mut reader = Reader::claim(&view, 1_000, RATE, 1).unwrap();
+    let mut reader = Reader::claim(&view, 1_000, PID, RATE, 1).unwrap();
     feed(&view, 1_000, 8, true, counter());
     let start = snapshot(&view, 1_000).readers[reader.slot()].read_pos;
     field(&view, "write_pos", Some(reader.slot())).store(start + 17);
@@ -551,7 +554,7 @@ fn a_reader_exactly_one_ring_behind_still_gets_every_sample() {
     // there, so nothing is skipped.
     let owned = ring(16, 64);
     let view = owned.view();
-    let mut reader = Reader::claim(&view, 1_000, RATE, 1).unwrap();
+    let mut reader = Reader::claim(&view, 1_000, PID, RATE, 1).unwrap();
     let slot = live(&view, 1_000, &reader);
     let start = snapshot(&view, 1_000).readers[reader.slot()].read_pos;
     let mut src = counter();
@@ -582,7 +585,7 @@ fn a_read_position_from_the_future_skips_to_live() {
     // at once (what was queued meanwhile counts as past) and plays on.
     let owned = ring(64, 64);
     let view = owned.view();
-    let mut reader = Reader::claim(&view, 1_000, RATE, 1).unwrap();
+    let mut reader = Reader::claim(&view, 1_000, PID, RATE, 1).unwrap();
     field(&view, "read_pos", Some(reader.slot())).store(1_000_000);
     let mut src = counter();
     feed(&view, 1_000, 4, true, &mut src);
@@ -618,12 +621,12 @@ fn a_new_reader_never_hears_what_was_made_for_the_former_one() {
     // position, and the producer idle there (no underrun counted).
     let owned = ring(64, 64);
     let view = owned.view();
-    let mut first = Reader::claim(&view, 1_000, RATE, 1).unwrap();
+    let mut first = Reader::claim(&view, 1_000, PID, RATE, 1).unwrap();
     feed(&view, 1_000, 6, true, counter());
     let mut buf = [0.0f32; 2];
     process_block(&view, &mut first, 1_001, &mut buf);
     first.release(&view);
-    let mut second = Reader::claim(&view, 1_002, 16_000, 1).unwrap();
+    let mut second = Reader::claim(&view, 1_002, PID, 16_000, 1).unwrap();
     assert_eq!(second.slot(), first.slot());
     let mut buf = [0.0f32; 6];
     assert_eq!(
@@ -640,10 +643,10 @@ fn a_new_reader_never_hears_what_was_made_for_the_former_one() {
 fn a_slot_taken_over_gets_nothing_made_for_its_former_reader() {
     let owned = ring(64, 64);
     let view = owned.view();
-    let first = Reader::claim(&view, 1_000, RATE, 1).unwrap();
+    let first = Reader::claim(&view, 1_000, PID, RATE, 1).unwrap();
     let former = live(&view, 1_000, &first);
     first.release(&view);
-    let second = Reader::claim(&view, 1_000, 16_000, 1).unwrap();
+    let second = Reader::claim(&view, 1_000, PID, 16_000, 1).unwrap();
     assert_eq!(second.slot(), former.index);
     // Before the producer starts writing.
     assert_eq!(produce(&view, former, 8, true, || 0.9), 0);
@@ -656,7 +659,7 @@ fn a_slot_taken_over_gets_nothing_made_for_its_former_reader() {
         calls += 1;
         if calls == 1 {
             second.release(&view);
-            *taken.borrow_mut() = Reader::claim(&view, 1_000, third_rate, 1);
+            *taken.borrow_mut() = Reader::claim(&view, 1_000, PID, third_rate, 1);
         }
         0.9
     });
@@ -680,10 +683,10 @@ fn a_slot_taken_over_gets_nothing_made_for_its_former_reader() {
 fn a_producer_holding_a_former_lease_leaves_the_new_reader_alone() {
     let owned = ring(64, 64);
     let view = owned.view();
-    let first = Reader::claim(&view, 1_000, RATE, 1).unwrap();
+    let first = Reader::claim(&view, 1_000, PID, RATE, 1).unwrap();
     let former = live(&view, 1_000, &first);
     first.release(&view);
-    let second = Reader::claim(&view, 1_000, 16_000, 1).unwrap();
+    let second = Reader::claim(&view, 1_000, PID, 16_000, 1).unwrap();
     let current = live(&view, 1_000, &second);
     assert_eq!(current.index, former.index);
     assert_eq!(produce(&view, current, 8, true, || 0.5), 8);
@@ -709,12 +712,12 @@ fn a_producer_holding_a_former_lease_leaves_the_new_reader_alone() {
 fn claim_rejects_formats_outside_the_supported_range() {
     let owned = ring(64, 64);
     let view = owned.view();
-    assert!(Reader::claim(&view, 1, 7_999, 2).is_none());
-    assert!(Reader::claim(&view, 1, 384_001, 2).is_none());
-    assert!(Reader::claim(&view, 1, RATE, 0).is_none());
-    assert!(Reader::claim(&view, 1, RATE, 33).is_none());
-    assert!(Reader::claim(&view, 1, 8_000, 1).is_some());
-    assert!(Reader::claim(&view, 1, 384_000, 32).is_some());
+    assert!(Reader::claim(&view, 1, PID, 7_999, 2).is_none());
+    assert!(Reader::claim(&view, 1, PID, 384_001, 2).is_none());
+    assert!(Reader::claim(&view, 1, PID, RATE, 0).is_none());
+    assert!(Reader::claim(&view, 1, PID, RATE, 33).is_none());
+    assert!(Reader::claim(&view, 1, PID, 8_000, 1).is_some());
+    assert!(Reader::claim(&view, 1, PID, 384_000, 32).is_some());
 }
 
 #[test]
@@ -722,17 +725,17 @@ fn slots_are_exclusive_until_released_or_stale() {
     let owned = ring(64, 64);
     let view = owned.view();
     let readers: Vec<Reader> = (0..MAX_READERS)
-        .map(|_| Reader::claim(&view, 1_000, RATE, 1).unwrap())
+        .map(|_| Reader::claim(&view, 1_000, PID, RATE, 1).unwrap())
         .collect();
     let mut slots: Vec<usize> = readers.iter().map(Reader::slot).collect();
     slots.sort_unstable();
     assert_eq!(slots, (0..MAX_READERS).collect::<Vec<_>>());
-    assert!(Reader::claim(&view, 1_000 + READER_TIMEOUT_MS, RATE, 1).is_none());
+    assert!(Reader::claim(&view, 1_000 + READER_TIMEOUT_MS, PID, RATE, 1).is_none());
     readers[2].release(&view);
-    assert_eq!(Reader::claim(&view, 1_001, RATE, 1).unwrap().slot(), 2);
+    assert_eq!(Reader::claim(&view, 1_001, PID, RATE, 1).unwrap().slot(), 2);
     // Every slot stopped beating: the oldest becomes claimable again.
     let later = 1_001 + READER_TIMEOUT_MS + 1;
-    assert_eq!(Reader::claim(&view, later, RATE, 1).unwrap().slot(), 0);
+    assert_eq!(Reader::claim(&view, later, PID, RATE, 1).unwrap().slot(), 0);
     assert!(!readers[0].owns(&view));
     assert!(readers[1].owns(&view));
 }
@@ -747,7 +750,7 @@ fn a_heartbeat_from_the_far_future_keeps_neither_a_dead_slot_nor_the_tap() {
     let owned = ring(64, 64);
     let view = owned.view();
     let mut readers: Vec<Reader> = (0..MAX_READERS)
-        .map(|_| Reader::claim(&view, 1_000, RATE, 1).unwrap())
+        .map(|_| Reader::claim(&view, 1_000, PID, RATE, 1).unwrap())
         .collect();
     let mut buf = [0.0f32; 1];
     process_block(&view, &mut readers[3], 1_000, &mut buf);
@@ -766,12 +769,12 @@ fn a_heartbeat_from_the_far_future_keeps_neither_a_dead_slot_nor_the_tap() {
         "the dead owner keeps the tap"
     );
     // A newcomer takes the slot over and dates it back to its own clock.
-    let mut newcomer = Reader::claim(&view, now, RATE, 1).expect("the slot stays lost");
+    let mut newcomer = Reader::claim(&view, now, PID, RATE, 1).expect("the slot stays lost");
     assert_eq!(newcomer.slot(), gone);
     assert_eq!(heartbeat(&view, gone), now);
     assert!(beat(&view, now)[gone].is_some(), "the newcomer looks dead");
     assert!(
-        Reader::claim(&view, now, RATE, 1).is_none(),
+        Reader::claim(&view, now, PID, RATE, 1).is_none(),
         "a third instance took the newcomer's slot"
     );
     // Written again after the claim, the owner's next block dates it back.
@@ -791,7 +794,7 @@ fn a_beat_up_to_ten_seconds_ahead_of_a_stopped_clock_is_a_beat() {
     // Fresh claims, made at `fresh`, hold every slot.
     let fresh = 2 + 10_000;
     let mut readers: Vec<Reader> = (0..MAX_READERS)
-        .map(|_| Reader::claim(&view, fresh, RATE, 1).unwrap())
+        .map(|_| Reader::claim(&view, fresh, PID, RATE, 1).unwrap())
         .collect();
     let first = readers[0].slot();
     // A clock stopped at 2 (read once per tick, as the producer does) sees
@@ -799,7 +802,7 @@ fn a_beat_up_to_ten_seconds_ahead_of_a_stopped_clock_is_a_beat() {
     // never taken over nor dated back.
     assert!(snapshot(&view, 2).readers[first].live);
     assert!(
-        Reader::claim(&view, 2, RATE, 1).is_none(),
+        Reader::claim(&view, 2, PID, RATE, 1).is_none(),
         "a stalled claimer took a fresh claim"
     );
     let mut buf = [0.0f32; 1];
@@ -811,7 +814,7 @@ fn a_beat_up_to_ten_seconds_ahead_of_a_stopped_clock_is_a_beat() {
     );
     // One millisecond further, the beat is not a beat any more.
     assert!(!snapshot(&view, 1).readers[first].live);
-    let taker = Reader::claim(&view, 1, RATE, 1).expect("a corrupt beat keeps its slot");
+    let taker = Reader::claim(&view, 1, PID, RATE, 1).expect("a corrupt beat keeps its slot");
     assert_eq!(taker.slot(), first);
     assert_eq!(heartbeat(&view, first), 1);
 }
@@ -821,7 +824,7 @@ fn a_claim_in_progress_is_never_taken_over() {
     let owned = ring(64, 64);
     let view = owned.view();
     let mut readers: Vec<Reader> = (0..MAX_READERS)
-        .map(|_| Reader::claim(&view, 1_000, RATE, 1).unwrap())
+        .map(|_| Reader::claim(&view, 1_000, PID, RATE, 1).unwrap())
         .collect();
     assert!(!snapshot(&view, 1_000).readers[0].claiming);
     // The first claimer stalls in the middle of its claim, after its beat
@@ -835,7 +838,7 @@ fn a_claim_in_progress_is_never_taken_over() {
         for reader in &mut readers[1..] {
             process_block(&view, reader, now, &mut buf);
         }
-        Reader::claim(&view, now, RATE, 1).map(|r| r.slot())
+        Reader::claim(&view, now, PID, RATE, 1).map(|r| r.slot())
     };
     // Its claimer, however long it stalls, still writes the slot: taken
     // over, it would finish its claim over the newcomer's.
@@ -848,8 +851,8 @@ fn a_claim_in_progress_is_never_taken_over() {
         assert_eq!(lease.load(), claiming, "a stalled claim was written");
         assert_eq!(beat(&view, now)[0], None, "a claim in progress is listed");
     }
-    // One that died while claiming leaves the slot claimed: the
-    // diagnostics show it.
+    // Only its claimer's death, proven, frees it (see below); meanwhile
+    // the diagnostics show it.
     assert!(snapshot(&view, 1 << 40).readers[0].claiming);
 }
 
@@ -858,7 +861,7 @@ fn a_beat_written_after_a_claimer_read_the_clock_is_no_corrupt_one() {
     let owned = ring(64, 64);
     let view = owned.view();
     let readers: Vec<Reader> = (0..MAX_READERS)
-        .map(|_| Reader::claim(&view, 1_000, RATE, 1).unwrap())
+        .map(|_| Reader::claim(&view, 1_000, PID, RATE, 1).unwrap())
         .collect();
     // A claimer reads the clock at 1 000 and stalls a minute, while every
     // reader beats on: it reads the clock again after each beat it judges,
@@ -875,7 +878,7 @@ fn a_beat_written_after_a_claimer_read_the_clock_is_no_corrupt_one() {
         1_000
     };
     assert_eq!(
-        Reader::claim(&view, clock, RATE, 1).map(|r| r.slot()),
+        Reader::claim(&view, clock, PID, RATE, 1).map(|r| r.slot()),
         None,
         "a stalled claimer took a fresh beat for a corrupt one"
     );
@@ -887,7 +890,7 @@ fn a_claim_leaves_a_slot_whose_owner_beat_since_it_was_judged() {
     let owned = ring(64, 64);
     let view = owned.view();
     let readers: Vec<Reader> = (0..MAX_READERS)
-        .map(|_| Reader::claim(&view, 1_000, RATE, 1).unwrap())
+        .map(|_| Reader::claim(&view, 1_000, PID, RATE, 1).unwrap())
         .collect();
     // Every slot is stale at 5 000; the owner of slot 0 beats again right
     // after the claimer read the clock to judge it.
@@ -898,7 +901,7 @@ fn a_claim_leaves_a_slot_whose_owner_beat_since_it_was_judged() {
         }
         5_000
     };
-    let taker = Reader::claim(&view, clock, RATE, 1).expect("every slot is stale");
+    let taker = Reader::claim(&view, clock, PID, RATE, 1).expect("every slot is stale");
     assert_eq!(taker.slot(), 1, "the claim took a slot its owner beat");
     assert!(readers[0].owns(&view));
 }
@@ -908,7 +911,7 @@ fn a_producer_beat_from_beyond_ten_seconds_ahead_mutes_no_voice() {
     let voice = |ahead: u64| {
         let owned = ring(64, 64);
         let view = owned.view();
-        let mut reader = Reader::claim(&view, 1_000, RATE, 1).unwrap();
+        let mut reader = Reader::claim(&view, 1_000, PID, RATE, 1).unwrap();
         set_voice_muted(&view, true);
         field(&view, "producer_heartbeat_ms", None).store(1_000 + ahead);
         let mut buf = [0.5f32; 4];
@@ -930,12 +933,164 @@ fn a_producer_beat_from_beyond_ten_seconds_ahead_mutes_no_voice() {
     assert_eq!(buf, [0.5; 4]);
 }
 
+/// The process another APO's claim names, found dead or alive by the tests.
+const DEAD: u32 = 0xdead;
+const ALIVE: u32 = 0xa11e;
+
+/// Slot 0 claimed by `pid`, the claim still in progress (as its claimer
+/// left it if it died there); every other slot held by a live reader.
+fn claim_left_in_progress(view: &View<'_>, pid: u32) -> (u64, Vec<Reader>) {
+    let readers: Vec<Reader> = (0..MAX_READERS)
+        .map(|_| Reader::claim(view, 1_000, PID, RATE, 1).unwrap())
+        .collect();
+    let claim = u64::from(pid) << 32 | 1 << 31 | 77;
+    field(view, "lease", Some(0)).store(claim);
+    (claim, readers.into_iter().skip(1).collect())
+}
+
+#[test]
+fn a_claim_names_its_process_and_a_reclaim_keeps_it() {
+    let owned = ring(64, 64);
+    let view = owned.view();
+    let mut reader = Reader::claim(&view, 1_000, 0x1234_5678, RATE, 1).unwrap();
+    let lease = field(&view, "lease", Some(reader.slot()));
+    assert_eq!(lease.load() >> 32, 0x1234_5678);
+    assert_eq!(lease.load() & 1 << 31, 0, "the claim never ended");
+    reader.release(&view);
+    let mut buf = [0.0f32; 1];
+    process_block(&view, &mut reader, 1_001, &mut buf);
+    let lease = field(&view, "lease", Some(reader.slot()));
+    assert_eq!(
+        lease.load() >> 32,
+        0x1234_5678,
+        "a reclaim lost its process"
+    );
+}
+
+#[test]
+fn a_claim_whose_process_died_is_freed_and_claimed_again() {
+    let owned = ring(64, 64);
+    let view = owned.view();
+    let (_, readers) = claim_left_in_progress(&view, DEAD);
+    assert!(Reader::claim(&view, 1_000, PID, RATE, 1).is_none());
+    let mut asked = Vec::new();
+    let freed = free_dead_claims(&view, |pid| {
+        asked.push(pid);
+        pid == DEAD
+    });
+    assert_eq!(freed, 1);
+    // Only a claim in progress is asked about: a reader's ended claim is
+    // taken over by its timeout, never freed.
+    assert_eq!(asked, [DEAD], "asked about other claims than the one left");
+    assert_eq!(field(&view, "lease", Some(0)).load(), 0);
+    assert!(!snapshot(&view, 1_000).readers[0].claiming);
+    let taker = Reader::claim(&view, 1_000, PID, RATE, 1).expect("the freed slot");
+    assert_eq!(taker.slot(), 0);
+    assert!(readers.iter().all(|reader| reader.owns(&view)));
+}
+
+#[test]
+fn a_claim_whose_process_lives_is_kept_and_an_ended_claim_never_freed() {
+    let owned = ring(64, 64);
+    let view = owned.view();
+    let (claim, readers) = claim_left_in_progress(&view, ALIVE);
+    // Its claimer may only be stalled: it still writes the slot.
+    assert_eq!(free_dead_claims(&view, |pid| pid == DEAD), 0);
+    assert_eq!(field(&view, "lease", Some(0)).load(), claim);
+    assert!(Reader::claim(&view, 1_000, PID, RATE, 1).is_none());
+    // Even with every process dead, the readers' ended claims stay.
+    assert_eq!(free_dead_claims(&view, |_| true), 1);
+    assert!(readers.iter().all(|reader| reader.owns(&view)));
+}
+
+#[test]
+fn a_claim_that_changed_after_its_process_was_found_dead_is_not_freed() {
+    let owned = ring(64, 64);
+    let view = owned.view();
+    let (_, readers) = claim_left_in_progress(&view, DEAD);
+    // Another APO frees the dead claim and claims the slot while this one
+    // asks whether the process died: its answer is about the former claim.
+    let newer = u64::from(ALIVE) << 32 | 1 << 31 | 78;
+    let freed = free_dead_claims(&view, |pid| {
+        field(&view, "lease", Some(0)).store(newer);
+        pid == DEAD
+    });
+    assert_eq!(freed, 0, "a claim made since was freed");
+    assert_eq!(field(&view, "lease", Some(0)).load(), newer);
+    assert!(readers.iter().all(|reader| reader.owns(&view)));
+}
+
+#[test]
+fn a_claim_stuck_past_the_reader_timeout_is_told_once() {
+    let owned = ring(64, 64);
+    let view = owned.view();
+    let mut watch = SlotWatch::default();
+    let stuck = |stuck_claims| {
+        Some(SlotTrouble {
+            stuck_claims,
+            full: false,
+        })
+    };
+    assert_eq!(watch.look(&view, 1_000), None, "trouble on a free ring");
+    // Claims come and go in microseconds: one seen at each look is none
+    // stuck.
+    let lease = field(&view, "lease", Some(0));
+    for (now, count) in [(1_000, 1), (3_000, 2), (5_000, 3)] {
+        lease.store(u64::from(ALIVE) << 32 | 1 << 31 | count);
+        assert_eq!(watch.look(&view, now), None, "a passing claim is stuck");
+    }
+    // The same claim for longer than the reader timeout is.
+    assert_eq!(watch.look(&view, 5_000 + READER_TIMEOUT_MS), None);
+    assert_eq!(watch.look(&view, 5_001 + READER_TIMEOUT_MS), stuck(1));
+    assert_eq!(watch.look(&view, 60_000), None, "told twice");
+    free_dead_claims(&view, |_| true);
+    assert_eq!(watch.look(&view, 60_001), stuck(0), "the end is not told");
+    assert_eq!(watch.look(&view, 60_002), None);
+}
+
+#[test]
+fn every_slot_taken_is_told_once() {
+    let owned = ring(64, 64);
+    let view = owned.view();
+    let mut watch = SlotWatch::default();
+    let mut readers: Vec<Reader> = (1..MAX_READERS)
+        .map(|_| Reader::claim(&view, 1_000, PID, RATE, 1).unwrap())
+        .collect();
+    assert_eq!(
+        watch.look(&view, 1_000),
+        None,
+        "a free slot left is trouble"
+    );
+    let full = |full| {
+        Some(SlotTrouble {
+            stuck_claims: 0,
+            full,
+        })
+    };
+    // The last slot taken by a claim in progress counts.
+    let last = field(&view, "lease", Some(MAX_READERS - 1));
+    last.store(u64::from(ALIVE) << 32 | 1 << 31 | 9);
+    assert_eq!(watch.look(&view, 1_000), full(true));
+    assert_eq!(watch.look(&view, 1_000), None, "told twice");
+    last.store(0);
+    assert_eq!(watch.look(&view, 1_000), full(false), "the end is not told");
+    // A reader that stops beating leaves its slot free to take again.
+    readers.push(Reader::claim(&view, 1_000, PID, RATE, 1).unwrap());
+    assert_eq!(watch.look(&view, 1_000), full(true));
+    assert_eq!(
+        watch.look(&view, 1_001 + READER_TIMEOUT_MS),
+        full(false),
+        "stale readers keep their slots"
+    );
+    assert!(readers.iter().all(|reader| reader.owns(&view)));
+}
+
 #[test]
 fn a_reader_without_a_slot_passes_the_microphone() {
     let owned = ring(64, 64);
     let view = owned.view();
     let mut readers: Vec<Reader> = (0..MAX_READERS)
-        .map(|_| Reader::claim(&view, 1_000, RATE, 1).unwrap())
+        .map(|_| Reader::claim(&view, 1_000, PID, RATE, 1).unwrap())
         .collect();
     let mut lost = readers.remove(0);
     // Its slot is taken over by a newcomer after it stopped beating.
@@ -944,7 +1099,7 @@ fn a_reader_without_a_slot_passes_the_microphone() {
         let mut buf = [0.0f32; 1];
         process_block(&view, r, later, &mut buf);
     }
-    let thief = Reader::claim(&view, later, RATE, 1).unwrap();
+    let thief = Reader::claim(&view, later, PID, RATE, 1).unwrap();
     assert_eq!(thief.slot(), lost.slot());
     feed(&view, later, 4, true, || 0.9);
     let mut buf = [0.2f32; 2];
@@ -959,7 +1114,7 @@ fn a_reader_without_a_slot_passes_the_microphone() {
 fn a_lost_lease_is_reclaimed_on_the_next_block() {
     let owned = ring(64, 64);
     let view = owned.view();
-    let mut reader = Reader::claim(&view, 1_000, RATE, 1).unwrap();
+    let mut reader = Reader::claim(&view, 1_000, PID, RATE, 1).unwrap();
     reader.release(&view);
     assert!(!reader.owns(&view));
     let mut buf = [0.0f32; 1];
@@ -974,8 +1129,8 @@ fn a_lost_lease_is_reclaimed_on_the_next_block() {
 fn the_tap_records_the_clean_microphone_of_a_single_owner() {
     let owned = ring(64, 64);
     let view = owned.view();
-    let mut a = Reader::claim(&view, 1_000, RATE, 2).unwrap();
-    let mut b = Reader::claim(&view, 1_000, RATE, 2).unwrap();
+    let mut a = Reader::claim(&view, 1_000, PID, RATE, 2).unwrap();
+    let mut b = Reader::claim(&view, 1_000, PID, RATE, 2).unwrap();
     set_voice_muted(&view, true);
     feed(&view, 1_000, 4, true, || 0.9);
     let mut buf = [0.2f32, 0.4, -0.2, -0.4];
@@ -1001,7 +1156,7 @@ fn the_tap_records_the_clean_microphone_of_a_single_owner() {
 fn read_tap_reports_samples_lost_by_a_lagging_consumer() {
     let owned = ring(64, 16);
     let view = owned.view();
-    let mut reader = Reader::claim(&view, 1_000, RATE, 1).unwrap();
+    let mut reader = Reader::claim(&view, 1_000, PID, RATE, 1).unwrap();
     let mut buf = [0.5f32; 40];
     process_block(&view, &mut reader, 1_000, &mut buf);
     let mut out = Vec::new();
@@ -1017,7 +1172,7 @@ fn read_tap_reports_samples_lost_by_a_lagging_consumer() {
 fn releasing_the_tap_owner_frees_the_tap() {
     let owned = ring(64, 64);
     let view = owned.view();
-    let mut a = Reader::claim(&view, 1_000, RATE, 1).unwrap();
+    let mut a = Reader::claim(&view, 1_000, PID, RATE, 1).unwrap();
     let mut buf = [0.0f32; 1];
     process_block(&view, &mut a, 1_000, &mut buf);
     assert_eq!(snapshot(&view, 1_000).tap_owner, Some(a.slot()));
@@ -1029,7 +1184,7 @@ fn releasing_the_tap_owner_frees_the_tap() {
 fn snapshot_reports_every_counter_and_the_peaks() {
     let owned = ring(64, 64);
     let view = owned.view();
-    let mut reader = Reader::claim(&view, 1_000, RATE, 2).unwrap();
+    let mut reader = Reader::claim(&view, 1_000, PID, RATE, 2).unwrap();
     feed(&view, 1_000, 1, true, || 0.25);
     let mut buf = [0.5f32, -0.5, 0.1, 0.1];
     process_block(&view, &mut reader, 1_005, &mut buf);
@@ -1081,7 +1236,7 @@ fn reset_then_check_accepts_and_damage_is_reported() {
 fn reset_forgets_an_earlier_run() {
     let owned = ring(64, 64);
     let view = owned.view();
-    let mut reader = Reader::claim(&view, 1_000, RATE, 1).unwrap();
+    let mut reader = Reader::claim(&view, 1_000, PID, RATE, 1).unwrap();
     set_voice_muted(&view, true);
     set_gain(&view, 2.0);
     feed(&view, 1_000, 4, true, counter());
@@ -1130,19 +1285,19 @@ fn layout_v2_is_pinned() {
     let slot = |base: usize| {
         [
             ("lease", 0),
-            ("rate", 4),
-            ("channels", 8),
-            ("peak_in_bits", 12),
-            ("read_pos", 16),
-            ("heartbeat_ms", 24),
-            ("process_calls", 32),
-            ("frames", 40),
-            ("played_frames", 48),
-            ("underrun_frames", 56),
-            ("stale_frames", 64),
-            ("write_pos", 72),
-            ("peak_out_bits", 80),
-            ("playing", 84),
+            ("rate", 8),
+            ("channels", 12),
+            ("peak_in_bits", 16),
+            ("read_pos", 24),
+            ("heartbeat_ms", 32),
+            ("process_calls", 40),
+            ("frames", 48),
+            ("played_frames", 56),
+            ("underrun_frames", 64),
+            ("stale_frames", 72),
+            ("write_pos", 80),
+            ("peak_out_bits", 88),
+            ("playing", 92),
         ]
         .map(move |(name, offset)| (name, base + offset))
     };
@@ -1158,10 +1313,10 @@ fn layout_v2_is_pinned() {
         ("tap_write_pos", 40),
     ];
     for i in 0..MAX_READERS {
-        want.extend(slot(48 + 88 * i));
+        want.extend(slot(48 + 96 * i));
     }
     assert_eq!(lc_mic_ring::header_layout(), want);
-    assert_eq!(lc_mic_ring::header_size(), 48 + 88 * 8);
+    assert_eq!(lc_mic_ring::header_size(), 48 + 96 * 8);
     assert_eq!(SECTION_NAME, r"Global\LiveChat.MicRing.v2");
 }
 

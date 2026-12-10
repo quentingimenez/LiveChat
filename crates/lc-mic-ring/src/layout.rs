@@ -80,8 +80,20 @@ pub(crate) const PLAYING_CLAIM: u32 = 2;
 /// Set in a slot's lease while a new reader fills the slot in: the producer
 /// lists the slot only once the lease is the reader's own, and then sees
 /// its rate and its fresh start. Nobody takes a claim in progress over: its
-/// claimer, however long it stalled, still writes the slot.
-pub(crate) const LEASE_CLAIMING: u32 = 1 << 31;
+/// claimer, however long it stalled, still writes the slot. Only a claim
+/// whose claimer is proven dead is freed (`free_dead_claims`).
+///
+/// A lease is `[pid:32][LEASE_CLAIMING:1][count:31]`: the claimer's process
+/// and a count from `next_lease` (never 0), so a claim is freed only as it
+/// was seen, and only for its own process's death.
+pub(crate) const LEASE_CLAIMING: u64 = 1 << 31;
+/// The count bits of a lease.
+pub(crate) const LEASE_COUNT: u32 = (1 << 31) - 1;
+
+/// The process that made `lease`.
+pub(crate) fn claimer(lease: u64) -> u32 {
+    (lease >> 32) as u32
+}
 
 /// The ring's clock, in milliseconds: the system's unbiased interrupt time
 /// (sleep and hibernation left out), the same in the APO and the overlay.
@@ -124,10 +136,11 @@ pub(crate) fn beaten(beat: u64, now_ms: u64) -> u64 {
 /// slot's ring, and whether it is playing (`STATE_PLAYING`).
 #[repr(C)]
 pub struct ReaderSlot {
-    pub(crate) lease: AtomicU32,
+    pub(crate) lease: AtomicU64,
     pub(crate) rate: AtomicU32,
     pub(crate) channels: AtomicU32,
     pub(crate) peak_in_bits: AtomicU32,
+    pub(crate) pad: AtomicU32,
     pub(crate) read_pos: AtomicU64,
     pub(crate) heartbeat_ms: AtomicU64,
     pub(crate) process_calls: AtomicU64,
@@ -162,10 +175,11 @@ const _: () = assert!(std::mem::size_of::<Header>() <= HEADER_BYTES);
 impl ReaderSlot {
     fn new() -> Self {
         Self {
-            lease: AtomicU32::new(0),
+            lease: AtomicU64::new(0),
             rate: AtomicU32::new(0),
             channels: AtomicU32::new(0),
             peak_in_bits: AtomicU32::new(0),
+            pad: AtomicU32::new(0),
             read_pos: AtomicU64::new(0),
             heartbeat_ms: AtomicU64::new(0),
             process_calls: AtomicU64::new(0),
@@ -182,7 +196,7 @@ impl ReaderSlot {
     /// Every field in layout order, for `View::fields`.
     fn fields(&self) -> [Field<'_>; 14] {
         [
-            Field::U32(&self.lease),
+            Field::U64(&self.lease),
             Field::U32(&self.rate),
             Field::U32(&self.channels),
             Field::U32(&self.peak_in_bits),

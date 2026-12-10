@@ -23,6 +23,8 @@ use lc_mic_ring::{
 use proptest::prelude::*;
 
 const RATE: u32 = 48_000;
+/// The claiming process (a live one: nothing here frees its claims).
+const PID: u32 = 4_242;
 const RING: usize = 32;
 
 #[derive(Debug, Clone)]
@@ -87,7 +89,7 @@ proptest! {
         let view = owned.view();
         view.reset();
         let mut readers: Vec<Reader> =
-            rates.iter().map(|&rate| Reader::claim(&view, 1, rate, 1).unwrap()).collect();
+            rates.iter().map(|&rate| Reader::claim(&view, 1, PID, rate, 1).unwrap()).collect();
         let mut owed: Vec<Owed> = rates.iter().map(|_| Owed::default()).collect();
         let mut next_value = 0u32;
         let mut beaten = false;
@@ -125,7 +127,7 @@ proptest! {
                 }
                 Op::Rejoin { reader } => {
                     readers[reader].release(&view);
-                    readers[reader] = Reader::claim(&view, now, rates[reader], 1).unwrap();
+                    readers[reader] = Reader::claim(&view, now, PID, rates[reader], 1).unwrap();
                     owed[reader] = Owed::default();
                 }
                 Op::Process { reader, frames } => {
@@ -179,7 +181,7 @@ proptest! {
         let owned = OwnedRing::with_sizes(ring_len, tap_len);
         let view = owned.view();
         view.reset();
-        let mut reader = Reader::claim(&view, now, RATE, channels).unwrap();
+        let mut reader = Reader::claim(&view, now, PID, RATE, channels).unwrap();
         set_voice_muted(&view, muted);
         let all = view.fields();
         prop_assert!(all.len() <= fields.len());
@@ -224,7 +226,7 @@ proptest! {
         let owned = OwnedRing::with_sizes(16, 16);
         let view = owned.view();
         view.reset();
-        let mut reader = Reader::claim(&view, 1, RATE, 1).unwrap();
+        let mut reader = Reader::claim(&view, 1, PID, RATE, 1).unwrap();
         let ramp = (RATE * RAMP_MS / 1000) as usize;
         let step = 1.0 / ramp as f32;
         let mut last = 1.0f32;
@@ -259,7 +261,7 @@ proptest! {
         let owned = OwnedRing::with_sizes(8192, 16);
         let view = owned.view();
         view.reset();
-        let mut reader = Reader::claim(&view, 1, RATE, 1).unwrap();
+        let mut reader = Reader::claim(&view, 1, PID, RATE, 1).unwrap();
         let ramp = (RATE * RAMP_MS / 1000) as f32;
         let step = 1.0 / ramp;
         let mut last = 1.0f32;

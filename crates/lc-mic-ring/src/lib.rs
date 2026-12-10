@@ -53,6 +53,6 @@ pub use layout::{
 pub use producer::{
     beat, produce, read_tap, set_gain, set_voice_muted, LiveSlot, LiveSlots, TapRead,
 };
-pub use reader::{process_block, Block, Reader};
+pub use reader::{free_dead_claims, process_block, Block, Reader};
 pub use security::{is_valid_sid, section_sddl, SECTION_NAME};
-pub use stats::{snapshot, ReaderStats, Snapshot};
+pub use stats::{snapshot, ReaderStats, SlotTrouble, SlotWatch, Snapshot};

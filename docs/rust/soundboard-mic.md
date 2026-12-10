@@ -17,7 +17,7 @@ partagée est décrite dans `crates/lc-mic-ring`.
 | `crates/lc-mic-ring` | Contrat partagé : disposition de la mémoire partagée, lecture côté APO, écriture côté overlay, nom et SDDL de la section, constantes d'installation (`install.rs` : CLSID, version, clés de registre, dossiers) |
 | `crates/lc-mic-apo` | La DLL chargée par `audiodg.exe` : un APO dans le slot **MFX**, objet COM agrégeable écrit à la main |
 | `apps/lc-mic-setup` | L'assistant lancé en administrateur : `install`, `uninstall`, `repair`, `status`, `disable`, `enable` |
-| `crates/lc-win-audio` | Les appels Windows de l'overlay : liste des micros (branchés ou non), SID de l'utilisateur, lancement élevé, ouverture de la section (`MicLink`) |
+| `crates/lc-win-audio` | Les appels Windows de l'overlay : liste des micros (branchés ou non) et suivi de leurs changements (`CaptureWatch`), SID de l'utilisateur, lancement élevé, ouverture de la section (`MicLink`) |
 | `apps/lc-overlay/src/soundboard/mic_setup.rs` | Les commandes `mic_setup_status`, `mic_setup_run`, `mic_test_sound` de la fenêtre board |
 | `web/app/core/mic-setup.js`, `web/app/core/mic-state.js`, `web/app/views/mic-settings.js` | La section « Micro (soundboard) » de la page Paramètres et le bandeau de l'onglet Soundboard, qui partagent l'état lu |
 
@@ -51,7 +51,10 @@ dans `lc-win-audio`, `lc-mic-apo` et l'assistant.
   écriture. Elle commence deux anneaux devant l'ancienne position d'écriture : une instance
   précédente bloquée plus d'une seconde qui range sa position de lecture en retard la remet
   plus d'un anneau en arrière, et le lecteur saute alors au direct au lieu de rejouer
-  l'anneau (modèles loom de `lc-mic-ring`).
+  l'anneau. Le battement d'un slot ne recule jamais (`fetch_max`) : une instance bloquée
+  depuis sa lecture de l'horloge (au début d'un bloc ou d'une prise de slot) ne fait pas
+  paraître périmé le slot qu'une autre vient de prendre, qu'une troisième prendrait sinon
+  (modèles loom de `lc-mic-ring`).
 - **Micro intact par défaut** : sans producteur vivant (battement de plus de 250 ms), si le
   format n'est pas du float, si le slot ne peut pas être pris, ou si l'interrupteur `Disabled`
   est posé, le micro passe bit pour bit.
@@ -181,13 +184,54 @@ sur la section « Micro (soundboard) » :
 Les sons restent jouables (le casque les entend). Le bandeau suit l'état que la section
 change. Sur un autre système, ou sans assistant, il ne dit rien.
 
-L'état est relu à chaque affichage de l'onglet (autre onglet, autre guilde ou page Paramètres,
-puis retour) et quand la fenêtre revient au premier plan pendant que l'onglet est affiché, une
-lecture à la fois ; jamais à un simple rafraîchissement de l'onglet. Ce que cette relecture ne
-couvre pas : un micro débranché, désactivé, ou privé de l'APO par Windows pendant que
-l'onglet est affiché et que la fenêtre garde le focus n'apparaît qu'au prochain affichage de
-l'onglet ou au prochain retour de la fenêtre au premier plan. L'overlay n'écoute pas les
-notifications de périphériques de Windows.
+L'état est relu, une lecture à la fois et jamais à un simple rafraîchissement de l'onglet :
+
+- à chaque affichage de l'onglet (autre onglet, autre guilde ou page Paramètres, puis retour) ;
+- quand la fenêtre revient au premier plan pendant que l'onglet est affiché ;
+- quand Windows change les micros pendant que l'onglet est affiché : l'overlay émet alors
+  `overlay://mic-devices-changed` vers la fenêtre board.
+
+Une lecture partie avant la réponse d'une action de la section (installation, réparation…)
+ne remplace pas cette réponse, plus récente qu'elle.
+
+Le suivi des changements (`lc_win_audio::CaptureWatch`) démarre avec la soundboard et
+s'arrête à la sortie de l'overlay. Il tourne sur un fil à lui, dans l'appartement COM
+multithread :
+
+- un `IMMNotificationClient`, enregistré auprès de l'énumérateur de périphériques, reçoit
+  l'ajout, le retrait et le changement d'état (branché, débranché, activé, désactivé) des
+  points de capture, et les changements de leurs propriétés d'effets (`PKEY_FX_*`,
+  `PKEY_CompositeFX_*`, modes de traitement). Ses rappels arrivent sur un fil de Windows :
+  ils lisent seulement le préfixe de l'ID (`{0.0.1.` pour la capture, les sorties sont
+  ignorées), puis posent un drapeau et un événement, sans allouer ni bloquer ;
+- la clé `MMDevices\Audio\Capture` est surveillée dans le registre
+  (`RegNotifyChangeKeyValue`, sous-arbre), et le fil compare l'empreinte des `FxProperties`
+  de tous les points de capture après chaque écriture (noms des points, puis nom, type et
+  données de chaque valeur ; une clé `FxProperties` vide compte comme absente). Une mise à
+  jour de pilote réécrit ces valeurs depuis son INF, directement dans le registre, sans
+  passer par l'API audio : aucune notification de `IMMNotificationClient` ne garantit de la
+  signaler, alors que cette surveillance la voit (le test réécrit les valeurs dans le
+  registre, sans API audio, et l'événement part). Les autres écritures sous la clé
+  (propriétés, état) ne changent pas l'empreinte et ne disent rien ;
+- sans clé de capture (aucun micro encore, ou clé supprimée), le client écoute quand même, et
+  la clé est rouverte au prochain changement que Windows signale ;
+- une rafale de changements (un micro branché en donne plusieurs, un pilote réécrit ses
+  valeurs une à une) donne un seul événement, une seconde après le dernier changement, au
+  plus quatre secondes après le premier ;
+- à l'arrêt, le client est désenregistré, et aussi si le fil se termine sur une erreur.
+  L'énumérateur ne garde aucune référence sur le client (un client relâché sans
+  désenregistrement est libéré, constaté en test) : le fil le garde vivant tant qu'il est
+  enregistré.
+
+Si le client ne peut pas s'enregistrer, l'overlay le note dans `overlay.log` (« changements
+des micros non suivis ») et l'onglet se contente des relectures à l'affichage et au retour au
+premier plan.
+
+Ce que le suivi ne voit pas : l'enregistrement du composant (CLSID, DLL) et la liste des micros
+équipés que tient l'assistant. Seuls l'assistant, lancé par la section (sa réponse remplace
+l'état affiché), et la désinstallation de l'overlay (`installer-hooks.nsh`) les écrivent ; une
+DLL supprimée à la main n'apparaît qu'au prochain affichage de l'onglet ou au prochain retour
+de la fenêtre au premier plan.
 
 ## Installeur
 
@@ -236,7 +280,14 @@ notifications de périphériques de Windows.
   - ceux de `lc-win-audio` ouvrent une section `Local\` (`LocalSection`), vérifient qu'elle
     vit jusqu'à son dernier handle, que l'overlay y voit chaque anneau où la disposition le
     met, comparent la liste des micros (actifs, désactivés, débranchés) avec les comptes de
-    Windows,
+    Windows, appellent directement le client de notification (micros notés, sorties, ID
+    courts et propriétés autres que les effets ignorés), regroupent une rafale de changements
+    en un seul, enregistrent le client auprès du vrai énumérateur puis vérifient qu'il ne l'est
+    plus après l'arrêt (Windows refuse alors de le désenregistrer une seconde fois), et
+    surveillent une copie volatile de la clé de capture sous `HKCU` : une
+    réécriture des `FxProperties` est signalée une fois, les autres écritures jamais, et une
+    clé absente au départ, ou supprimée puis refaite, est suivie dès le changement suivant que
+    Windows signale,
     comparent le découpage de la ligne de commande avec celui de Windows, et lancent des
     programmes par `ShellExecuteExW` (le verbe `open` à la place de `runas`) en
     vérifiant qu'aucune fenêtre d'erreur n'apparaît ;
@@ -269,6 +320,7 @@ de l'assistant (elle demande l'accord administrateur et redémarre le son) :
 | Son de test, Discord ouvert sur un micro équipé | Le carillon s'entend dans le test micro de Discord |
 | Son de test, aucune application sur un micro équipé | Message « Aucune application n'utilise le micro » |
 | Débrancher le seul micro équipé | Case « débranché », bandeau de l'onglet Soundboard |
+| Débrancher puis rebrancher le micro équipé, onglet Soundboard affiché, fenêtre au premier plan | Le bandeau paraît puis disparaît en une à deux secondes, sans changer d'onglet |
 | Overlay tué pendant un son | Le micro repasse tel quel en moins de 300 ms |
 | Désactiver puis Réactiver | Micro intact, puis soundboard de nouveau entendue |
 | Tout retirer | FxProperties identiques au relevé d'avant l'installation ; DLL et clés supprimées |

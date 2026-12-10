@@ -1293,7 +1293,12 @@ export function createMontageTimeline({
   // anything, it only references the item in the compose payload. A media
   // still being imported is listed but cannot be picked yet (the server
   // refuses its file until it is ready); one whose import failed never will
-  // be, it is left out.
+  // be, it is left out. The list follows the board while it is open: on
+  // each announcement of the active guild's board list (`livechat:items`)
+  // every row takes its item's state and the file the server now signs; an
+  // import that ends becomes pickable, a media imported again waits, and one
+  // whose import failed, or gone from the whole list, leaves the list.
+  let closeBoardPicker = null;
   async function openBoardPicker() {
     let entries;
     try {
@@ -1315,9 +1320,12 @@ export function createMontageTimeline({
       role: 'dialog',
       'aria-label': 'Ajouter un média du board',
     });
+    const rows = entries.map((entry) => ({ ...entry, button: null, length: null }));
     const close = () => {
       panel.remove();
       document.removeEventListener('keydown', onKey, true);
+      document.removeEventListener('livechat:items', onItems);
+      closeBoardPicker = null;
     };
     const onKey = (event) => {
       if (event.key === 'Escape') {
@@ -1335,22 +1343,54 @@ export function createMontageTimeline({
         notify(`Un montage est limité à ${MAX_SOURCES} médias.`, true);
       }
     };
+    const onItems = () => {
+      if (state.activeGuildId !== guildId) {
+        return;
+      }
+      for (const row of [...rows]) {
+        const current = state.items.find((item) => String(item.id) === row.source.itemId);
+        if (!current && !state.itemsComplete) {
+          // A partial list (first page) does not say the item is gone.
+          continue;
+        }
+        const source = current && !current.failed ? sourceFromItem(current) : null;
+        if (!source) {
+          rows.splice(rows.indexOf(row), 1);
+          row.button.remove();
+          continue;
+        }
+        row.source = source;
+        row.importing = Boolean(current.processing);
+        row.button.disabled = row.importing;
+        row.length.textContent = row.importing ? 'Import en cours' : formatClock(source.durationSec);
+      }
+      if (rows.length === 0) {
+        close();
+        notify('Aucun média vidéo ou audio utilisable sur le board.', true);
+      }
+    };
     const list = h(
       'div',
       { class: 'montage-picker' },
-      ...entries.map(({ source, importing }) =>
-        h(
+      ...rows.map((row) => {
+        row.length = h('span', null, row.importing ? 'Import en cours' : formatClock(row.source.durationSec));
+        row.button = h(
           'button',
           {
             class: 'pick',
             type: 'button',
-            disabled: importing,
-            onClick: importing ? null : () => pick(source),
+            disabled: row.importing,
+            onClick: () => {
+              if (!row.importing) {
+                void pick(row.source);
+              }
+            },
           },
-          h('span', null, source.title),
-          h('span', null, importing ? 'Import en cours' : formatClock(source.durationSec)),
-        ),
-      ),
+          h('span', null, row.source.title),
+          row.length,
+        );
+        return row.button;
+      }),
     );
     panel.append(
       h('div', { class: 'montage-board-picker-head' },
@@ -1361,6 +1401,8 @@ export function createMontageTimeline({
     );
     (document.getElementById('dialog-root') || document.body).append(panel);
     document.addEventListener('keydown', onKey, true);
+    document.addEventListener('livechat:items', onItems);
+    closeBoardPicker = close;
   }
 
   function addItemSource(source) {
@@ -1407,6 +1449,9 @@ export function createMontageTimeline({
   function destroy() {
     disposed = true;
     closeContextMenu();
+    if (closeBoardPicker) {
+      closeBoardPicker();
+    }
     window.removeEventListener('resize', onResize);
     if (widthWatch) {
       widthWatch.disconnect();

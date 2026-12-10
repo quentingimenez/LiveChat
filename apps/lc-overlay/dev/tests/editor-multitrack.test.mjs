@@ -1145,6 +1145,149 @@ function boardAudio(id, title, extra) {
   };
 }
 
+// The fake document drops its listeners: a minimal event bus for the board's
+// `livechat:items` announcement, put back after the test.
+function documentEventBus() {
+  const document = dom.document;
+  const saved = [document.addEventListener, document.removeEventListener, document.dispatchEvent];
+  const listeners = new Map();
+  document.addEventListener = (type, listener) => {
+    listeners.set(type, [...(listeners.get(type) || []), listener]);
+  };
+  document.removeEventListener = (type, listener) => {
+    listeners.set(type, (listeners.get(type) || []).filter((entry) => entry !== listener));
+  };
+  document.dispatchEvent = (event) => {
+    for (const listener of [...(listeners.get(event.type) || [])]) {
+      listener(event);
+    }
+    return true;
+  };
+  return {
+    count: (type) => (listeners.get(type) || []).length,
+    restore() {
+      [document.addEventListener, document.removeEventListener, document.dispatchEvent] = saved;
+    },
+  };
+}
+
+// The list is read when it opens, then follows each announcement of the
+// board list (`livechat:items`): an import that ends becomes pickable, with
+// the file the server now signs; a media imported again waits; one that
+// failed, or gone from the whole list, leaves. A first page says nothing of
+// the items it lacks, nor another server's board of this one; closed, the
+// list stops listening.
+test('un import qui finit pendant que la liste est ouverte devient choisissable', async () => {
+  const bus = documentEventBus();
+  const complete = state.itemsComplete;
+  try {
+    const live = boardAudio('item-6', 'Live en cours', { processing: true });
+    const other = boardAudio('item-9', 'Autre live', { processing: true });
+    const jingle = boardAudio('item-5', 'Jingle', {});
+    const { editor, open } = await openBoardPickerWith([live, other, jingle]);
+    const picker = await open();
+    const rows = () =>
+      picker.querySelectorAll('.pick').map((node) => [...node.querySelectorAll('span').map((span) => span.textContent), node.disabled]);
+    assert.deepEqual(rows(), [
+      ['Live en cours', 'Import en cours', true],
+      ['Autre live', 'Import en cours', true],
+      ['Jingle', '0:06.0', false],
+    ]);
+    assert.equal(bus.count('livechat:items'), 1, 'la liste ouverte suit le board');
+
+    const ready = {
+      ...live,
+      processing: false,
+      mediaUrl: 'https://overlay.test/board/item-6?sig=ready',
+      media: { ...live.media, durationSec: 9 },
+    };
+    dom.setMediaMetadata(ready.mediaUrl, { durationSec: 9, videoWidth: 0 });
+    state.activeGuildId = 'guild-2';
+    state.items = [ready];
+    dom.document.dispatchEvent({ type: 'livechat:items' });
+    await flush();
+    assert.equal(rows()[0][2], true, 'le board d’un autre serveur ne change rien');
+
+    state.activeGuildId = 'guild-1';
+    state.itemsComplete = false;
+    state.items = [live, other];
+    dom.document.dispatchEvent({ type: 'livechat:items' });
+    await flush();
+    assert.deepEqual(
+      rows(),
+      [
+        ['Live en cours', 'Import en cours', true],
+        ['Autre live', 'Import en cours', true],
+        ['Jingle', '0:06.0', false],
+      ],
+      'un import encore en cours reste grisé, un média hors de la première page reste',
+    );
+
+    state.items = [ready, { ...other, processing: false, failed: true }, { ...jingle, processing: true }];
+    dom.document.dispatchEvent({ type: 'livechat:items' });
+    await flush();
+    assert.deepEqual(
+      rows(),
+      [
+        ['Live en cours', '0:09.0', false],
+        ['Jingle', 'Import en cours', true],
+      ],
+      'l’import échoué part, le média importé à nouveau attend',
+    );
+    const root = dom.document.getElementById('dialog-root');
+    assert.equal(root.querySelector('.montage-board-picker'), picker, 'la liste reste ouverte');
+
+    state.itemsComplete = true;
+    state.items = [ready];
+    dom.document.dispatchEvent({ type: 'livechat:items' });
+    await flush();
+    assert.deepEqual(rows(), [['Live en cours', '0:09.0', false]], 'absent de la liste complète, le média part');
+    assert.equal(root.querySelector('.montage-board-picker'), picker, 'la liste reste ouverte');
+    assert.deepEqual(dom.toasts().filter((toast) => toast.error), [], 'sans message d’erreur');
+    picker.querySelector('.pick').click();
+    await flush();
+    const clips = editor.querySelectorAll('.montage-clip');
+    assert.equal(clips.length, 1, 'le média devenu prêt est posé');
+    assert.match(clips[0].querySelector('.montage-clip-meta').textContent, /· 9,0 s$/, 'avec le fichier signé de sa fin d’import');
+    assert.equal(bus.count('livechat:items'), 0, 'fermée, la liste ne suit plus le board');
+  } finally {
+    bus.restore();
+    state.items = [];
+    state.itemsComplete = complete;
+  }
+});
+
+test('la liste se ferme quand son dernier import échoue, ou avec l’éditeur', async () => {
+  const bus = documentEventBus();
+  try {
+    const live = boardAudio('item-6', 'Live en cours', { processing: true });
+    const { editor, open } = await openBoardPickerWith([live]);
+    const root = dom.document.getElementById('dialog-root');
+    await open();
+    state.items = [{ ...live, processing: false, failed: true }];
+    dom.document.dispatchEvent({ type: 'livechat:items' });
+    await flush();
+    assert.equal(root.querySelector('.montage-board-picker'), null, 'plus rien à proposer : la liste se ferme');
+    assert.deepEqual(
+      dom.toasts().filter((toast) => toast.error).map((toast) => toast.message),
+      ['Aucun média vidéo ou audio utilisable sur le board.'],
+    );
+    assert.equal(bus.count('livechat:items'), 0, 'fermée, la liste ne suit plus le board');
+
+    assert.ok(await open(), 'la liste se rouvre');
+    assert.equal(bus.count('livechat:items'), 1);
+    editor.querySelectorAll('button').find((node) => node.getAttribute('aria-label') === 'Fermer l’éditeur').click();
+    editor.querySelectorAll('button').find((node) => node.textContent === 'Abandonner').click();
+    await flush();
+    assert.equal(openedEditor(), null);
+    assert.equal(root.querySelector('.montage-board-picker'), null, 'l’éditeur fermé emporte sa liste');
+    assert.equal(bus.count('livechat:items'), 0, 'et elle ne suit plus le board');
+  } finally {
+    bus.restore();
+    state.items = [];
+  }
+});
+
 test('un board sans média utilisable ne propose rien et le dit', async () => {
   const { open } = await openBoardPickerWith([
     boardAudio('item-7', 'Lien mort', { failed: true }),

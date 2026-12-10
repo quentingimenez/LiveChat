@@ -461,8 +461,12 @@ board et reçoit `board.changed {change:"updated"}` avec `processing:false`,
 « Import échoué » (sans spinner, ses actions restent ; l'infobulle dit quoi
 faire : « Supprime-le ou importe-le à nouveau. »), l'éditeur cesse d'attendre
 et dit que l'import n'a pas abouti, le sélecteur « Ajouter un média du board »
-du montage ne la propose pas. Toujours présent, `false` pour un asset
-`READY` ou `PROCESSING`.
+du montage ne la propose pas. Ouvert, ce sélecteur suit la liste du board
+(`livechat:items`) : un média dont l'import finit devient choisissable, avec
+le fichier signé de sa fin d'import ; un média importé à nouveau attend ; un
+import échoué, ou un média absent de la liste complète, quitte la liste (une
+première page seule ne dit rien des médias qu'elle n'a pas). Toujours
+présent, `false` pour un asset `READY` ou `PROCESSING`.
 
 `createdByAuthorId` est l'identité **stable** de l'auteur et `createdByName` son
 nom **courant** : un membre et son compte Discord lié produisent une seule

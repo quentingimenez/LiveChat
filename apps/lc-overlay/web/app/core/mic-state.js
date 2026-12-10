@@ -6,6 +6,8 @@ import { invoke } from './ipc.js';
 
 let view = null;
 let loading = false;
+// Asked for during a read: the microphones may have changed after it started.
+let pending = false;
 // Counts the views sent with another answer: a read asked before one of
 // them comes back older than it.
 let sent = 0;
@@ -42,10 +44,13 @@ export function onMicView(listener) {
   return () => listeners.delete(listener);
 }
 
-// Reads the view again; one read at a time. A view sent meanwhile (a run's
-// answer) is newer than this read, which is then dropped.
+// Reads the view again; one read at a time. Asked for during a read, it
+// reads once more when that read ends, however many times it was asked
+// meanwhile. A view sent meanwhile (a run's answer) is newer than a read
+// asked before it, which is then dropped.
 export async function loadMicView() {
   if (loading) {
+    pending = true;
     return;
   }
   loading = true;
@@ -62,5 +67,10 @@ export async function loadMicView() {
   if (asked === sent) {
     view = next;
   }
+  const again = pending;
+  pending = false;
   changed();
+  if (again) {
+    await loadMicView();
+  }
 }

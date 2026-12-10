@@ -13,8 +13,10 @@
 // window comes back to the front while the tab shows (Windows may have
 // changed the microphones meanwhile), and when the shell says Windows changed
 // them (`overlay://mic-devices-changed`), one read at a time, and not while
-// another tab or page shows; a read asked before a run answered does not
-// undo that answer. The tab used to say nothing at all.
+// another tab or page shows; a change asked for during a read is read once
+// that read ends (a single read more, however many came), and a read asked
+// before a run answered does not undo that answer. The tab used to say
+// nothing at all.
 //
 // soundboard.js runs for real over helpers/fake-editor-dom.mjs; only the
 // shell answers are stand-ins (helpers/soundboard-harness.mjs).
@@ -147,7 +149,7 @@ test('a read-only session sees the banner too', async () => {
   assert.ok(banner());
 });
 
-test('the window back in front reads the state again while the tab shows, one read at a time', async () => {
+test('the window back in front reads the state again while the tab shows, one read at a time and one more for what came during it', async () => {
   const reads = () => shell.commands.filter((entry) => entry.name === 'mic_setup_status').length;
   setMicView(equipped());
   shell.answers.set('mic_setup_status', equipped());
@@ -159,25 +161,26 @@ test('the window back in front reads the state again while the tab shows, one re
   const before = reads();
   window.dispatch('focus');
   window.dispatch('focus');
-  await harness.settleMany(5);
-  assert.equal(reads(), before + 1, 'one read for both');
+  window.dispatch('focus');
+  await harness.settleMany(8);
+  assert.equal(reads(), before + 2, 'one read, then a single one for the two during it');
   assert.ok(banner(), 'the banner does not say it');
 
   state.tab = 'board';
   window.dispatch('focus');
   await harness.settleMany(5);
-  assert.equal(reads(), before + 1, 'read while another tab shows');
+  assert.equal(reads(), before + 2, 'read while another tab shows');
   state.tab = 'soundboard';
 
   // The settings page keeps the guild's tab for the way back.
   state.page = 'settings';
   window.dispatch('focus');
   await harness.settleMany(5);
-  assert.equal(reads(), before + 1, 'read while the settings page shows');
+  assert.equal(reads(), before + 2, 'read while the settings page shows');
   state.page = 'guild';
 });
 
-test('a change of the microphones Windows signals reads the state again while the tab shows, one read at a time', async () => {
+test('a change of the microphones Windows signals reads the state again while the tab shows, one read at a time and one more for what came during it', async () => {
   const reads = () => shell.commands.filter((entry) => entry.name === 'mic_setup_status').length;
   setMicView(equipped());
   shell.answers.set('mic_setup_status', equipped());
@@ -188,21 +191,41 @@ test('a change of the microphones Windows signals reads the state again while th
   const before = reads();
   harness.emit('overlay://mic-devices-changed');
   harness.emit('overlay://mic-devices-changed');
-  await harness.settleMany(5);
-  assert.equal(reads(), before + 1, 'one read for both');
+  harness.emit('overlay://mic-devices-changed');
+  await harness.settleMany(8);
+  assert.equal(reads(), before + 2, 'one read, then a single one for the two during it');
   assert.ok(banner(), 'the banner does not say it');
 
   state.tab = 'board';
   harness.emit('overlay://mic-devices-changed');
   await harness.settleMany(5);
-  assert.equal(reads(), before + 1, 'read while another tab shows');
+  assert.equal(reads(), before + 2, 'read while another tab shows');
   state.tab = 'soundboard';
 
   state.page = 'settings';
   harness.emit('overlay://mic-devices-changed');
   await harness.settleMany(5);
-  assert.equal(reads(), before + 1, 'read while the settings page shows');
+  assert.equal(reads(), before + 2, 'read while the settings page shows');
   state.page = 'guild';
+});
+
+test('a change Windows signals during a read is read once that read ends', async () => {
+  setMicView(equipped());
+  shell.answers.set('mic_setup_status', equipped());
+  await open();
+  // The read starts before the change, and answers the state before it.
+  let answerRead;
+  shell.answers.set('mic_setup_status', () => new Promise((resolve) => (answerRead = resolve)));
+  window.dispatch('focus');
+  await harness.settleMany(2);
+  assert.equal(typeof answerRead, 'function', 'the state is not read');
+  // A driver update takes the component off the microphone meanwhile.
+  shell.answers.set('mic_setup_status', micState({ installed: true, needsRepair: true }));
+  harness.emit('overlay://mic-devices-changed');
+  await harness.settleMany(2);
+  answerRead(equipped());
+  await harness.settleMany(8);
+  assert.ok(banner(), 'the change during the read is lost');
 });
 
 test('a read asked before a run answered does not undo that answer', async () => {

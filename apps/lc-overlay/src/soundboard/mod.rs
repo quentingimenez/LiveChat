@@ -284,10 +284,15 @@ impl SoundboardState {
     }
 
     /// Calls `tell` each time Windows changes the microphones, once they
-    /// have been quiet for [`MIC_CHANGES_QUIET`].
+    /// have been quiet for [`MIC_CHANGES_QUIET`]. Returns at once: `failed`
+    /// hears later that the audio service refused the watch.
     #[cfg(windows)]
-    fn watch_microphones(&self, tell: impl FnMut() + Send + 'static) -> Result<(), String> {
-        let watch = lc_win_audio::CaptureWatch::start(MIC_CHANGES_QUIET, tell)?;
+    fn watch_microphones(
+        &self,
+        tell: impl FnMut() + Send + 'static,
+        failed: impl FnOnce(String) + Send + 'static,
+    ) -> Result<(), String> {
+        let watch = lc_win_audio::CaptureWatch::start(MIC_CHANGES_QUIET, tell, failed)?;
         *lock(&self.mic_watch) = Some(watch);
         Ok(())
     }
@@ -723,13 +728,16 @@ pub fn init(app: &AppHandle<Wry>) {
     *lock(&state.voice) = voice::start(app, state.voice_level());
     // The board hears each time Windows changes the microphones, for the
     // Soundboard tab's banner. Without the watch, the tab still reads their
-    // state when it shows and when the window comes back to the front.
+    // state when it shows and when the window comes back to the front. The
+    // start never waits for the audio service: a refusal reaches the log
+    // later.
     #[cfg(windows)]
     {
         let board = app.clone();
         let tell = move || emit_to_board(&board, EVENT_MIC_DEVICES_CHANGED, ());
-        if let Err(error) = state.watch_microphones(tell) {
-            tracing::warn!(%error, "changements des micros non suivis");
+        let unwatched = |error: String| tracing::warn!(%error, "changements des micros non suivis");
+        if let Err(error) = state.watch_microphones(tell, unwatched) {
+            unwatched(error);
         }
     }
     request_sync(app);
@@ -1788,12 +1796,20 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let state = state(&dir, &[]);
         assert_eq!(state.stop_watching_microphones(), Ok(()), "nothing to stop");
-        state.watch_microphones(|| {}).unwrap();
+        let (failed, failure) = std::sync::mpsc::channel();
+        state
+            .watch_microphones(|| {}, move |error| failed.send(error).unwrap())
+            .unwrap();
         assert!(lock(&state.mic_watch).is_some(), "the watch is not kept");
         assert_eq!(state.stop_watching_microphones(), Ok(()));
         assert!(
             lock(&state.mic_watch).is_none(),
             "the watch outlives its stop"
+        );
+        assert_eq!(
+            failure.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected),
+            "a failure told"
         );
     }
 

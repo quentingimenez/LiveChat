@@ -8,11 +8,14 @@
 //! [`CaptureWatch`] runs a thread of its own, in the multithreaded
 //! apartment: it registers the client with the device enumerator, watches
 //! the registry, and calls `on_change` once a burst of changes has been
-//! quiet for a while. Without the capture key (no microphone yet, or the
-//! key deleted), the client still listens, and the key is opened again at
-//! the next change Windows tells. The client's callbacks arrive on a thread
-//! of Windows: they only look at the endpoint ID's prefix, then set a flag
-//! and an event.
+//! quiet for a while. The caller never waits for the audio service: the
+//! watch starts at once, says through `on_failure` that the client could
+//! not register, and stops within a bound however long the service takes
+//! to answer. Without the capture key (no microphone yet, or the key
+//! deleted), the client still listens, and the key is opened again at the
+//! next change Windows tells. The client's callbacks arrive on a thread of
+//! Windows: they only look at the endpoint ID's prefix, then set a flag and
+//! an event.
 #![allow(unsafe_code)]
 
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -59,65 +62,109 @@ const FX_SETS: [GUID; 2] = [
 /// periods after its first change.
 const LONGEST_BURST: u32 = 4;
 
+/// How long `stop` waits for the thread: one stuck in a call the audio
+/// service never answers is left behind rather than holding the caller.
+const STOP_WAIT: Duration = Duration::from_secs(2);
+
 /// Watches the capture endpoints until stopped (or dropped).
 pub struct CaptureWatch {
     shared: Arc<Shared>,
-    thread: Option<JoinHandle<Result<(), String>>>,
+    thread: Option<JoinHandle<()>>,
+    /// What the thread ended with, sent as it ends.
+    ended: mpsc::Receiver<Result<(), String>>,
+}
+
+/// The watched key: `CAPTURE_KEY` under `HKLM`, a scratch key in tests.
+struct Place {
+    hive: Hive,
+    path: String,
 }
 
 impl CaptureWatch {
-    /// Registers the client and watches `FxProperties`; `on_change` runs on
-    /// the watching thread once the endpoints have been quiet for `quiet`
-    /// after a change. Fails when the client cannot be registered.
+    /// Starts the watch on a thread of its own and returns at once: the
+    /// client registers there, so an audio service that does not answer
+    /// never holds the caller. `on_change` runs on that thread once the
+    /// endpoints have been quiet for `quiet` after a change; `on_failure`
+    /// runs there, once, when the client cannot be registered or the watch
+    /// fails on its way. Fails only when the thread cannot be made.
     pub fn start(
         quiet: Duration,
         on_change: impl FnMut() + Send + 'static,
+        on_failure: impl FnOnce(String) + Send + 'static,
     ) -> Result<CaptureWatch, String> {
-        CaptureWatch::start_at(Hive::LocalMachine, CAPTURE_KEY.to_owned(), quiet, on_change)
+        let place = Place {
+            hive: Hive::LocalMachine,
+            path: CAPTURE_KEY.to_owned(),
+        };
+        CaptureWatch::start_at(
+            place,
+            quiet,
+            on_change,
+            on_failure,
+            Registration::new,
+            || {},
+        )
     }
 
+    /// `start` on `place`, registering the client with `register`;
+    /// `on_ready` runs once the client is registered and the key watched
+    /// (tests stand in for the audio service, and wait for the watch).
     fn start_at(
-        hive: Hive,
-        path: String,
+        place: Place,
         quiet: Duration,
         on_change: impl FnMut() + Send + 'static,
+        on_failure: impl FnOnce(String) + Send + 'static,
+        register: impl FnOnce(IMMNotificationClient) -> Result<Registration, String> + Send + 'static,
+        on_ready: impl FnOnce() + Send + 'static,
     ) -> Result<CaptureWatch, String> {
         let shared = Arc::new(Shared::new()?);
-        let (ready, started) = mpsc::sync_channel(1);
+        let (done, ended) = mpsc::sync_channel(1);
         let thread = std::thread::Builder::new()
             .name("capture-watch".into())
             .spawn({
                 let shared = Arc::clone(&shared);
-                move || watch(&shared, hive, &path, quiet, on_change, &ready)
+                move || {
+                    let hooks = Hooks {
+                        on_change,
+                        on_failure,
+                        register,
+                        on_ready,
+                    };
+                    let _told = done.send(watch(&shared, &place, quiet, hooks));
+                }
             })
             .map_err(|error| error.to_string())?;
-        match started.recv() {
-            Ok(Ok(())) => Ok(CaptureWatch {
-                shared,
-                thread: Some(thread),
-            }),
-            Ok(Err(error)) => {
-                let _ended = thread.join();
-                Err(error)
-            }
-            Err(_) => {
-                let _ended = thread.join();
-                Err("the capture watch ended before it started".into())
-            }
-        }
+        Ok(CaptureWatch {
+            shared,
+            thread: Some(thread),
+            ended,
+        })
     }
 
-    /// Unregisters the client and ends the thread; says whether the client
-    /// was still registered. Done once: later calls are `Ok`.
+    /// Unregisters the client and ends the thread, waiting `STOP_WAIT` at
+    /// most; says whether the client was unregistered (a watch whose client
+    /// could not register told `on_failure`, and stops with `Ok`). Done
+    /// once: later calls are `Ok`.
     pub fn stop(&mut self) -> Result<(), String> {
         let Some(thread) = self.thread.take() else {
             return Ok(());
         };
         self.shared.stop.store(true, Ordering::Release);
         self.shared.wake.set();
-        thread
-            .join()
-            .map_err(|_| "the capture watch panicked".to_owned())?
+        match self.ended.recv_timeout(STOP_WAIT) {
+            Ok(ended) => {
+                let _joined = thread.join();
+                ended
+            }
+            // Left behind: it ends once the audio service answers.
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(format!(
+                "the capture watch did not end within {STOP_WAIT:?}"
+            )),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let _joined = thread.join();
+                Err("the capture watch panicked".to_owned())
+            }
+        }
     }
 }
 
@@ -535,29 +582,49 @@ impl FxWatch {
     }
 }
 
-/// The watching thread: registers, waits, tells, then unregisters.
-fn watch(
+/// What the watching thread calls (see `CaptureWatch::start_at`).
+struct Hooks<C, F, R, D> {
+    on_change: C,
+    on_failure: F,
+    register: R,
+    on_ready: D,
+}
+
+/// The watching thread: registers, waits, tells, then unregisters; says
+/// whether the client was unregistered.
+fn watch<C, F, R, D>(
     shared: &Arc<Shared>,
-    hive: Hive,
-    path: &str,
+    place: &Place,
     quiet: Duration,
-    mut on_change: impl FnMut(),
-    ready: &mpsc::SyncSender<Result<(), String>>,
-) -> Result<(), String> {
+    hooks: Hooks<C, F, R, D>,
+) -> Result<(), String>
+where
+    C: FnMut(),
+    F: FnOnce(String),
+    R: FnOnce(IMMNotificationClient) -> Result<Registration, String>,
+    D: FnOnce(),
+{
+    let Hooks {
+        mut on_change,
+        on_failure,
+        register,
+        on_ready,
+    } = hooks;
     let _com = ComScope::new(COINIT_MULTITHREADED);
     let client = Client {
         shared: Arc::clone(shared),
     };
-    let registration = match Registration::new(client.into()) {
+    let registration = match register(client.into()) {
         Ok(registration) => registration,
         Err(error) => {
-            let _told = ready.send(Err(error.clone()));
-            return Err(error);
+            on_failure(error);
+            return Ok(());
         }
     };
-    let _told = ready.send(Ok(()));
+    let (hive, path) = (place.hive, place.path.as_str());
     // `None` while the capture key cannot be read.
     let mut fx = FxWatch::open(hive, path).ok();
+    on_ready();
     let mut debounce = Debounce::new(quiet);
     let mut failed = None;
     loop {
@@ -602,8 +669,10 @@ fn watch(
             on_change();
         }
     }
-    let unregistered = registration.end();
-    failed.map_or(unregistered, Err)
+    if let Some(error) = failed {
+        on_failure(error);
+    }
+    registration.end()
 }
 
 #[cfg(test)]
@@ -612,15 +681,16 @@ mod tests {
     use std::sync::atomic::AtomicU32;
 
     use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+    use windows::Win32::Foundation::{
+        CompareObjectHandles, DuplicateHandle, DUPLICATE_SAME_ACCESS, ERROR_NOT_FOUND,
+    };
     use windows::Win32::Media::Audio::{eCapture, eConsole, DEVICE_STATE_ACTIVE};
     use windows::Win32::System::Registry::{
         RegCreateKeyExW, RegDeleteKeyW, RegDeleteTreeW, RegSetValueExW, KEY_ALL_ACCESS, REG_DWORD,
         REG_EXPAND_SZ, REG_OPTION_VOLATILE, REG_SZ, REG_VALUE_TYPE,
     };
-    use windows::Win32::System::Threading::{
-        GetCurrentProcess, GetProcessHandleCount, WaitForSingleObject,
-    };
-    use windows_core::w;
+    use windows::Win32::System::Threading::{GetCurrentProcess, WaitForSingleObject};
+    use windows_core::{w, HRESULT};
 
     use super::*;
 
@@ -883,27 +953,45 @@ mod tests {
         assert_ne!(print(), removed, "the effects moved");
     }
 
-    fn handles() -> u32 {
-        let mut count = 0;
-        // SAFETY: the pseudo handle of this process; `count` lives for the
-        // call.
-        unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut count) }.unwrap();
-        count
+    /// A second handle on the object `handle` names.
+    fn witness(handle: HANDLE) -> HANDLE {
+        let mut copy = HANDLE::default();
+        // SAFETY: `handle` is open; `copy` lives for the call.
+        unsafe {
+            let me = GetCurrentProcess();
+            DuplicateHandle(me, handle, me, &mut copy, 0, false, DUPLICATE_SAME_ACCESS)
+        }
+        .unwrap();
+        copy
+    }
+
+    /// True while `handle` names the object `witness` holds. A closed
+    /// handle names none, or, its value taken again since, another object.
+    fn names(handle: HANDLE, witness: HANDLE) -> bool {
+        // SAFETY: only compares; a closed handle makes it answer false.
+        unsafe { CompareObjectHandles(handle, witness) }.as_bool()
     }
 
     #[test]
     fn events_and_keys_close_their_handles() {
+        // Each handle is checked by its own object: counting the process's
+        // handles would count the ones other tests open meanwhile.
         let scratch = Scratch::new();
-        // Whatever the first calls open once for good.
-        drop(Event::new().unwrap());
-        drop(open(HKEY_CURRENT_USER, &scratch.path).unwrap());
-        let before = handles();
-        for _ in 0..64 {
-            drop(Event::new().unwrap());
-            drop(open(HKEY_CURRENT_USER, &scratch.path).unwrap());
+        let event = Event::new().unwrap();
+        let key = open(HKEY_CURRENT_USER, &scratch.path).unwrap();
+        let handles = [event.0, HANDLE(key.0 .0)];
+        let witnesses = handles.map(witness);
+        for (handle, witness) in handles.iter().zip(&witnesses) {
+            assert!(names(*handle, *witness), "the witness of another object");
         }
-        let after = handles();
-        assert!(after < before + 32, "{before} handles, then {after}");
+        drop(event);
+        drop(key);
+        for (what, (handle, witness)) in ["event", "key"].iter().zip(handles.iter().zip(witnesses))
+        {
+            assert!(!names(*handle, witness), "the {what}'s handle stays open");
+            // SAFETY: the witness is open, and closed once.
+            unsafe { CloseHandle(witness) }.unwrap();
+        }
     }
 
     #[test]
@@ -932,13 +1020,7 @@ mod tests {
         let scratch = Scratch::new();
         scratch.set(&format!(r"{ENDPOINT}\FxProperties"), COMPOSITE, "{ours}");
         let (told, heard) = mpsc::channel();
-        let mut watch = CaptureWatch::start_at(
-            Hive::CurrentUser,
-            scratch.path.clone(),
-            Duration::from_millis(50),
-            move || told.send(()).unwrap(),
-        )
-        .unwrap();
+        let mut watch = watching(scratch.path.clone(), move || told.send(()).unwrap());
         scratch.set(&format!(r"{ENDPOINT}\Properties"), "name", "Micro");
         scratch.set_dword(ENDPOINT, "DeviceState", 1);
         assert!(
@@ -959,11 +1041,21 @@ mod tests {
         assert_eq!(watch.stop(), Ok(()));
     }
 
+    /// What `UnregisterEndpointNotificationCallback` answers for a client
+    /// the enumerator does not know: `E_NOTFOUND`, documented since Windows
+    /// Vista and Windows Server 2008.
+    const NOT_REGISTERED: HRESULT = HRESULT::from_win32(ERROR_NOT_FOUND.0);
+
     /// True while `client` is registered with the device enumerator: only a
-    /// registered client can be unregistered (the call fails otherwise).
+    /// registered client can be unregistered. Any answer but the documented
+    /// one fails the test rather than pass for "not registered".
     fn still_registered(enumerator: &IMMDeviceEnumerator, client: &IMMNotificationClient) -> bool {
         // SAFETY: COM is initialised on the calling thread.
-        unsafe { enumerator.UnregisterEndpointNotificationCallback(client) }.is_ok()
+        match unsafe { enumerator.UnregisterEndpointNotificationCallback(client) } {
+            Ok(()) => true,
+            Err(error) if error.code() == NOT_REGISTERED => false,
+            Err(error) => panic!("unregistering answered {error}"),
+        }
     }
 
     #[test]
@@ -1005,15 +1097,200 @@ mod tests {
             client,
             registered: true,
         };
-        assert!(registration.end().is_err(), "the refusal is not told");
+        assert_eq!(
+            registration.end(),
+            Err(windows_core::Error::from(NOT_REGISTERED).message()),
+            "the refusal is not told"
+        );
     }
 
     #[test]
     fn the_watch_registers_its_client_and_stops_cleanly() {
-        let mut watch = CaptureWatch::start(Duration::from_millis(50), || {}).unwrap();
+        let (failed, failure) = mpsc::channel();
+        let mut watch = CaptureWatch::start(
+            Duration::from_millis(50),
+            || {},
+            move |error| failed.send(error).unwrap(),
+        )
+        .unwrap();
         // Unregistering fails for a client that was not registered.
         assert_eq!(watch.stop(), Ok(()));
         assert_eq!(watch.stop(), Ok(()), "stopped twice");
+        assert_eq!(
+            failure.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected),
+            "a failure told"
+        );
+    }
+
+    /// A watch of `path` under `HKCU`, once its client is registered and
+    /// the key watched.
+    fn watching(path: String, on_change: impl FnMut() + Send + 'static) -> CaptureWatch {
+        let (ready, started) = mpsc::channel();
+        let failed = ready.clone();
+        let place = Place {
+            hive: Hive::CurrentUser,
+            path,
+        };
+        let watch = CaptureWatch::start_at(
+            place,
+            Duration::from_millis(50),
+            on_change,
+            move |error| {
+                let _told = failed.send(Err(error));
+            },
+            Registration::new,
+            move || ready.send(Ok(())).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            started.recv_timeout(Duration::from_secs(5)),
+            Ok(Ok(())),
+            "the watch never started"
+        );
+        watch
+    }
+
+    /// The audio service answering a registration once `released` says so
+    /// (or after `longest`).
+    fn late_service(
+        released: mpsc::Receiver<()>,
+        longest: Duration,
+    ) -> impl FnOnce(IMMNotificationClient) -> Result<Registration, String> + Send {
+        move |client| {
+            let _answered = released.recv_timeout(longest);
+            Registration::new(client)
+        }
+    }
+
+    fn scratch_place(scratch: &Scratch) -> Place {
+        Place {
+            hive: Hive::CurrentUser,
+            path: scratch.path.clone(),
+        }
+    }
+
+    #[test]
+    fn a_watch_starts_without_waiting_for_the_audio_service() {
+        let scratch = Scratch::new();
+        let (release, released) = mpsc::channel();
+        let began = Instant::now();
+        let mut watch = CaptureWatch::start_at(
+            scratch_place(&scratch),
+            Duration::from_millis(50),
+            || {},
+            |_| {},
+            late_service(released, Duration::from_secs(5)),
+            || {},
+        )
+        .unwrap();
+        let waited = began.elapsed();
+        assert!(
+            waited < Duration::from_secs(1),
+            "the start waited {waited:?} for the audio service"
+        );
+        release.send(()).unwrap();
+        assert_eq!(watch.stop(), Ok(()));
+    }
+
+    #[test]
+    fn a_client_the_audio_service_refuses_is_told_once_started() {
+        let scratch = Scratch::new();
+        let (failed, failure) = mpsc::channel();
+        let (ready, started) = mpsc::channel::<()>();
+        let mut watch = CaptureWatch::start_at(
+            scratch_place(&scratch),
+            Duration::from_millis(50),
+            || {},
+            move |error| failed.send(error).unwrap(),
+            |_client| Err("refused".to_owned()),
+            move || ready.send(()).unwrap(),
+        )
+        .expect("the start waited for the refusal");
+        assert_eq!(
+            failure.recv_timeout(Duration::from_secs(5)),
+            Ok("refused".to_owned()),
+            "the refusal is not told"
+        );
+        // Told once, and to `on_failure` only.
+        assert_eq!(watch.stop(), Ok(()));
+        assert_eq!(
+            failure.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected),
+            "told twice"
+        );
+        assert_eq!(
+            started.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected),
+            "ready without a client"
+        );
+    }
+
+    #[test]
+    fn a_stop_tells_an_end_the_audio_service_refuses() {
+        let scratch = Scratch::new();
+        let mut watch = CaptureWatch::start_at(
+            scratch_place(&scratch),
+            Duration::from_millis(50),
+            || {},
+            |_| {},
+            |client| {
+                // SAFETY: COM is initialised on the watching thread.
+                let enumerator = unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
+                    .map_err(|error| error.message())?;
+                // Never registered: the end is refused.
+                Ok(Registration {
+                    enumerator,
+                    client,
+                    registered: true,
+                })
+            },
+            || {},
+        )
+        .unwrap();
+        assert_eq!(
+            watch.stop(),
+            Err(windows_core::Error::from(NOT_REGISTERED).message())
+        );
+    }
+
+    #[test]
+    fn a_stop_tells_a_watch_that_panicked() {
+        let scratch = Scratch::new();
+        let mut watch = CaptureWatch::start_at(
+            scratch_place(&scratch),
+            Duration::from_millis(50),
+            || {},
+            |_| {},
+            |_client| panic!("the audio service panics (on purpose)"),
+            || {},
+        )
+        .unwrap();
+        assert_eq!(watch.stop(), Err("the capture watch panicked".to_owned()));
+    }
+
+    #[test]
+    fn a_stop_never_waits_long_for_the_audio_service() {
+        let scratch = Scratch::new();
+        let (release, released) = mpsc::channel();
+        let mut watch = CaptureWatch::start_at(
+            scratch_place(&scratch),
+            Duration::from_millis(50),
+            || {},
+            |_| {},
+            late_service(released, Duration::from_secs(10)),
+            || {},
+        )
+        .unwrap();
+        let began = Instant::now();
+        assert!(watch.stop().is_err(), "a stop that gave up is not told");
+        let waited = began.elapsed();
+        assert!(
+            waited < STOP_WAIT + Duration::from_secs(1),
+            "the stop waited {waited:?}"
+        );
+        // The thread left behind ends once the service answers.
+        release.send(()).unwrap();
     }
 
     /// The capture key of a scratch tree, not made yet.
@@ -1033,13 +1310,7 @@ mod tests {
     fn a_watch_without_its_key_listens_then_watches_the_key_once_made() {
         let scratch = Scratch::new();
         let (tell, heard) = mpsc::channel();
-        let mut watch = CaptureWatch::start_at(
-            Hive::CurrentUser,
-            capture_key(&scratch),
-            Duration::from_millis(50),
-            move || tell.send(()).unwrap(),
-        )
-        .unwrap();
+        let mut watch = watching(capture_key(&scratch), move || tell.send(()).unwrap());
         let fx = format!(r"Capture\{ENDPOINT}\FxProperties");
         scratch.set(&fx, COMPOSITE, "{ours}");
         assert!(quiet(&heard), "told about a key not watched yet");
@@ -1056,13 +1327,7 @@ mod tests {
         let fx = format!(r"Capture\{ENDPOINT}\FxProperties");
         scratch.set(&fx, COMPOSITE, "{ours}");
         let (tell, heard) = mpsc::channel();
-        let watch = CaptureWatch::start_at(
-            Hive::CurrentUser,
-            capture_key(&scratch),
-            Duration::from_millis(50),
-            move || tell.send(()).unwrap(),
-        )
-        .unwrap();
+        let watch = watching(capture_key(&scratch), move || tell.send(()).unwrap());
         // Deleted under the watch's open handle.
         scratch.delete("Capture");
         told(&heard, "the key gone is not told");
@@ -1087,9 +1352,13 @@ mod tests {
     #[test]
     fn a_dropped_watch_ends_its_thread() {
         let (tell, heard) = mpsc::channel::<()>();
-        let watch = CaptureWatch::start(Duration::from_millis(50), move || {
-            let _ = &tell;
-        })
+        let watch = CaptureWatch::start(
+            Duration::from_millis(50),
+            move || {
+                let _ = &tell;
+            },
+            |_| {},
+        )
         .unwrap();
         drop(watch);
         // `on_change` and its sender go with the thread.
@@ -1105,13 +1374,7 @@ mod tests {
         let scratch = Scratch::new();
         drop(create(scratch.root.0, "Capture"));
         let (tell, heard) = mpsc::channel();
-        let mut watch = CaptureWatch::start_at(
-            Hive::CurrentUser,
-            capture_key(&scratch),
-            Duration::from_millis(50),
-            move || tell.send(()).unwrap(),
-        )
-        .unwrap();
+        let mut watch = watching(capture_key(&scratch), move || tell.send(()).unwrap());
         // Empty: its deletion is the only write a signal can show.
         scratch.delete("Capture");
         told(&heard, "the key gone is not told");

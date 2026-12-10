@@ -7,7 +7,8 @@ name: media-ffmpeg
 # PR, so this path-filtered workflow gates the merge on its own.
 # The overlay's MP4 readers are here too: the job plays the server's windows
 # through them (crates/lc-media/tests/window_form_ffmpeg.rs, then
-# apps/lc-overlay/dev/check-server-windows.mjs).
+# apps/lc-overlay/dev/check-server-windows.mjs), in the order the player calls
+# them (progressive-player.js).
 on:
   push:
     branches: [main]
@@ -18,6 +19,7 @@ on:
       - "apps/lc-server/src/http/overlay/ingestion*.rs"
       - "apps/lc-overlay/web/app/core/mp4-init.js"
       - "apps/lc-overlay/web/app/core/mp4-timeline.js"
+      - "apps/lc-overlay/web/app/core/progressive-player.js"
       - "apps/lc-overlay/dev/check-server-windows.mjs"
       - "Cargo.lock"
       - "deploy/server.Dockerfile"
@@ -31,6 +33,7 @@ on:
       - "apps/lc-server/src/http/overlay/ingestion*.rs"
       - "apps/lc-overlay/web/app/core/mp4-init.js"
       - "apps/lc-overlay/web/app/core/mp4-timeline.js"
+      - "apps/lc-overlay/web/app/core/progressive-player.js"
       - "apps/lc-overlay/dev/check-server-windows.mjs"
       - "Cargo.lock"
       - "deploy/server.Dockerfile"

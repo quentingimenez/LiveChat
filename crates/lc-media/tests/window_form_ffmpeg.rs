@@ -26,9 +26,13 @@
 //! The windows come from every input the server reads: a whole file, a pipe
 //! decoded from its start or with its index, a fragmented source entered at a
 //! keyframe, the sound apart, a normalized output, a card laid over the video.
-//! Each has a picture and a sound, as its source, and each track starts and
-//! ends where the source has it (as ffprobe reads it, within a picture and an
-//! AAC frame), except with the sound apart (see [`dates_are_checked`]).
+//! Each has a picture and a sound, as its source. Each track starts and ends
+//! where the source has it, as ffprobe reads it, give or take a picture, the
+//! priming of the sound and one AAC frame for production's ffmpeg; its sound
+//! starts after its picture as in the source, within milliseconds from the
+//! start of an output and half a picture from a window between two (see
+//! [`expected`]). Not with the sound apart in a file that starts elsewhere than
+//! the picture's (see [`dates_are_checked`]).
 //! A sound alone is streamed as an MP3, outside this contract: the test only
 //! checks that it is one, which `alignLateTracks` leaves as it is (`null`, see
 //! `mp4-timeline.test.mjs`).
@@ -38,8 +42,9 @@
 //! `media-ffmpeg` workflow runs the windows with production's ffmpeg (5.1,
 //! Debian bookworm), then plays them through the overlay's own readers
 //! (`apps/lc-overlay/dev/check-server-windows.mjs`, on the folder that
-//! `LC_WINDOW_FORMS_DIR` names); the nightly `ignored` job runs them with
-//! Ubuntu's.
+//! `LC_WINDOW_FORMS_DIR` names): each track where the edit lists of the window
+//! place it, and within the same bounds. The nightly `ignored` job runs them
+//! with Ubuntu's.
 //!
 //! The other tests check the reading of the forms without ffmpeg. The windows
 //! need `ffmpeg` on the PATH:
@@ -672,9 +677,9 @@ fn a_window_the_overlay_cannot_place_is_refused_with_what_is_wrong() {
 const SOURCE_SEC: f64 = 6.0;
 /// Where the windows start: between two pictures.
 const WINDOW_CS: u64 = 234;
-/// Folder where the real test writes its windows and what ffprobe reads in
-/// them (`windows.json`), when set: the `media-ffmpeg` workflow plays them
-/// through the overlay's readers.
+/// Folder where the real test writes its windows and where each may place its
+/// tracks (`windows.json`, see [`expected_json`]), when set: the `media-ffmpeg`
+/// workflow plays them through the overlay's readers.
 const FORMS_DIR_VAR: &str = "LC_WINDOW_FORMS_DIR";
 
 /// A window the pipeline wrote.
@@ -685,6 +690,8 @@ struct Window {
     start_cs: u64,
     /// Whether its picture is encoded.
     encoded: bool,
+    /// Whether its sound is copied from an output.
+    sound_copied: bool,
     /// Whether its dates are checked against the source.
     dated: bool,
 }
@@ -829,19 +836,24 @@ async fn copy(config: &MediaConfig, from: &Path, streams: &str, movflags: &str, 
 /// The fragmented source at `path`, downloaded into `spool` and entered where a
 /// window at [`WINDOW_CS`] starts, as the server enters it.
 async fn entered_source(config: &MediaConfig, path: &Path, spool: PathBuf) -> InputFeed {
-    let limit = Duration::from_secs(30);
-    let probed = lc_media::probe::probe(&config.tools.ffprobe, path, limit)
-        .await
-        .expect("probe source");
     // As the server, the position counts from the start of the file.
-    let start = probed.start_sec.expect("start of the file");
-    let start_us = (start * 1_000_000.0).round() as i64;
+    let start_us = (start_of(config, path).await * 1_000_000.0).round() as i64;
     let file = spooled(path, spool).await;
     let mut reader = std::fs::File::open(file.path()).expect("spool");
     match CutSearch::new(WINDOW_CS, start_us).advance(&mut reader, file.received(), true) {
         CutState::Found(cut) => InputFeed::Cut { file, cut },
         other => panic!("{} cannot be entered: {other:?}", path.display()),
     }
+}
+
+/// Where the file at `path` starts, as ffprobe reads it, seconds.
+async fn start_of(config: &MediaConfig, path: &Path) -> f64 {
+    let limit = Duration::from_secs(30);
+    lc_media::probe::probe(&config.tools.ffprobe, path, limit)
+        .await
+        .expect("probe the file")
+        .start_sec
+        .expect("start of the file")
 }
 
 /// A tweet card laid over the video, as for a tweet that is streamed.
@@ -918,158 +930,315 @@ async fn spans(config: &MediaConfig, path: &Path) -> Vec<(String, Span)> {
 
 /// One picture of the sources, seconds.
 const PICTURE_SEC: f64 = 1.0 / 25.0;
-/// One AAC frame of the sources, seconds.
+/// One AAC frame of the sources and of the windows, seconds.
 const AAC_FRAME_SEC: f64 = 1024.0 / 48_000.0;
-/// How far a track of a window may start or end from where its source has it,
-/// seconds: one picture and one AAC frame, and the rounding of the dates.
+/// Rounding of the dates, seconds: ffprobe prints microseconds, and the muxer
+/// writes the empty edit before a late track in milliseconds, rounded down,
+/// once in the source and once in the window.
+const ROUNDING_SEC: f64 = 0.002;
+/// How far production's ffmpeg (5.1) may date a whole window from where 6.1,
+/// which measured [`expected`], dates it: one AAC frame, either way. The
+/// repository records that 5.1 reads a fragmented file from the priming of its
+/// sound, one frame before zero (`finalize.rs`), and starts an output there,
+/// its picture one frame after zero (design spec, §4.1 step 7). Neither was
+/// measured here; both move every track of a window together, which leaves
+/// the start of its sound after the start of its picture as it is.
 ///
-/// - A window between two pictures has its pictures at a constant frame rate
-///   counted from its start: they may come up to one picture away.
-/// - The first packet of a sound comes before it by the priming of the encoder,
-///   and, in an output from the start, by the priming of the source decoded with
-///   it: two AAC frames. The last packet ends after it by what fills its frame,
-///   and ffprobe counts it whole: two frames too.
-/// - ffmpeg 5.1 (production) starts an output at the priming of its sound where
-///   6.1 starts it at zero: the tracks may come one AAC frame later there.
-/// - The muxer writes the empty edit before a late track in milliseconds,
-///   rounded down, once in the source and once in the window.
-///
-/// The late tracks of the sources start one second late: a track placed at
-/// the start of its file, or a window placed from the wrong start, is far off.
-const TOLERANCE_SEC: f64 = PICTURE_SEC + AAC_FRAME_SEC + 0.002;
+/// The widest edge is the first packet of a sound that starts after the
+/// window: two frames and the rounding early on 6.1, 42.7 + 1.3 = 44.0 ms
+/// measured; one frame more on 5.1, 65.3 ms. Its bound is two frames, the
+/// rounding and one frame: 42.7 + 2 + 21.3 = 66.0 ms.
+const FFMPEG_5_1_SEC: f64 = AAC_FRAME_SEC;
+/// Two files start together when their starts are this close, seconds.
+const SAME_START_SEC: f64 = 0.001;
 
-/// Where the tracks of a window from `start_cs` start and end, from a source
-/// whose picture starts `picture_late` seconds after its start and its sound
-/// `sound_late` seconds after it: each where the source has it (the picture at
-/// its first picture from there), both up to the end of the source. An
-/// `encoded` picture that starts after the window starts with it: ffmpeg
-/// encodes an MP4 at a constant frame rate, and repeats its first picture
-/// until then.
-fn expected_spans(
+/// Where an edge of a track may be, or how long after its picture a sound may
+/// start, seconds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Bounds {
+    low: f64,
+    high: f64,
+}
+
+impl Bounds {
+    /// From `early` before `at` to `late` after it.
+    fn around(at: f64, early: f64, late: f64) -> Self {
+        Self {
+            low: at - early,
+            high: at + late,
+        }
+    }
+
+    /// The same, `margin` wider on each side.
+    fn widened(self, margin: f64) -> Self {
+        Self {
+            low: self.low - margin,
+            high: self.high + margin,
+        }
+    }
+
+    fn holds(self, value: f64) -> bool {
+        (self.low..=self.high).contains(&value)
+    }
+}
+
+/// Where the tracks of a window may start and end (`[start, end]`, seconds
+/// from the start of the window), and how long after its picture its sound may
+/// start.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Expected {
+    picture: [Bounds; 2],
+    sound: [Bounds; 2],
+    gap: Bounds,
+}
+
+/// What a window from `start_cs` may be, from a source whose picture starts
+/// `picture_late` seconds after its start and its sound `sound_late` seconds
+/// after it: each track where the source has it, both up to the end of the
+/// source, give or take what ffmpeg 6.1 was measured to do, and the rounding
+/// ([`ROUNDING_SEC`]); then [`FFMPEG_5_1_SEC`] wider on each edge.
+///
+/// - The picture starts at its first picture from there. An `encoded` picture
+///   comes at a constant frame rate counted from the start of the window: a
+///   picture that falls between two of its places comes at either, and so
+///   does the last one. An encoded picture that starts after the window starts
+///   with it: ffmpeg repeats its first picture until then.
+/// - The first packet of an encoded sound comes before the sound by the
+///   priming of the encoder, one AAC frame. 6.1 also keeps the priming of a
+///   sound that starts after the window, one frame more; whether 5.1 does is
+///   not measured: one frame or two. A sound copied from an output
+///   (`sound_copied`) starts at its first whole frame from the start of the
+///   window: up to one frame after it.
+/// - The last packet of a sound ends after it by what fills its frame, and
+///   ffprobe counts it whole, as the frame after: up to two frames.
+///
+/// How long after its picture the sound starts follows from those, without
+/// the margin of 5.1: a sound moved from its picture by 30 ms is out of it, or
+/// starts out of its own bounds (see the test below), and one moved by 58.6 ms,
+/// as before PR 317, by far.
+fn expected(
     picture_late: f64,
     sound_late: f64,
     start_cs: u64,
     encoded: bool,
-) -> [(&'static str, Span); 2] {
+    sound_copied: bool,
+) -> Expected {
     let at = start_cs as f64 / 100.0;
-    let skipped = ((at - picture_late) / PICTURE_SEC - 1e-6).ceil().max(0.0);
-    let picture = picture_late + skipped * PICTURE_SEC - at;
     let end = SOURCE_SEC - at;
-    [
-        (
-            "vide",
-            Span {
-                start: if encoded && picture_late > at {
-                    0.0
-                } else {
-                    picture
-                },
-                end,
-            },
-        ),
-        (
-            "soun",
-            Span {
-                start: (sound_late - at).max(0.0),
-                end,
-            },
-        ),
-    ]
+    // The first picture from the start of the window, and how much earlier or
+    // later the window may show it.
+    let (picture, early, late) = if picture_late >= at {
+        let start = if encoded { 0.0 } else { picture_late - at };
+        (start, 0.0, 0.0)
+    } else {
+        let skipped = ((at - picture_late) / PICTURE_SEC - 1e-6).ceil();
+        let next = picture_late + skipped * PICTURE_SEC - at;
+        if encoded && next > 1e-6 {
+            (next, next, PICTURE_SEC - next)
+        } else {
+            (next, 0.0, 0.0)
+        }
+    };
+    let picture = [
+        Bounds::around(picture, early, late),
+        Bounds::around(end, early, late),
+    ];
+    let sound_at = (sound_late - at).max(0.0);
+    let sound_start = if sound_copied {
+        Bounds::around(sound_at, 0.0, AAC_FRAME_SEC)
+    } else if sound_late > at {
+        Bounds::around(sound_at - AAC_FRAME_SEC, AAC_FRAME_SEC, 0.0)
+    } else {
+        Bounds::around(sound_at - AAC_FRAME_SEC, 0.0, 0.0)
+    };
+    let sound = [sound_start, Bounds::around(end, 0.0, 2.0 * AAC_FRAME_SEC)];
+    let [picture, sound] =
+        [picture, sound].map(|edges| edges.map(|edge| edge.widened(ROUNDING_SEC)));
+    let gap = Bounds {
+        low: sound[0].low - picture[0].high,
+        high: sound[0].high - picture[0].low,
+    };
+    Expected {
+        picture: picture.map(|edge| edge.widened(FFMPEG_5_1_SEC)),
+        sound: sound.map(|edge| edge.widened(FFMPEG_5_1_SEC)),
+        gap,
+    }
 }
 
-/// What is wrong with the tracks of a window placed at `measured`, when they
-/// should be at `expected`, within [`TOLERANCE_SEC`].
-fn misplaced(measured: &[(String, Span)], expected: &[(&str, Span)]) -> Vec<String> {
+/// What is wrong with the tracks of a window placed at `measured`, when it
+/// should be as `expected` says.
+fn misplaced(measured: &[(String, Span)], expected: &Expected) -> Vec<String> {
     let mut wrong = Vec::new();
-    for (handler, want) in expected {
+    let mut starts = [None, None];
+    let tracks = [("vide", expected.picture), ("soun", expected.sound)];
+    for ((handler, [start, end]), first) in tracks.into_iter().zip(&mut starts) {
         let Some((_, got)) = measured.iter().find(|(known, _)| known == handler) else {
             wrong.push(format!("no `{handler}` packet"));
             continue;
         };
-        for (edge, got, want) in [
-            ("starts", got.start, want.start),
-            ("ends", got.end, want.end),
-        ] {
-            if (got - want).abs() > TOLERANCE_SEC {
+        *first = Some(got.start);
+        for (edge, got, bounds) in [("starts", got.start, start), ("ends", got.end, end)] {
+            if !bounds.holds(got) {
                 wrong.push(format!(
-                    "`{handler}` {edge} at {got:.4} s instead of {want:.4} s"
+                    "`{handler}` {edge} at {got:.4} s, not within {:.4}..{:.4} s",
+                    bounds.low, bounds.high
                 ));
             }
+        }
+    }
+    if let [Some(picture), Some(sound)] = starts {
+        let gap = sound - picture;
+        if !expected.gap.holds(gap) {
+            wrong.push(format!(
+                "the sound starts {gap:.4} s after the picture, not within {:.4}..{:.4} s",
+                expected.gap.low, expected.gap.high
+            ));
         }
     }
     wrong
 }
 
+/// The tracks of `measured`, the picture moved by `picture` seconds and the
+/// sound by `sound`.
+fn shifted(measured: &[(String, Span)], picture: f64, sound: f64) -> Vec<(String, Span)> {
+    measured
+        .iter()
+        .map(|(handler, span)| {
+            let by = if handler == "vide" { picture } else { sound };
+            let span = Span {
+                start: span.start + by,
+                end: span.end + by,
+            };
+            (handler.clone(), span)
+        })
+        .collect()
+}
+
+/// Windows as ffmpeg 6.1 wrote them hold, and would as 5.1 may date them; a
+/// sound moved from its picture does not, nor a window moved whole.
 #[test]
 fn a_window_is_expected_where_its_source_has_its_tracks() {
-    let at_start = expected_spans(1.0, 0.0, 0, false);
-    assert_eq!(
-        at_start[0].1,
-        Span {
-            start: 1.0,
-            end: 6.0
+    let placed = |picture: [f64; 2], sound: [f64; 2]| {
+        let span = |[start, end]: [f64; 2]| Span { start, end };
+        vec![
+            ("vide".to_string(), span(picture)),
+            ("soun".to_string(), span(sound)),
+        ]
+    };
+    // Measured on the real windows (ffmpeg 6.1.1): a picture between two
+    // places at 0 or 0.04 s, the sound one or two frames early, or copied.
+    let measured = [
+        (
+            "first output of a late sound",
+            expected(0.0, 1.0, 0, false, false),
+            placed([0.0, 6.0], [0.956, 6.012]),
+        ),
+        (
+            "first output, on time",
+            expected(0.0, 0.0, 0, true, false),
+            placed([0.0, 6.0], [-0.021_333, 6.016]),
+        ),
+        (
+            "first output of a late picture, copied",
+            expected(1.0, 0.0, 0, false, false),
+            placed([1.0, 6.0], [-0.021_333, 6.016]),
+        ),
+        (
+            "first output of a late picture, encoded",
+            expected(1.0, 0.0, 0, true, false),
+            placed([0.0, 6.0], [-0.021_333, 6.016]),
+        ),
+        (
+            "window, picture at the start",
+            expected(0.0, 1.0, 234, true, false),
+            placed([0.0, 3.68], [-0.021_333, 3.690_7]),
+        ),
+        (
+            "window, picture one place later",
+            expected(0.0, 0.0, 234, true, false),
+            placed([0.04, 3.68], [-0.021_333, 3.690_7]),
+        ),
+        (
+            "window in an output",
+            expected(0.0, 1.0, 234, true, true),
+            placed([0.04, 3.68], [0.002, 3.671_3]),
+        ),
+    ];
+    for (name, expected, window) in &measured {
+        assert_eq!(misplaced(window, expected), Vec::<String>::new(), "{name}");
+        for shift in [-FFMPEG_5_1_SEC, FFMPEG_5_1_SEC] {
+            let moved = shifted(window, shift, shift);
+            assert_eq!(
+                misplaced(&moved, expected),
+                Vec::<String>::new(),
+                "{name}, 5.1"
+            );
         }
-    );
-    assert_eq!(
-        at_start[1].1,
-        Span {
-            start: 0.0,
-            end: 6.0
+        // A sound copied from an output may start up to a frame late, after
+        // a picture between two places: one 30 ms later is not seen there.
+        let copied = *name == "window in an output";
+        for desync in [-0.0586, 0.0586, -0.03, 0.03] {
+            if copied && desync > 0.0 && desync < 0.05 {
+                continue;
+            }
+            let moved = shifted(window, 0.0, desync);
+            assert!(
+                !misplaced(&moved, expected).is_empty(),
+                "{name}, sound moved by {desync} s"
+            );
         }
-    );
-    // From 2.34 s: the picture at 2.36 s, the sound at once.
-    let window = expected_spans(0.0, 1.0, 234, true);
-    assert!((window[0].1.start - 0.02).abs() < 1e-9, "{window:?}");
-    assert!((window[0].1.end - 3.66).abs() < 1e-9, "{window:?}");
-    assert_eq!(window[1].1.start, 0.0);
-    // A window on a picture starts with it.
-    assert!(expected_spans(0.0, 0.0, 236, true)[0].1.start.abs() < 1e-9);
-    // An encoded picture that starts late starts with the output.
-    assert_eq!(expected_spans(1.0, 0.0, 0, true)[0].1.start, 0.0);
-    assert_eq!(expected_spans(1.0, 0.0, 50, true)[0].1.start, 0.0);
-    assert!((expected_spans(1.0, 0.0, 50, false)[0].1.start - 0.5).abs() < 1e-9);
-
-    let span = |start, end| Span { start, end };
-    let placed =
-        |video: Span, sound: Span| vec![("vide".to_string(), video), ("soun".to_string(), sound)];
-    let expected = [("vide", span(0.02, 3.66)), ("soun", span(0.0, 3.66))];
-    // A picture and an AAC frame away, either side.
-    let fine = placed(span(0.0813, 3.5987), span(-0.0613, 3.7213));
-    assert_eq!(misplaced(&fine, &expected), Vec::<String>::new());
-    let early = placed(span(-0.045, 3.66), span(0.07, 3.66));
+        for whole in [-0.06, 0.06] {
+            let moved = shifted(window, whole, whole);
+            assert!(
+                !misplaced(&moved, expected).is_empty(),
+                "{name}, moved by {whole} s"
+            );
+        }
+    }
+    let on_time = expected(0.0, 0.0, 234, true, false);
+    let window = placed([0.04, 3.68], [-0.081_333, 3.690_7]);
     assert_eq!(
-        misplaced(&early, &expected),
+        misplaced(&window, &on_time),
         [
-            "`vide` starts at -0.0450 s instead of 0.0200 s",
-            "`soun` starts at 0.0700 s instead of 0.0000 s"
+            "`soun` starts at -0.0813 s, not within -0.0447..0.0020 s",
+            "the sound starts -0.1213 s after the picture, not within -0.0653..-0.0173 s"
         ]
     );
-    let late = placed(span(0.02, 3.66), span(0.978, 3.66));
-    assert_eq!(
-        misplaced(&late, &expected),
-        ["`soun` starts at 0.9780 s instead of 0.0000 s"]
-    );
-    let short = placed(span(0.02, 3.59), span(0.0, 3.73));
-    assert_eq!(
-        misplaced(&short, &expected),
-        [
-            "`vide` ends at 3.5900 s instead of 3.6600 s",
-            "`soun` ends at 3.7300 s instead of 3.6600 s"
-        ]
-    );
-    let silent = vec![("vide".to_string(), span(0.02, 3.66))];
-    assert_eq!(misplaced(&silent, &expected), ["no `soun` packet"]);
+    let silent = vec![(
+        "vide".to_string(),
+        Span {
+            start: 0.04,
+            end: 3.68,
+        },
+    )];
+    assert_eq!(misplaced(&silent, &on_time), ["no `soun` packet"]);
 }
 
 /// Whether the dates of a window are checked against its source. Not with the
-/// sound apart: the server counts each file of `OutputInputs::Split` from its
-/// own start (`build_fragmented_args` in `lc_media::fragmented` gives ffmpeg
-/// two inputs without a common clock), so a sound or a picture that starts late
-/// in its own file comes out on time. A known defect, whose fix checks these
-/// windows too; until then their form and their tracks are checked, and no
-/// date of theirs is taken for right.
-fn dates_are_checked(inputs: &OutputInputs) -> bool {
-    !matches!(inputs, OutputInputs::Split { .. })
+/// sound apart in a file that does not start with the file of the picture: the
+/// server counts each file of `OutputInputs::Split` from its own start, and
+/// seeks the sound of a window entered at a keyframe from its own start too
+/// (`build_fragmented_args` in `lc_media::fragmented` gives ffmpeg two inputs
+/// without a common clock), so a sound or a picture that starts late in its own
+/// file comes out on time. A known defect, whose fix checks these windows too;
+/// until then their form and their tracks are checked, and no date of theirs is
+/// taken for right. Files that start together are read right: their windows
+/// are checked.
+fn dates_are_checked(apart: Option<(f64, f64)>) -> bool {
+    apart.is_none_or(|(picture, sound)| (picture - sound).abs() <= SAME_START_SEC)
+}
+
+/// `expected` as the overlay's check reads it: `[low, high]` for each edge of
+/// each track, and for how long after its picture the sound starts (`gap`).
+fn expected_json(expected: &Expected) -> serde_json::Value {
+    let pair = |bounds: Bounds| serde_json::json!([bounds.low, bounds.high]);
+    let edges =
+        |[start, end]: [Bounds; 2]| serde_json::json!({ "start": pair(start), "end": pair(end) });
+    serde_json::json!({
+        "vide": edges(expected.picture),
+        "soun": edges(expected.sound),
+        "gap": pair(expected.gap),
+    })
 }
 
 /// Whether `bytes` begin as an MP3: an ID3 tag or a frame.
@@ -1157,6 +1326,15 @@ async fn windows_have_the_form_the_overlay_aligns() {
             other => panic!("{source_name}: the first output cannot be entered: {other:?}"),
         };
         let window = |inputs| job(inputs, WINDOW_CS, window_encode(), level.clone());
+        // The sound apart is read right when its file starts with the picture's.
+        let starts = (
+            start_of(&config, &video).await,
+            start_of(&config, &sound).await,
+        );
+        println!(
+            "{source_name}: picture file from {} s, sound file from {} s",
+            starts.0, starts.1
+        );
         let jobs = vec![
             (
                 "first output, encoded",
@@ -1229,13 +1407,16 @@ async fn windows_have_the_form_the_overlay_aligns() {
             bytes: first,
             start_cs: 0,
             encoded: false,
+            sound_copied: false,
             dated: true,
         }];
         for (number, (case, written)) in jobs.into_iter().enumerate() {
             let output = path(&format!("window-{number}.mp4"));
             let start_cs = written.start_cs;
             let encoded = matches!(written.video, VideoTreatment::Encode { .. });
-            let dated = dates_are_checked(&written.inputs);
+            let sound_copied = matches!(written.inputs, OutputInputs::Normalized { .. });
+            let apart = matches!(written.inputs, OutputInputs::Split { .. });
+            let dated = dates_are_checked(apart.then_some(starts));
             let (bytes, output) = write(&config, output, written).await;
             windows.push(Window {
                 case,
@@ -1243,6 +1424,7 @@ async fn windows_have_the_form_the_overlay_aligns() {
                 bytes,
                 start_cs,
                 encoded,
+                sound_copied,
                 dated,
             });
         }
@@ -1289,24 +1471,28 @@ async fn windows_have_the_form_the_overlay_aligns() {
             }
             let measured = spans(&config, &window.path).await;
             println!("{name}: {measured:?}");
-            if window.dated {
-                let expected =
-                    expected_spans(picture_late, sound_late, window.start_cs, window.encoded);
-                for wrong in misplaced(&measured, &expected) {
+            let expected = window.dated.then(|| {
+                let (start_cs, encoded) = (window.start_cs, window.encoded);
+                expected(
+                    picture_late,
+                    sound_late,
+                    start_cs,
+                    encoded,
+                    window.sound_copied,
+                )
+            });
+            if let Some(expected) = &expected {
+                for wrong in misplaced(&measured, expected) {
                     refused.push(format!("{name}: {wrong}"));
                 }
             }
             if let Some(dir) = &forms_dir {
                 let file = format!("{index}-{}.mp4", played.len());
                 std::fs::copy(&window.path, dir.join(&file)).expect("copy the window");
-                let tracks: serde_json::Map<String, serde_json::Value> = measured
-                    .iter()
-                    .map(|(handler, span)| {
-                        let span = serde_json::json!({ "start": span.start, "end": span.end });
-                        (handler.clone(), span)
-                    })
-                    .collect();
-                played.push(serde_json::json!({ "file": file, "window": name, "tracks": tracks }));
+                let expected = expected.as_ref().map(expected_json);
+                played.push(
+                    serde_json::json!({ "file": file, "window": name, "expected": expected }),
+                );
             }
         }
     }

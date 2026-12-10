@@ -12,7 +12,7 @@ dans Paramètres. Rien n'est écrit sur le disque ni envoyé tant qu'il ne sauve
 | Pièce | Rôle |
 |---|---|
 | `crates/lc-recorder` | La partie pure, pour tous les OS : pistes (`LaneAllocator`), timeline circulaire (`TimelineRing`), placement des blocs (`Placer`), horloge, rééchantillonnage, choix des processus à capturer, détection des pistes muettes, encodage FLAC |
-| `crates/lc-win-audio` (`loopback.rs`, `sessions.rs`) | Les appels Windows : capture par processus (`VAD\Process_Loopback`), sessions audio des sorties actives, liste des processus, chemin d'un exécutable |
+| `crates/lc-win-audio` (`loopback.rs`, `sessions.rs`, `devices.rs`, `component.rs`) | Les appels Windows : capture par processus (`VAD\Process_Loopback`) et capture d'un micro, sessions audio des sorties actives, liste des processus, chemin d'un exécutable, micro par défaut, micro du composant de la soundboard |
 | `apps/lc-overlay/src/recorder/` | Les réglages `recorder`, les fils de capture (Windows), le contrôle du quota, les fichiers FLAC, le replay qui attend le board, les commandes `recorder_*` |
 | `web/app/core/recorder.js`, `web/app/views/recorder-settings.js`, `web/app/views/recorder-replay.js` | La section « Enregistreur de replay » de Paramètres, et l'ouverture d'un replay dans l'éditeur |
 
@@ -20,12 +20,32 @@ dans Paramètres. Rien n'est écrit sur le disque ni envoyé tant qu'il ne sauve
 
 | Piste | Source |
 |---|---|
-| A1 | Le micro propre, avant la soundboard : lu dans la copie (« tap ») que l'APO du micro écrit dans la section partagée |
+| A1 | Le micro par défaut de Windows, ouvert tant que l'enregistreur tourne ; quand c'est celui du composant micro de LiveChat, lu dans la copie (« tap ») que son APO écrit dans la section partagée : la voix avant la soundboard |
 | A2 | Le mix de la soundboard |
 | A3 à A8 | Une application par piste : la capture du processus qui a une session audio et de ses enfants |
 
-- Le micro (A1) n'existe que pendant qu'une application l'ouvre, avec le composant micro de
-  LiveChat installé : sans application, l'APO ne tourne pas et ne remplit pas la copie.
+- Le micro (A1) est le micro par défaut de Windows (rôle « console »), ouvert en continu tant
+  que l'enregistreur tourne, qu'une application l'utilise ou non : Windows montre donc LiveChat
+  parmi les applications qui utilisent le micro. Il est revérifié chaque seconde : un autre
+  micro par défaut, ou le composant déplacé, fait repartir A1 seule. Une capture refusée (micro
+  pris en exclusif, accès au micro refusé dans la confidentialité de Windows) ou arrêtée (micro
+  débranché, service audio redémarré par l'installation du composant) est rouverte après 2 s.
+- Quand le micro par défaut est celui du composant, la capture de LiveChat sert d'abord à faire
+  tourner l'APO, et A1 est lu dans sa copie : la voix sans les sons de la soundboard, déjà sur
+  A2. Si la copie reste immobile 2 s (composant désactivé, améliorations audio coupées sur ce
+  micro, section inaccessible), l'APO ne tourne pas et n'ajoute donc rien : A1 prend les paquets
+  de la capture, jusqu'à ce que la copie bouge de nouveau. Les 2 s dépassent le délai
+  (`READER_TIMEOUT_MS`, 1 s) au bout duquel un APO qui tourne reprend la copie d'un flux arrêté ;
+  une assertion à la compilation le garde.
+- Un autre micro est enregistré tel que Windows le donne : un mixeur (Voicemeeter…) qui y mêle
+  la soundboard la met aussi sur A1.
+- Garder le micro ouvert en continu a les effets d'une application qui le garde ouvert : un
+  casque Bluetooth dont le micro est celui par défaut passe en mode « mains libres » (son de
+  sortie dégradé) tant que l'enregistreur tourne, et Windows peut ne pas se mettre en veille
+  tout seul. C'est le choix produit : l'enregistreur s'éteint dans la section.
+- Le son de test du composant (Paramètres du micro) ne compte pas les flux de l'overlay lui-même
+  (l'enregistreur, le vu-mètre) : sans autre application sur ce micro, il répond qu'aucune
+  application ne l'utilise (`capture_sessions`, sessions actives des autres processus).
 - Une application ne prend une piste qu'au premier son qu'elle joue. Les processus d'un même
   exécutable partagent une piste.
 - Au-delà de six applications, celle qui est muette depuis le plus longtemps cède sa piste,
@@ -46,7 +66,9 @@ Chaque bloc porte l'heure du compteur de performance à laquelle il a été capt
   des blocs perdus par la prise, et repart sur sa propre heure. Tant que la soundboard n'a pas
   de moteur, l'enregistreur lui redemande une prise toutes les 2 s ; il en redemande une aussi
   quand le moteur lâche la sienne ;
-- pour le micro, l'heure de lecture de la copie moins la durée du bloc.
+- pour le micro lu dans la copie, l'heure de lecture moins la durée du bloc ; pour un micro
+  enregistré directement, l'heure du paquet donnée par WASAPI, avec les mêmes règles que pour
+  une application.
 
 Le placement garde chaque source continue et suit ses heures par une erreur lissée, ce qui
 absorbe la gigue et la dérive des horloges. Après des échantillons perdus, un changement de
@@ -88,10 +110,19 @@ le replay qui attendait le board ; une sauvegarde encore en cours à ce moment n
 
 - `lc-recorder` : tests unitaires et propriétés (`cargo test -p lc-recorder`).
 - `lc-win-audio` : la capture d'un processus muet (le processus de test lui-même, jamais un
-  son de l'utilisateur), un paquet marqué silencieux, la liste des processus. Ces tests ne
-  tournent que sous Windows.
-- Overlay : réglages, quota, fichiers, commandes, et la lecture de la copie du micro sur une
-  section en mémoire écrite par le vrai chemin de l'APO (`recorder::sources`).
+  son de l'utilisateur), un paquet marqué silencieux, la liste des processus, le format
+  demandé à un micro, le refus d'un micro inexistant, une capture vue en marche tant que son fil
+  tourne (un fil de remplacement, sans périphérique audio), le micro par défaut lu sans
+  l'ouvrir et comparé à la liste des micros actifs, les sessions d'un micro listées sans
+  l'ouvrir, et le micro du composant lu dans une clé volatile de l'utilisateur (jamais
+  l'enregistrement de la machine). Aucun test n'ouvre un vrai micro. Ces tests ne tournent que
+  sous Windows.
+- Overlay : réglages, quota, fichiers, commandes, la source de A1 (micro par défaut, ou copie
+  quand c'est celui du composant), sa tenue (`MicHolder`, avec de fausses captures : micro
+  tenu, changé, refusé, arrêté, copie immobile puis de nouveau active), le placement des paquets
+  d'un micro, et la lecture de la copie du micro sur une section en mémoire écrite par le vrai
+  chemin de l'APO (`recorder::sources`) ; le son de test refusé quand seul l'overlay tient le
+  micro (`soundboard::mic_setup`, Windows).
 - JS : `apps/lc-overlay/dev/tests/recorder.test.mjs`.
 - Board simulé : `dev/board-mock.html?settings&recorder`, puis `__mock.saveReplay()` dans la
   console, ouvre un faux replay de trois pistes dans l'éditeur ; `__mock.pressSaveReplay()` simule le
@@ -106,8 +137,13 @@ des fils de capture (`recorder/capture.rs`) ou de `lc-win-audio` :
 | Essai | Attendu |
 |---|---|
 | Activer, jouer une vidéo dans le navigateur, sauver | Une piste au nom du navigateur ; l'éditeur s'ouvre quand le board est affiché |
-| Discord en vocal, parler, sauver | A1 « Micro » (voix sans soundboard), une piste « Discord » |
-| Sans application sur le micro | Pas de piste A1 ; la section le dit |
+| Discord en vocal, parler, sauver | A1 « Micro » avec la voix, une piste « Discord » |
+| Parler sans aucune application sur le micro, sauver | A1 « Micro » avec la voix ; Windows montre LiveChat sur le micro |
+| Micro par défaut = celui du composant, jouer un son de la soundboard en parlant | A1 : la voix seule ; A2 : le son |
+| Micro par défaut = celui du composant, composant désactivé (Paramètres du micro), parler | A1 « Micro » avec la voix, après 2 s |
+| Redémarrer le service audio (Réparer le composant) pendant l'enregistrement | A1 repart quelques secondes après |
+| Son de test du composant, enregistreur allumé, aucune autre application sur le micro | « Aucune application n'utilise le micro » |
+| Changer le micro par défaut de Windows pendant l'enregistrement | A1 suit le nouveau en une seconde environ ; les autres pistes continuent |
 | Un média du board joué pendant l'enregistrement | Aucune piste pour l'overlay ni pour WebView2 |
 | Sept applications qui jouent tour à tour | La plus anciennement muette perd sa piste, sans rien y laisser |
 | Fermer une application qui joue, la relancer et la refaire jouer | Elle est de nouveau capturée, sur sa piste |
@@ -118,8 +154,7 @@ des fils de capture (`recorder/capture.rs`) ou de `lc-win-audio` :
 
 But : vérifier que les pistes restent alignées entre elles, sans gigue ni dérive.
 
-1. Installer un câble audio virtuel et le choisir comme micro de Discord. Discord garde le micro
-   ouvert, donc l'APO tourne.
+1. Installer un câble audio virtuel et en faire le micro par défaut de Windows.
 2. Dans un lecteur, jouer un fichier de clics (un clic net par seconde) **sur le câble** : le
    lecteur a sa piste (A3), et le micro entend les mêmes clics par le câble (A1).
 3. Enregistreur à 30 s. Sauver après 40 s, trois fois de suite.
@@ -132,8 +167,7 @@ l'enregistreur ne compense pas : la noter.
 
 ### Mémoire à 120 s
 
-1. Enregistreur à 120 s, le micro ouvert par une application, sept applications qui jouent
-   (navigateur, lecteurs…).
+1. Enregistreur à 120 s, sept applications qui jouent (navigateur, lecteurs…).
 2. Après trois minutes, relever « en mémoire » dans la section et la mémoire privée de
    l'overlay dans le Gestionnaire des tâches.
 3. Éteindre l'enregistreur, relever de nouveau.

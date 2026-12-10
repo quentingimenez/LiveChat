@@ -1,10 +1,16 @@
-//! Loopback capture of one process tree (`VAD\Process_Loopback`, Windows 10
-//! 2004 and later), as 48 kHz stereo float, on a thread of its own: what
-//! the process plays, whatever output it plays on, before the endpoint
-//! volume. Each packet carries the performance-counter time of its first
-//! frame, unless WASAPI flags that time as wrong, and says when frames were
-//! lost before it. A process that plays nothing still delivers packets, of
-//! silence.
+//! The captures of the replay recorder, each on a thread of its own, as
+//! 48 kHz float:
+//! - [`ProcessLoopback`]: the loopback of one process tree
+//!   (`VAD\Process_Loopback`, Windows 10 2004 and later), in stereo: what
+//!   the process plays, whatever output it plays on, before the endpoint
+//!   volume. A process that plays nothing still delivers packets, of
+//!   silence.
+//! - [`MicCapture`]: one microphone (a capture endpoint), in mono, as the
+//!   applications that record from it hear it.
+//!
+//! Each packet carries the performance-counter time of its first frame,
+//! unless WASAPI flags that time as wrong, and says when frames were lost
+//! before it.
 #![allow(unsafe_code)]
 
 use std::mem::ManuallyDrop;
@@ -13,31 +19,37 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use windows::core::HSTRING;
 use windows::Win32::Foundation::{CloseHandle, E_FAIL, E_NOINTERFACE, HANDLE};
 use windows::Win32::Media::Audio::{
     ActivateAudioInterfaceAsync, IActivateAudioInterfaceAsyncOperation,
     IActivateAudioInterfaceCompletionHandler, IActivateAudioInterfaceCompletionHandler_Impl,
-    IAudioCaptureClient, IAudioClient, AUDCLNT_SHAREMODE_SHARED,
-    AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-    AUDCLNT_STREAMFLAGS_LOOPBACK, AUDIOCLIENT_ACTIVATION_PARAMS, AUDIOCLIENT_ACTIVATION_PARAMS_0,
-    AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK, AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS,
-    PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE, VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
-    WAVEFORMATEX,
+    IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator,
+    AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+    AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK,
+    AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, AUDIOCLIENT_ACTIVATION_PARAMS,
+    AUDIOCLIENT_ACTIVATION_PARAMS_0, AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+    AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+    VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, WAVEFORMATEX,
 };
 use windows::Win32::System::Com::StructuredStorage::{
     PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0,
 };
-use windows::Win32::System::Com::{IAgileObject, IAgileObject_Impl, BLOB, COINIT_MULTITHREADED};
+use windows::Win32::System::Com::{
+    CoCreateInstance, IAgileObject, IAgileObject_Impl, BLOB, CLSCTX_ALL, COINIT_MULTITHREADED,
+};
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::Win32::System::Variant::VT_BLOB;
 use windows_core::{implement, Interface, Ref, HRESULT, PCWSTR};
 
 use crate::com::ComScope;
 
-/// Rate of the captured stream.
-pub const LOOPBACK_RATE: u32 = 48_000;
-/// Channels of the captured stream (interleaved).
+/// Rate of every capture.
+pub const CAPTURE_RATE: u32 = 48_000;
+/// Channels of a process loopback (interleaved).
 pub const LOOPBACK_CHANNELS: usize = 2;
+/// Channels of a microphone capture.
+pub const MIC_CHANNELS: usize = 1;
 /// `WAVE_FORMAT_IEEE_FLOAT`.
 const IEEE_FLOAT: u16 = 3;
 /// `AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY`: frames were lost before the
@@ -63,7 +75,8 @@ pub struct Packet<'a> {
     /// Frames were lost just before this packet: it does not follow the
     /// previous one.
     pub discontinuity: bool,
-    /// Interleaved stereo samples (zeros for a packet flagged silent).
+    /// Interleaved samples, stereo for a process and mono for a microphone
+    /// (zeros for a packet flagged silent).
     pub samples: &'a [f32],
 }
 
@@ -76,11 +89,33 @@ fn packet_time(flags: u32, ticks: u64) -> (bool, Option<u64>) {
     )
 }
 
-/// A running capture; dropping it stops the thread and waits for it.
-pub struct ProcessLoopback {
-    stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
+/// What a capture records.
+enum Source {
+    /// The tree of this process.
+    Process(u32),
+    /// The capture endpoint of this ID.
+    Microphone(String),
 }
+
+impl Source {
+    fn channels(&self) -> usize {
+        match self {
+            Source::Process(_) => LOOPBACK_CHANNELS,
+            Source::Microphone(_) => MIC_CHANNELS,
+        }
+    }
+
+    fn thread_name(&self) -> String {
+        match self {
+            Source::Process(pid) => format!("loopback-{pid}"),
+            Source::Microphone(_) => "mic-capture".to_owned(),
+        }
+    }
+}
+
+/// The capture of a process tree; dropping it stops the thread and waits
+/// for it.
+pub struct ProcessLoopback(Capture);
 
 impl ProcessLoopback {
     /// Starts capturing the tree of process `pid`; `on_packet` runs on the
@@ -90,17 +125,61 @@ impl ProcessLoopback {
         pid: u32,
         on_packet: impl FnMut(Packet<'_>) + Send + 'static,
     ) -> Result<ProcessLoopback, String> {
+        Capture::start(Source::Process(pid), on_packet).map(ProcessLoopback)
+    }
+
+    /// The capture still runs (it ends when the process exits or its
+    /// stream fails).
+    pub fn is_running(&self) -> bool {
+        self.0.is_running()
+    }
+}
+
+/// The capture of a microphone; dropping it stops the thread and waits for
+/// it.
+pub struct MicCapture(Capture);
+
+impl MicCapture {
+    /// Starts capturing the capture endpoint `endpoint_id` (as
+    /// `IMMDevice::GetId` names it), in mono; `on_packet` runs on the
+    /// capture thread for every packet. Fails when Windows refuses the
+    /// capture (no such microphone, one held in exclusive mode).
+    pub fn start(
+        endpoint_id: &str,
+        on_packet: impl FnMut(Packet<'_>) + Send + 'static,
+    ) -> Result<MicCapture, String> {
+        Capture::start(Source::Microphone(endpoint_id.to_owned()), on_packet).map(MicCapture)
+    }
+
+    /// The capture still runs (it ends when the microphone is unplugged or
+    /// its stream fails).
+    pub fn is_running(&self) -> bool {
+        self.0.is_running()
+    }
+}
+
+/// A running capture thread; dropping it stops the thread and waits for it.
+struct Capture {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Capture {
+    fn start(
+        source: Source,
+        on_packet: impl FnMut(Packet<'_>) + Send + 'static,
+    ) -> Result<Capture, String> {
         let stop = Arc::new(AtomicBool::new(false));
         let (ready, started) = mpsc::sync_channel(1);
         let flag = Arc::clone(&stop);
         let thread = std::thread::Builder::new()
-            .name(format!("loopback-{pid}"))
-            .spawn(move || run(pid, &flag, &ready, on_packet))
+            .name(source.thread_name())
+            .spawn(move || run(&source, &flag, &ready, on_packet))
             .map_err(|error| error.to_string())?;
         let outcome = started
             .recv_timeout(ACTIVATION_TIMEOUT + Duration::from_secs(1))
             .unwrap_or_else(|_| Err("the capture did not start".to_owned()));
-        let capture = ProcessLoopback {
+        let capture = Capture {
             stop,
             thread: Some(thread),
         };
@@ -108,16 +187,14 @@ impl ProcessLoopback {
         outcome.map(|()| capture)
     }
 
-    /// The capture still runs (it ends when the process exits or its
-    /// stream fails).
-    pub fn is_running(&self) -> bool {
+    fn is_running(&self) -> bool {
         self.thread
             .as_ref()
             .is_some_and(|thread| !thread.is_finished())
     }
 }
 
-impl Drop for ProcessLoopback {
+impl Drop for Capture {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         if let Some(thread) = self.thread.take() {
@@ -129,7 +206,7 @@ impl Drop for ProcessLoopback {
 /// The capture thread: opens the stream, reports, then hands every packet
 /// to `on_packet` until stopped or the stream fails.
 fn run(
-    pid: u32,
+    source: &Source,
     stop: &AtomicBool,
     ready: &mpsc::SyncSender<Result<(), String>>,
     mut on_packet: impl FnMut(Packet<'_>),
@@ -137,7 +214,7 @@ fn run(
     let _com = ComScope::new(COINIT_MULTITHREADED);
     // SAFETY: COM is initialised on this thread, which owns the stream
     // until it ends.
-    let stream = match unsafe { Stream::open(pid) } {
+    let stream = match unsafe { Stream::open(source) } {
         Ok(stream) => stream,
         Err(error) => {
             drop(ready.send(Err(error.message())));
@@ -175,41 +252,38 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for Activated_Impl {
 
 impl IAgileObject_Impl for Activated_Impl {}
 
-/// An open, started loopback stream; stopped and released on drop, its
+/// An open, started capture stream; stopped and released on drop, its
 /// event closed last (the client may signal it until released).
 struct Stream {
     client: ManuallyDrop<IAudioClient>,
     capture: ManuallyDrop<IAudioCaptureClient>,
     event: HANDLE,
+    /// Channels of its packets.
+    channels: usize,
 }
 
 impl Stream {
     /// # Safety
     /// COM must be initialised on this thread.
-    unsafe fn open(pid: u32) -> windows::core::Result<Stream> {
+    unsafe fn open(source: &Source) -> windows::core::Result<Stream> {
+        // Windows converts the endpoint's format to 48 kHz float, and
+        // resamples at its default quality.
+        let convert = AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM;
         // SAFETY: see the function's contract.
-        let client = unsafe { activate(pid)? };
-        let format = WAVEFORMATEX {
-            wFormatTag: IEEE_FLOAT,
-            nChannels: LOOPBACK_CHANNELS as u16,
-            nSamplesPerSec: LOOPBACK_RATE,
-            nAvgBytesPerSec: LOOPBACK_RATE * 8,
-            nBlockAlign: 8,
-            wBitsPerSample: 32,
-            cbSize: 0,
+        let (client, flags) = unsafe {
+            match source {
+                Source::Process(pid) => (activate(*pid)?, convert | AUDCLNT_STREAMFLAGS_LOOPBACK),
+                Source::Microphone(id) => (
+                    endpoint_client(id)?,
+                    convert | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                ),
+            }
         };
+        let channels = source.channels();
+        let format = capture_format(channels);
         // SAFETY: a live client and a format of the size it reads.
         unsafe {
-            client.Initialize(
-                AUDCLNT_SHAREMODE_SHARED,
-                AUDCLNT_STREAMFLAGS_LOOPBACK
-                    | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
-                    | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
-                BUFFER,
-                0,
-                &format,
-                None,
-            )?;
+            client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, BUFFER, 0, &format, None)?;
         }
         // SAFETY: an unnamed auto-reset event, closed by `Drop`.
         let event = unsafe { CreateEventW(None, false, false, PCWSTR::null())? };
@@ -230,6 +304,7 @@ impl Stream {
                 client: ManuallyDrop::new(client),
                 capture: ManuallyDrop::new(capture),
                 event,
+                channels,
             };
             stream.client.Start()?;
             Ok(stream)
@@ -263,10 +338,11 @@ impl Stream {
                     Some(&mut ticks),
                 )?;
             }
-            let count = frames as usize * LOOPBACK_CHANNELS;
-            // SAFETY: the stream was initialised as 32-bit float stereo: the
-            // buffer holds `frames` frames of two `f32`, and WASAPI buffers
-            // are aligned for their sample type.
+            let count = frames as usize * self.channels;
+            // SAFETY: the stream was initialised as 32-bit float of
+            // `channels` channels: the buffer holds `frames` frames of that
+            // many `f32`, and WASAPI buffers are aligned for their sample
+            // type.
             let samples =
                 unsafe { packet_samples(flags, data.cast::<f32>().cast_const(), count, silence) };
             let (discontinuity, ticks) = packet_time(flags, ticks);
@@ -314,6 +390,39 @@ impl Drop for Stream {
             ManuallyDrop::drop(&mut self.client);
             drop(CloseHandle(self.event));
         }
+    }
+}
+
+/// The 32-bit float format of a capture of `channels` channels at
+/// [`CAPTURE_RATE`].
+fn capture_format(channels: usize) -> WAVEFORMATEX {
+    // One or two channels: the sizes fit.
+    let channels = channels as u16;
+    let block = channels * 4;
+    WAVEFORMATEX {
+        wFormatTag: IEEE_FLOAT,
+        nChannels: channels,
+        nSamplesPerSec: CAPTURE_RATE,
+        nAvgBytesPerSec: CAPTURE_RATE * u32::from(block),
+        nBlockAlign: block,
+        wBitsPerSample: 32,
+        cbSize: 0,
+    }
+}
+
+/// The audio client of the capture endpoint `id`.
+///
+/// # Safety
+/// COM must be initialised on this thread.
+unsafe fn endpoint_client(id: &str) -> windows::core::Result<IAudioClient> {
+    // SAFETY: see the function's contract; every interface is released
+    // when dropped.
+    unsafe {
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+        enumerator
+            .GetDevice(&HSTRING::from(id))?
+            .Activate(CLSCTX_ALL, None)
     }
 }
 
@@ -382,6 +491,58 @@ mod tests {
 
     use super::*;
 
+    /// A microphone as Windows names it (a made-up ID).
+    const MIC: &str = "{0.0.1.00000000}.{00000000-0000-4000-8000-0000000000a1}";
+
+    #[test]
+    fn a_process_is_captured_in_stereo_and_a_microphone_in_mono() {
+        // The recorder's lanes: A3 and up stereo, A1 mono.
+        assert_eq!(Source::Process(7).channels(), 2);
+        assert_eq!(Source::Microphone(MIC.to_owned()).channels(), 1);
+    }
+
+    #[test]
+    fn each_capture_thread_is_named_after_its_source() {
+        let names = [
+            Source::Process(7).thread_name(),
+            Source::Process(8).thread_name(),
+            Source::Microphone(MIC.to_owned()).thread_name(),
+        ];
+        assert!(names[0].contains('7'), "{names:?}");
+        assert!(names.iter().all(|name| !name.is_empty()), "{names:?}");
+        assert!(
+            names[0] != names[1] && names[0] != names[2] && names[1] != names[2],
+            "{names:?}"
+        );
+    }
+
+    /// A capture whose thread stands in for the WASAPI one (no audio
+    /// device is opened): it runs until stopped, or has already ended.
+    fn stand_in(running: bool) -> Capture {
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&stop);
+        let thread = std::thread::spawn(move || {
+            while running && !flag.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+        while !running && !thread.is_finished() {
+            std::thread::yield_now();
+        }
+        Capture {
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    #[test]
+    fn a_capture_runs_until_its_thread_ends() {
+        assert!(MicCapture(stand_in(true)).is_running());
+        assert!(!MicCapture(stand_in(false)).is_running());
+        assert!(ProcessLoopback(stand_in(true)).is_running());
+        assert!(!ProcessLoopback(stand_in(false)).is_running());
+    }
+
     /// The performance counter now, in 100 ns units.
     fn now_100ns() -> u64 {
         let ticks = u128::from(crate::qpc_now()) * 10_000_000 / u128::from(crate::qpc_frequency());
@@ -405,6 +566,42 @@ mod tests {
         );
         // The flags are WASAPI's.
         assert_eq!([DISCONTINUITY, SILENT, TIMESTAMP_ERROR], [0x1, 0x2, 0x4]);
+    }
+
+    #[test]
+    fn a_capture_asks_for_48_khz_float_of_its_channels() {
+        for (channels, block) in [(MIC_CHANNELS, 4), (LOOPBACK_CHANNELS, 8)] {
+            let format = capture_format(channels);
+            assert_eq!(
+                (
+                    format.wFormatTag,
+                    format.nChannels,
+                    format.nSamplesPerSec,
+                    format.nBlockAlign,
+                    format.wBitsPerSample,
+                    format.cbSize
+                ),
+                (IEEE_FLOAT, channels as u16, 48_000, block, 32, 0)
+            );
+            let per_second = format.nAvgBytesPerSec;
+            assert_eq!(per_second, 48_000 * u32::from(block));
+        }
+        assert_eq!((MIC_CHANNELS, LOOPBACK_CHANNELS), (1, 2));
+    }
+
+    /// No real microphone is opened by the tests: only IDs no endpoint
+    /// has.
+    #[test]
+    fn a_microphone_that_does_not_exist_is_not_captured() {
+        for id in [
+            "{0.0.1.00000000}.{00000000-0000-0000-0000-000000000000}",
+            "not an endpoint",
+        ] {
+            let started = Instant::now();
+            let refused = MicCapture::start(id, move |_| panic!("a packet from {id}"));
+            assert!(refused.is_err(), "{id}");
+            assert!(started.elapsed() < Duration::from_secs(2), "{id}");
+        }
     }
 
     #[test]

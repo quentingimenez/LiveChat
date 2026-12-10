@@ -1,13 +1,14 @@
 //! What plays sound on this PC: the audio sessions of every active render
 //! endpoint, and the processes behind them (their parent and executable),
-//! for the replay recorder's process loopbacks.
+//! for the replay recorder's process loopbacks; and who uses a microphone
+//! (its sessions), for the soundboard's test chime.
 #![allow(unsafe_code)]
 
-use windows::core::{Interface, PWSTR};
+use windows::core::{Interface, HSTRING, PWSTR};
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::Media::Audio::{
     eRender, AudioSessionStateActive, AudioSessionStateExpired, IAudioSessionControl2,
-    IAudioSessionManager2, IMMDeviceEnumerator, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
+    IAudioSessionManager2, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
 };
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL, COINIT_MULTITHREADED};
 use windows::Win32::System::Diagnostics::ToolHelp::{
@@ -19,7 +20,7 @@ use windows::Win32::System::Threading::{
 
 use crate::com::ComScope;
 
-/// One audio session of a render endpoint.
+/// One audio session of an endpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AudioSession {
     /// The process that opened it (never 0: the system sounds are left out).
@@ -63,39 +64,68 @@ pub fn render_sessions() -> Result<Vec<AudioSession>, String> {
             let Ok(device) = endpoints.Item(index) else {
                 continue;
             };
-            let Ok(manager) = device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else {
-                continue;
-            };
-            let Ok(list) = manager.GetSessionEnumerator() else {
-                continue;
-            };
-            let Ok(total) = list.GetCount() else {
-                continue;
-            };
-            for position in 0..total {
-                let Ok(control) = list.GetSession(position) else {
-                    continue;
-                };
-                let Ok(state) = control.GetState() else {
-                    continue;
-                };
-                if state == AudioSessionStateExpired {
-                    continue;
-                }
-                let Ok(control) = control.cast::<IAudioSessionControl2>() else {
-                    continue;
-                };
-                match control.GetProcessId() {
-                    Ok(pid) if pid != 0 => sessions.push(AudioSession {
-                        pid,
-                        active: state == AudioSessionStateActive,
-                    }),
-                    _ => {}
-                }
+            // An output whose sessions cannot be listed has none to give.
+            if let Err(error) = device_sessions(&device, &mut sessions) {
+                tracing::debug!(error = %error.message(), "sessions d'une sortie illisibles");
             }
         }
         Ok(sessions)
     }
+}
+
+/// The sessions of the capture endpoint `endpoint_id` (a microphone, as
+/// `IMMDevice::GetId` names it), expired ones left out. No microphone is
+/// opened.
+pub fn capture_sessions(endpoint_id: &str) -> Result<Vec<AudioSession>, String> {
+    let _com = ComScope::new(COINIT_MULTITHREADED);
+    // SAFETY: COM is initialised on this thread for the whole function;
+    // every interface is released when dropped.
+    unsafe {
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(|e| e.message())?;
+        let device = enumerator
+            .GetDevice(&HSTRING::from(endpoint_id))
+            .map_err(|e| e.message())?;
+        let mut sessions = Vec::new();
+        device_sessions(&device, &mut sessions).map_err(|e| e.message())?;
+        Ok(sessions)
+    }
+}
+
+/// Adds the sessions of `device` to `sessions`, expired ones and the
+/// system's (process 0) left out; a session that cannot be read is skipped.
+///
+/// # Safety
+/// COM must be initialised on this thread.
+unsafe fn device_sessions(
+    device: &IMMDevice,
+    sessions: &mut Vec<AudioSession>,
+) -> windows::core::Result<()> {
+    let manager = device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None)?;
+    let list = manager.GetSessionEnumerator()?;
+    let total = list.GetCount()?;
+    for position in 0..total {
+        let Ok(control) = list.GetSession(position) else {
+            continue;
+        };
+        let Ok(state) = control.GetState() else {
+            continue;
+        };
+        if state == AudioSessionStateExpired {
+            continue;
+        }
+        let Ok(control) = control.cast::<IAudioSessionControl2>() else {
+            continue;
+        };
+        match control.GetProcessId() {
+            Ok(pid) if pid != 0 => sessions.push(AudioSession {
+                pid,
+                active: state == AudioSessionStateActive,
+            }),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// One running process.
@@ -230,6 +260,28 @@ mod tests {
             // SAFETY: the client was started on this thread.
             drop(unsafe { self.client.Stop() });
         }
+    }
+
+    #[test]
+    fn the_sessions_of_a_microphone_are_listed_without_opening_it() {
+        // A made-up ID names no microphone.
+        for id in [
+            "{0.0.1.00000000}.{00000000-0000-0000-0000-000000000000}",
+            "not an endpoint",
+        ] {
+            assert!(capture_sessions(id).is_err(), "{id}");
+        }
+        // The default microphone, when there is one: this process never
+        // opened it.
+        let Some(id) = crate::default_capture_endpoint() else {
+            return;
+        };
+        let own = std::process::id();
+        let sessions = capture_sessions(&id).unwrap();
+        assert!(
+            sessions.iter().all(|s| s.pid != 0 && s.pid != own),
+            "{sessions:?}"
+        );
     }
 
     #[test]

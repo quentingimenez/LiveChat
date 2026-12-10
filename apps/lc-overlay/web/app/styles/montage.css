@@ -242,9 +242,12 @@
   user-select: none;
 }
 
+/* As wide as the visible part of the timeline, kept in view while the lanes
+   scroll: montage-timeline.js draws the instants on screen. */
 .montage-ruler {
+  position: sticky;
+  left: 0;
   display: block;
-  width: 100%;
   height: 24px;
   cursor: ew-resize;
 }

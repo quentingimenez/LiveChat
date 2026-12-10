@@ -66,7 +66,11 @@ test('the tab reads the microphone state itself and says no microphone has the c
   shell.answers.set('mic_setup_status', micState());
   await open();
   await harness.settleMany(5);
-  assert.ok(shell.commands.some((entry) => entry.name === 'mic_setup_status'), 'the state is never read');
+  assert.equal(
+    shell.commands.filter((entry) => entry.name === 'mic_setup_status').length,
+    1,
+    'the state is not read once'
+  );
   assert.ok(banner(), 'no banner without any equipped microphone');
   assert.match(banner().textContent, /Aucun micro n’a le composant/);
   assert.equal(banner().getAttribute('role'), 'status');

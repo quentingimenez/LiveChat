@@ -48,7 +48,10 @@ dans `lc-win-audio`, `lc-mic-apo` et l'assistant.
   anneau, à la fréquence de son premier lecteur : un micro à une autre fréquence ne recevait
   rien. Une instance qui prend un slot n'est servie qu'une fois son format écrit, et rien de
   ce que l'overlay écrivait pour l'instance précédente ne lui parvient, même en pleine
-  écriture (modèles loom de `lc-mic-ring`).
+  écriture. Elle commence deux anneaux devant l'ancienne position d'écriture : une instance
+  précédente bloquée plus d'une seconde qui range sa position de lecture en retard la remet
+  plus d'un anneau en arrière, et le lecteur saute alors au direct au lieu de rejouer
+  l'anneau (modèles loom de `lc-mic-ring`).
 - **Micro intact par défaut** : sans producteur vivant (battement de plus de 250 ms), si le
   format n'est pas du float, si le slot ne peut pas être pris, ou si l'interrupteur `Disabled`
   est posé, le micro passe bit pour bit.
@@ -105,7 +108,10 @@ Codes de sortie : `lc_mic_setup::cli::Exit` (0 OK, 2 usage, 3 non élevé, 4 rie
   réparation, interrupteur) redémarre **Audiosrv seul**, une fois par commande quel que soit le
   nombre de micros, puis relance les services dépendants qui tournaient. Une réinstallation
   identique ne redémarre rien. AudioEndpointBuilder n'est jamais redémarré. Le son du PC coupe
-  environ deux secondes : la section de réglages le dit avant chaque action.
+  environ deux secondes : la section de réglages le dit avant chaque action. Si Audiosrv tourne
+  encore après `net stop /y` (un service dépendant refuse de s'arrêter), la commande échoue
+  (« Le son de Windows n'a pas redémarré ») au lieu d'annoncer un redémarrage qui n'a pas eu
+  lieu ; les dépendants déjà arrêtés sont relancés.
 - **Sécurité** : outils système appelés par chemin absolu, dossiers connus résolus par l'API
   (`SHGetKnownFolderPath`), ACL posées sur les dossiers (Administrateurs et SYSTEM en contrôle
   total, lecture pour les autres ; les droits qu'un utilisateur aurait laissés sur un dossier
@@ -125,7 +131,7 @@ hors du dépôt, a tranché :
 |---|---|
 | FxProperties d'un micro que rien n'utilise écrites, sans redémarrage | L'APO ne se charge pas à l'ouverture suivante : Audiosrv garde les FxProperties en cache |
 | Même écriture pendant qu'une application lit le micro | Pas chargé non plus |
-| Audiosrv seul redémarré | **1 928 ms**, son dépendant relancé, 10 périphériques de lecture actifs avant comme après ; l'APO se charge (mode par défaut, format float) |
+| Audiosrv seul redémarré | **1 928 ms**, son dépendant relancé, aucun périphérique de lecture perdu ; l'APO se charge (mode par défaut, format float) |
 | FxProperties remises, sans redémarrage | L'APO se charge encore |
 
 Installer comme retirer demande donc un redémarrage, et Audiosrv seul suffit : une coupure
@@ -135,14 +141,19 @@ d'environ deux secondes par « Appliquer », sans périphérique perdu.
 
 Dans **Paramètres**, après « Son » :
 
-- **État** : aucun micro équipé, micros équipés, micros équipés débranchés, composant retiré
-  par Windows, réparation nécessaire, désactivé, reste d'installation.
-- **Micros** : une case par micro branché (le micro par défaut est marqué), et par micro
-  débranché qui porte encore l'APO (« débranché ») ou dont Windows l'a retiré (« à
-  réparer »). Les cases partent de l'état du PC ; « Appliquer » s'active quand elles en
-  diffèrent et fait tous les changements en une commande : une invite UAC, une coupure du son.
-  Tout décocher retire l'APO de tous les micros. Les cases non appliquées sont oubliées en
-  quittant la page.
+- **État** : aucun micro équipé, micros équipés, micros équipés débranchés ou désactivés dans
+  Windows, composant retiré par Windows, réparation nécessaire, désactivé, reste
+  d'installation.
+- **Équipés** : une case par micro branché (le micro par défaut est marqué), et par micro
+  débranché (« débranché ») ou désactivé dans Windows (« désactivé dans Windows ») qui porte
+  encore l'APO, ou dont Windows l'a retiré (« à réparer »). Les cases partent de l'état du PC ;
+  « Appliquer » s'active quand elles en diffèrent, ou sur un reste d'installation dès qu'une
+  case est cochée (il réécrit la fiche d'installation), et fait tous les changements en une
+  commande : une invite UAC, une coupure du son. Une fois `MAX_ENDPOINTS` cases cochées (4),
+  les autres sont désactivées et la section l'indique (« 4 micros au plus. »). Tout décocher
+  retire l'APO de tous les micros. Un micro dont Windows a retiré l'APO et qu'on décoche perd
+  sa sauvegarde et n'est plus signalé. Les cases non appliquées sont oubliées en quittant la
+  page.
 - **Composant** : Réparer, Désactiver ou Réactiver, Tout retirer. Chaque action demande
   l'accord administrateur et redémarre le son.
 - **Son de test** : un carillon de 0,7 s (−10 dBFS) écrit dans l'anneau de chaque lecteur, à
@@ -157,18 +168,26 @@ dans `target/`). Sans assistant, la section l'indique et ne propose rien.
 
 ## Le bandeau de l'onglet Soundboard
 
-L'onglet Soundboard d'une guilde lit l'état lui-même (`mic_setup_status`, la première fois
-qu'il s'affiche) et, quand les sons ne partent dans aucun micro, affiche en haut un bandeau
-avec « Régler », qui ouvre Paramètres sur la section « Micro (soundboard) » :
+L'onglet Soundboard d'une guilde lit l'état lui-même (`mic_setup_status`) et, quand les sons
+ne partent dans aucun micro, affiche en haut un bandeau avec « Régler », qui ouvre Paramètres
+sur la section « Micro (soundboard) » :
 
 - aucun micro n'a le composant (rien d'installé, reste d'installation, ou tous les micros
   équipés retirés par Windows) ;
 - le composant doit être réparé ;
 - le composant est désactivé ;
-- les micros équipés sont tous débranchés.
+- les micros équipés sont tous débranchés ou désactivés dans Windows.
 
 Les sons restent jouables (le casque les entend). Le bandeau suit l'état que la section
 change. Sur un autre système, ou sans assistant, il ne dit rien.
+
+L'état est relu à chaque affichage de l'onglet (autre onglet, autre guilde ou page Paramètres,
+puis retour) et quand la fenêtre revient au premier plan pendant que l'onglet est affiché, une
+lecture à la fois ; jamais à un simple rafraîchissement de l'onglet. Ce que cette relecture ne
+couvre pas : un micro débranché, désactivé, ou privé de l'APO par Windows pendant que
+l'onglet est affiché et que la fenêtre garde le focus n'apparaît qu'au prochain affichage de
+l'onglet ou au prochain retour de la fenêtre au premier plan. L'overlay n'écoute pas les
+notifications de périphériques de Windows.
 
 ## Installeur
 
@@ -205,7 +224,8 @@ change. Sur un autre système, ou sans assistant, il ne dit rien.
     retiré par Windows, réparer, désactiver, état, échecs à chaque étape. Fichiers, services
     et journal passent par le trait `System`, enregistré dans les tests (`win/tests.rs`) ;
     les fonctions de fichiers tournent dans un dossier temporaire, le redémarrage des services
-    sur un gestionnaire simulé (Audiosrv et ses dépendants, jamais AudioEndpointBuilder).
+    sur un gestionnaire simulé (Audiosrv et ses dépendants, jamais AudioEndpointBuilder, et un
+    dépendant qui refuse de s'arrêter).
     Seule l'option `REG_OPTION_BACKUP_RESTORE`, qui demande les privilèges d'un assistant
     élevé, est remplacée par l'option simple dans les tests. Les dossiers du journal sont
     créés pour de bon dans un dossier temporaire : sur le runner, élevé, le test vérifie leur
@@ -215,7 +235,8 @@ change. Sur un autre système, ou sans assistant, il ne dit rien.
     disparaissent ;
   - ceux de `lc-win-audio` ouvrent une section `Local\` (`LocalSection`), vérifient qu'elle
     vit jusqu'à son dernier handle, que l'overlay y voit chaque anneau où la disposition le
-    met, comparent la liste des micros (branchés ou non) avec les comptes de Windows,
+    met, comparent la liste des micros (actifs, désactivés, débranchés) avec les comptes de
+    Windows,
     comparent le découpage de la ligne de commande avec celui de Windows, et lancent des
     programmes par `ShellExecuteExW` (le verbe `open` à la place de `runas`) en
     vérifiant qu'aucune fenêtre d'erreur n'apparaît ;
@@ -243,7 +264,7 @@ de l'assistant (elle demande l'accord administrateur et redémarre le son) :
 | Cocher un micro matériel, Appliquer | Une invite UAC, son coupé environ 2 s, aucun périphérique de lecture perdu, état « Équipé : … » |
 | Cocher deux micros, Appliquer | Une seule invite et une seule coupure ; le carillon s'entend dans les deux |
 | Deux applications sur deux micros équipés, l'un à 48 kHz, l'autre à 16 kHz (casque Bluetooth en mains libres) | Un son entier dans les deux, à la bonne hauteur, sans trou |
-| Overlay mis à jour, composant de la version précédente installé | « Le composant micro n'est pas à jour » ; Réparer rend la soundboard |
+| Overlay mis à jour, composant de la version précédente installé | État « Une réparation est nécessaire », bandeau « Le composant micro doit être réparé », son de test indisponible ; Réparer rend la soundboard |
 | Décocher un des deux, Appliquer | Ce micro retrouve ses valeurs d'origine, l'autre garde la soundboard |
 | Son de test, Discord ouvert sur un micro équipé | Le carillon s'entend dans le test micro de Discord |
 | Son de test, aucune application sur un micro équipé | Message « Aucune application n'utilise le micro » |

@@ -5,7 +5,9 @@
 //! first) and the clean-microphone tap ring (`TAP_SAMPLES` mono `f32`),
 //! each sample stored as the bits of an `AtomicU32`. A ring per slot lets
 //! every reader run at its own sample rate: the producer resamples the
-//! sound for each one, and the APO never filters anything. Only atomics live here, so both processes may touch the same
+//! sound for each one, and the APO never filters anything. The tap carries
+//! one microphone: the one the overlay names in the header (the voice's),
+//! or, while it names none, the first reader's. Only atomics live here, so both processes may touch the same
 //! memory concurrently; the one `unsafe` step (turning the mapped view into
 //! references) belongs to the Windows crates.
 //!
@@ -106,6 +108,30 @@ pub(crate) fn claimer(lease: u64) -> u32 {
 /// 0 is no owner.
 pub(crate) const TAP_OWNER_FIRST: u32 = 1;
 
+/// The name of the microphone `id` (its endpoint ID, as
+/// `IMMDevice::GetId` gives it) in a slot's `endpoint` and in the header's
+/// `tap_endpoint`: FNV-1a over its bytes with the ASCII letters lowered
+/// (Windows compares endpoint IDs regardless of case), never 0, which
+/// names no microphone. The APO and the overlay compute it each on their
+/// side.
+pub const fn endpoint_key(id: &str) -> u64 {
+    let mut hash = FNV_OFFSET;
+    let mut bytes = id.as_bytes();
+    while let [byte, rest @ ..] = bytes {
+        hash = (hash ^ byte.to_ascii_lowercase() as u64).wrapping_mul(FNV_PRIME);
+        bytes = rest;
+    }
+    if hash == 0 {
+        1
+    } else {
+        hash
+    }
+}
+
+/// A key the fingerprint holds, so that a change of [`endpoint_key`] is a
+/// change of the protocol.
+const ENDPOINT_KEY_SAMPLE: u64 = endpoint_key("{0.0.1.00000000}.{LiveChat}");
+
 /// The `gain_bits` word of unity gain: the gain, like every sample of the
 /// rings and the tap, is an `f32` stored as its bits.
 pub(crate) const UNITY_GAIN_BITS: u32 = 1.0f32.to_bits();
@@ -152,7 +178,8 @@ pub(crate) fn beaten(beat: u64, now_ms: u64) -> u64 {
 
 /// One APO instance's slot. The reader owns every field but `write_pos`
 /// and `playing`, which the producer writes for it: how far it wrote the
-/// slot's ring, and whether it is playing (`STATE_PLAYING`).
+/// slot's ring, and whether it is playing (`STATE_PLAYING`). `endpoint` is
+/// the [`endpoint_key`] of the reader's microphone (0: unknown).
 #[repr(C)]
 pub struct ReaderSlot {
     pub(crate) lease: AtomicU64,
@@ -170,9 +197,11 @@ pub struct ReaderSlot {
     pub(crate) write_pos: AtomicU64,
     pub(crate) peak_out_bits: AtomicU32,
     pub(crate) playing: AtomicU32,
+    pub(crate) endpoint: AtomicU64,
 }
 
-/// Header of the section.
+/// Header of the section. `tap_endpoint` is the [`endpoint_key`] of the
+/// microphone the overlay wants in the tap (the voice's), 0 for none.
 #[repr(C)]
 pub struct Header {
     pub(crate) magic: AtomicU32,
@@ -185,6 +214,7 @@ pub struct Header {
     pub(crate) next_lease: AtomicU32,
     pub(crate) producer_heartbeat_ms: AtomicU64,
     pub(crate) tap_write_pos: AtomicU64,
+    pub(crate) tap_endpoint: AtomicU64,
     pub(crate) readers: [ReaderSlot; MAX_READERS],
 }
 
@@ -223,7 +253,7 @@ const fn width_of<O, T>(_field: fn(&O) -> &T) -> usize {
 }
 
 /// The header's own fields, in layout order.
-const HEADER_FIELDS: [Described; 10] = [
+const HEADER_FIELDS: [Described; 11] = [
     described!(Header.magic),
     described!(Header.version),
     described!(Header.layout_hash),
@@ -234,10 +264,11 @@ const HEADER_FIELDS: [Described; 10] = [
     described!(Header.next_lease),
     described!(Header.producer_heartbeat_ms),
     described!(Header.tap_write_pos),
+    described!(Header.tap_endpoint),
 ];
 
 /// A slot's fields, in layout order (offsets from the slot's start).
-const SLOT_FIELDS: [Described; 15] = [
+const SLOT_FIELDS: [Described; 16] = [
     described!(ReaderSlot.lease),
     described!(ReaderSlot.rate),
     described!(ReaderSlot.channels),
@@ -253,6 +284,7 @@ const SLOT_FIELDS: [Described; 15] = [
     described!(ReaderSlot.write_pos),
     described!(ReaderSlot.peak_out_bits),
     described!(ReaderSlot.playing),
+    described!(ReaderSlot.endpoint),
 ];
 
 /// The sizes that place the slots, the rings and the tap in the section.
@@ -301,10 +333,10 @@ type Constant = (&'static str, u64);
 /// What both sides must read the same way in fields whose width does not
 /// change: the bits of a lease, of `playing` and of `tap_owner`, the `f32`
 /// encoding of the gain and of the samples and their bounds, the clock's
-/// unit, the timeouts that judge a heartbeat, and the rates a slot may
-/// hold. A change of such an encoding goes through one of these constants,
-/// or adds one here.
-const PROTOCOL: [Constant; 15] = [
+/// unit, the timeouts that judge a heartbeat, the rates a slot may hold,
+/// and how a microphone is named ([`endpoint_key`]). A change of such an
+/// encoding goes through one of these constants, or adds one here.
+const PROTOCOL: [Constant; 16] = [
     ("lease_pid_shift", LEASE_PID_SHIFT as u64),
     ("lease_claiming", LEASE_CLAIMING),
     ("lease_count", LEASE_COUNT as u64),
@@ -320,6 +352,7 @@ const PROTOCOL: [Constant; 15] = [
     ("beat_ahead_ms", BEAT_AHEAD_MS),
     ("min_rate", MIN_RATE as u64),
     ("max_rate", MAX_RATE as u64),
+    ("endpoint_key_sample", ENDPOINT_KEY_SAMPLE),
 ];
 
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
@@ -402,11 +435,12 @@ impl ReaderSlot {
             write_pos: AtomicU64::new(0),
             peak_out_bits: AtomicU32::new(0),
             playing: AtomicU32::new(0),
+            endpoint: AtomicU64::new(0),
         }
     }
 
     /// Every field in layout order, for `View::fields`.
-    fn fields(&self) -> [Field<'_>; 15] {
+    fn fields(&self) -> [Field<'_>; 16] {
         [
             Field::U64(&self.lease),
             Field::U32(&self.rate),
@@ -423,6 +457,7 @@ impl ReaderSlot {
             Field::U64(&self.write_pos),
             Field::U32(&self.peak_out_bits),
             Field::U32(&self.playing),
+            Field::U64(&self.endpoint),
         ]
     }
 
@@ -471,6 +506,7 @@ impl Header {
             next_lease: AtomicU32::new(0),
             producer_heartbeat_ms: AtomicU64::new(0),
             tap_write_pos: AtomicU64::new(0),
+            tap_endpoint: AtomicU64::new(0),
             readers: std::array::from_fn(|_| ReaderSlot::new()),
         }
     }
@@ -630,6 +666,7 @@ impl<'a> View<'a> {
             Field::U32(&h.next_lease),
             Field::U64(&h.producer_heartbeat_ms),
             Field::U64(&h.tap_write_pos),
+            Field::U64(&h.tap_endpoint),
         ];
         for slot in &h.readers {
             out.extend(slot.fields());
@@ -759,10 +796,11 @@ mod tests {
         }
         // The same values, cut otherwise: the last header field moved to
         // the slots, a size dropped.
-        let mut slot = vec![HEADER_FIELDS[9]];
+        let last = HEADER_FIELDS.len() - 1;
+        let mut slot = vec![HEADER_FIELDS[last]];
         slot.extend(SLOT_FIELDS);
         moved(
-            &HEADER_FIELDS[..9],
+            &HEADER_FIELDS[..last],
             &slot,
             &SECTION_SIZES,
             &PROTOCOL,
@@ -829,12 +867,15 @@ mod tests {
         let mut without = SLOT_FIELDS.to_vec();
         without.remove(pad);
         assert!(!tiles(&without, slot), "a gap where the pad was");
-        assert!(!tiles(&SLOT_FIELDS[..14], slot), "the last field left out");
+        assert!(
+            !tiles(&SLOT_FIELDS[..SLOT_FIELDS.len() - 1], slot),
+            "the last field left out"
+        );
         let mut wider = SLOT_FIELDS;
         wider[pad].2 = 8;
         assert!(!tiles(&wider, slot), "the pad over the next field");
         let mut narrower = HEADER_FIELDS;
-        narrower[9].2 = 4;
+        narrower[HEADER_FIELDS.len() - 1].2 = 4;
         assert!(!tiles(&narrower, readers), "the header short of the slots");
         let huge = [("huge", 0, usize::MAX), ("next", usize::MAX, 2)];
         assert!(!tiles(&huge, 1), "an end past usize::MAX");

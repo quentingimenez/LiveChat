@@ -7,12 +7,13 @@
 //! that was never negotiated) gets an error.
 #![allow(unsafe_code)]
 
+use std::ffi::c_void;
 use std::mem::offset_of;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use lc_mic_ring::install::APO_CLSID_U128;
-use lc_mic_ring::{free_dead_claims, process_block, Reader, View};
+use lc_mic_ring::{endpoint_key, free_dead_claims, process_block, Reader, View};
 use windows::Win32::Foundation::{E_OUTOFMEMORY, E_POINTER, S_FALSE, S_OK};
 use windows::Win32::Media::Audio::Apo::{
     APOInitBaseStruct, APOInitSystemEffects2, APOInitSystemEffects3, IAudioMediaType,
@@ -21,8 +22,9 @@ use windows::Win32::Media::Audio::Apo::{
     APO_CONNECTION_PROPERTY, APO_FLAG_DEFAULT, APO_REG_PROPERTIES, BUFFER_SILENT, BUFFER_VALID,
     UNCOMPRESSEDAUDIOFORMAT,
 };
+use windows::Win32::Media::Audio::IMMDeviceCollection;
 use windows::Win32::Media::Multimedia::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
-use windows::Win32::System::Com::CoTaskMemAlloc;
+use windows::Win32::System::Com::{CoTaskMemAlloc, CoTaskMemFree};
 use windows::Win32::System::WindowsProgramming::QueryUnbiasedInterruptTime;
 use windows_core::{Interface, BOOL, GUID, HRESULT};
 
@@ -43,6 +45,9 @@ static NEXT_ID: AtomicU32 = AtomicU32::new(1);
 
 pub(crate) struct MicApo {
     id: u32,
+    /// The [`endpoint_key`] of the microphone `Initialize` named (0 when
+    /// it named none): its readers carry it.
+    endpoint: AtomicU64,
     /// Set by `LockForProcess`, cleared by `UnlockForProcess`. The engine
     /// never processes while it locks or unlocks, so the real-time path
     /// always gets it with `try_lock` (no wait, no allocation).
@@ -73,6 +78,26 @@ fn now_ms() -> u64 {
     // since Windows 7.
     let _read = unsafe { QueryUnbiasedInterruptTime(&mut time) };
     time / lc_mic_ring::CLOCK_UNITS_PER_MS
+}
+
+/// The ID of the microphone the engine initialises the APO for: the last
+/// device of the collection it passes (`APOInitSystemEffects2/3`); `None`
+/// without one.
+///
+/// # Safety
+/// `devices` is null or an `IMMDeviceCollection` alive for the call.
+unsafe fn endpoint_of(devices: *mut c_void) -> Option<String> {
+    // SAFETY: a live collection or null (then `None`), borrowed.
+    let devices = unsafe { IMMDeviceCollection::from_raw_borrowed(&devices) }?;
+    // SAFETY: plain COM calls on a live collection and device.
+    let last = unsafe { devices.GetCount() }.ok()?.checked_sub(1)?;
+    let device = unsafe { devices.Item(last) }.ok()?;
+    let id = unsafe { device.GetId() }.ok()?;
+    // SAFETY: `GetId` gives a NUL-terminated string of the COM allocator,
+    // freed once read.
+    let text = unsafe { id.to_string() };
+    unsafe { CoTaskMemFree(Some(id.0.cast_const().cast())) };
+    text.ok()
 }
 
 /// The fields the negotiation looks at; `None` when the type cannot be read.
@@ -106,6 +131,7 @@ impl MicApo {
     pub(crate) fn new() -> MicApo {
         MicApo {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            endpoint: AtomicU64::new(0),
             stream: Mutex::new(None),
         }
     }
@@ -180,23 +206,30 @@ impl MicApo {
                     .cast::<GUID>()
                     .read_unaligned();
                 info.push_str(&format!(" clsid_ok={}", clsid == CLSID));
-                let mode_and_discovery = if size == std::mem::size_of::<APOInitSystemEffects3>() {
+                let fields = if size == std::mem::size_of::<APOInitSystemEffects3>() {
                     Some((
                         offset_of!(APOInitSystemEffects3, AudioProcessingMode),
                         offset_of!(APOInitSystemEffects3, InitializeForDiscoveryOnly),
+                        offset_of!(APOInitSystemEffects3, pDeviceCollection),
                     ))
                 } else if size == std::mem::size_of::<APOInitSystemEffects2>() {
                     Some((
                         offset_of!(APOInitSystemEffects2, AudioProcessingMode),
                         offset_of!(APOInitSystemEffects2, InitializeForDiscoveryOnly),
+                        offset_of!(APOInitSystemEffects2, pDeviceCollection),
                     ))
                 } else {
                     None
                 };
-                if let Some((mode, discovery)) = mode_and_discovery {
+                if let Some((mode, discovery, devices)) = fields {
                     let mode = data.add(mode).cast::<GUID>().read_unaligned();
                     let discovery = data.add(discovery).cast::<BOOL>().read_unaligned();
                     info.push_str(&format!(" mode={mode:?} discovery={}", discovery.as_bool()));
+                    let devices = data.add(devices).cast::<*mut c_void>().read_unaligned();
+                    let endpoint = endpoint_of(devices);
+                    let key = endpoint.as_deref().map_or(0, endpoint_key);
+                    self.endpoint.store(key, Ordering::Relaxed);
+                    info.push_str(&format!(" endpoint={endpoint:?}"));
                 }
             }
         }
@@ -303,9 +336,14 @@ impl MicApo {
             .as_ref()
             .map_or(0, |view| free_dead_claims(view, section::claimer_dead));
         let reader = match (view.as_ref(), locked.mix) {
-            (Some(view), Some((rate, channels))) => {
-                Reader::claim(view, now_ms, std::process::id(), rate, channels)
-            }
+            (Some(view), Some((rate, channels))) => Reader::claim_for(
+                view,
+                now_ms,
+                std::process::id(),
+                self.endpoint.load(Ordering::Relaxed),
+                rate,
+                channels,
+            ),
             _ => None,
         };
         log(&format!(
@@ -401,7 +439,14 @@ impl MicApo {
             if stream.reader.is_none() && now.saturating_sub(stream.last_claim_ms) >= CLAIM_RETRY_MS
             {
                 stream.last_claim_ms = now;
-                stream.reader = Reader::claim(&view, now_ms, std::process::id(), rate, channels);
+                stream.reader = Reader::claim_for(
+                    &view,
+                    now_ms,
+                    std::process::id(),
+                    self.endpoint.load(Ordering::Relaxed),
+                    rate,
+                    channels,
+                );
             }
             if let Some(reader) = stream.reader.as_mut() {
                 if dst.align_offset(std::mem::align_of::<f32>()) == 0 {

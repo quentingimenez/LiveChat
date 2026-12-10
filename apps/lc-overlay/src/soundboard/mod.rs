@@ -30,7 +30,7 @@ pub mod sync;
 pub mod voice;
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use lc_audio::levels::LevelCell;
@@ -175,6 +175,9 @@ pub struct SoundboardState {
     voice: Mutex<Option<voice::VoiceThread>>,
     /// The level meter of the settings.
     meter: meter::Meter,
+    /// How many times Windows or a change of the component changed the
+    /// microphones: the voice thread looks at them again after each.
+    mic_changes: AtomicU64,
     /// Tells the board when Windows changes the microphones.
     #[cfg(windows)]
     mic_watch: Mutex<Option<lc_win_audio::CaptureWatch>>,
@@ -207,9 +210,20 @@ impl SoundboardState {
             voice_level: Arc::new(LevelCell::default()),
             voice: Mutex::new(None),
             meter: meter::Meter::new(),
+            mic_changes: AtomicU64::new(0),
             #[cfg(windows)]
             mic_watch: Mutex::new(None),
         }
+    }
+
+    /// Windows or a change of the component changed the microphones.
+    pub fn microphones_changed(&self) {
+        self.mic_changes.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// How many times the microphones changed so far.
+    pub fn microphone_changes(&self) -> u64 {
+        self.mic_changes.load(Ordering::Acquire)
     }
 
     /// The level of the sounds sent to the microphone, in dBFS after its
@@ -727,14 +741,18 @@ pub fn init(app: &AppHandle<Wry>) {
     *lock(&state.voice) = voice::start(app, state.voice_level());
     // The board hears each time Windows changes the microphones, for the
     // Soundboard tab's banner and the microphone the settings' level meter
-    // follows. Without the watch, they still read their state when they
-    // show and when the window comes back to the front. The
+    // follows, and the voice thread looks at the one it learns from again.
+    // Without the watch, the board still reads their state when it shows
+    // and when the window comes back to the front. The
     // start never waits for the audio service: a refusal reaches the log
     // later.
     #[cfg(windows)]
     {
         let board = app.clone();
-        let tell = move || emit_to_board(&board, EVENT_MIC_DEVICES_CHANGED, ());
+        let tell = move || {
+            board.state::<SoundboardState>().microphones_changed();
+            emit_to_board(&board, EVENT_MIC_DEVICES_CHANGED, ());
+        };
         let unwatched = |error: String| tracing::warn!(%error, "changements des micros non suivis");
         if let Err(error) = state.watch_microphones(tell, unwatched) {
             unwatched(error);
@@ -1271,6 +1289,19 @@ mod tests {
         assert_eq!(state.voice_level().load(), None);
         state.voice_level.store(Some(-31.5));
         assert_eq!(state.voice_level().load(), Some(-31.5));
+    }
+
+    // The voice thread looks at the microphones again after each change
+    // (`voice::MicFollow`): each one counts.
+    #[test]
+    fn each_change_of_the_microphones_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = SoundboardState::with_cache_dir(dir.path().to_path_buf());
+        assert_eq!(state.microphone_changes(), 0);
+        state.microphones_changed();
+        assert_eq!(state.microphone_changes(), 1);
+        state.microphones_changed();
+        assert_eq!(state.microphone_changes(), 2);
     }
 
     #[test]

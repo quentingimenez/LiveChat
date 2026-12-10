@@ -4,6 +4,7 @@
 #![allow(dead_code, unsafe_code)]
 
 use std::ffi::c_void;
+use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::OnceLock;
 
@@ -15,17 +16,24 @@ use lc_mic_ring::{
     SECTION_BYTES, TAP_OFFSET, TAP_SAMPLES,
 };
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, INVALID_HANDLE_VALUE, S_FALSE, S_OK,
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY,
+    HANDLE, INVALID_HANDLE_VALUE, S_FALSE, S_OK,
 };
 use windows::Win32::Media::Audio::Apo::{
-    APOInitSystemEffects2, IAudioMediaType, IAudioMediaType_Impl, IAudioProcessingObject,
-    IAudioProcessingObjectConfiguration, IAudioProcessingObjectRT, APO_BUFFER_FLAGS,
-    APO_CONNECTION_BUFFER_TYPE, APO_CONNECTION_DESCRIPTOR, APO_CONNECTION_PROPERTY,
-    UNCOMPRESSEDAUDIOFORMAT,
+    APOInitSystemEffects2, APOInitSystemEffects3, IAudioMediaType, IAudioMediaType_Impl,
+    IAudioProcessingObject, IAudioProcessingObjectConfiguration, IAudioProcessingObjectRT,
+    APO_BUFFER_FLAGS, APO_CONNECTION_BUFFER_TYPE, APO_CONNECTION_DESCRIPTOR,
+    APO_CONNECTION_PROPERTY, UNCOMPRESSEDAUDIOFORMAT,
 };
 use windows::Win32::Media::Audio::WAVEFORMATEX;
+use windows::Win32::Media::Audio::{
+    IMMDevice, IMMDeviceCollection, IMMDeviceCollection_Impl, IMMDevice_Impl, DEVICE_STATE,
+    DEVICE_STATE_ACTIVE,
+};
 use windows::Win32::Media::Multimedia::{KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, WAVE_FORMAT_IEEE_FLOAT};
 use windows::Win32::System::Com::IClassFactory;
+use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+use windows::Win32::System::Com::{CoTaskMemAlloc, CLSCTX, STGM};
 use windows::Win32::System::Memory::{
     CreateFileMappingW, MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, FILE_MAP_READ,
     FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READWRITE,
@@ -35,6 +43,8 @@ use windows::Win32::System::Registry::{
     RegOverridePredefKey, RegSetValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
     KEY_ALL_ACCESS, REG_DWORD, REG_OPTION_VOLATILE, REG_SZ, REG_VALUE_TYPE,
 };
+use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
+use windows_core::PWSTR;
 use windows_core::{
     implement, IUnknown, IUnknown_Vtbl, Interface, Ref, BOOL, GUID, HRESULT, HSTRING, PCWSTR,
 };
@@ -44,6 +54,61 @@ const PCM: GUID = GUID::from_u128(0x0000_0001_0000_0010_8000_00aa_0038_9b71);
 
 pub type GetClassObject =
     unsafe extern "system" fn(*const GUID, *const GUID, *mut *mut c_void) -> HRESULT;
+
+// ---------------------------------------------------------------- devices
+
+/// A device of the collection the engine initialises the APO with.
+#[implement(IMMDevice)]
+pub struct FakeDevice {
+    id: String,
+}
+
+impl IMMDevice_Impl for FakeDevice_Impl {
+    fn Activate(
+        &self,
+        _iid: *const GUID,
+        _context: CLSCTX,
+        _params: *const PROPVARIANT,
+        _out: *mut *mut c_void,
+    ) -> windows_core::Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+
+    fn OpenPropertyStore(&self, _access: STGM) -> windows_core::Result<IPropertyStore> {
+        Err(E_NOTIMPL.into())
+    }
+
+    /// The ID in memory of the COM allocator, which the caller frees.
+    fn GetId(&self) -> windows_core::Result<PWSTR> {
+        let wide: Vec<u16> = self.id.encode_utf16().chain([0]).collect();
+        let raw = unsafe { CoTaskMemAlloc(wide.len() * 2) }.cast::<u16>();
+        if raw.is_null() {
+            return Err(E_OUTOFMEMORY.into());
+        }
+        unsafe { std::ptr::copy_nonoverlapping(wide.as_ptr(), raw, wide.len()) };
+        Ok(PWSTR(raw))
+    }
+
+    fn GetState(&self) -> windows_core::Result<DEVICE_STATE> {
+        Ok(DEVICE_STATE_ACTIVE)
+    }
+}
+
+#[implement(IMMDeviceCollection)]
+pub struct FakeDevices {
+    ids: Vec<String>,
+}
+
+impl IMMDeviceCollection_Impl for FakeDevices_Impl {
+    fn GetCount(&self) -> windows_core::Result<u32> {
+        Ok(self.ids.len() as u32)
+    }
+
+    fn Item(&self, index: u32) -> windows_core::Result<IMMDevice> {
+        let id = self.ids.get(index as usize).ok_or(E_INVALIDARG)?;
+        Ok(FakeDevice { id: id.clone() }.into())
+    }
+}
 
 // ------------------------------------------------------------- media types
 
@@ -227,6 +292,49 @@ impl Apo {
     pub fn plain(factory: &IClassFactory) -> Apo {
         let unknown: IUnknown = unsafe { factory.CreateInstance(None) }.unwrap();
         Apo::from_unknown(&unknown)
+    }
+
+    /// Initialises the APO as the engine does for a microphone: the last
+    /// device of the collection (`ids`, in order) is its endpoint; in the
+    /// structure of Windows 11 (`three`) or of Windows 10.
+    pub fn initialize_for(&self, ids: &[&str], three: bool) {
+        let devices: IMMDeviceCollection = FakeDevices {
+            ids: ids.iter().map(|id| (*id).to_owned()).collect(),
+        }
+        .into();
+        let hr = if three {
+            let mut init = APOInitSystemEffects3::default();
+            init.APOInit.cbSize = std::mem::size_of::<APOInitSystemEffects3>() as u32;
+            init.APOInit.clsid = CLSID;
+            init.pDeviceCollection = ManuallyDrop::new(Some(devices));
+            let hr = unsafe { self.initialize_raw(&init) };
+            unsafe { ManuallyDrop::drop(&mut init.pDeviceCollection) };
+            hr
+        } else {
+            let mut init = APOInitSystemEffects2::default();
+            init.APOInit.cbSize = std::mem::size_of::<APOInitSystemEffects2>() as u32;
+            init.APOInit.clsid = CLSID;
+            init.pDeviceCollection = ManuallyDrop::new(Some(devices));
+            let hr = unsafe { self.initialize_raw(&init) };
+            unsafe { ManuallyDrop::drop(&mut init.pDeviceCollection) };
+            hr
+        };
+        assert_eq!(hr, S_OK);
+    }
+
+    /// `Initialize` with the bytes of `init`.
+    ///
+    /// # Safety
+    /// `init` is one of the engine's initialisation structures.
+    unsafe fn initialize_raw<T>(&self, init: &T) -> HRESULT {
+        let initialize = self.apo.vtable().Initialize;
+        unsafe {
+            initialize(
+                self.apo.as_raw(),
+                std::mem::size_of::<T>() as u32,
+                (init as *const T).cast::<u8>(),
+            )
+        }
     }
 
     pub fn initialize(&self) {

@@ -12,10 +12,10 @@
 use std::cell::{Cell, RefCell};
 
 use lc_mic_ring::{
-    beat, free_dead_claims, header_layout, is_valid_sid, process_block, produce, read_tap,
-    section_sddl, set_gain, set_voice_muted, snapshot, Block, Field, LayoutError, LiveSlot,
-    OwnedRing, Reader, SlotTrouble, SlotWatch, View, LAYOUT_HASH, LAYOUT_VERSION, MAX_READERS,
-    PRODUCER_TIMEOUT_MS, RAMP_MS, READER_TIMEOUT_MS, SECTION_NAME,
+    beat, endpoint_key, free_dead_claims, header_layout, is_valid_sid, process_block, produce,
+    read_tap, section_sddl, set_gain, set_tap_endpoint, set_voice_muted, snapshot, Block, Field,
+    LayoutError, LiveSlot, OwnedRing, Reader, SlotTrouble, SlotWatch, View, LAYOUT_HASH,
+    LAYOUT_VERSION, MAX_READERS, PRODUCER_TIMEOUT_MS, RAMP_MS, READER_TIMEOUT_MS, SECTION_NAME,
 };
 
 const RATE: u32 = 48_000;
@@ -1180,6 +1180,176 @@ fn releasing_the_tap_owner_frees_the_tap() {
     assert_eq!(snapshot(&view, 1_000).tap_owner, None);
 }
 
+/// Microphones as Windows names them (`IMMDevice::GetId`).
+const HEADSET: &str = "{0.0.1.00000000}.{8f0c7c3e-1f2a-4b5c-9d6e-0a1b2c3d4e5f}";
+const WEBCAM: &str = "{0.0.1.00000000}.{11111111-2222-3333-4444-555555555555}";
+
+/// A reader of the microphone `id`, claimed at 1 s.
+fn reader_of(view: &View<'_>, id: &str) -> Reader {
+    Reader::claim_for(view, 1_000, PID, endpoint_key(id), RATE, 1).unwrap()
+}
+
+/// One block of two frames of `level` from `reader` at `now_ms`.
+fn says(view: &View<'_>, reader: &mut Reader, now_ms: u64, level: f32) {
+    let mut buf = [level; 2];
+    process_block(view, reader, now_ms, &mut buf);
+}
+
+/// What the tap received since `from`, and where the next read starts.
+fn tapped(view: &View<'_>, from: u64) -> (Vec<f32>, u64) {
+    let mut out = Vec::new();
+    let next = read_tap(view, from, &mut out).next;
+    (out, next)
+}
+
+fn all_close(samples: &[f32], level: f32) -> bool {
+    samples.iter().all(|&x| close(x, level))
+}
+
+// The overlay learns the voice from the tap: it carries the microphone the
+// overlay chose (Windows' default when it is equipped), not the first one
+// an application opened.
+#[test]
+fn the_tap_carries_the_chosen_microphone_whatever_order_they_were_claimed_in() {
+    let owned = ring(64, 64);
+    let view = owned.view();
+    // Discord opened the webcam first; the voice is the headset's.
+    let mut webcam = reader_of(&view, WEBCAM);
+    let mut headset = reader_of(&view, HEADSET);
+    set_tap_endpoint(&view, endpoint_key(HEADSET));
+    says(&view, &mut webcam, 1_001, 0.8);
+    says(&view, &mut headset, 1_001, 0.1);
+    says(&view, &mut webcam, 1_002, 0.8);
+    assert_eq!(snapshot(&view, 1_002).tap_owner, Some(headset.slot()));
+    let (samples, next) = tapped(&view, 0);
+    assert_eq!(next, 2, "{samples:?}");
+    assert!(all_close(&samples, 0.1), "{samples:?}");
+}
+
+#[test]
+fn a_change_of_the_chosen_microphone_hands_the_tap_over_at_once() {
+    let owned = ring(64, 64);
+    let view = owned.view();
+    let mut headset = reader_of(&view, HEADSET);
+    let mut webcam = reader_of(&view, WEBCAM);
+    set_tap_endpoint(&view, endpoint_key(HEADSET));
+    says(&view, &mut headset, 1_001, 0.1);
+    says(&view, &mut webcam, 1_001, 0.8);
+    let (samples, from) = tapped(&view, 0);
+    assert!(
+        samples.len() == 2 && all_close(&samples, 0.1),
+        "{samples:?}"
+    );
+    // The webcam becomes the voice's while the headset still beats: the
+    // tap moves at its next block, not a reader timeout later.
+    set_tap_endpoint(&view, endpoint_key(WEBCAM));
+    says(&view, &mut headset, 1_002, 0.1);
+    says(&view, &mut webcam, 1_002, 0.8);
+    assert_eq!(snapshot(&view, 1_002).tap_owner, Some(webcam.slot()));
+    let (samples, from) = tapped(&view, from);
+    assert!(
+        samples.len() == 2 && all_close(&samples, 0.8),
+        "{samples:?}"
+    );
+    // And back.
+    set_tap_endpoint(&view, endpoint_key(HEADSET));
+    says(&view, &mut webcam, 1_003, 0.8);
+    says(&view, &mut headset, 1_003, 0.1);
+    assert_eq!(snapshot(&view, 1_003).tap_owner, Some(headset.slot()));
+    let (samples, _) = tapped(&view, from);
+    assert!(
+        samples.len() == 2 && all_close(&samples, 0.1),
+        "{samples:?}"
+    );
+}
+
+#[test]
+fn a_reader_of_an_unknown_microphone_writes_the_tap_only_while_none_is_chosen() {
+    let owned = ring(64, 64);
+    let view = owned.view();
+    let mut unknown = Reader::claim(&view, 1_000, PID, RATE, 1).unwrap();
+    let mut headset = reader_of(&view, HEADSET);
+    // None chosen: the first live reader keeps the tap, whatever its
+    // microphone.
+    says(&view, &mut unknown, 1_001, 0.3);
+    says(&view, &mut headset, 1_001, 0.1);
+    assert_eq!(snapshot(&view, 1_001).tap_owner, Some(unknown.slot()));
+    let (samples, from) = tapped(&view, 0);
+    assert!(
+        samples.len() == 2 && all_close(&samples, 0.3),
+        "{samples:?}"
+    );
+    // One chosen: only its readers write.
+    set_tap_endpoint(&view, endpoint_key(HEADSET));
+    says(&view, &mut unknown, 1_002, 0.3);
+    says(&view, &mut headset, 1_002, 0.1);
+    let (samples, from) = tapped(&view, from);
+    assert!(
+        samples.len() == 2 && all_close(&samples, 0.1),
+        "{samples:?}"
+    );
+    // One chosen that no application opened: the tap stays silent.
+    set_tap_endpoint(&view, endpoint_key(WEBCAM));
+    says(&view, &mut unknown, 1_003, 0.3);
+    says(&view, &mut headset, 1_003, 0.1);
+    let (samples, from) = tapped(&view, from);
+    assert!(samples.is_empty(), "{samples:?}");
+    // None chosen again: the live holder keeps it.
+    set_tap_endpoint(&view, 0);
+    says(&view, &mut unknown, 1_004, 0.3);
+    says(&view, &mut headset, 1_004, 0.1);
+    assert_eq!(snapshot(&view, 1_004).tap_owner, Some(headset.slot()));
+    let (samples, _) = tapped(&view, from);
+    assert!(
+        samples.len() == 2 && all_close(&samples, 0.1),
+        "{samples:?}"
+    );
+}
+
+#[test]
+fn a_reader_keeps_its_microphone_in_its_slot_and_through_a_reclaim() {
+    let owned = ring(64, 64);
+    let view = owned.view();
+    let mut headset = reader_of(&view, HEADSET);
+    let endpoint = field(&view, "endpoint", Some(headset.slot()));
+    assert_eq!(endpoint.load(), endpoint_key(HEADSET));
+    set_tap_endpoint(&view, endpoint_key(HEADSET));
+    // Its slot lost, then claimed again at its next block: still the
+    // headset's, so it still writes the tap.
+    headset.release(&view);
+    says(&view, &mut headset, 1_001, 0.1);
+    assert!(headset.owns(&view));
+    let endpoint = field(&view, "endpoint", Some(headset.slot()));
+    assert_eq!(endpoint.load(), endpoint_key(HEADSET));
+    let (samples, _) = tapped(&view, 0);
+    assert!(
+        samples.len() == 2 && all_close(&samples, 0.1),
+        "{samples:?}"
+    );
+    // A reader of an unknown microphone leaves none in its slot.
+    let other = Reader::claim(&view, 1_000, PID, RATE, 1).unwrap();
+    assert_eq!(field(&view, "endpoint", Some(other.slot())).load(), 0);
+}
+
+#[test]
+fn an_endpoint_key_names_one_microphone_whatever_the_case_and_is_never_zero() {
+    assert_eq!(endpoint_key(HEADSET), endpoint_key(&HEADSET.to_uppercase()));
+    assert_ne!(endpoint_key(HEADSET), endpoint_key(WEBCAM));
+    for id in ["", "a", HEADSET, WEBCAM] {
+        assert_ne!(endpoint_key(id), 0, "{id:?}");
+    }
+    // FNV-1a over the bytes, ASCII letters lowered: the APO and the overlay
+    // of two releases name a microphone alike.
+    assert_eq!(endpoint_key(""), 0xcbf2_9ce4_8422_2325);
+    assert_eq!(endpoint_key("a"), 0xaf63_dc4c_8601_ec8c);
+    assert_eq!(endpoint_key("A"), 0xaf63_dc4c_8601_ec8c);
+    assert_ne!(
+        endpoint_key("É"),
+        endpoint_key("é"),
+        "only ASCII is lowered"
+    );
+}
+
 #[test]
 fn snapshot_reports_every_counter_and_the_peaks() {
     let owned = ring(64, 64);
@@ -1335,6 +1505,7 @@ fn layout_v2_is_pinned() {
             ("write_pos", 80),
             ("peak_out_bits", 88),
             ("playing", 92),
+            ("endpoint", 96),
         ]
         .map(move |(name, offset)| (name, base + offset))
     };
@@ -1349,14 +1520,15 @@ fn layout_v2_is_pinned() {
         ("next_lease", 28),
         ("producer_heartbeat_ms", 32),
         ("tap_write_pos", 40),
+        ("tap_endpoint", 48),
     ];
     for i in 0..MAX_READERS {
-        want.extend(slot(48 + 96 * i));
+        want.extend(slot(56 + 104 * i));
     }
     assert_eq!(lc_mic_ring::header_layout(), want);
-    assert_eq!(lc_mic_ring::header_size(), 48 + 96 * 8);
+    assert_eq!(lc_mic_ring::header_size(), 56 + 104 * 8);
     // Changes with any field, width or size above (computed at build).
-    assert_eq!(LAYOUT_HASH, 0x0ff0_9b5e);
+    assert_eq!(LAYOUT_HASH, 0xa29f_ba25);
     assert_eq!(SECTION_NAME, r"Global\LiveChat.MicRing.v2");
 }
 

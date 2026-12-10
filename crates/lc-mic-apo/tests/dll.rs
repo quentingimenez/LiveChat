@@ -19,7 +19,8 @@ use common::{
 };
 use lc_mic_ring::install::APO_VERSION;
 use lc_mic_ring::{
-    beat, header_layout, produce, snapshot, Reader, MAX_READERS, PRODUCER_TIMEOUT_MS,
+    beat, endpoint_key, header_layout, produce, read_tap, set_tap_endpoint, snapshot, Reader,
+    MAX_READERS, PRODUCER_TIMEOUT_MS,
 };
 use windows::Win32::Foundation::{
     CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, HMODULE, S_FALSE, S_OK,
@@ -677,6 +678,44 @@ impl Drop for Guarded {
     fn drop(&mut self) {
         use windows::Win32::System::Memory::{VirtualFree, MEM_RELEASE};
         unsafe { VirtualFree(self.base, 0, MEM_RELEASE) }.unwrap();
+    }
+}
+
+/// The engine names the microphone it initialises the APO for (the last
+/// device of its collection): the APO's reader carries it, so its clean
+/// microphone reaches the tap while the overlay names that microphone (the
+/// voice's), and leaves it when the overlay names another.
+#[test]
+fn the_tap_holds_the_microphone_the_apo_serves_only_while_it_is_chosen() {
+    const HEADSET: &str = "{0.0.1.00000000}.{8f0c7c3e-1f2a-4b5c-9d6e-0a1b2c3d4e5f}";
+    const OTHER: &str = "{0.0.1.00000000}.{11111111-2222-3333-4444-555555555555}";
+    let _serial = serial();
+    for three in [true, false] {
+        let apo = Apo::plain(&apo_factory());
+        apo.initialize_for(&[OTHER, HEADSET], three);
+        assert_eq!(apo.lock(&float(48_000, 1), 4), S_OK);
+        let section =
+            ProducerSection::open(common::use_test_section()).expect("the APO created its section");
+        let view = section.view();
+        let input = [0.25f32; 4];
+        let mut output = [0f32; 4];
+        // Windows writes an endpoint ID in either case.
+        set_tap_endpoint(&view, endpoint_key(&HEADSET.to_uppercase()));
+        let from = read_tap(&view, u64::MAX, &mut Vec::new()).next;
+        apo.process(&input, &mut output, 1, BUFFER_VALID);
+        let mut tapped = Vec::new();
+        let from = read_tap(&view, from, &mut tapped).next;
+        assert_eq!(tapped, input, "Windows 11's structure: {three}");
+        set_tap_endpoint(&view, endpoint_key(OTHER));
+        apo.process(&input, &mut output, 1, BUFFER_VALID);
+        let mut tapped = Vec::new();
+        read_tap(&view, from, &mut tapped);
+        assert!(
+            tapped.is_empty(),
+            "Windows 11's structure: {three}: {tapped:?}"
+        );
+        set_tap_endpoint(&view, 0);
+        assert_eq!(apo.unlock(), S_OK);
     }
 }
 

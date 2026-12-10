@@ -134,6 +134,13 @@ pub fn set_gain(view: &View<'_>, gain: f32) {
         .store(sanitize_gain(gain).to_bits(), Ordering::Relaxed);
 }
 
+/// Names the microphone the tap carries from the readers' next blocks on:
+/// `endpoint` is its [`crate::endpoint_key`]; 0 names none (the first
+/// reader keeps the tap then, whatever its microphone).
+pub fn set_tap_endpoint(view: &View<'_>, endpoint: u64) {
+    view.header.tap_endpoint.store(endpoint, Ordering::Relaxed);
+}
+
 /// Appends the clean-microphone samples written since `from` to `out` (at
 /// most one tap ring) and returns the position to continue from. A position
 /// from the future (hostile, or a reset section) restarts at the current one.

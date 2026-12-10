@@ -29,6 +29,8 @@ pub enum Block {
 pub struct Reader {
     slot: usize,
     lease: u64,
+    /// The [`crate::endpoint_key`] of the microphone, 0 when unknown.
+    endpoint: u64,
     rate: u32,
     channels: u32,
     /// Length of a ramp in frames (at least 1).
@@ -89,6 +91,9 @@ impl Reader {
     /// takes over a claim in progress, whose claimer may only have stalled.
     /// `pid` is the claiming process: a claim whose process died is freed
     /// by `free_dead_claims`.
+    ///
+    /// The reader's microphone is unknown: it writes the tap only while the
+    /// overlay names none ([`Reader::claim_for`] names it).
     pub fn claim(
         view: &View<'_>,
         clock: impl Clock,
@@ -96,13 +101,29 @@ impl Reader {
         rate: u32,
         channels: u32,
     ) -> Option<Reader> {
-        Reader::claim_on(view, &clock, pid, rate, channels)
+        Reader::claim_on(view, &clock, pid, 0, rate, channels)
+    }
+
+    /// [`Reader::claim`] for the microphone `endpoint` (its
+    /// [`crate::endpoint_key`], 0 when unknown), which the slot keeps: the
+    /// reader writes the tap while the overlay names that microphone, or
+    /// none.
+    pub fn claim_for(
+        view: &View<'_>,
+        clock: impl Clock,
+        pid: u32,
+        endpoint: u64,
+        rate: u32,
+        channels: u32,
+    ) -> Option<Reader> {
+        Reader::claim_on(view, &clock, pid, endpoint, rate, channels)
     }
 
     fn claim_on(
         view: &View<'_>,
         clock: &impl Clock,
         pid: u32,
+        endpoint: u64,
         rate: u32,
         channels: u32,
     ) -> Option<Reader> {
@@ -155,6 +176,7 @@ impl Reader {
             {
                 slot.rate.store(rate, Ordering::Relaxed);
                 slot.channels.store(channels, Ordering::Relaxed);
+                slot.endpoint.store(endpoint, Ordering::Relaxed);
                 for counter in [
                     &slot.process_calls,
                     &slot.frames,
@@ -198,6 +220,7 @@ impl Reader {
                 return Some(Reader {
                     slot: index,
                     lease,
+                    endpoint,
                     rate,
                     channels,
                     ramp,
@@ -244,7 +267,14 @@ impl Reader {
 
     /// Takes a slot again after losing it, keeping the ramp state.
     fn reclaim(&mut self, view: &View<'_>, clock: &impl Clock) -> bool {
-        match Reader::claim_on(view, clock, claimer(self.lease), self.rate, self.channels) {
+        match Reader::claim_on(
+            view,
+            clock,
+            claimer(self.lease),
+            self.endpoint,
+            self.rate,
+            self.channels,
+        ) {
             Some(fresh) => {
                 self.slot = fresh.slot;
                 self.lease = fresh.lease;
@@ -307,8 +337,19 @@ pub fn free_dead_claims(view: &View<'_>, mut dead: impl FnMut(u32) -> bool) -> u
 
 /// Writes the clean microphone (mono average, before any change) to the
 /// tap if this reader owns it, taking it over from a free or stale owner.
+///
+/// While the overlay names a microphone (`tap_endpoint`), only that
+/// microphone's readers write, and one takes the tap at once from a reader
+/// of another microphone, live or not: the tap moves with the overlay's
+/// choice, whatever order the applications opened the microphones in. A
+/// block of the former microphone already being written when the choice
+/// changes may still end in the tap.
 fn write_tap(view: &View<'_>, reader: &Reader, clock: &impl Clock, buf: &[f32], channels: usize) {
     let h = view.header;
+    let wanted = h.tap_endpoint.load(Ordering::Relaxed);
+    if wanted != 0 && reader.endpoint != wanted {
+        return;
+    }
     let me = reader.tap_id();
     let owner = h.tap_owner.load(Ordering::Acquire);
     if owner != me {
@@ -316,7 +357,9 @@ fn write_tap(view: &View<'_>, reader: &Reader, clock: &impl Clock, buf: &[f32], 
             .checked_sub(TAP_OWNER_FIRST)
             .and_then(|i| usize::try_from(i).ok())
             .and_then(|i| view.slot(i));
-        let takeable = holder.is_none_or(|slot| !slot.is_live(clock));
+        let takeable = holder.is_none_or(|slot| {
+            !slot.is_live(clock) || (wanted != 0 && slot.endpoint.load(Ordering::Relaxed) != wanted)
+        });
         if !takeable
             || h.tap_owner
                 .compare_exchange(owner, me, Ordering::AcqRel, Ordering::Acquire)

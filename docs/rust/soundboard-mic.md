@@ -39,7 +39,8 @@ dans `lc-win-audio`, `lc-mic-apo` et l'assistant.
   version, une empreinte de la disposition (`LAYOUT_HASH`, calculée à la compilation : nom,
   position et taille de chaque champ, tailles qui placent les slots et les anneaux, et constantes
   du protocole `PROTOCOL` : bits du bail, de `playing` et de `tap_owner`, codage `f32` du gain et
-  des échantillons, unité de l'horloge, délais des battements). La compilation vérifie que les
+  des échantillons, unité de l'horloge, délais des battements, nom d'un micro par
+  `endpoint_key`). La compilation vérifie que les
   champs listés couvrent chaque octet de l'en-tête et d'un slot : aucun champ ajouté n'échappe à
   l'empreinte. Une section de la même version disposée autrement, laissée par une compilation
   entre deux sorties, est traitée comme une section d'une autre version : l'APO la réinitialise
@@ -51,6 +52,15 @@ dans `lc-win-audio`, `lc-mic-apo` et l'assistant.
   côté d'une autre en mode par défaut) ; chaque instance prend un slot de lecteur de la même
   section. L'assistant accepte au plus `MAX_ENDPOINTS` micros (4), la moitié des slots
   (`MAX_READERS`, 8) : chacun peut recevoir la soundboard dans deux modes à la fois.
+- **La copie de la voix propre** (le tap, lue par l'enregistreur et par la voix apprise) ne
+  porte qu'un micro. L'APO lit le sien à `Initialize` (dernier périphérique de
+  `pDeviceCollection`, l'endpoint) et le garde dans son slot (`endpoint`, clé
+  `endpoint_key` de l'ID, insensible à la casse comme Windows) ; l'overlay écrit dans
+  l'en-tête le micro qu'il veut (`tap_endpoint`, celui de `voice_mic`). Seules les instances
+  de ce micro écrivent la copie, et l'une d'elles la prend aussitôt à une instance d'un autre
+  micro, quel que soit l'ordre d'ouverture des applications. Tant que l'overlay n'en nomme
+  aucun (0), la première instance vivante la garde, comme en v1. Un bloc de l'ancien micro
+  déjà en cours d'écriture au moment du changement peut encore y finir.
 - **Un anneau par lecteur**, au format de son flux (48 kHz, 44,1 kHz, 16 kHz…) : l'overlay
   rend le mixage une fois et le rééchantillonne pour chaque lecteur (« Remplissage du micro »
   dans [`soundboard-engine.md`](soundboard-engine.md)). L'APO lit son anneau et l'ajoute à la
@@ -212,7 +222,9 @@ Le vu-mètre de « Suivre ma voix » (section « Soundboard », voir `soundboard
 dans `soundboard/mic_setup.rs`) et donne dans `voiceEndpoint` de `mic_setup_status` : le
 micro par défaut de Windows s'il est équipé, branché et activé, sinon le premier micro
 équipé, branché et activé dans l'ordre de Windows, sinon aucun (`mic_failed`). C'est le
-choix retenu par l'utilisateur. Le gain appris vaut pour tous les micros équipés. La page
+choix retenu par l'utilisateur. La voix est apprise sur ce même micro (le fil de la voix demande
+sa copie à l'APO, voir `soundboard-engine.md`), et le gain appris vaut pour tous les micros
+équipés. La page
 relit l'état quand Windows change les micros (`overlay://mic-devices-changed`, nouveau micro
 par défaut compris) et quand la fenêtre revient au premier plan, tant qu'elle est affichée ;
 si le micro choisi change, le vu-mètre repart sur le nouveau.
@@ -388,6 +400,7 @@ de l'assistant (elle demande l'accord administrateur et redémarre le son) :
 | Débrancher le seul micro équipé | Case « débranché », bandeau de l'onglet Soundboard |
 | Débrancher puis rebrancher le micro équipé, onglet Soundboard affiché, fenêtre au premier plan | Le bandeau paraît puis disparaît en une à deux secondes, sans changer d'onglet |
 | Deux micros équipés, Paramètres affichés en « Suivre ma voix », changer le micro par défaut de Windows de l'un à l'autre | Le vu-mètre repart en une à deux secondes et mesure la voix dans le nouveau micro par défaut |
+| Deux micros équipés, Discord ouvert d'abord sur celui qui n'est pas le micro par défaut, puis le micro par défaut ouvert, parler | `overlay.log` nomme le micro par défaut (« micro de la voix ») ; la barre de la voix suit le micro par défaut, pas celui de Discord |
 | Overlay tué pendant un son | Le micro repasse tel quel en moins de 300 ms |
 | Désactiver puis Réactiver | Micro intact, puis soundboard de nouveau entendue |
 | Tout retirer | FxProperties identiques au relevé d'avant l'installation ; DLL et clés supprimées |

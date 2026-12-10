@@ -8,6 +8,12 @@
 //! them on what a [`VoiceIo`] gives. The thread that runs it ([`start`]) is
 //! Windows-only (the APO's section): elsewhere nothing is learned. Only the
 //! number is kept: no sample outlives the 400 ms block being measured.
+//!
+//! The voice is learned from one microphone: the one « Suivre ma voix »
+//! follows ([`super::mic_setup::voice_mic`]). The thread asks the tap for
+//! it ([`lc_mic_ring::set_tap_endpoint`]), whatever order the applications
+//! opened the microphones in, looks at the microphones again after each
+//! change ([`MicFollow`]), and learns nothing while none is followed.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -39,6 +45,9 @@ const FINAL_STEP_DB: f32 = 0.05;
 const EPSILON_DB: f32 = 1e-3;
 /// How often a stopping thread checks its flag.
 const STOP_CHECK: Duration = Duration::from_millis(20);
+/// A look at the microphones that failed (the helper did) is made again
+/// this long after.
+pub const MIC_RETRY_MS: u64 = 30_000;
 
 /// `lufs` rounded to 0.1, as it is saved.
 fn rounded(lufs: f32) -> f32 {
@@ -205,6 +214,39 @@ impl VoiceTap {
     }
 }
 
+/// When the voice thread looks at the microphones again (the helper's
+/// view, slow): at its first look, after each change Windows or a change
+/// of the component told, and [`MIC_RETRY_MS`] after a look that failed.
+#[derive(Debug, Default)]
+pub struct MicFollow {
+    /// The count of changes the last look was made for.
+    seen: Option<u64>,
+    /// When a failed look is made again.
+    retry_at: Option<u64>,
+}
+
+impl MicFollow {
+    /// Whether to look now, at `now_ms`, the microphones having changed
+    /// `changes` times so far.
+    pub fn due(&mut self, changes: u64, now_ms: u64) -> bool {
+        let due = self.seen != Some(changes) || self.retry_at.is_some_and(|at| now_ms >= at);
+        if due {
+            self.seen = Some(changes);
+            self.retry_at = None;
+        }
+        due
+    }
+
+    /// What the look made at `now_ms` found (`None`: it failed, it is made
+    /// again later), handed on.
+    pub fn found(&mut self, key: Option<u64>, now_ms: u64) -> Option<u64> {
+        if key.is_none() {
+            self.retry_at = Some(now_ms.saturating_add(MIC_RETRY_MS));
+        }
+        key
+    }
+}
+
 /// Saves the voice's loudness in the settings (the same lock and file as
 /// `settings_set`), then the microphone gain follows it; gives the value
 /// saved, or `None` when the write failed.
@@ -309,6 +351,11 @@ pub trait VoiceIo {
     fn save(&mut self, lufs: f32) -> Option<Option<f32>>;
     /// Milliseconds since the thread started.
     fn now_ms(&self) -> u64;
+    /// The microphone « Suivre ma voix » follows, when a look at the
+    /// microphones found it anew ([`MicFollow`]): its
+    /// [`lc_mic_ring::endpoint_key`], 0 for none; `None` when nothing was
+    /// looked at or found (the last one found holds).
+    fn voice_mic(&mut self) -> Option<u64>;
     /// Waits `duration`, or less once stopping: `false` then.
     fn wait(&mut self, duration: Duration) -> bool;
 }
@@ -317,11 +364,13 @@ pub trait VoiceIo {
 /// is there, looks for it every [`RETRY`] otherwise, and stores the
 /// voice's level in `level`; saves the estimate when due against `saved`
 /// (the settings' value: only this thread writes it), and the last one
-/// when stopped.
+/// when stopped. The tap is asked for the microphone [`VoiceIo::voice_mic`]
+/// found at each read; while it found none, nothing is learned nor shown.
 pub fn learn<I: VoiceIo>(io: &mut I, mut saved: Option<f32>, level: &LevelCell) {
     let mut link: Option<I::Link> = None;
     let mut tap = VoiceTap::default();
     let mut tracker = VoiceTracker::new();
+    let mut followed = 0u64;
     loop {
         if link.is_none() {
             match io.open() {
@@ -340,8 +389,22 @@ pub fn learn<I: VoiceIo>(io: &mut I, mut saved: Option<f32>, level: &LevelCell) 
             }
         }
         if let Some(open) = &link {
-            let audible = io.audible();
-            tap.feed(&io.view(open), &mut tracker, audible, io.now_ms());
+            if let Some(mic) = io.voice_mic() {
+                if mic != followed {
+                    // Another microphone: what the tap holds is the
+                    // former's, and a new stream starts.
+                    followed = mic;
+                    tap.restart();
+                    tracker.restart();
+                }
+            }
+            let view = io.view(open);
+            // Every read: a section created again starts with none.
+            lc_mic_ring::set_tap_endpoint(&view, followed);
+            if followed != 0 {
+                let audible = io.audible();
+                tap.feed(&view, &mut tracker, audible, io.now_ms());
+            }
         }
         level.store(tracker.level());
         if let Some(lufs) = tracker.pending_save(saved, io.now_ms()) {
@@ -365,6 +428,9 @@ struct WinVoiceIo<'a> {
     app: &'a AppHandle<Wry>,
     stop: &'a Stop,
     started: Instant,
+    /// The setup helper, which tells the microphones the APO is on.
+    helper: Option<std::path::PathBuf>,
+    follow: MicFollow,
 }
 
 #[cfg(windows)]
@@ -391,6 +457,27 @@ impl VoiceIo for WinVoiceIo<'_> {
         u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
+    fn voice_mic(&mut self) -> Option<u64> {
+        let changes = self
+            .app
+            .state::<super::SoundboardState>()
+            .microphone_changes();
+        let now_ms = self.now_ms();
+        if !self.follow.due(changes, now_ms) {
+            return None;
+        }
+        let view = super::mic_setup::read_view(self.helper.as_deref());
+        let key = super::mic_setup::voice_key(&view);
+        match key {
+            Some(_) => tracing::info!(endpoint = ?view.voice_endpoint, "micro de la voix"),
+            None => tracing::warn!(
+                reason = ?view.unavailable_reason,
+                "micro de la voix inconnu"
+            ),
+        }
+        self.follow.found(key, now_ms)
+    }
+
     fn wait(&mut self, duration: Duration) -> bool {
         self.stop.wait(duration)
     }
@@ -403,12 +490,16 @@ fn run(app: &AppHandle<Wry>, stop: &Stop, level: &LevelCell) {
         app,
         stop,
         started: Instant::now(),
+        helper: super::mic_setup::find_helper(app.path().resource_dir().ok().as_deref()),
+        follow: MicFollow::default(),
     };
     learn(&mut io, saved_voice_lufs(app), level);
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
+
     use lc_mic_ring::{process_block, read_tap, OwnedRing, Reader};
 
     use super::*;
@@ -849,23 +940,36 @@ mod tests {
         assert!(ended.load(Ordering::Acquire), "stopped before its end");
     }
 
-    /// The voice: a 1 kHz sine at −30 LUFS in phrases of 9.5 s, each
-    /// followed by a 0.5 s pause.
-    fn phrases(sample: u64) -> f32 {
+    /// A voice: a 1 kHz sine at `lufs` in phrases of 9.5 s, each followed
+    /// by a 0.5 s pause.
+    fn phrases(lufs: f32, sample: u64) -> f32 {
         if sample % 480_000 >= 456_000 {
             return 0.0;
         }
         let t = sample as f64 / f64::from(RATE);
-        amplitude(-30.0) * (std::f64::consts::TAU * 1000.0 * t).sin() as f32
+        amplitude(lufs) * (std::f64::consts::TAU * 1000.0 * t).sin() as f32
     }
 
+    /// The microphone « Suivre ma voix » follows, and another one an
+    /// application opened, as the tap names them.
+    const HEADSET: u64 = 0x4845_4144;
+    const WEBCAM: u64 = 0x5745_4243;
+
     /// The voice thread's system in memory: the APO's section shows up
-    /// after `missing` looks; once open, the APO writes the next 100 ms of
-    /// [`phrases`] to its tap at each wait of [`POLL`]; the thread is
-    /// stopped by its `polls`-th wait.
+    /// after `missing` looks; once open, each APO reader writes the next
+    /// 100 ms of [`phrases`] at its microphone's loudness at each wait of
+    /// [`POLL`] (the tap keeps one of them); the thread is stopped by its
+    /// `polls`-th wait.
     struct FakeVoiceIo {
         section: OwnedRing,
-        reader: Reader,
+        /// The APO's readers in the order they were claimed, each with its
+        /// microphone and how loud it hears the user (LUFS).
+        apos: Vec<(Reader, u64, f32)>,
+        /// What each look at the microphones finds, in turn: the one to
+        /// learn from, or nothing new; nothing new once they run out.
+        mics: VecDeque<Option<u64>>,
+        /// The microphone the tap was asked for, at each wait.
+        tapped: Vec<u64>,
         missing: usize,
         open: bool,
         said: u64,
@@ -883,14 +987,15 @@ mod tests {
     }
 
     impl FakeVoiceIo {
+        /// The headset alone, heard at −30 LUFS, and followed.
         fn new(missing: usize, polls: usize, level: &Arc<LevelCell>) -> FakeVoiceIo {
             let section = OwnedRing::new();
             section.view().reset();
-            let reader =
-                Reader::claim(&section.view(), 1, std::process::id(), RATE, 1).expect("a slot");
             FakeVoiceIo {
                 section,
-                reader,
+                apos: Vec::new(),
+                mics: VecDeque::from([Some(HEADSET)]),
+                tapped: Vec::new(),
                 missing,
                 open: false,
                 said: 0,
@@ -904,6 +1009,31 @@ mod tests {
                 level: Arc::clone(level),
                 levels: Vec::new(),
             }
+            .hearing(&[(HEADSET, -30.0)])
+        }
+
+        /// The APO readers of `mics` (microphone, loudness), claimed in
+        /// that order, instead of the headset alone.
+        fn hearing(mut self, mics: &[(u64, f32)]) -> FakeVoiceIo {
+            self.apos = mics
+                .iter()
+                .map(|&(mic, lufs)| {
+                    let view = self.section.view();
+                    let reader = Reader::claim_for(&view, 1, std::process::id(), mic, RATE, 1)
+                        .expect("a slot");
+                    (reader, mic, lufs)
+                })
+                .collect();
+            self
+        }
+
+        /// The tap's microphone, as the APO reads it in the section.
+        fn tap_endpoint(&self) -> u64 {
+            let index = lc_mic_ring::header_layout()
+                .iter()
+                .position(|(name, _)| *name == "tap_endpoint")
+                .expect("the field");
+            self.section.view().fields()[index].load()
         }
     }
 
@@ -936,15 +1066,26 @@ mod tests {
             self.now
         }
 
+        fn voice_mic(&mut self) -> Option<u64> {
+            self.mics.pop_front().flatten()
+        }
+
         fn wait(&mut self, duration: Duration) -> bool {
             self.levels.push(self.level.load());
+            self.tapped.push(self.tap_endpoint());
             self.waits.push(duration);
             for _ in 0..duration.as_millis() / 10 {
                 self.now += 10;
                 if self.open {
-                    let mut block: Vec<f32> = (self.said..self.said + 480).map(phrases).collect();
+                    let view = self.section.view();
+                    for (reader, _, lufs) in &mut self.apos {
+                        let lufs = *lufs;
+                        let mut block: Vec<f32> = (self.said..self.said + 480)
+                            .map(|sample| phrases(lufs, sample))
+                            .collect();
+                        process_block(&view, reader, self.now, &mut block);
+                    }
                     self.said += 480;
-                    process_block(&self.section.view(), &mut self.reader, self.now, &mut block);
                 }
             }
             self.stopped = self.waits.len() >= self.polls;
@@ -1000,5 +1141,97 @@ mod tests {
         assert!(io.saves.is_empty(), "{:?}", io.saves);
         // Its level is still the microphone's.
         assert!(io.levels.iter().any(Option::is_some));
+    }
+
+    /// The highest level shown over `levels`, in dBFS.
+    fn loudest(levels: &[Option<f32>]) -> f32 {
+        levels.iter().flatten().copied().fold(f32::MIN, f32::max)
+    }
+
+    // Discord opened the webcam first, and it hears the user far louder:
+    // the voice is still learned from the headset « Suivre ma voix »
+    // follows (Windows' default microphone when it is equipped).
+    #[test]
+    fn the_voice_thread_learns_the_followed_microphone_even_opened_second() {
+        let level = Arc::new(LevelCell::default());
+        let mut io = FakeVoiceIo::new(0, 400, &level).hearing(&[(WEBCAM, -10.0), (HEADSET, -30.0)]);
+        learn(&mut io, None, &level);
+        assert!(
+            io.tapped.iter().all(|&mic| mic == HEADSET),
+            "{:?}",
+            io.tapped
+        );
+        let [(saved, false)] = io.saves[..] else {
+            panic!("{:?}", io.saves);
+        };
+        assert!((saved + 30.0).abs() < 0.3, "learned {saved} LUFS");
+        assert!(loudest(&io.levels) < -25.0, "the webcam's level shown");
+    }
+
+    #[test]
+    fn a_change_of_the_followed_microphone_changes_what_is_heard() {
+        let level = Arc::new(LevelCell::default());
+        let mut io = FakeVoiceIo::new(0, 200, &level).hearing(&[(WEBCAM, -10.0), (HEADSET, -30.0)]);
+        // The webcam first, then the headset from the 50th look on (it was
+        // plugged in and became Windows' default), in the middle of a
+        // phrase: what the webcam heard just before is never shown.
+        io.mics = std::iter::once(Some(WEBCAM))
+            .chain(std::iter::repeat_n(None, 49))
+            .chain([Some(HEADSET)])
+            .collect();
+        learn(&mut io, None, &level);
+        assert!(
+            io.tapped[..50].iter().all(|&mic| mic == WEBCAM),
+            "{:?}",
+            io.tapped
+        );
+        assert!(
+            io.tapped[50..].iter().all(|&mic| mic == HEADSET),
+            "{:?}",
+            io.tapped
+        );
+        assert!(loudest(&io.levels[..50]) > -15.0, "the webcam never heard");
+        assert!(
+            loudest(&io.levels[50..]) < -25.0,
+            "the webcam heard after the change"
+        );
+        assert!(loudest(&io.levels[50..]) > -35.0, "the headset never heard");
+    }
+
+    #[test]
+    fn without_a_followed_microphone_nothing_is_learned_nor_shown() {
+        for mics in [vec![], vec![Some(0)]] {
+            let level = Arc::new(LevelCell::default());
+            let mut io = FakeVoiceIo::new(0, 400, &level);
+            io.mics = mics.into();
+            learn(&mut io, None, &level);
+            assert!(io.saves.is_empty(), "{:?}", io.saves);
+            assert!(io.levels.iter().all(Option::is_none), "{:?}", io.levels);
+            // The tap carries any microphone, for the replays.
+            assert!(io.tapped.iter().all(|&mic| mic == 0), "{:?}", io.tapped);
+        }
+    }
+
+    #[test]
+    fn the_microphone_is_looked_at_first_then_after_each_change_or_a_failed_look() {
+        let mut follow = MicFollow::default();
+        assert!(follow.due(0, 0), "the first look");
+        assert_eq!(follow.found(Some(HEADSET), 0), Some(HEADSET));
+        assert!(!follow.due(0, 100_000), "nothing changed");
+        assert!(follow.due(1, 100_000), "a change");
+        assert_eq!(follow.found(Some(WEBCAM), 100_000), Some(WEBCAM));
+        assert!(!follow.due(1, 200_000));
+        // A failed look (the helper failed): looked at again a while
+        // later, not at each poll.
+        assert!(follow.due(2, 200_000));
+        assert_eq!(follow.found(None, 200_000), None);
+        assert!(!follow.due(2, 200_000 + MIC_RETRY_MS - 1));
+        assert!(follow.due(2, 200_000 + MIC_RETRY_MS));
+        assert_eq!(follow.found(Some(0), 200_000 + MIC_RETRY_MS), Some(0));
+        assert!(!follow.due(2, 200_000 + 3 * MIC_RETRY_MS), "found since");
+        // A change while a failed look waits: looked at at once.
+        assert!(follow.due(3, 300_000));
+        assert_eq!(follow.found(None, 300_000), None);
+        assert!(follow.due(4, 300_001));
     }
 }

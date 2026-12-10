@@ -765,11 +765,16 @@ pub async fn mic_setup_run(
     ensure_allowed(&window, "mic_setup_run")?;
     let helper = mic_setup::find_helper(app.path().resource_dir().ok().as_deref());
     let parent = board_hwnd(&window);
-    tauri::async_runtime::spawn_blocking(move || {
+    let response = tauri::async_runtime::spawn_blocking(move || {
         mic_setup::run(helper.as_deref(), &payload, parent)
     })
     .await
-    .map_err(|error| error.to_string())
+    .map_err(|error| error.to_string());
+    // Whatever came of it, the voice thread looks at the microphones again:
+    // the component may have moved, even in a run that failed midway.
+    app.state::<soundboard::SoundboardState>()
+        .microphones_changed();
+    response
 }
 
 /// `mic_test_sound` — plays a short chime into the microphone, through the

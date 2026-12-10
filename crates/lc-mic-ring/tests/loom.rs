@@ -8,7 +8,9 @@
 //! - The producer publishing while a reader mixes: the reader gets either
 //!   nothing or the whole published block, in order, and never counts an
 //!   underrun for samples it could not see yet.
-//! - Two readers running at once: only one writes the clean-microphone tap.
+//! - Two readers running at once: only one writes the clean-microphone tap;
+//!   two readers of the microphone the overlay chose, taking it from a live
+//!   reader of another one: only one of them writes it.
 //! - A new reader claiming a slot while the producer beats or writes for
 //!   the former one: it is listed only with its own rate and fresh start,
 //!   and never hears nor gets "playing" from what was made for the former.
@@ -34,8 +36,8 @@ use loom::sync::Arc;
 use loom::thread;
 
 use lc_mic_ring::{
-    beat, free_dead_claims, process_block, produce, read_tap, snapshot, Block, LayoutError,
-    OwnedRing, Reader, View, MAX_READERS, READER_TIMEOUT_MS,
+    beat, endpoint_key, free_dead_claims, process_block, produce, read_tap, set_tap_endpoint,
+    snapshot, Block, LayoutError, OwnedRing, Reader, View, MAX_READERS, READER_TIMEOUT_MS,
 };
 
 const RATE: u32 = 48_000;
@@ -524,8 +526,47 @@ fn only_one_reader_writes_the_tap() {
     });
 }
 
+#[test]
+fn one_reader_of_the_chosen_microphone_takes_the_tap_from_another_ones() {
+    model(|| {
+        let owned = ring();
+        let view = owned.view();
+        // The webcam's reader holds the tap and beats; then the headset
+        // (two processing modes, two readers) becomes the chosen one.
+        let mut webcam = Reader::claim_for(&view, 1, PID, endpoint_key("webcam"), RATE, 1).unwrap();
+        process_block(&view, &mut webcam, 1, &mut [0.75f32; 2]);
+        let headset = endpoint_key("headset");
+        set_tap_endpoint(&view, headset);
+        let readers: Vec<Reader> = (0..2)
+            .map(|_| Reader::claim_for(&view, 1, PID, headset, RATE, 1).unwrap())
+            .collect();
+        let handles: Vec<_> = readers
+            .into_iter()
+            .zip([0.25f32, 0.5])
+            .map(|(mut reader, level)| {
+                let owned = owned.clone();
+                thread::spawn(move || {
+                    let mut buf = [level; 2];
+                    process_block(&owned.view(), &mut reader, 2, &mut buf);
+                    reader
+                })
+            })
+            .collect();
+        let readers: Vec<Reader> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let mut tap = Vec::new();
+        let read = read_tap(&view, 2, &mut tap);
+        assert_eq!(read.next, 4, "the tap advanced by {}", read.next - 2);
+        assert!(
+            tap == [0.25, 0.25] || tap == [0.5, 0.5],
+            "two writers interleaved: {tap:?}"
+        );
+        let owner = snapshot(&view, 2).tap_owner.unwrap();
+        assert!(readers.iter().any(|reader| reader.slot() == owner));
+    });
+}
+
 /// The header's own fields, before slot 0's lease, in `View::fields`.
-const HEADER_FIELDS: usize = 10;
+const HEADER_FIELDS: usize = 11;
 /// A process found dead.
 const DEAD: u32 = 0xdead;
 

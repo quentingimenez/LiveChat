@@ -187,6 +187,21 @@ pub fn voice_mic(devices: &[MicDevice]) -> Option<&MicDevice> {
     candidates.find(|device| device.default).or(first)
 }
 
+/// The microphone the APO's tap is asked to carry, as the view names it:
+/// the [`lc_mic_ring::endpoint_key`] of the microphone the voice is heard
+/// on (`voice_endpoint`), 0 when none is; `None` when the view knows
+/// nothing of the microphones (the helper failed).
+pub fn voice_key(view: &MicSetupView) -> Option<u64> {
+    if view.unavailable_reason.is_some() {
+        return None;
+    }
+    Some(
+        view.voice_endpoint
+            .as_deref()
+            .map_or(0, lc_mic_ring::endpoint_key),
+    )
+}
+
 fn listed(mic: KnownMic, equipped: bool, lost: bool) -> MicDevice {
     MicDevice {
         id: mic.id,
@@ -1275,6 +1290,25 @@ mod tests {
         );
         let view = build_view(Err("status_failed".to_owned()), known());
         assert_eq!(view.voice_endpoint, None);
+    }
+
+    // The tap carries the microphone the voice is heard on: the APO names
+    // it from Windows' ID, whatever its case.
+    #[test]
+    fn the_tap_is_asked_for_the_microphone_the_voice_is_heard_on() {
+        let view = build_view(Ok(status_on(&[MV7, HEADSET])), known());
+        assert_eq!(
+            voice_key(&view),
+            Some(lc_mic_ring::endpoint_key(&HEADSET.to_ascii_uppercase()))
+        );
+        // None heard: no microphone asked for.
+        let view = build_view(Ok(status_on(&[USB])), known());
+        assert_eq!(voice_key(&view), Some(0));
+        let view = build_view(Ok(status_on(&[])), known());
+        assert_eq!(voice_key(&view), Some(0));
+        // The helper failed: the view knows nothing of it.
+        let view = build_view(Err("status_failed".to_owned()), known());
+        assert_eq!(voice_key(&view), None);
     }
 
     #[test]

@@ -52,18 +52,28 @@ dans `lc-win-audio`, `lc-mic-apo` et l'assistant.
   précédente bloquée plus d'une seconde qui range sa position de lecture en retard la remet
   plus d'un anneau en arrière, et le lecteur saute alors au direct au lieu de rejouer
   l'anneau. Le battement d'un slot ne recule jamais : une instance bloquée depuis sa lecture
-  de l'horloge (au début d'un bloc ou d'une prise de slot) ne fait pas paraître périmé le
-  slot qu'une autre vient de prendre, qu'une troisième prendrait sinon. Une instance bloquée
-  voit les battements frais en avance sur son horloge d'autant qu'elle a été bloquée :
-  jusqu'à une minute d'avance (`READER_STALL_MS`), c'est un battement. Au-delà, c'est une
-  valeur d'une section corrompue ou hostile : le slot (et le tap qu'il tient) se reprend, et
-  le battement suivant la ramène à l'horloge de son auteur. Une prise de slot en cours n'est
-  reprise qu'après une minute sans battement : reprise plus tôt, l'instance bloquée en pleine
-  prise la terminerait par-dessus celle qui l'a reprise (bail, format, compteurs). Modèles
-  loom et tests de `lc-mic-ring`.
-- **Micro intact par défaut** : sans producteur vivant (battement de plus de 250 ms), si le
-  format n'est pas du float, si le slot ne peut pas être pris, ou si l'interrupteur `Disabled`
-  est posé, le micro passe bit pour bit.
+  de l'horloge ne fait pas paraître périmé le slot qu'une autre vient de prendre, qu'une
+  troisième prendrait sinon.
+- **Horloge et battements** : l'APO et l'overlay lisent la même horloge, celle des
+  interruptions sans la veille ni l'hibernation (`QueryUnbiasedInterruptTime`) : au réveil,
+  aucun battement n'a vieilli de la durée de la veille. Une instance qui juge un battement
+  lit l'horloge après lui : un battement légitime n'est donc jamais en avance sur elle, quelle
+  que soit la durée de son blocage. Un battement plus de dix secondes en avance
+  (`BEAT_AHEAD_MS` ; le producteur et les diagnostics lisent l'horloge une fois par tour) est
+  une valeur d'une section corrompue ou hostile : il ne garde ni le slot ni son tap, ni le
+  producteur ni la voix qu'il coupe, et le battement suivant le ramène à l'horloge.
+- **Prise d'un slot** : elle ne prend un slot que si personne ne l'a battu depuis qu'elle l'a
+  jugé (échange atomique sur le battement), ne reprend jamais une prise en cours (son auteur,
+  aussi longtemps bloqué soit-il, écrit encore le slot : bail, format, compteurs) et se
+  termine par l'échange atomique de son propre bail. Une instance bloquée en pleine prise,
+  même plusieurs minutes, n'écrit donc rien sur la prise d'une autre, ni fréquence ni canaux.
+  Limite : une instance tuée en pleine prise (quelques microsecondes) laisse son slot pris
+  jusqu'à ce que la section soit recréée ; les diagnostics le montrent (`claiming`). Modèles
+  loom (dont une prise bloquée d'une durée quelconque contre une prise fraîche à un autre
+  format) et tests de `lc-mic-ring`.
+- **Micro intact par défaut** : sans producteur vivant (battement de plus de 250 ms, ou de
+  plus de dix secondes en avance), si le format n'est pas du float, si le slot ne peut pas
+  être pris, ou si l'interrupteur `Disabled` est posé, le micro passe bit pour bit.
 - **Aucune allocation dans `APOProcess`** et pas de panique : lints anti-indexation et
   anti-débordement, mémoire partagée traitée comme hostile (bornes, NaN, gain borné).
 - **Version** : `APO_VERSION` (`lc-mic-ring/src/install.rs`). Le test `tests/version_pin.rs`
@@ -198,7 +208,8 @@ L'état est relu, une lecture à la fois et jamais à un simple rafraîchissemen
   `overlay://mic-devices-changed` vers la fenêtre board.
 
 Une relecture demandée pendant une lecture (Windows a pu changer les micros après son
-départ) en relance une seule à la fin de celle-ci, quel que soit le nombre de demandes. Une
+départ) en relance une seule à la fin de celle-ci, quel que soit le nombre de demandes, si
+l'onglet est encore affiché ou si la section des paramètres l'a demandée aussi. Une
 lecture partie avant la réponse d'une action de la section (installation, réparation…) ne
 remplace pas cette réponse, plus récente qu'elle.
 

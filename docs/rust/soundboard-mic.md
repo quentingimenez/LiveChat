@@ -35,7 +35,12 @@ dans `lc-win-audio`, `lc-mic-apo` et l'assistant.
   l'écriture au seul utilisateur enregistré à l'installation, et un label d'intégrité moyenne
   refuse les processus en basse intégrité. Le nom porte la version de la disposition
   (`LAYOUT_VERSION`) : l'APO d'une version précédente crée l'ancienne section, que l'overlay ne
-  trouve pas, et la section de réglages demande « Réparer ».
+  trouve pas, et la section de réglages demande « Réparer ». L'en-tête porte aussi, après la
+  version, une empreinte de la disposition (`LAYOUT_HASH`, calculée à la compilation : nom,
+  position et taille de chaque champ, tailles qui placent les slots et les anneaux). Une section
+  de la même version disposée autrement, laissée par une compilation entre deux sorties, est
+  traitée comme une section d'une autre version : l'APO la réinitialise, l'overlay la refuse
+  comme incompatible.
 - **Plusieurs micros** : chaque micro équipé ouvert par une application a sa propre instance
   de l'APO dans audiodg, une par mode de traitement (une application en mode communication à
   côté d'une autre en mode par défaut) ; chaque instance prend un slot de lecteur de la même

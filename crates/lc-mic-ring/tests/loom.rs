@@ -523,7 +523,7 @@ fn only_one_reader_writes_the_tap() {
 }
 
 /// The header's own fields, before slot 0's lease, in `View::fields`.
-const HEADER_FIELDS: usize = 9;
+const HEADER_FIELDS: usize = 10;
 /// A process found dead.
 const DEAD: u32 = 0xdead;
 

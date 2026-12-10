@@ -6,7 +6,7 @@
 //! holds everything both sides share, with no `unsafe` and no OS code:
 //!
 //! - the `#[repr(C)]` layout of the section ([`Header`], [`View`]), version
-//!   [`LAYOUT_VERSION`], made only of atomics;
+//!   [`LAYOUT_VERSION`] and fingerprint [`LAYOUT_HASH`], made only of atomics;
 //! - the reader side run by the APO for each audio block: [`Reader`] (one
 //!   slot per APO instance) and [`process_block`], which never panics, never
 //!   allocates and leaves the microphone untouched when the ring is empty or
@@ -46,9 +46,9 @@ pub mod atomic {
 pub use layout::{header_layout, header_size};
 pub use layout::{
     Clock, Field, Header, LayoutError, OwnedRing, ReaderSlot, View, BEAT_AHEAD_MS, HEADER_BYTES,
-    LAYOUT_VERSION, MAGIC, MAX_CHANNELS, MAX_GAIN, MAX_RATE, MAX_READERS, MAX_SAMPLE, MIN_RATE,
-    PRODUCER_TIMEOUT_MS, RAMP_MS, READER_TIMEOUT_MS, RINGS_SAMPLES, RING_OFFSET, RING_SAMPLES,
-    SECTION_BYTES, TAP_OFFSET, TAP_SAMPLES,
+    LAYOUT_HASH, LAYOUT_VERSION, MAGIC, MAX_CHANNELS, MAX_GAIN, MAX_RATE, MAX_READERS, MAX_SAMPLE,
+    MIN_RATE, PRODUCER_TIMEOUT_MS, RAMP_MS, READER_TIMEOUT_MS, RINGS_SAMPLES, RING_OFFSET,
+    RING_SAMPLES, SECTION_BYTES, TAP_OFFSET, TAP_SAMPLES,
 };
 pub use producer::{
     beat, produce, read_tap, set_gain, set_voice_muted, LiveSlot, LiveSlots, TapRead,

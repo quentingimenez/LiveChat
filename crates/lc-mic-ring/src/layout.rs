@@ -9,6 +9,10 @@
 //! memory concurrently; the one `unsafe` step (turning the mapped view into
 //! references) belongs to the Windows crates.
 //!
+//! The first three words never move: the magic, the layout version and the
+//! fingerprint of the layout ([`LAYOUT_HASH`]), so that any build tells a
+//! section it cannot read from one it can.
+//!
 //! Every value read from the section is hostile: another process may write
 //! anything at any time. Readers of this layout bound every index, sanitise
 //! every sample and gain, and never trust a position.
@@ -20,7 +24,8 @@ use crate::sync::{AtomicU32, AtomicU64, Ordering};
 /// "LCMR", little endian.
 pub const MAGIC: u32 = 0x524D_434C;
 /// Bump on any change of the layout below (the APO DLL and the overlay ship
-/// separately and must refuse a layout they do not know).
+/// separately and must refuse a layout they do not know). `LAYOUT_HASH`
+/// also refuses a section of this version laid out otherwise.
 pub const LAYOUT_VERSION: u32 = 2;
 /// Reader slots: one per APO instance locked for processing (one per
 /// processing mode with an MFX, on each microphone that carries it).
@@ -158,12 +163,12 @@ pub struct ReaderSlot {
 pub struct Header {
     pub(crate) magic: AtomicU32,
     pub(crate) version: AtomicU32,
+    pub(crate) layout_hash: AtomicU32,
     pub(crate) voice_muted: AtomicU32,
     pub(crate) gain_bits: AtomicU32,
     pub(crate) tap_owner: AtomicU32,
     pub(crate) tap_rate: AtomicU32,
     pub(crate) next_lease: AtomicU32,
-    pub(crate) pad: AtomicU32,
     pub(crate) producer_heartbeat_ms: AtomicU64,
     pub(crate) tap_write_pos: AtomicU64,
     pub(crate) readers: [ReaderSlot; MAX_READERS],
@@ -171,6 +176,128 @@ pub struct Header {
 
 #[cfg(not(loom))]
 const _: () = assert!(std::mem::size_of::<Header>() <= HEADER_BYTES);
+
+/// Fingerprint of this layout, stored after the version: a hash, computed
+/// at build time, of the name, offset and width of every field of the
+/// header and of a slot, and of the sizes that place the slots, the rings
+/// and the tap. A section of this version with another fingerprint was laid
+/// out by another build (one between two releases, or a change made without
+/// a bump) and is refused like a section of another version.
+pub const LAYOUT_HASH: u32 = fingerprint(&HEADER_FIELDS, &SLOT_FIELDS, &SECTION_SIZES);
+
+// A version 2 build with 88-byte slots kept the voice flag (0 or 1) there.
+const _: () = assert!(LAYOUT_HASH > 1);
+
+/// Name, byte offset and width of a field.
+type Described = (&'static str, usize, usize);
+
+/// Name, byte offset and width of field `$field` of `$owner`.
+macro_rules! described {
+    ($owner:ident . $field:ident) => {
+        (
+            stringify!($field),
+            std::mem::offset_of!($owner, $field),
+            width_of(|owner: &$owner| &owner.$field),
+        )
+    };
+}
+
+/// Size of the field `_field` reaches (never called).
+const fn width_of<O, T>(_field: fn(&O) -> &T) -> usize {
+    std::mem::size_of::<T>()
+}
+
+/// The header's own fields, in layout order.
+const HEADER_FIELDS: [Described; 10] = [
+    described!(Header.magic),
+    described!(Header.version),
+    described!(Header.layout_hash),
+    described!(Header.voice_muted),
+    described!(Header.gain_bits),
+    described!(Header.tap_owner),
+    described!(Header.tap_rate),
+    described!(Header.next_lease),
+    described!(Header.producer_heartbeat_ms),
+    described!(Header.tap_write_pos),
+];
+
+/// A slot's fields, in layout order (offsets from the slot's start).
+const SLOT_FIELDS: [Described; 14] = [
+    described!(ReaderSlot.lease),
+    described!(ReaderSlot.rate),
+    described!(ReaderSlot.channels),
+    described!(ReaderSlot.peak_in_bits),
+    described!(ReaderSlot.read_pos),
+    described!(ReaderSlot.heartbeat_ms),
+    described!(ReaderSlot.process_calls),
+    described!(ReaderSlot.frames),
+    described!(ReaderSlot.played_frames),
+    described!(ReaderSlot.underrun_frames),
+    described!(ReaderSlot.stale_frames),
+    described!(ReaderSlot.write_pos),
+    described!(ReaderSlot.peak_out_bits),
+    described!(ReaderSlot.playing),
+];
+
+/// The sizes that place the slots, the rings and the tap in the section.
+const SECTION_SIZES: [usize; 10] = [
+    std::mem::size_of::<Header>(),
+    std::mem::offset_of!(Header, readers),
+    std::mem::size_of::<ReaderSlot>(),
+    MAX_READERS,
+    HEADER_BYTES,
+    RING_SAMPLES,
+    RING_OFFSET,
+    TAP_SAMPLES,
+    TAP_OFFSET,
+    SECTION_BYTES,
+];
+
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+/// FNV-1a over the fields and the sizes, folded to 32 bits. Each list and
+/// each name starts with its length, so two layouts never give the same
+/// bytes.
+const fn fingerprint(header: &[Described], slot: &[Described], sizes: &[usize]) -> u32 {
+    let mut hash = mix_fields(FNV_OFFSET, header);
+    hash = mix_fields(hash, slot);
+    hash = mix_word(hash, sizes.len());
+    let mut sizes = sizes;
+    while let [size, rest @ ..] = sizes {
+        hash = mix_word(hash, *size);
+        sizes = rest;
+    }
+    (hash ^ (hash >> 32)) as u32
+}
+
+const fn mix_fields(hash: u64, fields: &[Described]) -> u64 {
+    let mut hash = mix_word(hash, fields.len());
+    let mut fields = fields;
+    while let [(name, offset, width), rest @ ..] = fields {
+        hash = mix_word(hash, name.len());
+        hash = mix_bytes(hash, name.as_bytes());
+        hash = mix_word(hash, *offset);
+        hash = mix_word(hash, *width);
+        fields = rest;
+    }
+    hash
+}
+
+/// `word`'s eight bytes, little endian.
+const fn mix_word(hash: u64, word: usize) -> u64 {
+    mix_bytes(hash, &(word as u64).to_le_bytes())
+}
+
+const fn mix_bytes(hash: u64, bytes: &[u8]) -> u64 {
+    let mut hash = hash;
+    let mut bytes = bytes;
+    while let [byte, rest @ ..] = bytes {
+        hash = (hash ^ *byte as u64).wrapping_mul(FNV_PRIME);
+        bytes = rest;
+    }
+    hash
+}
 
 impl ReaderSlot {
     fn new() -> Self {
@@ -250,12 +377,12 @@ impl Header {
         Self {
             magic: AtomicU32::new(0),
             version: AtomicU32::new(0),
+            layout_hash: AtomicU32::new(0),
             voice_muted: AtomicU32::new(0),
             gain_bits: AtomicU32::new(0),
             tap_owner: AtomicU32::new(0),
             tap_rate: AtomicU32::new(0),
             next_lease: AtomicU32::new(0),
-            pad: AtomicU32::new(0),
             producer_heartbeat_ms: AtomicU64::new(0),
             tap_write_pos: AtomicU64::new(0),
             readers: std::array::from_fn(|_| ReaderSlot::new()),
@@ -275,40 +402,18 @@ impl Default for Header {
 #[cfg(not(loom))]
 pub fn header_layout() -> Vec<(&'static str, usize)> {
     use std::mem::{offset_of, size_of};
-    let mut out = vec![
-        ("magic", offset_of!(Header, magic)),
-        ("version", offset_of!(Header, version)),
-        ("voice_muted", offset_of!(Header, voice_muted)),
-        ("gain_bits", offset_of!(Header, gain_bits)),
-        ("tap_owner", offset_of!(Header, tap_owner)),
-        ("tap_rate", offset_of!(Header, tap_rate)),
-        ("next_lease", offset_of!(Header, next_lease)),
-        (
-            "producer_heartbeat_ms",
-            offset_of!(Header, producer_heartbeat_ms),
-        ),
-        ("tap_write_pos", offset_of!(Header, tap_write_pos)),
-    ];
-    let slot = [
-        ("lease", offset_of!(ReaderSlot, lease)),
-        ("rate", offset_of!(ReaderSlot, rate)),
-        ("channels", offset_of!(ReaderSlot, channels)),
-        ("peak_in_bits", offset_of!(ReaderSlot, peak_in_bits)),
-        ("read_pos", offset_of!(ReaderSlot, read_pos)),
-        ("heartbeat_ms", offset_of!(ReaderSlot, heartbeat_ms)),
-        ("process_calls", offset_of!(ReaderSlot, process_calls)),
-        ("frames", offset_of!(ReaderSlot, frames)),
-        ("played_frames", offset_of!(ReaderSlot, played_frames)),
-        ("underrun_frames", offset_of!(ReaderSlot, underrun_frames)),
-        ("stale_frames", offset_of!(ReaderSlot, stale_frames)),
-        ("write_pos", offset_of!(ReaderSlot, write_pos)),
-        ("peak_out_bits", offset_of!(ReaderSlot, peak_out_bits)),
-        ("playing", offset_of!(ReaderSlot, playing)),
-    ];
+    let mut out: Vec<(&'static str, usize)> = HEADER_FIELDS
+        .iter()
+        .map(|&(name, offset, _)| (name, offset))
+        .collect();
     let readers = offset_of!(Header, readers);
     for i in 0..MAX_READERS {
         let base = readers.saturating_add(i.saturating_mul(size_of::<ReaderSlot>()));
-        out.extend(slot.map(|(name, offset)| (name, base.saturating_add(offset))));
+        out.extend(
+            SLOT_FIELDS
+                .iter()
+                .map(|&(name, offset, _)| (name, base.saturating_add(offset))),
+        );
     }
     out
 }
@@ -351,6 +456,10 @@ pub enum LayoutError {
     BadMagic(u32),
     /// Initialised by an APO of another layout version.
     BadVersion(u32),
+    /// Initialised by an APO of this version with another layout: the
+    /// fingerprint found is not `LAYOUT_HASH` (a build between two
+    /// releases).
+    Fingerprint(u32),
 }
 
 impl fmt::Display for LayoutError {
@@ -360,6 +469,10 @@ impl fmt::Display for LayoutError {
             LayoutError::BadVersion(v) => {
                 write!(f, "mic ring layout {v}, this build knows {LAYOUT_VERSION}")
             }
+            LayoutError::Fingerprint(h) => write!(
+                f,
+                "mic ring layout fingerprint {h:#010x}, this build has {LAYOUT_HASH:#010x}"
+            ),
         }
     }
 }
@@ -384,8 +497,9 @@ impl<'a> View<'a> {
     }
 
     /// Initialises the section for a new APO process: every field back to
-    /// zero, gain 1, voice unmuted, producer idle, then the version and the
-    /// magic last. Only the creator of the section (the APO) calls it.
+    /// zero, gain 1, voice unmuted, producer idle, then the version, the
+    /// fingerprint and the magic last. Only the creator of the section (the
+    /// APO) calls it.
     pub fn reset(&self) {
         let h = self.header;
         h.magic.store(0, Ordering::Release);
@@ -394,18 +508,24 @@ impl<'a> View<'a> {
         }
         h.gain_bits.store(1.0f32.to_bits(), Ordering::Relaxed);
         h.version.store(LAYOUT_VERSION, Ordering::Relaxed);
+        h.layout_hash.store(LAYOUT_HASH, Ordering::Relaxed);
         h.magic.store(MAGIC, Ordering::Release);
     }
 
-    /// Checks that an APO of this layout version initialised the section.
+    /// Checks that an APO of this layout initialised the section: this
+    /// version, and this fingerprint.
     pub fn check(&self) -> Result<(), LayoutError> {
         let magic = self.header.magic.load(Ordering::Acquire);
         if magic != MAGIC {
             return Err(LayoutError::BadMagic(magic));
         }
-        match self.header.version.load(Ordering::Acquire) {
-            LAYOUT_VERSION => Ok(()),
-            other => Err(LayoutError::BadVersion(other)),
+        let version = self.header.version.load(Ordering::Acquire);
+        if version != LAYOUT_VERSION {
+            return Err(LayoutError::BadVersion(version));
+        }
+        match self.header.layout_hash.load(Ordering::Acquire) {
+            LAYOUT_HASH => Ok(()),
+            other => Err(LayoutError::Fingerprint(other)),
         }
     }
 
@@ -416,6 +536,7 @@ impl<'a> View<'a> {
         let mut out = vec![
             Field::U32(&h.magic),
             Field::U32(&h.version),
+            Field::U32(&h.layout_hash),
             Field::U32(&h.voice_muted),
             Field::U32(&h.gain_bits),
             Field::U32(&h.tap_owner),
@@ -490,5 +611,72 @@ impl OwnedRing {
 impl Default for OwnedRing {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{fingerprint, Described, HEADER_FIELDS, LAYOUT_HASH, SECTION_SIZES, SLOT_FIELDS};
+
+    /// A change of one field, and what it is called.
+    type Edit = (&'static str, fn(&mut Described));
+
+    /// Asserts that `header`, `slot` and `sizes` give another fingerprint
+    /// than this layout's.
+    fn moved(header: &[Described], slot: &[Described], sizes: &[usize], what: &str) {
+        assert_ne!(
+            fingerprint(header, slot, sizes),
+            LAYOUT_HASH,
+            "{what} keeps the fingerprint"
+        );
+    }
+
+    #[test]
+    fn the_fingerprint_moves_with_every_name_offset_width_and_size() {
+        assert_eq!(
+            fingerprint(&HEADER_FIELDS, &SLOT_FIELDS, &SECTION_SIZES),
+            LAYOUT_HASH
+        );
+        for (fields, slot) in [(&HEADER_FIELDS[..], false), (&SLOT_FIELDS[..], true)] {
+            for i in 0..fields.len() {
+                let name = fields[i].0;
+                let edits: [Edit; 3] = [
+                    ("renaming", |field| field.0 = "renamed"),
+                    ("moving", |field| field.1 += 4),
+                    ("widening", |field| field.2 *= 2),
+                ];
+                for (what, edit) in edits {
+                    let mut changed = fields.to_vec();
+                    edit(&mut changed[i]);
+                    let what = format!("{what} {name}");
+                    if slot {
+                        moved(&HEADER_FIELDS, &changed, &SECTION_SIZES, &what);
+                    } else {
+                        moved(&changed, &SLOT_FIELDS, &SECTION_SIZES, &what);
+                    }
+                }
+            }
+        }
+        for i in 0..SECTION_SIZES.len() {
+            let mut sizes = SECTION_SIZES;
+            sizes[i] += 8;
+            moved(&HEADER_FIELDS, &SLOT_FIELDS, &sizes, &format!("size {i}"));
+        }
+        // The same values, cut otherwise: the last header field moved to
+        // the slots, a size dropped.
+        let mut slot = vec![HEADER_FIELDS[9]];
+        slot.extend(SLOT_FIELDS);
+        moved(
+            &HEADER_FIELDS[..9],
+            &slot,
+            &SECTION_SIZES,
+            "moving a field to the slots",
+        );
+        moved(
+            &HEADER_FIELDS,
+            &SLOT_FIELDS,
+            &SECTION_SIZES[..9],
+            "dropping a size",
+        );
     }
 }

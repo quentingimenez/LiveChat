@@ -14,7 +14,7 @@ use std::cell::{Cell, RefCell};
 use lc_mic_ring::{
     beat, free_dead_claims, header_layout, is_valid_sid, process_block, produce, read_tap,
     section_sddl, set_gain, set_voice_muted, snapshot, Block, Field, LayoutError, LiveSlot,
-    OwnedRing, Reader, SlotTrouble, SlotWatch, View, LAYOUT_VERSION, MAX_READERS,
+    OwnedRing, Reader, SlotTrouble, SlotWatch, View, LAYOUT_HASH, LAYOUT_VERSION, MAX_READERS,
     PRODUCER_TIMEOUT_MS, RAMP_MS, READER_TIMEOUT_MS, SECTION_NAME,
 };
 
@@ -1232,6 +1232,39 @@ fn reset_then_check_accepts_and_damage_is_reported() {
     assert!(message.contains('7') && message.contains(&LAYOUT_VERSION.to_string()));
 }
 
+/// A build between two releases may leave a section of this version laid
+/// out otherwise (slots of another size, under the same name): it is
+/// refused like a section of another version, never read at the wrong
+/// offsets.
+#[test]
+fn a_section_of_another_layout_is_refused() {
+    let owned = OwnedRing::with_sizes(64, 64);
+    let view = owned.view();
+    view.reset();
+    let fingerprint = field(&view, "layout_hash", None);
+    assert_eq!(fingerprint.load(), u64::from(LAYOUT_HASH));
+    // Where a version 2 build with 88-byte slots kept the voice flag (0 or
+    // 1), and a fingerprint one bit away.
+    for other in [0, 1, LAYOUT_HASH ^ 1] {
+        fingerprint.store(u64::from(other));
+        assert_eq!(view.check(), Err(LayoutError::Fingerprint(other)));
+    }
+    fingerprint.store(u64::from(LAYOUT_HASH));
+    assert_eq!(view.check(), Ok(()));
+    // A section of another version says so first.
+    field(&view, "version", None).store(u64::from(LAYOUT_VERSION + 1));
+    fingerprint.store(0);
+    assert_eq!(
+        view.check(),
+        Err(LayoutError::BadVersion(LAYOUT_VERSION + 1))
+    );
+    let message = LayoutError::Fingerprint(0x1234_abcd).to_string();
+    assert!(
+        message.contains("0x1234abcd") && message.contains(&format!("{LAYOUT_HASH:#010x}")),
+        "{message}"
+    );
+}
+
 #[test]
 fn reset_forgets_an_earlier_run() {
     let owned = ring(64, 64);
@@ -1248,6 +1281,7 @@ fn reset_forgets_an_earlier_run() {
         let want = match *name {
             "magic" => u64::from(lc_mic_ring::MAGIC),
             "version" => u64::from(LAYOUT_VERSION),
+            "layout_hash" => u64::from(LAYOUT_HASH),
             "gain_bits" => u64::from(1.0f32.to_bits()),
             _ => 0,
         };
@@ -1263,7 +1297,9 @@ fn reset_forgets_an_earlier_run() {
 }
 
 /// The APO DLL changes rarely and the overlay often: both read this layout,
-/// so any move of a field must come with a `LAYOUT_VERSION` bump.
+/// so any move of a field must come with a `LAYOUT_VERSION` bump (and moves
+/// the fingerprint, which keeps a build between two releases from reading a
+/// section of its version laid out otherwise).
 #[test]
 fn layout_v2_is_pinned() {
     assert_eq!(LAYOUT_VERSION, 2);
@@ -1304,11 +1340,12 @@ fn layout_v2_is_pinned() {
     let mut want = vec![
         ("magic", 0),
         ("version", 4),
-        ("voice_muted", 8),
-        ("gain_bits", 12),
-        ("tap_owner", 16),
-        ("tap_rate", 20),
-        ("next_lease", 24),
+        ("layout_hash", 8),
+        ("voice_muted", 12),
+        ("gain_bits", 16),
+        ("tap_owner", 20),
+        ("tap_rate", 24),
+        ("next_lease", 28),
         ("producer_heartbeat_ms", 32),
         ("tap_write_pos", 40),
     ];
@@ -1317,6 +1354,8 @@ fn layout_v2_is_pinned() {
     }
     assert_eq!(lc_mic_ring::header_layout(), want);
     assert_eq!(lc_mic_ring::header_size(), 48 + 96 * 8);
+    // Changes with any field, width or size above (computed at build).
+    assert_eq!(LAYOUT_HASH, 0xf198_01b2);
     assert_eq!(SECTION_NAME, r"Global\LiveChat.MicRing.v2");
 }
 

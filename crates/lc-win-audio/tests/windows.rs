@@ -6,8 +6,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, unsafe_code)]
 
 use lc_mic_ring::{
-    beat, is_valid_sid, process_block, produce, Block, Reader, MAX_READERS, RING_OFFSET,
-    RING_SAMPLES, SECTION_BYTES, TAP_OFFSET, TAP_SAMPLES,
+    beat, header_layout, is_valid_sid, process_block, produce, Block, LayoutError, Reader,
+    LAYOUT_HASH, MAX_READERS, RING_OFFSET, RING_SAMPLES, SECTION_BYTES, TAP_OFFSET, TAP_SAMPLES,
 };
 use lc_mic_setup::cli::parse_endpoint;
 use lc_win_audio::{
@@ -153,6 +153,28 @@ fn a_section_without_the_layout_is_incompatible() {
         MicLink::open_named(section.name()).err(),
         Some(LinkError::Incompatible(_))
     ));
+}
+
+/// A section of this version laid out by another build (slots of another
+/// size, under the same name) is refused like one of another version.
+#[test]
+fn a_section_of_another_layout_is_incompatible() {
+    let section = LocalSection::create(SECTION_BYTES).unwrap();
+    let apo = section.view().unwrap();
+    apo.reset();
+    let fingerprint = header_layout()
+        .iter()
+        .position(|(name, _)| *name == "layout_hash")
+        .map(|index| apo.fields()[index])
+        .unwrap();
+    assert!(MicLink::open_named(section.name()).is_ok());
+    fingerprint.store(u64::from(LAYOUT_HASH ^ 1));
+    assert_eq!(
+        MicLink::open_named(section.name()).err(),
+        Some(LinkError::Incompatible(LayoutError::Fingerprint(
+            LAYOUT_HASH ^ 1
+        )))
+    );
 }
 
 #[test]

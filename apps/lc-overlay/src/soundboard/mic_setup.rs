@@ -106,6 +106,9 @@ pub struct MicSetupView {
     /// How many microphones can carry the APO at once (the helper refuses
     /// more).
     pub max_microphones: usize,
+    /// The microphone the level meter opens for « Suivre ma voix »
+    /// ([`voice_mic`]), when one of the equipped can be heard.
+    pub voice_endpoint: Option<String>,
 }
 
 /// Builds the view from the helper's status (or why it is not available)
@@ -155,6 +158,7 @@ pub fn build_view(status: Result<Status, String>, known: Vec<KnownMic>) -> MicSe
         }
     }
     let installed = status.installed.as_ref();
+    let voice_endpoint = voice_mic(&devices).map(|device| device.id.clone());
     MicSetupView {
         available: true,
         unavailable_reason: None,
@@ -166,7 +170,22 @@ pub fn build_view(status: Result<Status, String>, known: Vec<KnownMic>) -> MicSe
         orphan: installed.is_none() && (status.registered || !status.endpoints.is_empty()),
         devices,
         max_microphones: MAX_ENDPOINTS,
+        voice_endpoint,
     }
+}
+
+// Pending the user's choice
+/// The microphone « Suivre ma voix » listens to, among those the APO is on
+/// that are plugged in and enabled in Windows: Windows' default microphone
+/// when it is one of them, else the first of them in the order Windows
+/// lists them; `None` when none can be heard. The level meter holds it open
+/// so that the APO's tap carries the voice; the gain it learns goes to
+/// every equipped microphone.
+pub fn voice_mic(devices: &[MicDevice]) -> Option<&MicDevice> {
+    let heard = |device: &&MicDevice| device.equipped && !device.unplugged && !device.disabled;
+    let mut candidates = devices.iter().filter(heard);
+    let first = candidates.clone().next();
+    candidates.find(|device| device.default).or(first)
 }
 
 fn listed(mic: KnownMic, equipped: bool, lost: bool) -> MicDevice {
@@ -1163,6 +1182,100 @@ mod tests {
             serde_json::to_value(&view).unwrap()["maxMicrophones"],
             json!(MAX_ENDPOINTS)
         );
+    }
+
+    const CAM: &str = "{0.0.1.00000000}.{CCCCCCCC-0000-0000-0000-000000000000}";
+    const OTHER: &str = "{0.0.1.00000000}.{EEEEEEEE-0000-0000-0000-000000000000}";
+
+    /// A microphone of the list, neither lost nor named.
+    fn listed_mic(
+        id: &str,
+        default: bool,
+        equipped: bool,
+        unplugged: bool,
+        disabled: bool,
+    ) -> MicDevice {
+        MicDevice {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            default,
+            equipped,
+            lost: false,
+            unplugged,
+            disabled,
+        }
+    }
+
+    fn voice_of(devices: &[MicDevice]) -> Option<&str> {
+        voice_mic(devices).map(|device| device.id.as_str())
+    }
+
+    #[test]
+    fn the_voice_is_heard_on_the_default_microphone_when_it_is_equipped() {
+        let devices = [
+            listed_mic(MV7, false, true, false, false),
+            listed_mic(HEADSET, true, true, false, false),
+            listed_mic(OTHER, false, true, false, false),
+        ];
+        assert_eq!(voice_of(&devices), Some(HEADSET));
+    }
+
+    #[test]
+    fn without_the_default_the_voice_is_heard_on_the_first_equipped_microphone_that_can_be() {
+        let devices = [
+            listed_mic(HEADSET, true, false, false, false),
+            listed_mic(USB, false, true, true, false),
+            listed_mic(CAM, false, true, false, true),
+            listed_mic(MV7, false, true, false, false),
+            listed_mic(OTHER, false, true, false, false),
+        ];
+        assert_eq!(voice_of(&devices), Some(MV7));
+        // An equipped default the list says unplugged or disabled is not
+        // heard either.
+        for (unplugged, disabled) in [(true, false), (false, true)] {
+            let devices = [
+                listed_mic(HEADSET, true, true, unplugged, disabled),
+                listed_mic(MV7, false, true, false, false),
+            ];
+            assert_eq!(voice_of(&devices), Some(MV7), "{unplugged} {disabled}");
+        }
+    }
+
+    #[test]
+    fn no_microphone_heard_gives_no_voice() {
+        assert_eq!(voice_of(&[]), None);
+        let none_equipped = [
+            listed_mic(HEADSET, true, false, false, false),
+            listed_mic(MV7, false, false, false, false),
+        ];
+        assert_eq!(voice_of(&none_equipped), None);
+        let equipped_away = [
+            listed_mic(HEADSET, true, false, false, false),
+            listed_mic(USB, false, true, true, false),
+            listed_mic(CAM, false, true, false, true),
+        ];
+        assert_eq!(voice_of(&equipped_away), None);
+    }
+
+    #[test]
+    fn the_view_names_the_microphone_the_voice_is_heard_on() {
+        // The headset is Windows' default, the USB microphone unplugged.
+        let view = build_view(Ok(status_on(&[MV7, HEADSET])), known());
+        assert_eq!(view.voice_endpoint.as_deref(), Some(HEADSET));
+        assert_eq!(
+            serde_json::to_value(&view).unwrap()["voiceEndpoint"],
+            json!(HEADSET)
+        );
+        let view = build_view(Ok(status_on(&[USB, MV7])), known());
+        assert_eq!(view.voice_endpoint.as_deref(), Some(MV7));
+        let view = build_view(Ok(status_on(&[USB])), known());
+        assert_eq!(view.voice_endpoint, None);
+        assert_eq!(
+            serde_json::to_value(&view).unwrap()["voiceEndpoint"],
+            json!(null)
+        );
+        let view = build_view(Err("status_failed".to_owned()), known());
+        assert_eq!(view.voice_endpoint, None);
     }
 
     #[test]

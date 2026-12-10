@@ -727,8 +727,9 @@ pub fn init(app: &AppHandle<Wry>) {
     }
     *lock(&state.voice) = voice::start(app, state.voice_level());
     // The board hears each time Windows changes the microphones, for the
-    // Soundboard tab's banner. Without the watch, the tab still reads their
-    // state when it shows and when the window comes back to the front. The
+    // Soundboard tab's banner and the microphone the settings' level meter
+    // follows. Without the watch, they still read their state when they
+    // show and when the window comes back to the front. The
     // start never waits for the audio service: a refusal reaches the log
     // later.
     #[cfg(windows)]

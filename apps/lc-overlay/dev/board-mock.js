@@ -570,6 +570,10 @@
         disabled: Boolean(device.off),
       }))
       .filter((device) => !(device.unplugged || device.disabled) || device.equipped || device.lost);
+    // As the shell's voice_mic: the default when it can be heard, else the
+    // first equipped one that can.
+    const heard = devices.filter((device) => device.equipped && !device.unplugged && !device.disabled);
+    const voice = heard.find((device) => device.default) || heard[0] || null;
     return {
       available: mic.available,
       unavailableReason: mic.unavailableReason,
@@ -581,6 +585,7 @@
       orphan: !mic.record && mic.equipped.length > 0,
       devices,
       maxMicrophones: MIC_MAX,
+      voiceEndpoint: voice ? voice.id : null,
     };
   }
 
@@ -601,7 +606,11 @@
     }
     const view = micCopy();
     const equipped = view.devices.some((device) => device.equipped);
-    meterRun.voice = !view.installed || !equipped ? 'apo_missing' : view.disabled || view.needsRepair ? 'apo_disabled' : 'ok';
+    meterRun.voice = !view.installed || !equipped
+      ? 'apo_missing'
+      : view.disabled || view.needsRepair
+        ? 'apo_disabled'
+        : view.voiceEndpoint ? 'ok' : 'mic_failed';
     meterRun.until = Date.now() + METER_LEASE_MS;
     return Promise.resolve({ voice: meterRun.voice });
   }

@@ -9,7 +9,7 @@
 // (core/mic-state.js); this module holds the ticks and talks to the shell.
 
 import { h } from '../core/dom.js';
-import { invoke } from '../core/ipc.js';
+import { invoke, listen } from '../core/ipc.js';
 import { MIC_RESTART_WARNING, MIC_SECTION_TITLE, MIC_TEST_HINT, micSetupModel, runMessage, testMessage } from '../core/mic-setup.js';
 import { loadMicView, micView, micViewLoading, onMicView, setMicView } from '../core/mic-state.js';
 import { state } from '../core/state.js';
@@ -29,6 +29,24 @@ function repaint() {
 }
 
 onMicView(repaint);
+
+function settingsShows() {
+  return state.page === 'settings';
+}
+
+// Windows may change the microphones while the page shows (one unplugged
+// or disabled, another made the default): the section, and the microphone
+// the level meter follows (`micApoState`), read their state again when the
+// shell says so (`overlay://mic-devices-changed`) and when the window comes
+// back to the front, one read at a time, as the Soundboard tab's banner.
+function rereadIfSettings() {
+  if (settingsShows()) {
+    loadMicView(settingsShows);
+  }
+}
+
+window.addEventListener('focus', rereadIfSettings);
+listen('overlay://mic-devices-changed', rereadIfSettings);
 
 // Ticks left unapplied do not outlive the visit: the page opens on the
 // microphones the component is on.
@@ -158,20 +176,18 @@ function deviceList(model) {
 // Whether the LiveChat microphone can carry the soundboard, for the
 // « Soundboard » section: `null` while its state is read (or unreadable),
 // else `{ installed, disabled, endpoint }` (on a microphone at least; off or
-// in need of a repair; the plugged-in, enabled microphone the meter opens, or
-// `null`).
+// in need of a repair; the microphone « Suivre ma voix » listens to, as the
+// shell chose it, or `null`).
 export function micApoState() {
   const view = micView();
   if (!view || typeof view !== 'object' || view.unavailableReason === 'status_failed') {
     return null;
   }
   const devices = Array.isArray(view.devices) ? view.devices : [];
-  const equipped = devices.filter((device) => device && device.equipped);
-  const heard = equipped.find((device) => !device.unplugged && !device.disabled);
   return {
-    installed: Boolean(view.available && view.installed && equipped.length > 0),
+    installed: Boolean(view.available && view.installed && devices.some((device) => device && device.equipped)),
     disabled: Boolean(view.disabled || view.needsRepair),
-    endpoint: heard ? heard.id : null,
+    endpoint: view.voiceEndpoint ?? null,
   };
 }
 

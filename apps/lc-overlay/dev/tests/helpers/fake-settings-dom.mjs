@@ -282,11 +282,24 @@ export function installFakeSettingsDom(invoke) {
     };
   }
 
-  globalThis.__TAURI_INTERNALS__ = { transformCallback: () => 0, invoke };
+  // The shell's events the page listens to (`listen` of core/ipc.js), for
+  // `emitShell`; `invoke` still answers `plugin:event|listen` itself.
+  const callbacks = [];
+  const shellListeners = {};
+  globalThis.__TAURI_INTERNALS__ = {
+    transformCallback: (callback) => callbacks.push(callback) - 1,
+    invoke: (command, args, options) => {
+      if (command === 'plugin:event|listen') {
+        listen(shellListeners, args.event, args.handler);
+      }
+      return invoke(command, args, options);
+    },
+  };
   return {
     view,
     byId: (id) => view.querySelector(`#${id}`),
     emitDocument: (type, event) => emit(documentListeners, type, event),
     emitWindow: (type, event) => emit(windowListeners, type, event),
+    emitShell: (event, payload) => [...(shellListeners[event] || [])].forEach((id) => callbacks[id]({ event, payload })),
   };
 }

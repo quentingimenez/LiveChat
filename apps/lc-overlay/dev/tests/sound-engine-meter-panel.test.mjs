@@ -33,6 +33,7 @@ const { view, byId } = installFakeSettingsDom(async (command) => {
         installed: true,
         disabled: false,
         devices: [{ id: 'mic', name: 'Micro', default: false, equipped: true, lost: false, unplugged: false }],
+        voiceEndpoint: 'mic',
       };
     case 'soundboard_levels_get':
       return { running: true, voiceDb: null, soundDb: null, voiceLufs: null, micGainDb: 0 };

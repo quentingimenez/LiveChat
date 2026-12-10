@@ -207,6 +207,16 @@ Dans **Paramètres**, après « Son » :
   application ferme pendant qu'il joue, pas pour les autres. Un seul son de test ou une seule
   action à la fois.
 
+Le vu-mètre de « Suivre ma voix » (section « Soundboard », voir `soundboard-engine.md`)
+écoute **un** des micros équipés, que le shell choisit (`voice_mic`, une seule fonction pure
+dans `soundboard/mic_setup.rs`) et donne dans `voiceEndpoint` de `mic_setup_status` : le
+micro par défaut de Windows s'il est équipé, branché et activé, sinon le premier micro
+équipé, branché et activé dans l'ordre de Windows, sinon aucun (`mic_failed`). Le gain
+appris vaut pour tous les micros équipés. La page relit l'état quand Windows change les
+micros (`overlay://mic-devices-changed`, nouveau micro par défaut compris) et quand la
+fenêtre revient au premier plan, tant qu'elle est affichée ; si le micro choisi change, le
+vu-mètre repart sur le nouveau.
+
 L'assistant est cherché dans le dossier `mic/` des ressources de l'installeur, puis à côté de
 l'exécutable (build de développement : `cargo build -p lc-mic-setup -p lc-mic-apo` met les deux
 dans `target/`). Sans assistant, la section l'indique et ne propose rien.
@@ -245,10 +255,12 @@ multithread :
 
 - un `IMMNotificationClient`, enregistré auprès de l'énumérateur de périphériques, reçoit
   l'ajout, le retrait et le changement d'état (branché, débranché, activé, désactivé) des
-  points de capture, et les changements de leurs propriétés d'effets (`PKEY_FX_*`,
-  `PKEY_CompositeFX_*`, modes de traitement). Ses rappels arrivent sur un fil de Windows :
-  ils lisent seulement le préfixe de l'ID (`{0.0.1.` pour la capture, les sorties sont
-  ignorées), puis posent un drapeau et un événement, sans allouer ni bloquer ;
+  points de capture, les changements de leurs propriétés d'effets (`PKEY_FX_*`,
+  `PKEY_CompositeFX_*`, modes de traitement), et le changement du micro par défaut (rôle
+  console, celui que la liste marque ; le micro écouté par le vu-mètre peut en dépendre).
+  Ses rappels arrivent sur un fil de Windows : ils lisent seulement le préfixe de l'ID
+  (`{0.0.1.` pour la capture, les sorties sont ignorées) ou le flux et le rôle, puis posent
+  un drapeau et un événement, sans allouer ni bloquer ;
 - la clé `MMDevices\Audio\Capture` est surveillée dans le registre
   (`RegNotifyChangeKeyValue`, sous-arbre), et le fil compare l'empreinte des `FxProperties`
   de tous les points de capture après chaque écriture (noms des points, puis nom, type et
@@ -375,6 +387,7 @@ de l'assistant (elle demande l'accord administrateur et redémarre le son) :
 | Son de test, aucune application sur un micro équipé | Message « Aucune application n'utilise le micro » |
 | Débrancher le seul micro équipé | Case « débranché », bandeau de l'onglet Soundboard |
 | Débrancher puis rebrancher le micro équipé, onglet Soundboard affiché, fenêtre au premier plan | Le bandeau paraît puis disparaît en une à deux secondes, sans changer d'onglet |
+| Deux micros équipés, Paramètres affichés en « Suivre ma voix », changer le micro par défaut de Windows de l'un à l'autre | Le vu-mètre repart en une à deux secondes et mesure la voix dans le nouveau micro par défaut |
 | Overlay tué pendant un son | Le micro repasse tel quel en moins de 300 ms |
 | Désactiver puis Réactiver | Micro intact, puis soundboard de nouveau entendue |
 | Tout retirer | FxProperties identiques au relevé d'avant l'installation ; DLL et clés supprimées |

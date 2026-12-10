@@ -87,7 +87,8 @@ pub enum MeterVoice {
     /// The APO is there but off (kill switch) or needs a repair: its tap
     /// carries no voice, so the microphone is not opened.
     ApoDisabled,
-    /// The APO's microphone would not open.
+    /// The APO's microphone would not open, or none of the equipped ones is
+    /// plugged in and enabled in Windows.
     MicFailed,
     /// The board is hidden or minimised: nothing runs nor opens. Not a
     /// failure: the page starts the meter again when the board shows.
@@ -134,21 +135,19 @@ impl Levels {
     }
 }
 
-/// The microphone the meter opens: the first one the APO is set on that is
-/// plugged in and enabled in Windows, when the APO runs (off by its kill
+/// The microphone the meter opens: the one « Suivre ma voix » listens to
+/// ([`MicSetupView::voice_endpoint`]), when the APO runs (off by its kill
 /// switch or needing a repair, its tap carries no voice: the microphone
-/// would be opened for nothing).
+/// would be opened for nothing). Equipped microphones all unplugged or
+/// disabled in Windows cannot be opened.
 pub fn voice_endpoint(view: &MicSetupView) -> Result<&str, MeterVoice> {
-    let endpoint = view
-        .devices
-        .iter()
-        .find(|device| device.equipped && !device.unplugged && !device.disabled)
-        .map(|device| device.id.as_str())
-        .ok_or(MeterVoice::ApoMissing)?;
+    if !view.devices.iter().any(|device| device.equipped) {
+        return Err(MeterVoice::ApoMissing);
+    }
     if view.disabled || view.needs_repair {
         return Err(MeterVoice::ApoDisabled);
     }
-    Ok(endpoint)
+    view.voice_endpoint.as_deref().ok_or(MeterVoice::MicFailed)
 }
 
 /// A capture stream the meter empties.
@@ -548,34 +547,31 @@ mod tests {
 
     #[test]
     fn the_meter_opens_the_apo_microphone_or_says_it_is_missing() {
-        let mic = |id: &str, equipped: bool, unplugged: bool| MicDevice {
+        let mic = |id: &str, unplugged: bool| MicDevice {
             id: id.to_owned(),
             name: id.to_owned(),
             default: false,
-            equipped,
+            equipped: true,
             lost: false,
             unplugged,
             disabled: false,
         };
-        let off_in_windows = MicDevice {
-            disabled: true,
-            ..mic("{0.0.1.00000000}.{off}", true, false)
-        };
+        // The microphone the voice is heard on, not the first equipped.
         let view = MicSetupView {
             devices: vec![
-                mic("{0.0.1.00000000}.{other}", false, false),
-                mic("{0.0.1.00000000}.{gone}", true, true),
-                off_in_windows,
-                mic("{0.0.1.00000000}.{mic}", true, false),
+                mic("{0.0.1.00000000}.{first}", false),
+                mic("{0.0.1.00000000}.{mic}", false),
             ],
+            voice_endpoint: Some("{0.0.1.00000000}.{mic}".to_owned()),
             ..MicSetupView::default()
         };
         assert_eq!(voice_endpoint(&view), Ok("{0.0.1.00000000}.{mic}"));
-        let unplugged = MicSetupView {
-            devices: vec![mic("{0.0.1.00000000}.{gone}", true, true)],
+        // Equipped, but none can be heard (unplugged): nothing to open.
+        let away = MicSetupView {
+            devices: vec![mic("{0.0.1.00000000}.{gone}", true)],
             ..MicSetupView::default()
         };
-        assert_eq!(voice_endpoint(&unplugged), Err(MeterVoice::ApoMissing));
+        assert_eq!(voice_endpoint(&away), Err(MeterVoice::MicFailed));
         assert_eq!(
             voice_endpoint(&MicSetupView::default()),
             Err(MeterVoice::ApoMissing)

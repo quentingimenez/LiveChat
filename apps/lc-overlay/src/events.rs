@@ -56,8 +56,9 @@ pub const EVENT_SOUNDBOARD_CHANGED: &str = "overlay://soundboard-changed";
 /// Global shortcuts that lost their key combination (board window only).
 pub const EVENT_SHORTCUT_CONFLICTS: &str = "overlay://shortcut-conflicts";
 /// Windows changed the microphones (plugged, unplugged, enabled, disabled,
-/// effects rewritten): the Soundboard tab reads their state again (board
-/// window only, no payload).
+/// made the default, effects rewritten): the Soundboard tab, or the settings
+/// page and its level meter, read their state again (board window only, no
+/// payload).
 pub const EVENT_MIC_DEVICES_CHANGED: &str = "overlay://mic-devices-changed";
 /// A replay was saved; the board opens it in the montage editor (board
 /// window only).

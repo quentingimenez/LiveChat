@@ -11,7 +11,10 @@
 // start answers after that; a start whose voice cannot be measured keeps
 // polling (the sound bar works) and is not tried again by the polls; the
 // LiveChat microphone installed, turned on or off or moved to another
-// microphone while it runs starts it again (stop, then start). Also the
+// microphone while it runs starts it again (stop, then start), also when
+// Windows changes the microphone the voice is heard on (the state read again
+// on `overlay://mic-devices-changed` and on the window's focus while the page
+// shows, never elsewhere), but not when the choice stays. Also the
 // « ▶ Jouer » list of the active guild's sounds, a preview heard in the
 // headphones only (`soundboard_preview`, never `soundboard_play`).
 
@@ -41,7 +44,10 @@ let micFails;
 const commands = [];
 // A microphone the LiveChat component is on, as the shell lists it.
 const equippedMic = (id, name) => ({ id, name, default: false, equipped: true, lost: false, unplugged: false });
-const INSTALLED = Object.freeze({ available: true, installed: true, disabled: false, devices: [equippedMic('mic', 'Micro')] });
+// The component on `devices`, the voice heard on the first (`voiceEndpoint`,
+// the microphone the shell chose for « Suivre ma voix »).
+const installedOn = (...devices) => ({ available: true, installed: true, disabled: false, devices, voiceEndpoint: devices[0].id });
+const INSTALLED = Object.freeze(installedOn(equippedMic('mic', 'Micro')));
 
 function soundboardBody() {
   const sound = (itemId, position, title) => ({
@@ -60,7 +66,7 @@ function soundboardBody() {
   };
 }
 
-const { view, byId, emitDocument, emitWindow } = installFakeSettingsDom(async (command, args) => {
+const { view, byId, emitDocument, emitWindow, emitShell } = installFakeSettingsDom(async (command, args) => {
   if (command === 'plugin:event|listen') {
     return 0;
   }
@@ -667,16 +673,70 @@ test('the LiveChat microphone turned off, or moved, while the meter runs starts 
   await wait(80);
   assert.equal(count('soundboard_meter_start'), 2, 'turned off: not started again');
   assert.equal(textOf(byId('settings-soundboard-meter-note')), meterVoiceNote('apo_disabled'));
-  micView = { ...INSTALLED, devices: [equippedMic('other-mic', 'Autre micro')] };
+  micView = installedOn(equippedMic('other-mic', 'Autre micro'));
   meterVoice = 'ok';
   await loadMicSetup();
   await wait(80);
   assert.equal(count('soundboard_meter_start'), 3, 'turned on elsewhere: not started again');
   assert.equal(textOf(byId('settings-soundboard-meter-note')), '');
-  micView = { ...INSTALLED, devices: [equippedMic('mic', 'Micro')] };
+  micView = installedOn(equippedMic('mic', 'Micro'));
   await loadMicSetup();
   await wait(80);
   assert.equal(count('soundboard_meter_start'), 4, 'moved back: not started again');
+});
+
+// Windows may change the microphone « Suivre ma voix » listens to while the
+// page shows (another one made the default, the one heard unplugged): the
+// page reads the state again when the shell says Windows changed the
+// microphones, or when the window comes back to the front, and the meter
+// starts again on the microphone the shell chose (`voiceEndpoint`).
+const BOTH = [equippedMic('mic', 'Micro'), equippedMic('other-mic', 'Autre micro')];
+
+test('Windows changing the microphone the voice is heard on starts the meter again', async () => {
+  await wait(60);
+  const reads = count('mic_setup_status');
+  micView = { ...installedOn(...BOTH), voiceEndpoint: 'other-mic' };
+  emitShell('overlay://mic-devices-changed');
+  await wait(80);
+  assert.equal(count('mic_setup_status'), reads + 1, 'the state is not read again');
+  assert.equal(count('soundboard_meter_stop'), 1, 'the meter is not stopped first');
+  assert.equal(count('soundboard_meter_start'), 2, 'the meter is not started again');
+  const order = commands.map((call) => call.name);
+  assert.ok(order.indexOf('soundboard_meter_stop:answered') < order.lastIndexOf('soundboard_meter_start'), 'started before the stop was done');
+  // Changed back while the window was elsewhere: its focus reads it.
+  micView = installedOn(...BOTH);
+  emitWindow('focus');
+  await wait(80);
+  assert.equal(count('mic_setup_status'), reads + 2, 'the focus does not read the state again');
+  assert.equal(count('soundboard_meter_stop'), 2);
+  assert.equal(count('soundboard_meter_start'), 3, 'the focus does not start the meter on the new choice');
+});
+
+test('microphones changed under the same choice start nothing', async () => {
+  await wait(60);
+  const reads = count('mic_setup_status');
+  // Another microphone plugged in, and equipped: the voice stays on `mic`.
+  micView = installedOn(...BOTH);
+  emitShell('overlay://mic-devices-changed');
+  await wait(80);
+  emitWindow('focus');
+  await wait(80);
+  assert.equal(count('mic_setup_status'), reads + 2);
+  assert.equal(count('soundboard_meter_start'), 1, 'the same choice starts the meter again');
+  assert.equal(count('soundboard_meter_stop'), 0);
+});
+
+test('a microphone change elsewhere than the settings page reads nothing for it', async () => {
+  await wait(60);
+  leavePage();
+  await wait(60);
+  commands.length = 0;
+  micView = { ...installedOn(...BOTH), voiceEndpoint: 'other-mic' };
+  emitShell('overlay://mic-devices-changed');
+  emitWindow('focus');
+  await wait(80);
+  assert.equal(count('mic_setup_status'), 0, 'read away from the page');
+  assert.equal(count('soundboard_meter_start'), 0);
 });
 
 test('the same microphone state read again, or read only once the meter ran, starts nothing', async () => {
@@ -747,7 +807,7 @@ test('a microphone change during a start starts the meter again from the next po
   assert.equal(count('soundboard_meter_stop'), 1);
   assert.equal(count('soundboard_meter_start'), 1, 'turned off: not started again');
   // Moved while that start waits: the paint finds the meter starting.
-  micView = { ...INSTALLED, devices: [equippedMic('other-mic', 'Autre micro')] };
+  micView = installedOn(equippedMic('other-mic', 'Autre micro'));
   meterVoice = 'ok';
   await loadMicSetup();
   await wait(30);

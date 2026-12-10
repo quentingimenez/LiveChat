@@ -1,6 +1,7 @@
-//! Changes of the capture endpoints, for the board's microphone banner: a
-//! microphone plugged in, unplugged, enabled or disabled in Windows
-//! (`IMMNotificationClient`), or the effects of one rewritten in its
+//! Changes of the capture endpoints, for the board's microphone banner and
+//! the microphone its level meter follows: a microphone plugged in,
+//! unplugged, enabled or disabled in Windows, another one made Windows'
+//! default (`IMMNotificationClient`), or the effects of one rewritten in its
 //! `FxProperties` key. That key is also watched in the registry: a driver
 //! update rewrites it through no audio API, so no notification of the audio
 //! service has to say it.
@@ -29,8 +30,8 @@ use windows::Win32::Foundation::{
     WAIT_OBJECT_0, WAIT_TIMEOUT, WIN32_ERROR,
 };
 use windows::Win32::Media::Audio::{
-    EDataFlow, ERole, IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl,
-    MMDeviceEnumerator, DEVICE_STATE,
+    eCapture, eConsole, EDataFlow, ERole, IMMDeviceEnumerator, IMMNotificationClient,
+    IMMNotificationClient_Impl, MMDeviceEnumerator, DEVICE_STATE,
 };
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL, COINIT_MULTITHREADED};
 use windows::Win32::System::Registry::{
@@ -252,9 +253,13 @@ impl Client {
     fn note(&self, id: PCWSTR) {
         // SAFETY: Windows passes a NUL-terminated endpoint ID (or null).
         if unsafe { is_capture(id) } {
-            self.shared.changed.store(true, Ordering::Release);
-            self.shared.wake.set();
+            self.changed();
         }
+    }
+
+    fn changed(&self) {
+        self.shared.changed.store(true, Ordering::Release);
+        self.shared.wake.set();
     }
 }
 
@@ -274,13 +279,18 @@ impl IMMNotificationClient_Impl for Client_Impl {
         Ok(())
     }
 
-    /// The default microphone changes nothing the banner says.
+    /// Windows' default microphone (the console role's, the one the list
+    /// marks) changed, or there is none left: the level meter may follow
+    /// another microphone.
     fn OnDefaultDeviceChanged(
         &self,
-        _flow: EDataFlow,
-        _role: ERole,
+        flow: EDataFlow,
+        role: ERole,
         _id: &PCWSTR,
     ) -> windows_core::Result<()> {
+        if flow == eCapture && role == eConsole {
+            self.changed();
+        }
         Ok(())
     }
 
@@ -695,7 +705,7 @@ mod tests {
     use windows::Win32::Foundation::{
         CompareObjectHandles, DuplicateHandle, DUPLICATE_SAME_ACCESS, ERROR_NOT_FOUND, WAIT_FAILED,
     };
-    use windows::Win32::Media::Audio::{eCapture, eConsole, DEVICE_STATE_ACTIVE};
+    use windows::Win32::Media::Audio::{eCommunications, eRender, DEVICE_STATE_ACTIVE};
     use windows::Win32::System::Registry::{
         RegCreateKeyExW, RegDeleteKeyW, RegDeleteTreeW, RegSetValueExW, KEY_ALL_ACCESS, REG_DWORD,
         REG_EXPAND_SZ, REG_OPTION_VOLATILE, REG_SZ, REG_VALUE_TYPE,
@@ -763,10 +773,22 @@ mod tests {
             client.OnDeviceAdded(w!("{0.0.1")).unwrap();
             client.OnDeviceAdded(PCWSTR::null()).unwrap();
             assert!(!noted(&shared), "a short or missing ID");
+
             client
                 .OnDefaultDeviceChanged(eCapture, eConsole, MIC)
                 .unwrap();
-            assert!(!noted(&shared), "the default microphone");
+            assert!(noted(&shared), "another default microphone");
+            client
+                .OnDefaultDeviceChanged(eCapture, eConsole, PCWSTR::null())
+                .unwrap();
+            assert!(noted(&shared), "no default microphone left");
+            client
+                .OnDefaultDeviceChanged(eRender, eConsole, SPEAKERS)
+                .unwrap();
+            client
+                .OnDefaultDeviceChanged(eCapture, eCommunications, MIC)
+                .unwrap();
+            assert!(!noted(&shared), "the default output, or another role's");
         }
     }
 

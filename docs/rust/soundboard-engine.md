@@ -224,6 +224,10 @@ réglage par son. Ce gain se choisit de deux façons (`soundboard.micMode`).
   font que lire ou écrire la section qu'une application a déjà ouverte.
 - Le vu-mètre ne tourne que tant que la page des paramètres est affichée et visible ; il
   ouvre le micro si aucune application ne l'a (pour que l'APO tourne) et jette ce qu'il lit.
+  Avec plusieurs micros équipés, il ouvre celui que le shell choisit (`voiceEndpoint` de
+  `mic_setup_status`, voir `soundboard-mic.md`) : le micro par défaut de Windows s'il est
+  équipé, sinon le premier équipé, branché et activé. Ce choix changé (Windows, un micro
+  débranché…), la page relance le vu-mètre sur le nouveau micro.
 - Il s'arrête en quittant la page, et côté overlay dès que son **bail de 2 s** n'est plus
   renouvelé (page fermée, cachée ou plantée). Tableau caché dans la zone de notification ou
   réduit : le prochain `soundboard_levels_get` l'arrête et referme le micro, sans attendre la
@@ -303,7 +307,8 @@ pub fn mix_tap(app: &AppHandle<Wry>) -> Option<lc_audio::tap::MixTap>;
 - Vu-mètre des réglages (hors contrat aussi) : `soundboard_meter_start` → `{ voice: "ok" |
   "apo_missing" | "apo_disabled" | "mic_failed" | "off_screen" }` ouvre le micro de l'APO (flux
   de capture vidé toutes les 20 ms) tant que son **bail de 2 s** (`METER_LEASE_MS`) est renouvelé
-  (`apo_disabled` : APO coupée ou à réparer, micro laissé fermé). La page l'appelle quand elle
+  (`apo_disabled` : APO coupée ou à réparer, micro laissé fermé ; `mic_failed` : micro qui ne
+  s'ouvre pas, ou micros équipés tous débranchés ou désactivés dans Windows). La page l'appelle quand elle
   s'affiche ; un second appel renouvelle le bail sans rouvrir le micro, mais si l'APO est
   désormais absente ou coupée, il referme le flux ouvert et répond ce statut (le vu-mètre continue
   pour les sons). Chaque `soundboard_levels_get` renouvelle le bail d'un vu-mètre qui tourne

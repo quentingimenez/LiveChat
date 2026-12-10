@@ -309,6 +309,18 @@ sig = HMAC-SHA256(MEDIA_URL_SECRET, "assetId|clientId|exp")
   média au début d'une fenêtre (fenêtre entrée avant une image qui commence
   tard, sur une image clé), Chromium attend sur place indéfiniment hors du
   début du média : l'overlay déplace la position au début du média ;
+- contrat entre les fenêtres du serveur et cet alignement : chaque piste a au
+  plus une liste d'édition, faite d'une entrée qui commence le média (media
+  time ≥ 0), seule ou après des entrées vides qui durent au moins une
+  demi-unité de la piste ; chaque fragment de piste a un `tfdt` et compte ses
+  données depuis son `moof` (`default-base-is-moof`) ; les boîtes jusqu'à la
+  fin du `moov`, et celles dans `moov` et `moof`, ont une taille de 32 bits, et
+  aucune boîte ne court jusqu'à la fin du flux (taille 0). Le test
+  `crates/lc-media/tests/window_form_ffmpeg.rs` le vérifie sur les fenêtres
+  écrites par le pipeline du serveur, avec le ffmpeg de production (5.1) dans
+  le workflow `media-ffmpeg` : changer les formes traitées par
+  `mp4-timeline.js`, les arguments des fenêtres (`build_fragmented_args`) ou
+  le ffmpeg de production oblige à regarder l'autre côté ;
 - échecs : un `403` (adresse signée refusée ou expirée, jamais ré-autorisée)
   termine l'élément en erreur sans nouvel essai. Toute autre réponse que `416`
   (fin du média), un flux sans média ou

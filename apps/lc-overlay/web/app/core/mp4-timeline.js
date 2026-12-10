@@ -15,6 +15,16 @@
  * of the track starts (the AAC priming, the delay of the B-frames), is one
  * Chromium applies, as for a track that starts on time.
  *
+ * The forms handled here are a contract with the server: an edit list made of
+ * one edit that starts the media, alone or after empty edits lasting at least
+ * half a unit of the track; a `tfdt` in every track fragment, whose data
+ * counts from its `moof`; 32-bit sizes up to the end of the `moov` and inside
+ * `moov` and `moof`, and no box open to the end of the stream.
+ * `crates/lc-media/tests/window_form_ffmpeg.rs` checks them on the windows of
+ * the server's own pipeline, with production's ffmpeg in the `media-ffmpeg`
+ * workflow: a change of what is handled here, of the window arguments of the
+ * server or of its ffmpeg must look at the other side.
+ *
  * Pure ES module: no DOM global is touched, so the Node unit tests can load it.
  */
 

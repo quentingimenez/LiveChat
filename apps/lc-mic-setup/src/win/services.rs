@@ -83,14 +83,20 @@ pub fn restart_engine(control: &mut impl Control) -> Res<Vec<String>> {
         .into_iter()
         .filter(|s| control.running(s))
         .collect();
-    let mut notes = vec![
-        control.net(&["stop", ENGINE, "/y"]),
-        control.net(&["start", ENGINE]),
-    ];
+    let mut notes = vec![control.net(&["stop", ENGINE, "/y"])];
+    // `net stop /y` fails when a dependent refuses to stop: Audiosrv still
+    // runs, and starting it would restart nothing.
+    let stopped = !control.running(ENGINE);
+    if stopped {
+        notes.push(control.net(&["start", ENGINE]));
+    }
     for dependent in &to_restart {
         if !control.running(dependent) {
             notes.push(control.net(&["start", dependent]));
         }
+    }
+    if !stopped {
+        return Err(format!("{ENGINE} did not stop ({})", notes.join("; ")));
     }
     if control.running(ENGINE) {
         Ok(notes)
@@ -168,6 +174,9 @@ mod tests {
         needs: BTreeMap<String, Vec<String>>,
         /// Services that refuse to start.
         broken: BTreeSet<String>,
+        /// Services that refuse to stop: `net stop /y` then fails, and
+        /// what they depend on keeps running.
+        stubborn: BTreeSet<String>,
         /// Service -> services that start with it (a trigger).
         triggers: BTreeMap<String, Vec<String>>,
         log: Vec<String>,
@@ -193,11 +202,19 @@ mod tests {
                 .collect()
         }
 
-        fn stop(&mut self, service: &str) {
+        /// False when the service, or one that depends on it, refuses to
+        /// stop: the dependents stopped before it stay stopped.
+        fn stop(&mut self, service: &str) -> bool {
             for dependent in self.direct_dependents(service) {
-                self.stop(&dependent);
+                if !self.stop(&dependent) {
+                    return false;
+                }
+            }
+            if self.stubborn.contains(service) && self.running.contains(service) {
+                return false;
             }
             self.running.remove(service);
+            true
         }
 
         /// False when the service, or one it needs, refuses to start.
@@ -238,7 +255,9 @@ mod tests {
 
         fn net(&mut self, args: &[&str]) -> String {
             match args {
-                ["stop", service, "/y"] => self.stop(service),
+                ["stop", service, "/y"] => {
+                    let _stopped = self.stop(service);
+                }
                 ["start", service] => {
                     let _started = self.start(service);
                 }
@@ -302,6 +321,26 @@ mod tests {
         restart_engine(&mut manager).unwrap();
         assert_eq!(manager.log, ["stop Audiosrv /y", "start Audiosrv"]);
         assert_eq!(manager.running, audio().running);
+    }
+
+    /// A dependent that refuses to stop keeps Audiosrv up: `net start` would
+    /// then find it running and nothing would have restarted. The restart
+    /// fails, and the dependents stopped on the way are started again.
+    #[test]
+    fn an_engine_that_does_not_stop_fails_the_restart() {
+        let mut manager = audio();
+        manager.running.insert("AarSvc".to_owned());
+        manager.stubborn.insert("LightingService".to_owned());
+        let before = manager.running.clone();
+        let error = restart_engine(&mut manager).unwrap_err();
+        assert!(error.starts_with("Audiosrv did not stop"), "{error}");
+        assert!(error.contains("stop Audiosrv /y"), "{error}");
+        assert!(
+            !manager.log.iter().any(|l| l == "start Audiosrv"),
+            "{:?}",
+            manager.log
+        );
+        assert_eq!(manager.running, before, "AarSvc is started again");
     }
 
     #[test]

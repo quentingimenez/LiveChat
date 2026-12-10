@@ -637,6 +637,28 @@ fn a_microphone_windows_took_the_apo_from_is_repaired() {
     assert_eq!(read(MIC).composite_mfx, Some(list(&[DRIVER])));
 }
 
+/// A microphone Windows took the APO from, left out of the ticks: it keeps
+/// the effects the driver wrote, loses its backup, and is no longer
+/// reported as one to repair.
+#[test]
+fn a_lost_microphone_left_out_loses_its_backup_and_is_no_longer_reported() {
+    let _hklm = Hklm::new();
+    vendor_mic(MIC);
+    bare(HEADSET);
+    installed_on(&[MIC, HEADSET]);
+    const DRIVER: &str = "{99999999-8888-7777-6666-555555555555}";
+    endpoint(&guid(MIC), Some(&[(COMPOSITE_MFX, list(&[DRIVER]))]), &[]);
+    assert_eq!(read_status().unwrap().lost, [reported(MIC)]);
+
+    ok(&mut Recorder::same_dll(), &install(HEADSET));
+    assert_eq!(backup_text(MIC), None, "its backup goes");
+    let status = read_status().unwrap();
+    assert_eq!(status.endpoints, [reported(HEADSET)]);
+    assert!(status.lost.is_empty(), "{:?}", status.lost);
+    assert!(!status.needs_repair());
+    assert_eq!(read(MIC).composite_mfx, Some(list(&[DRIVER])));
+}
+
 #[test]
 fn repair_needs_a_recorded_user_and_a_microphone() {
     let _hklm = Hklm::new();

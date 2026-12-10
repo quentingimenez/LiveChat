@@ -90,16 +90,35 @@ const LEADING_BOXES = ['ftyp', 'free', 'moov'];
  * - `{ complete: true, fragmented: true, tracks }`: the codec of each track
  *   (`{ codec, audio }`), `null` for a track whose codec is unknown.
  *
+ * The boxes are read up to the end of the `moov` only: the media after it
+ * may be of any size (64 bits, open to the end of the stream).
+ *
  * @param {Uint8Array} bytes first bytes of the stream
  */
 export function readInitSegment(bytes) {
   const plain = { complete: true, fragmented: false };
-  const top = childBoxes(bytes, 0, bytes.length);
-  if (top.broken || (top.boxes.length > 0 && top.boxes[0].type !== 'ftyp')) {
-    return plain;
-  }
-  for (const box of top.boxes) {
-    if (box.type === 'moov') {
+  // Each box is at least 8 bytes long: the walk ends.
+  for (let offset = 0; ; ) {
+    if (offset + 8 > bytes.length) {
+      // The header of the next box is still arriving.
+      return { complete: false };
+    }
+    const size = readUint32(bytes, offset);
+    const type = textDecoder.decode(bytes.subarray(offset + 4, offset + 8));
+    if (offset === 0 ? type !== 'ftyp' : !LEADING_BOXES.includes(type)) {
+      // Media (or anything else) before any header: not a fragmented stream.
+      return plain;
+    }
+    if (size < 8) {
+      // A 64-bit or open size, which only media payloads use, or a broken one.
+      return plain;
+    }
+    if (offset + size > bytes.length) {
+      // A header box still arriving.
+      return { complete: false };
+    }
+    const box = { type, body: offset + 8, end: offset + size };
+    if (type === 'moov') {
       if (!findChild(bytes, box, 'mvex')) {
         return plain;
       }
@@ -107,23 +126,15 @@ export function readInitSegment(bytes) {
         .boxes.filter((child) => child.type === 'trak')
         .map((trak) => {
           const stsd = ['mdia', 'minf', 'stbl', 'stsd'].reduce(
-            (parent, type) => (parent ? findChild(bytes, parent, type) : null),
+            (parent, child) => (parent ? findChild(bytes, parent, child) : null),
             trak,
           );
           return stsd ? sampleEntryCodec(bytes, stsd) : null;
         });
       return { complete: true, fragmented: true, tracks };
     }
-    if (!LEADING_BOXES.includes(box.type)) {
-      // Media (or anything else) before any header: not a fragmented stream.
-      return plain;
-    }
+    offset = box.end;
   }
-  // Every whole box so far is a header box: wait for the rest of the one
-  // still arriving, unless it cannot be one.
-  return top.partial === null || top.partial === '' || LEADING_BOXES.includes(top.partial)
-    ? { complete: false }
-    : plain;
 }
 
 /**

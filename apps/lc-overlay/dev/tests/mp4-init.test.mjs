@@ -87,6 +87,26 @@ test('media bytes after the header change nothing', () => {
   assert.equal(sourceBufferType('video/mp4', withMedia), 'video/mp4; codecs="avc1.64000d,mp4a.40.2"');
 });
 
+test('the media after the header may have any size', () => {
+  // ffmpeg may write the size of a box after the header in 64 bits, and a box
+  // may run to the end of the stream: only the header is read, whatever was
+  // received after it.
+  const type = new TextEncoder().encode('mdat');
+  const wide = concat([[0, 0, 0, 1], type, [0, 0, 0, 0, 0, 0, 0, 48], zeros(32)]);
+  const open = concat([[0, 0, 0, 0], type, zeros(32)]);
+  const fragment = box('moof', zeros(16));
+  const expected = 'video/mp4; codecs="avc1.64000d,mp4a.40.2"';
+  for (const [name, media] of [['64-bit', wide], ['open', open]]) {
+    for (const stream of [concat([AV_HEAD, fragment, media, fragment]), concat([AV_HEAD, media])]) {
+      for (let length = AV_HEAD.length; length <= stream.length; length += 1) {
+        const bytes = stream.subarray(0, length);
+        assert.equal(sourceBufferType('video/mp4', bytes), expected, `${name} box, ${length} bytes`);
+        assert.equal(readInitSegment(bytes).tracks.length, 2, `${name} box, ${length} bytes`);
+      }
+    }
+  }
+});
+
 test('a complete file cannot be appended and is reported as plain', () => {
   assert.deepEqual(readInitSegment(PLAIN), PLAIN_RESULT);
   assert.deepEqual(sourceBufferType('video/mp4', PLAIN), { unsupported: true, plain: true });

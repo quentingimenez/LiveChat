@@ -118,10 +118,15 @@ function key(keyName, keyCode, modifiers = {}) {
 
 // Drives the tab through its states and calls `visit(name)` at each one.
 async function walkStates(visit) {
-  shell.body = richBody;
+  // « Éclat de rire » is a media whose import failed on the server.
+  shell.body = () => {
+    const body = richBody();
+    body.entries.find((entry) => entry.itemId === 's-loose').item.failed = true;
+    return body;
+  };
   await open();
   emit('overlay://shortcut-conflicts', [LOST_SOUND, LOST_RANDOM]);
-  emit('overlay://soundboard-cache', { items: { 's-bruh': 'pending', 's-door': 'failed' } });
+  emit('overlay://soundboard-cache', { items: { 's-bruh': 'pending', 's-door': 'failed', 's-loose': 'failed' } });
   emit('overlay://soundboard-playback', { playing: [{ itemId: 's-boom', positionMs: 1500, durationMs: 3000, paused: false }], mode: 'cut' });
   await settle();
   await visit('board, playing');
@@ -545,8 +550,45 @@ test('the status line counts a failed import apart', async () => {
   await open();
   emit('overlay://soundboard-cache', { items: { 's-bruh': 'pending', 's-door': 'failed', 's-loose': 'failed' } });
   assert.equal(viewRoot.querySelector('.sb-cache').textContent, '1 son en téléchargement, 1 indisponible ici, 1 import échoué');
+  // Each pad says which one it is, like the status line.
+  const marks = () =>
+    Object.fromEntries(
+      pads().map((node) => [
+        node.dataset.itemId,
+        ['is-pending', 'is-failed', 'is-import-failed'].filter((name) => node.classList.contains(name)),
+      ]),
+    );
+  assert.deepEqual(marks(), {
+    's-boom': [],
+    's-bruh': ['is-pending'],
+    's-door': ['is-import-failed'],
+    's-loose': ['is-failed'],
+  });
   emit('overlay://soundboard-cache', { items: { 's-door': 'failed', 's-boom': 'failed' } });
   assert.equal(viewRoot.querySelector('.sb-cache').textContent, '2 imports échoués');
+  assert.deepEqual(marks(), {
+    's-boom': ['is-import-failed'],
+    's-bruh': [],
+    's-door': ['is-import-failed'],
+    's-loose': [],
+  });
+});
+
+// The pad of a failed import says it in the words of the board's card; a
+// file this device could not fetch is said to be missing here only.
+test('a pad tells a failed import from a file missing on this device', () => {
+  const css = readFileSync(new URL('../../web/app/styles/soundboard.css', import.meta.url), 'utf8');
+  const rule = (selector) => {
+    const blocks = [...css.replace(/\/\*[\s\S]*?\*\//g, '').matchAll(/([^{}]+)\{([^}]*)\}/g)];
+    const found = blocks.filter(([, selectors]) => selectors.split(',').map((part) => part.trim()).includes(selector));
+    assert.equal(found.length, 1, `one rule for ${selector}`);
+    return found[0][2];
+  };
+  assert.match(rule('.sb-pad.is-import-failed .sb-pad-meta::after'), /content:\s*'Import échoué'/);
+  assert.match(rule('.sb-pad.is-import-failed .sb-pad-meta::after'), /color:\s*var\(--red-text\)/);
+  assert.match(rule('.sb-pad.is-failed .sb-pad-meta::after'), /content:\s*'Indisponible ici'/);
+  assert.match(rule('.sb-pad.is-import-failed .sb-pad-meta'), /display:\s*flex/, 'the mark shows on a pad without duration');
+  assert.match(rule('.sb-pad.is-import-failed .sb-pad-art'), /opacity:\s*0\.55/);
 });
 
 // --- Sections and pads ------------------------------------------------------------------

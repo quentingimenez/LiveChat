@@ -453,15 +453,24 @@ export function cacheStateOf(cache, itemId) {
   return CACHE_STATES.has(value) ? value : null;
 }
 
-// `failed`: a file this device could not fetch; `importFailed`: a media whose
-// import failed on the server (`item.failed`), which no device will have.
+// What the pad of `entry` says of its file: `pending` on its way, `failed` a
+// file this device could not fetch, `importFailed` a media whose import
+// failed on the server (`item.failed`), which no device will have; null when
+// it is ready or not known yet.
+export function padCacheState(cache, entry) {
+  const value = cacheStateOf(cache, entry && entry.itemId);
+  if (value === 'failed' && importFailedEntry(entry)) {
+    return 'importFailed';
+  }
+  return value === 'pending' || value === 'failed' ? value : null;
+}
+
+// How many pads say each of [`padCacheState`]'s states.
 export function cacheSummary(cache, entries) {
   const summary = { pending: 0, failed: 0, importFailed: 0 };
   for (const entry of list(entries)) {
-    const value = cacheStateOf(cache, entry.itemId);
-    if (value === 'failed' && importFailedEntry(entry)) {
-      summary.importFailed += 1;
-    } else if (value === 'pending' || value === 'failed') {
+    const value = padCacheState(cache, entry);
+    if (value) {
       summary[value] += 1;
     }
   }

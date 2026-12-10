@@ -908,7 +908,9 @@
       kind: item.media.kind,
       assetId: item.mediaAssetId,
       durationSec: item.media.durationSec,
-      processing: false,
+      // Like the server: an import in progress, or one that failed.
+      processing: Boolean(item.processing),
+      failed: Boolean(item.failed),
       mediaUrl: item.mediaUrl,
       mediaUrlExpiresAt: item.mediaUrlExpiresAt,
       artwork: item.artwork ? { ...item.artwork } : null,
@@ -1127,9 +1129,22 @@
   // failed; every other sound is ready.
   const soundboardCacheStates = emptySoundboard ? {} : { 'item-9': 'pending', 'item-5': 'failed' };
 
+  // Like the engine (`soundboard/cache.rs`): the media of a failed import is
+  // never fetched, one being imported waits for its file.
+  function engineCacheState(itemId) {
+    const item = boardItem(guilds.activeGuildId, itemId);
+    if (item && item.failed) {
+      return 'failed';
+    }
+    if (item && item.processing) {
+      return 'pending';
+    }
+    return soundboardCacheStates[itemId] || 'ready';
+  }
+
   function soundboardCache() {
     const entries = soundboardList(guilds.activeGuildId);
-    return { items: Object.fromEntries(entries.map((entry) => [entry.itemId, soundboardCacheStates[entry.itemId] || 'ready'])) };
+    return { items: Object.fromEntries(entries.map((entry) => [entry.itemId, engineCacheState(entry.itemId)])) };
   }
 
   // Engine playback (P4): progress events at most 10 times a second while a
@@ -1170,7 +1185,7 @@
     if (!entry || !item) {
       return Promise.reject('unknown_item');
     }
-    if ((soundboardCacheStates[itemId] || 'ready') !== 'ready') {
+    if (engineCacheState(itemId) !== 'ready') {
       return Promise.reject('not_cached');
     }
     const sound = { itemId, positionMs: 0, durationMs: Math.round((item.media.durationSec || 3) * 1000), paused: false };
@@ -1205,7 +1220,7 @@
     if (activeSoundboardEntries().length === 0) {
       return Promise.reject('unknown_item');
     }
-    const entries = activeSoundboardEntries().filter((entry) => (soundboardCacheStates[entry.itemId] || 'ready') === 'ready');
+    const entries = activeSoundboardEntries().filter((entry) => engineCacheState(entry.itemId) === 'ready');
     if (entries.length === 0) {
       return Promise.reject('not_cached');
     }
@@ -1220,7 +1235,7 @@
     if (candidates.length === 0) {
       return Promise.reject('unknown_item');
     }
-    const pool = candidates.filter((entry) => (soundboardCacheStates[entry.itemId] || 'ready') === 'ready');
+    const pool = candidates.filter((entry) => engineCacheState(entry.itemId) === 'ready');
     return pool.length > 0 ? startSound(pool[Math.floor(Math.random() * pool.length)].itemId) : Promise.reject('not_cached');
   }
 
@@ -2086,8 +2101,12 @@
   const ingestions = new Map();
   let nextIngestion = 1;
   let nextItem = items.length;
+  // The engine syncs its sounds on every board change and says what it holds.
   function boardChanged(guildId, change, itemId) {
-    setTimeout(() => emit('overlay://board-changed', { guildId: guildId || '111', change, itemId }), 50);
+    setTimeout(() => {
+      emit('overlay://board-changed', { guildId: guildId || '111', change, itemId });
+      emit('overlay://soundboard-cache', soundboardCache());
+    }, 50);
   }
 
   // `?longmedia=<url>` and `?longsound=<url>` : the first video card (« Chat

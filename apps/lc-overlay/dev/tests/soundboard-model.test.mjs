@@ -43,6 +43,7 @@ import {
   importFailedEntry,
   lostReason,
   lostShortcuts,
+  padCacheState,
   moveCategory,
   moveEntry,
   normalizeSoundboard,
@@ -652,6 +653,12 @@ test('a failed import is counted apart from a download that failed here', () => 
   // s-boom's file was already on this device: it still plays.
   const cache = { items: { 's-boom': 'ready', 's-bruh': 'failed', 's-door': 'failed', 's-loose': 'pending' } };
   assert.deepEqual(cacheSummary(cache, soundboard.entries), { pending: 1, failed: 1, importFailed: 1 });
+  // Each pad says the same as the status line.
+  const states = Object.fromEntries(soundboard.entries.map((entry) => [entry.itemId, padCacheState(cache, entry)]));
+  assert.deepEqual(states, { 's-boom': null, 's-bruh': 'failed', 's-door': 'importFailed', 's-loose': 'pending', 's-orphan': null });
+  // No entry, or no cache yet: nothing to say.
+  assert.equal(padCacheState(cache, null), null);
+  assert.equal(padCacheState(null, soundboard.entries[0]), null);
 });
 
 // A play asked for a sound the soundboard no longer lists (its cache state

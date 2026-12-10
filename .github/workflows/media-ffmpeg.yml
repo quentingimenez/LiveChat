@@ -23,6 +23,7 @@ on:
       - "apps/lc-overlay/dev/check-server-windows.mjs"
       - "Cargo.lock"
       - "deploy/server.Dockerfile"
+      - "scripts/ci/install-production-ytdlp.sh"
       - "scripts/release/ignored-nightly-tests.json"
       - ".github/workflows/media-ffmpeg.yml"
   pull_request:
@@ -37,6 +38,7 @@ on:
       - "apps/lc-overlay/dev/check-server-windows.mjs"
       - "Cargo.lock"
       - "deploy/server.Dockerfile"
+      - "scripts/ci/install-production-ytdlp.sh"
       - "scripts/release/ignored-nightly-tests.json"
       - ".github/workflows/media-ffmpeg.yml"
   workflow_dispatch:
@@ -77,21 +79,9 @@ jobs:
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ffmpeg jq pkg-config libfontconfig1-dev
       # The merge test (download.rs) runs the yt-dlp of production: the version
-      # and hash pinned in deploy/server.Dockerfile, read from it so that both
-      # move together.
+      # and hash pinned in deploy/server.Dockerfile (same step as the nightly).
       - name: Install production's yt-dlp
-        run: |
-          set -euo pipefail
-          version="$(sed -n 's/^ARG YTDLP_VERSION=//p' deploy/server.Dockerfile)"
-          sha256="$(sed -n 's/^ARG YTDLP_SHA256=//p' deploy/server.Dockerfile)"
-          test -n "$version"
-          test -n "$sha256"
-          curl --fail --silent --show-error --location --retry 3 \
-            --output /usr/local/bin/yt-dlp \
-            "https://github.com/yt-dlp/yt-dlp/releases/download/${version}/yt-dlp_linux"
-          echo "${sha256}  /usr/local/bin/yt-dlp" | sha256sum --check --status
-          chmod 0755 /usr/local/bin/yt-dlp
-          yt-dlp --version
+        run: bash scripts/ci/install-production-ytdlp.sh "$RUNNER_TEMP/yt-dlp"
       # Fails loudly when Debian or deploy/server.Dockerfile moves off the
       # ffmpeg production runs: update this job together with production.
       - name: Assert production's ffmpeg version

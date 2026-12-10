@@ -1,11 +1,15 @@
-//! The pure parts of the capture threads: the microphone read from the
-//! APO's tap (A1), the stamp of a microphone block, the soundboard's mix
-//! read from its engine's tap (A2), the packets of an application (A3–A8),
-//! the captures to start and stop, the lane key and label of an
-//! application, the delay before a capture that failed is tried again, and
-//! where a replay ends.
+//! The pure parts of the capture threads: where lane A1 comes from (the
+//! Windows default microphone, read from the APO's tap when it is the
+//! soundboard's) and how that microphone is held, the microphone read from
+//! the tap and the stamp of its blocks, the packets of a microphone (A1),
+//! the soundboard's mix read from its engine's tap (A2), the packets of an
+//! application (A3–A8), the captures to start and stop, the lane key and
+//! label of an application, the delay before a capture that failed is
+//! tried again, and where a replay ends.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use lc_audio::tap::MixTap;
 use lc_mic_ring::{View, MAX_RATE, MIN_RATE};
@@ -42,7 +46,11 @@ pub struct MicTap {
     /// at the newest sample.
     from: u64,
     resampler: Option<Resampler>,
+    /// Samples fetched and not placed yet, their rate, and whether samples
+    /// were lost before them.
     read: Vec<f32>,
+    rate: u32,
+    lost: bool,
     resampled: Vec<f32>,
 }
 
@@ -52,6 +60,8 @@ impl Default for MicTap {
             from: u64::MAX,
             resampler: None,
             read: Vec::new(),
+            rate: 0,
+            lost: false,
             resampled: Vec::new(),
         }
     }
@@ -63,43 +73,302 @@ impl MicTap {
     pub fn restart(&mut self) {
         self.from = u64::MAX;
         self.resampler = None;
+        self.read.clear();
     }
 
-    /// Moves what the tap received since the last read to `recorder`.
-    /// `now` gives the performance counter (100 ns units) once the tap is
-    /// read. Samples were lost, or the rate changed: the microphone starts
-    /// a new stream, placed on its own stamp. A rate out of the section's
-    /// bounds (a section written by something else) is ignored.
-    pub fn read(
-        &mut self,
-        view: &View<'_>,
-        now: impl FnOnce() -> u64,
-        clock: Clock,
-        recorder: &mut Recorder,
-    ) {
+    /// Takes what the tap received since the last fetch and says how many
+    /// samples that is. A rate out of the section's bounds (a section
+    /// written by something else) gives none.
+    pub fn fetch(&mut self, view: &View<'_>) -> usize {
         self.read.clear();
         let tap = lc_mic_ring::read_tap(view, self.from, &mut self.read);
-        let now = now();
         self.from = tap.next;
-        if self.read.is_empty() || !(MIN_RATE..=MAX_RATE).contains(&tap.rate) {
+        if !(MIN_RATE..=MAX_RATE).contains(&tap.rate) {
+            self.read.clear();
+        }
+        self.rate = tap.rate;
+        self.lost = tap.lost != 0;
+        self.read.len()
+    }
+
+    /// Moves the samples fetched last to `recorder`; `now` is the
+    /// performance counter (100 ns units) right after the fetch. Samples
+    /// were lost, or the rate changed: the microphone starts a new stream,
+    /// placed on its own stamp.
+    pub fn place(&mut self, now: u64, clock: Clock, recorder: &mut Recorder) {
+        if self.read.is_empty() {
             return;
         }
-        let continuous = tap.lost == 0
+        let rate = self.rate;
+        let continuous = !self.lost
             && self
                 .resampler
                 .as_ref()
-                .is_some_and(|current| current.input_rate() == tap.rate);
+                .is_some_and(|current| current.input_rate() == rate);
         if !continuous {
             self.resampler = None;
             recorder.end_stream(StreamId::Mic);
         }
         let resampler = self
             .resampler
-            .get_or_insert_with(|| Resampler::new(tap.rate, SAMPLE_RATE));
+            .get_or_insert_with(|| Resampler::new(rate, SAMPLE_RATE));
         self.resampled.clear();
         resampler.process(&self.read, &mut self.resampled);
-        let stamp = clock.frame(block_start(now, self.read.len(), tap.rate));
+        let stamp = clock.frame(block_start(now, self.read.len(), rate));
         recorder.push_mic(stamp, &self.resampled);
+        self.read.clear();
+    }
+}
+
+/// Where lane A1 comes from: the Windows default microphone (an endpoint
+/// ID), held open while the recorder runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MicSource {
+    /// The soundboard's microphone: held open so its LiveChat component
+    /// keeps running, and read from the copy the component writes, the
+    /// voice before the soundboard's sounds.
+    Tap(String),
+    /// Another microphone, recorded as Windows gives it.
+    Device(String),
+}
+
+/// The source of lane A1 for the default microphone `default` (`None`:
+/// Windows has none), the LiveChat component being on the endpoint
+/// `soundboard` (`None`: not installed). The soundboard's microphone is
+/// read from the tap: as Windows gives it, it would carry the soundboard's
+/// sounds, already on lane A2.
+pub fn mic_source(default: Option<&str>, soundboard: Option<&str>) -> Option<MicSource> {
+    let id = default?.to_owned();
+    Some(
+        if soundboard.is_some_and(|endpoint| endpoint.eq_ignore_ascii_case(&id)) {
+            MicSource::Tap(id)
+        } else {
+            MicSource::Device(id)
+        },
+    )
+}
+
+/// A microphone refused, or one whose capture stopped (unplugged, the audio
+/// service restarted), is opened again after this long: a single device,
+/// so it is tried far more often than an application.
+pub const MIC_RETRY_MS: u64 = 2_000;
+/// The component's copy stood still this long while its microphone is
+/// held open: the component does not run (switched off, the microphone's
+/// enhancements off, a section it cannot share), so it adds no sound of the
+/// soundboard either, and lane A1 takes the held microphone's packets.
+pub const TAP_STALE_MS: u64 = 2_000;
+
+// A running component takes the copy over from a stream that stopped
+// within `READER_TIMEOUT_MS`: until then the copy stands still while the
+// held microphone's packets may already carry the soundboard.
+const _: () = assert!(TAP_STALE_MS > lc_mic_ring::READER_TIMEOUT_MS);
+
+/// A capture the A1 holder keeps open.
+pub trait HeldCapture {
+    /// It still runs (it ends when its microphone is unplugged or its
+    /// stream fails).
+    fn is_running(&self) -> bool;
+}
+
+/// A held capture, and whether its packets go to lane A1 (read by its
+/// thread, with the recorder locked).
+struct Held<C> {
+    capture: C,
+    record: Arc<AtomicBool>,
+}
+
+/// A1: keeps the [`MicSource`] open and picks what feeds lane A1. Another
+/// microphone feeds it with its packets. The soundboard's feeds it with the
+/// copy its component writes while that copy moves, else with its packets.
+/// `restart` (lane A1 starts over) runs whenever the feed changes, once
+/// nothing of the old feed can follow.
+pub struct MicHolder<C> {
+    source: Option<MicSource>,
+    held: Option<Held<C>>,
+    /// The held microphone's packets feed lane A1.
+    packets: bool,
+    /// When the copy last moved, or the soundboard's microphone was taken.
+    copy_moved: u64,
+    retry: Retry<String>,
+}
+
+impl<C> Default for MicHolder<C> {
+    fn default() -> Self {
+        MicHolder {
+            source: None,
+            held: None,
+            packets: false,
+            copy_moved: 0,
+            retry: Retry::after(MIC_RETRY_MS),
+        }
+    }
+}
+
+impl<C: HeldCapture> MicHolder<C> {
+    /// Holds `wanted` at `now_ms`: another microphone closes the one held
+    /// first. `open` starts a capture whose packets go to lane A1 while the
+    /// flag it is given is set. An error says why `open` failed this time.
+    pub fn follow(
+        &mut self,
+        wanted: Option<MicSource>,
+        now_ms: u64,
+        open: impl FnOnce(&str, Arc<AtomicBool>) -> Result<C, String>,
+        restart: &mut impl FnMut(),
+    ) -> Result<(), String> {
+        if wanted != self.source {
+            self.held = None;
+            restart();
+            self.packets = matches!(wanted, Some(MicSource::Device(_)));
+            self.copy_moved = now_ms;
+            self.source = wanted;
+        }
+        let Some(id) = self.source.as_ref().map(|source| match source {
+            MicSource::Tap(id) | MicSource::Device(id) => id.clone(),
+        }) else {
+            return Ok(());
+        };
+        if self
+            .held
+            .as_ref()
+            .is_some_and(|held| !held.capture.is_running())
+        {
+            self.held = None;
+            if self.packets {
+                restart();
+            }
+            self.retry.failed(id.clone(), now_ms);
+        }
+        if self.held.is_some() || !self.retry.allows(&id, now_ms) {
+            return Ok(());
+        }
+        let record = Arc::new(AtomicBool::new(self.packets));
+        match open(&id, Arc::clone(&record)) {
+            Ok(capture) => {
+                self.held = Some(Held { capture, record });
+                Ok(())
+            }
+            Err(error) => {
+                self.retry.failed(id, now_ms);
+                Err(error)
+            }
+        }
+    }
+
+    /// Lane A1 reads the component's copy (the soundboard's microphone).
+    pub fn reads_copy(&self) -> bool {
+        matches!(self.source, Some(MicSource::Tap(_)))
+    }
+
+    /// The copy gave `samples` samples at `now_ms`: whether they feed lane
+    /// A1. The copy has been still for [`TAP_STALE_MS`]: the held
+    /// microphone's packets feed it until the copy moves again.
+    pub fn copy(&mut self, samples: usize, now_ms: u64, restart: &mut impl FnMut()) -> bool {
+        if !self.reads_copy() {
+            return false;
+        }
+        if samples > 0 {
+            self.copy_moved = now_ms;
+            if self.packets {
+                self.set_packets(false, restart);
+            }
+            return true;
+        }
+        if !self.packets && now_ms.saturating_sub(self.copy_moved) >= TAP_STALE_MS {
+            self.set_packets(true, restart);
+        }
+        false
+    }
+
+    /// The held microphone's packets feed lane A1 or not: the flag changes
+    /// before `restart` locks the recorder, so no packet of the old feed
+    /// follows it.
+    fn set_packets(&mut self, packets: bool, restart: &mut impl FnMut()) {
+        self.packets = packets;
+        if let Some(held) = &self.held {
+            held.record.store(packets, Ordering::Relaxed);
+        }
+        restart();
+    }
+}
+
+/// Where the packets of one WASAPI capture go on the timeline: on the
+/// position of their counter time, or right after the previous packet when
+/// WASAPI flags that time as wrong. After a discontinuity (frames lost
+/// before the packet), the stream starts over on the packet's own time.
+#[derive(Debug, Default)]
+struct PacketTimes {
+    /// Timeline position right after the previous packet's stamp.
+    next: Option<u64>,
+}
+
+impl PacketTimes {
+    /// The position of a packet of `frames` frames stamped `ticks` (100 ns
+    /// units; `None` when flagged wrong), or `None` to drop it: its time is
+    /// wrong and no packet came before. After a `discontinuity`, `restart`
+    /// runs first: the stream starts over.
+    fn place(
+        &mut self,
+        ticks: Option<u64>,
+        discontinuity: bool,
+        frames: u64,
+        clock: Clock,
+        restart: impl FnOnce(),
+    ) -> Option<u64> {
+        if discontinuity {
+            self.next = None;
+            restart();
+        }
+        let stamp = ticks.map(|ticks| clock.frame(ticks)).or(self.next)?;
+        self.next = Some(stamp.saturating_add(frames));
+        Some(stamp)
+    }
+}
+
+/// A1, from a microphone other than the soundboard's: moves the packets of
+/// its capture (mono, 48 kHz) onto lane A1.
+#[derive(Debug, Default)]
+pub struct MicStream {
+    times: PacketTimes,
+}
+
+impl MicStream {
+    /// Places one packet of mono `samples` at 48 kHz, as
+    /// [`AppStream::push`] places an application's.
+    pub fn push(
+        &mut self,
+        ticks: Option<u64>,
+        discontinuity: bool,
+        samples: &[f32],
+        clock: Clock,
+        recorder: &mut Recorder,
+    ) {
+        let frames = samples.len() as u64;
+        let restart = || recorder.end_stream(StreamId::Mic);
+        if let Some(stamp) = self
+            .times
+            .place(ticks, discontinuity, frames, clock, restart)
+        {
+            recorder.push_mic(stamp, samples);
+        }
+    }
+
+    /// [`MicStream::push`] when the packets feed lane A1 (`record`), else
+    /// leaves the packet out: the next one placed no longer follows the
+    /// last one placed.
+    pub fn offer(
+        &mut self,
+        record: bool,
+        ticks: Option<u64>,
+        discontinuity: bool,
+        samples: &[f32],
+        clock: Clock,
+        recorder: &mut Recorder,
+    ) {
+        if record {
+            self.push(ticks, discontinuity, samples, clock, recorder);
+        } else {
+            self.times = PacketTimes::default();
+        }
     }
 }
 
@@ -146,8 +415,7 @@ pub struct AppStream {
     pid: u32,
     key: String,
     label: String,
-    /// Timeline position right after the previous packet's stamp.
-    next: Option<u64>,
+    times: PacketTimes,
 }
 
 impl AppStream {
@@ -158,7 +426,7 @@ impl AppStream {
             pid,
             key,
             label,
-            next: None,
+            times: PacketTimes::default(),
         }
     }
 
@@ -177,15 +445,15 @@ impl AppStream {
         now_ms: u64,
         recorder: &mut Recorder,
     ) {
-        if discontinuity {
-            self.next = None;
-            recorder.end_stream(StreamId::Process(self.pid));
-        }
-        let Some(stamp) = ticks.map(|ticks| clock.frame(ticks)).or(self.next) else {
+        let frames = (samples.len() / APP_CHANNELS) as u64;
+        let pid = self.pid;
+        let restart = || recorder.end_stream(StreamId::Process(pid));
+        let Some(stamp) = self
+            .times
+            .place(ticks, discontinuity, frames, clock, restart)
+        else {
             return;
         };
-        let frames = (samples.len() / APP_CHANNELS) as u64;
-        self.next = Some(stamp.saturating_add(frames));
         recorder.push_process(self.pid, &self.key, &self.label, stamp, samples, now_ms);
     }
 }
@@ -240,33 +508,55 @@ pub fn app_label(exe: &str) -> String {
     }
 }
 
-/// When each capture that failed to start may be tried again.
-#[derive(Debug, Clone, Default)]
-pub struct Retry {
-    failed: BTreeMap<u32, u64>,
+/// When each capture that failed to start may be tried again: the capture
+/// of a process (by its id), or of a microphone (by its endpoint ID).
+#[derive(Debug, Clone)]
+pub struct Retry<K = u32> {
+    failed: BTreeMap<K, u64>,
+    /// Milliseconds a failed capture waits.
+    delay: u64,
 }
 
-impl Retry {
-    /// A capture of `pid` may be started at `now_ms`.
-    pub fn allows(&self, pid: u32, now_ms: u64) -> bool {
+/// A process waits [`RETRY_MS`].
+impl<K> Default for Retry<K> {
+    fn default() -> Self {
+        Retry::after(RETRY_MS)
+    }
+}
+
+impl<K> Retry<K> {
+    /// A failed capture waits `delay_ms`.
+    pub fn after(delay_ms: u64) -> Self {
+        Retry {
+            failed: BTreeMap::new(),
+            delay: delay_ms,
+        }
+    }
+}
+
+impl<K: Ord> Retry<K> {
+    /// The capture of `source` may be started at `now_ms`.
+    pub fn allows(&self, source: &K, now_ms: u64) -> bool {
         self.failed
-            .get(&pid)
-            .is_none_or(|failed| now_ms >= failed.saturating_add(RETRY_MS))
+            .get(source)
+            .is_none_or(|failed| now_ms >= failed.saturating_add(self.delay))
     }
 
-    /// The capture of `pid` failed to start at `now_ms`.
-    pub fn failed(&mut self, pid: u32, now_ms: u64) {
-        self.failed.insert(pid, now_ms);
+    /// The capture of `source` failed to start at `now_ms`.
+    pub fn failed(&mut self, source: K, now_ms: u64) {
+        self.failed.insert(source, now_ms);
     }
 
-    /// Forgets the processes no longer wanted (their id may be reused).
-    pub fn keep_only(&mut self, wanted: &[u32]) {
-        self.failed.retain(|pid, _| wanted.contains(pid));
+    /// Forgets the sources no longer wanted (a process id may be reused).
+    pub fn keep_only(&mut self, wanted: &[K]) {
+        self.failed.retain(|source, _| wanted.contains(source));
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+
     use lc_audio::tap::{mix_tap, TapWriter};
     use lc_mic_ring::{header_layout, process_block, OwnedRing, Reader};
     use lc_recorder::{Lane, MIC_LABEL, SOUNDBOARD_LABEL};
@@ -353,26 +643,328 @@ mod tests {
 
     #[test]
     fn a_failed_capture_waits_before_it_is_tried_again() {
-        let mut retry = Retry::default();
-        assert!(retry.allows(7, 1_000));
+        let mut retry = Retry::<u32>::default();
+        assert!(retry.allows(&7, 1_000));
         retry.failed(7, 1_000);
-        assert!(!retry.allows(7, 1_000));
-        assert!(!retry.allows(7, 1_000 + RETRY_MS - 1));
-        assert!(retry.allows(7, 1_000 + RETRY_MS));
+        assert!(!retry.allows(&7, 1_000));
+        assert!(!retry.allows(&7, 1_000 + RETRY_MS - 1));
+        assert!(retry.allows(&7, 1_000 + RETRY_MS));
         // Another process is not held back.
-        assert!(retry.allows(8, 1_000));
+        assert!(retry.allows(&8, 1_000));
         // A clock going back never blocks forever.
-        assert!(!retry.allows(7, 0));
+        assert!(!retry.allows(&7, 0));
     }
 
     #[test]
     fn a_process_no_longer_wanted_is_forgotten() {
-        let mut retry = Retry::default();
+        let mut retry = Retry::<u32>::default();
         retry.failed(7, 1_000);
         retry.failed(8, 1_000);
         retry.keep_only(&[8]);
-        assert!(retry.allows(7, 1_001));
-        assert!(!retry.allows(8, 1_001));
+        assert!(retry.allows(&7, 1_001));
+        assert!(!retry.allows(&8, 1_001));
+    }
+
+    /// Microphones as Windows names them (made-up IDs): one with the
+    /// soundboard's component, two others.
+    const COMPONENT: &str = "{0.0.1.00000000}.{00000000-0000-4000-8000-0000000000c1}";
+    const VOICE: &str = "{0.0.1.00000000}.{00000000-0000-4000-8000-0000000000a1}";
+    const OTHER: &str = "{0.0.1.00000000}.{00000000-0000-4000-8000-0000000000a2}";
+
+    #[test]
+    fn the_default_microphone_is_recorded_unless_it_is_the_soundboards() {
+        // Another microphone is recorded as Windows gives it.
+        assert_eq!(
+            mic_source(Some(VOICE), Some(COMPONENT)),
+            Some(MicSource::Device(VOICE.to_owned()))
+        );
+        assert_eq!(
+            mic_source(Some(VOICE), None),
+            Some(MicSource::Device(VOICE.to_owned()))
+        );
+        // The soundboard's: held open, and read from the tap, without the
+        // soundboard's sounds, whatever the case of its ID.
+        assert_eq!(
+            mic_source(Some(COMPONENT), Some(COMPONENT)),
+            Some(MicSource::Tap(COMPONENT.to_owned()))
+        );
+        let upper = COMPONENT.to_uppercase();
+        assert_eq!(
+            mic_source(Some(&upper), Some(COMPONENT)),
+            Some(MicSource::Tap(upper.clone()))
+        );
+        // Windows has no microphone: nothing to hold.
+        assert_eq!(mic_source(None, Some(COMPONENT)), None);
+        assert_eq!(mic_source(None, None), None);
+    }
+
+    /// A capture held by the A1 holder in a test: it runs until told, and
+    /// says when it was closed. No device is ever opened.
+    struct FakeMic {
+        running: Arc<AtomicBool>,
+        closed: Arc<AtomicBool>,
+    }
+
+    impl HeldCapture for FakeMic {
+        fn is_running(&self) -> bool {
+            self.running.load(Ordering::Relaxed)
+        }
+    }
+
+    impl Drop for FakeMic {
+        fn drop(&mut self) {
+            self.closed.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// One capture the holder opened.
+    struct Opened {
+        id: String,
+        /// Its packets go to lane A1.
+        record: Arc<AtomicBool>,
+        running: Arc<AtomicBool>,
+        closed: Arc<AtomicBool>,
+    }
+
+    impl Opened {
+        fn records(&self) -> bool {
+            self.record.load(Ordering::Relaxed)
+        }
+
+        fn is_closed(&self) -> bool {
+            self.closed.load(Ordering::Relaxed)
+        }
+    }
+
+    /// The A1 holder with fake captures.
+    #[derive(Default)]
+    struct Bench {
+        holder: MicHolder<FakeMic>,
+        opened: RefCell<Vec<Opened>>,
+        refuse: bool,
+        /// For each restart of lane A1, the captures still open then.
+        restarts: RefCell<Vec<usize>>,
+    }
+
+    impl Bench {
+        fn open_now(&self) -> usize {
+            self.opened
+                .borrow()
+                .iter()
+                .filter(|opened| !opened.is_closed())
+                .count()
+        }
+
+        fn follow(&mut self, wanted: Option<&MicSource>, now: u64) -> Result<(), String> {
+            let open = |id: &str, record: Arc<AtomicBool>| {
+                if self.refuse {
+                    return Err("refused".to_owned());
+                }
+                let running = Arc::new(AtomicBool::new(true));
+                let closed = Arc::new(AtomicBool::new(false));
+                self.opened.borrow_mut().push(Opened {
+                    id: id.to_owned(),
+                    record,
+                    running: Arc::clone(&running),
+                    closed: Arc::clone(&closed),
+                });
+                Ok(FakeMic { running, closed })
+            };
+            let restarts = &self.restarts;
+            let opened = &self.opened;
+            let mut restart = || {
+                let open = opened.borrow().iter().filter(|o| !o.is_closed()).count();
+                restarts.borrow_mut().push(open);
+            };
+            self.holder.follow(wanted.cloned(), now, open, &mut restart)
+        }
+
+        fn copy(&mut self, samples: usize, now: u64) -> bool {
+            let restarts = &self.restarts;
+            let opened = &self.opened;
+            let mut restart = || {
+                let open = opened.borrow().iter().filter(|o| !o.is_closed()).count();
+                restarts.borrow_mut().push(open);
+            };
+            self.holder.copy(samples, now, &mut restart)
+        }
+
+        fn last(&self) -> std::cell::Ref<'_, Opened> {
+            std::cell::Ref::map(self.opened.borrow(), |opened| opened.last().unwrap())
+        }
+
+        fn restarts(&self) -> usize {
+            self.restarts.borrow().len()
+        }
+    }
+
+    fn device(id: &str) -> MicSource {
+        MicSource::Device(id.to_owned())
+    }
+
+    fn component() -> MicSource {
+        MicSource::Tap(COMPONENT.to_owned())
+    }
+
+    #[test]
+    fn the_default_microphone_is_held_open_its_packets_on_lane_a1() {
+        let mut bench = Bench::default();
+        bench.follow(Some(&device(VOICE)), 0).unwrap();
+        assert_eq!(bench.opened.borrow().len(), 1);
+        assert_eq!(bench.last().id, VOICE);
+        assert!(bench.last().records());
+        // Held, not opened again.
+        bench.follow(Some(&device(VOICE)), 1_000).unwrap();
+        bench.follow(Some(&device(VOICE)), 60_000).unwrap();
+        assert_eq!(bench.opened.borrow().len(), 1);
+        assert_eq!(bench.open_now(), 1);
+        // Windows has no microphone: nothing held.
+        let mut none = Bench::default();
+        none.follow(None, 0).unwrap();
+        assert!(none.opened.borrow().is_empty());
+    }
+
+    #[test]
+    fn the_soundboards_microphone_is_held_for_its_copy_only() {
+        let mut bench = Bench::default();
+        bench.follow(Some(&component()), 0).unwrap();
+        assert_eq!(bench.last().id, COMPONENT);
+        assert!(!bench.last().records(), "its packets carry the soundboard");
+    }
+
+    #[test]
+    fn another_microphone_closes_the_one_held_before_lane_a1_starts_over() {
+        let mut bench = Bench::default();
+        bench.follow(Some(&device(VOICE)), 0).unwrap();
+        let before = bench.restarts();
+        bench.follow(Some(&device(OTHER)), 1_000).unwrap();
+        assert!(bench.opened.borrow()[0].is_closed());
+        assert_eq!(bench.restarts(), before + 1);
+        // Lane A1 starts over once nothing of the old one can follow.
+        assert_eq!(bench.restarts.borrow().last(), Some(&0));
+        assert_eq!(bench.last().id, OTHER);
+        assert!(bench.last().records());
+        // To the soundboard's: its copy, not its packets.
+        bench.follow(Some(&component()), 2_000).unwrap();
+        assert!(bench.opened.borrow()[1].is_closed());
+        assert!(!bench.last().records());
+        // No microphone any more: nothing held, lane A1 over.
+        let before = bench.restarts();
+        bench.follow(None, 3_000).unwrap();
+        assert_eq!(bench.open_now(), 0);
+        assert_eq!(bench.restarts(), before + 1);
+    }
+
+    #[test]
+    fn a_microphone_refused_is_tried_again_after_a_few_seconds() {
+        let mut bench = Bench {
+            refuse: true,
+            ..Bench::default()
+        };
+        assert!(bench.follow(Some(&device(VOICE)), 1_000).is_err());
+        bench.refuse = false;
+        bench
+            .follow(Some(&device(VOICE)), 1_000 + MIC_RETRY_MS - 1)
+            .unwrap();
+        assert!(bench.opened.borrow().is_empty());
+        bench
+            .follow(Some(&device(VOICE)), 1_000 + MIC_RETRY_MS)
+            .unwrap();
+        assert_eq!(bench.open_now(), 1);
+        // Another microphone is not held back by this one.
+        let mut other = Bench {
+            refuse: true,
+            ..Bench::default()
+        };
+        assert!(other.follow(Some(&device(VOICE)), 0).is_err());
+        other.refuse = false;
+        other.follow(Some(&device(OTHER)), 1).unwrap();
+        assert_eq!(other.open_now(), 1);
+    }
+
+    #[test]
+    fn a_microphone_that_stops_is_closed_then_opened_again_after_a_few_seconds() {
+        let mut bench = Bench::default();
+        bench.follow(Some(&device(VOICE)), 0).unwrap();
+        bench.opened.borrow()[0]
+            .running
+            .store(false, Ordering::Relaxed);
+        let before = bench.restarts();
+        bench.follow(Some(&device(VOICE)), 1_000).unwrap();
+        assert!(bench.opened.borrow()[0].is_closed());
+        // Its packets were on lane A1: the next ones start over.
+        assert_eq!(bench.restarts(), before + 1);
+        assert_eq!(bench.opened.borrow().len(), 1);
+        bench
+            .follow(Some(&device(VOICE)), 1_000 + MIC_RETRY_MS)
+            .unwrap();
+        assert_eq!(bench.opened.borrow().len(), 2);
+        assert_eq!(bench.open_now(), 1);
+        // Held for the copy only, it leaves lane A1 alone when it stops.
+        let mut held = Bench::default();
+        held.follow(Some(&component()), 0).unwrap();
+        held.opened.borrow()[0]
+            .running
+            .store(false, Ordering::Relaxed);
+        let before = held.restarts();
+        held.follow(Some(&component()), 1_000).unwrap();
+        assert!(held.opened.borrow()[0].is_closed());
+        assert_eq!(held.restarts(), before);
+    }
+
+    #[test]
+    fn the_copy_feeds_lane_a1_while_it_moves_else_the_held_microphone_does() {
+        let mut bench = Bench::default();
+        bench.follow(Some(&component()), 0).unwrap();
+        let start = bench.restarts();
+        // The component is given time to start writing.
+        assert!(!bench.copy(0, TAP_STALE_MS - 1));
+        assert!(!bench.last().records());
+        assert!(bench.copy(480, 500));
+        assert!(!bench.last().records());
+        assert!(!bench.copy(0, 500 + TAP_STALE_MS - 1));
+        assert!(!bench.last().records());
+        assert_eq!(bench.restarts(), start);
+        // Still: the component does not run, so the stream carries no
+        // sound of the soundboard either; lane A1 takes it.
+        assert!(!bench.copy(0, 500 + TAP_STALE_MS));
+        assert!(bench.last().records());
+        assert_eq!(bench.restarts(), start + 1);
+        assert!(!bench.copy(0, 9_000));
+        assert_eq!(bench.restarts(), start + 1);
+        // The copy moves again: back to it, lane A1 over.
+        assert!(bench.copy(480, 10_000));
+        assert!(!bench.last().records());
+        assert_eq!(bench.restarts(), start + 2);
+    }
+
+    #[test]
+    fn the_copy_never_feeds_lane_a1_for_another_microphone() {
+        let mut bench = Bench::default();
+        bench.follow(Some(&device(VOICE)), 0).unwrap();
+        let start = bench.restarts();
+        assert!(!bench.copy(480, 100));
+        assert!(!bench.copy(0, 60_000));
+        assert!(bench.last().records());
+        assert_eq!(bench.restarts(), start);
+        let mut none = Bench::default();
+        assert!(!none.copy(480, 0));
+    }
+
+    #[test]
+    fn each_microphone_taken_starts_on_its_own_feed() {
+        let mut bench = Bench::default();
+        bench.follow(Some(&component()), 0).unwrap();
+        bench.copy(0, TAP_STALE_MS);
+        assert!(bench.last().records());
+        // Another microphone: its packets.
+        bench.follow(Some(&device(VOICE)), 5_000).unwrap();
+        assert!(bench.last().records());
+        // The soundboard's again: its copy first, with time to start.
+        bench.follow(Some(&component()), 6_000).unwrap();
+        assert!(!bench.last().records());
+        assert!(!bench.copy(0, 6_000 + TAP_STALE_MS - 1));
+        assert!(!bench.last().records());
     }
 
     proptest! {
@@ -451,7 +1043,8 @@ mod tests {
 
     /// The recorder reads the tap at `ticks` (the clock starts at 0).
     fn read_at(tap: &mut MicTap, apo: &Apo, ticks: u64, recorder: &mut Recorder) {
-        tap.read(&apo.section.view(), || ticks, Clock::new(0), recorder);
+        tap.fetch(&apo.section.view());
+        tap.place(ticks, Clock::new(0), recorder);
     }
 
     /// Lane A1 of the replay ending at `end`, from position 0.
@@ -547,6 +1140,26 @@ mod tests {
         assert_eq!(count(&a1[48_480..], 8_192), 480);
     }
 
+    #[test]
+    fn the_copy_says_how_many_samples_it_gave() {
+        let mut apo = Apo::new(4_800, 48_000);
+        let mut tap = MicTap::default();
+        // The first read starts at the newest sample.
+        apo.hears(0.5, 480);
+        assert_eq!(tap.fetch(&apo.section.view()), 0);
+        apo.hears(0.5, 480);
+        assert_eq!(tap.fetch(&apo.section.view()), 480);
+        assert_eq!(tap.fetch(&apo.section.view()), 0);
+        // A rate out of bounds: written by something else, nothing taken.
+        apo.hears(0.5, 480);
+        apo.scramble_rate(1);
+        assert_eq!(tap.fetch(&apo.section.view()), 0);
+        // Nothing fetched: nothing placed.
+        let mut recorder = Recorder::new(5);
+        tap.place(TICKS_PER_SECOND, Clock::new(0), &mut recorder);
+        assert!(recorder.lanes().is_empty());
+    }
+
     /// Ticks of timeline position `frame` (the clock starts at 0).
     fn ticks_of(frame: u64) -> u64 {
         Clock::new(0).ticks(frame)
@@ -610,6 +1223,27 @@ mod tests {
         assert_eq!(count(&a3[48_480..48_960], 8_192), 480);
         assert_eq!(count(&a3[48_960..49_440], 24_575), 480);
         assert!(a3[49_440..].iter().all(|sample| *sample == 0));
+    }
+
+    #[test]
+    fn a_mistimed_packet_follows_a_long_one_by_its_whole_length() {
+        // 12 000 frames: more than the 200 ms the placer smooths, so a
+        // mistimed packet put anywhere but right after it would show.
+        let mut recorder = Recorder::new(5);
+        let mut stream = game();
+        let clock = Clock::new(0);
+        stream.push(
+            Some(ticks_of(48_000)),
+            false,
+            &level(0.5, 12_000),
+            clock,
+            1,
+            &mut recorder,
+        );
+        stream.push(None, false, &level(0.25, 480), clock, 2, &mut recorder);
+        let a3 = lane_a3(&recorder, 61_000);
+        assert_eq!(count(&a3[48_000..60_000], 16_384), 12_000);
+        assert_eq!(count(&a3[60_000..60_480], 8_192), 480);
     }
 
     #[test]
@@ -710,6 +1344,124 @@ mod tests {
         assert!(a3[48_480..96_000].iter().all(|sample| *sample == 0));
         assert_eq!(count(&a3[96_000..96_480], 8_192), 480);
         assert_eq!(count(&a3[96_480..96_960], 24_575), 480);
+    }
+
+    #[test]
+    fn a_packet_of_the_microphone_goes_to_lane_a1_at_its_stamp() {
+        let mut recorder = Recorder::new(5);
+        let mut stream = MicStream::default();
+        stream.push(
+            Some(ticks_of(48_000)),
+            false,
+            &[0.5; 480],
+            Clock::new(0),
+            &mut recorder,
+        );
+        let a1 = lane_a1(&recorder, 49_000);
+        assert_eq!(a1.len(), 49_000);
+        assert_eq!(count(&a1[48_000..48_480], 16_384), 480);
+        assert_eq!(count(&a1, 0), 49_000 - 480);
+    }
+
+    #[test]
+    fn a_mistimed_packet_of_the_microphone_follows_the_one_before() {
+        let mut recorder = Recorder::new(5);
+        let mut stream = MicStream::default();
+        let clock = Clock::new(0);
+        // Nowhere to go before a stamped packet.
+        stream.push(None, false, &[0.75; 480], clock, &mut recorder);
+        assert!(recorder.lanes().is_empty());
+        stream.push(
+            Some(ticks_of(48_000)),
+            false,
+            &[0.5; 480],
+            clock,
+            &mut recorder,
+        );
+        stream.push(None, false, &[0.25; 480], clock, &mut recorder);
+        let a1 = lane_a1(&recorder, 50_000);
+        assert_eq!(count(&a1[48_000..48_480], 16_384), 480);
+        assert_eq!(count(&a1[48_480..48_960], 8_192), 480);
+        assert_eq!(count(&a1, 24_575), 0);
+    }
+
+    #[test]
+    fn after_lost_frames_the_microphone_starts_over_on_its_stamp() {
+        let mut recorder = Recorder::new(5);
+        let mut stream = MicStream::default();
+        let clock = Clock::new(0);
+        stream.push(
+            Some(ticks_of(48_000)),
+            false,
+            &[0.5; 480],
+            clock,
+            &mut recorder,
+        );
+        // 4 000 frames lost: the placer would smooth them without the
+        // restart.
+        stream.push(
+            Some(ticks_of(52_480)),
+            true,
+            &[0.25; 480],
+            clock,
+            &mut recorder,
+        );
+        let a1 = lane_a1(&recorder, 54_000);
+        assert_eq!(count(&a1[48_000..48_480], 16_384), 480);
+        assert!(a1[48_480..52_480].iter().all(|sample| *sample == 0));
+        assert_eq!(count(&a1[52_480..52_960], 8_192), 480);
+    }
+
+    #[test]
+    fn a_mistimed_packet_of_the_microphone_follows_a_long_one_by_its_whole_length() {
+        // 12 000 frames: more than the 200 ms the placer smooths.
+        let mut recorder = Recorder::new(5);
+        let mut stream = MicStream::default();
+        let clock = Clock::new(0);
+        stream.push(
+            Some(ticks_of(48_000)),
+            false,
+            &[0.5; 12_000],
+            clock,
+            &mut recorder,
+        );
+        stream.push(None, false, &[0.25; 480], clock, &mut recorder);
+        let a1 = lane_a1(&recorder, 61_000);
+        assert_eq!(count(&a1[48_000..60_000], 16_384), 12_000);
+        assert_eq!(count(&a1[60_000..60_480], 8_192), 480);
+    }
+
+    #[test]
+    fn a_packet_left_out_of_lane_a1_makes_the_next_start_over() {
+        let mut recorder = Recorder::new(5);
+        let mut stream = MicStream::default();
+        let clock = Clock::new(0);
+        stream.offer(
+            true,
+            Some(ticks_of(48_000)),
+            false,
+            &[0.5; 480],
+            clock,
+            &mut recorder,
+        );
+        // Lane A1 reads the copy meanwhile: this packet stays out.
+        stream.offer(false, None, false, &[0.25; 480], clock, &mut recorder);
+        // Back on lane A1, a mistimed packet no longer follows the last one
+        // placed: nowhere to go.
+        stream.offer(true, None, false, &[0.75; 480], clock, &mut recorder);
+        stream.offer(
+            true,
+            Some(ticks_of(72_000)),
+            false,
+            &[0.75; 480],
+            clock,
+            &mut recorder,
+        );
+        let a1 = lane_a1(&recorder, 73_000);
+        assert_eq!(count(&a1, 16_384), 480);
+        assert_eq!(count(&a1, 8_192), 0);
+        assert_eq!(count(&a1[72_000..72_480], 24_575), 480);
+        assert_eq!(count(&a1, 24_575), 480);
     }
 
     /// Lane A2's left channel in the replay ending at `end`, from 0.

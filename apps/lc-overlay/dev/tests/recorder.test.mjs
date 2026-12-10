@@ -369,7 +369,9 @@ test('the section texts say what is captured and that nothing leaves before a sa
   assert.match(RECORDER_HINT, /soundboard/i);
   assert.match(RECORDER_HINT, /appli/);
   assert.match(RECORDER_HINT, /mémoire/);
-  assert.match(RECORDER_MIC_HINT, /composant/);
+  // The default microphone is heard all along, used by an application or not.
+  assert.match(RECORDER_MIC_HINT, /micro par défaut de Windows/);
+  assert.doesNotMatch(RECORDER_MIC_HINT, /pendant qu’une appli/);
   assert.match(RECORDER_SAVE_HINT, /éditeur/);
 });
 

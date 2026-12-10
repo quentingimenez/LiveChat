@@ -18,8 +18,11 @@
 //!   ([`capture::CaptureStream`]).
 //! - Windows only, for the replay recorder: the audio sessions of the
 //!   outputs and the processes behind them ([`render_sessions`],
-//!   [`processes`], [`process_path`]), and [`ProcessLoopback`], the capture
-//!   of one process tree stamped by the performance counter.
+//!   [`processes`], [`process_path`]), the default microphone
+//!   ([`default_capture_endpoint`]) and the one the soundboard's component
+//!   is on ([`soundboard_endpoint`]), and the captures stamped by the
+//!   performance counter: [`ProcessLoopback`], of one process tree, and
+//!   [`MicCapture`], of one microphone.
 
 pub mod args;
 #[cfg(windows)]
@@ -28,6 +31,8 @@ pub mod keys;
 
 #[cfg(windows)]
 mod com;
+#[cfg(windows)]
+mod component;
 #[cfg(windows)]
 mod devices;
 #[cfg(windows)]
@@ -42,15 +47,21 @@ mod sessions;
 mod token;
 
 #[cfg(windows)]
-pub use devices::{capture_devices, CaptureDevice};
+pub use component::soundboard_endpoint;
+#[cfg(windows)]
+pub use devices::{capture_devices, default_capture_endpoint, CaptureDevice};
 #[cfg(windows)]
 pub use elevate::{run_elevated, Elevated};
 #[cfg(windows)]
 pub use link::{now_ms, LinkError, LocalSection, MicLink};
 #[cfg(windows)]
-pub use loopback::{Packet, ProcessLoopback, LOOPBACK_CHANNELS, LOOPBACK_RATE};
+pub use loopback::{
+    MicCapture, Packet, ProcessLoopback, CAPTURE_RATE, LOOPBACK_CHANNELS, MIC_CHANNELS,
+};
 #[cfg(windows)]
-pub use sessions::{process_path, processes, render_sessions, AudioSession, ProcessEntry};
+pub use sessions::{
+    capture_sessions, process_path, processes, render_sessions, AudioSession, ProcessEntry,
+};
 #[cfg(windows)]
 pub use token::current_user_sid;
 

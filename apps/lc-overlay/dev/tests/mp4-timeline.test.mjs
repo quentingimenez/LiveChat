@@ -127,7 +127,11 @@ test('a window whose tracks start on time is appended as it is', () => {
   assert.equal(alignLateTracks(onTime), null);
   // Without a whole header, or with a header that has no timescale.
   assert.equal(alignLateTracks(SOUND_LATE_WINDOW.subarray(0, 100)), null);  // A MP3, which has no MP4 header.
+  // The server streams a sound alone as an MP3 (outside the contract checked
+  // by crates/lc-media/tests/window_form_ffmpeg.rs): whole or its start, it
+  // is appended as it is.
   const mp3 = new Uint8Array(readFileSync(new URL('../fixtures/sample.mp3', import.meta.url)));
+  assert.equal(alignLateTracks(mp3), null);
   assert.equal(alignLateTracks(mp3.subarray(0, 4096)), null);
 });
 

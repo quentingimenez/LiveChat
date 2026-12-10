@@ -23,6 +23,13 @@
 //!   `base_data_offset`): a `moof` whose 32-bit date overflows grows, and the
 //!   overlay moves its data offsets by as much.
 //!
+//! The windows come from every input the server reads: a whole file, a pipe
+//! decoded from its start or with its index, a fragmented source entered at a
+//! keyframe, the sound apart, a normalized output, a card laid over the video.
+//! A sound alone is streamed as an MP3, outside this contract: the test only
+//! checks that it is one, which `alignLateTracks` leaves as it is (`null`, see
+//! `mp4-timeline.test.mjs`).
+//!
 //! A change on one side (the window arguments of `lc_media::fragmented`, the
 //! ffmpeg of production, the overlay) must look at the other. The
 //! `media-ffmpeg` workflow runs the windows with production's ffmpeg (5.1,
@@ -35,14 +42,17 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
+use lc_media::card_overlay::{CardOverlay, ProgressiveCard};
 use lc_media::fragment_cut::{CutSearch, CutState};
 use lc_media::fragmented::{
     cut_video_treatment, FragmentedJob, FragmentedOutput, InputFeed, OutputInputs, VideoTreatment,
 };
 use lc_media::growing::{growing_file, GrowingFile};
 use lc_media::transcode::AudioLevel;
+use lc_media::tweet_card::{CardVideoTarget, TweetCardContent, TweetVideo};
 use lc_media::MediaConfig;
 
 /// Containers whose boxes the overlay reads, with 32-bit sizes only.
@@ -775,8 +785,81 @@ fn window_encode() -> VideoTreatment {
     }
 }
 
+/// Copies the `streams` of `from` into `to`, with these `movflags`, each
+/// starting where it starts in `from`.
+async fn copy(config: &MediaConfig, from: &Path, streams: &str, movflags: &str, to: &Path) {
+    let args = [
+        // A picture or a sound copied alone would otherwise start at zero.
+        "-copyts",
+        "-i",
+        from.to_str().expect("utf-8 path"),
+        "-map",
+        streams,
+        "-c",
+        "copy",
+        "-movflags",
+        movflags,
+        to.to_str().expect("utf-8 path"),
+    ];
+    ffmpeg(config, &args).await;
+}
+
+/// The fragmented source at `path`, downloaded into `spool` and entered where a
+/// window at [`WINDOW_CS`] starts, as the server enters it.
+async fn entered_source(config: &MediaConfig, path: &Path, spool: PathBuf) -> InputFeed {
+    let limit = Duration::from_secs(30);
+    let probed = lc_media::probe::probe(&config.tools.ffprobe, path, limit)
+        .await
+        .expect("probe source");
+    // As the server, the position counts from the start of the file.
+    let start = probed.start_sec.expect("start of the file");
+    let start_us = (start * 1_000_000.0).round() as i64;
+    let file = spooled(path, spool).await;
+    let mut reader = std::fs::File::open(file.path()).expect("spool");
+    match CutSearch::new(WINDOW_CS, start_us).advance(&mut reader, file.received(), true) {
+        CutState::Found(cut) => InputFeed::Cut { file, cut },
+        other => panic!("{} cannot be entered: {other:?}", path.display()),
+    }
+}
+
+/// A tweet card laid over the video, as for a tweet that is streamed.
+fn tweet_card(config: &MediaConfig, dir: &Path) -> Arc<CardOverlay> {
+    let card = ProgressiveCard::Tweet {
+        content: Box::new(TweetCardContent {
+            author_name: "Someone".to_string(),
+            author_handle: "someone".to_string(),
+            text: "a tweet with a video".to_string(),
+            video: Some(TweetVideo { aspect: 16.0 / 9.0 }),
+            ..Default::default()
+        }),
+        target: CardVideoTarget::Parent,
+    };
+    let rendered = card.render(Some(320), Some(180)).expect("render the card");
+    let target = card.target();
+    let overlay =
+        CardOverlay::write(&rendered, target, config.video.max_height, dir).expect("card pictures");
+    Arc::new(overlay)
+}
+
+/// Whether `bytes` begin as an MP3: an ID3 tag or a frame.
+fn is_mp3(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"ID3") || matches!(bytes, [0xff, second, ..] if second & 0xe0 == 0xe0)
+}
+
+#[test]
+fn an_mp3_begins_with_its_tag_or_a_frame() {
+    assert!(is_mp3(b"ID3\x04\x00"));
+    assert!(is_mp3(&[0xff, 0xfb, 0x90]));
+    assert!(!is_mp3(&sound_late_window()));
+    assert!(!is_mp3(&[0xff, 0x1b]));
+    assert!(!is_mp3(&[]));
+}
+
 /// Every window the server writes, from every input it reads, on sources whose
 /// picture or sound starts late, has a form the overlay can place.
+///
+/// The windows that NVENC encodes in production are encoded here by libx264
+/// without B-frames, as NVENC is set.
 #[tokio::test]
 #[ignore = "nécessite ffmpeg/ffprobe installés"]
 async fn windows_have_the_form_the_overlay_aligns() {
@@ -786,6 +869,7 @@ async fn windows_have_the_form_the_overlay_aligns() {
         gain_db: 3.0,
         limit: 0.89,
     };
+    let card = tweet_card(&config, dir.path());
     let mut refused = Vec::new();
     let mut late = Vec::new();
     for (index, (source_name, picture_late, sound_late)) in [
@@ -796,61 +880,132 @@ async fn windows_have_the_form_the_overlay_aligns() {
     .into_iter()
     .enumerate()
     {
-        let path = |what: &str| dir.path().join(format!("{index}-{what}.mp4"));
-        let source = path("source");
+        let path = |what: &str| dir.path().join(format!("{index}-{what}"));
+        let source = path("source.mp4");
         make_source(&config, &source, picture_late, sound_late).await;
-        let spool = spooled(&source, path("spool")).await;
-        let file = || single(InputFeed::File(source.clone()));
-        let first = job(file(), 0, VideoTreatment::Copy, level.clone());
-        let (first, first_output) = write(&config, path("first"), first).await;
-        let received = u64::try_from(first.len()).unwrap();
+        // The same source as it may be downloaded: its picture and its sound
+        // apart, or fragmented as YouTube's DASH, whose edit lists ffmpeg's
+        // DASH muxer keeps.
+        let (video, sound) = (path("video.mp4"), path("sound.m4a"));
+        copy(&config, &source, "0:v", "+faststart", &video).await;
+        copy(&config, &source, "0:a", "+faststart", &sound).await;
+        let (dash, video_dash) = (path("dash.mp4"), path("video-dash.mp4"));
+        let fragmented = "dash+frag_keyframe+empty_moov+default_base_moof+global_sidx";
+        let edited = "dash+frag_keyframe+empty_moov+delay_moov+default_base_moof+global_sidx";
+        copy(&config, &source, "0", edited, &dash).await;
+        copy(&config, &source, "0:v", fragmented, &video_dash).await;
+
+        let file = |path: &Path| InputFeed::File(path.to_path_buf());
+        let apart = |video: InputFeed| OutputInputs::Split {
+            video,
+            audio: sound.clone(),
+        };
+        let with_card = |mut written: FragmentedJob| {
+            written.card = Some(Arc::clone(&card));
+            written
+        };
+        let first = job(
+            single(file(&source)),
+            0,
+            VideoTreatment::Copy,
+            level.clone(),
+        );
+        let (first, first_output) = write(&config, path("first.mp4"), first).await;
         let mut reader = std::fs::File::open(first_output.path()).expect("first output");
+        let received = first_output.received();
         let cut = match CutSearch::new(WINDOW_CS, 0).advance(&mut reader, received, true) {
             CutState::Found(cut) => cut,
             other => panic!("{source_name}: the first output cannot be entered: {other:?}"),
         };
-        let entered = OutputInputs::Normalized {
-            output: first_output.clone(),
-            cut,
-        };
-        let jobs = [
-            ("first output, encoded", file(), 0, first_encode()),
+        let window = |inputs| job(inputs, WINDOW_CS, window_encode(), level.clone());
+        let jobs = vec![
             (
-                "window in the whole file",
-                file(),
-                WINDOW_CS,
-                window_encode(),
+                "first output, encoded",
+                job(single(file(&source)), 0, first_encode(), level.clone()),
             ),
+            ("window in the whole file", window(single(file(&source)))),
             (
                 "window decoded from the start of a pipe",
-                single(InputFeed::Stdin(spool.clone())),
-                WINDOW_CS,
-                window_encode(),
+                window(single(InputFeed::Stdin(
+                    spooled(&source, path("spool.mp4")).await,
+                ))),
             ),
             (
                 "window in a pipe with its index",
-                single(InputFeed::Indexed(spool.clone())),
-                WINDOW_CS,
-                window_encode(),
+                window(single(InputFeed::Indexed(
+                    spooled(&source, path("indexed.mp4")).await,
+                ))),
+            ),
+            (
+                "window in a fragmented source",
+                window(single(
+                    entered_source(&config, &dash, path("dash-spool.mp4")).await,
+                )),
+            ),
+            // As the server, a window in an output keeps the level of the output.
+            (
+                "window in the first output",
+                job(
+                    OutputInputs::Normalized {
+                        output: first_output.clone(),
+                        cut,
+                    },
+                    WINDOW_CS,
+                    cut_video_treatment(window_encode()),
+                    AudioLevel::Keep,
+                ),
+            ),
+            (
+                "first output, sound apart",
+                job(apart(file(&video)), 0, VideoTreatment::Copy, level.clone()),
+            ),
+            (
+                "window in the whole file, sound apart",
+                window(apart(file(&video))),
+            ),
+            (
+                "window decoded from the start of a pipe, sound apart",
+                window(apart(InputFeed::Stdin(
+                    spooled(&video, path("video-spool.mp4")).await,
+                ))),
+            ),
+            (
+                "window in a fragmented source, sound apart",
+                window(apart(
+                    entered_source(&config, &video_dash, path("video-dash-spool.mp4")).await,
+                )),
+            ),
+            (
+                "first output with a card",
+                with_card(job(single(file(&source)), 0, first_encode(), level.clone())),
+            ),
+            (
+                "window with a card",
+                with_card(window(single(file(&source)))),
             ),
         ];
         let mut windows = vec![("first output, copied", first)];
-        for (number, (case, inputs, start_cs, video)) in jobs.into_iter().enumerate() {
-            let written = job(inputs, start_cs, video, level.clone());
-            let output = path(&format!("window-{number}"));
+        for (number, (case, written)) in jobs.into_iter().enumerate() {
+            let output = path(&format!("window-{number}.mp4"));
             windows.push((case, write(&config, output, written).await.0));
         }
-        // As the server, a window in an output keeps its level.
-        let window = job(
-            entered,
-            WINDOW_CS,
-            cut_video_treatment(window_encode()),
-            AudioLevel::Keep,
-        );
-        windows.push((
-            "window in the first output",
-            write(&config, path("entered"), window).await.0,
-        ));
+        // A sound alone is an MP3, outside the contract.
+        for start_cs in [0, WINDOW_CS] {
+            let sound_only = job(
+                single(file(&source)),
+                start_cs,
+                VideoTreatment::NoVideo,
+                level.clone(),
+            );
+            let output = path(&format!("sound-{start_cs}.mp3"));
+            let (bytes, _) = write(&config, output, sound_only).await;
+            if !is_mp3(&bytes) {
+                let start = &bytes[..bytes.len().min(8)];
+                refused.push(format!(
+                    "{source_name}, sound alone from {start_cs} cs: not an MP3, begins with {start:?}"
+                ));
+            }
+        }
 
         for (case, bytes) in windows {
             match read_window(&bytes) {

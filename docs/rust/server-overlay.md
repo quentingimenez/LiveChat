@@ -317,8 +317,11 @@ sig = HMAC-SHA256(MEDIA_URL_SECRET, "assetId|clientId|exp")
   fin du `moov`, et celles dans `moov` et `moof`, ont une taille de 32 bits, et
   aucune boîte ne court jusqu'à la fin du flux (taille 0). Le test
   `crates/lc-media/tests/window_form_ffmpeg.rs` le vérifie sur les fenêtres
-  écrites par le pipeline du serveur, avec le ffmpeg de production (5.1) dans
-  le workflow `media-ffmpeg` : changer les formes traitées par
+  écrites par le pipeline du serveur pour chaque entrée qu'il lit (fichier
+  entier, pipe, source fragmentée entrée sur une image clé, son à part, sortie
+  normalisée, carte incrustée), avec le ffmpeg de production (5.1) dans le
+  workflow `media-ffmpeg`. Un son seul est diffusé en MP3, hors de ce
+  contrat : `alignLateTracks` le laisse tel quel. Changer les formes traitées par
   `mp4-timeline.js`, les arguments des fenêtres (`build_fragmented_args`) ou
   le ffmpeg de production oblige à regarder l'autre côté ;
 - échecs : un `403` (adresse signée refusée ou expirée, jamais ré-autorisée)

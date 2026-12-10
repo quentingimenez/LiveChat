@@ -1410,6 +1410,29 @@ mod tests {
     }
 
     #[test]
+    fn each_slot_trouble_gets_its_own_line() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        let folder = tempfile::tempdir().unwrap();
+        let log = crate::logfile::LogHandle::open(folder.path().to_path_buf());
+        let subscriber = tracing_subscriber::registry().with(crate::logfile::layer(log));
+        tracing::subscriber::with_default(subscriber, || {
+            log_slot_trouble(SlotTrouble {
+                stuck_claims: 0,
+                full: true,
+            });
+            log_slot_trouble(SlotTrouble::default());
+        });
+        let text = std::fs::read_to_string(folder.path().join(crate::logfile::LOG_FILE_NAME))
+            .unwrap_or_default();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "{text}");
+        assert!(lines[0].contains("WARN") && lines[0].contains("tous les slots sont pris"));
+        assert!(lines[1].contains("INFO") && lines[1].contains("de nouveau libres"));
+        assert!(!text.contains("bloquée"), "no claim is stuck:\n{text}");
+    }
+
+    #[test]
     fn positions_are_published_ten_times_a_second_and_changes_at_once() {
         let mut throttle = PlaybackThrottle::new(SoundboardMode::Cut);
         let voice = |position_ms, paused| Playback {

@@ -40,8 +40,8 @@ use crate::edit::EditRecipe;
 use crate::error::{MediaError, MediaErrorCode, MediaResult};
 use crate::process;
 use crate::transcode::{
-    audio_level_filter, has_nvenc, level_from_measurement, resolve_video_encoder, AudioLevel,
-    AUDIO_BITRATE, LOUDNESS_FILTER,
+    audio_level_filter, has_nvenc, level_from_measurement, resolve_video_encoder, transcode_budget,
+    AudioLevel, AUDIO_BITRATE, LOUDNESS_FILTER,
 };
 
 /// Most clips accepted in one montage.
@@ -230,6 +230,18 @@ impl ComposePlan {
     /// Kind of the output file.
     pub fn output_kind(&self) -> MediaKind {
         self.output
+    }
+
+    /// Seconds of media one ffmpeg run of the montage goes through: each clip
+    /// decodes its own source range (its input is seeked), and the whole
+    /// montage is written.
+    pub fn work_sec(&self) -> f64 {
+        let read: f64 = self
+            .clips
+            .iter()
+            .map(|clip| clip.out_sec - clip.in_sec)
+            .sum();
+        read.max(self.duration_sec)
     }
 
     /// Extension of the output file.
@@ -701,7 +713,7 @@ pub async fn measure_compose_level(
     let measured = process::run_command(
         &config.tools.ffmpeg,
         &build_measure_args(sources, plan),
-        config.download.timeout,
+        transcode_budget(config, Some(plan.work_sec())),
         MediaErrorCode::TranscodeFailed,
     )
     .await
@@ -717,19 +729,21 @@ pub async fn measure_compose_level(
 
 /// Renders the montage into `output`, retrying a failed NVENC encode with
 /// libx264 like the normalizer and the editor. A normalized montage has its
-/// mix measured first (see [`measure_compose_level`]).
+/// mix measured first (see [`measure_compose_level`]). Each ffmpeg run gets
+/// the budget of a normalization of the media it goes through
+/// ([`ComposePlan::work_sec`]), not the download timeout.
 pub async fn apply_compose(
     sources: &[ComposeSource],
     output: &Path,
     plan: &ComposePlan,
     config: &MediaConfig,
 ) -> MediaResult<()> {
-    let timeout = config.download.timeout;
+    let timeout = transcode_budget(config, Some(plan.work_sec()));
     let nvenc_available = plan.output_kind() == MediaKind::Video
         && match config.video.encoder {
             VideoEncoder::LibX264 => false,
             VideoEncoder::H264Nvenc | VideoEncoder::Auto => {
-                has_nvenc(&config.tools.ffmpeg, timeout).await
+                has_nvenc(&config.tools.ffmpeg, config.download.timeout).await
             }
         };
     let level = measure_compose_level(sources, plan, config).await;
@@ -1560,6 +1574,33 @@ mod tests {
         // The summary is printed at the `info` level: `-v error` would hide it.
         assert!(!args.contains(&"error".to_owned()), "{args:?}");
         assert!(!args.contains(&"-c:v".to_owned()), "{args:?}");
+    }
+
+    /// What a montage's ffmpeg run goes through, which its time budget
+    /// follows: every clip's source range, or the whole montage when its gaps
+    /// make it longer.
+    #[test]
+    fn a_montage_works_through_its_clips_or_its_whole_length() {
+        let sources = [
+            source(MediaKind::Video, 3_900.0, true),
+            source(MediaKind::Audio, 3_900.0, true),
+        ];
+        let stacked = plan(
+            vec![
+                clip(0, ComposeTrack::Video, 0.0, 100.0, 1_100.0),
+                clip(1, ComposeTrack::Audio, 0.0, 2_000.0, 3_000.0),
+            ],
+            &sources,
+        )
+        .unwrap();
+        assert_eq!(stacked.duration_sec, 1_000.0);
+        assert_eq!(stacked.work_sec(), 2_000.0);
+        let spread = plan(
+            vec![clip(1, ComposeTrack::Audio, 3_000.0, 0.0, 50.0)],
+            &sources,
+        )
+        .unwrap();
+        assert_eq!(spread.work_sec(), 3_050.0);
     }
 
     #[tokio::test]

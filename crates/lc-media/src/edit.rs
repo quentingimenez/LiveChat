@@ -30,7 +30,7 @@ use crate::compose::ComposeClip;
 use crate::config::{MediaConfig, VideoEncoder};
 use crate::error::{MediaError, MediaErrorCode, MediaResult};
 use crate::process;
-use crate::transcode::{has_nvenc, resolve_video_encoder, AUDIO_BITRATE};
+use crate::transcode::{has_nvenc, resolve_video_encoder, transcode_budget, AUDIO_BITRATE};
 
 /// Slowest accepted playback speed.
 pub const MIN_SPEED: f64 = 0.25;
@@ -392,6 +392,18 @@ impl EditPlan {
             frame_size: None,
             ..self.clone()
         }
+    }
+
+    /// Seconds of media one ffmpeg run of the plan goes through: the source,
+    /// decoded from its start up to its last kept second (the cut is a
+    /// `trim`), or the output when a slowed media lasts longer.
+    pub fn work_sec(&self) -> f64 {
+        let read = self
+            .segments
+            .iter()
+            .map(|&(_, end)| end)
+            .fold(self.kept_duration_sec, f64::max);
+        read.max(self.output_duration_sec)
     }
 
     /// Kind of the media produced.
@@ -1391,7 +1403,10 @@ pub async fn apply_edit(
     result
 }
 
-/// One ffmpeg run of `plan`, with the NVENC fallback.
+/// One ffmpeg run of `plan`, with the NVENC fallback. Each run gets the
+/// budget of a normalization of the media it goes through
+/// ([`EditPlan::work_sec`]): the download timeout would stop the edit of a
+/// long video halfway.
 async fn encode_edit(
     input_options: &[&str],
     input: &Path,
@@ -1400,12 +1415,12 @@ async fn encode_edit(
     plan: &EditPlan,
     config: &MediaConfig,
 ) -> MediaResult<()> {
-    let timeout = config.download.timeout;
+    let timeout = transcode_budget(config, Some(plan.work_sec()));
     let nvenc_available = plan.output_kind() == MediaKind::Video
         && match config.video.encoder {
             VideoEncoder::LibX264 => false,
             VideoEncoder::H264Nvenc | VideoEncoder::Auto => {
-                has_nvenc(&config.tools.ffmpeg, timeout).await
+                has_nvenc(&config.tools.ffmpeg, config.download.timeout).await
             }
         };
     let (encoder, preset) = resolve_video_encoder(&config.video, nvenc_available);
@@ -1508,6 +1523,19 @@ mod tests {
             .position(|arg| arg == "-filter_complex")
             .unwrap();
         &args[index + 1]
+    }
+
+    /// What an edit's ffmpeg run goes through, which its time budget follows:
+    /// the source read up to its last kept second, or the output when a
+    /// slowed media lasts longer.
+    #[test]
+    fn an_edit_works_through_its_read_source_or_its_longer_output() {
+        let long = video(3_900.0);
+        let work = |json: &str| recipe(json).plan(&long).unwrap().work_sec();
+        assert_eq!(work("{}"), 3_900.0);
+        assert_eq!(work(r#"{"segments":[[100,200],[3000,3100]]}"#), 3_100.0);
+        assert_eq!(work(r#"{"speed":2}"#), 3_900.0);
+        assert_eq!(work(r#"{"segments":[[0,100]],"speed":0.5}"#), 200.0);
     }
 
     /// Clip as the board sends it, with every field an edit must preserve.

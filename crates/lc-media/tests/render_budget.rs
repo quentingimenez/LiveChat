@@ -1,0 +1,96 @@
+//! The time given to the ffmpeg runs of an edit and of a montage.
+//!
+//! What this file protects: a long edit or montage is not stopped at the
+//! download timeout (180 s by default, far too short to encode an hour of
+//! video); its ffmpeg runs get the budget of the media they go through, like
+//! a normalization. A montage's mix measurement too: given up, the mix would
+//! fall back to a single `loudnorm` pass.
+//!
+//! The stand-in ffmpeg (`fixtures/fake-ffmpeg-slow.sh`) takes one second; the
+//! download timeout is set shorter. Unix only: the stand-in is a shell
+//! script.
+
+#![cfg(unix)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use lc_media::compose::{
+    apply_compose, measure_compose_level, ComposeClip, ComposeRecipe, ComposeSource, ComposeTrack,
+    MAX_PROJECT_SEC,
+};
+use lc_media::edit::{apply_edit, EditRecipe, EditSource};
+use lc_media::transcode::AudioLevel;
+use lc_media::{MediaConfig, MediaKind, VideoEncoder};
+
+/// 65 minutes: past the hour the reports were about.
+const LONG_SEC: f64 = 3_900.0;
+
+fn slow_config() -> MediaConfig {
+    let mut config = MediaConfig::default();
+    config.tools.ffmpeg =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-ffmpeg-slow.sh");
+    config.video.encoder = VideoEncoder::LibX264;
+    config.download.timeout = Duration::from_millis(300);
+    config
+}
+
+#[tokio::test]
+async fn a_long_edit_is_not_stopped_at_the_download_timeout() {
+    let source = EditSource {
+        kind: MediaKind::Video,
+        duration_sec: LONG_SEC,
+        has_audio: true,
+        width: Some(1920),
+        height: Some(1080),
+    };
+    // A cut and a speed change, the edit of the reports.
+    let recipe: EditRecipe =
+        serde_json::from_str(r#"{"segments":[[0,1800],[2100,3900]],"speed":1.25}"#).unwrap();
+    let plan = recipe.plan(&source).unwrap();
+    apply_edit(
+        &PathBuf::from("long.mp4"),
+        None,
+        &PathBuf::from("edit.mp4"),
+        &plan,
+        &slow_config(),
+    )
+    .await
+    .expect("the edit runs to its end");
+}
+
+#[tokio::test]
+async fn a_long_montage_is_measured_and_rendered_past_the_download_timeout() {
+    let sources = [ComposeSource {
+        path: PathBuf::from("long.mp4"),
+        kind: MediaKind::Video,
+        duration_sec: LONG_SEC,
+        width: Some(1920),
+        height: Some(1080),
+        has_audio: true,
+    }];
+    let plan = ComposeRecipe {
+        clips: vec![ComposeClip {
+            source: 0,
+            track: ComposeTrack::Video,
+            start_sec: 0.0,
+            in_sec: 0.0,
+            // The longest montage: an hour.
+            out_sec: MAX_PROJECT_SEC,
+            ..ComposeClip::default()
+        }],
+        normalize: true,
+    }
+    .plan(&sources, 1080)
+    .unwrap();
+    let config = slow_config();
+    let level = measure_compose_level(&sources, &plan, &config).await;
+    assert!(
+        matches!(level, AudioLevel::Gain { .. }),
+        "the mix is measured, not given up for a single loudnorm pass: {level:?}"
+    );
+    apply_compose(&sources, Path::new("montage.mp4"), &plan, &config)
+        .await
+        .expect("the montage runs to its end");
+}

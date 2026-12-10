@@ -526,7 +526,18 @@ paramétrable en interne (`run_command_with_limit`, privé) pour les tests.
   par le démultiplexeur concat ; vitesse, volume, fondus et format s'appliquent
   ensuite à l'ensemble. Sorties : MP4
   H.264 yuv420p + AAC `+faststart`, MP3 192 kb/s, ou GIF avec palette (12 i/s, 480 px).
-- `apply_edit` l'exécute (repli libx264 si NVENC échoue).
+- `apply_edit` l'exécute (repli libx264 si NVENC échoue). Chaque ffmpeg de
+  l'édition tourne sous `transcode_budget(config, plan.work_sec())`, comme une
+  normalisation : `work_sec` vaut la source lue (décodée depuis son début
+  jusqu'à la dernière seconde gardée, la coupe est un `trim`) ou la sortie
+  quand un ralenti la rend plus longue. Le timeout de téléchargement (180 s par
+  défaut) arrêtait l'édition d'une vidéo d'une heure en cours de route. Les
+  morceaux d'une vidéo inversée (5 s au plus) gardent ce timeout. Le montage
+  (`compose::apply_compose`, et la mesure du volume de son mixage) suit la même
+  règle avec `ComposePlan::work_sec` : la somme des plages de source des clips
+  (chaque entrée est cherchée par `-ss`), ou la durée du montage si ses trous la
+  rendent plus longue. Test : `crates/lc-media/tests/render_budget.rs` (un
+  ffmpeg de test plus lent que le timeout de téléchargement, Unix seulement).
 - `MediaPipeline::render_edit(input, kind, &recipe)` sonde le fichier, revalide la
   recette sur la durée réelle, rend dans un dossier temporaire (`RenderedEdit`, supprimé
   au drop) sous un permis d'ingestion, et calcule le SHA-256 du résultat.

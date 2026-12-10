@@ -8,7 +8,8 @@
 //!
 //! The stand-in ffmpeg (`fixtures/fake-ffmpeg-slow.sh`) takes one second; the
 //! download timeout is set shorter. Unix only: the stand-in is a shell
-//! script.
+//! script. It runs from a copy made executable here: a copied tree (cargo
+//! mutants) does not keep the mode of the committed file.
 
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -27,13 +28,23 @@ use lc_media::{MediaConfig, MediaKind, VideoEncoder};
 /// 65 minutes: past the hour the reports were about.
 const LONG_SEC: f64 = 3_900.0;
 
-fn slow_config() -> MediaConfig {
+/// The configuration of a slow ffmpeg, and the folder of its stand-in (kept
+/// alive by the caller).
+fn slow_config() -> (MediaConfig, tempfile::TempDir) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let ffmpeg = dir.path().join("ffmpeg");
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-ffmpeg-slow.sh"),
+        &ffmpeg,
+    )
+    .unwrap();
+    std::fs::set_permissions(&ffmpeg, std::fs::Permissions::from_mode(0o755)).unwrap();
     let mut config = MediaConfig::default();
-    config.tools.ffmpeg =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-ffmpeg-slow.sh");
+    config.tools.ffmpeg = ffmpeg;
     config.video.encoder = VideoEncoder::LibX264;
     config.download.timeout = Duration::from_millis(300);
-    config
+    (config, dir)
 }
 
 #[tokio::test]
@@ -49,12 +60,13 @@ async fn a_long_edit_is_not_stopped_at_the_download_timeout() {
     let recipe: EditRecipe =
         serde_json::from_str(r#"{"segments":[[0,1800],[2100,3900]],"speed":1.25}"#).unwrap();
     let plan = recipe.plan(&source).unwrap();
+    let (config, _ffmpeg_dir) = slow_config();
     apply_edit(
         &PathBuf::from("long.mp4"),
         None,
         &PathBuf::from("edit.mp4"),
         &plan,
-        &slow_config(),
+        &config,
     )
     .await
     .expect("the edit runs to its end");
@@ -84,7 +96,7 @@ async fn a_long_montage_is_measured_and_rendered_past_the_download_timeout() {
     }
     .plan(&sources, 1080)
     .unwrap();
-    let config = slow_config();
+    let (config, _ffmpeg_dir) = slow_config();
     let level = measure_compose_level(&sources, &plan, &config).await;
     assert!(
         matches!(level, AudioLevel::Gain { .. }),

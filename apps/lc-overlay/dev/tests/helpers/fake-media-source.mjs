@@ -708,3 +708,30 @@ export class FakeMediaElement extends Emitter {
     this.paused = true;
   }
 }
+
+const HAVE_ENOUGH_DATA = 4;
+
+/**
+ * An element that plays a position only where it has media, as Chromium in
+ * the middle of a media: at a position where no track has media, it waits
+ * (`HAVE_METADATA`) instead of playing from the media that follows. The other
+ * fake element never waits.
+ */
+export class WaitingMediaElement extends FakeMediaElement {
+  get readyState() {
+    if (!this.metadata) {
+      return 0;
+    }
+    const buffered = this.buffered;
+    for (let index = 0; index < buffered.length; index += 1) {
+      if (buffered.start(index) <= this.time && this.time < buffered.end(index)) {
+        return HAVE_ENOUGH_DATA;
+      }
+    }
+    return HAVE_METADATA;
+  }
+
+  set readyState(value) {
+    this.metadata = value >= HAVE_METADATA;
+  }
+}

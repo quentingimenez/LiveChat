@@ -22,7 +22,10 @@ import { childBoxes, findChild, readUint32 } from './mp4-init.js';
 
 const EMPTY_EDIT = -1;
 const MAX_UINT32 = 0xffffffff;
+// `trun` flag: the run gives the offset of its samples.
+const DATA_OFFSET_PRESENT = 0x000001;
 const textDecoder = new TextDecoder('latin1');
+const textEncoder = new TextEncoder();
 
 function concat(parts) {
   const joined = new Uint8Array(parts.reduce((total, part) => total + part.length, 0));
@@ -97,11 +100,51 @@ function lateStart(bytes, elst) {
   };
 }
 
-// Adds to the decode time of each track fragment of `moof` (a copy) the delay
-// of its track.
-function shiftFragment(moof, delays) {
+// An empty box of `type`, 8 bytes, whose size `sized` sets.
+function header(type) {
+  const bytes = new Uint8Array(8);
+  bytes.set(textEncoder.encode(type), 4);
+  return bytes;
+}
+
+// A `tfdt` version 1 holding `time`.
+function tfdt64(time) {
+  const body = new Uint8Array(12);
+  body[0] = 1;
+  viewOf(body).setBigUint64(4, BigInt(time));
+  return sized([header('tfdt'), body]);
+}
+
+// `moof` (its header `headerSize` bytes long) with the `tfdt` boxes of
+// `wide` (decode time by `tfdt` body) written in 64 bits, under an 8-byte
+// header. The media after the fragment moves by as many bytes as it grew:
+// the offset of every run follows it.
+function widened(moof, headerSize, wide) {
+  const children = childBoxes(moof, headerSize, moof.length).boxes.map((child) =>
+    child.type === 'traf'
+      ? rebuilt(moof, child, (entry) => (wide.has(entry.body) ? tfdt64(wide.get(entry.body)) : null))
+      : moof.subarray(child.body - 8, child.end),
+  );
+  const out = sized([header('moof'), ...children]);
+  const growth = out.length - moof.length;
+  const view = viewOf(out);
+  for (const traf of childBoxes(out, 8, out.length).boxes.filter((child) => child.type === 'traf')) {
+    for (const trun of childBoxes(out, traf.body, traf.end).boxes) {
+      if (trun.type === 'trun' && readUint32(out, trun.body) & DATA_OFFSET_PRESENT) {
+        view.setInt32(trun.body + 8, view.getInt32(trun.body + 8) + growth);
+      }
+    }
+  }
+  return out;
+}
+
+// Adds to the decode time of each track fragment of `moof` (a copy, with a
+// header `headerSize` bytes long) the delay of its track. A 32-bit decode
+// time taken past 32 bits makes the fragment a new, longer one.
+function shiftFragment(moof, delays, headerSize) {
   const view = viewOf(moof);
-  for (const traf of childBoxes(moof, 8, moof.length).boxes) {
+  const wide = new Map();
+  for (const traf of childBoxes(moof, headerSize, moof.length).boxes) {
     const tfhd = traf.type === 'traf' ? findChild(moof, traf, 'tfhd') : null;
     const delay = tfhd ? delays.get(readUint32(moof, tfhd.body + 4)) : undefined;
     const tfdt = delay ? findChild(moof, traf, 'tfdt') : null;
@@ -114,17 +157,19 @@ function shiftFragment(moof, delays) {
     } else {
       const time = view.getUint32(at) + delay;
       if (time > MAX_UINT32) {
-        throw new RangeError('fragment decode time out of range');
+        wide.set(tfdt.body, time);
+      } else {
+        view.setUint32(at, time);
       }
-      view.setUint32(at, time);
     }
   }
+  return wide.size === 0 ? moof : widened(moof, headerSize, wide);
 }
 
 /**
  * Rewrites the fragments of the stream as they arrive, whatever the chunking:
  * every `moof` box is held until it is whole, then shifted; every other box
- * passes unchanged.
+ * (its size in 32 or 64 bits) passes unchanged.
  */
 function fragmentShifter(delays) {
   let pending = null;
@@ -146,21 +191,29 @@ function fragmentShifter(delays) {
         pending = data.slice(offset);
         break;
       }
-      const size = readUint32(data, offset);
+      let size = readUint32(data, offset);
       const type = textDecoder.decode(data.subarray(offset + 4, offset + 8));
-      if (type !== 'moof' || size < 8) {
-        // Media, or a size that is not a header box's (open, 64-bit, broken):
+      let headerSize = 8;
+      if (size === 1) {
+        // The size follows the type, in 64 bits.
+        if (data.length - offset < 16) {
+          pending = data.slice(offset);
+          break;
+        }
+        size = Number(viewOf(data).getBigUint64(offset + 8));
+        headerSize = 16;
+      }
+      if (type !== 'moof' || size < headerSize) {
+        // Media, or a size that is not a box's (open to the end, broken):
         // the rest of the box, or of the stream, passes unchanged.
-        passing = size < 8 ? Number.POSITIVE_INFINITY : size;
+        passing = size < headerSize ? Number.POSITIVE_INFINITY : size;
         continue;
       }
       if (data.length - offset < size) {
         pending = data.slice(offset);
         break;
       }
-      const moof = data.slice(offset, offset + size);
-      shiftFragment(moof, delays);
-      out.push(moof);
+      out.push(shiftFragment(data.slice(offset, offset + size), delays, headerSize));
       offset += size;
     }
     return concat(out);

@@ -20,8 +20,9 @@
  * A window can be refused for a while (an encoder busy, an answer that may
  * not last): it is retried, then the stream is fetched from its start, which
  * reaches every position, slowly: after a minute without reaching it, the play
- * goes on from the start. A stream that cannot be played makes the element
- * fail, as a source it cannot load would.
+ * goes on from the start. A stream that cannot be played, or an address the
+ * server refuses (403), makes the element fail, as a source it cannot load
+ * would.
  *
  * A complete file (the ingestion ended meanwhile) cannot be appended: what is
  * in memory still plays from there, and the element is handed over to the
@@ -42,6 +43,7 @@ import {
 } from './progressive-window.js';
 
 const HAVE_METADATA = 1;
+const HAVE_FUTURE_DATA = 3;
 // The play duration is rounded up to the second: a window that stops closer
 // than this to it reached the end of the media; farther, its output failed.
 const EARLY_END_TOLERANCE_SEC = 1.5;
@@ -113,8 +115,8 @@ export function createProgressivePlayer(options) {
   // End of the media, once a window reached it.
   let knownEndSec = null;
   const endSec = () => knownEndSec ?? durationSec;
-  // Parts where no track has media, at the start of a window: the browser
-  // plays them from the media that follows.
+  // Parts where no track has media, at the start of a window: they count as
+  // received, and the element is moved past them (see `pastGap`).
   const gaps = [];
   // Position asked before the element knew its metadata.
   let pendingPositionSec = baseSec;
@@ -142,6 +144,17 @@ export function createProgressivePlayer(options) {
 
   function rangeAtPosition() {
     return bufferedRangeAt(sourceBuffer?.buffered ?? null, position(), gaps);
+  }
+
+  // Where the media begins when `sec` is in a gap, else `sec`. Chromium plays
+  // a part without media only near the start of the media or when it is
+  // short (a frame): elsewhere the element waits there for ever. A gap that
+  // media received since then fills is played.
+  function pastGap(sec) {
+    if (bufferedRangeAt(sourceBuffer?.buffered ?? null, sec) !== null) {
+      return sec;
+    }
+    return gaps.find((entry) => sec >= entry.startSec && sec < entry.endSec)?.endSec ?? sec;
   }
 
   function isCurrent(window) {
@@ -180,6 +193,14 @@ export function createProgressivePlayer(options) {
     // window plans again once it moved it.
     if (current?.appending) {
       return;
+    }
+    // An element waiting in a gap (a seek is moved past it at once).
+    if (element.readyState < HAVE_FUTURE_DATA) {
+      const at = element.currentTime;
+      const target = pastGap(at);
+      if (target !== at) {
+        element.currentTime = target;
+      }
     }
     if (complete) {
       playFromMemory();
@@ -464,8 +485,8 @@ export function createProgressivePlayer(options) {
   //
   // The first media of a window may begin after its start, where no track
   // has media yet (a track that starts late, in a browser that does not move
-  // the start of its range back): that part is a gap, played from the media
-  // that follows.
+  // the start of its range back): that part is a gap, which the element is
+  // moved past.
   function advanceFrontier(window, before) {
     const made = rangesOf(sourceBuffer.buffered).filter(
       (range) => !before.some((old) => old.startSec <= range.startSec && range.endSec <= old.endSec),
@@ -493,9 +514,13 @@ export function createProgressivePlayer(options) {
       void response.body.cancel().catch(() => {});
       if (response.status === 416) {
         reachedEnd(window);
+      } else if (response.status === 403) {
+        // A signed address refused (expired or invalid) is never accepted
+        // again: a new one only comes with a new play.
+        fail(window, 'HTTP 403, address refused');
       } else {
         // Before the player, the element retried every window that failed:
-        // an encoder busy (503), an address or a media that may come back.
+        // an encoder busy (503), a media that may come back.
         refused(window, `HTTP ${response.status}`);
       }
       return;
@@ -607,10 +632,11 @@ export function createProgressivePlayer(options) {
     if (destroyed) {
       return;
     }
+    const target = pastGap(positionSec);
     if (element.readyState < HAVE_METADATA) {
-      pendingPositionSec = positionSec;
+      pendingPositionSec = target;
     }
-    element.currentTime = positionSec;
+    element.currentTime = target;
     // A new position gives the stream from the start its whole delay.
     env.clearTimeout(fallbackTimer);
     fallbackTimer = null;

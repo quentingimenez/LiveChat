@@ -417,7 +417,7 @@ test('a_progressive_player_reports_through_the_media_log', async () => {
   fake.requests[0].respond(403);
   await flush();
 
-  assert.deepEqual(warnings, ['progressive window 1234 refused (HTTP 403): retry 1']);
+  assert.deepEqual(warnings, ['progressive stream failed: HTTP 403, address refused']);
 });
 
 // A page that copies the picture on screen: `canvas.toDataURL` gives

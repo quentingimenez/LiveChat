@@ -26,6 +26,7 @@ import {
   PLAIN_HEAD,
   SEEK_WINDOW,
   SOUND_LATE_WINDOW,
+  WaitingMediaElement,
   createFakeEnv,
   flush,
   mediaChunk,
@@ -49,9 +50,10 @@ function startPlayer({
   holdOpen = false,
   parseMp4 = false,
   url = MEDIA_URL,
+  Element = FakeMediaElement,
 } = {}) {
   const fake = createFakeEnv({ supported, parseMp4 });
-  const element = new FakeMediaElement(fake);
+  const element = new Element(fake);
   element.holdOpen = holdOpen;
   const logs = [];
   const direct = [];
@@ -287,9 +289,9 @@ test('a seek clears the retry of a window it no longer needs', async () => {
 });
 
 test('a window refused with any other answer than its end is retried', async () => {
-  // As the element did with each window before the player: an expired
-  // address, a missing media or a server error may not last.
-  for (const status of [403, 404, 500]) {
+  // As the element did with each window before the player: a missing media
+  // or a server error may not last.
+  for (const status of [404, 500]) {
     const t = startPlayer();
     await serve(t.fake, 0, { chunks: [mediaChunk(0, 10)] });
     t.player.seek(60);
@@ -302,6 +304,22 @@ test('a window refused with any other answer than its end is retried', async () 
     await flush();
     assert.equal(startCsOf(t.fake.requests[2]), 6000, `${status}`);
   }
+});
+
+test('an address the server refuses makes the element fail at once', async () => {
+  // A signed address refused (expired or invalid) is never accepted again,
+  // from any position: a new one only comes with a new play.
+  const t = startPlayer();
+  await serve(t.fake, 0, { chunks: [mediaChunk(0, 10)] });
+  t.player.seek(60);
+  await serve(t.fake, 1, { status: 403 });
+
+  assert.deepEqual(t.logs, ['progressive stream failed: HTTP 403, address refused']);
+  assert.equal(t.fake.requests[1].body.cancelled, true);
+  assert.deepEqual(t.mediaSource.endOfStreamErrors, ['network']);
+  t.fake.runTimers(1000);
+  await flush();
+  assert.equal(t.fake.requests.length, 2, 'no retry, no stream from the start');
 });
 
 test('a window that reaches the end of the media ends the stream', async () => {
@@ -991,6 +1009,68 @@ test('a window whose media begins after its start is not taken for a refusal', a
   assert.deepEqual(t.logs, []);
   assert.equal(t.fake.requests.length, 1);
   assert.equal(t.mediaSource.endOfStreamCalls, 1, 'nothing is missing from the start to the end');
+});
+
+test('a position before the media of its window moves to where the media begins', async () => {
+  // A window entered at 1 s whose tracks both begin at 2.5 s (a picture that
+  // starts late, an entry on a keyframe): Chromium waits at 1 s for ever
+  // instead of playing from 2.5 s.
+  const t = startPlayer({ baseSec: 1, durationSec: 30, Element: WaitingMediaElement });
+  await serve(t.fake, 0, { chunks: [mediaChunk(1.5, 10)] });
+
+  assert.equal(t.element.currentTime, 2.5);
+  assert.equal(t.element.readyState, 4, 'the element plays');
+  assert.equal(t.fake.requests.length, 1, 'nothing is fetched again');
+});
+
+test('a seek into a part without media goes to where the media begins', async () => {
+  const t = startPlayer({ durationSec: 60, Element: WaitingMediaElement });
+  await serve(t.fake, 0, { chunks: [mediaChunk(0, 10)] });
+  t.player.seek(30);
+  await serve(t.fake, 1, { chunks: [mediaChunk(1.5, 10)] });
+  t.player.seek(5);
+  await flush();
+
+  // Chromium tells it waits only later: the position asked moves at once.
+  t.player.seek(30.5);
+
+  assert.equal(t.element.seeks.at(-1), 31.5);
+  assert.equal(t.element.seeks.includes(30.5), false);
+  // A position past the gap, never received, stays where it is.
+  t.player.seek(50);
+  assert.equal(t.element.seeks.at(-1), 50);
+});
+
+test('a part without media that a later window fills is played, not skipped', async () => {
+  const t = startPlayer({ durationSec: 60, Element: WaitingMediaElement });
+  await serve(t.fake, 0, { chunks: [mediaChunk(0, 10)] });
+  t.player.seek(30);
+  await serve(t.fake, 1, { chunks: [mediaChunk(1.5, 10)] });
+  // The stream from 29 brings media where the window at 30 had none.
+  t.player.seek(29);
+  await serve(t.fake, 2, { chunks: [mediaChunk(0, 6)] });
+
+  t.player.seek(30.5);
+
+  assert.equal(t.element.seeks.at(-1), 30.5);
+  assert.equal(t.element.readyState, 4);
+});
+
+test('a playback that crosses a part without media is left to the browser', async () => {
+  // Chromium plays a short part without media (a frame) without waiting.
+  const t = startPlayer({ durationSec: 60 });
+  await serve(t.fake, 0, { chunks: [mediaChunk(0, 10)] });
+  t.player.seek(30);
+  await serve(t.fake, 1, { chunks: [mediaChunk(0.04, 10)] });
+  const seeks = t.element.seeks.length;
+  // It can play on (`HAVE_FUTURE_DATA`).
+  t.element.readyState = 3;
+
+  t.element.time = 30.02;
+  t.element.dispatch('timeupdate');
+  await flush();
+
+  assert.equal(t.element.seeks.length, seeks);
 });
 
 test('a part missing inside a window is fetched again', async () => {

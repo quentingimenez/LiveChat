@@ -303,8 +303,15 @@ sig = HMAC-SHA256(MEDIA_URL_SECRET, "assetId|clientId|exp")
   plus d'une entrée et jouerait cette piste trop tôt : l'overlay retire ces
   entrées vides et ajoute leur durée au `tfdt` de chaque fragment de la piste
   (`apps/lc-overlay/web/app/core/mp4-timeline.js`), ce qui place la piste où
-  ffprobe la place ;
-- échecs : toute réponse autre que `416` (fin du média), un flux sans média ou
+  ffprobe la place. Un `tfdt` de 32 bits que ce délai ferait déborder passe
+  en 64 bits (le décalage des données du fragment suit) ; une boîte dont la
+  taille est écrite en 64 bits est lue comme telle. Quand aucune piste n'a de
+  média au début d'une fenêtre (fenêtre entrée avant une image qui commence
+  tard, sur une image clé), Chromium attend sur place indéfiniment hors du
+  début du média : l'overlay déplace la position au début du média ;
+- échecs : un `403` (adresse signée refusée ou expirée, jamais ré-autorisée)
+  termine l'élément en erreur sans nouvel essai. Toute autre réponse que `416`
+  (fin du média), un flux sans média ou
   une erreur réseau avant le premier média redemande la même fenêtre 5 fois à
   1 s d'intervalle, puis le flux est lu depuis son début ; celui-ci a 60 s pour
   atteindre la position, sinon la lecture reprend au début. Un flux coupé après

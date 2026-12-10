@@ -64,8 +64,9 @@ export function windowUrl(url, startCs) {
  * about to append it.
  *
  * `gaps` are parts where none of the tracks has media, found at the start of
- * a window (see `progressive-player.js`): a position there plays from the
- * media that follows, so it belongs to the range beginning where the gap ends.
+ * a window (see `progressive-player.js`): the player moves a position there
+ * to the media that follows, so it belongs to the range beginning where the
+ * gap ends.
  *
  * @param {TimeRanges | null} buffered `null` before any data
  * @param {number} sec

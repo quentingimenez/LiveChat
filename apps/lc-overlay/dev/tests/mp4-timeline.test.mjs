@@ -224,12 +224,67 @@ test('a 64-bit edit list and a 32-bit decode time move the same way', () => {
 
   assert.deepEqual(decodeTimes(result.push(moof(traf(3, 100, 0)))), [350]);
   assert.deepEqual(decodeTimes(result.push(moof(traf(3, 2 ** 40, 1)))), [2 ** 40 + 250]);
-  // A 32-bit decode time takes the delay up to its last value, not past it.
-  assert.deepEqual(decodeTimes(result.push(moof(traf(3, 0xffffffff - 250, 0)))), [0xffffffff]);
-  assert.throws(() => result.push(moof(traf(3, 0xffffffff - 249, 0))), {
-    name: 'RangeError',
-    message: 'fragment decode time out of range',
-  });
+  // A 32-bit decode time takes the delay up to its last value in 32 bits.
+  const last = moof(traf(3, 0xffffffff - 250, 0));
+  const moved = result.push(last);
+  assert.deepEqual(decodeTimes(moved), [0xffffffff]);
+  assert.equal(moved.length, last.length);
+});
+
+// The `moof` of a fragment whose one sample is in the `mdat` after it:
+// track 3 (delayed) finds it from the `moof` (`own`), track 4 from the start
+// of the stream (`base`, then `after` from there). Its sequence number, a
+// run without offset and a box that only holds something like a run stay as
+// they are. With a 64-bit size when `large`.
+function fragmentHead({ time, version = 0, own = 0, base = 0, after = 0, large = false }) {
+  const run = (flags, ...fields) => box('trun', u32(flags), u32(1), ...fields);
+  const children = [
+    box('mfhd', u32(0), u32(7)),
+    box('traf', box('tfhd', u32(0x020000), u32(3)), tfdt(time, version), run(1, u32(own))),
+    box('skip', run(1, u32(12345))),
+    box('traf', box('tfhd', u32(1), u32(4), u64(base)), tfdt(0, 1), run(1, u32(after)), run(0x100, u32(1024))),
+  ];
+  return large ? largeBox('moof', ...children) : box('moof', ...children);
+}
+
+// The sample track 3 points at in a fragment at the start of `bytes`.
+function sampleOf(bytes, length) {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const trun = new TextDecoder('latin1').decode(bytes).indexOf('trun');
+  const offset = view.getInt32(trun + 12);
+  return bytes.subarray(offset, offset + length);
+}
+
+test('a 32-bit decode time that the delay takes past 32 bits becomes a 64-bit one', () => {
+  const result = alignLateTracks(head(trak(3, 1000, elst([[250, -1], [0, 0]]))));
+  const samples = box('mdat', new Uint8Array([1, 2, 3, 4, 5]));
+  const time = 0xffffffff - 100;
+
+  for (const large of [false, true]) {
+    const size = fragmentHead({ time, large }).length;
+    const fragment = concat([fragmentHead({ time, own: size + 8, base: size + 8, large }), samples]);
+    const received = fragment.slice();
+
+    const moved = result.push(fragment);
+
+    // As written with a 64-bit decode time (and an 8-byte header): the media
+    // after it moves by as many bytes, and every data offset with it.
+    const wider = fragmentHead({ time: time + 250, version: 1 }).length;
+    const growth = wider - size;
+    const expected = fragmentHead({ time: time + 250, version: 1, own: wider + 8, base: size + 8, after: growth });
+    assert.deepEqual(moved, concat([expected, samples]), `large: ${large}`);
+    assert.deepEqual(sampleOf(moved, 5), samples.subarray(8));
+    assert.deepEqual(fragment, received, 'the bytes received stay');
+  }
+});
+
+test('an empty edit followed by the priming of a sound moves it and keeps the priming', () => {
+  // The likely form of a late sound in ffmpeg 5.1: its media starts after
+  // the AAC priming (1024 samples).
+  const result = alignLateTracks(head(trak(2, 44100, elst([[1500, -1], [3000, 1024]]))));
+
+  assert.deepEqual(result.head, head(trak(2, 44100, elst([[3000, 1024]]))));
+  assert.deepEqual(decodeTimes(result.push(moof(traf(2, 0)))), [1.5 * 44100]);
 });
 
 // `mvhd`, `tkhd` and `mdhd` version 1: 64-bit dates.
@@ -284,6 +339,62 @@ test('the fragments after a box of unknown size pass unchanged', () => {
   const other = alignLateTracks(head(trak(1, 1000, elst([[500, -1], [0, 0]]))));
   const openMoof = concat([u32(0), new TextEncoder().encode('moof'), fragment]);
   assert.deepEqual(other.push(openMoof), openMoof);
+});
+
+// A box whose size is written in 64 bits (size field 1, then the size).
+function largeBox(type, ...parts) {
+  const body = concat(parts);
+  const bytes = new Uint8Array(16 + body.length);
+  const view = new DataView(bytes.buffer);
+  view.setUint32(0, 1);
+  bytes.set(new TextEncoder().encode(type), 4);
+  view.setBigUint64(8, BigInt(bytes.length));
+  bytes.set(body, 16);
+  return bytes;
+}
+
+// `bytes` with every top-level `mdat` written with a 64-bit size, and their
+// number.
+function withLargeMdats(bytes) {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const parts = [];
+  let count = 0;
+  for (let at = 0; at < bytes.length; at += view.getUint32(at)) {
+    const size = view.getUint32(at);
+    if (new TextDecoder('latin1').decode(bytes.subarray(at + 4, at + 8)) === 'mdat') {
+      parts.push(largeBox('mdat', bytes.subarray(at + 8, at + size)));
+      count += 1;
+    } else {
+      parts.push(bytes.subarray(at, at + size));
+    }
+  }
+  return { bytes: concat(parts), count };
+}
+
+test('the fragments after a box with a 64-bit size still move', () => {
+  const expected = decodeTimes(aligned(SOUND_LATE_WINDOW));
+  const { bytes: crafted, count } = withLargeMdats(SOUND_LATE_WINDOW);
+  assert.ok(count > 2, `${count} mdat`);
+  assert.equal(crafted.length, SOUND_LATE_WINDOW.length + 8 * count);
+
+  // Some chunks end inside a 64-bit header.
+  for (const size of [crafted.length, 1, 7, 512, 777]) {
+    assert.deepEqual(decodeTimes(aligned(crafted, size)), expected, `chunks of ${size} bytes`);
+  }
+  // A fragment header with a 64-bit size moves as well, and keeps its form.
+  const result = alignLateTracks(head(trak(1, 1000, elst([[500, -1], [0, 0]]))));
+  assert.deepEqual(result.push(largeBox('moof', traf(1, 10))), largeBox('moof', traf(1, 510)));
+  // A box made of its 64-bit header alone passes at once, and the fragment
+  // after it still moves.
+  assert.deepEqual(result.push(largeBox('free')), largeBox('free'));
+  assert.deepEqual(decodeTimes(result.push(concat([largeBox('free'), moof(traf(1, 10))]))), [510]);
+  // A chunk that ends inside the 64-bit header of a box after another one.
+  const media = largeBox('mdat', new Uint8Array(40));
+  const parts = [result.push(concat([box('free'), media.subarray(0, 12)])), result.push(media.subarray(12))];
+  assert.deepEqual(concat(parts), concat([box('free'), media]));
+  // A 64-bit size too small for its own header: the rest passes unchanged.
+  const broken = concat([u32(1), new TextEncoder().encode('free'), u64(15), moof(traf(1, 10))]);
+  assert.deepEqual(result.push(broken), broken);
 });
 
 test('only fragment headers wait for their end: the media passes as it comes', () => {

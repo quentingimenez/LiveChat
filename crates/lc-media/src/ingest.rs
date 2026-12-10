@@ -692,7 +692,7 @@ impl MediaPipeline {
         if size_bytes > self.config.download.max_size_bytes {
             return Err(MediaError::new(
                 MediaErrorCode::FileTooLarge,
-                "le média édité dépasse la taille maximale autorisée",
+                edit::EDIT_TOO_LARGE_MESSAGE,
             ));
         }
         let content_sha256 = hash_local_file(&path).await?;

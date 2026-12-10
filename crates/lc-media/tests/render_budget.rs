@@ -4,7 +4,8 @@
 //! download timeout (180 s by default, far too short to encode an hour of
 //! video); its ffmpeg runs get the budget of the media they go through, like
 //! a normalization. A montage's mix measurement too: given up, the mix would
-//! fall back to a single `loudnorm` pass.
+//! fall back to a single `loudnorm` pass. And each piece of a reversed video,
+//! which reads the source across the cuts it spans.
 //!
 //! The stand-in ffmpeg (`fixtures/fake-ffmpeg-slow.sh`) takes one second; the
 //! download timeout is set shorter. Unix only: the stand-in is a shell
@@ -105,4 +106,34 @@ async fn a_long_montage_is_measured_and_rendered_past_the_download_timeout() {
     apply_compose(&sources, Path::new("montage.mp4"), &plan, &config)
         .await
         .expect("the montage runs to its end");
+}
+
+/// A reversed video is reversed in pieces of a few kept seconds, but a piece
+/// that spans a cut reads the source across it: the piece runs get the
+/// budget of what they read, not the download timeout.
+#[tokio::test]
+async fn a_reversed_piece_across_a_long_cut_is_not_stopped_at_the_download_timeout() {
+    let source = EditSource {
+        kind: MediaKind::Video,
+        duration_sec: LONG_SEC,
+        has_audio: true,
+        width: Some(1920),
+        height: Some(1080),
+    };
+    // Eight seconds kept, the second piece spanning almost the whole source.
+    let recipe: EditRecipe =
+        serde_json::from_str(r#"{"segments":[[0,3],[3895,3900]],"reverse":true}"#).unwrap();
+    let plan = recipe.plan(&source).unwrap();
+    assert!(plan.reverses_in_pieces());
+    let (config, _ffmpeg_dir) = slow_config();
+    let output = tempfile::tempdir().unwrap();
+    apply_edit(
+        &PathBuf::from("long.mp4"),
+        None,
+        &output.path().join("edit.mp4"),
+        &plan,
+        &config,
+    )
+    .await
+    .expect("every piece runs to its end");
 }

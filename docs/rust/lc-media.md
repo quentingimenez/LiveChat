@@ -531,8 +531,14 @@ paramétrable en interne (`run_command_with_limit`, privé) pour les tests.
   normalisation : `work_sec` vaut la source lue (décodée depuis son début
   jusqu'à la dernière seconde gardée, la coupe est un `trim`) ou la sortie
   quand un ralenti la rend plus longue. Le timeout de téléchargement (180 s par
-  défaut) arrêtait l'édition d'une vidéo d'une heure en cours de route. Les
-  morceaux d'une vidéo inversée (5 s au plus) gardent ce timeout. Le montage
+  défaut) arrêtait l'édition d'une vidéo d'une heure en cours de route.
+  Chaque morceau d'une vidéo inversée (5 s gardées au plus) tourne sous
+  `reverse_piece_budget` : le budget de la portion de source qu'il lit, de sa
+  première seconde gardée à sa dernière, coupes comprises (`-ss` avant `-i`,
+  puis `trim`). Un morceau dans une seule plage garde le timeout de
+  téléchargement ; un morceau à cheval sur une coupe d'une heure lisait
+  65 min de 1080p en 131 s (mesure du 10/12), à 49 s de ce timeout : une
+  source deux fois plus longue l'aurait dépassé. Le montage
   (`compose::apply_compose`, et la mesure du volume de son mixage) suit la même
   règle avec `ComposePlan::work_sec` : la somme des plages de source des clips
   (chaque entrée est cherchée par `-ss`), ou la durée du montage si ses trous la
@@ -563,6 +569,19 @@ paramétrable en interne (`run_command_with_limit`, privé) pour les tests.
     limite, `render_edit`/`render_compose` le refusent avec `FILE_TOO_LARGE`
     et le message habituel. Un fichier de la taille exacte de la limite n'est
     jamais coupé.
+  - Morceaux d'une vidéo inversée : ils attendent tous sur le disque la passe
+    qui les joint (H.264 `crf 14` + PCM). Sans borne, ceux d'une vidéo 1080p
+    de 65 min pesaient 4,86 Go (mesure du 10/12), plus de deux fois la limite,
+    et davantage pour une vidéo plus longue. Leur image est plafonnée pour
+    qu'ensemble ils tiennent dans `edit::reverse_pieces_max_bytes` (2 × la
+    limite) : même calcul sur la durée gardée, PCM stéréo compté
+    (1 536 kb/s). Un PCM multicanal peut dépasser ce compte : après chaque
+    morceau, `apply_edit` additionne leur taille et arrête l'édition en
+    `FILE_TOO_LARGE` (message habituel) dès qu'elle dépasse 2 × la limite ;
+    les morceaux sont supprimés. Disque au pire pendant une inversion :
+    source + 2 × la limite de morceaux + la sortie (coupée à la limite).
+    Tests : `edit::tests::the_pieces_of_a_long_reversed_video_are_capped_to_twice_the_limit`,
+    `tests/reverse_pieces_disk.rs` (Unix).
   - Pas de copie sans réencodage dans un rendu : l'édition et le montage
     passent toujours par le graphe de filtres. Le fichier rendu est ensuite
     ingéré sans second encodage, donc sa taille reste celle qui a été vérifiée.

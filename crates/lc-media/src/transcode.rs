@@ -87,7 +87,12 @@ pub fn video_bitrate_cap(
 /// no cap is needed.
 pub fn video_size_cap_args(max_size_bytes: u64, output_sec: f64, with_audio: bool) -> Vec<String> {
     let audio = if with_audio { AUDIO_BITS_PER_SEC } else { 0 };
-    match video_bitrate_cap(max_size_bytes, output_sec, audio) {
+    video_cap_args(video_bitrate_cap(max_size_bytes, output_sec, audio))
+}
+
+/// `-maxrate` at `cap` over a two-second `-bufsize`; empty without a cap.
+pub fn video_cap_args(cap: Option<u64>) -> Vec<String> {
+    match cap {
         Some(cap) => vec![
             "-maxrate".to_string(),
             cap.to_string(),

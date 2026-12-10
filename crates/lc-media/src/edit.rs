@@ -20,6 +20,7 @@
 //! normalizer copies it instead of encoding it a second time.
 
 use std::path::Path;
+use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
@@ -31,8 +32,8 @@ use crate::config::{MediaConfig, VideoEncoder};
 use crate::error::{MediaError, MediaErrorCode, MediaResult};
 use crate::process;
 use crate::transcode::{
-    has_nvenc, resolve_video_encoder, size_guard_args, transcode_budget, video_size_cap_args,
-    AUDIO_BITRATE,
+    has_nvenc, resolve_video_encoder, size_guard_args, transcode_budget, video_bitrate_cap,
+    video_cap_args, video_size_cap_args, AUDIO_BITRATE,
 };
 
 /// Slowest accepted playback speed.
@@ -1286,6 +1287,50 @@ pub fn reverse_pieces(ranges: &[(f64, f64)], piece_sec: f64) -> Vec<Vec<(f64, f6
     pieces
 }
 
+/// Message of an edit refused for its size: its render, or the reversed
+/// pieces it waits on.
+pub const EDIT_TOO_LARGE_MESSAGE: &str = "le média édité dépasse la taille maximale autorisée";
+
+/// Bits per second of the PCM sound of a reversed piece (48 kHz stereo,
+/// 16-bit).
+const REVERSE_PIECE_AUDIO_BITS_PER_SEC: u64 = 1_536_000;
+
+/// How many times the size limit the reversed pieces of an edit may take on
+/// disk together, until they are joined.
+pub const REVERSE_PIECES_SIZE_FACTOR: u64 = 2;
+
+/// Bytes the reversed pieces of an edit may take on disk together: past
+/// that, the edit is refused as too large ([`EDIT_TOO_LARGE_MESSAGE`]). Their
+/// picture is capped to fit ([`build_reverse_piece_args`]): only a video so
+/// long that the cap reaches its floor gets there.
+pub fn reverse_pieces_max_bytes(max_size_bytes: u64) -> u64 {
+    max_size_bytes.saturating_mul(REVERSE_PIECES_SIZE_FACTOR)
+}
+
+/// The stretch of the source the ffmpeg of a reversed piece reads, `(seek,
+/// until)`: from the piece's first kept second to its last one, the cuts
+/// between its ranges included.
+fn reverse_piece_window(piece: &[(f64, f64)]) -> (f64, f64) {
+    let seek = piece.first().map_or(0.0, |range| range.0);
+    let until = piece.last().map_or(0.0, |range| range.1);
+    (seek, until)
+}
+
+/// Seconds of source the ffmpeg of a reversed piece reads (see
+/// [`reverse_piece_window`]): the piece's kept length when it holds one
+/// range, much more when it spans a long cut.
+pub fn reverse_piece_span_sec(piece: &[(f64, f64)]) -> f64 {
+    let (seek, until) = reverse_piece_window(piece);
+    until - seek
+}
+
+/// Time given to the ffmpeg of a reversed piece: the budget of what it reads
+/// ([`transcode_budget`]). A piece within one range keeps the download
+/// timeout; one spanning a cut of an hour read 65 min of 1080p in 131 s.
+pub fn reverse_piece_budget(config: &MediaConfig, piece: &[(f64, f64)]) -> Duration {
+    transcode_budget(config, Some(reverse_piece_span_sec(piece)))
+}
+
 /// ffmpeg arguments writing one reversed piece of `plan` (see
 /// [`reverse_pieces`]) to `output`, an MKV kept for the final pass: H.264 at
 /// a near-lossless quality and PCM sound, so the join adds no gap.
@@ -1296,9 +1341,9 @@ pub fn build_reverse_piece_args(
     plan: &EditPlan,
     piece: &[(f64, f64)],
     max_height: u32,
+    max_size_bytes: u64,
 ) -> Vec<String> {
-    let seek = piece.first().map_or(0.0, |range| range.0);
-    let until = piece.last().map_or(0.0, |range| range.1);
+    let (seek, until) = reverse_piece_window(piece);
     let ranges: Vec<(f64, f64)> = piece
         .iter()
         .map(|(start, end)| (start - seek, end - seek))
@@ -1334,6 +1379,18 @@ pub fn build_reverse_piece_args(
         ]
         .map(str::to_string),
     );
+    // All the pieces of the edit wait on disk for the join: together, they
+    // keep to twice the size limit.
+    let audio = if piece_plan.with_audio {
+        REVERSE_PIECE_AUDIO_BITS_PER_SEC
+    } else {
+        0
+    };
+    args.extend(video_cap_args(video_bitrate_cap(
+        reverse_pieces_max_bytes(max_size_bytes),
+        plan.kept_duration_sec,
+        audio,
+    )));
     args.push(output.display().to_string());
     args
 }
@@ -1369,6 +1426,7 @@ pub async fn apply_edit(
         .map(|index| format!("reverse-piece-{index}.mkv"))
         .collect();
     let list_path = directory.join("reverse-pieces.ffconcat");
+    let mut pieces_bytes = 0_u64;
     let result = async {
         for (piece, name) in pieces.iter().zip(&names) {
             let args = build_reverse_piece_args(
@@ -1378,14 +1436,23 @@ pub async fn apply_edit(
                 plan,
                 piece,
                 config.video.max_height,
+                config.download.max_size_bytes,
             );
             process::run_command(
                 &config.tools.ffmpeg,
                 &args,
-                config.download.timeout,
+                reverse_piece_budget(config, piece),
                 MediaErrorCode::TranscodeFailed,
             )
             .await?;
+            // A missing piece fails at the join.
+            pieces_bytes += std::fs::metadata(directory.join(name)).map_or(0, |file| file.len());
+            if pieces_bytes > reverse_pieces_max_bytes(config.download.max_size_bytes) {
+                return Err(MediaError::new(
+                    MediaErrorCode::FileTooLarge,
+                    EDIT_TOO_LARGE_MESSAGE,
+                ));
+            }
         }
         std::fs::write(&list_path, reverse_concat_list(&names)).map_err(|error| {
             MediaError::from_io(
@@ -2093,6 +2160,96 @@ mod tests {
         assert!((total(&long) - 3600.0).abs() < 1e-6);
     }
 
+    /// A piece's ffmpeg decodes the source from the piece's first kept
+    /// second to its last one, the cuts between them included: a piece that
+    /// spans a long cut reads most of the source for a few seconds kept (131 s
+    /// for one spanning 65 min of 1080p, close to the 180 s download timeout).
+    /// Its run gets the budget of what it reads.
+    #[test]
+    fn a_reversed_piece_gets_the_budget_of_the_span_it_reads() {
+        let config = MediaConfig::default();
+        assert_eq!(reverse_piece_span_sec(&[(10.0, 15.0)]), 5.0);
+        assert_eq!(
+            reverse_piece_span_sec(&[(0.0, 3.0), (3_895.0, 3_896.0)]),
+            3_896.0
+        );
+        assert_eq!(reverse_piece_span_sec(&[]), 0.0);
+        // A piece within one range: the download timeout, as before.
+        assert_eq!(
+            reverse_piece_budget(&config, &[(10.0, 15.0)]),
+            config.download.timeout
+        );
+        assert_eq!(
+            reverse_piece_budget(&config, &[(0.0, 3.0), (3_895.0, 3_896.0)]),
+            transcode_budget(&config, Some(3_896.0))
+        );
+        assert!(
+            reverse_piece_budget(&config, &[(0.0, 3.0), (3_895.0, 3_896.0)])
+                > Duration::from_secs(2 * 3_896)
+        );
+        // The pieces of a cut of the reports' kind: the one across the cut.
+        let pieces = reverse_pieces(&[(0.0, 3.0), (3_895.0, 3_900.0)], REVERSE_PIECE_SEC);
+        assert_eq!(
+            pieces,
+            vec![
+                vec![(3_896.0, 3_900.0)],
+                vec![(0.0, 3.0), (3_895.0, 3_896.0)]
+            ]
+        );
+        assert_eq!(reverse_piece_span_sec(&pieces[1]), 3_896.0);
+    }
+
+    /// The pieces of a reversed video all stay on disk until they are joined:
+    /// near-lossless, those of a 65 min 1080p video took 4.86 GB, more
+    /// than twice the size limit, and more again for a longer video. Their
+    /// picture is capped so that together they fit in twice the limit, their
+    /// PCM sound counted.
+    #[test]
+    fn the_pieces_of_a_long_reversed_video_are_capped_to_twice_the_limit() {
+        let max = MediaConfig::default().download.max_size_bytes;
+        assert_eq!(reverse_pieces_max_bytes(max), 2 * max);
+        assert_eq!(reverse_pieces_max_bytes(u64::MAX), u64::MAX);
+        let piece_args = |plan: &EditPlan| {
+            let pieces = reverse_pieces(&plan.kept_ranges(), REVERSE_PIECE_SEC);
+            build_reverse_piece_args(
+                &PathBuf::from("in.mp4"),
+                None,
+                &PathBuf::from("piece.mkv"),
+                plan,
+                &pieces[0],
+                1080,
+                max,
+            )
+        };
+        let long = recipe(r#"{"reverse":true}"#).plan(&video(3_900.0)).unwrap();
+        let args = piece_args(&long);
+        let at = args
+            .iter()
+            .position(|arg| arg == "-maxrate")
+            .expect("capped");
+        assert_eq!(
+            args[at + 1],
+            "6393170",
+            "2 × 90 % of 2 GiB over 65 min, minus the PCM"
+        );
+        assert_eq!(args[at + 2..at + 4], ["-bufsize", "12786340"]);
+        assert!(args
+            .join(" ")
+            .ends_with("-maxrate 6393170 -bufsize 12786340 piece.mkv"));
+        let mut silent_source = video(3_900.0);
+        silent_source.has_audio = false;
+        let silent = recipe(r#"{"reverse":true}"#).plan(&silent_source).unwrap();
+        let args = piece_args(&silent);
+        let at = args
+            .iter()
+            .position(|arg| arg == "-maxrate")
+            .expect("capped");
+        assert_eq!(args[at + 1], "7929170", "no sound to count");
+        // A short reversed video keeps its near-lossless pieces.
+        let short = recipe(r#"{"reverse":true}"#).plan(&video(60.0)).unwrap();
+        assert!(!piece_args(&short).iter().any(|arg| arg == "-maxrate"));
+    }
+
     #[test]
     fn a_reversed_piece_is_framed_reversed_and_joined_later() {
         let plan = recipe(
@@ -2113,6 +2270,7 @@ mod tests {
             &plan,
             &pieces[2],
             720,
+            MediaConfig::default().download.max_size_bytes,
         );
         let joined = args.join(" ");
         assert!(joined.starts_with("-y -hide_banner -v error -ss 6.25 -t 5.25 -i in.mp4"));
@@ -2414,6 +2572,7 @@ mod tests {
             &plan,
             &pieces[0],
             1080,
+            MediaConfig::default().download.max_size_bytes,
         );
         let piece_graph = graph_of(&piece_args);
         assert!(piece_graph.contains("overlay=160:120"), "{piece_graph}");

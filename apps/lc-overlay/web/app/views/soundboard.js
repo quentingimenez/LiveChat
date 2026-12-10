@@ -200,14 +200,15 @@ function soundboardShows() {
 // each time the tab shows (the router calls this), when the window comes
 // back to the front, and when the shell says Windows changed the capture
 // devices (`overlay://mic-devices-changed`) while the tab shows, one read
-// at a time.
+// at a time; one asked for during a read is dropped if the tab no longer
+// shows when that read ends.
 export function soundboardShown() {
-  loadMicView();
+  loadMicView(soundboardShows);
 }
 
 function rereadIfShown() {
   if (soundboardShows()) {
-    loadMicView();
+    loadMicView(soundboardShows);
   }
 }
 

@@ -14,9 +14,10 @@
 // changed the microphones meanwhile), and when the shell says Windows changed
 // them (`overlay://mic-devices-changed`), one read at a time, and not while
 // another tab or page shows; a change asked for during a read is read once
-// that read ends (a single read more, however many came), and a read asked
-// before a run answered does not undo that answer. The tab used to say
-// nothing at all.
+// that read ends (a single read more, however many came) if the tab still
+// shows then or the settings section asked too, and a read asked before a
+// run answered does not undo that answer. The tab used to say nothing at
+// all.
 //
 // soundboard.js runs for real over helpers/fake-editor-dom.mjs; only the
 // shell answers are stand-ins (helpers/soundboard-harness.mjs).
@@ -230,6 +231,58 @@ test('a change Windows signals during a read is read once that read ends', async
   answerRead(equipped());
   await harness.settleMany(8);
   assert.ok(banner(), 'the change during the read is lost');
+});
+
+test('a change Windows signals during a read is not read once another tab shows, unless the settings asked too', async () => {
+  const reads = () => shell.commands.filter((entry) => entry.name === 'mic_setup_status').length;
+  const { loadMicView } = await import('../../web/app/core/mic-state.js');
+  setMicView(equipped());
+  shell.answers.set('mic_setup_status', equipped());
+  await open();
+  let answerRead;
+  shell.answers.set('mic_setup_status', () => new Promise((resolve) => (answerRead = resolve)));
+  window.dispatch('focus');
+  await harness.settleMany(2);
+  assert.equal(typeof answerRead, 'function', 'the state is not read');
+  const before = reads();
+  // The change comes during the read, and the user goes to the board before
+  // it ends: nothing shows the banner any more.
+  harness.emit('overlay://mic-devices-changed');
+  await harness.settleMany(2);
+  state.tab = 'board';
+  shell.answers.set('mic_setup_status', equipped());
+  answerRead(equipped());
+  await harness.settleMany(8);
+  assert.equal(reads(), before, 'read again for a tab that no longer shows');
+
+  // The router shows the tab during a read, and it is left before that
+  // read ends.
+  state.tab = 'soundboard';
+  shell.answers.set('mic_setup_status', () => new Promise((resolve) => (answerRead = resolve)));
+  window.dispatch('focus');
+  await harness.settleMany(2);
+  const shown = reads();
+  view.soundboardShown();
+  state.tab = 'board';
+  shell.answers.set('mic_setup_status', equipped());
+  answerRead(equipped());
+  await harness.settleMany(8);
+  assert.equal(reads(), shown, 'read again for a tab left during the read');
+
+  // The settings section's own reads (`loadMicSetup`) still come once more.
+  state.tab = 'soundboard';
+  shell.answers.set('mic_setup_status', () => new Promise((resolve) => (answerRead = resolve)));
+  window.dispatch('focus');
+  await harness.settleMany(2);
+  const during = reads();
+  harness.emit('overlay://mic-devices-changed');
+  loadMicView();
+  state.tab = 'board';
+  shell.answers.set('mic_setup_status', equipped());
+  answerRead(equipped());
+  await harness.settleMany(8);
+  assert.equal(reads(), during + 1, 'the settings section asked and got no read');
+  state.tab = 'soundboard';
 });
 
 test('a read asked before a run answered does not undo that answer', async () => {

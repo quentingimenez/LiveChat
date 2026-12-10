@@ -5,7 +5,7 @@
 
 use crate::layout::{
     ReaderSlot, View, LEASE_CLAIMING, MAX_CHANNELS, MAX_GAIN, MAX_RATE, MAX_SAMPLE, MIN_RATE,
-    PLAYING_CLAIM, PRODUCER_TIMEOUT_MS, RAMP_MS, STATE_PLAYING,
+    PLAYING_CLAIM, PRODUCER_TIMEOUT_MS, RAMP_MS, READER_STALL_MS, READER_TIMEOUT_MS, STATE_PLAYING,
 };
 use crate::sync::Ordering;
 
@@ -93,16 +93,22 @@ impl Reader {
         }
         for (index, slot) in h.readers.iter().enumerate() {
             let current = slot.lease.load(Ordering::Acquire);
-            if current != 0 && slot.is_live(now_ms) {
+            // A claim in progress is given `READER_STALL_MS`: its claimer,
+            // stalled since it beat, would finish it over a taker's.
+            let timeout = if current & LEASE_CLAIMING == 0 {
+                READER_TIMEOUT_MS
+            } else {
+                READER_STALL_MS
+            };
+            if current != 0 && slot.beat_within(now_ms, timeout) {
                 continue;
             }
             // Beat before taking the lease: a racer that sees the new lease
             // (it loads the lease, then the heartbeat) also sees a live slot
             // and cannot take it over in turn. Beating a slot someone else
-            // wins is harmless: the winner beats it too. Never back in time:
-            // a claimer stalled since it read the clock would make a fresh
-            // claim look stale.
-            slot.heartbeat_ms.fetch_max(now_ms, Ordering::Release);
+            // wins is harmless: the winner beats it too. Never back in time
+            // (see `ReaderSlot::beat`).
+            slot.beat(now_ms);
             if slot
                 .lease
                 .compare_exchange(
@@ -339,7 +345,7 @@ pub fn process_block(view: &View<'_>, reader: &mut Reader, now_ms: u64, buf: &mu
     let frames_u64 = frames as u64;
     // Never back in time: a former reader stalled past its timeout would
     // make the slot of the reader that took it over look stale.
-    slot.heartbeat_ms.fetch_max(now_ms, Ordering::Release);
+    slot.beat(now_ms);
     slot.process_calls.fetch_add(1, Ordering::Relaxed);
     slot.frames.fetch_add(frames_u64, Ordering::Relaxed);
     slot.peak_in_bits

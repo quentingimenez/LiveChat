@@ -47,8 +47,8 @@ pub use layout::{header_layout, header_size};
 pub use layout::{
     Field, Header, LayoutError, OwnedRing, ReaderSlot, View, HEADER_BYTES, LAYOUT_VERSION, MAGIC,
     MAX_CHANNELS, MAX_GAIN, MAX_RATE, MAX_READERS, MAX_SAMPLE, MIN_RATE, PRODUCER_TIMEOUT_MS,
-    RAMP_MS, READER_TIMEOUT_MS, RINGS_SAMPLES, RING_OFFSET, RING_SAMPLES, SECTION_BYTES,
-    TAP_OFFSET, TAP_SAMPLES,
+    RAMP_MS, READER_STALL_MS, READER_TIMEOUT_MS, RINGS_SAMPLES, RING_OFFSET, RING_SAMPLES,
+    SECTION_BYTES, TAP_OFFSET, TAP_SAMPLES,
 };
 pub use producer::{
     beat, produce, read_tap, set_gain, set_voice_muted, LiveSlot, LiveSlots, TapRead,

@@ -46,6 +46,21 @@ pub const PRODUCER_TIMEOUT_MS: u64 = 250;
 /// A reader slot (or the tap) is free to take over after this long without
 /// a heartbeat from its owner.
 pub const READER_TIMEOUT_MS: u64 = 1000;
+/// The longest stall of a reader's thread the ring is built for: a minute,
+/// far past the stalls of a live stream (`tests/loom.rs` proves stalls past
+/// `READER_TIMEOUT_MS` harmless).
+///
+/// A thread that read the clock, then stalled, sees fresh beats ahead of
+/// its clock by as long as it stalled, and must neither take their slot
+/// over nor date them back. A beat further ahead than this is none but a
+/// value a corrupt or hostile section holds: its slot (and the tap, if the
+/// slot owns it) is free to take over, and whoever beats it next dates it
+/// back to their own clock; such a value holds a slot a minute at most.
+///
+/// A claim in progress is taken over only after this long without a beat:
+/// its claimer, stalled since, would finish the claim over its taker's. A
+/// claimer that died while claiming frees its slot a minute later.
+pub const READER_STALL_MS: u64 = 60_000;
 /// Length of the voice and gain ramps.
 pub const RAMP_MS: u32 = 10;
 /// Formats a reader may claim a slot with.
@@ -151,8 +166,34 @@ impl ReaderSlot {
 
     /// True when a lease holder beat within `READER_TIMEOUT_MS` of `now_ms`.
     pub(crate) fn is_live(&self, now_ms: u64) -> bool {
-        self.lease.load(Ordering::Acquire) != 0
-            && now_ms.saturating_sub(self.heartbeat_ms.load(Ordering::Acquire)) <= READER_TIMEOUT_MS
+        // The lease, then the heartbeat, as `Reader::claim` reads them.
+        self.lease.load(Ordering::Acquire) != 0 && self.beat_within(now_ms, READER_TIMEOUT_MS)
+    }
+
+    /// True when the slot beat within `timeout` of `now_ms` (a beat more
+    /// than `READER_STALL_MS` ahead of it is none).
+    pub(crate) fn beat_within(&self, now_ms: u64, timeout: u64) -> bool {
+        let beat = self.heartbeat_ms.load(Ordering::Acquire);
+        now_ms.saturating_sub(beat) <= timeout && beat <= now_ms.saturating_add(READER_STALL_MS)
+    }
+
+    /// Beats the slot at `now_ms`, never back in time: a thread stalled
+    /// since it read the clock would make a fresh beat look stale. A beat
+    /// more than `READER_STALL_MS` ahead is none, and is dated back.
+    pub(crate) fn beat(&self, now_ms: u64) {
+        let ahead = now_ms.saturating_add(READER_STALL_MS);
+        let mut beat = self.heartbeat_ms.load(Ordering::Relaxed);
+        while beat < now_ms || beat > ahead {
+            match self.heartbeat_ms.compare_exchange(
+                beat,
+                now_ms,
+                Ordering::Release,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
+                Err(seen) => beat = seen,
+            }
+        }
     }
 }
 

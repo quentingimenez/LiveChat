@@ -275,10 +275,15 @@ fn a_claimer_stalled_past_the_timeout_never_dates_a_fresh_claim_back() {
         };
         let fresh = {
             let owned = owned.clone();
-            thread::spawn(move || Reader::claim(&owned.view(), now, RATE, 1).unwrap().slot())
+            thread::spawn(move || Reader::claim(&owned.view(), now, RATE, 1).unwrap())
         };
         let _ = stalled.join().unwrap();
-        let fresh = fresh.join().unwrap();
+        let fresh_reader = fresh.join().unwrap();
+        assert!(
+            fresh_reader.owns(&view),
+            "the stalled claimer took the fresh claim over"
+        );
+        let fresh = fresh_reader.slot();
         assert!(
             beat(&view, now)[fresh].is_some(),
             "the fresh claim looks stale"

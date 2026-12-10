@@ -737,6 +737,124 @@ fn slots_are_exclusive_until_released_or_stale() {
     assert!(readers[1].owns(&view));
 }
 
+/// A slot's heartbeat, as another process would find it in the section.
+fn heartbeat(view: &View<'_>, slot: usize) -> u64 {
+    field(view, "heartbeat_ms", Some(slot)).load()
+}
+
+#[test]
+fn a_heartbeat_from_the_far_future_keeps_neither_a_dead_slot_nor_the_tap() {
+    let owned = ring(64, 64);
+    let view = owned.view();
+    let mut readers: Vec<Reader> = (0..MAX_READERS)
+        .map(|_| Reader::claim(&view, 1_000, RATE, 1).unwrap())
+        .collect();
+    let mut buf = [0.0f32; 1];
+    process_block(&view, &mut readers[3], 1_000, &mut buf);
+    let gone = readers[3].slot();
+    assert_eq!(snapshot(&view, 1_000).tap_owner, Some(gone));
+    // A corrupt or hostile section dates the slot's heartbeat far ahead of
+    // the clock, and its owner goes; every other reader beats on.
+    field(&view, "heartbeat_ms", Some(gone)).store(u64::MAX);
+    let now = 1_500;
+    assert_eq!(beat(&view, now)[gone], None, "a dead slot is listed");
+    assert!(!snapshot(&view, now).readers[gone].live);
+    process_block(&view, &mut readers[0], now, &mut buf);
+    assert_eq!(
+        snapshot(&view, now).tap_owner,
+        Some(readers[0].slot()),
+        "the dead owner keeps the tap"
+    );
+    // A newcomer takes the slot over and dates it back to its own clock.
+    let mut newcomer = Reader::claim(&view, now, RATE, 1).expect("the slot stays lost");
+    assert_eq!(newcomer.slot(), gone);
+    assert_eq!(heartbeat(&view, gone), now);
+    assert!(beat(&view, now)[gone].is_some(), "the newcomer looks dead");
+    assert!(
+        Reader::claim(&view, now, RATE, 1).is_none(),
+        "a third instance took the newcomer's slot"
+    );
+    // Written again after the claim, the owner's next block dates it back.
+    field(&view, "heartbeat_ms", Some(gone)).store(u64::MAX);
+    process_block(&view, &mut newcomer, now + 10, &mut buf);
+    assert_eq!(heartbeat(&view, gone), now + 10);
+    assert!(
+        beat(&view, now + 10)[gone].is_some(),
+        "the owner looks dead"
+    );
+}
+
+#[test]
+fn a_beat_up_to_a_minute_ahead_of_a_stalled_clock_is_a_beat() {
+    let owned = ring(64, 64);
+    let view = owned.view();
+    // Fresh claims, made at `fresh`, hold every slot.
+    let fresh = 2 + 60_000;
+    let mut readers: Vec<Reader> = (0..MAX_READERS)
+        .map(|_| Reader::claim(&view, fresh, RATE, 1).unwrap())
+        .collect();
+    let first = readers[0].slot();
+    // A thread that read the clock at 2, then stalled for a minute, sees
+    // those beats a minute ahead of its clock (`READER_STALL_MS`): still
+    // beats, live, never taken over nor dated back.
+    assert!(snapshot(&view, 2).readers[first].live);
+    assert!(
+        Reader::claim(&view, 2, RATE, 1).is_none(),
+        "a stalled claimer took a fresh claim"
+    );
+    let mut buf = [0.0f32; 1];
+    process_block(&view, &mut readers[0], 2, &mut buf);
+    assert_eq!(
+        heartbeat(&view, first),
+        fresh,
+        "a stalled block dated it back"
+    );
+    // One millisecond further, the beat is not a beat any more.
+    assert!(!snapshot(&view, 1).readers[first].live);
+    let taker = Reader::claim(&view, 1, RATE, 1).expect("a corrupt beat keeps its slot");
+    assert_eq!(taker.slot(), first);
+    assert_eq!(heartbeat(&view, first), 1);
+}
+
+#[test]
+fn a_claim_in_progress_is_taken_over_only_a_minute_after_its_beat() {
+    let owned = ring(64, 64);
+    let view = owned.view();
+    let mut readers: Vec<Reader> = (0..MAX_READERS)
+        .map(|_| Reader::claim(&view, 1_000, RATE, 1).unwrap())
+        .collect();
+    // The first claimer stalls in the middle of its claim, after its beat
+    // at 1 000: its lease still says it is claiming (`LEASE_CLAIMING`).
+    let lease = field(&view, "lease", Some(0));
+    lease.store(lease.load() | 1 << 31);
+    // Every other reader beats on; a newcomer claims at `now`.
+    let mut claim_at = |now: u64| {
+        let mut buf = [0.0f32; 1];
+        for reader in &mut readers[1..] {
+            process_block(&view, reader, now, &mut buf);
+        }
+        Reader::claim(&view, now, RATE, 1).map(|r| r.slot())
+    };
+    // Taken over, the stalled claimer would finish its claim over the
+    // newcomer's.
+    assert_eq!(
+        claim_at(1_000 + READER_TIMEOUT_MS + 1),
+        None,
+        "a stalled claim was taken over"
+    );
+    assert_eq!(
+        claim_at(1_000 + 60_000),
+        None,
+        "a claim stalled a minute was taken over"
+    );
+    // A claimer that died while claiming frees its slot a minute later.
+    assert_eq!(
+        claim_at(1_000 + 60_000 + 1),
+        Some(0),
+        "a dead claimer keeps its slot"
+    );
+}
+
 #[test]
 fn a_reader_without_a_slot_passes_the_microphone() {
     let owned = ring(64, 64);

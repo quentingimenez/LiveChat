@@ -811,29 +811,42 @@ pub fn reconfigure(app: &AppHandle<Wry>) {
 /// Nothing starts while the board is hidden or minimised (`None`).
 pub fn meter_start(app: &AppHandle<Wry>, helper: Option<PathBuf>) -> meter::MeterStart {
     let shown = || windows::board_on_screen(app);
-    let voice =
-        app.state::<SoundboardState>()
-            .start_meter(shown, move || find_voice(helper), open_voice);
+    #[cfg(windows)]
+    let find = move || {
+        find_voice(
+            &mic_setup::read_view(helper.as_deref()),
+            lc_win_audio::MicLink::open,
+            lc_win_audio::default_capture_endpoint,
+        )
+    };
+    // No APO away from Windows.
+    #[cfg(not(windows))]
+    let find = move || {
+        drop(helper);
+        Err(meter::MeterVoice::ApoMissing)
+    };
+    let voice = app
+        .state::<SoundboardState>()
+        .start_meter(shown, find, open_voice);
     meter::MeterStart { voice }
 }
 
-/// The microphone the APO is set on, if it runs ([`meter::meter_mic`]):
-/// with the helper failed, Windows' default microphone while an APO stream
-/// runs on it.
+/// The microphone the APO is set on by the helper's `view`, if it runs
+/// ([`meter::meter_mic`]): with the helper failed, Windows' default
+/// microphone (`default` reads it) while an APO stream runs on it, by the
+/// readers of the APO's section (`open` opens it).
 #[cfg(windows)]
-fn find_voice(helper: Option<PathBuf>) -> Result<String, meter::MeterVoice> {
-    let view = mic_setup::read_view(helper.as_deref());
-    meter::meter_mic(&view, || {
-        let link = lc_win_audio::MicLink::open().ok()?;
+fn find_voice(
+    view: &mic_setup::MicSetupView,
+    open: impl FnOnce() -> Result<lc_win_audio::MicLink, lc_win_audio::LinkError>,
+    default: impl FnOnce() -> Option<String>,
+) -> Result<String, meter::MeterVoice> {
+    meter::meter_mic(view, || {
+        let link = open().ok()?;
         let live = lc_mic_ring::live_readers(&link.view(), lc_win_audio::now_ms());
-        lc_win_audio::default_capture_endpoint().filter(|id| mic_setup::apo_runs_on(id, &live))
+        let default = default();
+        mic_setup::equipped_default(default.as_deref(), &live).map(str::to_owned)
     })
-}
-
-/// No APO away from Windows.
-#[cfg(not(windows))]
-fn find_voice(_helper: Option<PathBuf>) -> Result<String, meter::MeterVoice> {
-    Err(meter::MeterVoice::ApoMissing)
 }
 
 /// The APO's microphone, held open for the meter.
@@ -1007,6 +1020,85 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// The meter's microphone: with the helper failed, Windows' default
+    /// while a live reader of the APO's section reads it, else none; the
+    /// helper's answer as it is, the section and the default unread.
+    #[cfg(windows)]
+    #[test]
+    fn the_meter_finds_the_default_a_live_apo_stream_reads_when_the_helper_failed() {
+        use lc_mic_ring::{endpoint_key, Reader, SECTION_BYTES};
+        use lc_win_audio::{now_ms, LinkError, LocalSection, MicLink};
+        use meter::MeterVoice;
+        const DEFAULT: &str = "{0.0.1.00000000}.{default}";
+        const OTHER: &str = "{0.0.1.00000000}.{other}";
+        let failed = mic_setup::MicSetupView {
+            unavailable_reason: Some("status_failed".to_owned()),
+            ..mic_setup::MicSetupView::default()
+        };
+        let section = LocalSection::create(SECTION_BYTES).unwrap();
+        let apo = section.view().unwrap();
+        apo.reset();
+        let open = || MicLink::open_named(section.name());
+        let default = || Some(DEFAULT.to_owned());
+        let claim = |id: &str| {
+            Reader::claim_for(
+                &apo,
+                now_ms(),
+                std::process::id(),
+                endpoint_key(id),
+                48_000,
+                1,
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            find_voice(&failed, open, default),
+            Err(MeterVoice::ApoMissing),
+            "no APO stream"
+        );
+        let other = claim(OTHER);
+        assert_eq!(
+            find_voice(&failed, open, default),
+            Err(MeterVoice::ApoMissing),
+            "another microphone's stream"
+        );
+        let reader = claim(DEFAULT);
+        assert_eq!(find_voice(&failed, open, default), Ok(DEFAULT.to_owned()));
+        assert_eq!(
+            find_voice(&failed, || Err(LinkError::NotFound), default),
+            Err(MeterVoice::ApoMissing),
+            "no section"
+        );
+        assert_eq!(
+            find_voice(&failed, open, || None),
+            Err(MeterVoice::ApoMissing),
+            "no default"
+        );
+        let answered = mic_setup::MicSetupView {
+            devices: vec![mic_setup::MicDevice {
+                id: OTHER.to_owned(),
+                name: OTHER.to_owned(),
+                default: false,
+                equipped: true,
+                lost: false,
+                unplugged: false,
+                disabled: false,
+            }],
+            voice_endpoint: Some(OTHER.to_owned()),
+            ..mic_setup::MicSetupView::default()
+        };
+        assert_eq!(
+            find_voice(
+                &answered,
+                || panic!("the section opened"),
+                || panic!("the default read")
+            ),
+            Ok(OTHER.to_owned())
+        );
+        reader.release(&apo);
+        other.release(&apo);
+    }
 
     fn snapshot(entries: serde_json::Value) -> Snapshot {
         sync::parse_snapshot(&json!({

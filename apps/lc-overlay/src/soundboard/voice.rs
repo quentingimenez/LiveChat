@@ -313,9 +313,7 @@ impl VoiceChoice {
             self.default = default();
         }
         let live = lc_mic_ring::live_readers(view, ring_ms);
-        self.default
-            .as_deref()
-            .filter(|id| super::mic_setup::apo_runs_on(id, &live))
+        super::mic_setup::equipped_default(self.default.as_deref(), &live)
             .map_or(0, lc_mic_ring::endpoint_key)
     }
 }

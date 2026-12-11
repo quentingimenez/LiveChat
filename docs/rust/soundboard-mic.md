@@ -56,7 +56,9 @@ dans `lc-win-audio`, `lc-mic-apo` et l'assistant.
   porte qu'un micro. L'APO lit le sien à `Initialize` (dernier périphérique de
   `pDeviceCollection`, l'endpoint) et le garde dans son slot (`endpoint`, clé
   `endpoint_key` de l'ID, insensible à la casse comme Windows) ; l'overlay écrit dans
-  l'en-tête le micro qu'il veut (`tap_endpoint`, celui de `voice_mic`). Seules les instances
+  l'en-tête le micro qu'il veut (`tap_endpoint`, celui de `voice_mic` ; avant la réponse de
+  l'assistant ou quand il échoue, le micro par défaut de Windows si une instance de l'APO le
+  lit, voir `soundboard-engine.md`). Seules les instances
   de ce micro écrivent la copie, et l'une d'elles la prend aussitôt à une instance d'un autre
   micro, quel que soit l'ordre d'ouverture des applications. Tant que l'overlay n'en nomme
   aucun (0), la première instance vivante la garde, comme en v1. Un bloc de l'ancien micro
@@ -227,7 +229,9 @@ sa copie à l'APO, voir `soundboard-engine.md`), et le gain appris vaut pour tou
 équipés. La page
 relit l'état quand Windows change les micros (`overlay://mic-devices-changed`, nouveau micro
 par défaut compris) et quand la fenêtre revient au premier plan, tant qu'elle est affichée ;
-si le micro choisi change, le vu-mètre repart sur le nouveau.
+si le micro choisi change, le vu-mètre repart sur le nouveau. Quand l'assistant échoue, le
+vu-mètre ouvre le micro par défaut de Windows si une instance de l'APO le lit (`meter_mic`),
+comme le fil de la voix ; sinon il dit que le composant manque, comme avant.
 
 L'assistant est cherché dans le dossier `mic/` des ressources de l'installeur, puis à côté de
 l'exécutable (build de développement : `cargo build -p lc-mic-setup -p lc-mic-apo` met les deux

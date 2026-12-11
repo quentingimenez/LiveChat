@@ -202,6 +202,15 @@ pub fn voice_key(view: &MicSetupView) -> Option<u64> {
     )
 }
 
+/// An APO stream runs on microphone `id`: one of the live readers `live`
+/// ([`lc_mic_ring::live_readers`]) reads it, so the component is on it.
+/// What the voice thread and the meter go by while the helper's view is
+/// missing.
+pub fn apo_runs_on(id: &str, live: &lc_mic_ring::LiveSlots) -> bool {
+    let key = lc_mic_ring::endpoint_key(id);
+    live.iter().flatten().any(|reader| reader.endpoint == key)
+}
+
 fn listed(mic: KnownMic, equipped: bool, lost: bool) -> MicDevice {
     MicDevice {
         id: mic.id,
@@ -1400,6 +1409,26 @@ mod tests {
         // The helper failed: the view knows nothing of it.
         let view = build_view(Err("status_failed".to_owned()), known());
         assert_eq!(voice_key(&view), None);
+    }
+
+    // Without the helper, an APO stream on a microphone tells the component
+    // is on it: one of the live readers reads it, whatever the ID's case.
+    #[test]
+    fn an_apo_stream_runs_on_a_microphone_a_live_reader_reads() {
+        let reader = |index: usize, id: &str| {
+            Some(lc_mic_ring::LiveSlot {
+                index,
+                lease: 1,
+                rate: 48_000,
+                endpoint: lc_mic_ring::endpoint_key(id),
+            })
+        };
+        let mut live: lc_mic_ring::LiveSlots = [None; lc_mic_ring::MAX_READERS];
+        assert!(!apo_runs_on(HEADSET, &live), "no reader");
+        live[2] = reader(2, MV7);
+        assert!(!apo_runs_on(HEADSET, &live), "another microphone's");
+        live[5] = reader(5, &HEADSET.to_ascii_lowercase());
+        assert!(apo_runs_on(HEADSET, &live));
     }
 
     #[test]

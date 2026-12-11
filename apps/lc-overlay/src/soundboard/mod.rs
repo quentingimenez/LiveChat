@@ -817,11 +817,17 @@ pub fn meter_start(app: &AppHandle<Wry>, helper: Option<PathBuf>) -> meter::Mete
     meter::MeterStart { voice }
 }
 
-/// The microphone the APO is set on, if it runs ([`meter::voice_endpoint`]).
+/// The microphone the APO is set on, if it runs ([`meter::meter_mic`]):
+/// with the helper failed, Windows' default microphone while an APO stream
+/// runs on it.
 #[cfg(windows)]
 fn find_voice(helper: Option<PathBuf>) -> Result<String, meter::MeterVoice> {
     let view = mic_setup::read_view(helper.as_deref());
-    meter::voice_endpoint(&view).map(str::to_owned)
+    meter::meter_mic(&view, || {
+        let link = lc_win_audio::MicLink::open().ok()?;
+        let live = lc_mic_ring::live_readers(&link.view(), lc_win_audio::now_ms());
+        lc_win_audio::default_capture_endpoint().filter(|id| mic_setup::apo_runs_on(id, &live))
+    })
 }
 
 /// No APO away from Windows.

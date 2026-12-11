@@ -164,9 +164,18 @@ réglage par son. Ce gain se choisit de deux façons (`soundboard.micMode`).
   premier passage, après chaque changement des micros signalé par Windows, après chaque
   `mic_setup_run`, et 30 s après une lecture ratée (`MicFollow`). Un changement de micro
   repart sur un nouveau flux (ce que l'ancien micro venait d'écrire n'est pas lu) ; ce qui a
-  été appris reste. Sans micro choisi (aucun micro équipé branché et activé, ou pas encore
-  lu), rien n'est appris ni affiché, et la copie revient à la première instance venue, pour
-  l'enregistreur.
+  été appris reste.
+- **Avant la première réponse de l'assistant, et chaque fois qu'il échoue** (absent, état
+  illisible), le fil suit le micro par défaut de Windows tant qu'une instance de l'APO le lit
+  (`VoiceChoice`, `live_readers`, sans battre à la place du producteur) : le composant est
+  alors sur ce micro, et « Suivre ma voix » le suivrait. La clé est écrite avant la lecture de
+  l'assistant, qui peut être lente : l'enregistreur lit le micro par défaut dans la copie dès
+  son premier regard, sans bascule. Le micro par défaut est relu chaque seconde tant que la
+  réponse manque. Quand l'assistant répond, son micro reprend la main : le même micro ne
+  relance rien (ni flux ni apprentissage), un autre fait repartir le flux.
+- Sans micro choisi (aucun micro équipé branché et activé, ou l'assistant muet et aucune
+  instance de l'APO sur le micro par défaut), rien n'est appris ni affiché, et la copie revient
+  à la première instance venue.
 - Volume selon BS.1770 : filtre K, blocs de 400 ms (pas de 100 ms), porte absolue −70 LUFS et
   porte relative −10 LU (silences et bruit de fond écartés), sur une fenêtre glissante des
   180 dernières secondes de parole. L'estimation n'est publiée qu'après 20 s de parole cumulée.

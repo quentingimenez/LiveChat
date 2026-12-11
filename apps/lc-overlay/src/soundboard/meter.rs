@@ -153,6 +153,23 @@ pub fn voice_endpoint(view: &MicSetupView) -> Result<&str, MeterVoice> {
     view.voice_endpoint.as_deref().ok_or(MeterVoice::MicFailed)
 }
 
+/// The microphone the meter opens ([`voice_endpoint`]). When the helper
+/// failed (the view knows nothing of the microphones): Windows' default
+/// microphone while an APO stream runs on it, `equipped_default` (the
+/// component is on it, and the voice thread follows it meanwhile), else
+/// what the view says.
+pub fn meter_mic(
+    view: &MicSetupView,
+    equipped_default: impl FnOnce() -> Option<String>,
+) -> Result<String, MeterVoice> {
+    if view.unavailable_reason.is_some() {
+        if let Some(id) = equipped_default() {
+            return Ok(id);
+        }
+    }
+    voice_endpoint(view).map(str::to_owned)
+}
+
 /// A drain that failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DrainFault {
@@ -684,6 +701,45 @@ mod tests {
             ..MicSetupView::default()
         };
         assert_eq!(voice_endpoint(&gone), Err(MeterVoice::ApoMissing));
+    }
+
+    /// The helper failed: the meter opens Windows' default microphone while
+    /// an APO stream runs on it (the voice thread follows it then), else it
+    /// says the APO is missing as before. The helper's answer wins.
+    #[test]
+    fn with_the_helper_failed_the_meter_opens_the_equipped_default() {
+        const DEFAULT: &str = "{0.0.1.00000000}.{default}";
+        const MIC: &str = "{0.0.1.00000000}.{mic}";
+        let failed = MicSetupView {
+            unavailable_reason: Some("status_failed".to_owned()),
+            ..MicSetupView::default()
+        };
+        let default = || Some(DEFAULT.to_owned());
+        assert_eq!(meter_mic(&failed, default), Ok(DEFAULT.to_owned()));
+        assert_eq!(meter_mic(&failed, || None), Err(MeterVoice::ApoMissing));
+        // The helper answered: its microphone; the default is not looked at.
+        let answered = MicSetupView {
+            devices: vec![MicDevice {
+                id: MIC.to_owned(),
+                name: MIC.to_owned(),
+                default: false,
+                equipped: true,
+                lost: false,
+                unplugged: false,
+                disabled: false,
+            }],
+            voice_endpoint: Some(MIC.to_owned()),
+            ..MicSetupView::default()
+        };
+        assert_eq!(
+            meter_mic(&answered, || panic!("the default looked at")),
+            Ok(MIC.to_owned())
+        );
+        assert_eq!(
+            meter_mic(&MicSetupView::default(), default),
+            Err(MeterVoice::ApoMissing),
+            "the helper said no microphone is equipped"
+        );
     }
 
     /// A stream that counts its drains and says when it is closed.

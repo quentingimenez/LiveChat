@@ -34,8 +34,13 @@ dans Paramètres. Rien n'est écrit sur le disque ni envoyé tant qu'il ne sauve
 - La copie ne porte qu'un micro : celui que la soundboard suit (`tap_endpoint` de la section),
   le micro par défaut quand il est équipé (voir `soundboard-mic.md`). A1 est lu dans la copie
   quand elle porte le micro par défaut, relu à chaque lecture de la copie : une copie d'un autre
-  micro, ou qui n'en nomme aucun (la soundboard n'a pas encore lu l'état des micros), n'est
-  jamais lue, et A1 prend alors le micro par défaut tel que Windows le donne.
+  micro, ou qui n'en nomme aucun (micro par défaut sans le composant), n'est jamais lue, et A1
+  prend alors le micro par défaut tel que Windows le donne. La soundboard nomme le micro par
+  défaut équipé dès qu'une instance de l'APO le lit, avant même la réponse de l'assistant et
+  quand il échoue : A1 est sur la copie dès son premier regard quand une application tenait
+  déjà le micro. Quand A1 l'ouvre la première, la copie le nomme juste après : la même capture
+  continue, seuls ses paquets cessent d'alimenter A1, qui repart une fois (aucune
+  réouverture).
 - Quand A1 est lu dans la copie, la capture de LiveChat sert d'abord à faire tourner l'APO :
   la voix sans les sons de la soundboard, déjà sur A2. Si la copie reste immobile 2 s
   (composant désactivé, améliorations audio coupées sur ce micro, section inaccessible), l'APO
@@ -124,11 +129,13 @@ le replay qui attendait le board ; une sauvegarde encore en cours à ce moment n
 - Overlay : réglages, quota, fichiers, commandes, la source de A1 (micro par défaut, ou copie
   quand elle le porte), sa tenue (`MicHolder`, avec de fausses captures : micro tenu, changé,
   refusé, arrêté, copie immobile puis de nouveau active ; micro par défaut relu chaque seconde,
-  micro de la copie à chaque lecture), le placement des paquets d'un micro, la lecture de la
+  micro de la copie à chaque lecture ; même micro lu autrement sans réouverture), le placement des paquets d'un micro, la lecture de la
   copie du micro sur une section en mémoire écrite par le vrai chemin de l'APO (`CopyReader` :
   section cherchée de nouveau toutes les deux secondes, lue depuis son échantillon le plus récent),
   et A1 qui ne garde que le micro par défaut quand deux micros équipés sont ouverts
-  (`recorder::sources`) ; le son de test refusé quand seul l'overlay tient le micro, et entendu
+  (`recorder::sources`) ; la copie qui porte le micro par défaut équipé avant la réponse de
+  l'assistant ou après son échec, lue par A1 dès son premier regard (`soundboard::voice`) ;
+  le son de test refusé quand seul l'overlay tient le micro, et entendu
   quand une autre application utilise l'un des micros équipés (`soundboard::mic_setup`,
   Windows).
 - JS : `apps/lc-overlay/dev/tests/recorder.test.mjs`.
@@ -149,6 +156,7 @@ des fils de capture (`recorder/capture.rs`) ou de `lc-win-audio` :
 | Parler sans aucune application sur le micro, sauver | A1 « Micro » avec la voix ; Windows montre LiveChat sur le micro |
 | Micro par défaut = celui du composant, jouer un son de la soundboard en parlant | A1 : la voix seule ; A2 : le son |
 | Composant sur deux micros, le micro par défaut et un autre ouvert par Discord, parler dans chacun | A1 : la voix du micro par défaut seulement |
+| Assistant absent (dossier `mic/` renommé), micro par défaut équipé ouvert par Discord, jouer un son de la soundboard en parlant | A1 : la voix seule ; le vu-mètre montre la voix |
 | Micro par défaut = celui du composant, composant désactivé (Paramètres du micro), parler | A1 « Micro » avec la voix, après 2 s |
 | Redémarrer le service audio (Réparer le composant) pendant l'enregistrement | A1 repart quelques secondes après |
 | Son de test du composant, enregistreur allumé, aucune autre application sur le micro | « Aucune application n'utilise le micro » |

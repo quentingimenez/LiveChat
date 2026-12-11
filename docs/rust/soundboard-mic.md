@@ -142,11 +142,12 @@ côté de l'attente, pour qu'un état plus long que le tube ne le bloque pas.
 | `install --endpoint <id> [--endpoint <id>…] --sid <SID>` | Pose l'APO sur exactement ces micros : copie la DLL dans `Program Files\LiveChat\MicApo\lc_mic_apo-v<ver>-<sha>.dll`, enregistre le CLSID, écrit chaque point de capture, remet dans leur état d'origine les micros équipés absents de la liste, redémarre le son une fois |
 | `uninstall` | Remet tous les micros équipés (et ceux dont une sauvegarde reste) dans leur état d'origine, désenregistre, supprime la DLL et les dossiers |
 | `repair` | `install` de nouveau, pour l'utilisateur enregistré, sur les micros équipés et ceux dont Windows a retiré l'APO |
-| `status` | État en lignes `clé=valeur` (`lc_mic_setup::status`), dont une ligne `endpoint=` par micro qui porte l'APO, `unchecked=` par micro équipé où l'APO n'a jamais été vu tourner, `lost=` par micro dont Windows l'a retiré et `refused=` par micro sur lequel Windows n'applique pas d'effets ; code 0 si quelque chose de nôtre est sur le PC, 4 sinon |
+| `status` | État en lignes `clé=valeur` (`lc_mic_setup::status`), dont une ligne `endpoint=` par micro qui porte l'APO, `unchecked=` par micro équipé où l'APO n'a jamais été vu tourner, `lost=` par micro dont Windows l'a retiré, `refused=` par micro sur lequel Windows n'applique pas d'effets et `refused_retry=` par micro refusé sans empreinte de pilote, à réessayer ; code 0 si quelque chose de nôtre est sur le PC, 4 sinon |
 | `disable` / `enable` | Interrupteur `Disabled` : l'APO laisse passer les micros |
 
 Codes de sortie : `lc_mic_setup::cli::Exit` (0 OK, 2 usage, 3 non élevé, 4 rien d'installé,
-5 point de capture invalide, 6 DLL absente, 7 registre, 8 fichiers, 9 services).
+5 point de capture invalide, 6 DLL absente, 7 registre, 8 fichiers, 9 services, 10 APO vu
+sur aucun micro après l'installation).
 
 ### Ce que l'installation change
 
@@ -159,31 +160,63 @@ Codes de sortie : `lc_mic_setup::cli::Exit` (0 OK, 2 usage, 3 non élevé, 4 rie
   chaque micro sont sauvegardées dans `HKLM\SOFTWARE\LiveChat\MicApo\Endpoints\{guid}\Backup`
   **avant** l'écriture (texte « lc-mic-setup backup 2 », qui garde aussi le GFX ; les
   sauvegardes « backup 1 » de l'overlay 3.36, sans GFX, restent lues).
-- **Vérification** : juste après le redémarrage, chaque micro écrit par la commande, et chaque
-  micro équipé où l'APO n'a jamais été vu tourner, est ouvert (mode partagé, un fil par micro,
-  2 s au plus pour s'ouvrir) pendant que l'assistant lit la section de l'anneau : le micro
-  tourne dès qu'un lecteur porte sa clé (`endpoint_key`). Un micro ouvert 3 s entières
-  (`WAIT_MS`) sans lecteur est refusé ; un micro qui ne s'ouvre pas, ou une section illisible,
-  le laisse « non vérifié ». La décision est une fonction pure (`check.rs`, `Watch`), testée sur
-  tous les systèmes ; `win/check.rs` ne fait que l'alimenter.
+- **Vérification** : chaque micro écrit par la commande, et chaque micro équipé où l'APO n'a
+  jamais été vu tourner, est vérifié, **toujours après un redémarrage du son fait par cette
+  commande**, après sa dernière écriture : s'il n'y a rien à écrire mais des micros à vérifier
+  (un « Réparer » après un redémarrage raté, par exemple), le son redémarre d'abord. Sans cela,
+  le moteur pourrait encore tourner sur les FxProperties d'avant, qu'il garde en cache, et un
+  micro bien équipé serait jugé à tort. Chaque micro est ouvert (mode partagé, un fil par
+  micro, 2 s au plus pour s'ouvrir) pendant que l'assistant lit la section de l'anneau : le
+  micro tourne dès qu'un lecteur porte sa clé (`endpoint_key`). Un micro ouvert 3 s entières
+  (`WAIT_MS`) sans lecteur est **silencieux**, mais un silence ne vaut refus que si l'APO a
+  prouvé qu'il se charge pendant ce passage :
+  - **Preuve** : un lecteur vivant de l'APO plus d'une seconde (`READER_TIMEOUT_MS`) après la
+    première lecture de la section, donc un lecteur du moteur qui vient de redémarrer et pas
+    le battement d'un moteur arrêté, ou un des micros vérifiés vu tourner dans la même
+    commande (au premier tour comme au second).
+    Sans preuve (section absente, aucun lecteur nulle part), le silence laisse le micro
+    « non vérifié », jamais refusé.
+  - **Section pleine** (`MAX_READERS`, 8 lecteurs vivants) : l'APO de ce micro n'a peut-être
+    pas trouvé de place ; un micro silencieux reste « non vérifié », jamais refusé. De même
+    quand un lecteur ne nomme aucun micro (clé 0, une instance initialisée sans collection de
+    périphériques).
+  - **Échéance** : la vérification abandonne 6 s après son début (2 s pour ouvrir, 3 s
+    d'attente, 1 s de marge) ; les fils qui tiennent les micros sont alors arrêtés et attendus
+    2 s au plus. Un fil encore bloqué (dans l'ouverture ou dans son flux) est laissé derrière,
+    son micro « non vérifié » : l'assistant se termine toujours, et ses fils avec lui.
+  - Un micro qui ne s'ouvre pas, ou une section illisible, le laisse « non vérifié ».
+  La décision est une fonction pure (`check.rs`, `Watch` et `run`, avec un faux PC qui ouvre,
+  bloque ou se tait), testée sur tous les systèmes ; `win/check.rs` ne fait que l'alimenter.
   - **Il tourne** : marque `Checked` à côté de sa sauvegarde ; s'il tourne dans le GFX, ce choix
-    est retenu (`MicApo\Slots\{guid}`) pour la prochaine fois qu'il sera coché.
-  - **Refusé dans la liste MFX, GFX libre** : dans la même commande, le micro est remis comme
-    avant, notre CLSID va dans le GFX, le son redémarre une deuxième fois et le micro est
+    est retenu (`MicApo\Slots\{guid}`) pour la prochaine fois qu'il sera coché. Les deux
+    portent l'empreinte du pilote (`{83da6326-…},3` de ses propriétés) : si le pilote change,
+    le micro redevient « non vérifié » et l'emplacement retenu est oublié.
+  - **Silencieux dans la liste MFX, GFX libre** : dans la même commande, le micro est remis
+    comme avant, notre CLSID va dans le GFX, le son redémarre une deuxième fois et le micro est
     vérifié de nouveau. Deux tours au plus : rien n'est déplacé au second, aucun état du
     registre ne fait redémarrer le son en boucle.
-  - **Refusé dans les deux, ou GFX déjà pris par un fabricant** : le micro est remis comme
-    avant et refusé (`MicApo\Refused\{guid}`, avec l'empreinte de son pilote,
-    `{83da6326-…},3` de ses propriétés). Il n'est plus cochable tant que ce pilote reste le
-    même ; un nouveau pilote efface le refus. Si ses améliorations étaient coupées avant
-    l'installation, les recouper demande un redémarrage de plus : trois coupures au plus.
-  - **Non vérifié** (débranché, ouverture refusée) : il reste équipé et coché, avec l'étiquette
-    « non vérifié », et il est vérifié au prochain « Appliquer » ou « Réparer » où il est
-    branché. Les micros équipés par une version précédente, qui ne vérifiait rien, sont dans ce
-    cas.
+  - **Refusé dans les deux, ou GFX déjà pris par un fabricant** (avec preuve) : le micro est
+    remis comme avant et refusé (`MicApo\Refused\{guid}`, avec l'empreinte de son pilote).
+    Il n'est plus cochable tant que ce pilote reste le même ; un nouveau pilote efface le
+    refus. Un refus sans empreinte (pilote qui n'en publie pas) ne dure pas : `status` le
+    donne en `refused_retry=`, la case reste cochable avec l'étiquette du refus, et le micro
+    est réessayé s'il est coché. Si ses améliorations étaient coupées avant l'installation,
+    les recouper demande un redémarrage de plus : trois coupures au plus.
+  - **Aucune preuve dans les deux tours** : l'APO ne s'est chargé nulle part. Le micro passé au
+    GFX pour rien est remis à sa place équipée d'origine (liste MFX, prise en compte au
+    prochain redémarrage du son), « non vérifié » ; `setup.log` dit « no reader of the APO
+    anywhere », et la commande sort en **10** (`NotLoaded`) : la section l'explique et propose
+    « Réparer », puis un redémarrage du PC si rien ne change.
+  - **Non vérifié** (débranché, ouverture refusée, aucune preuve) : il reste équipé et coché,
+    avec l'étiquette « non vérifié ». S'il est branché, « Réparer » est proposé et la note le
+    dit ; sinon il est vérifié au prochain « Appliquer » ou « Réparer » où il est branché. Les
+    micros équipés par une version précédente, qui ne vérifiait rien, sont dans ce cas.
   - Composant désactivé : rien n'est vérifié (l'APO ne prend alors aucune place dans la
     section).
-  « Tout retirer » efface aussi les refus et les emplacements retenus.
+  - Un casque Bluetooth ouvert par la vérification passe en mains libres (son mono, qualité
+    téléphone) le temps de ces quelques secondes.
+  « Tout retirer », comme tout décocher puis « Appliquer » (c'est la même commande,
+  `uninstall`), efface aussi les refus et les emplacements retenus.
 - **État lu sur les micros** : `status` parcourt tous les points de capture
   (`MMDevices\Audio\Capture`) et retient ceux dont la liste MFX composite ou le GFX nomme notre
   CLSID : ce qui tourne vraiment, avec ou sans fiche d'installation. Un micro qui porte l'APO sans
@@ -215,7 +248,12 @@ Codes de sortie : `lc_mic_setup::cli::Exit` (0 OK, 2 usage, 3 non élevé, 4 rie
   étape va dans `setup.log` avec son heure (« Audiosrv stopped at 156 ms »…). Un service qui ne
   s'arrête pas fait échouer la commande (« Le son de Windows n'a pas redémarré ») au lieu
   d'annoncer un redémarrage qui n'a pas eu lieu ; un Audiosrv qui ne repart pas aussi, avec
-  toutes les étapes ; un dépendant qui ne repart pas est noté sans faire échouer.
+  toutes les étapes ; un dépendant qui ne repart pas est noté sans faire échouer. Un dépendant
+  qui ne s'arrête pas fait échouer le redémarrage sans qu'Audiosrv soit arrêté, et les
+  dépendants déjà arrêtés repartent. Risque qui reste : un assistant tué (fin de session,
+  gestionnaire des tâches) entre l'arrêt d'Audiosrv et sa relance laisse le son coupé : aucun
+  autre processus ne prend le relais. Le son revient en démarrant « Audio Windows » à la main
+  (`services.msc`) ou en redémarrant le PC.
   **Coupure entendue : 0,5 s** (504 ms le 2026-12-11, son de test à −26 dBFS sur la sortie par
   défaut, relu en boucle locale), contre 2 938 ms avec `net stop /y` + `net start`, qui
   attendaient l'arrêt en sondant lentement. L'invite UAC coupe elle aussi le son environ
@@ -271,11 +309,14 @@ Dans **Paramètres**, après « Son » :
   suivi de ses étiquettes (« par défaut » en premier), à la ligne quand le nom est long.
   - En haut, toujours visibles, cochés : les micros équipés, y compris débranchés
     (« débranché »), désactivés dans Windows (« désactivé dans Windows ») ou dont Windows a
-    retiré l'APO (« à réparer »). Un micro équipé jamais vu tourner porte « non vérifié ».
+    retiré l'APO (« à réparer »). Un micro équipé jamais vu tourner porte « non vérifié » ;
+    branché, il fait proposer « Réparer », que la ligne d'état nomme.
   - Dessous, le volet « Autres micros (n) » : les micros branchés non équipés. Il est replié
     par défaut, ouvert d'emblée quand aucun micro n'est équipé ; ouvert ou replié à la main,
     il le reste jusqu'à la fin de la visite. Un micro refusé y est, sa case désactivée, avec
-    « Windows n'applique pas d'effets à ce micro » ; il n'est jamais celui de la voix.
+    « Windows n'applique pas d'effets à ce micro » ; il n'est jamais celui de la voix. Refusé
+    sans empreinte de pilote, il garde la même étiquette mais sa case reste cochable, pour le
+    réessayer.
   - Les deux listes suivent l'état appliqué, pas les cases : un micro coché dans le volet y
     reste, coché, et un micro décoché en haut y reste, décoché, jusqu'à « Appliquer ». La
     réponse de l'action recalcule les listes (et, s'il n'a pas été touché, l'état du volet).
@@ -410,8 +451,9 @@ de la fenêtre au premier plan.
     vers une clé volatile de HKCU (`tests/common`) : la section est créée avec la SDDL et le
     SID de l'utilisateur du test, comme pour le vrai, l'interrupteur `Disabled` laisse passer
     le micro bit pour bit, `Initialize` ne lit que les octets reçus (page de garde), un APO
-    libéré rend son slot, et deux flux à 48 kHz et 16 kHz mélangent chacun ce qui a été fait
-    pour eux ;
+    libéré rend son slot, une instance initialisée comme le GFX (`APOInitSystemEffects2`)
+    nomme son micro dans son lecteur, et deux flux à 48 kHz et 16 kHz mélangent chacun ce qui
+    a été fait pour eux ;
   - ceux de l'assistant (`apps/lc-mic-setup/src/win/`) exécutent le vrai code du registre et
     les commandes de bout en bout, sans élévation, sur une HKLM redirigée vers une clé jetable
     de HKCU (`RegOverridePredefKey`, `win/fake.rs`) : installer sur plusieurs micros en un seul
@@ -420,16 +462,22 @@ de la fenêtre au premier plan.
     retiré par Windows, réparer, désactiver, état, échecs à chaque étape, et la vérification :
     micro refusé dans la liste MFX qui tourne dans le GFX (deux redémarrages, emplacement
     retenu), refusé partout ou GFX d'un fabricant (remis, refusé tant que le pilote ne change
-    pas), non vérifié puis vérifié, micro d'une version précédente revérifié. Fichiers,
+    pas), non vérifié puis vérifié, micro d'une version précédente revérifié, silence sans
+    preuve jamais refusé (remis dans la liste MFX, code 10), redémarrage avant toute
+    vérification (le `System` enregistré refuse une vérification avant un redémarrage de la
+    commande), vérification et emplacement liés au pilote, refus sans empreinte réessayé. Fichiers,
     services, journal, avancement et vérification passent par le trait `System`, enregistré
     dans les tests (`win/tests.rs`, où un micro peut refuser un emplacement seulement) ; les
     fonctions de fichiers tournent dans un dossier temporaire. Le redémarrage des services
     (`win/services.rs`) tourne sur un gestionnaire simulé, au temps compté en regards : ordre
     d'arrêt et de relance, jamais AudioEndpointBuilder, le délai de 20 s tenu au regard près,
     un Audiosrv qui s'arrête en retard, qui ne s'arrête pas, qui ne repart pas, un dépendant
-    qui ne s'arrête pas ou ne repart pas, une liste de dépendants illisible ; un test lit le
-    vrai gestionnaire du PC, sans rien changer. La décision de la vérification (`Watch`,
-    `tests/check.rs`) a ses propres tests et propriétés.
+    qui ne s'arrête pas ou ne repart pas, une liste de dépendants illisible ; la lecture des
+    états et des codes d'erreur du gestionnaire est faite de fonctions pures, testées seules ;
+    un test lit le vrai gestionnaire du PC, sans rien changer et sans supposer que le PC a du
+    son. La décision de la vérification (`Watch` et `run`, `tests/check.rs`) a ses propres
+    tests et propriétés, dont un faux PC où un micro s'ouvre en retard, jamais, ou bloque son
+    fil.
     Seule l'option `REG_OPTION_BACKUP_RESTORE`, qui demande les privilèges d'un assistant
     élevé, est remplacée par l'option simple dans les tests. Les dossiers du journal sont
     créés pour de bon dans un dossier temporaire : sur le runner, élevé, le test vérifie leur
@@ -482,6 +530,9 @@ de l'assistant (elle demande l'accord administrateur et redémarre le son) :
 | Aucun micro équipé, ouvrir les Paramètres | Volet « Autres micros » ouvert d'emblée ; après un Appliquer réussi, le micro est en haut et le volet replié |
 | Cocher Steam Streaming Microphone (ou un autre micro dont le pilote n'a pas de modes de traitement), Appliquer | Une invite, deux coupures ; le micro passe au GFX et le carillon s'y entend ; `setup.log` : « trying the post-mix effect » puis « the APO runs (gfx) » |
 | Micro sur lequel Windows n'applique aucun effet (ni MFX ni GFX) coché, Appliquer | Remis comme avant (FxProperties identiques au relevé d'avant), case non cochable, « Windows n'applique pas d'effets à ce micro » ; décocher puis recocher les autres ne le propose pas ; mise à jour de son pilote → de nouveau cochable |
+| Même essai, `apo.log` ouvert | `Initialize size=88` (`APOInitSystemEffects2`) pour l'instance du GFX, et le carillon s'entend : Windows passe bien au GFX la collection de périphériques qui nomme le micro (le test `a_post_mix_instance_names_its_microphone_in_its_reader` ne vérifie que la lecture de l'APO) |
+| Micro vérifié, puis mise à jour ou réinstallation de son pilote (empreinte `{83da6326-…},3` changée) | « non vérifié » de nouveau et « Réparer » proposé ; un emplacement GFX retenu est oublié ; Réparer le revérifie |
+| Casque Bluetooth coché, Appliquer, musique en cours dans le casque | Le casque passe en mains libres quelques secondes pendant la vérification, puis la musique revient en stéréo |
 | Micro équipé débranché, Appliquer sur un autre, puis le rebrancher et Appliquer | « non vérifié » la première fois, plus rien la seconde |
 | Cocher deux micros, Appliquer | Une seule invite et une seule coupure ; le carillon s'entend dans les deux |
 | Deux applications sur deux micros équipés, l'un à 48 kHz, l'autre à 16 kHz (casque Bluetooth en mains libres) | Un son entier dans les deux, à la bonne hauteur, sans trou |

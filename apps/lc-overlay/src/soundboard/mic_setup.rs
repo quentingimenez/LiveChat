@@ -78,6 +78,13 @@ pub struct MicDevice {
     /// tie the refusal to: it cannot last. Labelled as refused, its box
     /// stays, and ticking it tries it again.
     pub retry: bool,
+    /// Equipped, opened at the check, and no reader of the APO showed
+    /// anywhere: nothing proves Windows refuses it, nothing proves the APO
+    /// runs. The voice is not heard on it; « Réparer » tries it once more.
+    pub silent: bool,
+    /// The same, again after a repair under the same driver: nothing calls
+    /// for another one.
+    pub silent_again: bool,
     /// Not plugged in, or not known to Windows: listed only when it is
     /// equipped or lost.
     pub unplugged: bool,
@@ -151,6 +158,8 @@ pub fn build_view(status: Result<Status, String>, known: Vec<KnownMic>) -> MicSe
                 lost: names(&status.lost, &mic.id),
                 refused: names(&status.refused, &mic.id),
                 retry: names(&status.refused_retry, &mic.id),
+                silent: equipped && names(&status.silent, &mic.id),
+                silent_again: equipped && names(&status.silent_again, &mic.id),
                 ..listed(mic.clone())
             }
         })
@@ -172,6 +181,8 @@ pub fn build_view(status: Result<Status, String>, known: Vec<KnownMic>) -> MicSe
                     lost,
                     refused: false,
                     retry: false,
+                    silent: !lost && names(&status.silent, id),
+                    silent_again: !lost && names(&status.silent_again, id),
                     unplugged: true,
                     disabled: false,
                 });
@@ -197,14 +208,20 @@ pub fn build_view(status: Result<Status, String>, known: Vec<KnownMic>) -> MicSe
 
 /// The microphone « Suivre ma voix » listens to, among those the APO is on
 /// that are plugged in and enabled in Windows, never one Windows refused
-/// (the APO never runs there): Windows' default microphone
+/// nor one the APO never started on (silent): it would not carry the
+/// soundboard there. Windows' default microphone
 /// when it is one of them, else the first of them in the order Windows
 /// lists them; `None` when none can be heard. The level meter holds it open
 /// so that the APO's tap carries the voice; the gain it learns goes to
 /// every equipped microphone.
 pub fn voice_mic(devices: &[MicDevice]) -> Option<&MicDevice> {
     let heard = |device: &&MicDevice| {
-        device.equipped && !device.refused && !device.unplugged && !device.disabled
+        device.equipped
+            && !device.refused
+            && !device.silent
+            && !device.silent_again
+            && !device.unplugged
+            && !device.disabled
     };
     let mut candidates = devices.iter().filter(heard);
     let first = candidates.clone().next();
@@ -252,6 +269,8 @@ fn listed(mic: KnownMic) -> MicDevice {
         lost: false,
         refused: false,
         retry: false,
+        silent: false,
+        silent_again: false,
         unplugged: mic.state == DeviceState::Absent,
         disabled: mic.state == DeviceState::Disabled,
     }
@@ -1456,6 +1475,8 @@ mod tests {
             lost: Vec::new(),
             refused: Vec::new(),
             refused_retry: Vec::new(),
+            silent: Vec::new(),
+            silent_again: Vec::new(),
             last_failure: None,
         }
     }
@@ -1543,6 +1564,8 @@ mod tests {
                 lost: true,
                 refused: false,
                 retry: false,
+                silent: false,
+                silent_again: false,
                 unplugged: true,
                 disabled: false,
             })
@@ -1610,6 +1633,54 @@ mod tests {
         let devices = [steam.clone(), listed_mic(MV7, false, true, false, false)];
         assert_eq!(voice_of(&devices), Some(MV7));
         assert_eq!(voice_of(&[steam]), None);
+    }
+
+    /// P2-1 of the second review of 2026-12-11: a microphone the APO never
+    /// started on, with nothing to prove it loads, stays equipped and
+    /// ticked, but the voice is not followed on it: the APO would never
+    /// carry the soundboard there. Labelled apart, the first time and
+    /// again.
+    #[test]
+    fn a_silent_microphone_stays_equipped_but_the_voice_is_not_heard_on_it() {
+        let mut status = status_on(&[HEADSET, MV7]);
+        status.silent = vec![HEADSET.to_ascii_lowercase()];
+        let view = build_view(Ok(status), known());
+        let headset = view.devices.iter().find(|d| d.id == HEADSET).unwrap();
+        assert!(headset.silent && !headset.silent_again && headset.equipped);
+        assert!(!headset.unchecked && !headset.refused);
+        assert_eq!(
+            serde_json::to_value(headset).unwrap()["silent"],
+            json!(true)
+        );
+        assert_eq!(view.voice_endpoint.as_deref(), Some(MV7), "not the default");
+        let mut status = status_on(&[HEADSET]);
+        status.silent_again = vec![HEADSET.to_ascii_lowercase()];
+        let view = build_view(Ok(status), known());
+        let headset = view.devices.iter().find(|d| d.id == HEADSET).unwrap();
+        assert!(headset.silent_again && !headset.silent);
+        assert_eq!(
+            serde_json::to_value(headset).unwrap()["silentAgain"],
+            json!(true)
+        );
+        assert_eq!(view.voice_endpoint, None, "the only one equipped");
+        assert!(!view.needs_repair);
+        // Not equipped (lost), it is not called silent.
+        let mut status = status_on(&[MV7]);
+        status.silent = vec![HEADSET.to_ascii_lowercase()];
+        let view = build_view(Ok(status), known());
+        assert!(view.devices.iter().all(|d| !d.silent));
+    }
+
+    #[test]
+    fn the_voice_is_never_heard_on_a_silent_microphone() {
+        for again in [false, true] {
+            let mut headset = listed_mic(HEADSET, true, true, false, false);
+            headset.silent = !again;
+            headset.silent_again = again;
+            let devices = [headset.clone(), listed_mic(MV7, false, true, false, false)];
+            assert_eq!(voice_of(&devices), Some(MV7), "again: {again}");
+            assert_eq!(voice_of(&[headset]), None, "again: {again}");
+        }
     }
 
     /// Q2 of 2026-12-11: a microphone the helper could not open after
@@ -1781,6 +1852,8 @@ mod tests {
             lost: false,
             refused: false,
             retry: false,
+            silent: false,
+            silent_again: false,
             unplugged,
             disabled,
         }
@@ -1934,6 +2007,23 @@ mod tests {
             .devices
             .iter()
             .all(|d| d.name == UNKNOWN_MIC_NAME && !d.default));
+        // Silent, once or again, it says so; a lost one is not equipped,
+        // hence never silent.
+        let mut status = status_on(&[MV7]);
+        status.lost = vec![USB.to_ascii_lowercase()];
+        status.silent = vec![MV7.to_ascii_lowercase(), USB.to_ascii_lowercase()];
+        status.silent_again = vec![USB.to_ascii_lowercase()];
+        let view = build_view(Ok(status), Vec::new());
+        let silent: Vec<(bool, bool)> = view
+            .devices
+            .iter()
+            .map(|d| (d.silent, d.silent_again))
+            .collect();
+        assert_eq!(silent, [(true, false), (false, false)]);
+        let mut status = status_on(&[MV7]);
+        status.silent_again = vec![MV7.to_ascii_lowercase()];
+        let view = build_view(Ok(status), Vec::new());
+        assert!(view.devices[0].silent_again && !view.devices[0].silent);
     }
 
     /// The status comes from another process: a microphone it names twice,

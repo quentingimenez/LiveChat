@@ -1085,6 +1085,8 @@ mod tests {
                 unchecked: false,
                 refused: false,
                 retry: false,
+                silent: false,
+                silent_again: false,
                 unplugged: false,
                 disabled: false,
             }],

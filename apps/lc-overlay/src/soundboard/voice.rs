@@ -1083,6 +1083,8 @@ mod tests {
         stopped: bool,
         audible: bool,
         save_fails: bool,
+        /// The section is set up again at the end of this wait (counted from 1).
+        reset_at: Option<usize>,
         /// Each save asked for, and whether the thread was stopped then.
         saves: Vec<(f32, bool)>,
         /// The level stored, at each wait.
@@ -1112,6 +1114,7 @@ mod tests {
                 stopped: false,
                 audible: false,
                 save_fails: false,
+                reset_at: None,
                 saves: Vec::new(),
                 level: Arc::clone(level),
                 levels: Vec::new(),
@@ -1205,6 +1208,16 @@ mod tests {
                         process_block(&view, reader, self.now, &mut block);
                     }
                     self.said += 480;
+                }
+            }
+            if self.reset_at == Some(self.waits.len()) {
+                // The APO sets the section up again: no microphone named,
+                // its readers claim their slots anew.
+                let view = self.section.view();
+                view.reset();
+                for (reader, mic, _) in &mut self.apos {
+                    *reader = Reader::claim_for(&view, self.now, std::process::id(), *mic, RATE, 1)
+                        .expect("a slot");
                 }
             }
             self.stopped = self.waits.len() >= self.polls;
@@ -1609,5 +1622,21 @@ mod tests {
             default_key
         );
         assert_eq!(reads.get(), 3);
+    }
+
+    /// The APO set the section up again in the middle (it names no
+    /// microphone then): the tap is asked for the followed one again at the
+    /// next read, without a change of microphone.
+    #[test]
+    fn a_section_set_up_again_is_asked_for_the_followed_microphone_at_the_next_read() {
+        let level = Arc::new(LevelCell::default());
+        let mut io = FakeVoiceIo::new(0, 60, &level);
+        io.reset_at = Some(30);
+        learn(&mut io, None, &level);
+        assert!(
+            io.tapped.iter().all(|&mic| mic == HEADSET),
+            "{:?}",
+            io.tapped
+        );
     }
 }

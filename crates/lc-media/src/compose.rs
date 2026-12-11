@@ -651,6 +651,7 @@ pub fn build_compose_args(
     match plan.output_kind() {
         MediaKind::Video => {
             args.extend(["-c:v", encoder, "-preset", preset].map(str::to_string));
+            args.extend(crate::transcode::CONSTANT_FRAME_RATE.map(str::to_string));
             if encoder == crate::transcode::NVENC_ENCODER {
                 args.extend(crate::transcode::nvenc_quality_args());
             }
@@ -951,6 +952,29 @@ mod tests {
             |args: &[String]| args.windows(quality.len()).any(|window| window == quality);
         assert!(has_quality(&args_for(crate::transcode::NVENC_ENCODER)));
         assert!(!has_quality(&args_for("libx264")));
+    }
+
+    /// A rendered montage keeps a constant frame rate, whatever its encoder.
+    #[test]
+    fn a_rendered_video_asks_for_a_constant_frame_rate() {
+        let sources = [source(MediaKind::Video, 10.0, true)];
+        let planned =
+            plan(vec![clip(0, ComposeTrack::Video, 0.0, 0.0, 3.0)], &sources).expect("plan");
+        for encoder in [crate::transcode::NVENC_ENCODER, "libx264"] {
+            let args = build_compose_args(
+                &sources,
+                Path::new("sortie.mp4"),
+                &planned,
+                &AudioLevel::Keep,
+                encoder,
+                "p4",
+                MediaConfig::default().download.max_size_bytes,
+            );
+            assert!(
+                args.windows(2).any(|pair| pair == ["-fps_mode", "cfr"]),
+                "{encoder}: {args:?}"
+            );
+        }
     }
 
     #[test]

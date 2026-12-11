@@ -45,8 +45,9 @@ dépôt ; leurs sources restent consultables au tag `legacy-ts-2.0.2`.
 
 | Élément | Valeur |
 | --- | --- |
-| Builder | `rust:1.99.1-bookworm` (digest `sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c`) |
-| Runtime | `debian:bookworm-slim` (digest `sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc`) |
+| Builder | `rust:1.99.1-trixie` (digest `sha256:8a4e90c7946b74626488b1446f712c0fe0ed1a596cbd3d871684bc9c5433ae07`) |
+| Runtime | `debian:trixie-slim` (digest `sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0`) |
+| Console admin | `node:24-trixie-slim` (même `DEBIAN_RELEASE`) |
 | Toolchain Rust | `1.99.1` (host `x86_64-unknown-linux-gnu`), forcée via `RUSTUP_TOOLCHAIN` |
 | Build cargo | `cargo build --release --locked -p lc-server --bin lc-server` |
 | Parallélisme | `CARGO_BUILD_JOBS=4` (override du `.cargo/config.toml` du dépôt, `jobs=8`) |
@@ -228,6 +229,36 @@ lc-server --locked` OK en 32 s), l'image a été rebuildée depuis l'arbre de tr
 Dockerfile est inchangé ; en CI, le build se fait toujours sur un checkout propre du tag.
 <!-- MESURES:FIN -->
 
+**Passage à Debian trixie (mesures du 2026-12-11).** Le runtime passe de bookworm
+(`ffmpeg` 5.1.9-0+deb12u1) à trixie (`ffmpeg` 7.1.6-0+deb13u1). Image locale du même
+commit comparée à l'image de production `3.28.0` :
+
+| Mesure | bookworm (`3.28.0`) | trixie |
+| --- | --- | --- |
+| Taille image | 862 Mo | 859 Mo |
+| Couche de base | 74,9 Mo | 78,8 Mo |
+| Couche apt (`ffmpeg`, polices, `curl`, `tini`) | 523 Mo | 515 Mo |
+
+Commandes `ffmpeg` du serveur (mêmes arguments que `lc-media`, `-fps_mode cfr` compris),
+chronométrées sur l'hôte de production avec son GPU (partagé, `--cpu-shares=256`),
+trois tours alternés entre les deux images, médiane en secondes :
+
+| Source | Commande | 5.1 | 7.1 |
+| --- | --- | --- | --- |
+| H.264 1080p25, 122 s | transcodage NVENC | 10,69 | 8,32 |
+| | lecture progressive NVENC | 11,26 | 7,65 |
+| | transcodage libx264 | 11,05 | 7,39 |
+| H.264 720p60, 120 s | transcodage NVENC | 11,84 | 8,07 |
+| | lecture progressive NVENC | 10,69 | 7,71 |
+| | transcodage libx264 | 10,59 | 7,35 |
+| VP9 1080p25, 60 s | transcodage NVENC | 6,59 | 4,33 |
+| | lecture progressive NVENC | 6,39 | 4,04 |
+| AV1 1080p25, 60 s | transcodage NVENC | 8,32 | 4,08 |
+| | lecture progressive NVENC | 6,63 | 4,06 |
+
+La mesure `ebur128` seule ne change pas (0,6 à 1,3 s selon la source). Le gain vient de la
+CLI multithreadée de ffmpeg 7 : décodage, filtres et encodage ne s'attendent plus.
+
 ## 6. Publication CI et politique de tags
 
 **Propriétaire unique des tags GHCR.** Seul `.github/workflows/server-image.yml` pousse
@@ -289,7 +320,7 @@ jamais redémarrer sur une base déjà migrée. Procédure :
 | Sujet | Constat | Mitigation / suite |
 | --- | --- | --- |
 | Taille d'image | Voir §5 ; `ffmpeg` Debian tire des dépendances d'accélération (LLVM/Mesa/Vulkan) lourdes | Cible < 250 Mo à réévaluer ; options : build ffmpeg statique minimal, ou image média séparée (worker) |
-| `ffmpeg` | version Debian bookworm `7:5.1.9-0+deb12u1`, mise à jour liée à la distro | acceptée (codecs H.264/AAC/VP9/AV1 présents) ; monter de base = rebuild |
+| `ffmpeg` | version Debian trixie `7:7.1.6-0+deb13u1`, mise à jour liée à la distro ; le job CI `media-ffmpeg` tourne sur le même Debian (`DEBIAN_RELEASE` lu dans le Dockerfile) | acceptée (codecs H.264/AAC/VP9/AV1 présents) ; monter de base = rebuild. Depuis ffmpeg 7, l'entrée est lue dans son propre thread : une lecture coupée tôt sur une entrée encore ouverte (stdin) est arrêtée par le serveur, pas par `-t` ; et tout encodage vidéo demande `-fps_mode cfr`, que ffmpeg 5.1 et 6.1 choisissaient seuls pour un MP4 |
 | `yt-dlp` | binaire standalone épinglé, mise à jour manuelle (ARG + SHA256) | cadence de revue trimestrielle ou à incident ; vérifier le hash au build |
 | TLS | le serveur écoute en HTTP | terminaison TLS au reverse proxy ; `API_URL` doit être l'URL publique https — procédure §10.4 |
 | `ADMIN_UI_LOCAL_ONLY` | `true` par défaut depuis AUD-COR-10 ; en conteneur bridge le serveur voit la passerelle | bind `127.0.0.1:3000` par défaut (non joignable LAN) ; pour le panneau : proxy TLS + `ADMIN_UI_LOCAL_ONLY=false` + `ADMIN_UI_TOKEN` long, ou `network_mode: host` — §10.4 |

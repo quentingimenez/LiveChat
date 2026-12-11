@@ -27,23 +27,21 @@
 //! decoded from its start or with its index, a fragmented source entered at a
 //! keyframe, the sound apart, a normalized output, a card laid over the video.
 //! Each has a picture and a sound, as its source. Each track starts and ends
-//! where the source has it, as ffprobe reads it, give or take a picture, the
-//! priming of the sound and one AAC frame for production's ffmpeg; its sound
-//! starts after its picture as in the source, within milliseconds from the
-//! start of an output and half a picture from a window between two (see
-//! [`expected`]). Positions count from the start of the source, or from the
-//! start of the picture when the sound is apart: both of its files are read on
-//! that clock. Every window is checked so.
-//! These bounds let a whole window moved by up to 23 ms either way pass (the
-//! margin of production's ffmpeg 5.1), and a cut window moved 30 ms early too.
+//! where the source has it, as ffprobe reads it, give or take a picture and
+//! the priming of the sound; its sound starts after its picture as in the
+//! source, within milliseconds from the start of an output and half a picture
+//! from a window between two (see [`expected`]). Positions count from the
+//! start of the source, or from the start of the picture when the sound is
+//! apart: both of its files are read on that clock. Every window is checked
+//! so. ffmpeg 6.1 and 7.1 keep the same bounds.
 //! A sound alone is streamed as an MP3, outside this contract: the test only
 //! checks that it is one, which `alignLateTracks` leaves as it is (`null`, see
 //! `mp4-timeline.test.mjs`).
 //!
 //! A change on one side (the window arguments of `lc_media::fragmented`, the
 //! ffmpeg of production, the overlay) must look at the other. The
-//! `media-ffmpeg` workflow runs the windows with production's ffmpeg (5.1,
-//! Debian bookworm), then plays them through the overlay's own readers
+//! `media-ffmpeg` workflow runs the windows with production's ffmpeg (7.1,
+//! Debian trixie), then plays them through the overlay's own readers
 //! (`apps/lc-overlay/dev/check-server-windows.mjs`, on the folder that
 //! `LC_WINDOW_FORMS_DIR` names): each track where the edit lists of the window
 //! place it, and within the same bounds. The nightly `ignored` job runs them
@@ -939,19 +937,6 @@ const AAC_FRAME_SEC: f64 = 1024.0 / 48_000.0;
 /// writes the empty edit before a late track in milliseconds, rounded down,
 /// once in the source and once in the window.
 const ROUNDING_SEC: f64 = 0.002;
-/// How far production's ffmpeg (5.1) may date a whole window from where 6.1,
-/// which measured [`expected`], dates it: one AAC frame, either way. The
-/// repository records that 5.1 reads a fragmented file from the priming of its
-/// sound, one frame before zero (`finalize.rs`), and starts an output there,
-/// its picture one frame after zero (design spec, §4.1 step 7). Neither was
-/// measured here; both move every track of a window together, which leaves
-/// the start of its sound after the start of its picture as it is.
-///
-/// The widest edge is the first packet of a sound that starts after the
-/// window: two frames and the rounding early on 6.1, 42.7 + 1.3 = 44.0 ms
-/// measured; one frame more on 5.1, 65.3 ms. Its bound is two frames, the
-/// rounding and one frame: 42.7 + 2 + 21.3 = 66.0 ms.
-const FFMPEG_5_1_SEC: f64 = AAC_FRAME_SEC;
 /// Two files start together when their starts are this close, seconds.
 const SAME_START_SEC: f64 = 0.001;
 
@@ -1000,7 +985,7 @@ struct Expected {
 /// after it, its positions counted from `origin` seconds of the source: each
 /// track where the source has it, both up to the end of the source, give or
 /// take what ffmpeg 6.1 was measured to do, and the rounding
-/// ([`ROUNDING_SEC`]); then [`FFMPEG_5_1_SEC`] wider on each edge.
+/// ([`ROUNDING_SEC`]). ffmpeg 7.1, production's, keeps the same bounds.
 ///
 /// - The picture starts at its first picture from there. An `encoded` picture
 ///   comes at a constant frame rate counted from the start of the window: a
@@ -1009,15 +994,15 @@ struct Expected {
 ///   with it: ffmpeg repeats its first picture until then.
 /// - The first packet of an encoded sound comes before the sound by the
 ///   priming of the encoder, one AAC frame. 6.1 also keeps the priming of a
-///   sound that starts after the window, one frame more; whether 5.1 does is
-///   not measured: one frame or two. A sound copied from an output
+///   sound that starts after the window, one frame more: one frame or two.
+///   A sound copied from an output
 ///   (`sound_copied`) starts at its first whole frame from the start of the
 ///   window: up to one frame after it.
 /// - The last packet of a sound ends after it by what fills its frame, and
 ///   ffprobe counts it whole, as the frame after: up to two frames.
 ///
-/// How long after its picture the sound starts follows from those, without
-/// the margin of 5.1: a sound moved from its picture by 30 ms is out of it, or
+/// How long after its picture the sound starts follows from those: a sound
+/// moved from its picture by 30 ms is out of it, or
 /// starts out of its own bounds (see the test below), and one moved by 58.6 ms,
 /// as before PR 317, by far.
 fn expected(
@@ -1065,8 +1050,8 @@ fn expected(
         high: sound[0].high - picture[0].low,
     };
     Expected {
-        picture: picture.map(|edge| edge.widened(FFMPEG_5_1_SEC)),
-        sound: sound.map(|edge| edge.widened(FFMPEG_5_1_SEC)),
+        picture,
+        sound,
         gap,
     }
 }
@@ -1120,8 +1105,8 @@ fn shifted(measured: &[(String, Span)], picture: f64, sound: f64) -> Vec<(String
         .collect()
 }
 
-/// Windows as ffmpeg 6.1 wrote them hold, and would as 5.1 may date them; a
-/// sound moved from its picture does not, nor a window moved whole.
+/// Windows as ffmpeg 6.1 wrote them hold; a sound moved from its picture does
+/// not, nor a window moved whole.
 #[test]
 fn a_window_is_expected_where_its_source_has_its_tracks() {
     let placed = |picture: [f64; 2], sound: [f64; 2]| {
@@ -1172,21 +1157,7 @@ fn a_window_is_expected_where_its_source_has_its_tracks() {
     ];
     for (name, expected, window) in &measured {
         assert_eq!(misplaced(window, expected), Vec::<String>::new(), "{name}");
-        for shift in [-FFMPEG_5_1_SEC, FFMPEG_5_1_SEC] {
-            let moved = shifted(window, shift, shift);
-            assert_eq!(
-                misplaced(&moved, expected),
-                Vec::<String>::new(),
-                "{name}, 5.1"
-            );
-        }
-        // A sound copied from an output may start up to a frame late, after
-        // a picture between two places: one 30 ms later is not seen there.
-        let copied = *name == "window in an output";
         for desync in [-0.0586, 0.0586, -0.03, 0.03] {
-            if copied && desync > 0.0 && desync < 0.05 {
-                continue;
-            }
             let moved = shifted(window, 0.0, desync);
             assert!(
                 !misplaced(&moved, expected).is_empty(),
@@ -1206,7 +1177,7 @@ fn a_window_is_expected_where_its_source_has_its_tracks() {
     assert_eq!(
         misplaced(&window, &on_time),
         [
-            "`soun` starts at -0.0813 s, not within -0.0447..0.0020 s",
+            "`soun` starts at -0.0813 s, not within -0.0233..-0.0193 s",
             "the sound starts -0.1213 s after the picture, not within -0.0653..-0.0173 s"
         ]
     );
@@ -1227,9 +1198,9 @@ fn a_window_is_expected_where_its_source_has_its_tracks() {
     assert_eq!(
         misplaced(&window, &from_source),
         [
-            "`vide` starts at 0.0000 s, not within 0.9767..1.0233 s",
-            "`vide` ends at 5.0000 s, not within 5.9767..6.0233 s",
-            "`soun` ends at 5.0160 s, not within 5.9767..6.0660 s",
+            "`vide` starts at 0.0000 s, not within 0.9980..1.0020 s",
+            "`vide` ends at 5.0000 s, not within 5.9980..6.0020 s",
+            "`soun` ends at 5.0160 s, not within 5.9980..6.0447 s",
             "the sound starts -0.0213 s after the picture, not within -1.0253..-1.0173 s"
         ]
     );

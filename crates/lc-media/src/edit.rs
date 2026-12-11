@@ -1224,6 +1224,7 @@ fn edit_args(
     match plan.output_kind() {
         MediaKind::Video | MediaKind::Live => {
             args.extend(["-c:v", encoder, "-preset", preset].map(str::to_string));
+            args.extend(crate::transcode::CONSTANT_FRAME_RATE.map(str::to_string));
             if encoder == crate::transcode::NVENC_ENCODER {
                 args.extend(crate::transcode::nvenc_quality_args());
             }
@@ -1627,6 +1628,19 @@ mod tests {
         assert_eq!(work(r#"{"segments":[[0,100]],"speed":0.5}"#), 200.0);
     }
 
+    /// An edited video keeps a constant frame rate; an edited sound asks for
+    /// nothing.
+    #[test]
+    fn an_edited_video_asks_for_a_constant_frame_rate() {
+        let edited = args_for(&recipe("{}").plan(&video(10.0)).unwrap());
+        assert!(
+            edited.windows(2).any(|pair| pair == ["-fps_mode", "cfr"]),
+            "{edited:?}"
+        );
+        let sound = args_for(&recipe("{}").plan(&audio(10.0)).unwrap());
+        assert!(!sound.contains(&"-fps_mode".to_owned()), "{sound:?}");
+    }
+
     /// The value following `flag` in `args`.
     fn value_of<'a>(args: &'a [String], flag: &str) -> &'a str {
         let index = args
@@ -1996,7 +2010,7 @@ mod tests {
         );
         let joined = args.join(" ");
         assert!(joined.contains("-map [v] -map [a]"));
-        assert!(joined.contains("-c:v libx264 -preset ultrafast -pix_fmt yuv420p"));
+        assert!(joined.contains("-c:v libx264 -preset ultrafast -fps_mode cfr -pix_fmt yuv420p"));
         assert!(joined.contains("-c:a aac -b:a 192k -movflags +faststart"));
         assert_eq!(args.last().unwrap(), "out.mp4");
         assert_eq!(

@@ -25,7 +25,7 @@ use crate::probe::ProbeInfo;
 use crate::transcode::{
     nvenc_decode_args, nvenc_quality_args, push_audio_level, push_audio_level_from_zero,
     resolve_video_encoder, scale_filter, video_stream_is_normalized, AudioLevel, AUDIO_BITRATE,
-    NVENC_ENCODER,
+    CONSTANT_FRAME_RATE, NVENC_ENCODER,
 };
 
 /// MP3 bytes after which the output is considered started.
@@ -386,6 +386,7 @@ pub fn build_fragmented_args(job: &FragmentedJob) -> Vec<String> {
             ..
         } => {
             to_args(&mut args, &["-c:v", encoder, "-preset", preset]);
+            to_args(&mut args, &CONSTANT_FRAME_RATE);
             if encoder == NVENC_ENCODER {
                 args.extend(nvenc_quality_args());
             }
@@ -2415,6 +2416,27 @@ mod tests {
     fn software_encoding_adds_no_gpu_decoder() {
         let args = encode_args(&probed(720, "hevc"), false, file_input());
         assert!(!args.iter().any(|arg| arg == "-hwaccel"));
+    }
+
+    /// An encoded picture keeps a constant frame rate: a picture that starts
+    /// after the window is repeated from its start, as the overlay expects
+    /// (tests/window_form_ffmpeg.rs). A copy or a sound alone asks for nothing.
+    #[test]
+    fn an_encoded_picture_asks_for_a_constant_frame_rate() {
+        for nvenc in [false, true] {
+            let args = encode_args(&probed(720, "hevc"), nvenc, file_input());
+            assert!(
+                window(&args, &["-fps_mode", "cfr"]),
+                "nvenc {nvenc}: {args:?}"
+            );
+        }
+        for treatment in [VideoTreatment::Copy, VideoTreatment::NoVideo] {
+            let args = build_fragmented_args(&job(file_input(), 0, treatment.clone()));
+            assert!(
+                !args.iter().any(|arg| arg == "-fps_mode"),
+                "{treatment:?}: {args:?}"
+            );
+        }
     }
 
     #[test]

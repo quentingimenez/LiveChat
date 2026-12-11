@@ -127,3 +127,11 @@ unimplemented = "warn"
 # QualitÃ© gÃ©nÃ©rale utile dÃ¨s la Phase 1.
 redundant_clone = "warn"
 trivially_copy_pass_by_ref = "warn"
+
+# lc-audio's tests run its DSP over minutes of simulated audio: unoptimised, they
+# were the longest of the suite (197 s of CPU on Linux, 25 s for one test).
+# opt-level 2 brings them to 57 s for about 10 s more compilation of lc-audio
+# and its test binaries; `test` inherits it from `dev`.
+# Debug assertions and overflow checks stay on: they follow `dev`, not opt-level.
+[profile.dev.package.lc-audio]
+opt-level = 2

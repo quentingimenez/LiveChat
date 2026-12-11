@@ -191,6 +191,18 @@ jobs:
       - name: Linux system dependencies (Tauri)
         if: runner.os == 'Linux'
         run: bash scripts/ci/install-linux-tauri-deps.sh
+      # Windows is the slowest leg of the matrix: linking the test binaries
+      # with MSVC's link.exe and full PDBs took 5 min against 2 min on Linux,
+      # which already links with rust-lld. Line tables keep file and line in
+      # backtraces. Set before the cache step: rust-cache keys on CARGO_*.
+      - name: Windows build settings (rust-lld, line tables)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          {
+            echo "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=rust-lld"
+            echo "CARGO_PROFILE_DEV_DEBUG=line-tables-only"
+          } >> "$GITHUB_ENV"
       - name: Rust cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       # `rust-embed` embeds apps/lc-admin-web/dist at compile time: build it

@@ -13,9 +13,10 @@ use std::cell::{Cell, RefCell};
 
 use lc_mic_ring::{
     beat, endpoint_key, free_dead_claims, header_layout, is_valid_sid, process_block, produce,
-    read_tap, section_sddl, set_gain, set_tap_endpoint, set_voice_muted, snapshot, Block, Field,
-    LayoutError, LiveSlot, OwnedRing, Reader, SlotTrouble, SlotWatch, View, LAYOUT_HASH,
-    LAYOUT_VERSION, MAX_READERS, PRODUCER_TIMEOUT_MS, RAMP_MS, READER_TIMEOUT_MS, SECTION_NAME,
+    read_tap, section_sddl, set_gain, set_tap_endpoint, set_voice_muted, snapshot, tap_endpoint,
+    Block, Field, LayoutError, LiveSlot, OwnedRing, Reader, SlotTrouble, SlotWatch, View,
+    LAYOUT_HASH, LAYOUT_VERSION, MAX_READERS, PRODUCER_TIMEOUT_MS, RAMP_MS, READER_TIMEOUT_MS,
+    SECTION_NAME,
 };
 
 const RATE: u32 = 48_000;
@@ -1329,6 +1330,26 @@ fn a_reader_keeps_its_microphone_in_its_slot_and_through_a_reclaim() {
     // A reader of an unknown microphone leaves none in its slot.
     let other = Reader::claim(&view, 1_000, PID, RATE, 1).unwrap();
     assert_eq!(field(&view, "endpoint", Some(other.slot())).load(), 0);
+}
+
+// The overlay asks the section which microphone the tap carries (the
+// recorder reads the copy only when it is the one it records) and which
+// microphone each live reader serves (the test chime asks who uses them).
+#[test]
+fn the_overlay_reads_which_microphone_the_tap_and_each_reader_carry() {
+    let owned = ring(64, 64);
+    let view = owned.view();
+    assert_eq!(tap_endpoint(&view), 0, "none named yet");
+    let webcam = reader_of(&view, WEBCAM);
+    let headset = reader_of(&view, HEADSET);
+    let unknown = Reader::claim(&view, 1_000, PID, RATE, 1).unwrap();
+    assert_eq!(live(&view, 1_001, &webcam).endpoint, endpoint_key(WEBCAM));
+    assert_eq!(live(&view, 1_001, &headset).endpoint, endpoint_key(HEADSET));
+    assert_eq!(live(&view, 1_001, &unknown).endpoint, 0);
+    for named in [endpoint_key(HEADSET), endpoint_key(WEBCAM), 0] {
+        set_tap_endpoint(&view, named);
+        assert_eq!(tap_endpoint(&view), named);
+    }
 }
 
 #[test]

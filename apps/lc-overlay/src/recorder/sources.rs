@@ -1,6 +1,6 @@
 //! The pure parts of the capture threads: where lane A1 comes from (the
-//! Windows default microphone, read from the APO's tap when it is the
-//! soundboard's) and how that microphone is held, the microphone read from
+//! Windows default microphone, read from the APO's tap when the tap carries
+//! it) and how that microphone is held, the microphone read from
 //! the tap and the stamp of its blocks, the packets of a microphone (A1),
 //! the soundboard's mix read from its engine's tap (A2), the packets of an
 //! application (A3–A8), the captures to start and stop, the lane key and
@@ -124,28 +124,29 @@ impl MicTap {
 /// ID), held open while the recorder runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MicSource {
-    /// The soundboard's microphone: held open so its LiveChat component
-    /// keeps running, and read from the copy the component writes, the
-    /// voice before the soundboard's sounds.
+    /// The soundboard's microphone, the one its component's copy carries:
+    /// held open so the component keeps running, and read from that copy,
+    /// the voice before the soundboard's sounds.
     Tap(String),
     /// Another microphone, recorded as Windows gives it.
     Device(String),
 }
 
 /// The source of lane A1 for the default microphone `default` (`None`:
-/// Windows has none), the LiveChat component being on the endpoint
-/// `soundboard` (`None`: not installed). The soundboard's microphone is
-/// read from the tap: as Windows gives it, it would carry the soundboard's
-/// sounds, already on lane A2.
-pub fn mic_source(default: Option<&str>, soundboard: Option<&str>) -> Option<MicSource> {
+/// Windows has none), the component's copy carrying the microphone
+/// `copied` names ([`lc_mic_ring::tap_endpoint`]: the one the soundboard
+/// follows, its default when it is equipped; 0: none named, or no section).
+/// The soundboard's microphone is read from the copy: as Windows gives it,
+/// it would carry the soundboard's sounds, already on lane A2. A copy of
+/// another microphone, or of one not named, is never read (an endpoint key
+/// is never 0): A1 would hold another voice.
+pub fn mic_source(default: Option<&str>, copied: u64) -> Option<MicSource> {
     let id = default?.to_owned();
-    Some(
-        if soundboard.is_some_and(|endpoint| endpoint.eq_ignore_ascii_case(&id)) {
-            MicSource::Tap(id)
-        } else {
-            MicSource::Device(id)
-        },
-    )
+    Some(if lc_mic_ring::endpoint_key(&id) == copied {
+        MicSource::Tap(id)
+    } else {
+        MicSource::Device(id)
+    })
 }
 
 /// A microphone refused, or one whose capture stopped (unplugged, the audio
@@ -257,6 +258,11 @@ impl<C: HeldCapture> MicHolder<C> {
     /// Lane A1 reads the component's copy (the soundboard's microphone).
     pub fn reads_copy(&self) -> bool {
         matches!(self.source, Some(MicSource::Tap(_)))
+    }
+
+    /// The source followed last.
+    pub fn source(&self) -> Option<&MicSource> {
+        self.source.as_ref()
     }
 
     /// The copy gave `samples` samples at `now_ms`: whether they feed lane
@@ -558,7 +564,10 @@ mod tests {
     use std::cell::RefCell;
 
     use lc_audio::tap::{mix_tap, TapWriter};
-    use lc_mic_ring::{header_layout, process_block, OwnedRing, Reader};
+    use lc_mic_ring::{
+        endpoint_key, header_layout, process_block, set_tap_endpoint, tap_endpoint, OwnedRing,
+        Reader,
+    };
     use lc_recorder::{Lane, MIC_LABEL, SOUNDBOARD_LABEL};
     use proptest::prelude::*;
 
@@ -673,29 +682,71 @@ mod tests {
 
     #[test]
     fn the_default_microphone_is_recorded_unless_it_is_the_soundboards() {
+        // The component's copy carries the soundboard's microphone.
+        let copied = endpoint_key(COMPONENT);
         // Another microphone is recorded as Windows gives it.
         assert_eq!(
-            mic_source(Some(VOICE), Some(COMPONENT)),
+            mic_source(Some(VOICE), copied),
             Some(MicSource::Device(VOICE.to_owned()))
         );
         assert_eq!(
-            mic_source(Some(VOICE), None),
+            mic_source(Some(VOICE), 0),
             Some(MicSource::Device(VOICE.to_owned()))
         );
         // The soundboard's: held open, and read from the tap, without the
         // soundboard's sounds, whatever the case of its ID.
         assert_eq!(
-            mic_source(Some(COMPONENT), Some(COMPONENT)),
+            mic_source(Some(COMPONENT), copied),
             Some(MicSource::Tap(COMPONENT.to_owned()))
         );
         let upper = COMPONENT.to_uppercase();
         assert_eq!(
-            mic_source(Some(&upper), Some(COMPONENT)),
+            mic_source(Some(&upper), copied),
             Some(MicSource::Tap(upper.clone()))
         );
+        // A copy that names no microphone may carry another one: never
+        // read, the default is recorded as Windows gives it.
+        assert_eq!(
+            mic_source(Some(COMPONENT), 0),
+            Some(MicSource::Device(COMPONENT.to_owned()))
+        );
         // Windows has no microphone: nothing to hold.
-        assert_eq!(mic_source(None, Some(COMPONENT)), None);
-        assert_eq!(mic_source(None, None), None);
+        assert_eq!(mic_source(None, copied), None);
+        assert_eq!(mic_source(None, 0), None);
+    }
+
+    /// The component is on two microphones, each with its APO reader in the
+    /// one section: an application opened the other one first, the
+    /// recorder holds the default open second, and the soundboard follows
+    /// the default. Lane A1 holds the default's voice, none of the other's.
+    #[test]
+    fn lane_a1_takes_the_default_microphone_from_the_copy_with_another_one_open() {
+        let section = OwnedRing::with_sizes(16, 9_600);
+        let view = section.view();
+        view.reset();
+        let pid = std::process::id();
+        let mut other =
+            Reader::claim_for(&view, 1_000, pid, endpoint_key(OTHER), 48_000, 1).unwrap();
+        let mut default =
+            Reader::claim_for(&view, 1_000, pid, endpoint_key(VOICE), 48_000, 1).unwrap();
+        set_tap_endpoint(&view, endpoint_key(VOICE));
+        assert_eq!(
+            mic_source(Some(VOICE), tap_endpoint(&view)),
+            Some(MicSource::Tap(VOICE.to_owned()))
+        );
+        let mut recorder = Recorder::new(5);
+        let mut tap = MicTap::default();
+        tap.fetch(&view);
+        tap.place(0, Clock::new(0), &mut recorder);
+        for _ in 0..10 {
+            process_block(&view, &mut other, 1_000, &mut [0.25; 480]);
+            process_block(&view, &mut default, 1_000, &mut [0.5; 480]);
+        }
+        tap.fetch(&view);
+        tap.place(TICKS_PER_SECOND, Clock::new(0), &mut recorder);
+        let a1 = lane_a1(&recorder, 48_000);
+        assert_eq!(count(&a1, 16_384), 4_800, "the default's 100 ms");
+        assert_eq!(count(&a1, 8_192), 0, "none of the other microphone");
     }
 
     /// A capture held by the A1 holder in a test: it runs until told, and

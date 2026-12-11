@@ -6,12 +6,14 @@ use crate::reader::{sanitize_gain, sanitize_sample};
 use crate::sync::Ordering;
 
 /// A live reader, as [`beat`] found it: the producer feeds slot `index`
-/// at `rate` for as long as `lease` holds it.
+/// at `rate` for as long as `lease` holds it. `endpoint` is the
+/// [`crate::endpoint_key`] of its microphone (0: unknown).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LiveSlot {
     pub index: usize,
     pub lease: u64,
     pub rate: u32,
+    pub endpoint: u64,
 }
 
 /// The live readers of one beat, by slot.
@@ -46,7 +48,13 @@ pub fn beat(view: &View<'_>, now_ms: u64) -> LiveSlots {
         let lease = slot.lease.load(Ordering::Acquire);
         let rate = slot.rate.load(Ordering::Relaxed);
         if lease != 0 && lease & LEASE_CLAIMING == 0 && (MIN_RATE..=MAX_RATE).contains(&rate) {
-            *out = Some(LiveSlot { index, lease, rate });
+            let endpoint = slot.endpoint.load(Ordering::Relaxed);
+            *out = Some(LiveSlot {
+                index,
+                lease,
+                rate,
+                endpoint,
+            });
         }
     }
     live
@@ -139,6 +147,12 @@ pub fn set_gain(view: &View<'_>, gain: f32) {
 /// reader keeps the tap then, whatever its microphone).
 pub fn set_tap_endpoint(view: &View<'_>, endpoint: u64) {
     view.header.tap_endpoint.store(endpoint, Ordering::Relaxed);
+}
+
+/// The microphone the tap carries, as [`set_tap_endpoint`] named it: 0
+/// names none (the first reader's then, whatever its microphone).
+pub fn tap_endpoint(view: &View<'_>) -> u64 {
+    view.header.tap_endpoint.load(Ordering::Relaxed)
 }
 
 /// Appends the clean-microphone samples written since `from` to `out` (at

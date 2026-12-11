@@ -580,22 +580,70 @@ mod platform {
 
     /// Starts the test chime in the microphone and returns at once.
     pub fn play_test_sound() -> MicTestResponse {
-        play_test_sound_on(MicLink::open, others_use_the_microphone)
+        play_test_sound_on(MicLink::open, others_use_the_microphones)
     }
 
-    /// Whether another process than this overlay uses the component's
-    /// microphones: no record names them since each has its own ring, so
-    /// the chime is tried.
-    fn others_use_the_microphone() -> bool {
-        true
+    /// Another process than this overlay has one of the microphones the
+    /// `live` readers serve open and started. The overlay's own streams
+    /// (the replay recorder, the meter) keep the component running but hear
+    /// no chime. When the microphones or their sessions cannot be listed,
+    /// the chime is tried anyway.
+    fn others_use_the_microphones(live: &[LiveSlot]) -> bool {
+        let ids: Vec<String> = match capture_devices() {
+            Ok(devices) => devices.into_iter().map(|device| device.id).collect(),
+            Err(error) => {
+                tracing::debug!(%error, "micros illisibles");
+                return true;
+            }
+        };
+        others_use(
+            live,
+            &ids,
+            std::process::id(),
+            |id| match lc_win_audio::capture_sessions(id) {
+                Ok(sessions) => Some(
+                    sessions
+                        .iter()
+                        .map(|session| (session.pid, session.active))
+                        .collect(),
+                ),
+                Err(error) => {
+                    tracing::debug!(%error, "sessions du micro illisibles");
+                    None
+                }
+            },
+        )
+    }
+
+    /// Whether a process other than `own` uses one of the microphones the
+    /// `live` readers serve, `ids` being those Windows knows and `sessions`
+    /// the capture sessions of one, `(pid, started)` (`None`: not listed).
+    /// A reader of a microphone not found, or sessions not listed, count as
+    /// used.
+    fn others_use(
+        live: &[LiveSlot],
+        ids: &[String],
+        own: u32,
+        mut sessions: impl FnMut(&str) -> Option<Vec<(u32, bool)>>,
+    ) -> bool {
+        live.iter().any(|slot| {
+            let Some(id) = ids
+                .iter()
+                .find(|id| lc_mic_ring::endpoint_key(id) == slot.endpoint)
+            else {
+                return true;
+            };
+            sessions(id).is_none_or(|list| list.iter().any(|&(pid, started)| started && pid != own))
+        })
     }
 
     /// [`play_test_sound`] in the section `open` gives, `others` saying
-    /// whether another process uses the microphone: the tests give a
-    /// `LocalSection` of their own, never the PC's microphone.
+    /// whether another process uses one of the microphones of the live
+    /// readers: the tests give a `LocalSection` of their own, never the
+    /// PC's microphone.
     fn play_test_sound_on(
         open: impl FnOnce() -> Result<MicLink, LinkError>,
-        others: impl FnOnce() -> bool,
+        others: impl FnOnce(&[LiveSlot]) -> bool,
     ) -> MicTestResponse {
         let Some(testing) = Flag::take(&TESTING) else {
             return MicTestResponse::refused("busy");
@@ -613,14 +661,11 @@ mod platform {
                 return MicTestResponse::refused("failed");
             }
         };
-        if !others() {
-            return MicTestResponse::refused("mic_idle");
-        }
         let view = link.view();
         set_gain(&view, 1.0);
         set_voice_muted(&view, false);
         let live: Vec<LiveSlot> = beat(&view, now_ms()).into_iter().flatten().collect();
-        if live.is_empty() {
+        if live.is_empty() || !others(&live) {
             return MicTestResponse::refused("mic_idle");
         }
         let readers = u32::try_from(live.len()).unwrap_or(u32::MAX);
@@ -793,7 +838,7 @@ mod platform {
                 (LinkError::Other("broken".to_owned()), "failed"),
             ] {
                 assert_eq!(
-                    play_test_sound_on(|| Err(error), || true),
+                    play_test_sound_on(|| Err(error), |_| true),
                     MicTestResponse::refused(reason)
                 );
             }
@@ -845,13 +890,13 @@ mod platform {
             apo.reset();
             let open = || MicLink::open_named(section.name());
             let mut reader = Reader::claim(&apo, now_ms(), std::process::id(), 48_000, 1).unwrap();
-            assert!(play_test_sound_on(open, || true).ok);
+            assert!(play_test_sound_on(open, |_| true).ok);
             drop(apo_reads(&apo, &mut reader, Duration::from_millis(100)));
             reader.release(&apo);
 
             let deadline = Instant::now() + Duration::from_secs(2);
             loop {
-                let again = play_test_sound_on(|| Err(LinkError::NotFound), || true);
+                let again = play_test_sound_on(|| Err(LinkError::NotFound), |_| true);
                 if again.reason.as_deref() == Some("mic_idle") {
                     break;
                 }
@@ -878,13 +923,54 @@ mod platform {
             let open = || MicLink::open_named(section.name());
             let mut reader = Reader::claim(&apo, now_ms(), std::process::id(), 48_000, 1).unwrap();
             assert_eq!(
-                play_test_sound_on(open, || false),
+                play_test_sound_on(open, |_| false),
                 MicTestResponse::refused("mic_idle")
             );
             assert!(!test_sound_active(), "the ring stays the soundboard's");
             let heard = apo_reads(&apo, &mut reader, Duration::from_millis(300));
             assert!(heard.iter().all(|&s| s == 0.0), "a chime played");
             reader.release(&apo);
+        }
+
+        /// The component may be on several microphones: the chime is heard
+        /// when another process uses one of those its APO runs on (its
+        /// live readers), whichever. A microphone not found, or sessions
+        /// not listed, try the chime anyway.
+        #[test]
+        fn the_chime_is_heard_when_another_process_uses_one_of_the_microphones() {
+            const HEADSET: &str = "{0.0.1.00000000}.{AAAAAAAA-0000-0000-0000-000000000000}";
+            const CAM: &str = "{0.0.1.00000000}.{CCCCCCCC-0000-0000-0000-000000000000}";
+            const OWN: u32 = 7;
+            let slot = |endpoint| LiveSlot {
+                index: 0,
+                lease: 1,
+                rate: 48_000,
+                endpoint,
+            };
+            let ids = [HEADSET.to_owned(), CAM.to_owned()];
+            let headset = slot(lc_mic_ring::endpoint_key(HEADSET));
+            let cam = slot(lc_mic_ring::endpoint_key(&CAM.to_lowercase()));
+            // Only this overlay holds the headset; an application the cam.
+            let sessions = |id: &str| {
+                Some(if id == HEADSET {
+                    vec![(OWN, true)]
+                } else {
+                    vec![(9, true)]
+                })
+            };
+            assert!(!others_use(&[headset], &ids, OWN, sessions), "only ours");
+            assert!(others_use(&[headset, cam], &ids, OWN, sessions), "the cam");
+            assert!(
+                others_use(&[cam, headset], &ids, OWN, sessions),
+                "either order"
+            );
+            // An application that opened the cam without starting it.
+            assert!(!others_use(&[cam], &ids, OWN, |_| Some(vec![(9, false)])));
+            assert!(!others_use(&[cam], &ids, OWN, |_| Some(Vec::new())));
+            // Not known: tried.
+            assert!(others_use(&[slot(0)], &ids, OWN, |_| Some(Vec::new())));
+            assert!(others_use(&[cam], &ids, OWN, |_| None), "not listed");
+            assert!(!others_use(&[], &ids, OWN, |_| None), "no reader");
         }
 
         #[test]
@@ -895,13 +981,13 @@ mod platform {
             apo.reset();
             let open = || MicLink::open_named(section.name());
             assert_eq!(
-                play_test_sound_on(open, || true),
+                play_test_sound_on(open, |_| true),
                 MicTestResponse::refused("mic_idle"),
                 "no application reads the microphone"
             );
 
             let mut reader = Reader::claim(&apo, now_ms(), std::process::id(), 48_000, 1).unwrap();
-            let response = play_test_sound_on(open, || true);
+            let response = play_test_sound_on(open, |_| true);
             assert_eq!(
                 response,
                 MicTestResponse {
@@ -916,7 +1002,7 @@ mod platform {
             );
             for _ in 0..2 {
                 assert_eq!(
-                    play_test_sound_on(open, || true),
+                    play_test_sound_on(open, |_| true),
                     MicTestResponse::refused("busy"),
                     "one chime at a time"
                 );
@@ -936,7 +1022,7 @@ mod platform {
             let deadline = Instant::now() + Duration::from_secs(2);
             loop {
                 drop(apo_reads(&apo, &mut reader, Duration::from_millis(50)));
-                let again = play_test_sound_on(|| Err(LinkError::NotFound), || true);
+                let again = play_test_sound_on(|| Err(LinkError::NotFound), |_| true);
                 if again.reason.as_deref() == Some("mic_idle") {
                     break;
                 }
@@ -956,7 +1042,7 @@ mod platform {
             let open = || MicLink::open_named(section.name());
             let mut fast = Reader::claim(&apo, now_ms(), std::process::id(), 48_000, 1).unwrap();
             let mut slow = Reader::claim(&apo, now_ms(), std::process::id(), 16_000, 1).unwrap();
-            let response = play_test_sound_on(open, || true);
+            let response = play_test_sound_on(open, |_| true);
             assert_eq!((response.ok, response.readers), (true, 2), "{response:?}");
             let heard = apo_reads_all(
                 &apo,

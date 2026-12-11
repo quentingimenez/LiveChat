@@ -14,7 +14,8 @@
 //! - the producer side run by the overlay: [`beat`], which lists the live
 //!   readers, [`produce`], which feeds one of them its own ring at its own
 //!   sample rate, [`set_voice_muted`], [`set_gain`], [`set_tap_endpoint`],
-//!   which names the microphone the tap carries ([`endpoint_key`]), and
+//!   which names the microphone the tap carries ([`endpoint_key`],
+//!   [`tap_endpoint`]), and
 //!   [`read_tap`], which reads that clean microphone (before any injection)
 //!   for the recorder and the voice's loudness;
 //! - the name and security descriptor of the section ([`SECTION_NAME`],
@@ -53,8 +54,8 @@ pub use layout::{
 #[cfg(not(loom))]
 pub use layout::{header_layout, header_size};
 pub use producer::{
-    beat, produce, read_tap, set_gain, set_tap_endpoint, set_voice_muted, LiveSlot, LiveSlots,
-    TapRead,
+    beat, produce, read_tap, set_gain, set_tap_endpoint, set_voice_muted, tap_endpoint, LiveSlot,
+    LiveSlots, TapRead,
 };
 pub use reader::{free_dead_claims, process_block, Block, Reader};
 pub use security::{is_valid_sid, section_sddl, SECTION_NAME};

@@ -1330,6 +1330,9 @@ async fn seed_database(db_path: &Path, clients: usize) -> Result<(), LoadtestErr
         .create(&ingest)
         .await
         .map_err(|err| LoadtestError::Seed(err.to_string()))?;
+    // `run` reopens the base right after: a connection left closing in the
+    // background could still lock it then.
+    db.close().await;
     Ok(())
 }
 
@@ -1837,6 +1840,66 @@ mod tests {
             .unwrap();
         assert_eq!(overlay_clients, 0);
         db.close().await;
+    }
+
+    /// Why a new connection could not take the base to itself (`None`: it
+    /// could), with no busy timeout.
+    ///
+    /// Leaving WAL for a rollback journal needs an exclusive lock on the
+    /// file, and every connection still open on a WAL base holds a shared
+    /// one: SQLite then refuses at once with "database is locked". The first
+    /// read puts the new connection in the base's WAL mode (before it, the
+    /// pragma would have nothing to leave). The probe runs on its own thread
+    /// and runtime and blocks the caller's runtime meanwhile: a connection
+    /// that the code under test left to one of the caller's tasks stays open
+    /// while we look, whatever the timing.
+    fn exclusive_access_error(db_path: &Path) -> Option<String> {
+        let db_path = db_path.to_owned();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                use sqlx::{ConnectOptions, Connection};
+                let mut connection = sqlx::sqlite::SqliteConnectOptions::new()
+                    .filename(&db_path)
+                    .busy_timeout(Duration::ZERO)
+                    .connect()
+                    .await
+                    .unwrap();
+                let left_wal = async {
+                    sqlx::query("SELECT COUNT(*) FROM sqlite_master")
+                        .fetch_one(&mut connection)
+                        .await?;
+                    sqlx::query_scalar::<_, String>("PRAGMA journal_mode = DELETE")
+                        .fetch_one(&mut connection)
+                        .await
+                }
+                .await;
+                connection.close().await.unwrap();
+                match left_wal {
+                    Ok(mode) if mode.eq_ignore_ascii_case("delete") => None,
+                    Ok(mode) => Some(format!("the journal mode stayed {mode}")),
+                    Err(error) => Some(error.to_string()),
+                }
+            })
+        })
+        .join()
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn seed_database_leaves_the_base_to_the_next_opener() {
+        // `run` reopens the base right after seeding it (probe board, then
+        // the server): a seeding connection still open meanwhile can hold a
+        // lock past the busy timeout ("database is locked" on the Windows CI).
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("livechat.sqlite");
+        seed_database(&db_path, 2).await.unwrap();
+        if let Some(error) = exclusive_access_error(&db_path) {
+            panic!("seed_database left a connection open on the base: {error}");
+        }
     }
 
     #[test]
@@ -2402,6 +2465,22 @@ mod tests {
             !media_dir.exists(),
             "the disabled probe writes no media file"
         );
+    }
+
+    #[tokio::test]
+    async fn seed_probe_board_leaves_the_base_to_the_server() {
+        // `run` starts the server on the base right after seeding the probe
+        // board.
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("livechat.sqlite");
+        let media_dir = tmp.path().join("media");
+        seed_probe_board(&db_path, &media_dir, 2)
+            .await
+            .unwrap()
+            .expect("2 items seed a probe guild");
+        if let Some(error) = exclusive_access_error(&db_path) {
+            panic!("seed_probe_board left a connection open on the base: {error}");
+        }
     }
 
     #[test]

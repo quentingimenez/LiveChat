@@ -26,7 +26,8 @@ use windows::Win32::System::Services::{
     CloseServiceHandle, ControlService, EnumDependentServicesW, OpenSCManagerW, OpenServiceW,
     QueryServiceStatus, StartServiceW, ENUM_SERVICE_STATUSW, SC_HANDLE, SC_MANAGER_CONNECT,
     SERVICE_ACTIVE, SERVICE_CONTROL_STOP, SERVICE_ENUMERATE_DEPENDENTS, SERVICE_QUERY_STATUS,
-    SERVICE_RUNNING, SERVICE_START, SERVICE_STATUS, SERVICE_STOP, SERVICE_STOPPED,
+    SERVICE_RUNNING, SERVICE_START, SERVICE_STATUS, SERVICE_STATUS_CURRENT_STATE, SERVICE_STOP,
+    SERVICE_STOPPED,
 };
 
 use super::registry::Res;
@@ -178,6 +179,50 @@ pub fn restart_engine(control: &mut impl Control) -> Res<Vec<String>> {
 
 // ------------------------------------------------------------ this PC
 
+/// The state the restart sees in a service's `dwCurrentState`.
+fn state_from(current: SERVICE_STATUS_CURRENT_STATE) -> State {
+    match current {
+        SERVICE_STOPPED => State::Stopped,
+        SERVICE_RUNNING => State::Running,
+        _ => State::Changing,
+    }
+}
+
+/// What the manager's answer to the size query of
+/// `EnumDependentServicesW` means: true when there are dependents to read.
+fn dependents_follow(service: &str, answer: windows::core::Result<()>) -> Res<bool> {
+    match answer {
+        Ok(()) => Ok(false),
+        Err(error) if error.code() == ERROR_MORE_DATA.to_hresult() => Ok(true),
+        Err(error) => Err(format!("dependents of {service}: {error}")),
+    }
+}
+
+/// The manager's answer to a stop: a service stopped already, or
+/// stopping, is no failure (the wait tells).
+fn stop_answer(service: &str, answer: windows::core::Result<()>) -> Res<()> {
+    match answer {
+        Ok(()) => Ok(()),
+        Err(error)
+            if error.code() == ERROR_SERVICE_NOT_ACTIVE.to_hresult()
+                || error.code() == ERROR_SERVICE_CANNOT_ACCEPT_CTRL.to_hresult() =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(format!("stop {service}: {error}")),
+    }
+}
+
+/// The manager's answer to a start: a service running already is no
+/// failure.
+fn start_answer(service: &str, answer: windows::core::Result<()>) -> Res<()> {
+    match answer {
+        Ok(()) => Ok(()),
+        Err(error) if error.code() == ERROR_SERVICE_ALREADY_RUNNING.to_hresult() => Ok(()),
+        Err(error) => Err(format!("start {service}: {error}")),
+    }
+}
+
 /// A service manager handle, closed on drop.
 struct Handle(SC_HANDLE);
 
@@ -220,11 +265,7 @@ impl Control for Scm {
         // SAFETY: a live service handle and a status to fill.
         unsafe { QueryServiceStatus(handle.0, &mut status) }
             .map_err(|error| format!("query {service}: {error}"))?;
-        Ok(match status.dwCurrentState {
-            SERVICE_STOPPED => State::Stopped,
-            SERVICE_RUNNING => State::Running,
-            _ => State::Changing,
-        })
+        Ok(state_from(status.dwCurrentState))
     }
 
     fn running_dependents(&mut self, service: &str) -> Res<Vec<String>> {
@@ -234,10 +275,8 @@ impl Control for Scm {
         let sized = unsafe {
             EnumDependentServicesW(handle.0, SERVICE_ACTIVE, None, 0, &mut needed, &mut count)
         };
-        match sized {
-            Ok(()) => return Ok(Vec::new()),
-            Err(error) if error.code() == ERROR_MORE_DATA.to_hresult() => {}
-            Err(error) => return Err(format!("dependents of {service}: {error}")),
+        if !dependents_follow(service, sized)? {
+            return Ok(Vec::new());
         }
         // Entries then their names, in a buffer aligned for the entries.
         let entry = std::mem::size_of::<ENUM_SERVICE_STATUSW>();
@@ -270,27 +309,15 @@ impl Control for Scm {
         let handle = self.service(service, SERVICE_STOP)?;
         let mut status = SERVICE_STATUS::default();
         // SAFETY: a live service handle and a status to fill.
-        match unsafe { ControlService(handle.0, SERVICE_CONTROL_STOP, &mut status) } {
-            Ok(()) => Ok(()),
-            // Stopped already, or stopping: the wait tells.
-            Err(error)
-                if error.code() == ERROR_SERVICE_NOT_ACTIVE.to_hresult()
-                    || error.code() == ERROR_SERVICE_CANNOT_ACCEPT_CTRL.to_hresult() =>
-            {
-                Ok(())
-            }
-            Err(error) => Err(format!("stop {service}: {error}")),
-        }
+        let answer = unsafe { ControlService(handle.0, SERVICE_CONTROL_STOP, &mut status) };
+        stop_answer(service, answer)
     }
 
     fn start(&mut self, service: &str) -> Res<()> {
         let handle = self.service(service, SERVICE_START)?;
         // SAFETY: a live service handle, no arguments.
-        match unsafe { StartServiceW(handle.0, None) } {
-            Ok(()) => Ok(()),
-            Err(error) if error.code() == ERROR_SERVICE_ALREADY_RUNNING.to_hresult() => Ok(()),
-            Err(error) => Err(format!("start {service}: {error}")),
-        }
+        let answer = unsafe { StartServiceW(handle.0, None) };
+        start_answer(service, answer)
     }
 
     fn pause(&mut self) {
@@ -309,26 +336,97 @@ mod tests {
 
     use super::*;
 
-    /// The real service manager, read only: nothing is started or stopped.
+    /// The real service manager, read only: nothing is started or
+    /// stopped, and nothing is assumed of the PC's audio (P2-c of the
+    /// review of 2026-12-11: a CI runner may well run no audio service).
     #[test]
     fn the_service_manager_of_this_pc_is_read() {
         let mut scm = Scm::open().unwrap();
-        // The RPC service runs on every Windows.
-        assert_eq!(scm.state("RpcSs").unwrap(), State::Running);
+        scm.state("RpcSs").unwrap();
         let missing = scm.state("LiveChat.NoSuchService").unwrap_err();
         assert!(missing.contains("LiveChat.NoSuchService"), "{missing}");
-        // Windows Audio depends on the endpoint builder, and runs.
         let dependents = scm.running_dependents("AudioEndpointBuilder").unwrap();
         assert!(
-            dependents
+            !dependents
                 .iter()
-                .any(|name| name.eq_ignore_ascii_case("Audiosrv")),
+                .any(|name| name.eq_ignore_ascii_case("AudioEndpointBuilder")),
             "{dependents:?}"
+        );
+        // The DNS client depends on the network store interface and runs on
+        // every Windows: the dependents of a service with some are read, by
+        // name (both can be enumerated without elevation, unlike RpcSs).
+        let nsi = scm.running_dependents("nsi").unwrap();
+        assert!(
+            nsi.iter().any(|name| name.eq_ignore_ascii_case("Dnscache")),
+            "{nsi:?}"
         );
         assert!(scm.running_dependents("LiveChat.NoSuchService").is_err());
         let before = scm.elapsed();
         scm.pause();
         assert!(scm.elapsed() >= before + POLL);
+    }
+
+    fn answer(code: windows::Win32::Foundation::WIN32_ERROR) -> windows::core::Result<()> {
+        Err(windows::core::Error::from_hresult(code.to_hresult()))
+    }
+
+    /// P3.9 of the review of 2026-12-11: the states and the answers of
+    /// the service manager, as the restart reads them.
+    #[test]
+    fn the_states_of_the_manager_read_as_the_restart_needs_them() {
+        use windows::Win32::System::Services::{
+            SERVICE_CONTINUE_PENDING, SERVICE_PAUSED, SERVICE_PAUSE_PENDING, SERVICE_START_PENDING,
+            SERVICE_STOP_PENDING,
+        };
+        assert_eq!(state_from(SERVICE_STOPPED), State::Stopped);
+        assert_eq!(state_from(SERVICE_RUNNING), State::Running);
+        for changing in [
+            SERVICE_START_PENDING,
+            SERVICE_STOP_PENDING,
+            SERVICE_PAUSED,
+            SERVICE_PAUSE_PENDING,
+            SERVICE_CONTINUE_PENDING,
+        ] {
+            assert_eq!(state_from(changing), State::Changing, "{changing:?}");
+        }
+    }
+
+    #[test]
+    fn a_stop_of_a_service_stopped_or_stopping_is_no_failure() {
+        use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
+        assert_eq!(stop_answer("A", Ok(())), Ok(()));
+        assert_eq!(stop_answer("A", answer(ERROR_SERVICE_NOT_ACTIVE)), Ok(()));
+        assert_eq!(
+            stop_answer("A", answer(ERROR_SERVICE_CANNOT_ACCEPT_CTRL)),
+            Ok(())
+        );
+        for refused in [ERROR_ACCESS_DENIED, ERROR_SERVICE_ALREADY_RUNNING] {
+            let error = stop_answer("Audiosrv", answer(refused)).unwrap_err();
+            assert!(error.starts_with("stop Audiosrv: "), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_start_of_a_service_running_is_no_failure() {
+        use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
+        assert_eq!(start_answer("A", Ok(())), Ok(()));
+        assert_eq!(
+            start_answer("A", answer(ERROR_SERVICE_ALREADY_RUNNING)),
+            Ok(())
+        );
+        for refused in [ERROR_ACCESS_DENIED, ERROR_SERVICE_NOT_ACTIVE] {
+            let error = start_answer("Audiosrv", answer(refused)).unwrap_err();
+            assert!(error.starts_with("start Audiosrv: "), "{error}");
+        }
+    }
+
+    #[test]
+    fn dependents_are_read_only_when_the_size_query_says_there_are() {
+        use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
+        assert_eq!(dependents_follow("A", Ok(())), Ok(false), "none");
+        assert_eq!(dependents_follow("A", answer(ERROR_MORE_DATA)), Ok(true));
+        let error = dependents_follow("Audiosrv", answer(ERROR_ACCESS_DENIED)).unwrap_err();
+        assert!(error.starts_with("dependents of Audiosrv: "), "{error}");
     }
 
     /// One service of the scripted manager.

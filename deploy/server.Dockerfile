@@ -14,7 +14,7 @@
 # COPY des vraies sources ne recompile que les crates du workspace local.
 
 ARG RUST_VERSION=1.99.1
-ARG DEBIAN_RELEASE=bookworm
+ARG DEBIAN_RELEASE=trixie
 
 # ============================================================================
 # Stage 0 — admin console: Vite build embedded in the Rust binary
@@ -22,7 +22,7 @@ ARG DEBIAN_RELEASE=bookworm
 # The console is a Preact/TypeScript app built by Vite. `rust-embed` embeds
 # `apps/lc-admin-web/dist/` at compile time, so the front must be built before
 # the final `cargo build` of the builder stage.
-FROM node:24-bookworm-slim AS admin-web
+FROM node:24-${DEBIAN_RELEASE}-slim AS admin-web
 
 WORKDIR /app/apps/lc-admin-web
 

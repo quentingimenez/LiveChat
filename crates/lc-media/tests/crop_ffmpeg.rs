@@ -160,10 +160,10 @@ async fn a_video_turned_by_its_metadata_is_judged_as_it_is_shown() {
     let turned = directory.path().join("turned.mp4");
     let turned_arg = turned.to_str().unwrap();
     let stored_arg = stored.to_str().unwrap();
-    // ffmpeg 6 sets the display matrix with `-display_rotation`, ffmpeg 5.1
-    // (production) with the `rotate` tag.
-    let modern = std::process::Command::new(&config.tools.ffmpeg)
-        .args([
+    // Since ffmpeg 6, `-display_rotation` sets the display matrix.
+    ffmpeg(
+        &config,
+        &[
             "-y",
             "-v",
             "error",
@@ -174,26 +174,8 @@ async fn a_video_turned_by_its_metadata_is_judged_as_it_is_shown() {
             "-c",
             "copy",
             turned_arg,
-        ])
-        .output()
-        .unwrap();
-    if !modern.status.success() {
-        ffmpeg(
-            &config,
-            &[
-                "-y",
-                "-v",
-                "error",
-                "-i",
-                stored_arg,
-                "-c",
-                "copy",
-                "-metadata:s:v:0",
-                "rotate=90",
-                turned_arg,
-            ],
-        );
-    }
+        ],
+    );
     assert_letterbox(detect_in_file(&config, &turned).await.unwrap());
 }
 

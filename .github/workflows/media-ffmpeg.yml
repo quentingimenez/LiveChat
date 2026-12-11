@@ -1,8 +1,8 @@
 name: media-ffmpeg
 
 # Runs the `local` ignored tests (real ffmpeg and yt-dlp, no internet) on pull requests,
-# with the ffmpeg of production: the server image is built on Debian bookworm
-# (deploy/server.Dockerfile, DEBIAN_RELEASE), whose ffmpeg is 5.1, while
+# with the ffmpeg of production: the server image is built on Debian trixie
+# (deploy/server.Dockerfile, DEBIAN_RELEASE), whose ffmpeg is 7.1, while
 # ubuntu-latest ships 6.1. `ci-gate` waits for every check run created on the
 # PR, so this path-filtered workflow gates the merge on its own.
 # The overlay's MP4 readers are here too: the job plays the server's windows
@@ -64,7 +64,7 @@ jobs:
     timeout-minutes: 45
     # Same distribution as the production image; rust-toolchain.toml pins the
     # toolchain channel, which rustup installs on first use.
-    container: rust:bookworm
+    container: rust:trixie
     # The container's default shell is sh (dash), which has no `pipefail`.
     defaults:
       run:
@@ -78,6 +78,15 @@ jobs:
         run: |
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ffmpeg jq pkg-config libfontconfig1-dev
+      # The container must follow the image: same DEBIAN_RELEASE as
+      # deploy/server.Dockerfile, read from it.
+      - name: Assert production's Debian release
+        run: |
+          release="$(sed -n 's/^ARG DEBIAN_RELEASE=//p' deploy/server.Dockerfile)"
+          . /etc/os-release
+          echo "server image: ${release:-none}, job: ${VERSION_CODENAME}"
+          test -n "$release"
+          test "$VERSION_CODENAME" = "$release"
       # The merge test (download.rs) runs the yt-dlp of production: the version
       # and hash pinned in deploy/server.Dockerfile (same step as the nightly).
       - name: Install production's yt-dlp
@@ -87,7 +96,7 @@ jobs:
       - name: Assert production's ffmpeg version
         run: |
           ffmpeg -version | head -n1
-          ffmpeg -version | head -n1 | grep -E '^ffmpeg version 5\.1'
+          ffmpeg -version | head -n1 | grep -E '^ffmpeg version 7\.1'
       - name: Cache cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       # Same pinned nextest as verification-nightly.yml.

@@ -971,6 +971,11 @@ mod platform {
             assert!(others_use(&[slot(0)], &ids, OWN, |_| Some(Vec::new())));
             assert!(others_use(&[cam], &ids, OWN, |_| None), "not listed");
             assert!(!others_use(&[], &ids, OWN, |_| None), "no reader");
+            // Against the microphones Windows lists (read, none opened):
+            // no reader, no one; a reader of a microphone it does not list,
+            // tried.
+            assert!(!others_use_the_microphones(&[]));
+            assert!(others_use_the_microphones(&[slot(0)]));
         }
 
         #[test]

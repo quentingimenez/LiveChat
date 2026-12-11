@@ -5,7 +5,7 @@
 // unreadable, the list of microphones vanished and the page shrank to a
 // third of its height. The list now stays in place, every box off, with
 // the ticks the change started from, whatever the shell answers meanwhile;
-// the section's one status line tells each step the shell reports
+// beside the button clicked, each step the shell reports
 // (`overlay://mic-setup-progress`), then what the change did, in place of a
 // toast while the page shows (a toast once it is left). The labels of the
 // buttons stay as they are; the one of the change running is marked busy.
@@ -19,9 +19,17 @@
 // The list as the user asked for it after the review of 2026-12-11: one
 // microphone a line, a box each (no switch); the ones the component is on
 // shown above, always; the others in a panel under them, folded until
-// opened, open when none is on. Both follow the state applied, not the
-// ticks: a tick moves nothing until « Appliquer ». While a change runs, the
-// panel stays as open or folded as it was, its toggle off.
+// opened. Both follow the state applied, not the ticks: a tick moves
+// nothing until « Appliquer ». While a change runs, the panel stays as
+// open or folded as it was, its toggle off. Since the second review of
+// 2026-12-11: with none equipped, every microphone in one list, no panel;
+// the line of what is wrong, above the list, hidden while nothing is; a
+// second click during a change starts nothing; a microphone ticked again
+// that Windows still refuses is told. As the user chose then: a change
+// tells its steps and its outcome beside the button clicked, « Appliquer »
+// or the component's ones, in a room kept from the start, so that nothing
+// moves when it starts or ends; what its check found goes with what is
+// wrong.
 //
 // views/mic-settings.js and the settings page run for real over
 // helpers/fake-editor-dom.mjs; the shell answers `mic_setup_status` and
@@ -29,6 +37,7 @@
 // listeners the page registered.
 
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { after, beforeEach, test } from 'node:test';
 
 import { installFakeEditorDom } from './helpers/fake-editor-dom.mjs';
@@ -44,7 +53,7 @@ const STEAM = '{0.0.1.00000000}.{B561A736-4331-45AF-B205-C494DBB59FB1}';
 const STEAM_NAME = 'Microphone (Steam Streaming Microphone)';
 
 // What the PC reports: the component on `equipped`.
-function micView({ equipped = [MV7], refused = [], unchecked = [], lost = [], retry = [] } = {}) {
+function micView({ equipped = [MV7], refused = [], unchecked = [], lost = [], retry = [], silent = [] } = {}) {
   const device = (id, name, isDefault) => ({
     id,
     name,
@@ -54,6 +63,7 @@ function micView({ equipped = [MV7], refused = [], unchecked = [], lost = [], re
     lost: lost.includes(id),
     refused: refused.includes(id),
     retry: retry.includes(id),
+    silent: silent.includes(id),
     unplugged: false,
     disabled: false,
   });
@@ -127,7 +137,7 @@ function emit(event, payload) {
 }
 
 const { state } = await import('../../web/app/core/state.js');
-const { MIC_SECTION_TITLE, MIC_TAG_DEFAULT, MIC_TAG_REFUSED, MIC_TAG_UNCHECKED, micSetupModel, progressText, runMessage } = await import(
+const { MIC_RESTART_WARNING, MIC_SECTION_TITLE, MIC_TAG_DEFAULT, MIC_TAG_REFUSED, MIC_TAG_UNCHECKED, micSetupModel, progressText, runMessage } = await import(
   '../../web/app/core/mic-setup.js'
 );
 const { openSettings } = await import('../../web/app/views/settings.js');
@@ -155,8 +165,24 @@ const boxes = () => micSection().querySelectorAll('[data-mic-device]');
 const box = (id) => boxes().find((input) => input.dataset.micDevice === id);
 const ticked = () => boxes().filter((input) => input.checked).map((input) => input.dataset.micDevice);
 const apply = () => micSection().querySelector('[data-mic-apply]');
-const statuses = () => micSection().querySelectorAll('[role="status"]');
-const status = () => statuses()[0];
+// What is wrong, above the list.
+const problems = () => micSection().querySelector('.settings-mic-status');
+// Beside « Appliquer » (`apply`) or the component's buttons (`component`):
+// what a change started there does, then what it did.
+const feedback = (from) => micSection().querySelectorAll('.settings-mic-feedback').find((node) => node.dataset.for === from);
+// The section as drawn, the text beside the buttons aside: its elements,
+// their classes, what is hidden, every other text. The same skeleton takes
+// the same room.
+function skeleton(node = micSection()) {
+  const own = `${node.tagName}.${node.className}${node.hidden ? '[hidden]' : ''}`;
+  if (node.classList.contains('settings-mic-feedback')) {
+    return own;
+  }
+  if (node.children.length === 0) {
+    return `${own}:${node.textContent}`;
+  }
+  return `${own}(${node.children.map((child) => skeleton(child)).join(',')})`;
+}
 const rowLabels = () => micSection().querySelectorAll('.settings-label').map((node) => node.textContent.trim());
 const buttonLabels = () => micSection().querySelectorAll('button').map((node) => node.textContent.trim());
 const tags = (id) => box(id).parentElement.querySelectorAll('.settings-mic-tag').map((node) => node.textContent);
@@ -228,7 +254,7 @@ test('the list stays in place, off, with the ticks the change started from, whil
   assert.equal(apply().disabled, true);
   assert.deepEqual(rowLabels(), rows, 'the rows of the section changed during the run');
   assert.deepEqual(buttonLabels(), buttons, 'a button changed its label during the run');
-  assert.notEqual(status().textContent, micSetupModel(UNREADABLE).status, 'the unreadable state is shown');
+  assert.notEqual(problems().textContent, micSetupModel(UNREADABLE).status, 'the unreadable state is shown');
   // The answer brings the state of the PC.
   shell.finish({ ok: true, reason: null, view: micView({ equipped: [HEADSET, MV7] }) });
   await settle();
@@ -237,40 +263,108 @@ test('the list stays in place, off, with the ticks the change started from, whil
   assert.equal(apply().disabled, true, 'nothing left to apply');
 });
 
-test('the one status line tells each step the shell reports, then what the change did, without a toast', async () => {
+test('the steps the shell reports, then what the change did, show beside « Appliquer », without a toast', async () => {
   await open();
-  const idle = status().textContent;
   const before = shell.view;
   tick(HEADSET, true);
   apply().click();
   await settle();
-  const steps = [status().textContent];
-  assert.equal(status().getAttribute('aria-busy'), 'true');
+  const steps = [feedback('apply').textContent];
+  assert.equal(feedback('apply').getAttribute('aria-busy'), 'true');
   for (const phase of ['applying', 'checking']) {
     emit('overlay://mic-setup-progress', { phase });
     await settle();
-    assert.equal(statuses().length, 1, 'one status line');
-    steps.push(status().textContent);
+    steps.push(feedback('apply').textContent);
   }
   assert.deepEqual(
     steps,
     ['consent', 'applying', 'checking'].map((phase) => progressText('install', phase)),
   );
-  assert.equal(new Set([...steps, idle]).size, 4, 'two steps, or a step and the state, read alike');
+  assert.equal(new Set(steps).size, 3, 'two steps read alike');
   const answer = { ok: true, reason: null, view: micView({ equipped: [HEADSET, MV7] }) };
   shell.finish(answer);
   await settle();
-  assert.equal(status().textContent, runMessage('install', answer, before).text);
-  assert.equal(status().dataset.tone, 'done');
-  assert.equal(status().getAttribute('aria-busy'), null);
+  assert.equal(feedback('apply').textContent, runMessage('install', answer, before).result);
+  assert.equal(feedback('apply').dataset.tone, 'done');
+  assert.equal(feedback('apply').getAttribute('aria-busy'), null);
   assert.deepEqual(dom.toasts(), [], 'a toast while the page shows the result');
   // A step told with no change running is someone else's.
   emit('overlay://mic-setup-progress', { phase: 'checking' });
   await settle();
-  assert.equal(status().textContent, runMessage('install', answer, before).text);
-  // The next tick brings the state back.
+  assert.equal(feedback('apply').textContent, runMessage('install', answer, before).result);
+  // The next tick clears it.
   tick(MV7, false);
-  assert.equal(status().textContent, micSetupModel(shell.view, [HEADSET]).status);
+  assert.equal(feedback('apply').textContent, '');
+});
+
+test('nothing moves while a change runs or once it ends: its steps, then what it did, beside the button clicked', async () => {
+  for (const from of ['apply', 'component']) {
+    const other = from === 'apply' ? 'component' : 'apply';
+    await open();
+    if (from === 'apply') {
+      tick(HEADSET, true);
+    }
+    const clicked = from === 'apply' ? apply() : button('disable');
+    const action = from === 'apply' ? 'install' : 'disable';
+    // Beside the button clicked, after it and the others of its line,
+    // announced as it changes.
+    assert.equal(feedback(from).parentElement, clicked.parentElement, from);
+    assert.equal(clicked.parentElement.lastElementChild, feedback(from), from);
+    assert.ok(clicked.parentElement.classList.contains('settings-mic-act'), 'the line of the buttons is not laid out as one');
+    assert.equal(feedback(from).getAttribute('role'), 'status', 'what a change does is not announced');
+    assert.equal(feedback(from).textContent, '', 'something is said at rest');
+    const rest = skeleton();
+    clicked.click();
+    await settle();
+    const steps = [];
+    for (const phase of ['consent', 'applying', 'checking']) {
+      if (phase !== 'consent') {
+        emit('overlay://mic-setup-progress', { phase });
+        await settle();
+      }
+      assert.equal(skeleton(), rest, `the section moved at ${phase} (${from})`);
+      assert.equal(feedback(other).textContent, '', `told beside the other buttons (${from})`);
+      assert.equal(feedback(from).dataset.tone, 'busy');
+      steps.push(feedback(from).textContent);
+    }
+    assert.deepEqual(steps, ['consent', 'applying', 'checking'].map((phase) => progressText(action, phase)));
+    const answer = { ok: false, reason: 'cancelled', view: micView() };
+    shell.finish(answer);
+    await settle();
+    assert.equal(skeleton(), rest, `the section moved with the outcome (${from})`);
+    assert.equal(feedback(from).textContent, runMessage(action, answer).result);
+    assert.equal(feedback(from).dataset.tone, 'error');
+    assert.equal(feedback(other).textContent, '', `told beside the other buttons (${from})`);
+  }
+});
+
+// The rule of the stylesheet whose selector is exactly `selector`.
+function ruleOf(css, selector) {
+  const rule = /([^{}]+)\{([^{}]*)\}/g;
+  let match;
+  while ((match = rule.exec(css)) !== null) {
+    if (match[1].replace(/\/\*[\s\S]*?\*\//g, '').trim() === selector) {
+      return match[2];
+    }
+  }
+  return null;
+}
+
+test('the room of what a change says is kept from the start: two lines, beside the buttons or under them', () => {
+  const css = readFileSync(new URL('../../web/app/styles/settings.css', import.meta.url), 'utf8');
+  const line = ruleOf(css, '.settings-mic-act');
+  assert.ok(line, 'no rule for the line of the buttons');
+  assert.match(line, /flex-wrap:\s*wrap/, 'the text cannot go under the buttons');
+  const box = ruleOf(css, '.settings-mic-feedback');
+  assert.ok(box, 'no rule for the text beside the buttons');
+  // A height, not a least height: the text never makes it grow.
+  assert.match(box, /(^|[^-])height:[^;]*2 \* var\(--line\)/, 'no room kept for two lines');
+  // Beside or under by the room left, whatever the text says.
+  assert.match(box, /flex:\s*1 1 \d+(\.\d+)?em/, 'its place depends on its text');
+  const text = ruleOf(css, '.settings-mic-feedback > span');
+  assert.ok(text, 'no rule for the text itself');
+  assert.match(text, /-webkit-line-clamp:\s*2/, 'a longer text takes more room');
+  assert.match(text, /overflow:\s*hidden/, 'a longer text takes more room');
 });
 
 test('a change that ends once the page is left says so in a toast, and the page opens on the state', async () => {
@@ -285,16 +379,16 @@ test('a change that ends once the page is left says so in a toast, and the page 
     [runMessage('install', answer, micView()).text],
   );
   await open();
-  assert.equal(status().textContent, micSetupModel(shell.view).status);
+  assert.equal(problems().textContent, micSetupModel(shell.view).status);
 });
 
-test('a failed change says why on the status line and keeps the ticks to try again', async () => {
+test('a failed change says why beside « Appliquer » and keeps the ticks to try again', async () => {
   await applyHeadset();
   const answer = { ok: false, reason: 'cancelled', view: micView() };
   shell.finish(answer);
   await settle();
-  assert.equal(status().textContent, runMessage('install', answer).text);
-  assert.equal(status().dataset.tone, 'error');
+  assert.equal(feedback('apply').textContent, runMessage('install', answer).result);
+  assert.equal(feedback('apply').dataset.tone, 'error');
   assert.deepEqual(ticked(), [MV7, HEADSET]);
   assert.equal(apply().disabled, false);
   assert.ok(boxes().filter((input) => input.dataset.micDevice !== STEAM).every((input) => !input.disabled));
@@ -327,11 +421,47 @@ test('an installation Windows refuses on a microphone says so, and the list show
   await settle();
   shell.finish({ ok: true, reason: null, view: micView({ refused: [STEAM] }) });
   await settle();
-  assert.ok(status().textContent.includes(STEAM_NAME), status().textContent);
+  // What is wrong goes above the list; beside « Appliquer », what was done.
+  assert.ok(problems().textContent.includes(STEAM_NAME), problems().textContent);
+  assert.equal(problems().hidden, false);
+  assert.equal(feedback('apply').textContent, runMessage('install', { ok: true }).result);
   assert.equal(box(STEAM).disabled, true);
   assert.deepEqual(ticked(), [MV7]);
   assert.deepEqual(shownAbove(), [MV7]);
   assert.deepEqual(inPanel(), [HEADSET, STEAM], 'the refused microphone left the panel');
+});
+
+test('what the check found reads above the list, one sentence after the other', async () => {
+  await open();
+  const before = shell.view;
+  tick(HEADSET, true);
+  tick(STEAM, true);
+  apply().click();
+  await settle();
+  const answer = { ok: true, reason: null, view: micView({ equipped: [HEADSET, MV7], refused: [STEAM], unchecked: [HEADSET] }) };
+  shell.finish(answer);
+  await settle();
+  const { notes } = runMessage('install', answer, before, [MV7, HEADSET, STEAM]);
+  assert.equal(notes.length, 2, 'the refusal and the microphone left unchecked');
+  assert.equal(problems().textContent, `${notes[0]} ${notes[1]}`);
+});
+
+test('the warning of the audio restart is said once, under the first line that offers a change', async () => {
+  const warned = () =>
+    micSection()
+      .querySelectorAll('.settings-row')
+      .filter((row) => row.textContent.includes(MIC_RESTART_WARNING))
+      .map((row) => row.querySelector('.settings-label').textContent.trim());
+  await open();
+  assert.deepEqual(warned(), ['État']);
+  // A leftover with no microphone listed: no « Appliquer », only « Tout retirer ».
+  shell.view = { ...micView({ equipped: [] }), orphan: true, devices: [] };
+  await open();
+  assert.deepEqual(warned(), ['Composant']);
+  // Reading the state again changes nothing.
+  shell.view = UNREADABLE;
+  await open();
+  assert.deepEqual(warned(), []);
 });
 
 test('a microphone the component was never seen running on stays ticked, labelled', async () => {
@@ -345,7 +475,7 @@ test('a microphone the component was never seen running on stays ticked, labelle
 test('the state and the microphones share one row', async () => {
   await open();
   const rows = micSection().querySelectorAll('.settings-row');
-  const withStatus = rows.filter((row) => row.querySelectorAll('[role="status"]').length > 0);
+  const withStatus = rows.filter((row) => row.querySelectorAll('.settings-mic-status').length > 0);
   assert.equal(withStatus.length, 1);
   assert.equal(withStatus[0].querySelectorAll('[data-mic-device]').length, boxes().length, 'the list is on another row');
   assert.equal(withStatus[0].querySelectorAll('[data-mic-apply]').length, 1, '« Appliquer » is on another row');
@@ -390,7 +520,7 @@ test('the button of the change running is the one marked busy, and the list is m
 test('« Réparer » checks a microphone never seen running', async () => {
   shell.view = micView({ unchecked: [MV7] });
   await open();
-  assert.ok(status().textContent.includes('« Réparer »'), status().textContent);
+  assert.ok(problems().textContent.includes('« Réparer »'), problems().textContent);
   button('repair').click();
   await settle();
   assert.deepEqual(shell.runs, [{ action: 'repair' }]);
@@ -407,25 +537,65 @@ test('a microphone refused with no driver to tie that to keeps its box, labelled
   apply().click();
   await settle();
   assert.deepEqual(shell.runs, [{ action: 'install', endpoints: [MV7, STEAM] }]);
+  // P3.2 of the second review: refused again, it is told, not said to
+  // receive the soundboard.
+  shell.finish({ ok: true, reason: null, view: micView({ retry: [STEAM] }) });
+  await settle();
+  assert.ok(problems().textContent.includes(STEAM_NAME), problems().textContent);
+  assert.deepEqual(ticked(), [MV7]);
 });
 
-test('a step the shell does not name leaves the status line as it is', async () => {
+test('a second click during a change starts nothing', async () => {
+  await open();
+  button('disable').click();
+  await settle();
+  // A click queued before the buttons went off.
+  button('uninstall').click();
+  apply().click();
+  await settle();
+  assert.deepEqual(shell.runs, [{ action: 'disable' }]);
+  assert.deepEqual(busy(), [button('disable').textContent.trim()]);
+  shell.finish({ ok: true, reason: null, view: micView() });
+  await settle();
+  assert.deepEqual(busy(), []);
+});
+
+test('the line of what is wrong is hidden while nothing is, and says what is', async () => {
+  await open();
+  assert.equal(micSection().querySelectorAll('.settings-mic-status').length, 1, 'one line of what is wrong');
+  assert.equal(problems().textContent, '');
+  assert.equal(problems().hidden, true, 'an empty line takes room');
+  shell.view = micView({ silent: [MV7] });
+  await open();
+  assert.equal(problems().hidden, false);
+  assert.ok(problems().textContent.includes('« Shure MV7 »'), problems().textContent);
+  assert.ok(button('repair'), '« Réparer » is not offered');
+  // A change running is told beside its button, not on that line.
+  shell.view = micView();
+  await open();
+  button('disable').click();
+  await settle();
+  assert.equal(problems().hidden, true);
+  assert.equal(feedback('component').textContent, progressText('disable', 'consent'));
+});
+
+test('a step the shell does not name leaves the step told as it is', async () => {
   await applyHeadset();
   emit('overlay://mic-setup-progress', { phase: 'checking' });
   await settle();
-  const step = status().textContent;
+  const step = feedback('apply').textContent;
+  assert.equal(step, progressText('install', 'checking'));
   for (const payload of [{}, { phase: 2 }, null]) {
     emit('overlay://mic-setup-progress', payload);
     await settle();
-    assert.equal(status().textContent, step, JSON.stringify(payload));
+    assert.equal(feedback('apply').textContent, step, JSON.stringify(payload));
   }
 });
 
 test('a state that cannot be read shows no list, and is read again on demand without a change', async () => {
   shell.view = UNREADABLE;
   await open();
-  assert.equal(statuses().length, 1);
-  assert.equal(status().textContent, micSetupModel(UNREADABLE).status);
+  assert.equal(problems().textContent, micSetupModel(UNREADABLE).status);
   assert.equal(boxes().length, 0);
   assert.equal(apply(), null);
   const retry = button('refresh');
@@ -456,7 +626,7 @@ test('each microphone is a box with its name and its tags together, a refused on
       'a tag is away from the name',
     );
   }
-  assert.ok(status().className.split(' ').includes('settings-mic-status'));
+  assert.ok(problems().getAttribute('role') === 'status', 'what is wrong is not announced');
   // One frame holds both lists; the toggle and its panel go together, under
   // the list above; the toggle is a plain button with its chevron.
   const frames = micSection().querySelectorAll('.settings-mic-devices');
@@ -492,15 +662,18 @@ test('only the microphones the component is on are shown above the others, ticke
   await open();
   assert.equal(toggle(), null);
   assert.deepEqual(shownAbove(), [HEADSET, MV7, STEAM]);
-  // None equipped: every one in the panel, none above.
+  // P3.4 of the second review: none equipped, every one in one list, with
+  // no panel to open.
   shell.view = micView({ equipped: [] });
   await open();
-  assert.deepEqual(shownAbove(), []);
-  assert.deepEqual(inPanel(), [HEADSET, MV7, STEAM]);
-  assert.equal(lists().length, 1, 'an empty list above');
+  assert.equal(toggle(), null, 'a panel to open');
+  assert.deepEqual(shownAbove(), [HEADSET, MV7, STEAM]);
+  assert.equal(lists().length, 1);
+  assert.equal(micSection().querySelectorAll('.settings-mic-devices').length, 1, 'the list has no frame');
+  assert.ok(lists()[0].hidden !== true);
 });
 
-test('the panel starts folded, open when no microphone is equipped, and opens and folds on demand', async () => {
+test('the panel starts folded, and opens and folds on demand', async () => {
   await open();
   assert.deepEqual(folded(), FOLDED);
   assert.equal(toggle().disabled, false);
@@ -516,12 +689,6 @@ test('the panel starts folded, open when no microphone is equipped, and opens an
   await selectGuild(null);
   await open();
   assert.deepEqual(folded(), FOLDED, 'the panel stayed open from the last visit');
-  shell.view = micView({ equipped: [] });
-  await open();
-  assert.deepEqual(folded(), OPEN);
-  toggle().click();
-  await settle();
-  assert.deepEqual(folded(), FOLDED);
 });
 
 test('a tick moves no microphone until « Appliquer », then the lists follow the PC', async () => {
@@ -573,27 +740,22 @@ test('while a change runs the panel stays as open or folded as it was, its toggl
   }
 });
 
-test('once a microphone is applied from none, the others fold, unless the panel was opened by hand', async () => {
-  for (const byHand of [false, true]) {
-    shell.view = micView({ equipped: [] });
-    await open();
-    if (byHand) {
-      toggle().click();
-      await settle();
-      toggle().click();
-      await settle();
-    }
-    assert.deepEqual(folded(), OPEN);
-    tick(MV7, true);
-    apply().click();
-    await settle();
-    // The view the run started from: open still, whatever is read meanwhile.
-    emit('overlay://mic-devices-changed', null);
-    await settle();
-    assert.deepEqual(folded(), OPEN, 'the panel folded during the run');
-    shell.finish({ ok: true, reason: null, view: micView({ equipped: [MV7] }) });
-    await settle();
-    assert.deepEqual(shownAbove(), [MV7]);
-    assert.deepEqual(folded(), byHand ? OPEN : FOLDED, byHand ? 'the panel opened by hand folded' : 'the panel stayed open');
-  }
+test('once a microphone is applied from none, the others fold under their toggle', async () => {
+  shell.view = micView({ equipped: [] });
+  await open();
+  assert.equal(toggle(), null);
+  tick(MV7, true);
+  apply().click();
+  await settle();
+  // The view the run started from: one list still, whatever is read
+  // meanwhile.
+  emit('overlay://mic-devices-changed', null);
+  await settle();
+  assert.equal(toggle(), null, 'the list split during the run');
+  assert.deepEqual(shownAbove(), [HEADSET, MV7, STEAM]);
+  shell.finish({ ok: true, reason: null, view: micView({ equipped: [MV7] }) });
+  await settle();
+  assert.deepEqual(shownAbove(), [MV7]);
+  assert.deepEqual(inPanel(), [HEADSET, STEAM]);
+  assert.deepEqual(folded(), FOLDED);
 });

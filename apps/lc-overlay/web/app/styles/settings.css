@@ -355,37 +355,74 @@
   margin: 0;
 }
 
-/* State of the soundboard microphone: one sentence on the control line, as
-   tall as a control so the row keeps its rhythm, above the microphones. It
-   tells the state, what a change running does (a spinner before it), then
-   what the change did. */
+/* What is wrong with the soundboard microphone, and what the last change's
+   check found: one sentence on the control line, above the microphones, as
+   tall as a control so the row keeps its rhythm; hidden while nothing is
+   wrong. */
 .settings-mic-status {
   display: flex;
   flex-basis: 100%;
   align-items: center;
-  gap: var(--space-2);
   min-height: var(--control-h);
   max-width: var(--measure);
   margin: 0;
   color: var(--text-soft);
 }
 
-.settings-mic-status[data-tone='busy']::before {
+/* « Appliquer », or the component's buttons, then what a change started
+   there does (a spinner before it) and what it did. The text takes the rest
+   of the line when it is wide enough, else the line under the buttons: its
+   place depends on the room left, never on what it says. Its room, two
+   lines, is kept from the start, so that nothing moves when a change starts
+   or ends; a longer text is cut, whole in its tooltip. Its first line is
+   centred on the buttons. */
+.settings-mic-act {
+  display: flex;
+  flex-basis: 100%;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: var(--space-2) 10px;
+}
+
+.settings-mic-feedback {
+  --line: round(nearest, calc(var(--leading) * 1em), 1px);
+  --above: calc((var(--control-h) - var(--line)) / 2);
+  display: flex;
+  flex: 1 1 14em;
+  align-items: flex-start;
+  gap: var(--space-2);
+  box-sizing: border-box;
+  height: calc(var(--above) + 2 * var(--line));
+  max-width: var(--measure);
+  margin: 0;
+  padding-top: var(--above);
+  color: var(--text-soft);
+}
+
+.settings-mic-feedback > span {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.settings-mic-feedback[data-tone='busy']::before {
   content: '';
   flex: none;
   width: 12px;
   height: 12px;
+  margin-top: calc((var(--line) - 12px) / 2);
   border: 2px solid currentColor;
   border-right-color: transparent;
   border-radius: 50%;
   animation: pending-spin 700ms linear infinite;
 }
 
-.settings-mic-status[data-tone='done'] {
+.settings-mic-feedback[data-tone='done'] {
   color: var(--text);
 }
 
-.settings-mic-status[data-tone='error'] {
+.settings-mic-feedback[data-tone='error'] {
   color: var(--red-text);
 }
 

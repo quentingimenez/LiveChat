@@ -6,7 +6,9 @@
 // The view comes from `apps/lc-overlay/src/soundboard/mic_setup.rs`
 // (`MicSetupView`, camelCase): one entry per microphone, plugged in or not,
 // saying whether it carries the component (`equipped`), was never seen
-// running it (`unchecked`), lost it to Windows (`lost`), is one Windows runs
+// running it (`unchecked`), never started it while nothing showed it loads
+// anywhere (`silent`, then `silentAgain` after a repair), lost it to
+// Windows (`lost`), is one Windows runs
 // no effect on (`refused`: it cannot be ticked; `retry`: refused at its last
 // try with no driver to tie that to, so ticking it tries it again), is
 // unplugged or disabled in Windows, and how many microphones can carry it
@@ -44,10 +46,11 @@ function offline(device) {
 
 // The tags after a microphone's name besides `offline`: Windows' default
 // microphone, Windows took the component from it, the component was never
-// seen running on it, Windows runs no effect on it.
+// seen running on it, it never started there, Windows runs no effect on it.
 export const MIC_TAG_DEFAULT = 'par défaut';
 export const MIC_TAG_LOST = 'à réparer';
 export const MIC_TAG_UNCHECKED = 'non vérifié';
+export const MIC_TAG_SILENT = 'le composant n’y a pas démarré';
 export const MIC_TAG_REFUSED = 'Windows n’applique pas d’effets à ce micro';
 
 function deviceList(view) {
@@ -68,6 +71,10 @@ function deviceList(view) {
         default: Boolean(device.default),
         equipped,
         unchecked: equipped && Boolean(device.unchecked),
+        // The component never started on it: once (« Réparer » tries it
+        // again), or again.
+        silent: equipped && Boolean(device.silent),
+        silentAgain: equipped && Boolean(device.silentAgain),
         lost,
         // The component is meant to be on it: shown above the others.
         applied: equipped || lost,
@@ -84,6 +91,7 @@ function deviceList(view) {
         state,
         listed.lost ? MIC_TAG_LOST : null,
         listed.unchecked ? MIC_TAG_UNCHECKED : null,
+        neverStarted(listed) ? MIC_TAG_SILENT : null,
         listed.declined ? MIC_TAG_REFUSED : null,
       ].filter(Boolean);
       return { ...listed, state, tags };
@@ -102,12 +110,17 @@ function silentWhy(equipped) {
   return 'débranchés ou désactivés dans Windows';
 }
 
-// The equipped microphones, none of which records.
+// The equipped microphones, none of which records: the list names them.
 function silentText(equipped) {
   if (equipped.length === 1) {
-    return `Équipé : ${names(equipped)}, ${equipped[0].state}.`;
+    return `Le micro équipé est ${equipped[0].state}.`;
   }
   return `Les micros équipés sont ${silentWhy(equipped)}.`;
+}
+
+// The equipped microphones the component never started on, either time.
+function neverStarted(device) {
+  return device.silent || device.silentAgain;
 }
 
 // How many microphones can carry the component at once; no limit when the
@@ -154,10 +167,10 @@ function onceBack(devices) {
 
 // `view`: the shell's view, or null while it loads. `picks`: the IDs ticked
 // in the list, or null while the list follows the view. Returns the
-// status, the list with its ticks (`applied` on the microphones the
+// status (what is wrong, empty when nothing is: the list names the
+// microphones), the list with its ticks (`applied` on the microphones the
 // component is meant to be on, shown above the others: the state applied,
-// never the ticks, so a tick moves nothing), whether the others start
-// unfolded (`othersOpen`: when none is above them), « Appliquer » (`apply`:
+// never the ticks, so a tick moves nothing), « Appliquer » (`apply`:
 // enabled when the ticks differ from what is on the PC, with the run it
 // starts) and the other actions.
 export function micSetupModel(view, picks = null) {
@@ -184,7 +197,6 @@ export function micSetupModel(view, picks = null) {
     loading: false,
     available: Boolean(view.available),
     devices,
-    othersOpen: current.length === 0,
     apply: null,
     canTest: false,
     limit: full ? `${limit} micros au plus.` : null,
@@ -231,23 +243,39 @@ export function micSetupModel(view, picks = null) {
     }
   } else if (equipped.every((device) => device.state)) {
     parts.push(silentText(equipped));
-  } else {
-    parts.push(`Équipé : ${names(equipped)}.`);
   }
   if (lost.length > 0) {
     parts.push(`Windows a retiré le composant de ${names(lost)}.`);
   }
-  // Equipped and recording, never seen running: « Réparer » checks them.
-  const unverified = equipped.filter((device) => device.unchecked && !device.state);
+  // Equipped and recording: never seen running, or silent once, « Réparer
+  // » checks them; silent again, a repair would only meet the same
+  // silence. The check waits for the component to be enabled.
+  const recording = equipped.filter((device) => !device.state);
+  const unverified = recording.filter((device) => device.unchecked);
+  const silentOnce = recording.filter((device) => device.silent);
+  const toCheck = recording.filter((device) => device.unchecked || device.silent);
+  const silentAgain = recording.filter((device) => device.silentAgain);
   if (view.needsRepair) {
     // The lost microphones already say why.
     if (lost.length === 0) {
       parts.push('Une réparation est nécessaire.');
     }
-  } else if (unverified.length > 0) {
-    parts.push(`${notChecked(unverified, 'encore été')}.`);
+  } else if (view.disabled) {
+    if (toCheck.length > 0) {
+      parts.push(`« Réparer » vérifiera ${names(toCheck)} une fois le composant réactivé.`);
+    }
+  } else {
+    if (unverified.length > 0) {
+      parts.push(`${notChecked(unverified, 'encore été')}.`);
+    }
+    if (silentOnce.length > 0) {
+      parts.push(`Le composant n’a pas démarré sur ${names(silentOnce)} : « Réparer » essaie encore une fois.`);
+    }
   }
-  if (view.needsRepair || unverified.length > 0) {
+  if (silentAgain.length > 0) {
+    parts.push(`Le composant n’a toujours pas démarré sur ${names(silentAgain)} : la soundboard n’y joue pas.`);
+  }
+  if (view.needsRepair || (!view.disabled && toCheck.length > 0)) {
     actions.push({ action: 'repair', label: 'Réparer', primary: true });
   }
   if (view.disabled) {
@@ -257,8 +285,9 @@ export function micSetupModel(view, picks = null) {
     actions.push({ action: 'disable', label: 'Désactiver' });
   }
   actions.push({ action: 'uninstall', label: 'Tout retirer', danger: true });
-  const recording = equipped.some((device) => !device.state);
-  return { ...base, apply, status: parts.join(' '), actions, canTest: recording && !view.disabled && !view.needsRepair };
+  // The chime goes where the component runs.
+  const heard = recording.some((device) => !neverStarted(device));
+  return { ...base, apply, status: parts.join(' '), actions, canTest: heard && !view.disabled && !view.needsRepair };
 }
 
 // The banner of the Soundboard tab when the sounds do not reach any
@@ -284,11 +313,14 @@ export function micBanner(view) {
         ? `Le micro équipé, ${names(equipped)}, est ${equipped[0].state}`
         : `Les micros équipés sont ${silentWhy(equipped)}`;
     text = `${silent} : tes sons ne partent pas dans ton micro.`;
+  } else if (equipped.every((device) => device.state || neverStarted(device))) {
+    const silent = equipped.filter((device) => !device.state);
+    text = `Le composant n’a pas démarré sur ${names(silent)} : tes sons ne partent pas dans ton micro.`;
   }
   return text ? { text, action: 'Régler' } : null;
 }
 
-// What a run is doing, on the status line while it goes: the UAC prompt
+// What a run is doing, beside the button clicked while it goes: the UAC prompt
 // (`consent`, from the shell), the change with the audio restart
 // (`applying`), the check of the microphones just equipped (`checking`),
 // both from the elevated helper.
@@ -326,22 +358,26 @@ const RUN_FAILURES = {
   not_installed: 'Le composant micro n’est pas installé.',
   missing_dll: 'Un fichier du composant micro manque : réinstalle LiveChat.',
   services: 'Le son de Windows n’a pas redémarré : redémarre le PC.',
-  not_loaded: 'Windows n’a lancé le composant sur aucun micro : ils restent équipés, non vérifiés. Réessaie avec « Réparer », puis redémarre le PC si rien ne change.',
+  not_loaded: 'Le composant n’a démarré sur aucun micro.',
 };
 
-// The microphones of `after` that are `flag` and were not in `before`.
-function newly(flag, before, after) {
+// The microphones of `after` that are `flag` and were not in `before`, or
+// were ticked in the run (`endpoints`): tried again, still so.
+function newly(flag, before, after, endpoints) {
   const was = deviceList(before);
-  return deviceList(after).filter((device) => device[flag] && !was.some((old) => old[flag] && sameEndpoint(old.id, device.id)));
+  const tried = (device) => endpoints.some((id) => sameEndpoint(id, device.id));
+  return deviceList(after).filter(
+    (device) => device[flag] && (tried(device) || !was.some((old) => old[flag] && sameEndpoint(old.id, device.id))),
+  );
 }
 
 // What a successful installation or repair found while checking the
 // microphones: the ones Windows runs no effect on (put back as they were),
 // the ones it could not check, which « Réparer » checks once they record.
 // Null when there is nothing to add.
-function checkNotes(before, after) {
-  const refused = newly('declined', before, after);
-  const unchecked = newly('unchecked', before, after);
+function checkNotes(before, after, endpoints) {
+  const refused = newly('declined', before, after, endpoints);
+  const unchecked = newly('unchecked', before, after, endpoints);
   const notes = [];
   if (refused.length > 0) {
     const kept = refused.length === 1 ? 'il est resté comme avant' : 'ils sont restés comme avant';
@@ -361,20 +397,25 @@ function checkNotes(before, after) {
   return { notes, equipped: deviceList(after).some((device) => device.equipped) };
 }
 
-// Text after `mic_setup_run`, and whether it reports an error. `before`:
-// the view the run started from, to tell what its check found.
-export function runMessage(action, response, before = null) {
+// What `mic_setup_run` did, and whether it reports an error: `result`,
+// what the change did, beside the button clicked (null when nothing it did
+// is left to tell); `notes`, what its check found, with what is wrong
+// above the list; `text`, both, for a toast. `before`: the view the run
+// started from, and `endpoints` the microphones it was given, to tell what
+// its check found.
+export function runMessage(action, response, before = null, endpoints = []) {
   if (response && response.ok) {
-    const found = action === 'install' || action === 'repair' ? checkNotes(before, response.view) : null;
+    const found = action === 'install' || action === 'repair' ? checkNotes(before, response.view, endpoints) : null;
     if (found) {
-      const done = found.equipped ? [DONE[action]] : [];
-      return { text: [...found.notes, ...done].join(' '), error: false };
+      const result = found.equipped ? DONE[action] : null;
+      return { text: [...found.notes, ...(result ? [result] : [])].join(' '), result, notes: found.notes, error: false };
     }
-    return { text: DONE[action] || 'C’est fait.', error: false };
+    const text = DONE[action] || 'C’est fait.';
+    return { text, result: text, notes: [], error: false };
   }
   const reason = response && response.reason;
   const text = RUN_FAILURES[reason] || `L’opération sur le micro a échoué${reason ? ` (${reason})` : ''}.`;
-  return { text, error: true };
+  return { text, result: text, notes: [], error: true };
 }
 
 const TEST_FAILURES = {

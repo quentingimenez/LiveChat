@@ -9,15 +9,18 @@
 // (core/mic-state.js); this module holds the ticks and talks to the shell.
 //
 // The microphones, one a line: the ones the component is on above, always
-// shown; the others in a panel under them, folded until opened (open when
-// none is on). Both follow the state applied, not the ticks: a tick moves
-// nothing until « Appliquer ».
+// shown; the others in a panel under them, folded until opened. With none
+// on, they all show in one list, no panel. Both follow the state applied,
+// not the ticks: a tick moves nothing until « Appliquer ».
 //
 // While a change runs, the section keeps the state and the ticks it started
 // from, every control off, the panel as open or folded as it was: the
 // shell's state read meanwhile is unreadable (the helper holds the
-// registry, the audio service restarts), and the page must not jump. Its
-// status line says what the run does, then what it did.
+// registry, the audio service restarts), and the page must not jump. What
+// the run does, then what it did, shows beside the button clicked («
+// Appliquer », or the component's ones), in a room kept from the start;
+// what is wrong, and what the run's check found, on the line above the
+// microphones, hidden while nothing is.
 
 import { h, icon, registerIcons } from '../core/dom.js';
 import { invoke, listen } from '../core/ipc.js';
@@ -36,11 +39,13 @@ import { notify } from '../core/toast.js';
 import { controlRow, hint, section } from './settings.js';
 import { renderView } from './view.js';
 
-// The change running: `{ action, phase, view, picks }`, the view and ticks
-// it started from; null when none runs.
+// The change running: `{ action, phase, view, picks, from }`, the view and
+// ticks it started from, and the line of its button (`apply`, «
+// Appliquer »; `component`, the component's buttons); null when none runs.
 let micRunning = null;
-// What the last change did (`{ text, error }`), on the status line until
-// the next tick, change or visit.
+// What the last change did (`runMessage`, with `from`): beside its button,
+// and what its check found above the microphones, until the next tick,
+// change or visit.
 let micResult = null;
 let micTesting = false;
 // Changes of the component done: each restarted the audio service, which
@@ -49,8 +54,8 @@ let micChangesDone = 0;
 // The IDs ticked in the list, or null while it follows the shell's view.
 let micPicks = null;
 // Whether the panel of the other microphones is open, as opened or folded
-// during the visit; null while it follows the state (`othersOpen`).
-let micOthersOpen = null;
+// during the visit; folded until then.
+let micOthersOpen = false;
 
 const OTHERS_ID = 'settings-mic-others';
 
@@ -95,7 +100,7 @@ listen('overlay://mic-setup-progress', (payload) => {
 export function forgetMicPick() {
   micPicks = null;
   micResult = null;
-  micOthersOpen = null;
+  micOthersOpen = false;
 }
 
 // Reads the shell's view again (on opening the page, and after a change).
@@ -103,17 +108,17 @@ export function loadMicSetup() {
   return loadMicView();
 }
 
-// Tells what a change did: on the status line while the page shows, in a
-// toast once it is left.
-function tell(message) {
+// Tells what a change started from the line `from` did: on the page while
+// it shows, in a toast once it is left.
+function tell(message, from) {
   if (settingsShows()) {
-    micResult = message;
+    micResult = { ...message, from };
   } else {
     notify(message.text, message.error);
   }
 }
 
-async function runMicAction(item) {
+async function runMicAction(item, from) {
   if (micRunning) {
     return;
   }
@@ -123,7 +128,7 @@ async function runMicAction(item) {
     return;
   }
   const before = micView();
-  micRunning = { action: item.action, phase: 'consent', view: before, picks: micPicks };
+  micRunning = { action: item.action, phase: 'consent', view: before, picks: micPicks, from };
   repaint();
   try {
     const payload = item.endpoints ? { action: item.action, endpoints: item.endpoints } : { action: item.action };
@@ -133,7 +138,7 @@ async function runMicAction(item) {
       micPicks = null;
       micChangesDone += 1;
     }
-    tell(runMessage(item.action, response, before));
+    tell(runMessage(item.action, response, before, item.endpoints), from);
     if (response && response.view) {
       setMicView(response.view);
     } else {
@@ -141,7 +146,7 @@ async function runMicAction(item) {
     }
   } catch (error) {
     micRunning = null;
-    tell(runMessage(item.action, null));
+    tell(runMessage(item.action, null), from);
     loadMicSetup();
     console.warn('Opération sur le micro impossible :', error);
   } finally {
@@ -168,8 +173,8 @@ async function playTestSound() {
   }
 }
 
-// The labels stay as they are while a change runs: the status line says
-// what it does.
+// The labels stay as they are while a change runs: the text beside them
+// says what it does.
 function actionButton(item) {
   const classes = ['btn'];
   if (item.primary) {
@@ -186,7 +191,7 @@ function actionButton(item) {
       disabled: Boolean(micRunning),
       'aria-busy': micRunning && micRunning.action === item.action ? 'true' : null,
       'data-mic-action': item.action,
-      onClick: () => runMicAction(item),
+      onClick: () => runMicAction(item, 'component'),
     },
     item.label,
   );
@@ -201,7 +206,7 @@ function applyButton(apply) {
       disabled: !apply.enabled || Boolean(micRunning),
       'aria-busy': micRunning && micRunning.action === apply.run.action ? 'true' : null,
       'data-mic-apply': '',
-      onClick: () => runMicAction(apply.run),
+      onClick: () => runMicAction(apply.run, 'apply'),
     },
     apply.label,
   );
@@ -242,22 +247,25 @@ function deviceGroup(model, devices, props) {
   );
 }
 
-function toggleOthers(open) {
-  micOthersOpen = !open;
+function toggleOthers() {
+  micOthersOpen = !micOthersOpen;
   repaint();
   // The page is drawn again, the toggle with it: it keeps the focus.
   document.querySelector('.settings-mic-more').focus();
 }
 
-// The microphones the component is on, then the panel of the others.
+// The microphones the component is on, then the panel of the others; with
+// none on, all of them in one list.
 function deviceLists(model) {
   const above = model.devices.filter((device) => device.applied);
   const others = model.devices.filter((device) => !device.applied);
-  const open = micOthersOpen ?? model.othersOpen;
+  if (above.length === 0) {
+    return h('div', { class: 'settings-mic-devices' }, deviceGroup(model, others, {}));
+  }
   return h(
     'div',
     { class: 'settings-mic-devices' },
-    above.length > 0 ? deviceGroup(model, above, { 'aria-label': 'Micros équipés' }) : null,
+    deviceGroup(model, above, { 'aria-label': 'Micros équipés' }),
     others.length > 0
       ? h(
           'div',
@@ -268,36 +276,59 @@ function deviceLists(model) {
               class: 'settings-mic-more',
               type: 'button',
               disabled: Boolean(micRunning),
-              'aria-expanded': String(open),
+              'aria-expanded': String(micOthersOpen),
               'aria-controls': OTHERS_ID,
-              onClick: () => toggleOthers(open),
+              onClick: toggleOthers,
             },
             icon('unfold'),
             `Autres micros (${others.length})`,
           ),
-          deviceGroup(model, others, { id: OTHERS_ID, 'aria-label': 'Autres micros', hidden: !open }),
+          deviceGroup(model, others, { id: OTHERS_ID, 'aria-label': 'Autres micros', hidden: !micOthersOpen }),
         )
       : null,
   );
 }
 
-// The one status line: the state, what a change running does, or what the
-// last one did.
-function statusLine(model) {
-  let text = model.status;
+// What is wrong, above the microphones: the state's, or what the last
+// change's check found; hidden when nothing is. It stays as it was while
+// a change runs.
+function problemsLine(model) {
+  const notes = micResult ? micResult.notes.join(' ') : '';
+  const text = notes || model.status;
+  return h('p', { class: 'settings-mic-status', role: 'status', hidden: !text }, text);
+}
+
+// Beside the buttons of the line `from`: what the change started there
+// does, then what it did; empty otherwise, its room kept.
+function feedback(from) {
+  let text = null;
   let tone = null;
   if (micRunning) {
-    text = progressText(micRunning.action, micRunning.phase);
-    tone = 'busy';
-  } else if (micResult) {
-    text = micResult.text;
+    if (micRunning.from === from) {
+      text = progressText(micRunning.action, micRunning.phase);
+      tone = 'busy';
+    }
+  } else if (micResult && micResult.from === from && micResult.result) {
+    text = micResult.result;
     tone = micResult.error ? 'error' : 'done';
   }
   return h(
     'p',
-    { class: 'settings-mic-status', role: 'status', 'data-tone': tone, 'aria-busy': tone === 'busy' ? 'true' : null },
-    text,
+    {
+      class: 'settings-mic-feedback',
+      role: 'status',
+      'data-for': from,
+      'data-tone': tone,
+      'aria-busy': tone === 'busy' ? 'true' : null,
+      title: text,
+    },
+    h('span', {}, text),
   );
+}
+
+// The buttons of the line `from`, then what a change started there says.
+function actLine(buttons, from) {
+  return h('div', { class: 'settings-mic-act' }, buttons, feedback(from));
 }
 
 // Whether the LiveChat microphone can carry the soundboard, for the
@@ -332,18 +363,25 @@ export function renderMicSetup() {
   }
   // While a change runs, the state and the ticks it started from.
   const model = micRunning ? micSetupModel(micRunning.view, micRunning.picks) : micSetupModel(micView(), micPicks);
-  // The state and the microphones on one row: the status line, the lists,
+  // The state and the microphones on one row: what is wrong, the lists,
   // « Appliquer ».
-  const stateRow = [statusLine(model)];
+  const stateRow = [problemsLine(model)];
   if (model.apply) {
-    stateRow.push(deviceLists(model), model.limit ? hint(model.limit) : null, applyButton(model.apply), hint(MIC_RESTART_WARNING));
+    stateRow.push(
+      deviceLists(model),
+      model.limit ? hint(model.limit) : null,
+      actLine([applyButton(model.apply)], 'apply'),
+      hint(MIC_RESTART_WARNING),
+    );
   }
   const rows = [controlRow('État', stateRow)];
   // Every change but reading the state again restarts the sound: the
   // warning goes under the first row that offers one.
   const changes = model.actions.some((item) => item.action !== 'refresh');
   if (model.actions.length > 0) {
-    rows.push(controlRow('Composant', [...model.actions.map(actionButton), changes && !model.apply ? hint(MIC_RESTART_WARNING) : null]));
+    rows.push(
+      controlRow('Composant', [actLine(model.actions.map(actionButton), 'component'), changes && !model.apply ? hint(MIC_RESTART_WARNING) : null]),
+    );
   }
   if (model.available) {
     rows.push(

@@ -211,6 +211,15 @@ pub enum MicSource {
     Device(String),
 }
 
+impl MicSource {
+    /// The microphone's endpoint ID.
+    fn id(&self) -> &str {
+        match self {
+            MicSource::Tap(id) | MicSource::Device(id) => id,
+        }
+    }
+}
+
 /// The source of lane A1 for the default microphone `default` (`None`:
 /// Windows has none), the component's copy carrying the microphone
 /// `copied` names ([`lc_mic_ring::tap_endpoint`]: the one the soundboard
@@ -308,15 +317,24 @@ impl<C: HeldCapture> MicHolder<C> {
         restart: &mut impl FnMut(),
     ) -> Result<(), String> {
         if wanted != self.source {
-            self.held = None;
-            restart();
-            self.packets = matches!(wanted, Some(MicSource::Device(_)));
+            let packets = matches!(wanted, Some(MicSource::Device(_)));
+            let same_mic = matches!(
+                (&wanted, &self.source),
+                (Some(new), Some(old)) if new.id() == old.id()
+            );
             self.copy_moved = now_ms;
             self.source = wanted;
+            if same_mic {
+                // The same microphone read another way: its capture goes
+                // on, only its packets stop or start feeding lane A1.
+                self.set_packets(packets, restart);
+            } else {
+                self.held = None;
+                restart();
+                self.packets = packets;
+            }
         }
-        let Some(id) = self.source.as_ref().map(|source| match source {
-            MicSource::Tap(id) | MicSource::Device(id) => id.clone(),
-        }) else {
+        let Some(id) = self.source.as_ref().map(|source| source.id().to_owned()) else {
             return Ok(());
         };
         if self
@@ -1003,7 +1021,11 @@ mod tests {
     }
 
     fn component() -> MicSource {
-        MicSource::Tap(COMPONENT.to_owned())
+        tap(COMPONENT)
+    }
+
+    fn tap(id: &str) -> MicSource {
+        MicSource::Tap(id.to_owned())
     }
 
     #[test]
@@ -1110,6 +1132,32 @@ mod tests {
         bench.follow(Some(&component()), 0).unwrap();
         assert_eq!(bench.last().id, COMPONENT);
         assert!(!bench.last().records(), "its packets carry the soundboard");
+    }
+
+    /// The copy turns to the default microphone A1 already holds (the
+    /// soundboard named it after the recorder opened it), or away from it:
+    /// the same capture goes on, only its packets stop or start feeding
+    /// lane A1, which starts over once.
+    #[test]
+    fn the_same_microphone_read_another_way_keeps_its_capture() {
+        let mut bench = Bench::default();
+        bench.follow(Some(&device(VOICE)), 0).unwrap();
+        assert!(bench.last().records());
+        let before = bench.restarts();
+        bench.follow(Some(&tap(VOICE)), 1_000).unwrap();
+        assert_eq!(bench.opened.borrow().len(), 1, "opened again");
+        assert_eq!(bench.open_now(), 1);
+        assert!(!bench.last().records(), "its packets carry the soundboard");
+        assert!(bench.holder.reads_copy());
+        assert_eq!(bench.restarts(), before + 1);
+        // Its copy is waited for from the change on, not from the open.
+        assert!(!bench.copy(0, 1_000 + TAP_STALE_MS - 1));
+        assert!(!bench.last().records(), "the copy taken for still");
+        // Back to its packets.
+        bench.follow(Some(&device(VOICE)), 5_000).unwrap();
+        assert_eq!(bench.opened.borrow().len(), 1);
+        assert!(bench.last().records());
+        assert_eq!(bench.restarts(), before + 2);
     }
 
     #[test]

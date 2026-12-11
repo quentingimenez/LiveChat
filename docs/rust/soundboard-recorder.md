@@ -123,8 +123,10 @@ le replay qui attendait le board ; une sauvegarde encore en cours à ce moment n
   l'ouvrir. Aucun test n'ouvre un vrai micro. Ces tests ne tournent que sous Windows.
 - Overlay : réglages, quota, fichiers, commandes, la source de A1 (micro par défaut, ou copie
   quand elle le porte), sa tenue (`MicHolder`, avec de fausses captures : micro tenu, changé,
-  refusé, arrêté, copie immobile puis de nouveau active), le placement des paquets d'un micro,
-  la lecture de la copie du micro sur une section en mémoire écrite par le vrai chemin de l'APO,
+  refusé, arrêté, copie immobile puis de nouveau active ; micro par défaut relu chaque seconde,
+  micro de la copie à chaque lecture), le placement des paquets d'un micro, la lecture de la
+  copie du micro sur une section en mémoire écrite par le vrai chemin de l'APO (`CopyReader` :
+  section cherchée de nouveau toutes les deux secondes, lue depuis son échantillon le plus récent),
   et A1 qui ne garde que le micro par défaut quand deux micros équipés sont ouverts
   (`recorder::sources`) ; le son de test refusé quand seul l'overlay tient le micro, et entendu
   quand une autre application utilise l'un des micros équipés (`soundboard::mic_setup`,

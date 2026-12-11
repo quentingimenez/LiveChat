@@ -12,6 +12,10 @@
 //    soundboard change does not repaint the header;
 //  - the router shows the soundboard on its tab, and a soundboard change
 //    repaints the view only while that tab is shown;
+//  - the microphone state of the tab's banner (`mic_setup_status`) is read
+//    again each time the tab shows (another tab, another guild or the
+//    settings page and back), never at a repaint of the tab: Windows may
+//    have taken the component off a microphone meanwhile;
 //  - the window of a sound lives outside the view: the router closes it
 //    whenever the soundboard stops being what is shown (another tab, the
 //    settings page, no guild);
@@ -34,6 +38,8 @@ const callbacks = new Map();
 const listeners = new Map();
 let nextCallback = 1;
 const calls = [];
+// `mic_setup_status`: what it answers, and how many times it was asked.
+const mic = { view: null, reads: 0 };
 
 function soundboardBody() {
   return {
@@ -93,6 +99,10 @@ window.__TAURI_INTERNALS__ = {
     if (command === 'shortcut_conflicts_get') {
       return [];
     }
+    if (command === 'mic_setup_status') {
+      mic.reads += 1;
+      return mic.view;
+    }
     return null;
   },
 };
@@ -137,6 +147,11 @@ function setGuild({ role = 'member', guestMode = false, tab = 'board' } = {}) {
   state.guilds = [
     {
       membership: { guildId: '111', guildName: 'Les Sardines', role, guestMode, muted: false },
+      connection: { status: 'connected', sessionMode: 'normal' },
+      statusLabel: 'Connecté',
+    },
+    {
+      membership: { guildId: '222', guildName: 'Les Thons', role, guestMode, muted: false },
       connection: { status: 'connected', sessionMode: 'normal' },
       statusLabel: 'Connecté',
     },
@@ -348,3 +363,78 @@ test('the card menu has no soundboard entry: every board sound is in the soundbo
   assert.ok(!openMenu('a-2').some((label) => /soundboard/i.test(label)));
 });
 
+// --- Microphone banner ------------------------------------------------------
+
+const MV7 = '{0.0.1.00000000}.{6E0A2D4C-1B7F-4A39-9C2E-5D8B7F1A0C33}';
+
+// The shell's view: the component on the MV7, or taken off by Windows.
+function micState(equipped) {
+  return {
+    available: true,
+    unavailableReason: null,
+    bundledVersion: 2,
+    installed: true,
+    installedVersion: 2,
+    disabled: false,
+    needsRepair: !equipped,
+    orphan: false,
+    devices: [{ id: MV7, name: 'Shure MV7', default: true, equipped, lost: !equipped, unplugged: false, disabled: false }],
+    maxMicrophones: 4,
+  };
+}
+
+const micBanner = () => viewRoot.querySelector('.sb-mic');
+
+test('the microphone state is read again each time the Soundboard tab shows, never at a repaint', async () => {
+  mic.view = micState(true);
+  setTab('soundboard');
+  await settle();
+  assert.equal(micBanner(), null, 'the component is on the MV7');
+  let reads = mic.reads;
+  await soundboardChanged();
+  assert.equal(mic.reads, reads, 'a repaint of the tab reads the state again');
+
+  const ways = {
+    'another tab': [() => setTab('board'), () => setTab('soundboard')],
+    'another guild': [
+      () => {
+        state.activeGuildId = '222';
+        renderView();
+      },
+      () => {
+        state.activeGuildId = '111';
+        renderView();
+      },
+    ],
+    'the settings page': [
+      () => {
+        state.page = 'settings';
+        renderView();
+      },
+      () => {
+        state.page = 'guild';
+        renderView();
+      },
+    ],
+  };
+  for (const [name, [leave, back]] of Object.entries(ways)) {
+    mic.view = micState(true);
+    leave();
+    await settle();
+    // Windows takes the component off the MV7 while the tab is away.
+    mic.view = micState(false);
+    reads = mic.reads;
+    back();
+    await settle();
+    assert.ok(mic.reads > reads, `${name}: the state is not read again`);
+    assert.ok(micBanner(), `${name}: no banner once Windows took the component off`);
+    assert.match(micBanner().textContent, /Aucun micro n’a le composant/, name);
+    // And back on: the banner goes at the next display.
+    mic.view = micState(true);
+    leave();
+    await settle();
+    back();
+    await settle();
+    assert.equal(micBanner(), null, `${name}: the banner stays once the component is back`);
+  }
+});

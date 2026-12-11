@@ -5,7 +5,9 @@
 /// object loses its name when its last handle closes. Creating a `Global\`
 /// object from a user session needs `SeCreateGlobalPrivilege`, so a standard
 /// user cannot squat the name before the APO.
-pub const SECTION_NAME: &str = r"Global\LiveChat.MicRing.v1";
+/// The name carries the layout version: an APO and an overlay of two
+/// layouts never meet in the same section.
+pub const SECTION_NAME: &str = r"Global\LiveChat.MicRing.v2";
 
 /// Most sub-authorities a SID can have.
 const MAX_SUB_AUTHORITIES: usize = 15;

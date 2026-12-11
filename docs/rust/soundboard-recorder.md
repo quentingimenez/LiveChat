@@ -12,7 +12,7 @@ dans Paramètres. Rien n'est écrit sur le disque ni envoyé tant qu'il ne sauve
 | Pièce | Rôle |
 |---|---|
 | `crates/lc-recorder` | La partie pure, pour tous les OS : pistes (`LaneAllocator`), timeline circulaire (`TimelineRing`), placement des blocs (`Placer`), horloge, rééchantillonnage, choix des processus à capturer, détection des pistes muettes, encodage FLAC |
-| `crates/lc-win-audio` (`loopback.rs`, `sessions.rs`, `devices.rs`, `component.rs`) | Les appels Windows : capture par processus (`VAD\Process_Loopback`) et capture d'un micro, sessions audio des sorties actives, liste des processus, chemin d'un exécutable, micro par défaut, micro du composant de la soundboard |
+| `crates/lc-win-audio` (`loopback.rs`, `sessions.rs`, `devices.rs`) | Les appels Windows : capture par processus (`VAD\Process_Loopback`) et capture d'un micro, sessions audio des sorties actives et d'un micro, liste des processus, chemin d'un exécutable, micro par défaut |
 | `apps/lc-overlay/src/recorder/` | Les réglages `recorder`, les fils de capture (Windows), le contrôle du quota, les fichiers FLAC, le replay qui attend le board, les commandes `recorder_*` |
 | `web/app/core/recorder.js`, `web/app/views/recorder-settings.js`, `web/app/views/recorder-replay.js` | La section « Enregistreur de replay » de Paramètres, et l'ouverture d'un replay dans l'éditeur |
 
@@ -20,23 +20,34 @@ dans Paramètres. Rien n'est écrit sur le disque ni envoyé tant qu'il ne sauve
 
 | Piste | Source |
 |---|---|
-| A1 | Le micro par défaut de Windows, ouvert tant que l'enregistreur tourne ; quand c'est celui du composant micro de LiveChat, lu dans la copie (« tap ») que son APO écrit dans la section partagée : la voix avant la soundboard |
+| A1 | Le micro par défaut de Windows, ouvert tant que l'enregistreur tourne ; quand il est équipé du composant micro de LiveChat, lu dans la copie (« tap ») que son APO écrit dans la section partagée : la voix avant la soundboard |
 | A2 | Le mix de la soundboard |
 | A3 à A8 | Une application par piste : la capture du processus qui a une session audio et de ses enfants |
 
 - Le micro (A1) est le micro par défaut de Windows (rôle « console »), ouvert en continu tant
   que l'enregistreur tourne, qu'une application l'utilise ou non : Windows montre donc LiveChat
   parmi les applications qui utilisent le micro. Il est revérifié chaque seconde : un autre
-  micro par défaut, ou le composant déplacé, fait repartir A1 seule. Une capture refusée (micro
-  pris en exclusif, accès au micro refusé dans la confidentialité de Windows) ou arrêtée (micro
-  débranché, service audio redémarré par l'installation du composant) est rouverte après 2 s.
-- Quand le micro par défaut est celui du composant, la capture de LiveChat sert d'abord à faire
-  tourner l'APO, et A1 est lu dans sa copie : la voix sans les sons de la soundboard, déjà sur
-  A2. Si la copie reste immobile 2 s (composant désactivé, améliorations audio coupées sur ce
-  micro, section inaccessible), l'APO ne tourne pas et n'ajoute donc rien : A1 prend les paquets
-  de la capture, jusqu'à ce que la copie bouge de nouveau. Les 2 s dépassent le délai
-  (`READER_TIMEOUT_MS`, 1 s) au bout duquel un APO qui tourne reprend la copie d'un flux arrêté ;
-  une assertion à la compilation le garde.
+  micro par défaut, ou le composant posé ou retiré, fait repartir A1 seule. Une capture refusée
+  (micro pris en exclusif, accès au micro refusé dans la confidentialité de Windows) ou arrêtée
+  (micro débranché, service audio redémarré par l'installation du composant) est rouverte après
+  2 s.
+- La copie ne porte qu'un micro : celui que la soundboard suit (`tap_endpoint` de la section),
+  le micro par défaut quand il est équipé (voir `soundboard-mic.md`). A1 est lu dans la copie
+  quand elle porte le micro par défaut, relu à chaque lecture de la copie : une copie d'un autre
+  micro, ou qui n'en nomme aucun (micro par défaut sans le composant), n'est jamais lue, et A1
+  prend alors le micro par défaut tel que Windows le donne. La soundboard nomme le micro par
+  défaut équipé dès qu'une instance de l'APO le lit, avant même la réponse de l'assistant,
+  quand il échoue, et dans la seconde quand Windows passe à un autre micro équipé : A1 est sur
+  la copie dès son premier regard quand une application tenait
+  déjà le micro. Quand A1 l'ouvre la première, la copie le nomme juste après : la même capture
+  continue, seuls ses paquets cessent d'alimenter A1, qui repart une fois (aucune
+  réouverture).
+- Quand A1 est lu dans la copie, la capture de LiveChat sert d'abord à faire tourner l'APO :
+  la voix sans les sons de la soundboard, déjà sur A2. Si la copie reste immobile 2 s
+  (composant désactivé, améliorations audio coupées sur ce micro, section inaccessible), l'APO
+  ne tourne pas et n'ajoute donc rien : A1 prend les paquets de la capture, jusqu'à ce que la
+  copie bouge de nouveau. Les 2 s dépassent le délai (`READER_TIMEOUT_MS`, 1 s) au bout duquel
+  un APO qui tourne reprend la copie d'un flux arrêté ; une assertion à la compilation le garde.
 - Un autre micro est enregistré tel que Windows le donne : un mixeur (Voicemeeter…) qui y mêle
   la soundboard la met aussi sur A1.
 - Garder le micro ouvert en continu a les effets d'une application qui le garde ouvert : un
@@ -44,8 +55,9 @@ dans Paramètres. Rien n'est écrit sur le disque ni envoyé tant qu'il ne sauve
   sortie dégradé) tant que l'enregistreur tourne, et Windows peut ne pas se mettre en veille
   tout seul. C'est le choix produit : l'enregistreur s'éteint dans la section.
 - Le son de test du composant (Paramètres du micro) ne compte pas les flux de l'overlay lui-même
-  (l'enregistreur, le vu-mètre) : sans autre application sur ce micro, il répond qu'aucune
-  application ne l'utilise (`capture_sessions`, sessions actives des autres processus).
+  (l'enregistreur, le vu-mètre) : sans autre application sur les micros où son APO tourne (le
+  micro de chaque lecteur vivant de la section), il répond qu'aucune application ne les utilise
+  (`capture_sessions`, sessions actives des autres processus).
 - Une application ne prend une piste qu'au premier son qu'elle joue. Les processus d'un même
   exécutable partagent une piste.
 - Au-delà de six applications, celle qui est muette depuis le plus longtemps cède sa piste,
@@ -113,16 +125,21 @@ le replay qui attendait le board ; une sauvegarde encore en cours à ce moment n
   son de l'utilisateur), un paquet marqué silencieux, la liste des processus, le format
   demandé à un micro, le refus d'un micro inexistant, une capture vue en marche tant que son fil
   tourne (un fil de remplacement, sans périphérique audio), le micro par défaut lu sans
-  l'ouvrir et comparé à la liste des micros actifs, les sessions d'un micro listées sans
-  l'ouvrir, et le micro du composant lu dans une clé volatile de l'utilisateur (jamais
-  l'enregistrement de la machine). Aucun test n'ouvre un vrai micro. Ces tests ne tournent que
-  sous Windows.
+  l'ouvrir et comparé à la liste des micros actifs, et les sessions d'un micro listées sans
+  l'ouvrir. Aucun test n'ouvre un vrai micro. Ces tests ne tournent que sous Windows.
 - Overlay : réglages, quota, fichiers, commandes, la source de A1 (micro par défaut, ou copie
-  quand c'est celui du composant), sa tenue (`MicHolder`, avec de fausses captures : micro
-  tenu, changé, refusé, arrêté, copie immobile puis de nouveau active), le placement des paquets
-  d'un micro, et la lecture de la copie du micro sur une section en mémoire écrite par le vrai
-  chemin de l'APO (`recorder::sources`) ; le son de test refusé quand seul l'overlay tient le
-  micro (`soundboard::mic_setup`, Windows).
+  quand elle le porte), sa tenue (`MicHolder`, avec de fausses captures : micro tenu, changé,
+  refusé, arrêté, copie immobile puis de nouveau active ; micro par défaut relu chaque seconde,
+  micro de la copie à chaque lecture ; même micro lu autrement sans réouverture), le placement des paquets d'un micro, la lecture de la
+  copie du micro sur une section en mémoire écrite par le vrai chemin de l'APO (`CopyReader` :
+  section cherchée de nouveau toutes les deux secondes, lue depuis son échantillon le plus récent),
+  et A1 qui ne garde que le micro par défaut quand deux micros équipés sont ouverts
+  (`recorder::sources`) ; la copie qui porte le micro par défaut équipé avant la réponse de
+  l'assistant ou après son échec, lue par A1 dès son premier regard, puis un nouveau micro par
+  défaut équipé dans la seconde sans réponse de l'assistant (`soundboard::voice`) ;
+  le son de test refusé quand seul l'overlay tient le micro, et entendu
+  quand une autre application utilise l'un des micros équipés (`soundboard::mic_setup`,
+  Windows).
 - JS : `apps/lc-overlay/dev/tests/recorder.test.mjs`.
 - Board simulé : `dev/board-mock.html?settings&recorder`, puis `__mock.saveReplay()` dans la
   console, ouvre un faux replay de trois pistes dans l'éditeur ; `__mock.pressSaveReplay()` simule le
@@ -140,6 +157,9 @@ des fils de capture (`recorder/capture.rs`) ou de `lc-win-audio` :
 | Discord en vocal, parler, sauver | A1 « Micro » avec la voix, une piste « Discord » |
 | Parler sans aucune application sur le micro, sauver | A1 « Micro » avec la voix ; Windows montre LiveChat sur le micro |
 | Micro par défaut = celui du composant, jouer un son de la soundboard en parlant | A1 : la voix seule ; A2 : le son |
+| Composant sur deux micros, le micro par défaut et un autre ouvert par Discord, parler dans chacun | A1 : la voix du micro par défaut seulement |
+| Assistant absent (dossier `mic/` renommé), micro par défaut équipé ouvert par Discord, jouer un son de la soundboard en parlant | A1 : la voix seule ; le vu-mètre montre la voix |
+| Composant sur deux micros ouverts par Discord, changer le micro par défaut de Windows de l'un à l'autre en jouant un son de la soundboard | A1 : la voix seule du nouveau micro, au plus une seconde de l'ancien |
 | Micro par défaut = celui du composant, composant désactivé (Paramètres du micro), parler | A1 « Micro » avec la voix, après 2 s |
 | Redémarrer le service audio (Réparer le composant) pendant l'enregistrement | A1 repart quelques secondes après |
 | Son de test du composant, enregistreur allumé, aucune autre application sur le micro | « Aucune application n'utilise le micro » |

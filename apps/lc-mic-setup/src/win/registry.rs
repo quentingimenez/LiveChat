@@ -7,9 +7,9 @@
 #![allow(unsafe_code)]
 
 use lc_mic_ring::install::{
-    APO_CLSID, REGISTRY_KEY, VALUE_APO_VERSION, VALUE_BACKUP, VALUE_DISABLED, VALUE_DLL_PATH,
-    VALUE_ENDPOINT, VALUE_USER_SID,
+    APO_CLSID, REGISTRY_KEY, VALUE_APO_VERSION, VALUE_DISABLED, VALUE_DLL_PATH, VALUE_USER_SID,
 };
+use lc_mic_setup::cli::{parse_endpoint, EndpointId};
 use lc_mic_setup::plan::{Endpoint, Value, COMPOSITE_MFX, DISABLE_SYSFX, MFX, MFX_MODES};
 use lc_mic_setup::status::LastFailure;
 use windows::Win32::Foundation::{
@@ -20,15 +20,22 @@ use windows::Win32::Security::{
     SE_PRIVILEGE_ENABLED, SE_RESTORE_NAME, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
 };
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegDeleteTreeW, RegDeleteValueW, RegEnumValueW,
-    RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_ALL_ACCESS,
-    KEY_READ, REG_OPEN_CREATE_OPTIONS, REG_OPTION_NON_VOLATILE, REG_VALUE_TYPE,
+    RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegDeleteTreeW, RegDeleteValueW, RegEnumKeyExW,
+    RegEnumValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE,
+    KEY_ALL_ACCESS, KEY_READ, REG_OPEN_CREATE_OPTIONS, REG_OPTION_NON_VOLATILE, REG_VALUE_TYPE,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows_core::{HSTRING, PCWSTR, PWSTR};
 
 /// Capture endpoints of the audio service.
 const CAPTURE: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Capture";
+
+/// What `IMMDevice::GetId` puts before a capture endpoint's `{guid}`.
+const CAPTURE_ID_PREFIX: &str = "{0.0.1.00000000}.";
+
+/// Value of a microphone's key under [`backups_path`]: the endpoint's
+/// values before the installation (`Backup::to_text`).
+pub const VALUE_BACKUP: &str = "Backup";
 
 pub type Res<T> = Result<T, String>;
 
@@ -193,6 +200,38 @@ impl Key {
         out
     }
 
+    /// Names of every subkey of the key.
+    pub fn subkeys(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for index in 0u32.. {
+            // Key names stop at 255 characters.
+            let mut name = [0u16; 256];
+            let mut len = u32::try_from(name.len()).unwrap_or(0);
+            // SAFETY: `name` holds `len` UTF-16 units; the class and the
+            // time are not read.
+            let status = unsafe {
+                RegEnumKeyExW(
+                    self.0,
+                    index,
+                    Some(PWSTR(name.as_mut_ptr())),
+                    &mut len,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            };
+            if status.is_err() {
+                break;
+            }
+            let len = usize::try_from(len).unwrap_or(0).min(name.len());
+            out.push(String::from_utf16_lossy(
+                name.get(..len).unwrap_or_default(),
+            ));
+        }
+        out
+    }
+
     pub fn get_sz(&self, name: &str) -> Option<String> {
         self.get(name).and_then(|v| v.as_sz())
     }
@@ -253,6 +292,30 @@ pub(super) fn endpoint_path(guid: &str) -> String {
 /// True when `guid` is a capture endpoint of this PC.
 pub fn endpoint_exists(guid: &str) -> Res<bool> {
     Ok(open(&endpoint_path(guid), Mode::Read)?.is_some())
+}
+
+/// The `{guid}` (lower case, sorted) of every capture endpoint Windows
+/// keeps, plugged in or not.
+pub fn capture_endpoints() -> Res<Vec<String>> {
+    let mut guids: Vec<String> = open(CAPTURE, Mode::Read)?
+        .map(|key| key.subkeys())
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|name| endpoint_id(&name).map(|id| id.guid))
+        .collect();
+    guids.sort();
+    guids.dedup();
+    Ok(guids)
+}
+
+/// The endpoint ID of a capture endpoint's `{guid}`; `None` for a name
+/// that is not a GUID.
+pub fn endpoint_id(guid: &str) -> Option<EndpointId> {
+    let id = parse_endpoint(&format!("{CAPTURE_ID_PREFIX}{guid}"))?;
+    Some(EndpointId {
+        id: format!("{CAPTURE_ID_PREFIX}{}", id.guid),
+        guid: id.guid,
+    })
 }
 
 /// The plan's values of an endpoint.
@@ -389,8 +452,6 @@ pub struct Installed {
     pub sid: Option<String>,
     pub dll: Option<String>,
     pub version: Option<u32>,
-    pub endpoint: Option<String>,
-    pub backup: Option<String>,
     pub disabled: bool,
 }
 
@@ -402,10 +463,74 @@ pub fn read_ours() -> Res<Option<Installed>> {
         sid: key.get_sz(VALUE_USER_SID),
         dll: key.get_sz(VALUE_DLL_PATH),
         version: key.get_dword(VALUE_APO_VERSION),
-        endpoint: key.get_sz(VALUE_ENDPOINT),
-        backup: key.get_sz(VALUE_BACKUP),
         disabled: key.get_dword(VALUE_DISABLED).is_some_and(|v| v != 0),
     }))
+}
+
+/// One key per microphone the APO is installed on, named by its `{guid}`,
+/// under our key: its backup (`Backup::to_text`) in [`VALUE_BACKUP`].
+pub fn backups_path() -> String {
+    format!(r"{REGISTRY_KEY}\Endpoints")
+}
+
+/// The record of the single-microphone helper (overlay 3.36 and older):
+/// the endpoint ID and its backup, as values of our key. Read as the
+/// backup of that microphone, and dropped as soon as it is written again
+/// or put back.
+const OLD_ENDPOINT: &str = "Endpoint";
+const OLD_BACKUP: &str = "Backup";
+
+fn old_record() -> Res<Option<(String, String)>> {
+    let Some(key) = open(REGISTRY_KEY, Mode::Read)? else {
+        return Ok(None);
+    };
+    let guid = key
+        .get_sz(OLD_ENDPOINT)
+        .and_then(|id| parse_endpoint(&id))
+        .map(|id| id.guid);
+    Ok(guid.zip(key.get_sz(OLD_BACKUP)))
+}
+
+fn drop_old_record(guid: &str) -> Res<()> {
+    if old_record()?.is_some_and(|(old, _)| old == guid) {
+        write_ours(&[(OLD_ENDPOINT, None), (OLD_BACKUP, None)])?;
+    }
+    Ok(())
+}
+
+/// The backup of every microphone the APO was installed on, by `{guid}`
+/// (sorted): the backup text, or `None` when it is missing.
+pub fn read_backups() -> Res<Vec<(String, Option<String>)>> {
+    let mut backups: Vec<(String, Option<String>)> = Vec::new();
+    if let Some(key) = open(&backups_path(), Mode::Read)? {
+        for name in key.subkeys() {
+            let Some(id) = endpoint_id(&name) else {
+                continue;
+            };
+            let text = open(&format!(r"{}\{name}", backups_path()), Mode::Read)?
+                .and_then(|key| key.get_sz(VALUE_BACKUP));
+            backups.push((id.guid, text));
+        }
+    }
+    if let Some((guid, text)) = old_record()? {
+        if !backups.iter().any(|(known, _)| *known == guid) {
+            backups.push((guid, Some(text)));
+        }
+    }
+    backups.sort();
+    Ok(backups)
+}
+
+pub fn write_backup(guid: &str, text: &str) -> Res<()> {
+    open(&format!(r"{}\{guid}", backups_path()), Mode::Write)?
+        .ok_or("backup key")?
+        .set(VALUE_BACKUP, &Value::sz(text))?;
+    drop_old_record(guid)
+}
+
+pub fn delete_backup(guid: &str) -> Res<()> {
+    delete_tree(&format!(r"{}\{guid}", backups_path()))?;
+    drop_old_record(guid)
 }
 
 pub fn write_ours(values: &[(&str, Option<Value>)]) -> Res<()> {
@@ -763,25 +888,23 @@ mod tests {
             (VALUE_USER_SID, sz("S-1-5-21-1-2-3-1001")),
             (VALUE_DLL_PATH, sz(r"C:\x.dll")),
             (VALUE_APO_VERSION, dword(3)),
-            (VALUE_ENDPOINT, sz("{0.0.1.00000000}.{guid}")),
-            (VALUE_BACKUP, sz("backup")),
             (VALUE_DISABLED, dword(2)),
         ])
         .unwrap();
+        write_backup(GUID, "backup").unwrap();
         let ours = read_ours().unwrap().unwrap();
         assert_eq!(ours.sid.as_deref(), Some("S-1-5-21-1-2-3-1001"));
         assert_eq!(ours.dll.as_deref(), Some(r"C:\x.dll"));
         assert_eq!(ours.version, Some(3));
-        assert_eq!(ours.endpoint.as_deref(), Some("{0.0.1.00000000}.{guid}"));
-        assert_eq!(ours.backup.as_deref(), Some("backup"));
         assert!(ours.disabled, "any non-zero switch disables");
 
-        write_ours(&[(VALUE_DISABLED, dword(0)), (VALUE_BACKUP, None)]).unwrap();
+        write_ours(&[(VALUE_DISABLED, dword(0)), (VALUE_USER_SID, None)]).unwrap();
         let ours = read_ours().unwrap().unwrap();
-        assert!(!ours.disabled && ours.backup.is_none());
+        assert!(!ours.disabled && ours.sid.is_none());
         assert_eq!(ours.version, Some(3), "other values stay");
 
         delete_ours().unwrap();
+        assert!(read_backups().unwrap().is_empty(), "the backups go with it");
         assert!(read_ours().unwrap().is_none());
         let parent = REGISTRY_KEY.rsplit_once('\\').unwrap().0;
         assert!(
@@ -789,6 +912,91 @@ mod tests {
             "the empty parent goes too"
         );
         delete_ours().unwrap();
+    }
+
+    #[test]
+    fn every_capture_endpoint_is_listed_by_its_lower_case_guid() {
+        let _hklm = Hklm::new();
+        assert!(
+            capture_endpoints().unwrap().is_empty(),
+            "no Capture key yet"
+        );
+        let upper = "{AAAAAAAA-1111-2222-3333-444444444444}";
+        endpoint(GUID, None, &[]);
+        endpoint(upper, None, &[]);
+        drop(
+            open(&endpoint_path("not-a-guid"), Mode::Write)
+                .unwrap()
+                .unwrap(),
+        );
+        assert_eq!(
+            capture_endpoints().unwrap(),
+            [
+                "{6e0a2d4c-1b7f-4a39-9c2e-5d8b7f1a0c33}",
+                "{aaaaaaaa-1111-2222-3333-444444444444}"
+            ]
+        );
+        let id = endpoint_id(upper).unwrap();
+        assert_eq!(
+            id.id,
+            "{0.0.1.00000000}.{aaaaaaaa-1111-2222-3333-444444444444}"
+        );
+        assert_eq!(id.guid, "{aaaaaaaa-1111-2222-3333-444444444444}");
+        assert!(endpoint_id("not-a-guid").is_none());
+    }
+
+    /// One backup per microphone; the single record of an older helper
+    /// counts as the backup of its microphone until that one is written
+    /// again or put back.
+    #[test]
+    fn backups_are_kept_per_microphone_and_the_old_record_is_read_once() {
+        let _hklm = Hklm::new();
+        const OTHER: &str = "{aaaaaaaa-1111-2222-3333-444444444444}";
+        const OLD: &str = "{bbbbbbbb-0000-0000-0000-000000000000}";
+        assert!(read_backups().unwrap().is_empty());
+        write_backup(OTHER, "other").unwrap();
+        write_backup(GUID, "mine").unwrap();
+        // A key without its value, and a name that is not a microphone.
+        drop(open(&format!(r"{}\{OLD}", backups_path()), Mode::Write).unwrap());
+        drop(open(&format!(r"{}\junk", backups_path()), Mode::Write).unwrap());
+        assert_eq!(
+            read_backups().unwrap(),
+            [
+                (GUID.to_owned(), Some("mine".to_owned())),
+                (OTHER.to_owned(), Some("other".to_owned())),
+                (OLD.to_owned(), None),
+            ]
+        );
+        delete_backup(OLD).unwrap();
+
+        let old_id = format!("{{0.0.1.00000000}}.{}", OLD.to_uppercase());
+        write_ours(&[(OLD_ENDPOINT, sz(&old_id)), (OLD_BACKUP, sz("old"))]).unwrap();
+        assert!(read_backups()
+            .unwrap()
+            .contains(&(OLD.to_owned(), Some("old".to_owned()))));
+        write_backup(OLD, "moved").unwrap();
+        assert!(
+            old_record().unwrap().is_none(),
+            "written again: the old record goes"
+        );
+        assert!(read_backups()
+            .unwrap()
+            .contains(&(OLD.to_owned(), Some("moved".to_owned()))));
+
+        write_ours(&[(OLD_ENDPOINT, sz(&old_id)), (OLD_BACKUP, sz("old"))]).unwrap();
+        delete_backup(OLD).unwrap();
+        delete_backup(OTHER).unwrap();
+        assert_eq!(
+            read_backups().unwrap(),
+            [(GUID.to_owned(), Some("mine".to_owned()))]
+        );
+        write_ours(&[(OLD_ENDPOINT, sz(&old_id)), (OLD_BACKUP, sz("old"))]).unwrap();
+        delete_backup(GUID).unwrap();
+        assert_eq!(
+            old_record().unwrap(),
+            Some((OLD.to_owned(), "old".to_owned())),
+            "another microphone's record stays"
+        );
     }
 
     #[test]

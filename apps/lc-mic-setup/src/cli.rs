@@ -42,11 +42,18 @@ pub fn parse_endpoint(id: &str) -> Option<EndpointId> {
 /// What the helper is asked to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
-    /// Copy and register the DLL, set the APO on `endpoint` for `sid`.
-    Install { endpoint: EndpointId, sid: String },
-    /// Put the endpoint back, unregister and delete the DLL.
+    /// Copy and register the DLL, set the APO for `sid` on exactly
+    /// `endpoints` (one or more): every other microphone that carries it
+    /// is put back. One run, one audio restart, for the whole set.
+    Install {
+        endpoints: Vec<EndpointId>,
+        sid: String,
+    },
+    /// Put every microphone that carries the APO back, unregister and
+    /// delete the DLL.
     Uninstall,
-    /// Install again on the recorded endpoint and user.
+    /// Install again, for the recorded user, on the microphones that carry
+    /// the APO or that Windows took it from.
     Repair,
     /// Print the installation state (no administrator rights needed).
     Status,
@@ -60,13 +67,16 @@ impl Command {
     /// Arguments that `parse_args` reads back as this command.
     pub fn to_args(&self) -> Vec<String> {
         match self {
-            Command::Install { endpoint, sid } => vec![
-                "install".into(),
-                "--endpoint".into(),
-                endpoint.id.clone(),
-                "--sid".into(),
-                sid.clone(),
-            ],
+            Command::Install { endpoints, sid } => {
+                let mut args = vec!["install".to_owned()];
+                for endpoint in endpoints {
+                    args.push("--endpoint".to_owned());
+                    args.push(endpoint.id.clone());
+                }
+                args.push("--sid".to_owned());
+                args.push(sid.clone());
+                args
+            }
             Command::Uninstall => vec!["uninstall".into()],
             Command::Repair => vec!["repair".into()],
             Command::Status => vec!["status".into()],
@@ -83,8 +93,14 @@ impl Command {
 
 /// The usage text.
 pub const USAGE: &str =
-    "usage: lc-mic-setup install --endpoint <capture endpoint id> --sid <user SID>
+    "usage: lc-mic-setup install --endpoint <capture endpoint id> [--endpoint <id>...] --sid <user SID>
        lc-mic-setup uninstall | repair | status | disable | enable";
+
+/// Most microphones one `install` takes: the shared section has a reader
+/// slot for two processing modes of each (an application in communications
+/// mode beside another in default mode), so every one of them can carry the
+/// soundboard at once.
+pub const MAX_ENDPOINTS: usize = lc_mic_ring::MAX_READERS / 2;
 
 /// Parses the arguments after the program name.
 pub fn parse_args(args: &[String]) -> Result<Command, String> {
@@ -98,28 +114,39 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
     };
     match verb.as_str() {
         "install" => {
-            let mut endpoint = None;
+            let mut endpoints: Vec<EndpointId> = Vec::new();
             let mut sid = None;
             let mut it = rest.iter();
             while let Some(flag) = it.next() {
                 let value = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
-                let slot = match flag.as_str() {
-                    "--endpoint" => &mut endpoint,
-                    "--sid" => &mut sid,
+                match flag.as_str() {
+                    "--endpoint" => {
+                        let endpoint = parse_endpoint(value)
+                            .ok_or_else(|| format!("not a capture endpoint id: {value}"))?;
+                        if endpoints.iter().any(|e| e.guid == endpoint.guid) {
+                            return Err(format!("{value} given twice"));
+                        }
+                        if endpoints.len() == MAX_ENDPOINTS {
+                            return Err(format!("at most {MAX_ENDPOINTS} microphones"));
+                        }
+                        endpoints.push(endpoint);
+                    }
+                    "--sid" => {
+                        if sid.replace(value.clone()).is_some() {
+                            return Err("--sid given twice".to_owned());
+                        }
+                    }
                     other => return Err(format!("unknown option {other}")),
-                };
-                if slot.replace(value.clone()).is_some() {
-                    return Err(format!("{flag} given twice"));
                 }
             }
-            let endpoint = endpoint.ok_or("--endpoint is required")?;
-            let endpoint = parse_endpoint(&endpoint)
-                .ok_or_else(|| format!("not a capture endpoint id: {endpoint}"))?;
+            if endpoints.is_empty() {
+                return Err("--endpoint is required".to_owned());
+            }
             let sid = sid.ok_or("--sid is required")?;
             if !is_valid_sid(&sid) {
                 return Err(format!("not a SID: {sid}"));
             }
-            Ok(Command::Install { endpoint, sid })
+            Ok(Command::Install { endpoints, sid })
         }
         "uninstall" => simple(Command::Uninstall),
         "repair" => simple(Command::Repair),

@@ -133,6 +133,8 @@ function syncLogo() {
 // page scrolls to it (a section near the bottom may never reach the top), until
 // the user scrolls by hand.
 let pinnedSection = null;
+// Heading id of the section `openSettingsAt` goes to once it is painted.
+let revealingSection = null;
 let navFrame = null;
 const navWiredViews = new WeakSet();
 // Heading id and title of every node `section()` built: the sidebar reads them
@@ -263,6 +265,7 @@ function wireSettingsNav() {
   for (const type of ['wheel', 'touchstart', 'pointerdown', 'keydown']) {
     view.addEventListener(type, () => {
       pinnedSection = null;
+      revealingSection = null;
     }, { passive: true });
   }
   window.addEventListener('resize', () => scheduleNavUpdate({ place: true }));
@@ -306,6 +309,7 @@ export function sectionNav(children, { head = null } = {}) {
 
 export function openSettings() {
   pinnedSection = null;
+  revealingSection = null;
   forgetMicPick();
   state.page = 'settings';
   // Microphones come and go: read the soundboard microphone state again,
@@ -319,6 +323,31 @@ export function openSettings() {
   loadShortcutConflicts();
   // An entry starts the level meter again, even one the shell ended.
   followMeterPage('entry');
+}
+
+// Opens the page on the section titled `title`, as its sidebar link does
+// (the Soundboard tab's « Régler » opens « Micro (soundboard) »). A page
+// still loading shows its sections later: the first paint that has the
+// section goes there.
+export function openSettingsAt(title) {
+  openSettings();
+  revealingSection = sectionId(title);
+  revealSection();
+}
+
+// renderView calls this once the page and its scroll position are in
+// place: the section `openSettingsAt` waits for is revealed by the first
+// paint that has it.
+export function revealSection() {
+  const heading = revealingSection ? document.getElementById(revealingSection) : null;
+  const target = heading && heading.closest('.settings-section');
+  if (!target || state.page !== 'settings') {
+    return;
+  }
+  pinnedSection = revealingSection;
+  revealingSection = null;
+  markCurrentSection(pinnedSection);
+  target.scrollIntoView({ block: 'start', behavior: 'auto' });
 }
 
 // The shell pushes the list again whenever it changes.

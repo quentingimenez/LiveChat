@@ -10,7 +10,12 @@
 //!   meter at a time: a second start renews the lease and keeps the stream
 //!   open, unless the APO went off meanwhile (the stream then closes). The
 //!   stream closes on `soundboard_meter_stop`, when the lease runs out and
-//!   at shutdown; nothing else opens the microphone.
+//!   at shutdown; nothing else opens the microphone. A stream lost while the
+//!   run goes on (the audio service restarted after a change of the
+//!   microphone component, the microphone reset) closes, and opens again
+//!   after a wait that grows up to [`REOPEN_LAST_MS`]: after each open that
+//!   failed, and each stream lost before it held for [`STEADY_MS`]. A
+//!   stream that gives no packet for [`QUIET_LIMIT_MS`] counts as lost.
 //! - [`Levels`]: what `soundboard_levels_get` gives.
 
 use std::sync::mpsc;
@@ -87,7 +92,8 @@ pub enum MeterVoice {
     /// The APO is there but off (kill switch) or needs a repair: its tap
     /// carries no voice, so the microphone is not opened.
     ApoDisabled,
-    /// The APO's microphone would not open.
+    /// The APO's microphone would not open, or none of the equipped ones is
+    /// plugged in and enabled in Windows.
     MicFailed,
     /// The board is hidden or minimised: nothing runs nor opens. Not a
     /// failure: the page starts the meter again when the board shows.
@@ -134,33 +140,112 @@ impl Levels {
     }
 }
 
-/// The microphone the meter opens: the one the APO is set on, when the
-/// APO runs (off by its kill switch or needing a repair, its tap carries no
-/// voice: the microphone would be opened for nothing).
+/// The microphone the meter opens: the one « Suivre ma voix » listens to
+/// ([`MicSetupView::voice_endpoint`]), when the APO runs (off by its kill
+/// switch or needing a repair, its tap carries no voice: the microphone
+/// would be opened for nothing). Equipped microphones all unplugged or
+/// disabled in Windows cannot be opened.
 pub fn voice_endpoint(view: &MicSetupView) -> Result<&str, MeterVoice> {
-    let endpoint = view.endpoint.as_deref().ok_or(MeterVoice::ApoMissing)?;
+    if !view.devices.iter().any(|device| device.equipped) {
+        return Err(MeterVoice::ApoMissing);
+    }
     if view.disabled || view.needs_repair {
         return Err(MeterVoice::ApoDisabled);
     }
-    Ok(endpoint)
+    view.voice_endpoint.as_deref().ok_or(MeterVoice::MicFailed)
+}
+
+/// The microphone the meter opens ([`voice_endpoint`]). When the helper
+/// failed (the view knows nothing of the microphones): Windows' default
+/// microphone while an APO stream runs on it, `equipped_default` (the
+/// component is on it, and the voice thread follows it meanwhile), else
+/// what the view says.
+pub fn meter_mic(
+    view: &MicSetupView,
+    equipped_default: impl FnOnce() -> Option<String>,
+) -> Result<String, MeterVoice> {
+    if view.unavailable_reason.is_some() {
+        if let Some(id) = equipped_default() {
+            return Ok(id);
+        }
+    }
+    voice_endpoint(view).map(str::to_owned)
+}
+
+/// A drain that failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrainFault {
+    /// The stream will never capture again (the audio service restarted,
+    /// the microphone went away): it closes and opens again.
+    Lost,
+    /// A failure that may pass: the stream stays open. One that comes back
+    /// [`PASSING_LIMIT`] drains in a row counts as [`DrainFault::Lost`].
+    Passing,
 }
 
 /// A capture stream the meter empties.
 pub trait Drain {
-    /// Throws away what was captured since the last call.
-    fn drain(&mut self);
+    /// Throws away what was captured since the last call: how many packets.
+    fn drain(&mut self) -> Result<u32, DrainFault>;
 }
 
 #[cfg(windows)]
 impl Drain for lc_win_audio::capture::CaptureStream {
-    fn drain(&mut self) {
-        lc_win_audio::capture::CaptureStream::drain(self);
+    fn drain(&mut self) -> Result<u32, DrainFault> {
+        use lc_win_audio::capture::DrainError;
+        lc_win_audio::capture::CaptureStream::drain(self).map_err(|error| match error {
+            DrainError::Lost(code) => {
+                tracing::warn!(%code, "micro du vu-mètre perdu");
+                DrainFault::Lost
+            }
+            DrainError::Passing(code) => {
+                tracing::debug!(%code, "micro du vu-mètre illisible");
+                DrainFault::Passing
+            }
+        })
     }
 }
 
 /// No stream (the meter without a microphone).
 impl Drain for std::convert::Infallible {
-    fn drain(&mut self) {}
+    fn drain(&mut self) -> Result<u32, DrainFault> {
+        match *self {}
+    }
+}
+
+/// Failed drains in a row after which a failure that "may pass" counts as
+/// the stream lost: 1 s at [`DRAIN_PERIOD`].
+pub const PASSING_LIMIT: u32 = 50;
+/// The wait before a lost stream opens again (ms, by the meter's clock);
+/// doubled after each open that fails, up to [`REOPEN_LAST_MS`]: never a
+/// fast loop while the audio service restarts.
+pub const REOPEN_FIRST_MS: u64 = 500;
+/// The longest wait between two opens of a lost stream (ms).
+pub const REOPEN_LAST_MS: u64 = 8_000;
+/// A stream that lived this long held: its loss starts the waits from
+/// [`REOPEN_FIRST_MS`] again. One lost sooner counts as an open that
+/// failed, so that a stream lost each time it opens never loops fast.
+pub const STEADY_MS: u64 = REOPEN_LAST_MS;
+/// A stream that gives no packet for longer than this once packets came
+/// is lost (ms; [`FIRST_PACKET_GRACE_MS`] before the first): one that runs
+/// gives one every device period (10 ms or so), silence included, and one
+/// that stalls without a failure would keep the APO from running until
+/// the lease ends.
+pub const QUIET_LIMIT_MS: u64 = 1_000;
+/// The time a stream opened has for its first packet (ms), before
+/// [`QUIET_LIMIT_MS`] applies: a Bluetooth headset sets its hands-free
+/// link up first, which can take seconds, and closing the stream
+/// meanwhile drops the link, so that it would start over and never hold.
+pub const FIRST_PACKET_GRACE_MS: u64 = 4_000;
+
+/// The wait before the next open of a lost stream, after `failed_opens`
+/// opens failed since the last stream that held ([`STEADY_MS`]), a stream
+/// lost sooner counting as one.
+pub fn reopen_delay_ms(failed_opens: u32) -> u64 {
+    REOPEN_FIRST_MS
+        .checked_shl(failed_opens)
+        .filter(|delay| *delay >> failed_opens == REOPEN_FIRST_MS)
+        .map_or(REOPEN_LAST_MS, |delay| delay.min(REOPEN_LAST_MS))
 }
 
 /// The meter's clock (ms, monotonic).
@@ -248,13 +333,14 @@ impl Meter {
     /// read just before (`Some`: the APO is missing or off): a stream still
     /// open closes and the meter runs on for the sounds alone. Without a
     /// stream open, `open` (on the meter's thread) opens the voice's
-    /// microphone; the sounds' level is measured either way. `open` must not
-    /// wait on anything slow (the helper runs before): the lock held
-    /// meanwhile blocks [`Meter::stop`] and the app's shutdown.
+    /// microphone, and opens it again when the stream is lost; the sounds'
+    /// level is measured either way. `open` must not wait on anything slow
+    /// (the helper runs before): the lock held meanwhile blocks
+    /// [`Meter::stop`] and the app's shutdown.
     pub fn start<S, F>(&self, off: Option<MeterVoice>, open: F) -> MeterVoice
     where
         S: Drain,
-        F: FnOnce() -> Result<S, MeterVoice> + Send + 'static,
+        F: FnMut() -> Result<S, MeterVoice> + Send + 'static,
     {
         let mut thread = self.thread();
         {
@@ -333,24 +419,37 @@ impl Meter {
 
 /// The meter's thread: opens the stream, then empties it every
 /// [`DRAIN_PERIOD`] until the run ends; the stream closes when it returns.
+/// A stream lost meanwhile (the audio service restarted after a change of
+/// the microphone component…) closes and opens again after
+/// [`reopen_delay_ms`], for as long as the run goes on.
 fn hold<S: Drain>(
     shared: &Shared,
-    open: impl FnOnce() -> Result<S, MeterVoice>,
+    mut open: impl FnMut() -> Result<S, MeterVoice>,
     opened: &mpsc::SyncSender<Result<(), MeterVoice>>,
 ) {
     let mut stream = match open() {
-        Ok(stream) => stream,
+        Ok(stream) => Some(stream),
         Err(voice) => {
             let _sent = opened.send(Err(voice));
             return;
         }
     };
+    // When the stream was opened, read before the start waiting for it
+    // hears of it: a clock the caller moves at once never makes the stream
+    // younger than it is.
+    let mut opened_at = shared.now_ms();
     {
         let mut run = shared.run();
         run.capturing = true;
         run.release = false;
     }
     let _sent = opened.send(Ok(()));
+    // Failures in a row that may pass, opens failed since the last stream
+    // that held ([`reopen_delay_ms`]), when the stream is to be opened
+    // again, when its last packet came (by the meter's clock), and how
+    // long it may give none: its first packet's grace until one came.
+    let (mut passing, mut failed_opens, mut reopen_at) = (0u32, 0u32, 0u64);
+    let (mut heard_at, mut quiet_limit) = (opened_at, FIRST_PACKET_GRACE_MS);
     loop {
         {
             let mut run = shared.run();
@@ -370,7 +469,57 @@ fn hold<S: Drain>(
                 .wait_timeout(run, DRAIN_PERIOD)
                 .unwrap_or_else(PoisonError::into_inner);
         }
-        stream.drain();
+        let Some(open_stream) = stream.as_mut() else {
+            let now = shared.now_ms();
+            // The run may have ended during the wait: never open after it.
+            let goes_on = || {
+                let run = shared.run();
+                !run.release && run.session.running(now)
+            };
+            if now >= reopen_at && goes_on() {
+                match open() {
+                    Ok(fresh) => {
+                        tracing::info!(failed_opens, "micro du vu-mètre rouvert");
+                        stream = Some(fresh);
+                        (opened_at, heard_at) = (now, now);
+                        quiet_limit = FIRST_PACKET_GRACE_MS;
+                    }
+                    Err(_) => {
+                        failed_opens = failed_opens.saturating_add(1);
+                        reopen_at = now.saturating_add(reopen_delay_ms(failed_opens));
+                    }
+                }
+            }
+            continue;
+        };
+        let now = shared.now_ms();
+        let lost = match open_stream.drain() {
+            Ok(packets) => {
+                passing = 0;
+                if packets > 0 {
+                    (heard_at, quiet_limit) = (now, QUIET_LIMIT_MS);
+                }
+                false
+            }
+            Err(DrainFault::Passing) => {
+                passing = passing.saturating_add(1);
+                passing >= PASSING_LIMIT
+            }
+            Err(DrainFault::Lost) => true,
+        } || now.saturating_sub(heard_at) > quiet_limit;
+        if lost {
+            // Closed now; opened again once the wait is over. A stream
+            // lost before it held counts as an open that failed.
+            stream = None;
+            passing = 0;
+            failed_opens = if now.saturating_sub(opened_at) >= STEADY_MS {
+                0
+            } else {
+                failed_opens.saturating_add(1)
+            };
+            reopen_at = now.saturating_add(reopen_delay_ms(failed_opens));
+            tracing::warn!(failed_opens, "micro du vu-mètre perdu : il sera rouvert");
+        }
     }
 }
 
@@ -382,6 +531,7 @@ mod tests {
 
     use super::*;
     use crate::config::MicLevelMode;
+    use crate::soundboard::mic_setup::MicDevice;
 
     #[test]
     fn a_meter_lease_ends_2_s_after_the_last_start_or_renewal() {
@@ -541,11 +691,31 @@ mod tests {
 
     #[test]
     fn the_meter_opens_the_apo_microphone_or_says_it_is_missing() {
+        let mic = |id: &str, unplugged: bool| MicDevice {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            default: false,
+            equipped: true,
+            lost: false,
+            unplugged,
+            disabled: false,
+        };
+        // The microphone the voice is heard on, not the first equipped.
         let view = MicSetupView {
-            endpoint: Some("{0.0.1.00000000}.{mic}".to_owned()),
+            devices: vec![
+                mic("{0.0.1.00000000}.{first}", false),
+                mic("{0.0.1.00000000}.{mic}", false),
+            ],
+            voice_endpoint: Some("{0.0.1.00000000}.{mic}".to_owned()),
             ..MicSetupView::default()
         };
         assert_eq!(voice_endpoint(&view), Ok("{0.0.1.00000000}.{mic}"));
+        // Equipped, but none can be heard (unplugged): nothing to open.
+        let away = MicSetupView {
+            devices: vec![mic("{0.0.1.00000000}.{gone}", true)],
+            ..MicSetupView::default()
+        };
+        assert_eq!(voice_endpoint(&away), Err(MeterVoice::MicFailed));
         assert_eq!(
             voice_endpoint(&MicSetupView::default()),
             Err(MeterVoice::ApoMissing)
@@ -569,6 +739,45 @@ mod tests {
         assert_eq!(voice_endpoint(&gone), Err(MeterVoice::ApoMissing));
     }
 
+    /// The helper failed: the meter opens Windows' default microphone while
+    /// an APO stream runs on it (the voice thread follows it then), else it
+    /// says the APO is missing as before. The helper's answer wins.
+    #[test]
+    fn with_the_helper_failed_the_meter_opens_the_equipped_default() {
+        const DEFAULT: &str = "{0.0.1.00000000}.{default}";
+        const MIC: &str = "{0.0.1.00000000}.{mic}";
+        let failed = MicSetupView {
+            unavailable_reason: Some("status_failed".to_owned()),
+            ..MicSetupView::default()
+        };
+        let default = || Some(DEFAULT.to_owned());
+        assert_eq!(meter_mic(&failed, default), Ok(DEFAULT.to_owned()));
+        assert_eq!(meter_mic(&failed, || None), Err(MeterVoice::ApoMissing));
+        // The helper answered: its microphone; the default is not looked at.
+        let answered = MicSetupView {
+            devices: vec![MicDevice {
+                id: MIC.to_owned(),
+                name: MIC.to_owned(),
+                default: false,
+                equipped: true,
+                lost: false,
+                unplugged: false,
+                disabled: false,
+            }],
+            voice_endpoint: Some(MIC.to_owned()),
+            ..MicSetupView::default()
+        };
+        assert_eq!(
+            meter_mic(&answered, || panic!("the default looked at")),
+            Ok(MIC.to_owned())
+        );
+        assert_eq!(
+            meter_mic(&MicSetupView::default(), default),
+            Err(MeterVoice::ApoMissing),
+            "the helper said no microphone is equipped"
+        );
+    }
+
     /// A stream that counts its drains and says when it is closed.
     struct FakeStream {
         drains: Arc<AtomicUsize>,
@@ -576,8 +785,9 @@ mod tests {
     }
 
     impl Drain for FakeStream {
-        fn drain(&mut self) {
+        fn drain(&mut self) -> Result<u32, DrainFault> {
             self.drains.fetch_add(1, Ordering::SeqCst);
+            Ok(1)
         }
     }
 
@@ -602,7 +812,7 @@ mod tests {
             }
         }
 
-        fn open(&self) -> impl FnOnce() -> Result<FakeStream, MeterVoice> + Send + 'static {
+        fn open(&self) -> impl FnMut() -> Result<FakeStream, MeterVoice> + Send + 'static {
             let (drains, closed, opens) = (
                 Arc::clone(&self.drains),
                 Arc::clone(&self.closed),
@@ -610,9 +820,396 @@ mod tests {
             );
             move || {
                 opens.fetch_add(1, Ordering::SeqCst);
-                Ok(FakeStream { drains, closed })
+                Ok(FakeStream {
+                    drains: Arc::clone(&drains),
+                    closed: Arc::clone(&closed),
+                })
             }
         }
+    }
+
+    /// Streams whose drains fail as scripted (`Ok` once the script is
+    /// done, with a packet unless `quiet`), and whose opens fail as many
+    /// times as asked.
+    #[derive(Clone, Default)]
+    struct Faulty {
+        script: Arc<Mutex<std::collections::VecDeque<DrainFault>>>,
+        quiet: Arc<AtomicBool>,
+        drains: Arc<AtomicUsize>,
+        opens: Arc<AtomicUsize>,
+        failing_opens: Arc<AtomicUsize>,
+        closes: Arc<AtomicUsize>,
+    }
+
+    struct FaultyStream(Faulty);
+
+    impl Drain for FaultyStream {
+        fn drain(&mut self) -> Result<u32, DrainFault> {
+            self.0.drains.fetch_add(1, Ordering::SeqCst);
+            match self.0.script.lock().unwrap().pop_front() {
+                Some(fault) => Err(fault),
+                None => Ok(u32::from(!self.0.quiet.load(Ordering::SeqCst))),
+            }
+        }
+    }
+
+    impl Drop for FaultyStream {
+        fn drop(&mut self) {
+            self.0.closes.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    impl Faulty {
+        fn fail(&self, faults: impl IntoIterator<Item = DrainFault>) {
+            self.script.lock().unwrap().extend(faults);
+        }
+
+        fn opens(&self) -> usize {
+            self.opens.load(Ordering::SeqCst)
+        }
+
+        fn closes(&self) -> usize {
+            self.closes.load(Ordering::SeqCst)
+        }
+
+        /// The script played to its end.
+        fn played(&self) -> bool {
+            self.script.lock().unwrap().is_empty()
+        }
+
+        fn open(&self) -> impl FnMut() -> Result<FaultyStream, MeterVoice> + Send + 'static {
+            let faulty = self.clone();
+            move || {
+                faulty.opens.fetch_add(1, Ordering::SeqCst);
+                let failing = faulty.failing_opens.load(Ordering::SeqCst);
+                if failing > 0 {
+                    faulty.failing_opens.store(failing - 1, Ordering::SeqCst);
+                    return Err(MeterVoice::MicFailed);
+                }
+                Ok(FaultyStream(faulty.clone()))
+            }
+        }
+    }
+
+    /// The meter's thread takes several of its turns.
+    fn turns() {
+        std::thread::sleep(DRAIN_PERIOD * 4);
+    }
+
+    /// The meter's thread drained the stream since this call.
+    fn drained(faulty: &Faulty) {
+        let drains = faulty.drains.load(Ordering::SeqCst);
+        eventually("the stream is not emptied", || {
+            faulty.drains.load(Ordering::SeqCst) > drains + 1
+        });
+    }
+
+    /// The clock moves to `ms` by steps the lease outlives (renewed at
+    /// each), the meter's thread taking its turns at each.
+    fn advance(meter: &Meter, now: &AtomicU64, ms: u64) {
+        let mut at = now.load(Ordering::SeqCst);
+        loop {
+            at = (at + 1_000).min(ms);
+            now.store(at, Ordering::SeqCst);
+            assert!(meter.renew(), "the lease ran out at {at} ms");
+            turns();
+            if at >= ms {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn a_lost_stream_closes_and_opens_again_after_a_wait() {
+        let (meter, now) = manual_meter();
+        let faulty = Faulty::default();
+        assert_eq!(meter.start(None, faulty.open()), MeterVoice::Ok);
+        advance(&meter, &now, STEADY_MS);
+        faulty.fail([DrainFault::Lost]);
+        eventually("the lost stream stays open", || faulty.closes() == 1);
+        turns();
+        assert_eq!(faulty.opens(), 1, "opened again without a wait");
+        now.store(STEADY_MS + REOPEN_FIRST_MS - 1, Ordering::SeqCst);
+        turns();
+        assert_eq!(faulty.opens(), 1, "opened again before the wait ended");
+        now.store(STEADY_MS + REOPEN_FIRST_MS, Ordering::SeqCst);
+        eventually("not opened again", || faulty.opens() == 2);
+        let drains = faulty.drains.load(Ordering::SeqCst);
+        eventually("the new stream is not emptied", || {
+            faulty.drains.load(Ordering::SeqCst) > drains + 1
+        });
+        assert_eq!(faulty.closes(), 1, "the new stream closed");
+        assert!(meter.running());
+        meter.stop();
+        assert_eq!(faulty.closes(), 2, "the new stream outlives the stop");
+    }
+
+    #[test]
+    fn a_failure_that_passes_keeps_the_stream_open() {
+        let (meter, _now) = manual_meter();
+        let faulty = Faulty::default();
+        assert_eq!(meter.start(None, faulty.open()), MeterVoice::Ok);
+        let almost = (PASSING_LIMIT - 1) as usize;
+        faulty.fail(std::iter::repeat_n(DrainFault::Passing, almost));
+        eventually("the failures never end", || faulty.played());
+        // One drain that works between two runs of failures.
+        let drains = faulty.drains.load(Ordering::SeqCst);
+        eventually("no drain after the failures", || {
+            faulty.drains.load(Ordering::SeqCst) > drains
+        });
+        faulty.fail(std::iter::repeat_n(DrainFault::Passing, almost));
+        eventually("the failures never end", || faulty.played());
+        turns();
+        assert_eq!(
+            faulty.closes(),
+            0,
+            "a failure that passes closed the stream"
+        );
+        assert_eq!(faulty.opens(), 1);
+        meter.stop();
+        assert_eq!(faulty.closes(), 1);
+    }
+
+    #[test]
+    fn a_failure_that_never_passes_counts_as_the_stream_lost() {
+        let (meter, now) = manual_meter();
+        let faulty = Faulty::default();
+        assert_eq!(meter.start(None, faulty.open()), MeterVoice::Ok);
+        advance(&meter, &now, STEADY_MS);
+        faulty.fail(std::iter::repeat_n(
+            DrainFault::Passing,
+            PASSING_LIMIT as usize,
+        ));
+        eventually("the stream stays open", || faulty.closes() == 1);
+        now.store(STEADY_MS + REOPEN_FIRST_MS, Ordering::SeqCst);
+        eventually("not opened again", || faulty.opens() == 2);
+        meter.stop();
+    }
+
+    #[test]
+    fn opening_a_lost_stream_again_waits_longer_after_each_failure_up_to_a_bound() {
+        assert_eq!(
+            (0..7).map(reopen_delay_ms).collect::<Vec<_>>(),
+            [500, 1_000, 2_000, 4_000, 8_000, 8_000, 8_000]
+        );
+        for failed in [63, 64, 65, u32::MAX] {
+            assert_eq!(reopen_delay_ms(failed), REOPEN_LAST_MS, "{failed}");
+        }
+        let (meter, now) = manual_meter();
+        let faulty = Faulty::default();
+        assert_eq!(meter.start(None, faulty.open()), MeterVoice::Ok);
+        advance(&meter, &now, STEADY_MS);
+        faulty.failing_opens.store(2, Ordering::SeqCst);
+        faulty.fail([DrainFault::Lost]);
+        eventually("the lost stream stays open", || faulty.closes() == 1);
+        // Lost once it held: tried 500 ms after (fails), 1 500 (fails),
+        // then 3 500.
+        let at = |ms: u64| {
+            now.store(STEADY_MS + ms, Ordering::SeqCst);
+            assert!(meter.renew(), "the lease ran out at {ms} ms");
+            turns();
+            faulty.opens()
+        };
+        assert_eq!(at(499), 1);
+        assert_eq!(at(500), 2, "not tried after the first wait");
+        assert_eq!(at(1_499), 2, "tried again before 1 s");
+        assert_eq!(at(1_500), 3, "not tried after 1 s");
+        assert_eq!(at(3_499), 3, "tried again before 2 s");
+        assert_eq!(at(3_500), 4, "not tried after 2 s");
+        assert_eq!(at(5_000), 4, "a stream open is opened again");
+        assert_eq!(faulty.closes(), 1);
+        meter.stop();
+        assert_eq!(faulty.closes(), 2);
+    }
+
+    /// Streams that open and are lost at once (a device that fails each
+    /// time it starts): each wait is longer, up to the bound, never a loop
+    /// every 500 ms; a stream that held starts them again.
+    #[test]
+    fn streams_lost_at_once_wait_longer_each_time_until_one_holds() {
+        let (meter, now) = manual_meter();
+        let faulty = Faulty::default();
+        assert_eq!(meter.start(None, faulty.open()), MeterVoice::Ok);
+        faulty.fail([DrainFault::Lost; 4]);
+        eventually("the lost stream stays open", || faulty.closes() == 1);
+        // Lost at 0 ms: opened (and lost) again at 1 000, 3 000, 7 000,
+        // then at 15 000 for good.
+        let at = |ms: u64| {
+            advance(&meter, &now, ms);
+            faulty.opens()
+        };
+        assert_eq!(at(999), 1, "opened again before the wait");
+        assert_eq!(at(1_000), 2, "not opened again after 1 s");
+        assert_eq!(at(2_999), 2, "opened again before 2 s");
+        assert_eq!(at(3_000), 3, "not opened again after 2 s");
+        assert_eq!(at(6_999), 3, "opened again before 4 s");
+        assert_eq!(at(7_000), 4, "not opened again after 4 s");
+        assert_eq!(at(14_999), 4, "opened again before 8 s");
+        assert_eq!(at(15_000), 5, "not opened again after 8 s");
+        assert_eq!(faulty.closes(), 4);
+        // Lost 1 ms before it held: still the longest wait.
+        advance(&meter, &now, 15_000 + STEADY_MS - 1);
+        faulty.fail([DrainFault::Lost]);
+        eventually("the lost stream stays open", || faulty.closes() == 5);
+        let lost = 15_000 + STEADY_MS - 1;
+        assert_eq!(at(lost + REOPEN_LAST_MS - 1), 5, "a short wait");
+        assert_eq!(at(lost + REOPEN_LAST_MS), 6);
+        // It held: the waits start again.
+        let opened = lost + REOPEN_LAST_MS;
+        advance(&meter, &now, opened + STEADY_MS);
+        faulty.fail([DrainFault::Lost]);
+        eventually("the lost stream stays open", || faulty.closes() == 6);
+        let lost = opened + STEADY_MS;
+        assert_eq!(at(lost + REOPEN_FIRST_MS - 1), 6);
+        assert_eq!(
+            at(lost + REOPEN_FIRST_MS),
+            7,
+            "the waits did not start again"
+        );
+        meter.stop();
+    }
+
+    /// A stream that gives no packet for more than a second once packets
+    /// came is lost (a device that stalls without a failure): closed, and
+    /// opened again after the wait; packets keep it open however long it
+    /// runs.
+    #[test]
+    fn a_stream_quiet_for_over_a_second_is_lost() {
+        let (meter, now) = manual_meter();
+        let faulty = Faulty::default();
+        assert_eq!(meter.start(None, faulty.open()), MeterVoice::Ok);
+        advance(&meter, &now, STEADY_MS);
+        assert_eq!(faulty.closes(), 0, "a stream giving packets was lost");
+        faulty.quiet.store(true, Ordering::SeqCst);
+        turns();
+        advance(&meter, &now, STEADY_MS + QUIET_LIMIT_MS);
+        assert_eq!(faulty.closes(), 0, "lost after a second of quiet");
+        let lost = STEADY_MS + QUIET_LIMIT_MS + 1;
+        advance(&meter, &now, lost);
+        eventually("the quiet stream stays open", || faulty.closes() == 1);
+        advance(&meter, &now, lost + REOPEN_FIRST_MS - 1);
+        assert_eq!(faulty.opens(), 1, "opened again before the wait");
+        // The new stream gives packets, then none: lost a second after
+        // the last, before it held, and the wait is longer.
+        faulty.quiet.store(false, Ordering::SeqCst);
+        let reopened = lost + REOPEN_FIRST_MS;
+        advance(&meter, &now, reopened);
+        assert_eq!(faulty.opens(), 2, "not opened again");
+        drained(&faulty);
+        faulty.quiet.store(true, Ordering::SeqCst);
+        turns();
+        advance(&meter, &now, reopened + QUIET_LIMIT_MS);
+        assert_eq!(faulty.closes(), 1, "the new stream lost before its second");
+        let lost = reopened + QUIET_LIMIT_MS + 1;
+        advance(&meter, &now, lost);
+        eventually("the quiet stream stays open", || faulty.closes() == 2);
+        faulty.quiet.store(false, Ordering::SeqCst);
+        advance(&meter, &now, lost + 2 * REOPEN_FIRST_MS - 1);
+        assert_eq!(faulty.opens(), 2, "opened again before the longer wait");
+        let reopened = lost + 2 * REOPEN_FIRST_MS;
+        advance(&meter, &now, reopened);
+        assert_eq!(faulty.opens(), 3, "not opened again");
+        advance(&meter, &now, reopened + 3 * QUIET_LIMIT_MS);
+        assert_eq!(faulty.closes(), 2, "a stream giving packets was lost");
+        meter.stop();
+    }
+
+    /// A device slow to give its first packet (a Bluetooth headset sets
+    /// its hands-free link up first) keeps its stream: closing it would
+    /// drop the link and start over, never holding. A stream opened again
+    /// has that time too.
+    #[test]
+    fn a_first_packet_seconds_after_the_open_keeps_the_stream() {
+        let (meter, now) = manual_meter();
+        let faulty = Faulty::default();
+        faulty.quiet.store(true, Ordering::SeqCst);
+        assert_eq!(meter.start(None, faulty.open()), MeterVoice::Ok);
+        advance(&meter, &now, 3_000);
+        assert_eq!(faulty.closes(), 0, "lost before its first packet came");
+        faulty.quiet.store(false, Ordering::SeqCst);
+        drained(&faulty);
+        let held = STEADY_MS + 3_000;
+        advance(&meter, &now, held);
+        assert_eq!(faulty.closes(), 0, "a stream giving packets was lost");
+        // Lost once it held: the stream opened again has the same time.
+        faulty.quiet.store(true, Ordering::SeqCst);
+        faulty.fail([DrainFault::Lost]);
+        eventually("the lost stream stays open", || faulty.closes() == 1);
+        let reopened = held + REOPEN_FIRST_MS;
+        advance(&meter, &now, reopened);
+        assert_eq!(faulty.opens(), 2, "not opened again");
+        advance(&meter, &now, reopened + 3_000);
+        assert_eq!(
+            faulty.closes(),
+            1,
+            "the new stream lost before its first packet came"
+        );
+        faulty.quiet.store(false, Ordering::SeqCst);
+        drained(&faulty);
+        advance(&meter, &now, reopened + 3_000 + STEADY_MS);
+        assert_eq!(faulty.closes(), 1, "a stream giving packets was lost");
+        meter.stop();
+    }
+
+    /// A stream that never gives a packet is lost once its first packet's
+    /// grace is over, and opened again after waits that grow: a device
+    /// that never starts never loops fast.
+    #[test]
+    fn a_stream_that_never_gives_a_packet_is_lost_after_the_grace() {
+        let (meter, now) = manual_meter();
+        let faulty = Faulty::default();
+        faulty.quiet.store(true, Ordering::SeqCst);
+        assert_eq!(meter.start(None, faulty.open()), MeterVoice::Ok);
+        advance(&meter, &now, FIRST_PACKET_GRACE_MS);
+        assert_eq!(faulty.closes(), 0, "lost before the grace was over");
+        let lost = FIRST_PACKET_GRACE_MS + 1;
+        advance(&meter, &now, lost);
+        eventually("the silent stream stays open", || faulty.closes() == 1);
+        // Lost before it held: opened again after 1 s, then 2 s.
+        advance(&meter, &now, lost + 2 * REOPEN_FIRST_MS - 1);
+        assert_eq!(faulty.opens(), 1, "opened again before the wait");
+        let reopened = lost + 2 * REOPEN_FIRST_MS;
+        advance(&meter, &now, reopened);
+        assert_eq!(faulty.opens(), 2, "not opened again");
+        advance(&meter, &now, reopened + FIRST_PACKET_GRACE_MS);
+        assert_eq!(
+            faulty.closes(),
+            1,
+            "the new stream lost before its grace was over"
+        );
+        let lost = reopened + FIRST_PACKET_GRACE_MS + 1;
+        advance(&meter, &now, lost);
+        eventually("the silent stream stays open", || faulty.closes() == 2);
+        advance(&meter, &now, lost + 4 * REOPEN_FIRST_MS - 1);
+        assert_eq!(faulty.opens(), 2, "opened again before the longer wait");
+        advance(&meter, &now, lost + 4 * REOPEN_FIRST_MS);
+        assert_eq!(faulty.opens(), 3, "not opened again");
+        meter.stop();
+    }
+
+    #[test]
+    fn a_stop_while_a_lost_stream_waits_ends_the_meter() {
+        let (meter, now) = manual_meter();
+        let faulty = Faulty::default();
+        assert_eq!(meter.start(None, faulty.open()), MeterVoice::Ok);
+        faulty.fail([DrainFault::Lost]);
+        eventually("the lost stream stays open", || faulty.closes() == 1);
+        meter.stop();
+        assert!(!meter.running());
+        now.store(REOPEN_LAST_MS, Ordering::SeqCst);
+        turns();
+        assert_eq!(faulty.opens(), 1, "opened again once stopped");
+        // So does the end of the lease.
+        let (meter, now) = manual_meter();
+        let faulty = Faulty::default();
+        assert_eq!(meter.start(None, faulty.open()), MeterVoice::Ok);
+        faulty.fail([DrainFault::Lost]);
+        eventually("the lost stream stays open", || faulty.closes() == 1);
+        now.store(METER_LEASE_MS, Ordering::SeqCst);
+        turns();
+        assert!(!meter.running());
+        assert_eq!(faulty.opens(), 1, "opened again once the lease ran out");
+        meter.stop();
     }
 
     fn eventually(what: &str, done: impl Fn() -> bool) {

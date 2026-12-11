@@ -1,10 +1,11 @@
 //! Property tests of the mic ring.
 //!
-//! - Model: random interleavings of `produce` and `process_block` for one to
-//!   three readers, against one `VecDeque` per reader holding the samples it
-//!   is owed. Every reader gets every sample written after it joined, in
-//!   order, exactly once (or skips to live after falling a whole ring
-//!   behind), and the counters match.
+//! - Model: random interleavings of `produce`, `process_block` and streams
+//!   ending and starting again, for one to three readers at random rates,
+//!   against one `VecDeque` per reader holding the samples it is owed. Every
+//!   reader gets every sample written for it since it joined, in order,
+//!   exactly once and nothing else, is never owed more than half its ring,
+//!   and the counters match.
 //! - Hostile section: any value in any header field or ring cell never makes
 //!   a side panic, never yields a non-finite sample, and the first block
 //!   after a claim leaves the microphone bit-exact unless it mixes.
@@ -16,36 +17,66 @@
 use std::collections::VecDeque;
 
 use lc_mic_ring::{
-    is_valid_sid, process_block, produce, read_tap, section_sddl, set_gain, set_voice_muted,
-    snapshot, Block, OwnedRing, Reader, MAX_SAMPLE, RAMP_MS,
+    beat, is_valid_sid, process_block, produce, read_tap, section_sddl, set_gain, set_voice_muted,
+    snapshot, Block, OwnedRing, Reader, View, MAX_SAMPLE, RAMP_MS,
 };
 use proptest::prelude::*;
 
 const RATE: u32 = 48_000;
+/// The claiming process (a live one: nothing here frees its claims).
+const PID: u32 = 4_242;
 const RING: usize = 32;
 
 #[derive(Debug, Clone)]
 enum Op {
-    Produce { target: u64, playing: bool },
-    Process { reader: usize, frames: usize },
+    Produce {
+        target: u64,
+        playing: bool,
+    },
+    Process {
+        reader: usize,
+        frames: usize,
+    },
+    /// The reader's stream ends, and a new one takes a slot.
+    Rejoin {
+        reader: usize,
+    },
 }
 
 fn op(readers: usize) -> impl Strategy<Value = Op> {
     prop_oneof![
-        (0u64..40, any::<bool>()).prop_map(|(target, playing)| Op::Produce { target, playing }),
-        (0..readers, 0usize..40).prop_map(|(reader, frames)| Op::Process { reader, frames }),
+        4 => (0u64..40, any::<bool>()).prop_map(|(target, playing)| Op::Produce { target, playing }),
+        4 => (0..readers, 0usize..40).prop_map(|(reader, frames)| Op::Process { reader, frames }),
+        1 => (0..readers).prop_map(|reader| Op::Rejoin { reader }),
     ]
 }
 
-fn scenario() -> impl Strategy<Value = (usize, Vec<Op>)> {
-    (1usize..=3)
-        .prop_flat_map(|readers| (Just(readers), prop::collection::vec(op(readers), 0..120)))
+/// The readers' rates, and what they do.
+fn scenario() -> impl Strategy<Value = (Vec<u32>, Vec<Op>)> {
+    (1usize..=3).prop_flat_map(|readers| {
+        (
+            prop::collection::vec(
+                prop::sample::select(vec![8_000u32, 16_000, 44_100, 48_000]),
+                readers,
+            ),
+            prop::collection::vec(op(readers), 0..120),
+        )
+    })
 }
 
-/// Counters the model expects for one reader.
+/// Beats, then tops every live reader's ring up with `next()`.
+fn feed(view: &View<'_>, now_ms: u64, target: u64, playing: bool, mut next: impl FnMut() -> f32) {
+    for slot in beat(view, now_ms).into_iter().flatten() {
+        produce(view, slot, target, playing, &mut next);
+    }
+}
+
+/// What the model expects for one reader.
 #[derive(Default)]
 struct Owed {
     samples: VecDeque<f32>,
+    /// The producer plays into its slot.
+    playing: bool,
     frames: u64,
     played: u64,
     underrun: u64,
@@ -53,55 +84,58 @@ struct Owed {
 
 proptest! {
     #[test]
-    fn every_reader_gets_every_sample_in_order((count, ops) in scenario()) {
+    fn every_reader_gets_every_sample_in_order((rates, ops) in scenario()) {
         let owned = OwnedRing::with_sizes(RING, 64);
         let view = owned.view();
         view.reset();
         let mut readers: Vec<Reader> =
-            (0..count).map(|_| Reader::claim(&view, 1, RATE, 1).unwrap()).collect();
-        let mut owed: Vec<Owed> = (0..count).map(|_| Owed::default()).collect();
+            rates.iter().map(|&rate| Reader::claim(&view, 1, PID, rate, 1).unwrap()).collect();
+        let mut owed: Vec<Owed> = rates.iter().map(|_| Owed::default()).collect();
         let mut next_value = 0u32;
-        let mut playing = false;
         let mut beaten = false;
         // One millisecond per step: nobody times out within 120 steps.
         for (step, op) in ops.into_iter().enumerate() {
             let now = 2 + step as u64;
             match op {
                 Op::Produce { target, playing: on } => {
-                    let mut written = Vec::new();
-                    let produced = produce(&view, now, target, on, || {
-                        next_value += 1;
-                        let v = next_value as f32 / 1024.0;
-                        written.push(v);
-                        v
-                    });
-                    prop_assert_eq!(produced.written, written.len() as u64);
-                    prop_assert!(produced.written <= target.min(RING as u64 / 2));
-                    if !on {
-                        prop_assert_eq!(produced.written, 0);
+                    let slots = beat(&view, now);
+                    for ((reader, o), &rate) in readers.iter().zip(&mut owed).zip(&rates) {
+                        let slot = slots[reader.slot()];
+                        prop_assert_eq!(slot.map(|slot| slot.rate), Some(rate));
+                        let mut written = Vec::new();
+                        let count = produce(&view, slot.unwrap(), target, on, || {
+                            next_value += 1;
+                            let v = (next_value % 4_000 + 1) as f32 / 1024.0;
+                            written.push(v);
+                            v
+                        });
+                        prop_assert_eq!(count, written.len() as u64);
+                        prop_assert!(count <= target.min(RING as u64 / 2));
+                        if !on {
+                            prop_assert_eq!(count, 0);
+                        }
+                        o.samples.extend(written);
+                        // Never owed more than half its ring; topped up to the
+                        // target while playing.
+                        prop_assert!(o.samples.len() <= RING / 2);
+                        if on {
+                            prop_assert!(o.samples.len() as u64 >= target.min(RING as u64 / 2));
+                        }
+                        o.playing = on;
                     }
-                    for o in &mut owed {
-                        o.samples.extend(written.iter().copied());
-                    }
-                    // The lead reader (fewest samples owed) is never owed more
-                    // than half the ring.
-                    let lead = owed.iter().map(|o| o.samples.len()).min().unwrap_or(0);
-                    prop_assert!(lead <= RING / 2);
-                    if on {
-                        prop_assert!(lead as u64 >= target.min(RING as u64 / 2));
-                    }
-                    playing = on;
                     beaten = true;
+                }
+                Op::Rejoin { reader } => {
+                    readers[reader].release(&view);
+                    readers[reader] = Reader::claim(&view, now, PID, rates[reader], 1).unwrap();
+                    owed[reader] = Owed::default();
                 }
                 Op::Process { reader, frames } => {
                     let o = &mut owed[reader];
-                    if o.samples.len() > RING {
-                        o.samples.clear();
-                    }
                     let mut buf = vec![0.0f32; frames];
                     let block = process_block(&view, &mut readers[reader], now, &mut buf);
-                    // Nobody times out and every reader runs at the ring's rate:
-                    // the only non-mixing block is "no producer yet".
+                    // Nobody times out: the only non-mixing block is "no
+                    // producer yet".
                     let injected = match block {
                         Block::Mixed { injected } => {
                             prop_assert!(beaten);
@@ -120,7 +154,7 @@ proptest! {
                     }
                     o.frames += frames as u64;
                     o.played += injected as u64;
-                    if beaten && playing {
+                    if o.playing {
                         o.underrun += (frames - injected) as u64;
                     }
                 }
@@ -135,7 +169,7 @@ proptest! {
 
     #[test]
     fn a_hostile_section_never_breaks_either_side(
-        fields in prop::collection::vec(any::<u64>(), 96),
+        fields in prop::collection::vec(any::<u64>(), lc_mic_ring::header_layout().len()),
         cells in prop::collection::vec(any::<u32>(), 1..16),
         ring_len in 0usize..20,
         tap_len in 0usize..20,
@@ -147,14 +181,14 @@ proptest! {
         let owned = OwnedRing::with_sizes(ring_len, tap_len);
         let view = owned.view();
         view.reset();
-        let mut reader = Reader::claim(&view, now, RATE, channels).unwrap();
+        let mut reader = Reader::claim(&view, now, PID, RATE, channels).unwrap();
         set_voice_muted(&view, muted);
         let all = view.fields();
         prop_assert!(all.len() <= fields.len());
         for (field, value) in all.iter().zip(&fields) {
             field.store(*value);
         }
-        for (cell, bits) in view.ring().iter().chain(view.tap()).zip(cells.iter().cycle()) {
+        for (cell, bits) in view.rings().iter().chain(view.tap()).zip(cells.iter().cycle()) {
             cell.store(*bits, std::sync::atomic::Ordering::Relaxed);
         }
         let mut buf = mic.clone();
@@ -172,8 +206,10 @@ proptest! {
             process_block(&view, &mut reader, now.wrapping_add(1), &mut buf);
             prop_assert!(buf.iter().all(|x| x.is_finite()));
         }
-        let produced = produce(&view, now, 64, true, || f32::NAN);
-        prop_assert!(produced.written <= (ring_len / 2) as u64);
+        for slot in beat(&view, now).into_iter().flatten() {
+            let written = produce(&view, slot, 64, true, || f32::NAN);
+            prop_assert!(written <= (ring_len / 2) as u64);
+        }
         let mut out = Vec::new();
         read_tap(&view, fields[0], &mut out);
         prop_assert!(out.len() <= tap_len);
@@ -190,13 +226,13 @@ proptest! {
         let owned = OwnedRing::with_sizes(16, 16);
         let view = owned.view();
         view.reset();
-        let mut reader = Reader::claim(&view, 1, RATE, 1).unwrap();
+        let mut reader = Reader::claim(&view, 1, PID, RATE, 1).unwrap();
         let ramp = (RATE * RAMP_MS / 1000) as usize;
         let step = 1.0 / ramp as f32;
         let mut last = 1.0f32;
         for (i, (muted, frames)) in blocks.into_iter().enumerate() {
             let now = 2 + i as u64;
-            produce(&view, now, 0, false, || 0.0);
+            feed(&view, now, 0, false, || 0.0);
             set_voice_muted(&view, muted);
             let mut buf = vec![1.0f32; frames];
             process_block(&view, &mut reader, now, &mut buf);
@@ -225,7 +261,7 @@ proptest! {
         let owned = OwnedRing::with_sizes(8192, 16);
         let view = owned.view();
         view.reset();
-        let mut reader = Reader::claim(&view, 1, RATE, 1).unwrap();
+        let mut reader = Reader::claim(&view, 1, PID, RATE, 1).unwrap();
         let ramp = (RATE * RAMP_MS / 1000) as f32;
         let step = 1.0 / ramp;
         let mut last = 1.0f32;
@@ -233,7 +269,7 @@ proptest! {
             let now = 2 + i as u64;
             set_gain(&view, gain);
             let target = gain.min(lc_mic_ring::MAX_GAIN);
-            produce(&view, now, frames as u64, true, || 1.0);
+            feed(&view, now, frames as u64, true, || 1.0);
             let mut buf = vec![0.0f32; frames];
             let block = process_block(&view, &mut reader, now, &mut buf);
             prop_assert_eq!(block, Block::Mixed { injected: frames as u32 });

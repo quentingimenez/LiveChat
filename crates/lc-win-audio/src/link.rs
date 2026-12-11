@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU32 as Counter, Ordering};
 
 use lc_mic_ring::atomic::AtomicU32;
 use lc_mic_ring::{
-    Header, LayoutError, View, RING_OFFSET, RING_SAMPLES, SECTION_BYTES, SECTION_NAME, TAP_OFFSET,
+    Header, LayoutError, View, RINGS_SAMPLES, RING_OFFSET, SECTION_BYTES, SECTION_NAME, TAP_OFFSET,
     TAP_SAMPLES,
 };
 use windows::core::HSTRING;
@@ -20,12 +20,16 @@ use windows::Win32::System::Memory::{
     CreateFileMappingW, MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, FILE_MAP_ALL_ACCESS,
     FILE_MAP_READ, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READWRITE,
 };
-use windows::Win32::System::SystemInformation::GetTickCount64;
+use windows::Win32::System::WindowsProgramming::QueryUnbiasedInterruptTime;
 
-/// Milliseconds on the clock of the section's heartbeats (the APO's).
+/// Milliseconds on the clock of the section's heartbeats, the APO's: the
+/// system's unbiased interrupt time, which leaves sleep and hibernation out.
 pub fn now_ms() -> u64 {
-    // SAFETY: no argument, no failure.
-    unsafe { GetTickCount64() }
+    let mut time = 0u64;
+    // SAFETY: writes the time, in 100 ns units, to `time`; cannot fail
+    // since Windows 7.
+    let _read = unsafe { QueryUnbiasedInterruptTime(&mut time) };
+    time / lc_mic_ring::CLOCK_UNITS_PER_MS
 }
 
 /// Why the section could not be opened.
@@ -129,7 +133,7 @@ unsafe fn view_at<'a>(base: *mut c_void) -> View<'a> {
     unsafe {
         View::new(
             &*start.cast::<Header>(),
-            std::slice::from_raw_parts(start.add(RING_OFFSET).cast::<AtomicU32>(), RING_SAMPLES),
+            std::slice::from_raw_parts(start.add(RING_OFFSET).cast::<AtomicU32>(), RINGS_SAMPLES),
             std::slice::from_raw_parts(start.add(TAP_OFFSET).cast::<AtomicU32>(), TAP_SAMPLES),
         )
     }
@@ -214,5 +218,25 @@ impl Drop for LocalSection {
         // SAFETY: what `create` mapped and created; no `View` outlives
         // `self`.
         unsafe { release(self.handle, self.base) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::now_ms;
+
+    #[test]
+    fn the_clock_counts_milliseconds() {
+        let (start, began) = (now_ms(), Instant::now());
+        std::thread::sleep(Duration::from_millis(300));
+        let ms = now_ms() - start;
+        let elapsed = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
+        // The interrupt time moves at each timer tick (about 16 ms).
+        assert!(
+            ms.abs_diff(elapsed) <= 25,
+            "{ms} ms on the clock for {elapsed} ms"
+        );
     }
 }

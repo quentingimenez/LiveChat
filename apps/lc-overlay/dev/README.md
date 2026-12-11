@@ -173,6 +173,7 @@ Depuis la console :
 | `__mock.soundboard.refuse(raccourci)` | Windows refuse ce raccourci : `overlay://shortcut-conflicts` le signale (`os_refused`). |
 | `__mock.soundboard.mode('overlap')` | Les sons de la soundboard se superposent au lieu de se couper. |
 | `__mock.soundboard.changed()` | Simule une modification depuis un autre appareil du membre (`overlay://soundboard-changed`). |
+| `?mic=…`, `__mock.mic` | État des micros de la soundboard : `missing` (build sans assistant), `installed` (composant sur le MV7), `unplugged` (sur un micro débranché), `off` (sur un micro désactivé dans Windows), `repair` (retiré par Windows), `disabled` (composant désactivé), `orphan` (reste d'installation). Modifier `__mock.mic` puis `__mock.emit('overlay://mic-devices-changed')` simule un changement signalé par Windows : l'onglet Soundboard affiché relit l'état. |
 
 Commandes shell simulées pour les réglages :
 

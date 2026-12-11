@@ -12,11 +12,12 @@ use std::sync::{Mutex, PoisonError};
 use lc_mic_ring::atomic::AtomicU32;
 use lc_mic_ring::install::{REGISTRY_KEY, VALUE_DISABLED, VALUE_USER_SID};
 use lc_mic_ring::{
-    section_sddl, Header, View, RING_OFFSET, RING_SAMPLES, SECTION_BYTES, SECTION_NAME, TAP_OFFSET,
-    TAP_SAMPLES,
+    section_sddl, Header, View, RINGS_SAMPLES, RING_OFFSET, SECTION_BYTES, SECTION_NAME,
+    TAP_OFFSET, TAP_SAMPLES,
 };
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, LocalFree, ERROR_ALREADY_EXISTS, HLOCAL, INVALID_HANDLE_VALUE,
+    CloseHandle, GetLastError, LocalFree, ERROR_ALREADY_EXISTS, ERROR_INVALID_PARAMETER, HLOCAL,
+    INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
 use windows::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -27,6 +28,9 @@ use windows::Win32::System::Memory::{
 };
 use windows::Win32::System::Registry::{
     RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
+};
+use windows::Win32::System::Threading::{
+    OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
 };
 use windows_core::{BOOL, HSTRING};
 
@@ -50,6 +54,31 @@ pub(crate) fn get_or_create(config: &Config) -> Option<View<'static>> {
         *guard = create(config);
     }
     guard.map(view_at)
+}
+
+/// True when process `pid` is proven ended: it exited, or no process has
+/// that ID any more. This process, a live one, or one this service may not
+/// look at keeps its claims (`lc_mic_ring::free_dead_claims`); a reused ID
+/// keeps a dead claim, which is safe. Never on the real-time path.
+pub(crate) fn claimer_dead(pid: u32) -> bool {
+    // SAFETY: opens a handle to the process, closed below.
+    let opened = unsafe {
+        OpenProcess(
+            PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+            false,
+            pid,
+        )
+    };
+    match opened {
+        // SAFETY: `handle` is open until closed here.
+        Ok(handle) => unsafe {
+            let ended = WaitForSingleObject(handle, 0) == WAIT_OBJECT_0;
+            drop(CloseHandle(handle));
+            ended
+        },
+        // No process has that ID: it ended and nobody holds it any more.
+        Err(error) => error.code() == ERROR_INVALID_PARAMETER.to_hresult(),
+    }
 }
 
 fn read_dword(value: &str) -> Option<u32> {
@@ -207,10 +236,81 @@ fn view_at(base: usize) -> View<'static> {
     // sound, and zeroed memory is a valid value of every field.
     unsafe {
         let header = &*(start as *const Header);
-        let ring =
-            std::slice::from_raw_parts(start.add(RING_OFFSET) as *const AtomicU32, RING_SAMPLES);
+        let rings =
+            std::slice::from_raw_parts(start.add(RING_OFFSET) as *const AtomicU32, RINGS_SAMPLES);
         let tap =
             std::slice::from_raw_parts(start.add(TAP_OFFSET) as *const AtomicU32, TAP_SAMPLES);
-        View::new(header, ring, tap)
+        View::new(header, rings, tap)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use std::os::windows::process::CommandExt as _;
+    use std::process::{Child, Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    use windows::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER};
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+
+    use super::claimer_dead;
+
+    /// A child that waits for its input to close, with no console at all:
+    /// no window, and no console host that would hold it once it ended.
+    fn waiting_child() -> Child {
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        Command::new("findstr")
+            .arg("x")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(DETACHED_PROCESS)
+            .spawn()
+            .unwrap()
+    }
+
+    /// True once Windows knows no process with ID `pid` (error 87).
+    fn unknown(pid: u32) -> bool {
+        // SAFETY: opens a handle to the process, closed at once.
+        match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+            Ok(handle) => {
+                // SAFETY: `handle` was just opened.
+                drop(unsafe { CloseHandle(handle) });
+                false
+            }
+            Err(error) => error.code() == ERROR_INVALID_PARAMETER.to_hresult(),
+        }
+    }
+
+    #[test]
+    fn only_a_process_proven_ended_is_dead() {
+        assert!(!claimer_dead(std::process::id()), "this process is dead");
+        // Out of this user's reach (no `SYNCHRONIZE`), or alive: kept.
+        assert!(!claimer_dead(4), "the System process is dead");
+        let mut child = waiting_child();
+        let pid = child.id();
+        assert!(!claimer_dead(pid), "a live process is dead");
+        // Ended while this process still holds it: the system keeps it.
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        assert!(!unknown(pid), "an ended process still held is unknown");
+        assert!(claimer_dead(pid), "an ended process still held is alive");
+        // Nobody holds it any more: Windows forgets it, once whoever else
+        // looked at it (an antivirus) lets it go.
+        drop(child);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !unknown(pid) {
+            assert!(
+                Instant::now() < deadline,
+                "process {pid} still known 10 s after it ended"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(claimer_dead(pid), "a process gone is alive");
+        // An ID no process has (IDs are multiples of 4, far below this).
+        const NOBODY: u32 = 0xffff_fffc;
+        assert!(unknown(NOBODY), "a process has ID {NOBODY:#x}");
+        assert!(claimer_dead(NOBODY), "an unknown process is alive");
     }
 }

@@ -6,11 +6,14 @@
 //!
 //! Who sets the pace, in order:
 //!
-//! 1. the microphone, when an application reads it through the APO: the
-//!    [`FillController`] tops the ring up with what the APO consumed, the
-//!    mix rendered for it also feeds the monitor buffer, and the
-//!    [`DriftController`] keeps that buffer level against the headphones'
-//!    clock;
+//! 1. the microphones, when applications read them through the APO: every
+//!    reader of the section (one per processing mode of each microphone)
+//!    has its own ring, [`FillController`] and [`MicResampler`] at its own
+//!    rate; the mix is rendered once, when a reader asks for more, and goes
+//!    to all of them, so each gets the whole sound and the slowest lags by
+//!    at most [`MAX_BACKLOG_MS`]. The mix rendered for them also feeds the
+//!    monitor buffer, and the [`DriftController`] keeps that buffer level
+//!    against the headphones' clock;
 //! 2. else the headphones: the mix is rendered as the device asks for it;
 //! 3. else the wall clock, so sounds still move on and end.
 //!
@@ -32,10 +35,13 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use lc_mic_ring::{produce, set_gain, set_voice_muted, View, MAX_GAIN as MIC_MAX_GAIN};
+use lc_mic_ring::{
+    beat, produce, set_gain, set_voice_muted, LiveSlot, SlotTrouble, SlotWatch, View,
+    MAX_GAIN as MIC_MAX_GAIN,
+};
 
 use crate::drift::DriftController;
-use crate::fill::{FillController, FillReport};
+use crate::fill::{FillController, MAX_LEAD_MS};
 use crate::levels::{mic_rms_dbfs, LevelCell};
 use crate::mixer::{Mixer, Mode, MAX_GAIN};
 use crate::ptt::{PttAction, PttMachine};
@@ -51,9 +57,15 @@ pub const MONITOR_LEAD_MS: u32 = 30;
 pub const MONITOR_MAX_MS: u32 = 500;
 /// Longest wall-clock step rendered at once (after a sleep or a stall).
 pub const MAX_CLOCK_STEP_MS: u64 = 100;
-/// The ring keeps being fed (silence) this long after the last sound, so
-/// the end of the sound leaves the microphone resampler.
+/// The rings keep being fed (silence) this long after the last sound, so
+/// the end of the sound leaves the microphone resamplers; longer by how far
+/// the slowest reader lags behind the fastest.
 pub const MIC_LINGER_MS: u64 = 40;
+/// Most of the mix a reader's resampler holds for it: a reader whose clock
+/// runs slower than the others' falls behind them, and past this its
+/// oldest samples go (after two minutes of sound with clocks 2 000 ppm
+/// apart, or as soon as its stream stops reading for that long).
+pub const MAX_BACKLOG_MS: u32 = 2 * MAX_LEAD_MS;
 /// Largest gap between the tap's running stamps and the clock before they
 /// start again from the clock.
 pub const TAP_REANCHOR_MS: u64 = 20;
@@ -108,7 +120,7 @@ impl Default for Settings {
 
 /// What the caller hands to one tick.
 pub struct Tick<'a> {
-    /// Milliseconds on the ring's clock (`GetTickCount64`, the APO's).
+    /// Milliseconds on the ring's clock (the unbiased interrupt time, the APO's).
     pub now_ms: u64,
     /// QPC time, for the tap's stamps.
     pub now_qpc: u64,
@@ -125,12 +137,15 @@ pub struct Tick<'a> {
 pub struct TickReport {
     /// Press or release the push-to-talk key.
     pub ptt: Option<PttAction>,
-    /// The ring's tick, when the section is open.
-    pub mic: Option<FillReport>,
+    /// Readers of the section fed this tick.
+    pub mic_readers: usize,
     /// Device frames written to the headphones.
     pub monitor_frames: usize,
     /// The headphones wanted sound the monitor buffer did not have.
     pub monitor_underrun: bool,
+    /// What keeps the slots from a new microphone, when it changed since
+    /// the last time it was reported (for the log).
+    pub slot_trouble: Option<SlotTrouble>,
 }
 
 /// The headphones' side.
@@ -175,6 +190,20 @@ impl Monitor {
     }
 }
 
+/// One reader of the section: its lead, and the mix at its rate.
+struct MicSlot {
+    slot: LiveSlot,
+    fill: FillController,
+    resampler: MicResampler,
+}
+
+impl MicSlot {
+    /// Milliseconds of the mix converted for it and not written yet.
+    fn queued_ms(&self) -> u64 {
+        (self.resampler.queued() as u64 * 1000).div_ceil(u64::from(self.slot.rate))
+    }
+}
+
 /// The recorder's tap and its running stamps.
 struct Tap {
     writer: TapWriter,
@@ -190,8 +219,8 @@ pub struct Core {
     /// The previews: heard in the headphones only.
     preview: Mixer,
     ptt: PttMachine,
-    fill: FillController,
-    mic: Option<MicResampler>,
+    mics: Vec<MicSlot>,
+    slots: SlotWatch,
     monitor: Option<Monitor>,
     tap: Option<Tap>,
     qpc_frequency: u64,
@@ -248,8 +277,8 @@ impl Core {
             preview: Mixer::new(Mode::Cut),
             ptt: PttMachine::new(settings.ptt_release_ms),
             settings,
-            fill: FillController::new(),
-            mic: None,
+            mics: Vec::new(),
+            slots: SlotWatch::default(),
             monitor: None,
             tap: None,
             qpc_frequency,
@@ -366,9 +395,9 @@ impl Core {
         let mut mic_paced = false;
         if let Some(view) = ring.as_ref() {
             set_gain(view, self.mic_gain());
-            let fill = self.tick_ring(view, now_ms);
-            mic_paced = fill.rate.is_some();
-            report.mic = Some(fill);
+            report.mic_readers = self.tick_ring(view, now_ms);
+            report.slot_trouble = self.slots.look(view, now_ms);
+            mic_paced = report.mic_readers > 0;
         }
         // The microphone sets the pace while a sound goes to it (its end
         // still leaving included); then, and for a preview alone, the
@@ -446,55 +475,80 @@ impl Core {
         self.mixer.is_active() || now_ms < self.linger_until
     }
 
-    /// The microphone: tops the ring up with the mix, resampled to its rate.
-    fn tick_ring(&mut self, view: &View<'_>, now_ms: u64) -> FillReport {
-        if self.fill.rate().is_none() {
-            // Learn the ring's rate first, so the samples are made for it.
-            self.fill.tick(view, now_ms, false, || 0.0);
-        }
-        match self.fill.rate() {
-            Some(rate) if self.mic.as_ref().map(MicResampler::rate) != Some(rate) => {
-                self.mic = MicResampler::new(rate).ok();
+    /// The microphones: tops every reader's ring up with the mix, resampled
+    /// to its rate. Returns how many readers were fed.
+    fn tick_ring(&mut self, view: &View<'_>, now_ms: u64) -> usize {
+        let live = beat(view, now_ms);
+        // A reader gone, or another one in its slot: its pipeline goes, and
+        // a new reader starts afresh.
+        self.mics.retain(|mic| live.contains(&Some(mic.slot)));
+        for slot in live.into_iter().flatten() {
+            if self.mics.iter().any(|mic| mic.slot == slot) {
+                continue;
             }
-            Some(_) => {}
-            None => self.mic = None,
+            if let Ok(resampler) = MicResampler::new(slot.rate) {
+                self.mics.push(MicSlot {
+                    slot,
+                    fill: FillController::new(),
+                    resampler,
+                });
+            }
         }
-        let playing = self.mic.is_some() && self.sending(now_ms);
+        let playing = self.sending(now_ms);
         let Core {
             mixer,
-            mic,
+            mics,
             block,
             mixed,
-            fill,
             ..
         } = self;
-        let report = fill.tick(view, now_ms, playing, || {
-            let Some(mic) = mic.as_mut() else {
-                return 0.0;
+        for index in 0..mics.len() {
+            let (before, rest) = mics.split_at_mut(index);
+            let Some((mic, after)) = rest.split_first_mut() else {
+                break;
             };
-            for _ in 0..MAX_EMPTY_RENDERS {
-                if let Some(sample) = mic.pop() {
-                    return sample;
+            let MicSlot {
+                slot,
+                fill,
+                resampler,
+            } = mic;
+            fill.tick(view, *slot, playing, || {
+                for _ in 0..MAX_EMPTY_RENDERS {
+                    if let Some(sample) = resampler.pop() {
+                        return sample;
+                    }
+                    // Rendered once for every reader: the others keep it
+                    // for their next samples.
+                    render_block(mixer, block, mixed);
+                    resampler.push(block);
+                    for other in before.iter_mut().chain(after.iter_mut()) {
+                        other.resampler.push(block);
+                    }
                 }
-                render_block(mixer, block, mixed);
-                mic.push(block);
-            }
-            mic.pop().unwrap_or(0.0)
-        });
-        if let Some(mic) = self.mic.as_mut() {
+                resampler.pop().unwrap_or(0.0)
+            });
             if !playing {
-                mic.clear();
+                resampler.clear();
             }
-            if report.rate.is_some_and(|rate| rate != mic.rate()) {
-                // The ring changed rate during the tick: start again at the
-                // new one on the next.
-                self.mic = None;
-            }
+        }
+        for mic in mics.iter_mut() {
+            let most = u64::from(mic.slot.rate) * u64::from(MAX_BACKLOG_MS) / 1000;
+            mic.resampler
+                .keep_at_most(usize::try_from(most).unwrap_or(usize::MAX));
         }
         if self.mixer.is_active() {
-            self.linger_until = now_ms + MIC_LINGER_MS;
+            self.linger_until = now_ms + MIC_LINGER_MS + self.backlog_spread_ms();
         }
-        report
+        self.mics.len()
+    }
+
+    /// How far the slowest reader's mix lags behind the fastest one's: the
+    /// end of a sound takes that much longer to reach it.
+    fn backlog_spread_ms(&self) -> u64 {
+        let queued = self.mics.iter().map(MicSlot::queued_ms);
+        let most = queued.clone().max().unwrap_or(0);
+        let least = queued.min().unwrap_or(0);
+        most - least
     }
 
     /// The headphones: `None` when the device's format cannot be served.
@@ -735,16 +789,17 @@ impl Core {
                 .is_some_and(|monitor| !monitor.fifo.is_empty())
     }
 
-    /// Leaves the microphone as the APO would without the overlay: voice
-    /// unmuted, producer idle; releases the push-to-talk key if held.
+    /// Leaves the microphones as the APO would without the overlay: voice
+    /// unmuted, producer idle for every reader; releases the push-to-talk
+    /// key if held.
     pub fn shutdown(&mut self, ring: Option<View<'_>>, now_ms: u64) -> Option<PttAction> {
         if let Some(view) = ring.as_ref() {
             set_voice_muted(view, false);
-            produce(view, now_ms, 0, false, || 0.0);
+            for slot in beat(view, now_ms).into_iter().flatten() {
+                produce(view, slot, 0, false, || 0.0);
+            }
         }
-        if let Some(mic) = self.mic.as_mut() {
-            mic.clear();
-        }
+        self.mics.clear();
         self.linger_until = 0;
         self.audible = false;
         self.sound_level.store(None);

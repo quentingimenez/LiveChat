@@ -30,7 +30,7 @@ pub mod sync;
 pub mod voice;
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use lc_audio::levels::LevelCell;
@@ -43,6 +43,8 @@ use self::cache::{Cache, CacheView, Delivery, ItemState, Lookup, CLIP_BUDGET_BYT
 use self::engine::{Command, Engine, EngineConfig, Playback};
 use self::sync::{Snapshot, SyncGate};
 use crate::config::SoundboardSettings;
+#[cfg(windows)]
+use crate::events::EVENT_MIC_DEVICES_CHANGED;
 use crate::events::{EVENT_SOUNDBOARD_CACHE, EVENT_SOUNDBOARD_CHANGED, EVENT_SOUNDBOARD_PLAYBACK};
 use crate::state::AppState;
 use crate::windows::{self, BOARD_LABEL};
@@ -146,6 +148,11 @@ pub fn outputs() -> OutputsView {
 const SOUNDBOARD_PATH: &str = "/overlay/soundboard";
 /// Blocks of the recorder's tap (2 s of mix).
 const TAP_BLOCKS: usize = 200;
+/// The microphones are told changed once Windows has been quiet this long
+/// about them: plugging one in brings several notifications, a driver
+/// update rewrites its effects value by value.
+#[cfg(windows)]
+const MIC_CHANGES_QUIET: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// The soundboard's state, managed by Tauri from the start (the board may
 /// call a command before `setup` runs).
@@ -168,6 +175,12 @@ pub struct SoundboardState {
     voice: Mutex<Option<voice::VoiceThread>>,
     /// The level meter of the settings.
     meter: meter::Meter,
+    /// How many times Windows or a change of the component changed the
+    /// microphones: the voice thread looks at them again after each.
+    mic_changes: AtomicU64,
+    /// Tells the board when Windows changes the microphones.
+    #[cfg(windows)]
+    mic_watch: Mutex<Option<lc_win_audio::CaptureWatch>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -197,7 +210,27 @@ impl SoundboardState {
             voice_level: Arc::new(LevelCell::default()),
             voice: Mutex::new(None),
             meter: meter::Meter::new(),
+            mic_changes: AtomicU64::new(0),
+            #[cfg(windows)]
+            mic_watch: Mutex::new(None),
         }
+    }
+
+    /// Windows or a change of the component changed the microphones.
+    pub fn microphones_changed(&self) {
+        self.mic_changes.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Windows changed the microphones: counted (the voice thread looks at
+    /// them again), then `tell` lets the board know.
+    pub fn tell_microphones_changed(&self, tell: impl FnOnce()) {
+        self.microphones_changed();
+        tell();
+    }
+
+    /// How many times the microphones changed so far.
+    pub fn microphone_changes(&self) -> u64 {
+        self.mic_changes.load(Ordering::Acquire)
     }
 
     /// The level of the sounds sent to the microphone, in dBFS after its
@@ -237,9 +270,10 @@ impl SoundboardState {
 
     /// Starts the meter, or renews its lease ([`meter::Meter::start`]),
     /// while the board is on screen (`shown`). `find` (the helper, slow)
-    /// gives the APO's microphone, `open` opens it on the meter's thread.
-    /// Off screen, before or after the helper, nothing runs nor opens and a
-    /// running meter ends: [`meter::MeterVoice::OffScreen`].
+    /// gives the APO's microphone, `open` opens it on the meter's thread
+    /// (again when the stream is lost). Off screen, before or after the
+    /// helper, nothing runs nor opens and a running meter ends:
+    /// [`meter::MeterVoice::OffScreen`].
     pub fn start_meter<S, F>(
         &self,
         shown: impl Fn() -> bool,
@@ -248,9 +282,7 @@ impl SoundboardState {
     ) -> meter::MeterVoice
     where
         S: meter::Drain,
-        F: FnOnce(Result<String, meter::MeterVoice>) -> Result<S, meter::MeterVoice>
-            + Send
-            + 'static,
+        F: Fn(Result<String, meter::MeterVoice>) -> Result<S, meter::MeterVoice> + Send + 'static,
     {
         if !shown() {
             self.meter.stop();
@@ -263,12 +295,33 @@ impl SoundboardState {
             return meter::MeterVoice::OffScreen;
         }
         let off = endpoint.as_ref().err().copied();
-        self.meter.start(off, move || open(endpoint))
+        self.meter.start(off, move || open(endpoint.clone()))
     }
 
     /// A sound is audible in the microphone, its linger included.
     pub fn is_audible(&self) -> bool {
         lock(&self.engine).as_ref().is_some_and(Engine::is_audible)
+    }
+
+    /// Calls `tell` each time Windows changes the microphones, once they
+    /// have been quiet for [`MIC_CHANGES_QUIET`]. Returns at once: `failed`
+    /// hears later that the audio service refused the watch.
+    #[cfg(windows)]
+    fn watch_microphones(
+        &self,
+        tell: impl FnMut() + Send + 'static,
+        failed: impl FnOnce(String) + Send + 'static,
+    ) -> Result<(), String> {
+        let watch = lc_win_audio::CaptureWatch::start(MIC_CHANGES_QUIET, tell, failed)?;
+        *lock(&self.mic_watch) = Some(watch);
+        Ok(())
+    }
+
+    /// Ends the microphone watch, if any; says whether it ended cleanly.
+    #[cfg(windows)]
+    fn stop_watching_microphones(&self) -> Result<(), String> {
+        let watch = lock(&self.mic_watch).take();
+        watch.map_or(Ok(()), |mut watch| watch.stop())
     }
 
     /// The active guild's soundboard, as of the last sync.
@@ -693,14 +746,38 @@ pub fn init(app: &AppHandle<Wry>) {
         tracing::warn!(%error, "fil de décodage de la soundboard impossible");
     }
     *lock(&state.voice) = voice::start(app, state.voice_level());
+    // The board hears each time Windows changes the microphones, for the
+    // Soundboard tab's banner and the microphone the settings' level meter
+    // follows, and the voice thread looks at the one it learns from again.
+    // Without the watch, the board still reads their state when it shows
+    // and when the window comes back to the front. The
+    // start never waits for the audio service: a refusal reaches the log
+    // later.
+    #[cfg(windows)]
+    {
+        let board = app.clone();
+        let tell = move || {
+            board
+                .state::<SoundboardState>()
+                .tell_microphones_changed(|| emit_to_board(&board, EVENT_MIC_DEVICES_CHANGED, ()));
+        };
+        let unwatched = |error: String| tracing::warn!(%error, "changements des micros non suivis");
+        if let Err(error) = state.watch_microphones(tell, unwatched) {
+            unwatched(error);
+        }
+    }
     request_sync(app);
 }
 
-/// Stops the meter (microphone closed), the voice thread (its last
-/// estimate saved), the engine (voice back, key released) and the decoding
-/// thread (`RunEvent::Exit`).
+/// Stops the microphone watch, the meter (microphone closed), the voice
+/// thread (its last estimate saved), the engine (voice back, key released)
+/// and the decoding thread (`RunEvent::Exit`).
 pub fn shutdown(app: &AppHandle<Wry>) {
     let state = app.state::<SoundboardState>();
+    #[cfg(windows)]
+    if let Err(error) = state.stop_watching_microphones() {
+        tracing::warn!(%error, "suivi des micros mal arrêté");
+    }
     state.meter.stop();
     let voice = lock(&state.voice).take();
     if let Some(voice) = voice {
@@ -734,23 +811,42 @@ pub fn reconfigure(app: &AppHandle<Wry>) {
 /// Nothing starts while the board is hidden or minimised (`None`).
 pub fn meter_start(app: &AppHandle<Wry>, helper: Option<PathBuf>) -> meter::MeterStart {
     let shown = || windows::board_on_screen(app);
-    let voice =
-        app.state::<SoundboardState>()
-            .start_meter(shown, move || find_voice(helper), open_voice);
+    #[cfg(windows)]
+    let find = move || {
+        find_voice(
+            &mic_setup::read_view(helper.as_deref()),
+            lc_win_audio::MicLink::open,
+            lc_win_audio::default_capture_endpoint,
+        )
+    };
+    // No APO away from Windows.
+    #[cfg(not(windows))]
+    let find = move || {
+        drop(helper);
+        Err(meter::MeterVoice::ApoMissing)
+    };
+    let voice = app
+        .state::<SoundboardState>()
+        .start_meter(shown, find, open_voice);
     meter::MeterStart { voice }
 }
 
-/// The microphone the APO is set on, if it runs ([`meter::voice_endpoint`]).
+/// The microphone the APO is set on by the helper's `view`, if it runs
+/// ([`meter::meter_mic`]): with the helper failed, Windows' default
+/// microphone (`default` reads it) while an APO stream runs on it, by the
+/// readers of the APO's section (`open` opens it).
 #[cfg(windows)]
-fn find_voice(helper: Option<PathBuf>) -> Result<String, meter::MeterVoice> {
-    let view = mic_setup::read_view(helper.as_deref());
-    meter::voice_endpoint(&view).map(str::to_owned)
-}
-
-/// No APO away from Windows.
-#[cfg(not(windows))]
-fn find_voice(_helper: Option<PathBuf>) -> Result<String, meter::MeterVoice> {
-    Err(meter::MeterVoice::ApoMissing)
+fn find_voice(
+    view: &mic_setup::MicSetupView,
+    open: impl FnOnce() -> Result<lc_win_audio::MicLink, lc_win_audio::LinkError>,
+    default: impl FnOnce() -> Option<String>,
+) -> Result<String, meter::MeterVoice> {
+    meter::meter_mic(view, || {
+        let link = open().ok()?;
+        let live = lc_mic_ring::live_readers(&link.view(), lc_win_audio::now_ms());
+        let default = default();
+        mic_setup::equipped_default(default.as_deref(), &live).map(str::to_owned)
+    })
 }
 
 /// The APO's microphone, held open for the meter.
@@ -925,6 +1021,85 @@ mod tests {
 
     use super::*;
 
+    /// The meter's microphone: with the helper failed, Windows' default
+    /// while a live reader of the APO's section reads it, else none; the
+    /// helper's answer as it is, the section and the default unread.
+    #[cfg(windows)]
+    #[test]
+    fn the_meter_finds_the_default_a_live_apo_stream_reads_when_the_helper_failed() {
+        use lc_mic_ring::{endpoint_key, Reader, SECTION_BYTES};
+        use lc_win_audio::{now_ms, LinkError, LocalSection, MicLink};
+        use meter::MeterVoice;
+        const DEFAULT: &str = "{0.0.1.00000000}.{default}";
+        const OTHER: &str = "{0.0.1.00000000}.{other}";
+        let failed = mic_setup::MicSetupView {
+            unavailable_reason: Some("status_failed".to_owned()),
+            ..mic_setup::MicSetupView::default()
+        };
+        let section = LocalSection::create(SECTION_BYTES).unwrap();
+        let apo = section.view().unwrap();
+        apo.reset();
+        let open = || MicLink::open_named(section.name());
+        let default = || Some(DEFAULT.to_owned());
+        let claim = |id: &str| {
+            Reader::claim_for(
+                &apo,
+                now_ms(),
+                std::process::id(),
+                endpoint_key(id),
+                48_000,
+                1,
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            find_voice(&failed, open, default),
+            Err(MeterVoice::ApoMissing),
+            "no APO stream"
+        );
+        let other = claim(OTHER);
+        assert_eq!(
+            find_voice(&failed, open, default),
+            Err(MeterVoice::ApoMissing),
+            "another microphone's stream"
+        );
+        let reader = claim(DEFAULT);
+        assert_eq!(find_voice(&failed, open, default), Ok(DEFAULT.to_owned()));
+        assert_eq!(
+            find_voice(&failed, || Err(LinkError::NotFound), default),
+            Err(MeterVoice::ApoMissing),
+            "no section"
+        );
+        assert_eq!(
+            find_voice(&failed, open, || None),
+            Err(MeterVoice::ApoMissing),
+            "no default"
+        );
+        let answered = mic_setup::MicSetupView {
+            devices: vec![mic_setup::MicDevice {
+                id: OTHER.to_owned(),
+                name: OTHER.to_owned(),
+                default: false,
+                equipped: true,
+                lost: false,
+                unplugged: false,
+                disabled: false,
+            }],
+            voice_endpoint: Some(OTHER.to_owned()),
+            ..mic_setup::MicSetupView::default()
+        };
+        assert_eq!(
+            find_voice(
+                &answered,
+                || panic!("the section opened"),
+                || panic!("the default read")
+            ),
+            Ok(OTHER.to_owned())
+        );
+        reader.release(&apo);
+        other.release(&apo);
+    }
+
     fn snapshot(entries: serde_json::Value) -> Snapshot {
         sync::parse_snapshot(&json!({
             "guildId": "1",
@@ -994,6 +1169,13 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn the_board_listens_for_the_microphone_changes_the_shell_tells() {
+        let board = include_str!("../../web/app/views/soundboard.js");
+        let listened = format!("listen('{}'", crate::events::EVENT_MIC_DEVICES_CHANGED);
+        assert!(board.contains(&listened), "{listened} is missing");
     }
 
     #[test]
@@ -1215,6 +1397,32 @@ mod tests {
         assert_eq!(state.voice_level().load(), Some(-31.5));
     }
 
+    // The voice thread looks at the microphones again after each change
+    // (`voice::MicFollow`): each one counts.
+    #[test]
+    fn each_change_of_the_microphones_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = SoundboardState::with_cache_dir(dir.path().to_path_buf());
+        assert_eq!(state.microphone_changes(), 0);
+        state.microphones_changed();
+        assert_eq!(state.microphone_changes(), 1);
+        state.microphones_changed();
+        assert_eq!(state.microphone_changes(), 2);
+    }
+
+    // A change Windows tells (the capture watch): counted for the voice
+    // thread by the time the board hears it, each time.
+    #[test]
+    fn a_change_windows_tells_is_counted_then_told_to_the_board() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = SoundboardState::with_cache_dir(dir.path().to_path_buf());
+        let mut told = Vec::new();
+        state.tell_microphones_changed(|| told.push(state.microphone_changes()));
+        state.tell_microphones_changed(|| told.push(state.microphone_changes()));
+        assert_eq!(told, [1, 2]);
+        assert_eq!(state.microphone_changes(), 2);
+    }
+
     #[test]
     fn the_sound_level_is_the_engines() {
         let dir = tempfile::tempdir().unwrap();
@@ -1295,7 +1503,9 @@ mod tests {
     struct Mic(Arc<AtomicBool>);
 
     impl meter::Drain for Mic {
-        fn drain(&mut self) {}
+        fn drain(&mut self) -> Result<u32, meter::DrainFault> {
+            Ok(1)
+        }
     }
 
     impl Drop for Mic {
@@ -1308,13 +1518,13 @@ mod tests {
     fn open_mic(
         opens: &Arc<AtomicUsize>,
         closed: &Arc<AtomicBool>,
-    ) -> impl FnOnce(Result<String, meter::MeterVoice>) -> Result<Mic, meter::MeterVoice> + Send + 'static
+    ) -> impl Fn(Result<String, meter::MeterVoice>) -> Result<Mic, meter::MeterVoice> + Send + 'static
     {
         let (opens, closed) = (Arc::clone(opens), Arc::clone(closed));
         move |endpoint| {
             assert_eq!(endpoint.as_deref(), Ok("mic"));
             opens.fetch_add(1, Ordering::SeqCst);
-            Ok(Mic(closed))
+            Ok(Mic(Arc::clone(&closed)))
         }
     }
 
@@ -1730,6 +1940,29 @@ mod tests {
         assert_eq!(PlayError::NotCached.code(), "not_cached");
         assert_eq!(PlayError::UnknownItem.code(), "unknown_item");
         assert_eq!(PlayError::NoEngine.code(), "no_engine");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_microphone_watch_runs_until_it_is_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(&dir, &[]);
+        assert_eq!(state.stop_watching_microphones(), Ok(()), "nothing to stop");
+        let (failed, failure) = std::sync::mpsc::channel();
+        state
+            .watch_microphones(|| {}, move |error| failed.send(error).unwrap())
+            .unwrap();
+        assert!(lock(&state.mic_watch).is_some(), "the watch is not kept");
+        assert_eq!(state.stop_watching_microphones(), Ok(()));
+        assert!(
+            lock(&state.mic_watch).is_none(),
+            "the watch outlives its stop"
+        );
+        assert_eq!(
+            failure.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected),
+            "a failure told"
+        );
     }
 
     #[cfg(windows)]

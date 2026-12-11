@@ -15,10 +15,9 @@ mod tests;
 use std::path::{Path, PathBuf};
 
 use lc_mic_ring::install::{
-    APO_CLSID, APO_VERSION, VALUE_APO_VERSION, VALUE_BACKUP, VALUE_DISABLED, VALUE_DLL_PATH,
-    VALUE_ENDPOINT, VALUE_USER_SID,
+    APO_CLSID, APO_VERSION, VALUE_APO_VERSION, VALUE_DISABLED, VALUE_DLL_PATH, VALUE_USER_SID,
 };
-use lc_mic_setup::cli::{parse_endpoint, Command, EndpointId, Exit};
+use lc_mic_setup::cli::{Command, EndpointId, Exit};
 use lc_mic_setup::plan::{self, Backup};
 use lc_mic_setup::status::{self, unix_now, LastFailure, Status};
 
@@ -48,10 +47,10 @@ trait System {
     /// Deletes every installed DLL but `keep`; returns notes for the log.
     fn delete_dlls(&mut self, keep: Option<&Path>) -> Vec<String>;
     fn remove_data_dir(&mut self);
-    /// Restarts Audiosrv: enough for a new DLL or the kill switch.
+    /// Restarts Audiosrv, never the endpoint builder: audiodg builds every
+    /// stream again with the microphones' effects as they are now, and
+    /// loads a new DLL.
     fn restart_engine(&mut self) -> Res<Vec<String>>;
-    /// Restarts the endpoint builder and Audiosrv, after an endpoint change.
-    fn restart_all(&mut self) -> Res<Vec<String>>;
     fn log(&mut self, message: &str);
 }
 
@@ -85,10 +84,6 @@ impl System for Machine {
         services::restart_engine(&mut services::Sc)
     }
 
-    fn restart_all(&mut self) -> Res<Vec<String>> {
-        services::restart_all(&mut services::Sc)
-    }
-
     fn log(&mut self, message: &str) {
         files::log(message);
     }
@@ -108,7 +103,7 @@ pub fn run(command: &Command) -> Exit {
 fn execute(system: &mut impl System, command: &Command) -> Exit {
     let result = match command {
         Command::Status => return status(),
-        Command::Install { endpoint, sid } => install(system, endpoint, sid),
+        Command::Install { endpoints, sid } => install(system, endpoints, sid),
         Command::Uninstall => uninstall(system),
         Command::Repair => repair(system),
         Command::Disable => set_disabled(system, true),
@@ -137,39 +132,81 @@ fn execute(system: &mut impl System, command: &Command) -> Exit {
     }
 }
 
-/// Restores `guid` from its backup; true when a value changed.
-fn restore_endpoint(system: &mut impl System, guid: &str, backup: &Backup) -> Step<bool> {
-    if !registry::endpoint_exists(guid).map_err(fail(Exit::Registry))? {
-        system.log(&format!("endpoint {guid} is gone: nothing to restore"));
-        return Ok(false);
+/// The `{guid}` of every capture endpoint that carries the APO, read from
+/// the endpoints themselves.
+fn equipped() -> Res<Vec<String>> {
+    let mut guids = Vec::new();
+    for guid in registry::capture_endpoints()? {
+        if plan::carries(&registry::read_endpoint(&guid)?, APO_CLSID) {
+            guids.push(guid);
+        }
     }
-    let current = registry::read_endpoint(guid).map_err(fail(Exit::Registry))?;
-    let target = plan::uninstall(&current, backup, APO_CLSID);
-    registry::write_endpoint(guid, &current, &target).map_err(fail(Exit::Registry))?;
-    system.log(&format!(
-        "endpoint {guid} restored (changed={})",
+    Ok(guids)
+}
+
+/// The microphones of ours, each once with its backup text: the ones with
+/// a backup, then the ones that carry the APO without one.
+fn ours(
+    equipped: &[String],
+    backups: &[(String, Option<String>)],
+) -> Vec<(String, Option<String>)> {
+    let mut all: Vec<(String, Option<String>)> = backups.to_vec();
+    for guid in equipped {
+        if !all.iter().any(|(known, _)| known == guid) {
+            all.push((guid.clone(), None));
+        }
+    }
+    all
+}
+
+/// Takes the APO off `guid`: back to its backup, or only our class out of
+/// the list without a usable one. True when a value changed.
+fn put_back(system: &mut impl System, guid: &str, backup: Option<&str>) -> Step<bool> {
+    let changed = if registry::endpoint_exists(guid).map_err(fail(Exit::Registry))? {
+        let current = registry::read_endpoint(guid).map_err(fail(Exit::Registry))?;
+        let backup = backup.and_then(Backup::from_text);
+        let target = match &backup {
+            Some(backup) => plan::uninstall(&current, backup, APO_CLSID),
+            None => plan::remove_leftover(&current, APO_CLSID),
+        };
+        registry::write_endpoint(guid, &current, &target).map_err(fail(Exit::Registry))?;
+        system.log(&format!(
+            "endpoint {guid} put back (backup={}, changed={})",
+            backup.is_some(),
+            current != target
+        ));
         current != target
-    ));
-    Ok(current != target)
+    } else {
+        system.log(&format!("endpoint {guid} is gone: nothing to put back"));
+        false
+    };
+    registry::delete_backup(guid).map_err(fail(Exit::Registry))?;
+    Ok(changed)
 }
 
-fn recorded_endpoint(installed: &registry::Installed) -> Option<(EndpointId, Backup)> {
-    let endpoint = parse_endpoint(installed.endpoint.as_deref()?)?;
-    let backup = Backup::from_text(installed.backup.as_deref()?)?;
-    Some((endpoint, backup))
+/// Restarts the audio engine; its notes go to the log.
+fn restart(system: &mut impl System) -> Step<()> {
+    let notes = system.restart_engine().map_err(fail(Exit::Services))?;
+    system.log(&notes.join("; "));
+    Ok(())
 }
 
-fn install(system: &mut impl System, endpoint: &EndpointId, sid: &str) -> Step<()> {
-    if !registry::endpoint_exists(&endpoint.guid).map_err(fail(Exit::Registry))? {
-        return Err(fail(Exit::BadEndpoint)(format!(
-            "no capture endpoint {}",
-            endpoint.id
-        )));
+/// Sets the APO on exactly `endpoints`, for `sid`, and puts every other
+/// microphone of ours back, with one audio restart for it all.
+fn install(system: &mut impl System, endpoints: &[EndpointId], sid: &str) -> Step<()> {
+    for endpoint in endpoints {
+        if !registry::endpoint_exists(&endpoint.guid).map_err(fail(Exit::Registry))? {
+            return Err(fail(Exit::BadEndpoint)(format!(
+                "no capture endpoint {}",
+                endpoint.id
+            )));
+        }
     }
     system.prepare_data_dir().map_err(fail(Exit::Files))?;
+    let ids: Vec<&str> = endpoints.iter().map(|e| e.id.as_str()).collect();
     system.log(&format!(
         "install v{APO_VERSION} on {} for {sid}",
-        endpoint.id
+        ids.join(", ")
     ));
     let (dll, new_dll) = system.install_dll().map_err(|(missing, message)| Failure {
         exit: if missing {
@@ -187,49 +224,48 @@ fn install(system: &mut impl System, endpoint: &EndpointId, sid: &str) -> Step<(
         || !registry::com_registered().map_err(fail(Exit::Registry))?
         || installed.as_ref().and_then(|i| i.dll.as_deref()) != Some(dll_text.as_str());
 
-    // Moving to another microphone puts the previous one back first.
-    let mut endpoint_changed = false;
-    let mut previous = None;
-    if let Some((old, backup)) = installed.as_ref().and_then(recorded_endpoint) {
-        if old.guid == endpoint.guid {
-            previous = Some(backup);
-        } else {
-            endpoint_changed |= restore_endpoint(system, &old.guid, &backup)?;
-        }
-    }
-
-    registry::register_com(&dll_text, FRIENDLY_NAME).map_err(fail(Exit::Registry))?;
-    let current = registry::read_endpoint(&endpoint.guid).map_err(fail(Exit::Registry))?;
-    let (target, backup) = plan::install(&current, APO_CLSID, previous.as_ref());
-    // The backup is stored before the endpoint changes: an interrupted
-    // installation can always be undone.
+    // The record comes first: the APO reads the user's SID when a stream
+    // starts, and uninstall finds it whatever fails next.
     registry::write_ours(&[
         (VALUE_USER_SID, sz(sid)),
         (VALUE_DLL_PATH, sz(&dll_text)),
         (VALUE_APO_VERSION, dword(APO_VERSION)),
-        (VALUE_ENDPOINT, sz(&endpoint.id)),
-        (VALUE_BACKUP, sz(&backup.to_text())),
     ])
     .map_err(fail(Exit::Registry))?;
-    registry::write_endpoint(&endpoint.guid, &current, &target).map_err(fail(Exit::Registry))?;
-    endpoint_changed |= current != target;
+    registry::register_com(&dll_text, FRIENDLY_NAME).map_err(fail(Exit::Registry))?;
 
-    let restarted = if endpoint_changed {
-        Some(system.restart_all())
-    } else if reload {
-        Some(system.restart_engine())
-    } else {
-        None
-    };
-    if let Some(result) = restarted {
-        let notes = result.map_err(fail(Exit::Services))?;
-        system.log(&notes.join("; "));
+    let backups = registry::read_backups().map_err(fail(Exit::Registry))?;
+    let equipped = equipped().map_err(fail(Exit::Registry))?;
+    let mut changed = false;
+    for (guid, backup) in ours(&equipped, &backups) {
+        if !endpoints.iter().any(|e| e.guid == guid) {
+            changed |= put_back(system, &guid, backup.as_deref())?;
+        }
+    }
+    for endpoint in endpoints {
+        let current = registry::read_endpoint(&endpoint.guid).map_err(fail(Exit::Registry))?;
+        let previous = backups
+            .iter()
+            .find(|(guid, _)| *guid == endpoint.guid)
+            .and_then(|(_, text)| text.as_deref())
+            .and_then(Backup::from_text);
+        let (target, backup) = plan::install(&current, APO_CLSID, previous.as_ref());
+        // The backup is stored before the endpoint changes: an interrupted
+        // installation can always be undone.
+        registry::write_backup(&endpoint.guid, &backup.to_text()).map_err(fail(Exit::Registry))?;
+        registry::write_endpoint(&endpoint.guid, &current, &target)
+            .map_err(fail(Exit::Registry))?;
+        changed |= current != target;
+    }
+
+    if changed || reload {
+        restart(system)?;
     }
     for note in system.delete_dlls(Some(&dll)) {
         system.log(&note);
     }
     system.log(&format!(
-        "installed {} (new DLL={new_dll}, endpoint changed={endpoint_changed})",
+        "installed {} (new DLL={new_dll}, endpoints changed={changed})",
         dll.display()
     ));
     Ok(())
@@ -238,7 +274,9 @@ fn install(system: &mut impl System, endpoint: &EndpointId, sid: &str) -> Step<(
 fn uninstall(system: &mut impl System) -> Step<()> {
     let installed = registry::read_ours().map_err(fail(Exit::Registry))?;
     let registered = registry::com_registered().map_err(fail(Exit::Registry))?;
-    if installed.is_none() && !registered {
+    let backups = registry::read_backups().map_err(fail(Exit::Registry))?;
+    let equipped = equipped().map_err(fail(Exit::Registry))?;
+    if installed.is_none() && !registered && equipped.is_empty() && backups.is_empty() {
         let _notes = system.delete_dlls(None);
         // A failure left by an installation that never went through is
         // all the uninstaller came for.
@@ -248,20 +286,13 @@ fn uninstall(system: &mut impl System) -> Step<()> {
         ));
     }
     system.log("uninstall");
-    let mut endpoint_changed = false;
-    if let Some((endpoint, backup)) = installed.as_ref().and_then(recorded_endpoint) {
-        endpoint_changed = restore_endpoint(system, &endpoint.guid, &backup)?;
+    for (guid, backup) in ours(&equipped, &backups) {
+        put_back(system, &guid, backup.as_deref())?;
     }
     registry::unregister_com().map_err(fail(Exit::Registry))?;
     registry::delete_ours().map_err(fail(Exit::Registry))?;
     // audiodg lets go of the DLL when the engine restarts.
-    let notes = if endpoint_changed {
-        system.restart_all()
-    } else {
-        system.restart_engine()
-    }
-    .map_err(fail(Exit::Services))?;
-    system.log(&notes.join("; "));
+    restart(system)?;
     for note in system.delete_dlls(None) {
         system.log(&note);
     }
@@ -270,33 +301,60 @@ fn uninstall(system: &mut impl System) -> Step<()> {
     Ok(())
 }
 
+/// The microphones a repair installs on: the ones that carry the APO, and
+/// the ones Windows took it from (a backup, the endpoint still there).
+fn repair_targets() -> Res<Vec<EndpointId>> {
+    let equipped = equipped()?;
+    let mut targets = Vec::new();
+    for (guid, _) in ours(&equipped, &registry::read_backups()?) {
+        if registry::endpoint_exists(&guid)? {
+            targets.extend(registry::endpoint_id(&guid));
+        }
+    }
+    targets.sort_by(|a, b| a.guid.cmp(&b.guid));
+    Ok(targets)
+}
+
 fn repair(system: &mut impl System) -> Step<()> {
     let installed = registry::read_ours()
         .map_err(fail(Exit::Registry))?
         .ok_or_else(|| fail(Exit::NotInstalled)("nothing to repair".to_owned()))?;
-    let endpoint = installed.endpoint.as_deref().and_then(parse_endpoint);
-    match (endpoint, installed.sid) {
-        (Some(endpoint), Some(sid)) => install(system, &endpoint, &sid),
-        _ => Err(fail(Exit::NotInstalled)(
-            "no recorded endpoint or user".to_owned(),
-        )),
+    let sid = installed
+        .sid
+        .ok_or_else(|| fail(Exit::NotInstalled)("no recorded user".to_owned()))?;
+    let targets = repair_targets().map_err(fail(Exit::Registry))?;
+    if targets.is_empty() {
+        return Err(fail(Exit::NotInstalled)(
+            "no microphone to repair".to_owned(),
+        ));
     }
+    install(system, &targets, &sid)
 }
 
-/// What `status` reports, read from the registry.
+/// What `status` reports, read from the registry and the endpoints.
 fn read_status() -> Res<Status> {
     let installed = registry::read_ours()?;
     let registered = registry::com_registered()?;
+    let equipped = equipped()?;
+    let mut lost = Vec::new();
+    for (guid, _) in registry::read_backups()? {
+        if !equipped.contains(&guid) && registry::endpoint_exists(&guid)? {
+            lost.extend(registry::endpoint_id(&guid).map(|id| id.id));
+        }
+    }
     Ok(Status {
         bundled_version: APO_VERSION,
         registered,
         installed: installed.map(|i| status::Installed {
             version: i.version,
-            endpoint: i.endpoint,
             dll: i.dll,
             disabled: i.disabled,
-            backup: i.backup.is_some_and(|b| Backup::from_text(&b).is_some()),
         }),
+        endpoints: equipped
+            .iter()
+            .filter_map(|guid| registry::endpoint_id(guid).map(|id| id.id))
+            .collect(),
+        lost,
         last_failure: registry::read_failure()?,
     })
 }
@@ -336,8 +394,7 @@ fn set_disabled(system: &mut impl System, disabled: bool) -> Step<()> {
     }
     registry::write_ours(&[(VALUE_DISABLED, dword(u32::from(disabled)))])
         .map_err(fail(Exit::Registry))?;
+    system.log(&format!("disabled={disabled}"));
     // Streams read the switch when they start: restart them now.
-    let notes = system.restart_engine().map_err(fail(Exit::Services))?;
-    system.log(&format!("disabled={disabled}; {}", notes.join("; ")));
-    Ok(())
+    restart(system)
 }

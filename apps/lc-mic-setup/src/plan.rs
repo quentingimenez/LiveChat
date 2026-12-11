@@ -159,6 +159,34 @@ pub fn effective_mfx(endpoint: &Endpoint) -> Vec<String> {
         .collect()
 }
 
+/// True when the endpoint's composite list names `clsid`: the only value
+/// the installation writes it to, so what `status` and the removal look
+/// for on every capture endpoint.
+pub fn carries(endpoint: &Endpoint, clsid: &str) -> bool {
+    endpoint
+        .composite_mfx
+        .as_ref()
+        .and_then(Value::as_list)
+        .is_some_and(|list| list.iter().any(|x| same_item(x, clsid)))
+}
+
+/// The endpoint without `clsid` in its composite list, everything else
+/// left as it is: the removal from a microphone that carries the APO
+/// without a backup (left by an older helper, or its backup lost).
+pub fn remove_leftover(current: &Endpoint, clsid: &str) -> Endpoint {
+    let Some(list) = current.composite_mfx.as_ref().and_then(Value::as_list) else {
+        return current.clone();
+    };
+    if !list.iter().any(|x| same_item(x, clsid)) {
+        return current.clone();
+    }
+    let rest: Vec<String> = list.into_iter().filter(|x| !same_item(x, clsid)).collect();
+    Endpoint {
+        composite_mfx: (!rest.is_empty()).then(|| Value::multi_sz(&rest)),
+        ..current.clone()
+    }
+}
+
 fn with_item(mut list: Vec<String>, item: &str) -> Vec<String> {
     if !list.iter().any(|x| same_item(x, item)) {
         list.push(item.to_owned());

@@ -7,14 +7,13 @@ use lc_mic_setup::status::{Installed, LastFailure, Status};
 use proptest::prelude::*;
 
 const ENDPOINT: &str = "{0.0.1.00000000}.{6e0a2d4c-1b7f-4a39-9c2e-5d8b7f1a0c33}";
+const HEADSET: &str = "{0.0.1.00000000}.{aaaaaaaa-1111-2222-3333-444444444444}";
 
 fn installed(version: Option<u32>) -> Installed {
     Installed {
         version,
-        endpoint: Some(ENDPOINT.to_owned()),
         dll: Some(r"C:\Program Files\LiveChat\MicApo\lc_mic_apo-v1-0123456789ab.dll".to_owned()),
         disabled: false,
-        backup: true,
     }
 }
 
@@ -23,36 +22,67 @@ fn status(registered: bool, installed: Option<Installed>) -> Status {
         bundled_version: 3,
         registered,
         installed,
+        endpoints: Vec::new(),
+        lost: Vec::new(),
         last_failure: None,
+    }
+}
+
+/// Installed on `endpoints`, registered, up to date.
+fn on(endpoints: &[&str]) -> Status {
+    Status {
+        endpoints: endpoints.iter().map(|e| (*e).to_owned()).collect(),
+        ..status(true, Some(installed(Some(3))))
     }
 }
 
 #[test]
 fn an_installation_reads_back_whole() {
-    let full = status(true, Some(installed(Some(3))));
-    assert_eq!(Status::parse(&full.to_text()), Some(full));
+    let full = Status {
+        lost: vec![HEADSET.to_owned()],
+        ..on(&[ENDPOINT, HEADSET])
+    };
+    let text = full.to_text();
+    assert!(
+        text.contains(&format!("endpoint={ENDPOINT}\nendpoint={HEADSET}\n")),
+        "one line per microphone, in order: {text}"
+    );
+    assert_eq!(Status::parse(&text), Some(full));
     let empty = status(false, None);
     assert_eq!(Status::parse(&empty.to_text()), Some(empty));
     let nothing = Status {
         bundled_version: 0,
-        registered: false,
-        installed: None,
-        last_failure: None,
+        ..status(false, None)
     };
     assert_eq!(Status::parse(&nothing.to_text()), Some(nothing));
+}
+
+/// The microphones come from the endpoints themselves: one that carries
+/// the APO without any installation record (a leftover) is still listed.
+#[test]
+fn microphones_are_reported_without_an_installation_record() {
+    let leftover = Status {
+        endpoints: vec![ENDPOINT.to_owned()],
+        ..status(false, None)
+    };
+    let parsed = Status::parse(&leftover.to_text()).unwrap();
+    assert_eq!(parsed.endpoints, [ENDPOINT]);
+    assert_eq!(parsed.installed, None);
 }
 
 #[test]
 fn a_line_break_in_a_value_drops_the_value_instead_of_adding_a_key() {
     let mut record = installed(Some(3));
-    record.endpoint = Some(format!("{ENDPOINT}\nregistered=false"));
     record.dll = Some("x\rbundled_version=99".to_owned());
-    let parsed = Status::parse(&status(true, Some(record)).to_text()).unwrap();
+    let mut with = status(true, Some(record));
+    with.endpoints = vec![format!("{ENDPOINT}\nregistered=false"), HEADSET.to_owned()];
+    with.lost = vec!["y\ninstalled=false".to_owned()];
+    let parsed = Status::parse(&with.to_text()).unwrap();
     assert!(parsed.registered);
     assert_eq!(parsed.bundled_version, 3);
-    let read = parsed.installed.unwrap();
-    assert_eq!(read.endpoint, None);
-    assert_eq!(read.dll, None);
+    assert!(parsed.lost.is_empty());
+    assert_eq!(parsed.endpoints, [HEADSET], "only the broken one goes");
+    assert_eq!(parsed.installed.unwrap().dll, None);
 }
 
 #[test]
@@ -74,43 +104,84 @@ fn malformed_texts_are_refused() {
 
 #[test]
 fn crlf_blank_lines_and_unknown_keys_are_accepted() {
-    let text =
-        "bundled_version=2\r\n\r\nregistered=true\r\ninstalled=true\r\nversion=2\r\nfuture=1\r\n";
+    let text = "bundled_version=2\r\n\r\nregistered=true\r\ninstalled=true\r\nversion=2\r\nfuture=1\r\nendpoint=x\r\n";
     let parsed = Status::parse(text).unwrap();
     assert_eq!(parsed.bundled_version, 2);
+    assert_eq!(parsed.endpoints, ["x"]);
     assert_eq!(parsed.installed.unwrap().version, Some(2));
 }
 
 #[test]
-fn installation_fields_without_installed_true_are_ignored() {
-    let text = "bundled_version=2\nregistered=false\ninstalled=false\nendpoint=x\n";
+fn record_fields_without_installed_true_are_ignored() {
+    let text = "bundled_version=2\nregistered=false\ninstalled=false\nversion=2\ndll=x\n";
     assert_eq!(Status::parse(text).unwrap().installed, None);
 }
 
 #[test]
-fn present_means_a_record_or_a_registered_class() {
+fn present_means_anything_of_ours_on_the_pc() {
     assert!(!status(false, None).present());
     assert!(
         status(true, None).present(),
         "an orphan registration still needs uninstall"
     );
     assert!(status(false, Some(installed(Some(3)))).present());
+    let leftover = Status {
+        endpoints: vec![ENDPOINT.to_owned()],
+        ..status(false, None)
+    };
+    assert!(
+        leftover.present(),
+        "a microphone still carrying the APO needs uninstall"
+    );
+    let backup_only = Status {
+        lost: vec![ENDPOINT.to_owned()],
+        ..status(false, None)
+    };
+    assert!(
+        backup_only.present(),
+        "a backup left in our key needs uninstall"
+    );
 }
 
 #[test]
-fn repair_is_needed_for_a_missing_class_or_an_older_dll() {
+fn repair_is_needed_for_a_missing_class_an_older_dll_or_a_lost_microphone() {
     assert!(
         !status(false, None).needs_repair(),
         "nothing installed: install, not repair"
     );
-    assert!(!status(true, Some(installed(Some(3)))).needs_repair());
+    assert!(!on(&[ENDPOINT]).needs_repair());
+    let newer = Status {
+        installed: Some(installed(Some(4))),
+        ..on(&[ENDPOINT])
+    };
+    assert!(!newer.needs_repair(), "a newer DLL stays");
+    for version in [Some(2), None] {
+        let older = Status {
+            installed: Some(installed(version)),
+            ..on(&[ENDPOINT])
+        };
+        assert!(older.needs_repair(), "{version:?}");
+    }
+    let unregistered = Status {
+        registered: false,
+        ..on(&[ENDPOINT])
+    };
+    assert!(unregistered.needs_repair());
+    // Windows dropped the APO from a microphone it was installed on.
+    let lost = Status {
+        lost: vec![HEADSET.to_owned()],
+        ..on(&[ENDPOINT])
+    };
+    assert!(lost.needs_repair());
+    let leftover = Status {
+        endpoints: vec![ENDPOINT.to_owned()],
+        lost: vec![HEADSET.to_owned()],
+        ..status(true, None)
+    };
     assert!(
-        !status(true, Some(installed(Some(4)))).needs_repair(),
-        "a newer DLL stays"
+        !leftover.needs_repair(),
+        "without a record there is no user to repair for"
     );
-    assert!(status(true, Some(installed(Some(2)))).needs_repair());
-    assert!(status(true, Some(installed(None))).needs_repair());
-    assert!(status(false, Some(installed(Some(3)))).needs_repair());
 }
 
 const ICACLS: &str = "Files: icacls C:\\ProgramData\\LiveChat /setowner *S-1-5-32-544 /T /Q: \
@@ -178,34 +249,36 @@ fn value() -> impl Strategy<Value = Option<String>> {
     proptest::option::of("[^\r\n]{0,40}".prop_map(|s| s.trim().to_owned()))
 }
 
+fn ids() -> impl Strategy<Value = Vec<String>> {
+    proptest::collection::vec("[^\r\n]{1,40}".prop_map(|s| s.trim().to_owned()), 0..5)
+        .prop_map(|ids| ids.into_iter().filter(|id| !id.is_empty()).collect())
+}
+
 fn any_status() -> impl Strategy<Value = Status> {
-    let record = (
-        proptest::option::of(any::<u32>()),
-        value(),
-        value(),
-        any::<bool>(),
-        any::<bool>(),
-    )
-        .prop_map(|(version, endpoint, dll, disabled, backup)| Installed {
+    let record = (proptest::option::of(any::<u32>()), value(), any::<bool>()).prop_map(
+        |(version, dll, disabled)| Installed {
             version,
-            endpoint,
             dll,
             disabled,
-            backup,
-        });
+        },
+    );
     let failure = (any::<u64>(), "[^\r\n]{0,60}")
         .prop_map(|(at, message)| LastFailure::new(at, message.trim()));
     (
         any::<u32>(),
         any::<bool>(),
         proptest::option::of(record),
+        ids(),
+        ids(),
         proptest::option::of(failure),
     )
         .prop_map(
-            |(bundled_version, registered, installed, last_failure)| Status {
+            |(bundled_version, registered, installed, endpoints, lost, last_failure)| Status {
                 bundled_version,
                 registered,
                 installed,
+                endpoints,
+                lost,
                 last_failure,
             },
         )

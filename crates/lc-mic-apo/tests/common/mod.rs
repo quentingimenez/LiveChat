@@ -4,6 +4,7 @@
 #![allow(dead_code, unsafe_code)]
 
 use std::ffi::c_void;
+use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::OnceLock;
 
@@ -11,27 +12,39 @@ use lc_mic_apo::config::{TEST_SECTION_ENV, TEST_SECTION_PREFIX};
 use lc_mic_ring::atomic::AtomicU32 as RingCell;
 use lc_mic_ring::install::{APO_CLSID_U128, REGISTRY_KEY, VALUE_DISABLED, VALUE_USER_SID};
 use lc_mic_ring::{
-    Header, View, RING_OFFSET, RING_SAMPLES, SECTION_BYTES, TAP_OFFSET, TAP_SAMPLES,
+    header_layout, set_gain, set_voice_muted, Field, Header, View, RINGS_SAMPLES, RING_OFFSET,
+    SECTION_BYTES, TAP_OFFSET, TAP_SAMPLES,
 };
-use windows::Win32::Foundation::{CloseHandle, HANDLE, S_FALSE, S_OK};
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY,
+    HANDLE, INVALID_HANDLE_VALUE, S_FALSE, S_OK,
+};
 use windows::Win32::Media::Audio::Apo::{
-    APOInitSystemEffects2, IAudioMediaType, IAudioMediaType_Impl, IAudioProcessingObject,
-    IAudioProcessingObjectConfiguration, IAudioProcessingObjectRT, APO_BUFFER_FLAGS,
-    APO_CONNECTION_BUFFER_TYPE, APO_CONNECTION_DESCRIPTOR, APO_CONNECTION_PROPERTY,
-    UNCOMPRESSEDAUDIOFORMAT,
+    APOInitSystemEffects2, APOInitSystemEffects3, IAudioMediaType, IAudioMediaType_Impl,
+    IAudioProcessingObject, IAudioProcessingObjectConfiguration, IAudioProcessingObjectRT,
+    APO_BUFFER_FLAGS, APO_CONNECTION_BUFFER_TYPE, APO_CONNECTION_DESCRIPTOR,
+    APO_CONNECTION_PROPERTY, UNCOMPRESSEDAUDIOFORMAT,
 };
 use windows::Win32::Media::Audio::WAVEFORMATEX;
+use windows::Win32::Media::Audio::{
+    IMMDevice, IMMDeviceCollection, IMMDeviceCollection_Impl, IMMDevice_Impl, DEVICE_STATE,
+    DEVICE_STATE_ACTIVE,
+};
 use windows::Win32::Media::Multimedia::{KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, WAVE_FORMAT_IEEE_FLOAT};
 use windows::Win32::System::Com::IClassFactory;
+use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+use windows::Win32::System::Com::{CoTaskMemAlloc, CLSCTX, STGM};
 use windows::Win32::System::Memory::{
-    MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, FILE_MAP_READ, FILE_MAP_WRITE,
-    MEMORY_MAPPED_VIEW_ADDRESS,
+    CreateFileMappingW, MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, FILE_MAP_READ,
+    FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READWRITE,
 };
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegDeleteTreeW, RegDeleteValueW,
     RegOverridePredefKey, RegSetValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
     KEY_ALL_ACCESS, REG_DWORD, REG_OPTION_VOLATILE, REG_SZ, REG_VALUE_TYPE,
 };
+use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
+use windows_core::PWSTR;
 use windows_core::{
     implement, IUnknown, IUnknown_Vtbl, Interface, Ref, BOOL, GUID, HRESULT, HSTRING, PCWSTR,
 };
@@ -41,6 +54,61 @@ const PCM: GUID = GUID::from_u128(0x0000_0001_0000_0010_8000_00aa_0038_9b71);
 
 pub type GetClassObject =
     unsafe extern "system" fn(*const GUID, *const GUID, *mut *mut c_void) -> HRESULT;
+
+// ---------------------------------------------------------------- devices
+
+/// A device of the collection the engine initialises the APO with.
+#[implement(IMMDevice)]
+pub struct FakeDevice {
+    id: String,
+}
+
+impl IMMDevice_Impl for FakeDevice_Impl {
+    fn Activate(
+        &self,
+        _iid: *const GUID,
+        _context: CLSCTX,
+        _params: *const PROPVARIANT,
+        _out: *mut *mut c_void,
+    ) -> windows_core::Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+
+    fn OpenPropertyStore(&self, _access: STGM) -> windows_core::Result<IPropertyStore> {
+        Err(E_NOTIMPL.into())
+    }
+
+    /// The ID in memory of the COM allocator, which the caller frees.
+    fn GetId(&self) -> windows_core::Result<PWSTR> {
+        let wide: Vec<u16> = self.id.encode_utf16().chain([0]).collect();
+        let raw = unsafe { CoTaskMemAlloc(wide.len() * 2) }.cast::<u16>();
+        if raw.is_null() {
+            return Err(E_OUTOFMEMORY.into());
+        }
+        unsafe { std::ptr::copy_nonoverlapping(wide.as_ptr(), raw, wide.len()) };
+        Ok(PWSTR(raw))
+    }
+
+    fn GetState(&self) -> windows_core::Result<DEVICE_STATE> {
+        Ok(DEVICE_STATE_ACTIVE)
+    }
+}
+
+#[implement(IMMDeviceCollection)]
+pub struct FakeDevices {
+    ids: Vec<String>,
+}
+
+impl IMMDeviceCollection_Impl for FakeDevices_Impl {
+    fn GetCount(&self) -> windows_core::Result<u32> {
+        Ok(self.ids.len() as u32)
+    }
+
+    fn Item(&self, index: u32) -> windows_core::Result<IMMDevice> {
+        let id = self.ids.get(index as usize).ok_or(E_INVALIDARG)?;
+        Ok(FakeDevice { id: id.clone() }.into())
+    }
+}
 
 // ------------------------------------------------------------- media types
 
@@ -226,6 +294,49 @@ impl Apo {
         Apo::from_unknown(&unknown)
     }
 
+    /// Initialises the APO as the engine does for a microphone: the last
+    /// device of the collection (`ids`, in order) is its endpoint; in the
+    /// structure of Windows 11 (`three`) or of Windows 10.
+    pub fn initialize_for(&self, ids: &[&str], three: bool) {
+        let devices: IMMDeviceCollection = FakeDevices {
+            ids: ids.iter().map(|id| (*id).to_owned()).collect(),
+        }
+        .into();
+        let hr = if three {
+            let mut init = APOInitSystemEffects3::default();
+            init.APOInit.cbSize = std::mem::size_of::<APOInitSystemEffects3>() as u32;
+            init.APOInit.clsid = CLSID;
+            init.pDeviceCollection = ManuallyDrop::new(Some(devices));
+            let hr = unsafe { self.initialize_raw(&init) };
+            unsafe { ManuallyDrop::drop(&mut init.pDeviceCollection) };
+            hr
+        } else {
+            let mut init = APOInitSystemEffects2::default();
+            init.APOInit.cbSize = std::mem::size_of::<APOInitSystemEffects2>() as u32;
+            init.APOInit.clsid = CLSID;
+            init.pDeviceCollection = ManuallyDrop::new(Some(devices));
+            let hr = unsafe { self.initialize_raw(&init) };
+            unsafe { ManuallyDrop::drop(&mut init.pDeviceCollection) };
+            hr
+        };
+        assert_eq!(hr, S_OK);
+    }
+
+    /// `Initialize` with the bytes of `init`.
+    ///
+    /// # Safety
+    /// `init` is one of the engine's initialisation structures.
+    unsafe fn initialize_raw<T>(&self, init: &T) -> HRESULT {
+        let initialize = self.apo.vtable().Initialize;
+        unsafe {
+            initialize(
+                self.apo.as_raw(),
+                std::mem::size_of::<T>() as u32,
+                (init as *const T).cast::<u8>(),
+            )
+        }
+    }
+
     pub fn initialize(&self) {
         let mut init = APOInitSystemEffects2::default();
         init.APOInit.cbSize = std::mem::size_of::<APOInitSystemEffects2>() as u32;
@@ -369,12 +480,45 @@ impl ProducerSection {
         })
     }
 
+    /// Creates the section before any APO of this process maps it, as an
+    /// earlier audiodg (or another build) would have left it: zeroed until
+    /// the test writes it.
+    pub fn create(name: &str) -> ProducerSection {
+        let size = u32::try_from(SECTION_BYTES).unwrap();
+        let handle = unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                None,
+                PAGE_READWRITE,
+                0,
+                size,
+                &HSTRING::from(name),
+            )
+        }
+        .unwrap();
+        assert_ne!(
+            unsafe { GetLastError() },
+            ERROR_ALREADY_EXISTS,
+            "{name} existed"
+        );
+        let access = FILE_MAP_READ | FILE_MAP_WRITE;
+        let view = unsafe { MapViewOfFile(handle, access, 0, 0, SECTION_BYTES) };
+        assert!(!view.Value.is_null(), "{name} could not be mapped");
+        ProducerSection {
+            handle,
+            base: view.Value,
+        }
+    }
+
     pub fn view(&self) -> View<'_> {
         let start = self.base.cast::<u8>().cast_const();
         unsafe {
             View::new(
                 &*start.cast::<Header>(),
-                std::slice::from_raw_parts(start.add(RING_OFFSET).cast::<RingCell>(), RING_SAMPLES),
+                std::slice::from_raw_parts(
+                    start.add(RING_OFFSET).cast::<RingCell>(),
+                    RINGS_SAMPLES,
+                ),
                 std::slice::from_raw_parts(start.add(TAP_OFFSET).cast::<RingCell>(), TAP_SAMPLES),
             )
         }
@@ -390,9 +534,66 @@ impl Drop for ProducerSection {
     }
 }
 
-/// Milliseconds on the clock the APO uses (GetTickCount64).
+/// Milliseconds on the overlay's clock, the one the producer beats with:
+/// the APO must judge those beats with the same.
 pub fn now_ms() -> u64 {
-    unsafe { windows::Win32::System::SystemInformation::GetTickCount64() }
+    lc_win_audio::now_ms()
+}
+
+/// The atomic named `name` of the header (`slot: None`) or of reader slot
+/// `slot`, as another process finds it in the section.
+pub fn ring_field<'a>(view: &View<'a>, name: &str, slot: Option<usize>) -> Field<'a> {
+    header_layout()
+        .iter()
+        .enumerate()
+        .filter(|(_, (field, _))| *field == name)
+        .nth(slot.unwrap_or(0))
+        .map(|(index, _)| view.fields()[index])
+        .unwrap_or_else(|| panic!("no field {name}"))
+}
+
+/// A process other than this one, whose readers hold slots.
+pub const OTHER_PID: u32 = 0xa11e;
+
+/// What an earlier audiodg (or another build) leaves in a section: the
+/// voice muted, gain 2, a producer beat, a tap position, and the first
+/// `slots` slots held by live readers of `OTHER_PID`.
+pub fn leave_state(view: &View<'_>, slots: usize) {
+    set_voice_muted(view, true);
+    set_gain(view, 2.0);
+    // Ahead of the clock, within `BEAT_AHEAD_MS`: fresh for six seconds.
+    let beat = now_ms() + 5_000;
+    ring_field(view, "producer_heartbeat_ms", None).store(beat);
+    ring_field(view, "tap_write_pos", None).store(1_234);
+    for slot in 0..slots {
+        let lease = u64::from(OTHER_PID) << 32 | (slot as u64 + 1);
+        ring_field(view, "lease", Some(slot)).store(lease);
+        ring_field(view, "rate", Some(slot)).store(48_000);
+        ring_field(view, "channels", Some(slot)).store(2);
+        ring_field(view, "heartbeat_ms", Some(slot)).store(beat);
+    }
+}
+
+/// What [`feed`] did.
+pub struct Fed {
+    /// Samples written, every reader's together.
+    pub written: u64,
+    /// The rates of the live readers it fed.
+    pub rates: Vec<u32>,
+}
+
+/// The overlay's producer: beats, then tops every live reader's ring up to
+/// `target` samples with `next()`.
+pub fn feed(view: &View<'_>, target: u64, playing: bool, mut next: impl FnMut() -> f32) -> Fed {
+    let mut fed = Fed {
+        written: 0,
+        rates: Vec::new(),
+    };
+    for slot in lc_mic_ring::beat(view, now_ms()).into_iter().flatten() {
+        fed.written += lc_mic_ring::produce(view, slot, target, playing, &mut next);
+        fed.rates.push(slot.rate);
+    }
+    fed
 }
 
 // ------------------------------------------------------- the test registry

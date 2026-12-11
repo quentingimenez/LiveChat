@@ -9,8 +9,8 @@
 
 use lc_mic_ring::install::APO_CLSID;
 use lc_mic_setup::plan::{
-    effective_mfx, install, uninstall, Backup, Endpoint, Value, MODE_DEFAULT, REG_DWORD,
-    REG_MULTI_SZ, REG_SZ,
+    carries, effective_mfx, install, remove_leftover, uninstall, Backup, Endpoint, Value,
+    MODE_DEFAULT, REG_DWORD, REG_MULTI_SZ, REG_SZ,
 };
 use proptest::prelude::*;
 
@@ -190,6 +190,82 @@ fn a_value_replaced_by_someone_else_is_left_alone() {
     let back = uninstall(&changed, &backup, APO_CLSID);
     assert_eq!(back.composite_mfx, changed.composite_mfx);
     assert_eq!(back.disable_sysfx, Some(Value::dword(7)));
+}
+
+/// The status and the removal start from the endpoints themselves: an
+/// endpoint carries the APO when our CLSID is in its composite list, the
+/// only value the installation writes it to.
+#[test]
+fn an_endpoint_carries_the_apo_when_its_list_names_our_class() {
+    let with = |items: &[&str]| Endpoint {
+        fx_key: true,
+        composite_mfx: Some(list(items)),
+        ..Endpoint::default()
+    };
+    assert!(carries(&with(&[VENDOR, APO_CLSID]), APO_CLSID));
+    assert!(carries(&with(&[&APO_CLSID.to_lowercase()]), APO_CLSID));
+    assert!(!carries(&with(&[VENDOR]), APO_CLSID));
+    assert!(!carries(&with(&[]), APO_CLSID));
+    assert!(!carries(&Endpoint::default(), APO_CLSID));
+    assert!(
+        !carries(
+            &Endpoint {
+                fx_key: true,
+                mfx_modes: Some(list(&[APO_CLSID])),
+                ..Endpoint::default()
+            },
+            APO_CLSID
+        ),
+        "a mode list is not an effect list"
+    );
+    let (installed, backup) = install(&with(&[VENDOR]), APO_CLSID, None);
+    assert!(carries(&installed, APO_CLSID));
+    assert!(!carries(
+        &uninstall(&installed, &backup, APO_CLSID),
+        APO_CLSID
+    ));
+}
+
+/// A microphone that carries the APO without any backup (left by an older
+/// helper, or its backup lost): only our CLSID goes, everything else of
+/// the endpoint stays as it is.
+#[test]
+fn a_leftover_without_backup_loses_only_our_class() {
+    let endpoint = Endpoint {
+        fx_key: true,
+        fx_others: true,
+        mfx: Some(Value::sz(VENDOR)),
+        composite_mfx: Some(list(&[VENDOR, APO_CLSID, OTHER])),
+        mfx_modes: Some(list(&[MODE_DEFAULT, MODE_COMMS])),
+        disable_sysfx: Some(Value::dword(0)),
+    };
+    let removed = remove_leftover(&endpoint, APO_CLSID);
+    assert_eq!(
+        removed,
+        Endpoint {
+            composite_mfx: Some(list(&[VENDOR, OTHER])),
+            ..endpoint.clone()
+        }
+    );
+    let only_ours = Endpoint {
+        fx_key: true,
+        composite_mfx: Some(list(&[&APO_CLSID.to_lowercase()])),
+        mfx_modes: Some(list(&[MODE_DEFAULT])),
+        ..Endpoint::default()
+    };
+    assert_eq!(
+        remove_leftover(&only_ours, APO_CLSID),
+        Endpoint {
+            composite_mfx: None,
+            ..only_ours
+        },
+        "an emptied list goes, the key and the modes stay"
+    );
+    let without = Endpoint {
+        composite_mfx: Some(list(&[VENDOR])),
+        ..endpoint
+    };
+    assert_eq!(remove_leftover(&without, APO_CLSID), without);
 }
 
 #[test]
@@ -479,6 +555,25 @@ proptest! {
         let expected: Vec<String> = list.iter().filter(|x| !x.eq_ignore_ascii_case(APO_CLSID)).cloned().collect();
         let after = back.composite_mfx.as_ref().and_then(Value::as_list).unwrap_or_default();
         prop_assert_eq!(after, expected);
+    }
+
+    #[test]
+    fn a_leftover_removal_touches_nothing_but_our_class(
+        endpoint in endpoint(),
+        at in any::<prop::sample::Index>(),
+    ) {
+        prop_assume!(endpoint.fx_key);
+        let mut list = effective_mfx(&endpoint);
+        let index = at.index(list.len() + 1);
+        list.insert(index, APO_CLSID.to_owned());
+        let leftover = Endpoint { composite_mfx: Some(Value::multi_sz(&list)), ..endpoint.clone() };
+        prop_assert!(carries(&leftover, APO_CLSID));
+        let removed = remove_leftover(&leftover, APO_CLSID);
+        prop_assert!(!carries(&removed, APO_CLSID));
+        let rest: Vec<String> = list.iter().filter(|x| !x.eq_ignore_ascii_case(APO_CLSID)).cloned().collect();
+        let after = removed.composite_mfx.as_ref().and_then(Value::as_list).unwrap_or_default();
+        prop_assert_eq!(after, rest);
+        prop_assert_eq!(Endpoint { composite_mfx: None, ..removed }, Endpoint { composite_mfx: None, ..endpoint });
     }
 
     #[test]

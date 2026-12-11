@@ -32,7 +32,7 @@ use lc_audio::engine::{Core, MonitorSink, Settings, Tick, RENDER_FRAMES};
 use lc_audio::levels::LevelCell;
 use lc_audio::ptt::PttAction;
 use lc_audio::tap::{mix_tap, BLOCK_FRAMES};
-use lc_mic_ring::{process_block, snapshot, OwnedRing, Reader, View};
+use lc_mic_ring::{process_block, snapshot, OwnedRing, Reader, SlotTrouble, View};
 
 const QPC: u64 = 10_000_000;
 
@@ -155,7 +155,7 @@ fn ramp(i: usize) -> f32 {
 #[test]
 fn a_sound_reaches_the_microphone_as_its_mono_mix() {
     let ring = ring();
-    let mut reader = Reader::claim(&ring.view(), 1, 48_000, 1).unwrap();
+    let mut reader = Reader::claim(&ring.view(), 1, std::process::id(), 48_000, 1).unwrap();
     let mut core = Core::new(Settings::default(), QPC);
     let frames = 9_600;
     core.mixer().play("a", clip_of(frames, ramp), 1.0);
@@ -193,7 +193,7 @@ fn the_microphone_gain_goes_to_the_apo() {
 fn the_voice_is_muted_while_a_sound_plays_only_when_asked() {
     for mute in [false, true] {
         let ring = ring();
-        let mut reader = Reader::claim(&ring.view(), 1, 48_000, 1).unwrap();
+        let mut reader = Reader::claim(&ring.view(), 1, std::process::id(), 48_000, 1).unwrap();
         let mut core = Core::new(
             Settings {
                 mute_voice: mute,
@@ -277,7 +277,7 @@ fn the_headphones_keep_up_while_a_drifting_microphone_sets_the_pace() {
     for ppm in [500.0, -500.0] {
         let ring = ring();
         let view = ring.view();
-        let mut reader = Reader::claim(&view, 1, 48_000, 1).unwrap();
+        let mut reader = Reader::claim(&view, 1, std::process::id(), 48_000, 1).unwrap();
         let mut device = Device::new(48_000, 2, 0.0);
         let mut core = Core::new(Settings::default(), QPC);
         core.mixer().play(
@@ -374,7 +374,7 @@ fn the_tap_gets_every_mixed_block_stamped() {
 #[test]
 fn a_shutdown_leaves_the_microphone_as_without_the_overlay() {
     let ring = ring();
-    let mut reader = Reader::claim(&ring.view(), 1, 48_000, 1).unwrap();
+    let mut reader = Reader::claim(&ring.view(), 1, std::process::id(), 48_000, 1).unwrap();
     let mut core = Core::new(
         Settings {
             mute_voice: true,
@@ -386,21 +386,21 @@ fn a_shutdown_leaves_the_microphone_as_without_the_overlay() {
     core.mixer().play("a", clip_of(48_000, |_| 0.1), 1.0);
     run_with_apo(&mut core, &ring, &mut reader, 1, 50, 0.0);
     let before = snapshot(&ring.view(), 50);
-    assert!(before.voice_muted && before.producer_playing);
+    assert!(before.voice_muted && before.readers[reader.slot()].playing);
     assert_eq!(
         core.shutdown(Some(ring.view()), 51),
         Some(PttAction::Release)
     );
     let after = snapshot(&ring.view(), 51);
     assert!(!after.voice_muted);
-    assert!(!after.producer_playing);
+    assert!(!after.readers[reader.slot()].playing);
     assert_eq!(core.shutdown(Some(ring.view()), 52), None);
 }
 
 #[test]
 fn the_engine_is_busy_until_the_sound_the_key_and_the_microphone_are_done() {
     let ring = ring();
-    let mut reader = Reader::claim(&ring.view(), 1, 48_000, 1).unwrap();
+    let mut reader = Reader::claim(&ring.view(), 1, std::process::id(), 48_000, 1).unwrap();
     let mut core = Core::new(
         Settings {
             ptt: true,
@@ -427,13 +427,13 @@ fn the_engine_is_busy_until_the_sound_the_key_and_the_microphone_are_done() {
     // within it): idle once the key is released, not before.
     let idle_at = idle_at.unwrap();
     assert!((146..=166).contains(&idle_at), "idle at {idle_at} ms");
-    assert!(!snapshot(&ring.view(), idle_at).producer_playing);
+    assert!(!snapshot(&ring.view(), idle_at).readers[reader.slot()].playing);
 }
 
 #[test]
 fn the_engine_stays_busy_until_the_microphone_hears_the_sound_ended() {
     let ring = ring();
-    let mut reader = Reader::claim(&ring.view(), 1, 48_000, 1).unwrap();
+    let mut reader = Reader::claim(&ring.view(), 1, std::process::id(), 48_000, 1).unwrap();
     let mut core = Core::new(Settings::default(), QPC);
     core.mixer().play("a", clip_of(2_400, |_| 0.1), 1.0);
     let mut idle_at = None;
@@ -453,7 +453,7 @@ fn the_engine_stays_busy_until_the_microphone_hears_the_sound_ended() {
     // until the heartbeat goes stale.
     let idle_at = idle_at.unwrap();
     assert!(
-        !snapshot(&ring.view(), idle_at).producer_playing,
+        !snapshot(&ring.view(), idle_at).readers[reader.slot()].playing,
         "idle at {idle_at} ms with the producer still playing"
     );
     assert!(idle_at <= 120, "idle at {idle_at} ms");
@@ -470,7 +470,7 @@ fn run_mic_paced(
 ) -> (Vec<f32>, Vec<f32>) {
     let ring = ring();
     let view = ring.view();
-    let mut reader = Reader::claim(&view, 1, mic_rate, 1).unwrap();
+    let mut reader = Reader::claim(&view, 1, std::process::id(), mic_rate, 1).unwrap();
     let mut device = Device::new(44_100, 2, 0.0);
     let block = mic_rate as usize / 100;
     let mut mic = Vec::new();
@@ -566,7 +566,7 @@ fn headphones_taking_20_ms_at_a_time_get_the_end_of_the_sound_in_place() {
     for frames in [24_300, 24_540, 24_780, 25_020] {
         let ring = ring();
         let view = ring.view();
-        let mut reader = Reader::claim(&view, 1, 48_000, 1).unwrap();
+        let mut reader = Reader::claim(&view, 1, std::process::id(), 48_000, 1).unwrap();
         let mut device = Device::new(48_000, 2, 0.0);
         let mut core = Core::new(Settings::default(), QPC);
         core.mixer().play("a", clip_of(frames, tone), 1.0);
@@ -631,9 +631,23 @@ fn a_16_khz_microphone_gets_the_whole_sound_in_time() {
 
 #[test]
 fn the_voice_comes_back_and_the_producer_stops_as_the_sound_leaves() {
+    // At 22.05 or 11.025 kHz the resampler keeps part of a block between
+    // ticks: the end still waits only for the sound, whatever is left over.
+    for (rate, frames) in [
+        (48_000, 4_800),
+        (16_000, 4_830),
+        (22_050, 4_800),
+        (22_050, 4_950),
+        (11_025, 4_830),
+    ] {
+        the_voice_comes_back_as_the_sound_leaves_at(rate, frames);
+    }
+}
+
+fn the_voice_comes_back_as_the_sound_leaves_at(rate: u32, frames: usize) {
     let ring = ring();
     let view = ring.view();
-    let mut reader = Reader::claim(&view, 1, 48_000, 1).unwrap();
+    let mut reader = Reader::claim(&view, 1, std::process::id(), rate, 1).unwrap();
     let mut core = Core::new(
         Settings {
             mute_voice: true,
@@ -641,13 +655,13 @@ fn the_voice_comes_back_and_the_producer_stops_as_the_sound_leaves() {
         },
         QPC,
     );
-    core.mixer().play("a", clip_of(4_800, |_| 0.1), 1.0);
+    core.mixer().play("a", clip_of(frames, |_| 0.1), 1.0);
     let mut last_active = None;
     let mut muted = Vec::new();
     let mut playing = Vec::new();
     for now in (1..400u64).step_by(5) {
         if (now - 1) % 10 == 5 {
-            let mut buf = vec![0.0f32; 480];
+            let mut buf = vec![0.0f32; rate as usize / 100];
             process_block(&view, &mut reader, now, &mut buf);
         }
         core.tick(tick(now, Some(view), None));
@@ -656,21 +670,30 @@ fn the_voice_comes_back_and_the_producer_stops_as_the_sound_leaves() {
         }
         let state = snapshot(&view, now);
         muted.push((now, state.voice_muted));
-        playing.push((now, state.producer_playing));
+        playing.push((now, state.readers[reader.slot()].playing));
     }
     // The ring is fed MIC_LINGER_MS (40 ms) past the last tick that mixed.
     let end = last_active.unwrap() + 40;
     let at = |log: &[(u64, bool)], t: u64| log.iter().find(|(now, _)| *now == t).unwrap().1;
-    assert!(at(&muted, end - 5), "muted until the sound left");
-    assert!(!at(&muted, end), "the voice is back at {end} ms");
-    assert!(at(&playing, end - 5));
-    assert!(!at(&playing, end), "the producer still plays at {end} ms");
+    assert!(
+        at(&muted, end - 5),
+        "{rate} Hz, {frames}: muted until the sound left"
+    );
+    assert!(
+        !at(&muted, end),
+        "{rate} Hz, {frames}: the voice is back at {end} ms"
+    );
+    assert!(at(&playing, end - 5), "{rate} Hz, {frames}");
+    assert!(
+        !at(&playing, end),
+        "{rate} Hz, {frames}: the producer still plays at {end} ms"
+    );
     assert!(
         playing
             .iter()
             .filter(|(now, _)| *now >= end)
             .all(|(_, on)| !on),
-        "the producer played again over silence"
+        "{rate} Hz, {frames}: the producer played again over silence"
     );
 }
 
@@ -715,7 +738,7 @@ fn the_headphones_alone_get_the_whole_sound_without_holes() {
 fn a_microphone_that_stops_reading_starves_the_headphones_until_it_times_out() {
     let ring = ring();
     let view = ring.view();
-    let mut reader = Reader::claim(&view, 1, 48_000, 1).unwrap();
+    let mut reader = Reader::claim(&view, 1, std::process::id(), 48_000, 1).unwrap();
     let mut device = Device::new(44_100, 2, 0.0);
     let mut core = Core::new(Settings::default(), QPC);
     core.mixer().play("a", clip_of(48_000 * 4, tone), 1.0);
@@ -751,7 +774,7 @@ fn the_engine_rests_once_the_headphones_played_the_microphones_sound() {
     core.mixer().play("a", clip_of(2_400, tone), 1.0);
     let ring = ring();
     let view = ring.view();
-    let mut reader = Reader::claim(&view, 1, 48_000, 1).unwrap();
+    let mut reader = Reader::claim(&view, 1, std::process::id(), 48_000, 1).unwrap();
     let mut device = Device::new(44_100, 2, 0.0);
     let mut idle_at = None;
     for now in (1..400u64).step_by(5) {
@@ -784,7 +807,7 @@ fn the_engine_rests_once_the_headphones_played_the_microphones_sound() {
 fn stalled_headphones_hold_at_most_half_a_second_of_sound() {
     let ring = ring();
     let view = ring.view();
-    let mut reader = Reader::claim(&view, 1, 48_000, 1).unwrap();
+    let mut reader = Reader::claim(&view, 1, std::process::id(), 48_000, 1).unwrap();
     let mut device = Device::new(48_000, 2, 0.0);
     let mut core = Core::new(Settings::default(), QPC);
     // Each frame says where it is in the sound (0 to 1 over 3 s).
@@ -854,7 +877,7 @@ fn qpc(ms: u64) -> u64 {
 #[test]
 fn the_tap_stamps_follow_the_clock_and_start_afresh_after_a_pause() {
     let ring = ring();
-    let mut reader = Reader::claim(&ring.view(), 1, 48_000, 1).unwrap();
+    let mut reader = Reader::claim(&ring.view(), 1, std::process::id(), 48_000, 1).unwrap();
     let (writer, mut tap) = mix_tap(512, QPC);
     let mut core = Core::new(Settings::default(), QPC);
     core.attach_tap(writer);
@@ -902,7 +925,7 @@ fn the_tap_stamps_follow_the_clock_and_start_afresh_after_a_pause() {
 #[test]
 fn the_tap_stamps_stay_on_the_clock_under_a_drifting_microphone() {
     let ring = ring();
-    let mut reader = Reader::claim(&ring.view(), 1, 48_000, 1).unwrap();
+    let mut reader = Reader::claim(&ring.view(), 1, std::process::id(), 48_000, 1).unwrap();
     let (writer, mut tap) = mix_tap(4_096, QPC);
     let mut core = Core::new(Settings::default(), QPC);
     core.attach_tap(writer);
@@ -956,7 +979,7 @@ fn levels_while_running(
 #[test]
 fn the_level_of_a_sound_counts_the_microphone_gain_and_ends_with_it() {
     let ring = ring();
-    let mut reader = Reader::claim(&ring.view(), 1, 48_000, 1).unwrap();
+    let mut reader = Reader::claim(&ring.view(), 1, std::process::id(), 48_000, 1).unwrap();
     let mut core = Core::new(
         Settings {
             mic_gain: 2.0,
@@ -983,7 +1006,7 @@ fn the_level_of_a_sound_counts_the_microphone_gain_and_ends_with_it() {
 #[test]
 fn the_level_is_none_with_a_muted_microphone_gain() {
     let ring = ring();
-    let mut reader = Reader::claim(&ring.view(), 1, 48_000, 1).unwrap();
+    let mut reader = Reader::claim(&ring.view(), 1, std::process::id(), 48_000, 1).unwrap();
     let mut core = Core::new(
         Settings {
             mic_gain: 0.0,
@@ -999,7 +1022,7 @@ fn the_level_is_none_with_a_muted_microphone_gain() {
 #[test]
 fn the_level_is_none_before_any_sound_and_audibility_follows_the_sound() {
     let ring = ring();
-    let mut reader = Reader::claim(&ring.view(), 1, 48_000, 1).unwrap();
+    let mut reader = Reader::claim(&ring.view(), 1, std::process::id(), 48_000, 1).unwrap();
     let mut core = Core::new(Settings::default(), QPC);
     let levels = levels_while_running(&mut core, &ring, &mut reader, 1, 100);
     assert!(levels.iter().all(Option::is_none));
@@ -1017,7 +1040,7 @@ fn the_level_is_none_before_any_sound_and_audibility_follows_the_sound() {
 #[test]
 fn the_microphone_gain_reaches_plus_12_db_in_the_ring_and_the_level() {
     let ring = ring();
-    let mut reader = Reader::claim(&ring.view(), 1, 48_000, 1).unwrap();
+    let mut reader = Reader::claim(&ring.view(), 1, std::process::id(), 48_000, 1).unwrap();
     let gain = 10f32.powf(12.0 / 20.0);
     let mut core = Core::new(
         Settings {
@@ -1041,7 +1064,7 @@ fn the_microphone_gain_reaches_plus_12_db_in_the_ring_and_the_level() {
 #[test]
 fn the_microphone_gain_is_bounded_to_the_apos_maximum() {
     let ring = ring();
-    let mut reader = Reader::claim(&ring.view(), 1, 48_000, 1).unwrap();
+    let mut reader = Reader::claim(&ring.view(), 1, std::process::id(), 48_000, 1).unwrap();
     let mut core = Core::new(
         Settings {
             mic_gain: 10.0,
@@ -1101,7 +1124,7 @@ fn the_monitor_gain_stays_bounded_to_plus_6_db() {
 #[test]
 fn a_tick_that_mixes_nothing_keeps_the_level_while_a_sound_is_audible() {
     let ring = ring();
-    let mut reader = Reader::claim(&ring.view(), 1, 48_000, 1).unwrap();
+    let mut reader = Reader::claim(&ring.view(), 1, std::process::id(), 48_000, 1).unwrap();
     let mut core = Core::new(Settings::default(), QPC);
     core.mixer().play("a", clip_of(48_000, |_| 0.5), 1.0);
     let view = ring.view();
@@ -1132,7 +1155,7 @@ fn level_and_microphone(
 ) -> (Vec<Option<f32>>, Vec<f32>) {
     let ring = ring();
     let view = ring.view();
-    let mut reader = Reader::claim(&view, 1, 48_000, 1).unwrap();
+    let mut reader = Reader::claim(&view, 1, std::process::id(), 48_000, 1).unwrap();
     let mut core = Core::new(Settings::default(), QPC);
     core.mixer().play("a", clip, 1.0);
     let cell = core.sound_level();
@@ -1195,7 +1218,7 @@ fn a_left_only_clip_shows_the_level_the_microphone_gets() {
 fn a_preview_moves_on_with_the_microphone_when_the_headphones_cannot_be_served() {
     let ring = ring();
     let view = ring.view();
-    let mut reader = Reader::claim(&view, 1, 48_000, 1).unwrap();
+    let mut reader = Reader::claim(&view, 1, std::process::id(), 48_000, 1).unwrap();
     // A device with no channel: no resampler can serve it.
     let mut device = Device::new(48_000, 0, 0.0);
     let mut core = Core::new(Settings::default(), QPC);
@@ -1268,7 +1291,7 @@ fn run_preview_every(
 ) -> PreviewRun {
     let ring = ring();
     let view = ring.view();
-    let mut reader = Reader::claim(&view, 1, 48_000, 1).unwrap();
+    let mut reader = Reader::claim(&view, 1, std::process::id(), 48_000, 1).unwrap();
     let mut device = Device::new(48_000, 2, 0.0);
     let (writer, mut tap) = mix_tap(4_096, QPC);
     core.attach_tap(writer);
@@ -1300,7 +1323,7 @@ fn run_preview_every(
         run.levels.push(cell.load());
         let state = snapshot(&view, now);
         run.muted |= state.voice_muted;
-        run.producing |= state.producer_playing;
+        run.producing |= state.readers.iter().any(|reader| reader.playing);
         if core.is_audible() {
             run.audible += 1;
         }
@@ -1593,7 +1616,7 @@ fn sound_onset_run(preview: bool, start: u64, period_ms: u64) -> (Vec<f32>, f64)
     }
     let ring = ring();
     let view = ring.view();
-    let mut reader = Reader::claim(&view, 1, 48_000, 1).unwrap();
+    let mut reader = Reader::claim(&view, 1, std::process::id(), 48_000, 1).unwrap();
     let mut device = Device::new(48_000, 2, 0.0);
     let mut played_at_start = 0.0;
     for now in (1..800).step_by(5) {
@@ -1743,7 +1766,7 @@ fn the_headphones_stay_wanted_while_a_preview_plays_or_its_end_waits() {
 fn the_level_goes_to_the_cell_it_is_shared_with() {
     // The overlay hands the engine the cell its level meter reads.
     let ring = ring();
-    let mut reader = Reader::claim(&ring.view(), 1, 48_000, 1).unwrap();
+    let mut reader = Reader::claim(&ring.view(), 1, std::process::id(), 48_000, 1).unwrap();
     let mut core = Core::new(Settings::default(), QPC);
     let meter = Arc::new(LevelCell::default());
     core.share_sound_level(Arc::clone(&meter));
@@ -1758,4 +1781,32 @@ fn the_level_goes_to_the_cell_it_is_shared_with() {
     let level = meter.load().expect("no level in the shared cell");
     // 0.5 at gain 1.0: −6.02 dBFS.
     assert!((level + 6.02).abs() < 0.5, "level {level} dBFS");
+}
+
+#[test]
+fn a_claim_stuck_in_the_ring_is_reported_once_while_sounds_play() {
+    let ring = ring();
+    let view = ring.view();
+    // An APO stopped in the middle of its claim of slot 0.
+    let lease = lc_mic_ring::header_layout()
+        .iter()
+        .position(|(name, _)| *name == "lease")
+        .unwrap();
+    view.fields()[lease].store(0xdead << 32 | 1 << 31 | 7);
+    let _reader = Reader::claim(&view, 1, std::process::id(), 48_000, 1).unwrap();
+    let mut core = Core::new(Settings::default(), QPC);
+    core.mixer().play("a", clip_of(48_000 * 3, |_| 0.1), 1.0);
+    let told: Vec<_> = (1..3_000)
+        .step_by(5)
+        .filter_map(|now| {
+            let report = core.tick(tick(now, Some(view), None));
+            report.slot_trouble.map(|trouble| (now, trouble))
+        })
+        .collect();
+    let stuck = SlotTrouble {
+        stuck_claims: 1,
+        full: false,
+    };
+    // Stuck once it outlived the reader timeout (1 s), and told once.
+    assert_eq!(told, [(1_006, stuck)]);
 }

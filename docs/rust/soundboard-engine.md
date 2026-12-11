@@ -38,9 +38,15 @@ Tout tourne en `f32` stéréo entrelacé à 48 kHz (`lc_audio::RATE`, `CHANNELS`
   pause et reprise passent par un fondu de 5 ms (`FADE_FRAMES`) ; un son démarre tel quel. Gain
   par son jusqu'à 200 %, sortie toujours finie et dans `[-1, 1]`. Les fondus se calculent sur des
   compteurs de trames : le mixage ne dépend pas du découpage des rendus.
-- **Remplissage du micro** (`fill.rs`, `FillController`) : garde l'anneau environ 30 ms en avance
-  sur l'APO (marge qui grandit après un manque, 120 ms au plus). C'est **l'horloge du micro qui
-  donne le rythme** : on écrit ce que l'APO a consommé.
+- **Remplissage du micro** (`fill.rs`, `FillController`) : un par lecteur de l'APO (un micro
+  équipé dans un mode de traitement), qui garde l'anneau de ce lecteur environ 30 ms en avance
+  (marge qui grandit après un manque, 120 ms au plus, et repart de 30 ms pour un nouveau
+  lecteur). C'est **l'horloge du micro qui donne le rythme** : on écrit ce que l'APO a consommé.
+  Le mixage est rendu une fois, à la demande du lecteur le plus gourmand, et rééchantillonné
+  vers la fréquence de chaque lecteur (`MicResampler`) : tous reçoivent le même son. Un lecteur
+  en retard (horloge plus lente, flux qui ne lit plus) garde au plus `MAX_BACKLOG_MS` (240 ms)
+  de mixage en attente, le plus ancien part au-delà ; la fin d'un son attend le plus lent
+  (`MIC_LINGER_MS` plus l'écart entre les files).
 - **Casque** (`drift.rs`, `stream.rs`) : le casque a sa propre horloge. Le mixage rendu pour le
   micro alimente aussi un tampon du casque, rééchantillonné vers le format de la sortie ; le
   `DriftController` corrige le rapport de rééchantillonnage (±0,2 % au plus) pour que ce tampon ne
@@ -74,7 +80,7 @@ Tout tourne en `f32` stéréo entrelacé à 48 kHz (`lc_audio::RATE`, `CHANNELS`
 `engine::run` tourne dans un fil à lui, sous MMCSS (« Pro Audio ») avec un timer haute
 résolution, et reçoit ses ordres par un canal (`Command`). La couche OS est derrière le trait
 `Io` : `WinIo` (section partagée de l'APO par `MicLink`, flux WASAPI du casque, `SendInput`,
-`GetTickCount64`, QPC) sous Windows, `NullIo` (horloge murale, rien d'ouvert) ailleurs et dans
+horloge d'interruption non biaisée, QPC) sous Windows, `NullIo` (horloge murale, rien d'ouvert) ailleurs et dans
 les tests.
 
 - **Au repos** (aucun son) : attente d'un ordre jusqu'à 500 ms, section de l'APO fermée. Le
@@ -150,6 +156,30 @@ réglage par son. Ce gain se choisit de deux façons (`soundboard.micMode`).
   (`read_tap`, à côté de l'enregistreur, sans rien lui prendre), **seulement quand la section
   de l'APO existe**, c'est-à-dire quand une application a déjà ouvert le micro. Il n'ouvre
   jamais le micro.
+- **Un seul micro est appris : celui du vu-mètre** (`voice_mic`, voir `soundboard-mic.md`). Le
+  fil écrit sa clé (`endpoint_key` de son ID) dans l'en-tête de la section
+  (`set_tap_endpoint`, à chaque lecture) : seules les instances de l'APO de ce micro écrivent
+  la copie, et l'une d'elles la prend aussitôt à une instance d'un autre micro, même ouvert
+  avant par une autre application. Le fil relit le micro choisi (l'assistant, lent) à son
+  premier passage, après chaque changement des micros signalé par Windows, après chaque
+  `mic_setup_run`, et 30 s après une lecture ratée (`MicFollow`). Un changement de micro
+  repart sur un nouveau flux (ce que l'ancien micro venait d'écrire n'est pas lu) ; ce qui a
+  été appris reste.
+- **Le micro par défaut de Windows l'emporte tant qu'une instance de l'APO le lit**
+  (`VoiceChoice`, `equipped_default`, `live_readers`, sans battre à la place du
+  producteur) : le composant est alors sur ce micro, et « Suivre ma voix » le suit. Cela vaut
+  avant la première réponse de l'assistant, quand il échoue (absent, état illisible) et quand
+  le micro par défaut change avant sa réponse suivante : le fil relit le micro par défaut
+  chaque seconde, et aussitôt après chaque réponse ou échec de l'assistant. La clé est écrite
+  avant la lecture de l'assistant, qui peut être lente : l'enregistreur lit le micro par défaut
+  dans la copie dès son premier regard, sans bascule, et suit un nouveau micro par défaut
+  équipé dans la seconde, sans attendre l'assistant (sinon A1 entendrait l'ancien micro brut,
+  avec les sons de la soundboard, jusqu'à sa réponse). Hors de ce cas, le micro que
+  l'assistant a nommé : le même micro ne relance rien (ni flux ni apprentissage), un autre fait
+  repartir le flux ; aucun avant sa première réponse ni après un échec.
+- Sans micro choisi (aucun micro équipé branché et activé, ou l'assistant muet et aucune
+  instance de l'APO sur le micro par défaut), rien n'est appris ni affiché, et la copie revient
+  à la première instance venue.
 - Volume selon BS.1770 : filtre K, blocs de 400 ms (pas de 100 ms), porte absolue −70 LUFS et
   porte relative −10 LU (silences et bruit de fond écartés), sur une fenêtre glissante des
   180 dernières secondes de parole. L'estimation n'est publiée qu'après 20 s de parole cumulée.
@@ -218,11 +248,31 @@ réglage par son. Ce gain se choisit de deux façons (`soundboard.micMode`).
   font que lire ou écrire la section qu'une application a déjà ouverte.
 - Le vu-mètre ne tourne que tant que la page des paramètres est affichée et visible ; il
   ouvre le micro si aucune application ne l'a (pour que l'APO tourne) et jette ce qu'il lit.
+  Avec plusieurs micros équipés, il ouvre celui que le shell choisit (`voiceEndpoint` de
+  `mic_setup_status`, voir `soundboard-mic.md`) : le micro par défaut de Windows s'il est
+  équipé, sinon le premier équipé, branché et activé. Ce choix changé (Windows, un micro
+  débranché…), la page relance le vu-mètre sur le nouveau micro.
 - Il s'arrête en quittant la page, et côté overlay dès que son **bail de 2 s** n'est plus
   renouvelé (page fermée, cachée ou plantée). Tableau caché dans la zone de notification ou
   réduit : le prochain `soundboard_levels_get` l'arrête et referme le micro, sans attendre la
   page. Tableau revenu (focus ou page de nouveau visible) : la page relance le vu-mètre, qui
   rouvre le micro. Détails dans les commandes, plus bas.
+- Un flux perdu pendant que le vu-mètre tourne (service audio redémarré par un changement du
+  composant micro, micro réinitialisé : `AUDCLNT_E_DEVICE_INVALIDATED`,
+  `AUDCLNT_E_SERVICE_NOT_RUNNING`…) se referme et se rouvre après une attente de 0,5 s,
+  doublée à chaque ouverture ratée jusqu'à 8 s : jamais de boucle rapide. Un flux perdu avant
+  d'avoir tenu 8 s (`STEADY_MS`) compte comme une ouverture ratée : un micro qui se perd dès
+  qu'il s'ouvre est réessayé de plus en plus rarement, pas toutes les 0,5 s ; un flux qui a
+  tenu fait repartir l'attente de 0,5 s. Un flux qui ne donne plus aucun paquet pendant plus
+  d'1 s (`QUIET_LIMIT_MS`, alors qu'un flux qui tourne en donne un toutes les 10 ms environ,
+  silence compris) est perdu de la même façon : un micro qui cale sans erreur ne laisse pas
+  l'APO à l'arrêt jusqu'à la fin du bail. Avant son premier paquet, un flux ouvert a 4 s
+  (`FIRST_PACKET_GRACE_MS`) : un casque Bluetooth met d'abord en place sa liaison mains libres,
+  ce qui peut dépasser la seconde, et refermer le flux pendant ce temps couperait la liaison,
+  qui recommencerait sans jamais tenir. Une autre erreur
+  laisse le flux ouvert, sauf si elle revient à chaque vidage pendant 1 s. Un changement du
+  composant réussi (`mic_setup_run`) relance aussi le vu-mètre depuis la page, même quand le
+  micro suivi reste le même.
 
 ### Les aperçus
 
@@ -297,7 +347,8 @@ pub fn mix_tap(app: &AppHandle<Wry>) -> Option<lc_audio::tap::MixTap>;
 - Vu-mètre des réglages (hors contrat aussi) : `soundboard_meter_start` → `{ voice: "ok" |
   "apo_missing" | "apo_disabled" | "mic_failed" | "off_screen" }` ouvre le micro de l'APO (flux
   de capture vidé toutes les 20 ms) tant que son **bail de 2 s** (`METER_LEASE_MS`) est renouvelé
-  (`apo_disabled` : APO coupée ou à réparer, micro laissé fermé). La page l'appelle quand elle
+  (`apo_disabled` : APO coupée ou à réparer, micro laissé fermé ; `mic_failed` : micro qui ne
+  s'ouvre pas, ou micros équipés tous débranchés ou désactivés dans Windows). La page l'appelle quand elle
   s'affiche ; un second appel renouvelle le bail sans rouvrir le micro, mais si l'APO est
   désormais absente ou coupée, il referme le flux ouvert et répond ce statut (le vu-mètre continue
   pour les sons). Chaque `soundboard_levels_get` renouvelle le bail d'un vu-mètre qui tourne
@@ -365,7 +416,9 @@ sans cette carte, par son caractère sur un clavier américain.
 ## Tests
 
 - `crates/lc-audio/tests/` : un fichier par pièce (`decode.rs`, `mixer.rs`, `fill.rs`, `drift.rs`,
-  `engine.rs`, `tap.rs`, `ptt.rs`, `select.rs`, `properties.rs` pour les bornes), chacun avec son en-tête « Protects ». Le cœur
+  `engine.rs`, `tap.rs`, `ptt.rs`, `select.rs`, `properties.rs` pour les bornes,
+  `microphones.rs` pour plusieurs lecteurs à des fréquences différentes), chacun avec son
+  en-tête « Protects ». Le cœur
   est testé avec un vrai anneau (`OwnedRing` lu par `process_block`, comme l'APO), un modèle de
   casque à sa propre horloge et la prise de l'enregistreur.
 - `crates/lc-audio/tests/fixtures/` : fichiers de référence faits par ffmpeg comme le serveur

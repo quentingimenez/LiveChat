@@ -3,8 +3,8 @@
 //!
 //! - [`args`] (every OS): quoting of a Windows command line, for the
 //!   elevated run of the microphone helper.
-//! - Windows only: the active capture endpoints ([`capture_devices`]), the
-//!   user's SID ([`current_user_sid`]), an elevated run that waits for the
+//! - Windows only: the capture endpoints ([`capture_devices`]) and their
+//!   changes ([`CaptureWatch`]), the user's SID ([`current_user_sid`]), an elevated run that waits for the
 //!   exit code ([`run_elevated`]), and [`MicLink`], the overlay's end of the
 //!   microphone APO's shared section (`lc-mic-ring`), with
 //!   [`LocalSection`] standing in for the APO's section in tests.
@@ -19,20 +19,21 @@
 //! - Windows only, for the replay recorder: the audio sessions of the
 //!   outputs and the processes behind them ([`render_sessions`],
 //!   [`processes`], [`process_path`]), the default microphone
-//!   ([`default_capture_endpoint`]) and the one the soundboard's component
-//!   is on ([`soundboard_endpoint`]), and the captures stamped by the
-//!   performance counter: [`ProcessLoopback`], of one process tree, and
-//!   [`MicCapture`], of one microphone.
+//!   ([`default_capture_endpoint`]), the capture sessions of a microphone
+//!   ([`capture_sessions`]), and the captures stamped by the performance
+//!   counter: [`ProcessLoopback`], of one process tree, and [`MicCapture`],
+//!   of one microphone.
 
 pub mod args;
 #[cfg(windows)]
 pub mod capture;
+mod device_state;
 pub mod keys;
 
 #[cfg(windows)]
-mod com;
+mod capture_watch;
 #[cfg(windows)]
-mod component;
+mod com;
 #[cfg(windows)]
 mod devices;
 #[cfg(windows)]
@@ -47,7 +48,8 @@ mod sessions;
 mod token;
 
 #[cfg(windows)]
-pub use component::soundboard_endpoint;
+pub use capture_watch::CaptureWatch;
+pub use device_state::DeviceState;
 #[cfg(windows)]
 pub use devices::{capture_devices, default_capture_endpoint, CaptureDevice};
 #[cfg(windows)]

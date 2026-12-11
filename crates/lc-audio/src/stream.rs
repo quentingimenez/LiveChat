@@ -118,6 +118,17 @@ impl MicResampler {
         self.out.pop_front()
     }
 
+    /// Samples converted and not popped yet.
+    pub fn queued(&self) -> usize {
+        self.out.len()
+    }
+
+    /// Drops the oldest converted samples beyond `most`.
+    pub fn keep_at_most(&mut self, most: usize) {
+        let extra = self.out.len().saturating_sub(most);
+        self.out.drain(..extra);
+    }
+
     /// Drops everything pending.
     pub fn clear(&mut self) {
         self.out.clear();

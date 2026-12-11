@@ -1,9 +1,11 @@
 //! Microphone set-up of the soundboard (settings « Micro (soundboard) »).
 //!
-//! The APO is installed on one capture endpoint by `lc-mic-setup`, which the
-//! overlay ships in its `mic/` resource folder and runs elevated (one UAC
-//! prompt per change). The board reads the state with `lc-mic-setup status`,
-//! run without elevation, and lists the active microphones itself. The test
+//! The APO is installed on the capture endpoints the member ticks by
+//! `lc-mic-setup`, which the overlay ships in its `mic/` resource folder and
+//! runs elevated (one UAC prompt and one audio engine restart per change,
+//! whatever the number of microphones). The board reads the state with
+//! `lc-mic-setup status`, run without elevation, and lists the microphones
+//! itself (the unplugged ones too, when the APO is on them). The test
 //! sound is a short chime produced into the APO's shared section, so the
 //! user hears in Discord (or any application using the microphone) that the
 //! set-up works.
@@ -13,8 +15,9 @@
 
 use std::path::{Path, PathBuf};
 
-use lc_mic_setup::cli::{parse_endpoint, Command, Exit};
+use lc_mic_setup::cli::{parse_args, parse_endpoint, Command, Exit, MAX_ENDPOINTS};
 use lc_mic_setup::status::Status;
+use lc_win_audio::DeviceState;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -40,6 +43,17 @@ pub fn helper_candidates(resource_dir: Option<&Path>, exe_dir: Option<&Path>) ->
     candidates
 }
 
+/// A microphone Windows knows, plugged in or not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KnownMic {
+    /// `{0.0.1.00000000}.{guid}`, as `IMMDevice::GetId` gives it.
+    pub id: String,
+    pub name: String,
+    /// The default recording device.
+    pub default: bool,
+    pub state: DeviceState,
+}
+
 /// One microphone of the list.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -47,9 +61,23 @@ pub struct MicDevice {
     pub id: String,
     pub name: String,
     pub default: bool,
+    /// Its effect list names the APO.
+    pub equipped: bool,
+    /// The APO was installed on it and Windows took it off (driver
+    /// update): « Réparer » puts it back.
+    pub lost: bool,
+    /// Not plugged in, or not known to Windows: listed only when it is
+    /// equipped or lost.
+    pub unplugged: bool,
+    /// Turned off in the sound settings of Windows: listed only when it is
+    /// equipped or lost.
+    pub disabled: bool,
 }
 
-/// What the settings section shows.
+/// Name of a microphone the APO is on that Windows does not list.
+pub const UNKNOWN_MIC_NAME: &str = "Micro inconnu";
+
+/// What the settings section and the Soundboard tab's banner show.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MicSetupView {
@@ -60,58 +88,144 @@ pub struct MicSetupView {
     pub unavailable_reason: Option<String>,
     /// Version of the APO this overlay installs.
     pub bundled_version: Option<u32>,
-    /// The APO is installed.
+    /// Our installation record is there.
     pub installed: bool,
     /// Version of the installed APO.
     pub installed_version: Option<u32>,
-    /// The capture endpoint the APO is set on.
-    pub endpoint: Option<String>,
-    /// Its name, when it is plugged in.
-    pub endpoint_name: Option<String>,
-    /// The kill switch is on: the APO passes the microphone through.
+    /// The kill switch is on: the APO passes the microphones through.
     pub disabled: bool,
-    /// « Réparer » is needed (class missing, older DLL).
+    /// « Réparer » is needed (class missing, older DLL, a microphone
+    /// Windows took the APO from).
     pub needs_repair: bool,
-    /// A registration is left without an installation record: only
-    /// « Retirer » cleans it.
+    /// A registration or microphones carrying the APO are left without an
+    /// installation record: « Tout retirer » cleans them.
     pub orphan: bool,
-    /// Active microphones.
+    /// The active microphones, and the unplugged or disabled ones that are
+    /// equipped or lost, in the order Windows lists them.
     pub devices: Vec<MicDevice>,
+    /// How many microphones can carry the APO at once (the helper refuses
+    /// more).
+    pub max_microphones: usize,
+    /// The microphone the level meter opens for « Suivre ma voix »
+    /// ([`voice_mic`]), when one of the equipped can be heard.
+    pub voice_endpoint: Option<String>,
 }
 
 /// Builds the view from the helper's status (or why it is not available)
-/// and the active microphones.
-pub fn build_view(status: Result<Status, String>, devices: Vec<MicDevice>) -> MicSetupView {
+/// and the microphones Windows knows.
+pub fn build_view(status: Result<Status, String>, known: Vec<KnownMic>) -> MicSetupView {
     let status = match status {
         Ok(status) => status,
         Err(reason) => {
             return MicSetupView {
                 unavailable_reason: Some(reason),
-                devices,
+                devices: known
+                    .into_iter()
+                    .filter(|mic| mic.state == DeviceState::Active)
+                    .map(|mic| listed(mic, false, false))
+                    .collect(),
                 ..MicSetupView::default()
             };
         }
     };
+    let names = |list: &[String], id: &str| list.iter().any(|known| same_endpoint(known, id));
+    let mut devices: Vec<MicDevice> = known
+        .iter()
+        .map(|mic| {
+            let equipped = names(&status.endpoints, &mic.id);
+            let lost = names(&status.lost, &mic.id);
+            listed(mic.clone(), equipped, lost)
+        })
+        .filter(|device| !(device.unplugged || device.disabled) || device.equipped || device.lost)
+        .collect();
+    // A microphone the APO is on but Windows does not list (the list
+    // failed) is still shown: the board must not believe it is off.
+    for (list, lost) in [(&status.endpoints, false), (&status.lost, true)] {
+        for id in list {
+            if !known.iter().any(|mic| same_endpoint(&mic.id, id))
+                && !devices.iter().any(|device| same_endpoint(&device.id, id))
+            {
+                devices.push(MicDevice {
+                    id: id.clone(),
+                    name: UNKNOWN_MIC_NAME.to_owned(),
+                    default: false,
+                    equipped: !lost,
+                    lost,
+                    unplugged: true,
+                    disabled: false,
+                });
+            }
+        }
+    }
     let installed = status.installed.as_ref();
-    let endpoint = installed.and_then(|i| i.endpoint.clone());
-    let endpoint_name = endpoint.as_deref().and_then(|id| {
-        devices
-            .iter()
-            .find(|device| same_endpoint(&device.id, id))
-            .map(|device| device.name.clone())
-    });
+    let voice_endpoint = voice_mic(&devices).map(|device| device.id.clone());
     MicSetupView {
         available: true,
         unavailable_reason: None,
         bundled_version: Some(status.bundled_version),
         installed: installed.is_some(),
         installed_version: installed.and_then(|i| i.version),
-        endpoint,
-        endpoint_name,
         disabled: installed.is_some_and(|i| i.disabled),
         needs_repair: status.needs_repair(),
-        orphan: status.registered && installed.is_none(),
+        orphan: installed.is_none() && (status.registered || !status.endpoints.is_empty()),
         devices,
+        max_microphones: MAX_ENDPOINTS,
+        voice_endpoint,
+    }
+}
+
+/// The microphone « Suivre ma voix » listens to, among those the APO is on
+/// that are plugged in and enabled in Windows: Windows' default microphone
+/// when it is one of them, else the first of them in the order Windows
+/// lists them; `None` when none can be heard. The level meter holds it open
+/// so that the APO's tap carries the voice; the gain it learns goes to
+/// every equipped microphone.
+pub fn voice_mic(devices: &[MicDevice]) -> Option<&MicDevice> {
+    let heard = |device: &&MicDevice| device.equipped && !device.unplugged && !device.disabled;
+    let mut candidates = devices.iter().filter(heard);
+    let first = candidates.clone().next();
+    candidates.find(|device| device.default).or(first)
+}
+
+/// The microphone the APO's tap is asked to carry, as the view names it:
+/// the [`lc_mic_ring::endpoint_key`] of the microphone the voice is heard
+/// on (`voice_endpoint`), 0 when none is; `None` when the view knows
+/// nothing of the microphones (the helper failed).
+pub fn voice_key(view: &MicSetupView) -> Option<u64> {
+    if view.unavailable_reason.is_some() {
+        return None;
+    }
+    Some(
+        view.voice_endpoint
+            .as_deref()
+            .map_or(0, lc_mic_ring::endpoint_key),
+    )
+}
+
+/// Windows' default microphone `default` while an APO stream runs on it:
+/// one of the live readers `live` ([`lc_mic_ring::live_readers`]) reads
+/// it, so the component is on it. The microphone the voice thread follows
+/// whenever there is one, and the one the meter opens while the helper's
+/// view is missing.
+pub fn equipped_default<'a>(
+    default: Option<&'a str>,
+    live: &lc_mic_ring::LiveSlots,
+) -> Option<&'a str> {
+    default.filter(|id| {
+        let key = lc_mic_ring::endpoint_key(id);
+        live.iter().flatten().any(|reader| reader.endpoint == key)
+    })
+}
+
+fn listed(mic: KnownMic, equipped: bool, lost: bool) -> MicDevice {
+    MicDevice {
+        id: mic.id,
+        name: mic.name,
+        default: mic.default,
+        equipped,
+        lost,
+        unplugged: mic.state == DeviceState::Absent,
+        disabled: mic.state == DeviceState::Disabled,
     }
 }
 
@@ -141,13 +255,14 @@ pub fn failure_since(status: &Status, started: u64) -> Option<&str> {
         .map(|failure| failure.message.as_str())
 }
 
-/// Payload of `mic_setup_run`.
+/// Payload of `mic_setup_run`: `endpoints` only with `install`, the
+/// microphones the APO must be on afterwards (the others are put back).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MicRunPayload {
     pub action: String,
     #[serde(default)]
-    pub endpoint: Option<String>,
+    pub endpoints: Option<Vec<String>>,
 }
 
 /// The helper command for a `mic_setup_run` payload; `sid` is the overlay
@@ -160,7 +275,7 @@ pub fn command_for(
     let payload: MicRunPayload =
         serde_json::from_value(payload.clone()).map_err(|_| "bad_request")?;
     let simple = |command: Command| {
-        if payload.endpoint.is_some() {
+        if payload.endpoints.is_some() {
             Err("bad_request")
         } else {
             Ok(command)
@@ -168,15 +283,24 @@ pub fn command_for(
     };
     match payload.action.as_str() {
         "install" => {
-            let endpoint = payload
-                .endpoint
-                .as_deref()
-                .and_then(parse_endpoint)
+            let ids = payload.endpoints.as_deref().unwrap_or_default();
+            let endpoints = ids
+                .iter()
+                .map(|id| parse_endpoint(id))
+                .collect::<Option<Vec<_>>>()
+                .filter(|endpoints| !endpoints.is_empty())
                 .ok_or("bad_endpoint")?;
+            if endpoints.len() > MAX_ENDPOINTS {
+                return Err("too_many");
+            }
             let sid = sid()
                 .filter(|sid| lc_mic_ring::is_valid_sid(sid))
                 .ok_or("no_user")?;
-            Ok(Command::Install { endpoint, sid })
+            let command = Command::Install { endpoints, sid };
+            // What the helper will refuse (the same microphone twice) is
+            // refused here, before the UAC prompt.
+            parse_args(&command.to_args()).map_err(|_| "bad_request")?;
+            Ok(command)
         }
         "repair" => simple(Command::Repair),
         "uninstall" => simple(Command::Uninstall),
@@ -208,7 +332,7 @@ pub fn reason_for_exit(code: i32) -> Option<&'static str> {
 pub struct MicRunResponse {
     pub ok: bool,
     /// `cancelled` (UAC refused), `busy`, `unavailable`, `bad_request`,
-    /// `bad_endpoint`, `no_user`, `failed` or a reason of
+    /// `bad_endpoint`, `too_many`, `no_user`, `failed` or a reason of
     /// [`reason_for_exit`].
     pub reason: Option<String>,
     /// The state after the run.
@@ -222,7 +346,10 @@ pub struct MicTestResponse {
     pub ok: bool,
     /// `busy`, `unavailable`, `mic_idle` (no application uses the
     /// microphone), `access_denied` (installed for another user),
-    /// `incompatible` (APO of another version) or `failed`.
+    /// `incompatible` (a section under our name that fails the layout
+    /// check: another APO of the same version's name, a damaged one) or
+    /// `failed`. An APO of an older version has a section of its own name:
+    /// `mic_idle`, and the view asks for the repair.
     pub reason: Option<String>,
     /// Applications reading the microphone through the APO.
     pub readers: u32,
@@ -307,7 +434,10 @@ pub fn find_helper(resource_dir: Option<&Path>) -> Option<PathBuf> {
 }
 
 #[cfg(windows)]
-pub use platform::{play_test_sound, read_view, run};
+pub use platform::{play_test_sound, read_view, read_view_until, run};
+
+#[cfg(all(windows, test))]
+pub(crate) use platform::{fake_helper, stuck_helper};
 
 #[cfg(not(windows))]
 pub use other::{play_test_sound, read_view, run};
@@ -323,9 +453,9 @@ mod platform {
     use std::os::windows::process::CommandExt as _;
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
-    use lc_mic_ring::{produce, set_gain, set_voice_muted};
+    use lc_mic_ring::{beat, produce, set_gain, set_voice_muted, LiveSlot};
     use lc_win_audio::{
         capture_devices, current_user_sid, now_ms, run_elevated, Elevated, LinkError, MicLink,
     };
@@ -334,12 +464,18 @@ mod platform {
     use lc_mic_setup::status::{unix_now, Status};
 
     use super::{
-        build_view, command_for, failure_since, reason_for_exit, status_from_output, MicDevice,
+        build_view, command_for, failure_since, reason_for_exit, status_from_output, KnownMic,
         MicRunResponse, MicSetupView, MicTestResponse, TestTone,
     };
 
     /// `CREATE_NO_WINDOW`: `status` runs without flashing a console.
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    /// The helper's `status` is given up after this long, the helper
+    /// killed (it reads the registry and the microphones: well under a
+    /// second).
+    pub const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
+    /// How often a running helper is checked: its end, or the give-up.
+    const STATUS_CHECK: Duration = Duration::from_millis(20);
     /// How far ahead of the APO the chime is written.
     const LEAD_MS: u64 = 60;
     /// How often the producer beats and tops the ring up.
@@ -369,14 +505,15 @@ mod platform {
         }
     }
 
-    fn devices() -> Vec<MicDevice> {
+    fn devices() -> Vec<KnownMic> {
         match capture_devices() {
             Ok(devices) => devices
                 .into_iter()
-                .map(|device| MicDevice {
+                .map(|device| KnownMic {
                     id: device.id,
                     name: device.name,
                     default: device.default,
+                    state: device.state,
                 })
                 .collect(),
             Err(error) => {
@@ -386,18 +523,79 @@ mod platform {
         }
     }
 
-    /// `lc-mic-setup status`, or why it is not available. Blocking.
-    fn read_status(helper: Option<&Path>) -> Result<Status, String> {
+    /// Runs `command` to its end: its exit code and what it printed.
+    /// `None` once `give_up` says so or `timeout` passed: the process is
+    /// killed then, and what it printed is not waited for.
+    fn run_bounded(
+        command: &mut std::process::Command,
+        timeout: Duration,
+        give_up: &dyn Fn() -> bool,
+    ) -> std::io::Result<Option<(Option<i32>, Vec<u8>)>> {
+        use std::io::Read as _;
+        use std::process::Stdio;
+        let mut child = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let kill = |child: &mut std::process::Child| {
+            let _killed = child.kill();
+            let _waited = child.wait();
+        };
+        // Read beside the wait: a helper that prints more than the pipe
+        // holds would stall until killed.
+        let mut stdout = child.stdout.take();
+        let reader = std::thread::Builder::new()
+            .name("lc-mic-setup-status".into())
+            .spawn(move || {
+                let mut printed = Vec::new();
+                if let Some(stdout) = stdout.as_mut() {
+                    let _read = stdout.read_to_end(&mut printed);
+                }
+                printed
+            });
+        let reader = match reader {
+            Ok(reader) => reader,
+            Err(error) => {
+                kill(&mut child);
+                return Err(error);
+            }
+        };
+        let until = Instant::now() + timeout;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    return Ok(Some((status.code(), reader.join().unwrap_or_default())));
+                }
+                Ok(None) if !give_up() && Instant::now() < until => {
+                    std::thread::sleep(STATUS_CHECK);
+                }
+                // The reader ends once the killed helper's pipe closes.
+                Ok(None) => {
+                    kill(&mut child);
+                    return Ok(None);
+                }
+                Err(error) => {
+                    kill(&mut child);
+                    return Err(error);
+                }
+            }
+        }
+    }
+
+    /// `lc-mic-setup status`, or why it is not available; given up (the
+    /// helper killed) once `give_up` says so or after [`STATUS_TIMEOUT`].
+    /// Blocking.
+    fn read_status(helper: Option<&Path>, give_up: &dyn Fn() -> bool) -> Result<Status, String> {
         let helper = helper.ok_or_else(|| "missing_helper".to_owned())?;
-        match std::process::Command::new(helper)
-            .arg("status")
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-        {
-            Ok(output) => status_from_output(
-                output.status.code(),
-                &String::from_utf8_lossy(&output.stdout),
-            ),
+        let mut command = std::process::Command::new(helper);
+        command.arg("status").creation_flags(CREATE_NO_WINDOW);
+        match run_bounded(&mut command, STATUS_TIMEOUT, give_up) {
+            Ok(Some((code, stdout))) => status_from_output(code, &String::from_utf8_lossy(&stdout)),
+            Ok(None) => {
+                tracing::warn!("lc-mic-setup status abandonné (délai dépassé ou arrêt)");
+                Err("status_failed".to_owned())
+            }
             Err(error) => {
                 tracing::warn!(%error, "lc-mic-setup status impossible");
                 Err("status_failed".to_owned())
@@ -405,10 +603,42 @@ mod platform {
         }
     }
 
-    /// The section's view: helper status plus the active microphones.
-    /// Blocking (runs the helper).
+    /// The section's view: helper status plus the microphones Windows
+    /// knows. Blocking (runs the helper, for [`STATUS_TIMEOUT`] at most).
     pub fn read_view(helper: Option<&Path>) -> MicSetupView {
-        build_view(read_status(helper), devices())
+        read_view_until(helper, &|| false)
+    }
+
+    /// [`read_view`], the helper given up (killed) as soon as `give_up`
+    /// says so: the view then says it failed.
+    pub fn read_view_until(helper: Option<&Path>, give_up: &dyn Fn() -> bool) -> MicSetupView {
+        build_view(read_status(helper, give_up), devices())
+    }
+
+    /// A stand-in helper: a batch file printing `stdout` and exiting with
+    /// `code`.
+    #[cfg(test)]
+    pub(crate) fn fake_helper(dir: &Path, stdout: &[&str], code: i32) -> std::path::PathBuf {
+        let mut script = String::from("@echo off\r\n");
+        for line in stdout {
+            script.push_str(&format!("echo {line}\r\n"));
+        }
+        script.push_str(&format!("exit /b {code}\r\n"));
+        let path = dir.join(format!("helper-{code}.cmd"));
+        std::fs::write(&path, script).expect("the stand-in helper written");
+        path
+    }
+
+    /// A stand-in helper that never answers: it counts in `beat.txt`
+    /// beside it, for ten seconds or so (a few thousand turns), then ends:
+    /// a test that fails leaves no process behind for long.
+    #[cfg(test)]
+    pub(crate) fn stuck_helper(dir: &Path) -> std::path::PathBuf {
+        let path = dir.join("helper-stuck.cmd");
+        let script = "@echo off\r\nset n=0\r\n:again\r\nset /a n+=1\r\n\
+            >\"%~dp0beat.txt\" echo %n%\r\nif %n% lss 4000 goto again\r\n";
+        std::fs::write(&path, script).expect("the stand-in helper written");
+        path
     }
 
     /// Runs the helper elevated for a `mic_setup_run` payload. Blocking
@@ -439,7 +669,7 @@ mod platform {
                 };
                 // The elevated helper's output is lost: it records why it
                 // failed, and `status` reads it back.
-                let status = read_status(Some(helper));
+                let status = read_status(Some(helper), &|| false);
                 let message = status
                     .as_ref()
                     .ok()
@@ -467,35 +697,70 @@ mod platform {
 
     /// Starts the test chime in the microphone and returns at once.
     pub fn play_test_sound() -> MicTestResponse {
-        play_test_sound_on(MicLink::open, others_use_the_microphone)
+        play_test_sound_on(MicLink::open, others_use_the_microphones)
     }
 
-    /// Another process than this overlay has the component's microphone
-    /// open and started. The overlay's own streams (the replay recorder,
-    /// the meter) keep the component running but hear no chime. When the
-    /// sessions cannot be listed, the chime is tried anyway.
-    fn others_use_the_microphone() -> bool {
-        let Some(endpoint) = lc_win_audio::soundboard_endpoint() else {
-            return true;
-        };
-        let own = std::process::id();
-        match lc_win_audio::capture_sessions(&endpoint) {
-            Ok(sessions) => sessions
-                .iter()
-                .any(|session| session.active && session.pid != own),
+    /// Another process than this overlay has one of the microphones the
+    /// `live` readers serve open and started. The overlay's own streams
+    /// (the replay recorder, the meter) keep the component running but hear
+    /// no chime. When the microphones or their sessions cannot be listed,
+    /// the chime is tried anyway.
+    fn others_use_the_microphones(live: &[LiveSlot]) -> bool {
+        let ids: Vec<String> = match capture_devices() {
+            Ok(devices) => devices.into_iter().map(|device| device.id).collect(),
             Err(error) => {
-                tracing::debug!(%error, "sessions du micro illisibles");
-                true
+                tracing::debug!(%error, "micros illisibles");
+                return true;
             }
-        }
+        };
+        others_use(
+            live,
+            &ids,
+            std::process::id(),
+            |id| match lc_win_audio::capture_sessions(id) {
+                Ok(sessions) => Some(
+                    sessions
+                        .iter()
+                        .map(|session| (session.pid, session.active))
+                        .collect(),
+                ),
+                Err(error) => {
+                    tracing::debug!(%error, "sessions du micro illisibles");
+                    None
+                }
+            },
+        )
+    }
+
+    /// Whether a process other than `own` uses one of the microphones the
+    /// `live` readers serve, `ids` being those Windows knows and `sessions`
+    /// the capture sessions of one, `(pid, started)` (`None`: not listed).
+    /// A reader of a microphone not found, or sessions not listed, count as
+    /// used.
+    fn others_use(
+        live: &[LiveSlot],
+        ids: &[String],
+        own: u32,
+        mut sessions: impl FnMut(&str) -> Option<Vec<(u32, bool)>>,
+    ) -> bool {
+        live.iter().any(|slot| {
+            let Some(id) = ids
+                .iter()
+                .find(|id| lc_mic_ring::endpoint_key(id) == slot.endpoint)
+            else {
+                return true;
+            };
+            sessions(id).is_none_or(|list| list.iter().any(|&(pid, started)| started && pid != own))
+        })
     }
 
     /// [`play_test_sound`] in the section `open` gives, `others` saying
-    /// whether another process uses the microphone: the tests give a
-    /// `LocalSection` of their own, never the PC's microphone.
+    /// whether another process uses one of the microphones of the live
+    /// readers: the tests give a `LocalSection` of their own, never the
+    /// PC's microphone.
     fn play_test_sound_on(
         open: impl FnOnce() -> Result<MicLink, LinkError>,
-        others: impl FnOnce() -> bool,
+        others: impl FnOnce(&[LiveSlot]) -> bool,
     ) -> MicTestResponse {
         let Some(testing) = Flag::take(&TESTING) else {
             return MicTestResponse::refused("busy");
@@ -513,23 +778,19 @@ mod platform {
                 return MicTestResponse::refused("failed");
             }
         };
-        if !others() {
-            return MicTestResponse::refused("mic_idle");
-        }
         let view = link.view();
         set_gain(&view, 1.0);
         set_voice_muted(&view, false);
-        let first = produce(&view, now_ms(), 0, false, || 0.0);
-        // A rate means a live reader.
-        let Some(rate) = first.rate else {
+        let live: Vec<LiveSlot> = beat(&view, now_ms()).into_iter().flatten().collect();
+        if live.is_empty() || !others(&live) {
             return MicTestResponse::refused("mic_idle");
-        };
-        let readers = first.readers;
+        }
+        let readers = u32::try_from(live.len()).unwrap_or(u32::MAX);
         let spawned = std::thread::Builder::new()
             .name("mic-test-sound".into())
             .spawn(move || {
                 let _testing = testing;
-                play(&link, rate);
+                play(&link, &live);
             });
         if let Err(error) = spawned {
             tracing::warn!(%error, "fil du son de test impossible");
@@ -546,19 +807,29 @@ mod platform {
     // while its last beat is fresh: no need to keep beating after the chime.
     const _: () = assert!(LEAD_MS < lc_mic_ring::PRODUCER_TIMEOUT_MS);
 
-    /// Feeds the chime, then marks the producer idle and stops beating; the
-    /// APO plays what is queued, then passes the microphone again.
-    fn play(link: &MicLink, rate: u32) {
+    /// Feeds the chime to every reader live when it started, each at its
+    /// own rate, then marks them idle and stops beating; the APO plays what
+    /// is queued, then passes the microphone again.
+    fn play(link: &MicLink, readers: &[LiveSlot]) {
         let view = link.view();
-        let mut tone = TestTone::new(rate);
-        let lead = u64::from(rate) * LEAD_MS / 1000;
+        let mut tones: Vec<(LiveSlot, TestTone)> = readers
+            .iter()
+            .map(|&slot| (slot, TestTone::new(slot.rate)))
+            .collect();
         loop {
-            let playing = !tone.done();
-            let produced = produce(&view, now_ms(), lead, playing, || tone.next_sample());
-            // No live reader left (the application closed the microphone),
-            // or a reader at a lower rate took over the ring: stop rather
-            // than play the chime later or at the wrong pitch.
-            if produced.rate != Some(rate) || !playing {
+            let live = beat(&view, now_ms());
+            // A reader gone (the application closed the microphone) or
+            // replaced by another: its chime stops there rather than play
+            // later or at the wrong pitch.
+            tones.retain(|(slot, _)| live.contains(&Some(*slot)));
+            let mut playing = false;
+            for (slot, tone) in &mut tones {
+                let lead = u64::from(slot.rate) * LEAD_MS / 1000;
+                let more = !tone.done();
+                produce(&view, *slot, lead, more, || tone.next_sample());
+                playing |= more;
+            }
+            if !playing {
                 break;
             }
             std::thread::sleep(BEAT);
@@ -573,7 +844,7 @@ mod platform {
         use std::time::Instant;
 
         use lc_mic_ring::{process_block, Reader, SECTION_BYTES};
-        use lc_win_audio::LocalSection;
+        use lc_win_audio::{DeviceState, LocalSection};
         use serde_json::json;
 
         use super::super::TONE_AMPLITUDE;
@@ -589,24 +860,13 @@ mod platform {
                 .join("lc-mic-setup.exe")
         }
 
-        /// A stand-in helper: a batch file printing `stdout` and exiting
-        /// with `code`.
-        fn fake_helper(dir: &Path, stdout: &[&str], code: i32) -> PathBuf {
-            let mut script = String::from("@echo off\r\n");
-            for line in stdout {
-                script.push_str(&format!("echo {line}\r\n"));
-            }
-            script.push_str(&format!("exit /b {code}\r\n"));
-            let path = dir.join(format!("helper-{code}.cmd"));
-            std::fs::write(&path, script).unwrap();
-            path
-        }
-
         #[test]
         fn the_view_reads_the_helper_and_lists_the_microphones() {
+            // Nothing is equipped: only the plugged microphones are listed.
             let listed: Vec<String> = capture_devices()
                 .unwrap()
                 .into_iter()
+                .filter(|device| device.state == DeviceState::Active)
                 .map(|device| device.id)
                 .collect();
             let ids = |view: &MicSetupView| -> Vec<String> {
@@ -631,6 +891,80 @@ mod platform {
             assert_eq!(ids(&view), listed);
             let view = read_view(Some(&fake_helper(temp.path(), &lines, 9)));
             assert_eq!(view.unavailable_reason.as_deref(), Some("status_failed"));
+        }
+
+        /// What a stuck helper counted, if anything yet.
+        fn beats(dir: &Path) -> Option<String> {
+            std::fs::read_to_string(dir.join("beat.txt"))
+                .ok()
+                .filter(|beat| !beat.trim().is_empty())
+        }
+
+        /// The stuck helper was killed (and waited for): it counts no more.
+        fn assert_killed(dir: &Path) {
+            let before = beats(dir);
+            for _ in 0..5 {
+                std::thread::sleep(Duration::from_millis(100));
+                assert_eq!(beats(dir), before, "the helper still runs");
+            }
+        }
+
+        fn status_of(helper: &Path) -> std::process::Command {
+            let mut command = std::process::Command::new(helper);
+            command.arg("status").creation_flags(CREATE_NO_WINDOW);
+            command
+        }
+
+        /// A helper that never answers is given up once told (the voice
+        /// thread stopping) or once its time is over, and killed at once.
+        #[test]
+        fn a_helper_that_never_answers_is_killed_when_given_up_or_late() {
+            let temp = tempfile::tempdir().unwrap();
+            let helper = stuck_helper(temp.path());
+            // Told once it counts: it runs, and never answers.
+            let told_at = std::cell::Cell::new(None);
+            let told = || {
+                if told_at.get().is_none() && beats(temp.path()).is_some() {
+                    told_at.set(Some(Instant::now()));
+                }
+                told_at.get().is_some()
+            };
+            let ran = run_bounded(&mut status_of(&helper), Duration::from_secs(60), &told);
+            assert!(matches!(ran, Ok(None)), "{ran:?}");
+            let late = told_at.get().expect("told").elapsed();
+            assert!(late < Duration::from_secs(1), "given up {late:?} after");
+            assert_killed(temp.path());
+            std::fs::remove_file(temp.path().join("beat.txt")).unwrap();
+            let started = Instant::now();
+            let ran = run_bounded(&mut status_of(&helper), Duration::from_millis(300), &|| {
+                false
+            });
+            let took = started.elapsed();
+            assert!(matches!(ran, Ok(None)), "{ran:?}");
+            assert!(
+                (Duration::from_millis(300)..Duration::from_secs(2)).contains(&took),
+                "given up after {took:?}"
+            );
+            assert_killed(temp.path());
+        }
+
+        /// A helper that prints a lot is read to its end: it never stalls on
+        /// a full pipe until its time is over.
+        #[test]
+        fn a_helper_that_prints_a_lot_is_read_to_its_end() {
+            let temp = tempfile::tempdir().unwrap();
+            let helper = temp.path().join("helper-long.cmd");
+            let script = "@echo off\r\nfor /l %%i in (1,1,3000) do \
+                echo line %%i of a status long enough to fill any pipe\r\nexit /b 3\r\n";
+            std::fs::write(&helper, script).unwrap();
+            let ran = run_bounded(&mut status_of(&helper), Duration::from_secs(10), &|| false);
+            let Ok(Some((code, stdout))) = ran else {
+                panic!("{ran:?}");
+            };
+            assert_eq!(code, Some(3));
+            let stdout = String::from_utf8(stdout).unwrap();
+            assert_eq!(stdout.lines().count(), 3000);
+            assert!(stdout.lines().last().unwrap().starts_with("line 3000 "));
         }
 
         #[test]
@@ -682,7 +1016,7 @@ mod platform {
                 (LinkError::Other("broken".to_owned()), "failed"),
             ] {
                 assert_eq!(
-                    play_test_sound_on(|| Err(error), || true),
+                    play_test_sound_on(|| Err(error), |_| true),
                     MicTestResponse::refused(reason)
                 );
             }
@@ -696,14 +1030,27 @@ mod platform {
             reader: &mut Reader,
             duration: Duration,
         ) -> Vec<f32> {
+            apo_reads_all(apo, &mut [(reader, 48_000)], duration).remove(0)
+        }
+
+        /// [`apo_reads`] for several streams at once, each at its rate.
+        fn apo_reads_all(
+            apo: &lc_mic_ring::View<'_>,
+            readers: &mut [(&mut Reader, u32)],
+            duration: Duration,
+        ) -> Vec<Vec<f32>> {
             let start = Instant::now();
-            let mut heard = Vec::new();
+            let mut heard = vec![Vec::new(); readers.len()];
             while start.elapsed() < duration {
-                let due = usize::try_from(start.elapsed().as_millis() * 48).unwrap();
-                while heard.len() < due {
-                    let mut block = vec![0.0f32; (due - heard.len()).min(480)];
-                    let _block = process_block(apo, reader, now_ms(), &mut block);
-                    heard.extend_from_slice(&block);
+                let ms = start.elapsed().as_millis();
+                for ((reader, rate), heard) in readers.iter_mut().zip(&mut heard) {
+                    let due = usize::try_from(ms * u128::from(*rate) / 1000).unwrap();
+                    let most = *rate as usize / 100;
+                    while heard.len() < due {
+                        let mut block = vec![0.0f32; (due - heard.len()).min(most)];
+                        let _block = process_block(apo, reader, now_ms(), &mut block);
+                        heard.extend_from_slice(&block);
+                    }
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -720,21 +1067,21 @@ mod platform {
             let apo = section.view().unwrap();
             apo.reset();
             let open = || MicLink::open_named(section.name());
-            let mut reader = Reader::claim(&apo, now_ms(), 48_000, 1).unwrap();
-            assert!(play_test_sound_on(open, || true).ok);
+            let mut reader = Reader::claim(&apo, now_ms(), std::process::id(), 48_000, 1).unwrap();
+            assert!(play_test_sound_on(open, |_| true).ok);
             drop(apo_reads(&apo, &mut reader, Duration::from_millis(100)));
             reader.release(&apo);
 
             let deadline = Instant::now() + Duration::from_secs(2);
             loop {
-                let again = play_test_sound_on(|| Err(LinkError::NotFound), || true);
+                let again = play_test_sound_on(|| Err(LinkError::NotFound), |_| true);
                 if again.reason.as_deref() == Some("mic_idle") {
                     break;
                 }
                 assert!(Instant::now() < deadline, "still busy: {again:?}");
                 std::thread::sleep(Duration::from_millis(20));
             }
-            let mut later = Reader::claim(&apo, now_ms(), 48_000, 1).unwrap();
+            let mut later = Reader::claim(&apo, now_ms(), std::process::id(), 48_000, 1).unwrap();
             let heard = apo_reads(&apo, &mut later, Duration::from_millis(300));
             assert!(
                 heard.iter().all(|&s| s == 0.0),
@@ -752,15 +1099,61 @@ mod platform {
             let apo = section.view().unwrap();
             apo.reset();
             let open = || MicLink::open_named(section.name());
-            let mut reader = Reader::claim(&apo, now_ms(), 48_000, 1).unwrap();
+            let mut reader = Reader::claim(&apo, now_ms(), std::process::id(), 48_000, 1).unwrap();
             assert_eq!(
-                play_test_sound_on(open, || false),
+                play_test_sound_on(open, |_| false),
                 MicTestResponse::refused("mic_idle")
             );
             assert!(!test_sound_active(), "the ring stays the soundboard's");
             let heard = apo_reads(&apo, &mut reader, Duration::from_millis(300));
             assert!(heard.iter().all(|&s| s == 0.0), "a chime played");
             reader.release(&apo);
+        }
+
+        /// The component may be on several microphones: the chime is heard
+        /// when another process uses one of those its APO runs on (its
+        /// live readers), whichever. A microphone not found, or sessions
+        /// not listed, try the chime anyway.
+        #[test]
+        fn the_chime_is_heard_when_another_process_uses_one_of_the_microphones() {
+            const HEADSET: &str = "{0.0.1.00000000}.{AAAAAAAA-0000-0000-0000-000000000000}";
+            const CAM: &str = "{0.0.1.00000000}.{CCCCCCCC-0000-0000-0000-000000000000}";
+            const OWN: u32 = 7;
+            let slot = |endpoint| LiveSlot {
+                index: 0,
+                lease: 1,
+                rate: 48_000,
+                endpoint,
+            };
+            let ids = [HEADSET.to_owned(), CAM.to_owned()];
+            let headset = slot(lc_mic_ring::endpoint_key(HEADSET));
+            let cam = slot(lc_mic_ring::endpoint_key(&CAM.to_lowercase()));
+            // Only this overlay holds the headset; an application the cam.
+            let sessions = |id: &str| {
+                Some(if id == HEADSET {
+                    vec![(OWN, true)]
+                } else {
+                    vec![(9, true)]
+                })
+            };
+            assert!(!others_use(&[headset], &ids, OWN, sessions), "only ours");
+            assert!(others_use(&[headset, cam], &ids, OWN, sessions), "the cam");
+            assert!(
+                others_use(&[cam, headset], &ids, OWN, sessions),
+                "either order"
+            );
+            // An application that opened the cam without starting it.
+            assert!(!others_use(&[cam], &ids, OWN, |_| Some(vec![(9, false)])));
+            assert!(!others_use(&[cam], &ids, OWN, |_| Some(Vec::new())));
+            // Not known: tried.
+            assert!(others_use(&[slot(0)], &ids, OWN, |_| Some(Vec::new())));
+            assert!(others_use(&[cam], &ids, OWN, |_| None), "not listed");
+            assert!(!others_use(&[], &ids, OWN, |_| None), "no reader");
+            // Against the microphones Windows lists (read, none opened):
+            // no reader, no one; a reader of a microphone it does not list,
+            // tried.
+            assert!(!others_use_the_microphones(&[]));
+            assert!(others_use_the_microphones(&[slot(0)]));
         }
 
         #[test]
@@ -771,13 +1164,13 @@ mod platform {
             apo.reset();
             let open = || MicLink::open_named(section.name());
             assert_eq!(
-                play_test_sound_on(open, || true),
+                play_test_sound_on(open, |_| true),
                 MicTestResponse::refused("mic_idle"),
                 "no application reads the microphone"
             );
 
-            let mut reader = Reader::claim(&apo, now_ms(), 48_000, 1).unwrap();
-            let response = play_test_sound_on(open, || true);
+            let mut reader = Reader::claim(&apo, now_ms(), std::process::id(), 48_000, 1).unwrap();
+            let response = play_test_sound_on(open, |_| true);
             assert_eq!(
                 response,
                 MicTestResponse {
@@ -792,7 +1185,7 @@ mod platform {
             );
             for _ in 0..2 {
                 assert_eq!(
-                    play_test_sound_on(open, || true),
+                    play_test_sound_on(open, |_| true),
                     MicTestResponse::refused("busy"),
                     "one chime at a time"
                 );
@@ -812,13 +1205,46 @@ mod platform {
             let deadline = Instant::now() + Duration::from_secs(2);
             loop {
                 drop(apo_reads(&apo, &mut reader, Duration::from_millis(50)));
-                let again = play_test_sound_on(|| Err(LinkError::NotFound), || true);
+                let again = play_test_sound_on(|| Err(LinkError::NotFound), |_| true);
                 if again.reason.as_deref() == Some("mic_idle") {
                     break;
                 }
                 assert!(Instant::now() < deadline, "still busy: {again:?}");
             }
             assert!(!test_sound_active(), "the ring is the soundboard's again");
+        }
+
+        /// Two applications read two microphones at once, at 48 and 16 kHz:
+        /// each hears the whole chime at its own rate.
+        #[test]
+        fn every_microphone_hears_the_whole_chime_at_its_rate() {
+            let _flags = FLAGS.lock().unwrap_or_else(PoisonError::into_inner);
+            let section = LocalSection::create(SECTION_BYTES).unwrap();
+            let apo = section.view().unwrap();
+            apo.reset();
+            let open = || MicLink::open_named(section.name());
+            let mut fast = Reader::claim(&apo, now_ms(), std::process::id(), 48_000, 1).unwrap();
+            let mut slow = Reader::claim(&apo, now_ms(), std::process::id(), 16_000, 1).unwrap();
+            let response = play_test_sound_on(open, |_| true);
+            assert_eq!((response.ok, response.readers), (true, 2), "{response:?}");
+            let heard = apo_reads_all(
+                &apo,
+                &mut [(&mut fast, 48_000), (&mut slow, 16_000)],
+                Duration::from_millis(1_500),
+            );
+            for (heard, rate) in heard.iter().zip([48_000, 16_000]) {
+                let peak = heard.iter().fold(0.0f32, |peak, s| peak.max(s.abs()));
+                assert!(
+                    peak > 0.25 && peak <= TONE_AMPLITUDE + 1e-3,
+                    "{rate} Hz: peak {peak}"
+                );
+                let loud = heard.iter().filter(|s| s.abs() > 0.01).count();
+                let chime = usize::try_from(TestTone::new(rate).samples()).unwrap();
+                assert!(
+                    loud >= chime * 7 / 10 && loud <= chime,
+                    "{rate} Hz: {loud} loud samples for a chime of {chime}"
+                );
+            }
         }
     }
 }
@@ -879,30 +1305,63 @@ mod tests {
     use lc_mic_setup::status::Installed;
     use serde_json::json;
 
-    const ENDPOINT: &str = "{0.0.1.00000000}.{6E0A2D4C-1B7F-4A39-9C2E-5D8B7F1A0C33}";
+    const MV7: &str = "{0.0.1.00000000}.{6E0A2D4C-1B7F-4A39-9C2E-5D8B7F1A0C33}";
+    const HEADSET: &str = "{0.0.1.00000000}.{AAAAAAAA-0000-0000-0000-000000000000}";
+    const USB: &str = "{0.0.1.00000000}.{DDDDDDDD-0000-0000-0000-000000000000}";
     const SID: &str = "S-1-5-21-1004336348-1177238915-682003330-1001";
 
-    fn device(id: &str, name: &str, default: bool) -> MicDevice {
-        MicDevice {
+    fn mic(id: &str, name: &str, default: bool, state: DeviceState) -> KnownMic {
+        KnownMic {
             id: id.to_owned(),
             name: name.to_owned(),
             default,
+            state,
         }
     }
 
-    fn installed_status(registered: bool, version: Option<u32>) -> Status {
+    /// The headset (default) and the MV7 plugged in, a USB microphone not.
+    fn known() -> Vec<KnownMic> {
+        vec![
+            mic(HEADSET, "Casque", true, DeviceState::Active),
+            mic(MV7, "Shure MV7", false, DeviceState::Active),
+            mic(USB, "Micro USB", false, DeviceState::Absent),
+        ]
+    }
+
+    /// The helper's status: our record, the class registered, the APO on
+    /// `endpoints` (as the registry gives them, in lower case).
+    fn status_on(endpoints: &[&str]) -> Status {
         Status {
             bundled_version: 2,
-            registered,
+            registered: true,
             installed: Some(Installed {
-                version,
-                endpoint: Some(ENDPOINT.to_ascii_lowercase()),
+                version: Some(2),
                 dll: None,
                 disabled: false,
-                backup: true,
             }),
+            endpoints: endpoints.iter().map(|id| id.to_ascii_lowercase()).collect(),
+            lost: Vec::new(),
             last_failure: None,
         }
+    }
+
+    fn nothing() -> Status {
+        Status {
+            bundled_version: 2,
+            ..Status::default()
+        }
+    }
+
+    /// `(id, equipped, lost, unplugged)` of each microphone listed.
+    fn rows(view: &MicSetupView) -> Vec<(String, bool, bool, bool)> {
+        view.devices
+            .iter()
+            .map(|d| (d.id.clone(), d.equipped, d.lost, d.unplugged))
+            .collect()
+    }
+
+    fn row(id: &str, equipped: bool, lost: bool, unplugged: bool) -> (String, bool, bool, bool) {
+        (id.to_owned(), equipped, lost, unplugged)
     }
 
     #[test]
@@ -926,75 +1385,337 @@ mod tests {
     }
 
     #[test]
-    fn an_installation_names_its_microphone_whatever_the_case_of_its_id() {
-        let devices = vec![
-            device(
-                "{0.0.1.00000000}.{aaaaaaaa-0000-0000-0000-000000000000}",
-                "Casque",
-                true,
-            ),
-            device(ENDPOINT, "Shure MV7", false),
-        ];
-        let view = build_view(Ok(installed_status(true, Some(2))), devices.clone());
+    fn the_microphones_the_apo_is_on_are_marked_whatever_the_case_of_their_ids() {
+        let view = build_view(Ok(status_on(&[MV7, HEADSET])), known());
         assert!(view.available && view.installed && !view.needs_repair && !view.orphan);
-        assert_eq!(view.endpoint_name.as_deref(), Some("Shure MV7"));
         assert_eq!(view.installed_version, Some(2));
         assert_eq!(view.bundled_version, Some(2));
-        assert_eq!(view.devices, devices);
+        assert_eq!(
+            rows(&view),
+            vec![
+                row(HEADSET, true, false, false),
+                row(MV7, true, false, false)
+            ],
+            "in the order Windows lists them; the unplugged one is left out"
+        );
+        assert_eq!(view.devices[0].name, "Casque");
+        assert!(view.devices[0].default && !view.devices[1].default);
     }
 
     #[test]
-    fn an_unplugged_microphone_has_no_name() {
-        let view = build_view(Ok(installed_status(true, Some(2))), Vec::new());
-        assert!(view.installed);
-        assert_eq!(view.endpoint_name, None);
+    fn an_unplugged_microphone_is_listed_only_when_the_apo_is_or_was_on_it() {
+        let view = build_view(Ok(status_on(&[USB])), known());
+        assert_eq!(
+            rows(&view),
+            vec![
+                row(HEADSET, false, false, false),
+                row(MV7, false, false, false),
+                row(USB, true, false, true),
+            ]
+        );
+        assert_eq!(view.devices[2].name, "Micro USB");
+        let mut lost = status_on(&[]);
+        lost.lost = vec![USB.to_ascii_lowercase()];
+        let view = build_view(Ok(lost), known());
+        assert_eq!(
+            view.devices.last(),
+            Some(&MicDevice {
+                id: USB.to_owned(),
+                name: "Micro USB".to_owned(),
+                default: false,
+                equipped: false,
+                lost: true,
+                unplugged: true,
+                disabled: false,
+            })
+        );
+    }
+
+    /// Turned off in Windows is not unplugged: the board says which. Like
+    /// an unplugged one, it is listed only when the APO is on it.
+    #[test]
+    fn a_microphone_disabled_in_windows_is_told_apart_from_an_unplugged_one() {
+        const CAM: &str = "{0.0.1.00000000}.{CCCCCCCC-0000-0000-0000-000000000000}";
+        let mut mics = known();
+        mics.push(mic(CAM, "Webcam", false, DeviceState::Disabled));
+        let view = build_view(Ok(status_on(&[CAM, USB])), mics.clone());
+        let flags = |id: &str| {
+            let device = view.devices.iter().find(|d| d.id == id).unwrap();
+            (device.equipped, device.unplugged, device.disabled)
+        };
+        assert_eq!(flags(CAM), (true, false, true));
+        assert_eq!(flags(USB), (true, true, false));
+        assert_eq!(flags(MV7), (false, false, false));
+        let view = build_view(Ok(status_on(&[])), mics.clone());
+        assert!(
+            view.devices.iter().all(|d| d.id != CAM && d.id != USB),
+            "{:?}",
+            view.devices
+        );
+        let view = build_view(Err("status_failed".to_owned()), mics);
+        assert!(view.devices.iter().all(|d| d.id != CAM && d.id != USB));
+    }
+
+    /// The board stops the ticks where the helper would refuse.
+    #[test]
+    fn the_view_says_how_many_microphones_can_carry_the_apo() {
+        let view = build_view(Ok(status_on(&[MV7])), known());
+        assert_eq!(view.max_microphones, MAX_ENDPOINTS);
+        assert_eq!(
+            serde_json::to_value(&view).unwrap()["maxMicrophones"],
+            json!(MAX_ENDPOINTS)
+        );
+    }
+
+    const CAM: &str = "{0.0.1.00000000}.{CCCCCCCC-0000-0000-0000-000000000000}";
+    const OTHER: &str = "{0.0.1.00000000}.{EEEEEEEE-0000-0000-0000-000000000000}";
+
+    /// A microphone of the list, neither lost nor named.
+    fn listed_mic(
+        id: &str,
+        default: bool,
+        equipped: bool,
+        unplugged: bool,
+        disabled: bool,
+    ) -> MicDevice {
+        MicDevice {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            default,
+            equipped,
+            lost: false,
+            unplugged,
+            disabled,
+        }
+    }
+
+    fn voice_of(devices: &[MicDevice]) -> Option<&str> {
+        voice_mic(devices).map(|device| device.id.as_str())
+    }
+
+    #[test]
+    fn the_voice_is_heard_on_the_default_microphone_when_it_is_equipped() {
+        let devices = [
+            listed_mic(MV7, false, true, false, false),
+            listed_mic(HEADSET, true, true, false, false),
+            listed_mic(OTHER, false, true, false, false),
+        ];
+        assert_eq!(voice_of(&devices), Some(HEADSET));
+    }
+
+    #[test]
+    fn without_the_default_the_voice_is_heard_on_the_first_equipped_microphone_that_can_be() {
+        let devices = [
+            listed_mic(HEADSET, true, false, false, false),
+            listed_mic(USB, false, true, true, false),
+            listed_mic(CAM, false, true, false, true),
+            listed_mic(MV7, false, true, false, false),
+            listed_mic(OTHER, false, true, false, false),
+        ];
+        assert_eq!(voice_of(&devices), Some(MV7));
+        // An equipped default the list says unplugged or disabled is not
+        // heard either.
+        for (unplugged, disabled) in [(true, false), (false, true)] {
+            let devices = [
+                listed_mic(HEADSET, true, true, unplugged, disabled),
+                listed_mic(MV7, false, true, false, false),
+            ];
+            assert_eq!(voice_of(&devices), Some(MV7), "{unplugged} {disabled}");
+        }
+    }
+
+    #[test]
+    fn no_microphone_heard_gives_no_voice() {
+        assert_eq!(voice_of(&[]), None);
+        let none_equipped = [
+            listed_mic(HEADSET, true, false, false, false),
+            listed_mic(MV7, false, false, false, false),
+        ];
+        assert_eq!(voice_of(&none_equipped), None);
+        let equipped_away = [
+            listed_mic(HEADSET, true, false, false, false),
+            listed_mic(USB, false, true, true, false),
+            listed_mic(CAM, false, true, false, true),
+        ];
+        assert_eq!(voice_of(&equipped_away), None);
+    }
+
+    #[test]
+    fn the_view_names_the_microphone_the_voice_is_heard_on() {
+        // The headset is Windows' default, the USB microphone unplugged.
+        let view = build_view(Ok(status_on(&[MV7, HEADSET])), known());
+        assert_eq!(view.voice_endpoint.as_deref(), Some(HEADSET));
+        assert_eq!(
+            serde_json::to_value(&view).unwrap()["voiceEndpoint"],
+            json!(HEADSET)
+        );
+        let view = build_view(Ok(status_on(&[USB, MV7])), known());
+        assert_eq!(view.voice_endpoint.as_deref(), Some(MV7));
+        let view = build_view(Ok(status_on(&[USB])), known());
+        assert_eq!(view.voice_endpoint, None);
+        assert_eq!(
+            serde_json::to_value(&view).unwrap()["voiceEndpoint"],
+            json!(null)
+        );
+        let view = build_view(Err("status_failed".to_owned()), known());
+        assert_eq!(view.voice_endpoint, None);
+    }
+
+    // The tap carries the microphone the voice is heard on: the APO names
+    // it from Windows' ID, whatever its case.
+    #[test]
+    fn the_tap_is_asked_for_the_microphone_the_voice_is_heard_on() {
+        let view = build_view(Ok(status_on(&[MV7, HEADSET])), known());
+        assert_eq!(
+            voice_key(&view),
+            Some(lc_mic_ring::endpoint_key(&HEADSET.to_ascii_uppercase()))
+        );
+        // None heard: no microphone asked for.
+        let view = build_view(Ok(status_on(&[USB])), known());
+        assert_eq!(voice_key(&view), Some(0));
+        let view = build_view(Ok(status_on(&[])), known());
+        assert_eq!(voice_key(&view), Some(0));
+        // The helper failed: the view knows nothing of it.
+        let view = build_view(Err("status_failed".to_owned()), known());
+        assert_eq!(voice_key(&view), None);
+    }
+
+    // An APO stream on the default microphone tells the component is on
+    // it: one of the live readers reads it, whatever the ID's case.
+    #[test]
+    fn the_default_is_equipped_while_a_live_reader_reads_it() {
+        let reader = |index: usize, id: &str| {
+            Some(lc_mic_ring::LiveSlot {
+                index,
+                lease: 1,
+                rate: 48_000,
+                endpoint: lc_mic_ring::endpoint_key(id),
+            })
+        };
+        let mut live: lc_mic_ring::LiveSlots = [None; lc_mic_ring::MAX_READERS];
+        assert_eq!(equipped_default(Some(HEADSET), &live), None, "no reader");
+        live[2] = reader(2, MV7);
+        assert_eq!(
+            equipped_default(Some(HEADSET), &live),
+            None,
+            "another microphone's"
+        );
+        live[5] = reader(5, &HEADSET.to_ascii_lowercase());
+        assert_eq!(equipped_default(Some(HEADSET), &live), Some(HEADSET));
+        assert_eq!(equipped_default(None, &live), None, "no default");
+    }
+
+    #[test]
+    fn a_microphone_windows_took_the_apo_from_is_marked_lost() {
+        let mut status = status_on(&[HEADSET]);
+        status.lost = vec![MV7.to_ascii_lowercase()];
+        let view = build_view(Ok(status), known());
+        assert!(view.needs_repair, "a lost microphone calls for the repair");
+        assert_eq!(
+            rows(&view),
+            vec![
+                row(HEADSET, true, false, false),
+                row(MV7, false, true, false)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_microphone_the_apo_is_on_that_windows_does_not_list_is_still_shown() {
+        let mut status = status_on(&[MV7]);
+        status.lost = vec![USB.to_ascii_lowercase()];
+        // The list failed: the board must not believe the APO is on nothing.
+        let view = build_view(Ok(status), Vec::new());
+        assert_eq!(
+            rows(&view),
+            vec![
+                row(&MV7.to_ascii_lowercase(), true, false, true),
+                row(&USB.to_ascii_lowercase(), false, true, true),
+            ]
+        );
+        assert!(view
+            .devices
+            .iter()
+            .all(|d| d.name == UNKNOWN_MIC_NAME && !d.default));
+    }
+
+    /// The status comes from another process: a microphone it names twice,
+    /// whatever the case, is one row.
+    #[test]
+    fn a_microphone_the_status_names_twice_is_listed_once() {
+        let mut status = status_on(&[MV7]);
+        status.endpoints.push(MV7.to_owned());
+        let view = build_view(Ok(status), Vec::new());
+        assert_eq!(
+            rows(&view),
+            vec![row(&MV7.to_ascii_lowercase(), true, false, true)]
+        );
     }
 
     #[test]
     fn repair_and_orphans_come_from_the_status() {
-        assert!(build_view(Ok(installed_status(true, Some(1))), Vec::new()).needs_repair);
-        assert!(build_view(Ok(installed_status(false, Some(2))), Vec::new()).needs_repair);
-        let orphan = Status {
-            bundled_version: 2,
+        let mut older = status_on(&[MV7]);
+        older.installed = Some(Installed {
+            version: Some(1),
+            dll: None,
+            disabled: false,
+        });
+        assert!(build_view(Ok(older), known()).needs_repair);
+        let mut unregistered = status_on(&[MV7]);
+        unregistered.registered = false;
+        assert!(build_view(Ok(unregistered), known()).needs_repair);
+        let mut disabled = status_on(&[MV7]);
+        disabled.installed = Some(Installed {
+            version: Some(2),
+            dll: None,
+            disabled: true,
+        });
+        let view = build_view(Ok(disabled), known());
+        assert!(view.disabled && !view.needs_repair);
+
+        let registration = Status {
             registered: true,
-            installed: None,
-            last_failure: None,
+            ..nothing()
         };
-        let view = build_view(Ok(orphan), Vec::new());
+        let view = build_view(Ok(registration), known());
         assert!(view.orphan && !view.installed && !view.needs_repair);
-        let nothing = Status {
-            bundled_version: 2,
-            registered: false,
-            installed: None,
-            last_failure: None,
+        let leftover = Status {
+            endpoints: vec![MV7.to_ascii_lowercase()],
+            ..nothing()
         };
-        let view = build_view(Ok(nothing), Vec::new());
-        assert!(view.available && !view.orphan && !view.installed);
+        let view = build_view(Ok(leftover), known());
+        assert!(
+            view.orphan,
+            "a microphone carrying the APO without a record"
+        );
+        assert!(view.devices[1].equipped);
+        let view = build_view(Ok(nothing()), known());
+        assert!(view.available && !view.orphan && !view.installed && !view.disabled);
+        assert!(view.devices.iter().all(|d| !d.equipped && !d.lost));
     }
 
     #[test]
-    fn without_a_helper_the_section_is_unavailable_but_lists_the_microphones() {
-        let devices = vec![device(ENDPOINT, "Micro", true)];
-        let view = build_view(Err("missing_helper".to_owned()), devices.clone());
+    fn without_a_helper_the_section_is_unavailable_but_lists_the_plugged_microphones() {
+        let view = build_view(Err("missing_helper".to_owned()), known());
         assert!(!view.available && !view.installed);
         assert_eq!(view.unavailable_reason.as_deref(), Some("missing_helper"));
-        assert_eq!(view.devices, devices);
+        assert_eq!(
+            rows(&view),
+            vec![
+                row(HEADSET, false, false, false),
+                row(MV7, false, false, false)
+            ]
+        );
     }
 
     #[test]
     fn the_status_is_read_only_from_its_two_exit_codes() {
-        let text = installed_status(true, Some(2)).to_text();
+        let text = status_on(&[MV7]).to_text();
+        assert_eq!(status_from_output(Some(0), &text), Ok(status_on(&[MV7])));
         assert_eq!(
-            status_from_output(Some(0), &text),
-            Ok(installed_status(true, Some(2)))
+            status_from_output(Some(4), &nothing().to_text()),
+            Ok(nothing())
         );
-        let empty = Status {
-            bundled_version: 2,
-            registered: false,
-            installed: None,
-            last_failure: None,
-        };
-        assert_eq!(status_from_output(Some(4), &empty.to_text()), Ok(empty));
         for code in [None, Some(1), Some(3), Some(7)] {
             assert_eq!(
                 status_from_output(code, &text),
@@ -1012,7 +1733,7 @@ mod tests {
     fn only_a_failure_of_this_run_is_reported() {
         use lc_mic_setup::status::LastFailure;
         let started = 1_765_000_000;
-        let mut status = installed_status(true, Some(2));
+        let mut status = status_on(&[MV7]);
         assert_eq!(failure_since(&status, started), None, "no failure");
         for (at, reported) in [
             (started - 60, false),
@@ -1029,45 +1750,76 @@ mod tests {
         }
     }
 
+    fn install(endpoints: &[&str]) -> Value {
+        json!({ "action": "install", "endpoints": endpoints })
+    }
+
     #[test]
-    fn install_takes_a_capture_endpoint_and_the_user_sid() {
-        let command = command_for(
-            &json!({ "action": "install", "endpoint": ENDPOINT }),
-            || Some(SID.to_owned()),
-        );
+    fn install_takes_the_ticked_capture_endpoints_and_the_user_sid() {
+        let sid = || Some(SID.to_owned());
         assert_eq!(
-            command,
+            command_for(&install(&[HEADSET, MV7]), sid),
             Ok(Command::Install {
-                endpoint: parse_endpoint(ENDPOINT).unwrap(),
+                endpoints: vec![
+                    parse_endpoint(HEADSET).unwrap(),
+                    parse_endpoint(MV7).unwrap()
+                ],
                 sid: SID.to_owned()
             })
         );
         assert_eq!(
-            command_for(&json!({ "action": "install" }), || Some(SID.to_owned())),
-            Err("bad_endpoint")
+            command_for(&install(&[MV7]), sid),
+            Ok(Command::Install {
+                endpoints: vec![parse_endpoint(MV7).unwrap()],
+                sid: SID.to_owned()
+            })
         );
-        assert_eq!(
-            command_for(
-                &json!({ "action": "install", "endpoint": "{0.0.0.00000000}.{6E0A2D4C-1B7F-4A39-9C2E-5D8B7F1A0C33}" }),
-                || Some(SID.to_owned())
+        for (payload, why) in [
+            (json!({ "action": "install" }), "no microphone"),
+            (install(&[]), "an empty list"),
+            (
+                install(&[
+                    MV7,
+                    "{0.0.0.00000000}.{6E0A2D4C-1B7F-4A39-9C2E-5D8B7F1A0C33}",
+                ]),
+                "a render endpoint",
             ),
-            Err("bad_endpoint"),
-            "a render endpoint is refused"
-        );
+            (install(&["Shure MV7"]), "a name"),
+        ] {
+            assert_eq!(command_for(&payload, sid), Err("bad_endpoint"), "{why}");
+        }
+        assert_eq!(command_for(&install(&[MV7]), || None), Err("no_user"));
         assert_eq!(
-            command_for(
-                &json!({ "action": "install", "endpoint": ENDPOINT }),
-                || None
-            ),
-            Err("no_user")
-        );
-        assert_eq!(
-            command_for(
-                &json!({ "action": "install", "endpoint": ENDPOINT }),
-                || Some("S-1-5-21-1)(A;;GA;;;WD".to_owned())
-            ),
+            command_for(&install(&[MV7]), || Some(
+                "S-1-5-21-1)(A;;GA;;;WD".to_owned()
+            )),
             Err("no_user"),
             "a SID is pasted into SDDL: nothing else passes"
+        );
+    }
+
+    #[test]
+    fn install_refuses_a_microphone_twice_and_more_than_the_ring_serves() {
+        let sid = || Some(SID.to_owned());
+        assert_eq!(
+            command_for(&install(&[MV7, &MV7.to_ascii_lowercase()]), sid),
+            Err("bad_request"),
+            "the same microphone twice"
+        );
+        let ids: Vec<String> = (0..=MAX_ENDPOINTS)
+            .map(|n| format!("{{0.0.1.00000000}}.{{{n:08X}-0000-0000-0000-000000000000}}"))
+            .collect();
+        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        assert_eq!(
+            command_for(&install(&refs), || panic!(
+                "SID asked for too many microphones"
+            )),
+            Err("too_many")
+        );
+        let most = command_for(&install(&refs[..MAX_ENDPOINTS]), sid);
+        assert!(
+            matches!(most, Ok(Command::Install { ref endpoints, .. }) if endpoints.len() == MAX_ENDPOINTS),
+            "{most:?}"
         );
     }
 
@@ -1084,23 +1836,18 @@ mod tests {
     #[test]
     fn other_payloads_are_refused() {
         let sid = || Some(SID.to_owned());
-        assert_eq!(
-            command_for(&json!({ "action": "format" }), sid),
-            Err("bad_request")
-        );
-        assert_eq!(command_for(&json!({}), sid), Err("bad_request"));
-        assert_eq!(command_for(&json!("install"), sid), Err("bad_request"));
-        assert_eq!(
-            command_for(&json!({ "action": "repair", "endpoint": ENDPOINT }), sid),
-            Err("bad_request")
-        );
-        assert_eq!(
-            command_for(
-                &json!({ "action": "install", "endpoint": ENDPOINT, "args": "--x" }),
-                sid
-            ),
-            Err("bad_request")
-        );
+        for payload in [
+            json!({ "action": "format" }),
+            json!({}),
+            json!("install"),
+            json!({ "action": "repair", "endpoints": [MV7] }),
+            json!({ "action": "uninstall", "endpoints": [] }),
+            json!({ "action": "install", "endpoint": MV7 }),
+            json!({ "action": "install", "endpoints": MV7 }),
+            json!({ "action": "install", "endpoints": [MV7], "args": "--x" }),
+        ] {
+            assert_eq!(command_for(&payload, sid), Err("bad_request"), "{payload}");
+        }
     }
 
     #[test]

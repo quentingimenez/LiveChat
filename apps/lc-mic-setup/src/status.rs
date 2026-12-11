@@ -4,8 +4,9 @@
 //! `Exit::NotInstalled` otherwise, so a PC without the APO sees no UAC
 //! prompt when the overlay is removed).
 //!
-//! One `key=value` per line. Unknown keys are ignored; a known key with a
-//! malformed value, or a missing required key, rejects the whole text.
+//! One `key=value` per line (`endpoint` and `lost` once per microphone).
+//! Unknown keys are ignored; a known key with a malformed value, or a
+//! missing required key, rejects the whole text.
 
 /// What `status` reports.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -16,6 +17,13 @@ pub struct Status {
     pub registered: bool,
     /// Our installation record, if any.
     pub installed: Option<Installed>,
+    /// The capture endpoints (`{0.0.1.00000000}.{guid}`) whose effect list
+    /// names the APO, read from the endpoints themselves: what really runs,
+    /// with or without a record.
+    pub endpoints: Vec<String>,
+    /// Capture endpoints the APO was installed on (a backup is kept) that
+    /// no longer carry it: Windows rewrote their effects (driver update).
+    pub lost: Vec<String>,
     /// Why the last elevated command failed, until one succeeds: the
     /// overlay cannot read the output of a helper it runs elevated.
     pub last_failure: Option<LastFailure>,
@@ -65,28 +73,30 @@ impl LastFailure {
 pub struct Installed {
     /// `ApoVersion` of the installed DLL (`None` when unreadable).
     pub version: Option<u32>,
-    /// The capture endpoint ID the APO is set on.
-    pub endpoint: Option<String>,
     /// Path of the installed DLL.
     pub dll: Option<String>,
     /// Kill switch on: the APO passes the microphone through.
     pub disabled: bool,
-    /// The endpoint backup parses, so uninstall can restore the endpoint.
-    pub backup: bool,
 }
 
 impl Status {
     /// True when something of ours is on this PC.
     pub fn present(&self) -> bool {
-        self.registered || self.installed.is_some() || self.last_failure.is_some()
+        self.registered
+            || self.installed.is_some()
+            || !self.endpoints.is_empty()
+            || !self.lost.is_empty()
+            || self.last_failure.is_some()
     }
 
     /// True when an installation needs `repair`: the class is not
-    /// registered, or the installed DLL is older than the bundled one (or of
-    /// an unknown version).
+    /// registered, the installed DLL is older than the bundled one (or of
+    /// an unknown version), or Windows took the APO off a microphone.
     pub fn needs_repair(&self) -> bool {
         self.installed.as_ref().is_some_and(|installed| {
-            !self.registered || installed.version.is_none_or(|v| v < self.bundled_version)
+            !self.registered
+                || installed.version.is_none_or(|v| v < self.bundled_version)
+                || !self.lost.is_empty()
         })
     }
 
@@ -101,14 +111,16 @@ impl Status {
             if let Some(version) = installed.version {
                 lines.push(format!("version={version}"));
             }
-            for (key, value) in [("endpoint", &installed.endpoint), ("dll", &installed.dll)] {
-                // A value can never carry a line break into the next key.
-                if let Some(value) = value.as_deref().filter(|v| !v.contains(['\r', '\n'])) {
-                    lines.push(format!("{key}={value}"));
-                }
+            // A value can never carry a line break into the next key.
+            if let Some(dll) = installed.dll.as_deref().filter(|v| one_line(v)) {
+                lines.push(format!("dll={dll}"));
             }
             lines.push(format!("disabled={}", installed.disabled));
-            lines.push(format!("backup={}", installed.backup));
+        }
+        for (key, ids) in [("endpoint", &self.endpoints), ("lost", &self.lost)] {
+            for id in ids.iter().filter(|id| one_line(id)) {
+                lines.push(format!("{key}={id}"));
+            }
         }
         if let Some(failure) = &self.last_failure {
             // `LastFailure::new` keeps it on one line; one built by hand
@@ -129,6 +141,8 @@ impl Status {
         let mut registered = None;
         let mut installed = None;
         let mut record = Installed::default();
+        let mut endpoints = Vec::new();
+        let mut lost = Vec::new();
         let mut last_failure = None;
         for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
             let (key, value) = line.split_once('=')?;
@@ -137,10 +151,10 @@ impl Status {
                 "registered" => registered = Some(boolean(value)?),
                 "installed" => installed = Some(boolean(value)?),
                 "version" => record.version = Some(value.parse().ok()?),
-                "endpoint" => record.endpoint = Some(value.to_owned()),
                 "dll" => record.dll = Some(value.to_owned()),
                 "disabled" => record.disabled = boolean(value)?,
-                "backup" => record.backup = boolean(value)?,
+                "endpoint" => endpoints.push(value.to_owned()),
+                "lost" => lost.push(value.to_owned()),
                 "last_failure" => last_failure = Some(LastFailure::from_value(value)?),
                 _ => {}
             }
@@ -149,9 +163,15 @@ impl Status {
             bundled_version: bundled_version?,
             registered: registered?,
             installed: installed?.then_some(record),
+            endpoints,
+            lost,
             last_failure,
         })
     }
+}
+
+fn one_line(value: &str) -> bool {
+    !value.contains(['\r', '\n'])
 }
 
 fn boolean(value: &str) -> Option<bool> {

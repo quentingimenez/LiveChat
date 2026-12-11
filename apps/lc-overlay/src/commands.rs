@@ -765,11 +765,25 @@ pub async fn mic_setup_run(
     ensure_allowed(&window, "mic_setup_run")?;
     let helper = mic_setup::find_helper(app.path().resource_dir().ok().as_deref());
     let parent = board_hwnd(&window);
-    tauri::async_runtime::spawn_blocking(move || {
+    let state = app.state::<soundboard::SoundboardState>();
+    run_mic_setup(&state, move || {
         mic_setup::run(helper.as_deref(), &payload, parent)
     })
     .await
-    .map_err(|error| error.to_string())
+}
+
+/// A run of the microphone helper: `run` (blocking) off the async runtime,
+/// then, whatever came of it, the voice thread looks at the microphones
+/// again: the component may have moved, even in a run that failed midway.
+async fn run_mic_setup<T: Send + 'static>(
+    state: &soundboard::SoundboardState,
+    run: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, String> {
+    let response = tauri::async_runtime::spawn_blocking(run)
+        .await
+        .map_err(|error| error.to_string());
+    state.microphones_changed();
+    response
 }
 
 /// `mic_test_sound` — plays a short chime into the microphone, through the
@@ -2451,6 +2465,27 @@ mod tests {
         )
         .expect("request");
         assert_eq!(parsed.purpose.as_deref(), Some("montage"));
+    }
+
+    /// `mic_setup_run`: the voice thread looks at the microphones again
+    /// once each run of the helper is over, one that failed or panicked
+    /// included (the component may have moved midway).
+    #[test]
+    #[allow(clippy::panic)]
+    fn each_run_of_the_mic_helper_counts_a_change_once_it_is_over() {
+        let dir = tempfile::tempdir().expect("dir");
+        let state = std::sync::Arc::new(crate::soundboard::SoundboardState::with_cache_dir(
+            dir.path().to_path_buf(),
+        ));
+        let during = std::sync::Arc::clone(&state);
+        let run = move || during.microphone_changes();
+        let done = tauri::async_runtime::block_on(super::run_mic_setup(&state, run));
+        assert_eq!(done, Ok(0), "not counted before the run is over");
+        assert_eq!(state.microphone_changes(), 1);
+        let crashed = || -> u64 { panic!("the helper crashed (test)") };
+        let failed = tauri::async_runtime::block_on(super::run_mic_setup(&state, crashed));
+        assert!(failed.is_err(), "{failed:?}");
+        assert_eq!(state.microphone_changes(), 2);
     }
 
     #[test]

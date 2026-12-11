@@ -4,8 +4,9 @@
 //! lock. Every value read from the section is hostile (see `layout`).
 
 use crate::layout::{
-    ReaderSlot, View, MAX_CHANNELS, MAX_GAIN, MAX_RATE, MAX_SAMPLE, MIN_RATE, PRODUCER_TIMEOUT_MS,
-    RAMP_MS, STATE_PLAYING,
+    beaten, claimer, fresh, Clock, ReaderSlot, View, LEASE_CLAIMING, LEASE_COUNT, LEASE_PID_SHIFT,
+    MAX_CHANNELS, MAX_GAIN, MAX_RATE, MAX_SAMPLE, MIN_RATE, PLAYING_CLAIM, PRODUCER_TIMEOUT_MS,
+    RAMP_MS, READER_TIMEOUT_MS, STATE_PLAYING, TAP_OWNER_FIRST,
 };
 use crate::sync::Ordering;
 
@@ -18,8 +19,6 @@ pub enum Block {
     Pass,
     /// The producer stopped beating: the microphone passed.
     Stale,
-    /// The ring runs at another sample rate than this reader.
-    Mismatch,
     /// Mixed with the ring; `injected` frames carried producer samples.
     Mixed { injected: u32 },
 }
@@ -29,7 +28,9 @@ pub enum Block {
 #[derive(Debug)]
 pub struct Reader {
     slot: usize,
-    lease: u32,
+    lease: u64,
+    /// The [`crate::endpoint_key`] of the microphone, 0 when unknown.
+    endpoint: u64,
     rate: u32,
     channels: u32,
     /// Length of a ramp in frames (at least 1).
@@ -78,52 +79,148 @@ impl Reader {
     /// Claims a free (or stale) slot for a stream of `rate` Hz and
     /// `channels` channels, lowest index first. `None` when the format is
     /// unsupported or every slot is held by a live reader. The reader starts
-    /// at the current write position: it never replays older samples.
-    pub fn claim(view: &View<'_>, now_ms: u64, rate: u32, channels: u32) -> Option<Reader> {
+    /// two rings ahead of the slot's write position, with the producer idle
+    /// there: it never hears what was written for a former reader, even by
+    /// a producer still writing for it, nor replays the ring when that
+    /// reader, stalled past its timeout, stores its read position late (more
+    /// than a ring behind, it is skipped).
+    ///
+    /// However long the claiming thread stalls, it never writes a field of
+    /// another claim: it judges each slot with the clock read after the
+    /// slot's beat, takes a slot only if nobody beat it since, and never
+    /// takes over a claim in progress, whose claimer may only have stalled.
+    /// `pid` is the claiming process: a claim whose process died is freed
+    /// by `free_dead_claims`.
+    ///
+    /// The reader's microphone is unknown: it writes the tap only while the
+    /// overlay names none ([`Reader::claim_for`] names it).
+    pub fn claim(
+        view: &View<'_>,
+        clock: impl Clock,
+        pid: u32,
+        rate: u32,
+        channels: u32,
+    ) -> Option<Reader> {
+        Reader::claim_on(view, &clock, pid, 0, rate, channels)
+    }
+
+    /// [`Reader::claim`] for the microphone `endpoint` (its
+    /// [`crate::endpoint_key`], 0 when unknown), which the slot keeps: the
+    /// reader writes the tap while the overlay names that microphone, or
+    /// none.
+    pub fn claim_for(
+        view: &View<'_>,
+        clock: impl Clock,
+        pid: u32,
+        endpoint: u64,
+        rate: u32,
+        channels: u32,
+    ) -> Option<Reader> {
+        Reader::claim_on(view, &clock, pid, endpoint, rate, channels)
+    }
+
+    fn claim_on(
+        view: &View<'_>,
+        clock: &impl Clock,
+        pid: u32,
+        endpoint: u64,
+        rate: u32,
+        channels: u32,
+    ) -> Option<Reader> {
         if !supported(rate, channels) {
             return None;
         }
         let h = view.header;
-        let mut lease = h.next_lease.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-        if lease == 0 {
-            lease = 1;
-        }
+        let count = h.next_lease.fetch_add(1, Ordering::Relaxed).wrapping_add(1) & LEASE_COUNT;
+        let lease = (u64::from(pid) << LEASE_PID_SHIFT) | u64::from(count.max(1));
         for (index, slot) in h.readers.iter().enumerate() {
             let current = slot.lease.load(Ordering::Acquire);
-            if current != 0 && slot.is_live(now_ms) {
+            // A claim in progress is never handed on, however long its
+            // claimer stalls: it still writes the slot.
+            if current & LEASE_CLAIMING != 0 {
                 continue;
             }
-            // Beat before taking the lease: a racer that sees the new lease
-            // (it loads the lease, then the heartbeat) also sees a live slot
-            // and cannot take it over in turn. Beating a slot someone else
-            // wins is harmless: the winner beats it too.
-            slot.heartbeat_ms.store(now_ms, Ordering::Release);
+            // The heartbeat, then the clock: a beat is never ahead of a
+            // clock read after it, so a stall never makes a fresh beat
+            // look corrupt.
+            let beat = slot.heartbeat_ms.load(Ordering::Acquire);
+            let now_ms = clock.now_ms();
+            if current != 0 && fresh(beat, now_ms, READER_TIMEOUT_MS) {
+                continue;
+            }
+            // Beat before taking the lease, and only if nobody beat the slot
+            // since it was judged (its owner is back, or a racer took it):
+            // a racer that sees the new lease (it loads the lease, then the
+            // heartbeat) also sees a live slot and cannot take it over.
+            if slot
+                .heartbeat_ms
+                .compare_exchange(
+                    beat,
+                    beaten(beat, now_ms),
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_err()
+            {
+                continue;
+            }
             if slot
                 .lease
-                .compare_exchange(current, lease, Ordering::AcqRel, Ordering::Acquire)
+                .compare_exchange(
+                    current,
+                    lease | LEASE_CLAIMING,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
                 .is_ok()
             {
                 slot.rate.store(rate, Ordering::Relaxed);
                 slot.channels.store(channels, Ordering::Relaxed);
+                slot.endpoint.store(endpoint, Ordering::Relaxed);
                 for counter in [
                     &slot.process_calls,
                     &slot.frames,
                     &slot.played_frames,
                     &slot.underrun_frames,
                     &slot.stale_frames,
-                    &slot.mismatch_frames,
                 ] {
                     counter.store(0, Ordering::Relaxed);
                 }
                 slot.peak_in_bits.store(0, Ordering::Relaxed);
                 slot.peak_out_bits.store(0, Ordering::Relaxed);
-                slot.read_pos
-                    .store(h.write_pos.load(Ordering::Acquire), Ordering::Release);
+                // A producer still writing for the former reader publishes
+                // nothing from here on: the claim count and the write
+                // position both move under it (see `produce`).
+                slot.playing.fetch_add(PLAYING_CLAIM, Ordering::AcqRel);
+                slot.playing.fetch_and(!STATE_PLAYING, Ordering::AcqRel);
+                let ahead = (view.ring(index).len() as u64).wrapping_mul(2);
+                let start = slot
+                    .write_pos
+                    .fetch_add(ahead, Ordering::AcqRel)
+                    .wrapping_add(ahead);
+                slot.read_pos.store(start, Ordering::Release);
+                // The format and the fresh start first, then the lease: a
+                // producer that finds the lease (`beat`) finds them too.
+                // Only this claim's own: nothing else writes a claim in
+                // progress but a reset of the section.
+                if slot
+                    .lease
+                    .compare_exchange(
+                        lease | LEASE_CLAIMING,
+                        lease,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_err()
+                {
+                    return None;
+                }
                 let ramp = (u64::from(rate).saturating_mul(u64::from(RAMP_MS)) / 1000).max(1);
                 let ramp = u32::try_from(ramp).unwrap_or(u32::MAX);
                 return Some(Reader {
                     slot: index,
                     lease,
+                    endpoint,
                     rate,
                     channels,
                     ramp,
@@ -165,12 +262,19 @@ impl Reader {
 
     /// Value of `tap_owner` for this reader (slot index + 1).
     fn tap_id(&self) -> u32 {
-        u32::try_from(self.slot).map_or(0, |s| s.saturating_add(1))
+        u32::try_from(self.slot).map_or(0, |s| s.saturating_add(TAP_OWNER_FIRST))
     }
 
     /// Takes a slot again after losing it, keeping the ramp state.
-    fn reclaim(&mut self, view: &View<'_>, now_ms: u64) -> bool {
-        match Reader::claim(view, now_ms, self.rate, self.channels) {
+    fn reclaim(&mut self, view: &View<'_>, clock: &impl Clock) -> bool {
+        match Reader::claim_on(
+            view,
+            clock,
+            claimer(self.lease),
+            self.endpoint,
+            self.rate,
+            self.channels,
+        ) {
             Some(fresh) => {
                 self.slot = fresh.slot;
                 self.lease = fresh.lease;
@@ -207,18 +311,55 @@ impl Reader {
     }
 }
 
+/// Frees the slots whose claim never ended because its claimer died, so
+/// they can be claimed again; returns how many. `dead(pid)` must prove the
+/// process dead: a claim of a process merely stalled still writes its slot.
+/// A claim is freed only as it was seen when `dead` was asked: one that
+/// ended, or a slot claimed anew, since then stays. Not for the real-time
+/// thread: `dead` asks the system.
+pub fn free_dead_claims(view: &View<'_>, mut dead: impl FnMut(u32) -> bool) -> usize {
+    let mut freed = 0usize;
+    for slot in &view.header.readers {
+        let lease = slot.lease.load(Ordering::Acquire);
+        if lease & LEASE_CLAIMING == 0 || !dead(claimer(lease)) {
+            continue;
+        }
+        if slot
+            .lease
+            .compare_exchange(lease, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            freed = freed.saturating_add(1);
+        }
+    }
+    freed
+}
+
 /// Writes the clean microphone (mono average, before any change) to the
 /// tap if this reader owns it, taking it over from a free or stale owner.
-fn write_tap(view: &View<'_>, reader: &Reader, now_ms: u64, buf: &[f32], channels: usize) {
+///
+/// While the overlay names a microphone (`tap_endpoint`), only that
+/// microphone's readers write, and one takes the tap at once from a reader
+/// of another microphone, live or not: the tap moves with the overlay's
+/// choice, whatever order the applications opened the microphones in. A
+/// block of the former microphone already being written when the choice
+/// changes may still end in the tap.
+fn write_tap(view: &View<'_>, reader: &Reader, clock: &impl Clock, buf: &[f32], channels: usize) {
     let h = view.header;
+    let wanted = h.tap_endpoint.load(Ordering::Relaxed);
+    if wanted != 0 && reader.endpoint != wanted {
+        return;
+    }
     let me = reader.tap_id();
     let owner = h.tap_owner.load(Ordering::Acquire);
     if owner != me {
-        let holder = usize::try_from(owner)
-            .ok()
-            .and_then(|o| o.checked_sub(1))
+        let holder = owner
+            .checked_sub(TAP_OWNER_FIRST)
+            .and_then(|i| usize::try_from(i).ok())
             .and_then(|i| view.slot(i));
-        let takeable = holder.is_none_or(|slot| !slot.is_live(now_ms));
+        let takeable = holder.is_none_or(|slot| {
+            !slot.is_live(clock) || (wanted != 0 && slot.endpoint.load(Ordering::Relaxed) != wanted)
+        });
         if !takeable
             || h.tap_owner
                 .compare_exchange(owner, me, Ordering::AcqRel, Ordering::Acquire)
@@ -265,26 +406,23 @@ enum Plan {
     },
 }
 
-fn plan(view: &View<'_>, reader: &Reader, slot: &ReaderSlot, now_ms: u64, frames: u64) -> Plan {
+fn plan(view: &View<'_>, slot: &ReaderSlot, len: u64, clock: &impl Clock, frames: u64) -> Plan {
     let h = view.header;
     let beat = h.producer_heartbeat_ms.load(Ordering::Acquire);
     if beat == 0 {
         return Plan::Pass(Block::Pass);
     }
-    if now_ms.saturating_sub(beat) > PRODUCER_TIMEOUT_MS {
+    // A beat from beyond `BEAT_AHEAD_MS` keeps no producer alive, nor the
+    // voice it muted.
+    if !fresh(beat, clock.now_ms(), PRODUCER_TIMEOUT_MS) {
         slot.stale_frames.fetch_add(frames, Ordering::Relaxed);
         return Plan::Pass(Block::Stale);
     }
-    if h.ring_rate.load(Ordering::Acquire) != reader.rate {
-        slot.mismatch_frames.fetch_add(frames, Ordering::Relaxed);
-        return Plan::Pass(Block::Mismatch);
-    }
     // State before position: a producer publishes its samples before it
     // says it is playing, so "playing" never meets an unpublished start.
-    let playing = h.producer_state.load(Ordering::Acquire) == STATE_PLAYING;
-    let write = h.write_pos.load(Ordering::Acquire);
+    let playing = slot.playing.load(Ordering::Acquire) & STATE_PLAYING != 0;
+    let write = slot.write_pos.load(Ordering::Acquire);
     let mut read = slot.read_pos.load(Ordering::Relaxed);
-    let len = view.ring.len() as u64;
     // Ahead of the producer (garbage) or more than a whole ring behind (its
     // samples are overwritten): skip to live, never replay.
     if write.checked_sub(read).is_none_or(|behind| behind > len) {
@@ -307,9 +445,17 @@ fn plan(view: &View<'_>, reader: &Reader, slot: &ReaderSlot, now_ms: u64, frames
 /// is not ramped; non-finite samples become silence. The voice is muted
 /// only while the producer is alive and asks for it, with a `RAMP_MS` ramp
 /// either way.
-pub fn process_block(view: &View<'_>, reader: &mut Reader, now_ms: u64, buf: &mut [f32]) -> Block {
+///
+/// `clock` is read after each heartbeat it judges (see `Reader::claim`).
+pub fn process_block(
+    view: &View<'_>,
+    reader: &mut Reader,
+    clock: impl Clock,
+    buf: &mut [f32],
+) -> Block {
+    let clock = &clock;
     let channels = reader.channels as usize;
-    if !reader.owns(view) && !reader.reclaim(view, now_ms) {
+    if !reader.owns(view) && !reader.reclaim(view, clock) {
         reader.voice = reader.ramp;
         for x in buf.iter_mut() {
             *x = finite_or_zero(*x);
@@ -321,15 +467,19 @@ pub fn process_block(view: &View<'_>, reader: &mut Reader, now_ms: u64, buf: &mu
     };
     let frames = buf.len().checked_div(channels).unwrap_or(0);
     let frames_u64 = frames as u64;
-    slot.heartbeat_ms.store(now_ms, Ordering::Release);
+    // Never back in time: a former reader stalled past its timeout would
+    // make the slot of the reader that took it over look stale.
+    slot.beat(clock);
     slot.process_calls.fetch_add(1, Ordering::Relaxed);
     slot.frames.fetch_add(frames_u64, Ordering::Relaxed);
     slot.peak_in_bits
         .store(peak_in(buf, channels).to_bits(), Ordering::Relaxed);
-    write_tap(view, reader, now_ms, buf, channels);
+    write_tap(view, reader, clock, buf, channels);
 
+    let ring = view.ring(reader.slot);
+    let len = ring.len() as u64;
     let (read, available, muted, gain_target, playing, verdict) =
-        match plan(view, reader, slot, now_ms, frames_u64) {
+        match plan(view, slot, len, clock, frames_u64) {
             Plan::Pass(block) => (0, 0, false, reader.gain, false, block),
             Plan::Mix {
                 read,
@@ -347,7 +497,6 @@ pub fn process_block(view: &View<'_>, reader: &mut Reader, now_ms: u64, buf: &mu
             ),
         };
     let injected = available.min(frames_u64);
-    let len = view.ring.len() as u64;
     let mut peak_out = 0.0f32;
     let mut pos = read;
     for (index, frame) in buf.chunks_exact_mut(channels).enumerate() {
@@ -356,7 +505,7 @@ pub fn process_block(view: &View<'_>, reader: &mut Reader, now_ms: u64, buf: &mu
         let carries = (index as u64) < injected;
         let sample = if carries {
             pos.checked_rem(len)
-                .and_then(|i| view.ring.get(i as usize))
+                .and_then(|i| ring.get(i as usize))
                 .map_or(0.0, |cell| {
                     sanitize_sample(f32::from_bits(cell.load(Ordering::Relaxed)))
                 })

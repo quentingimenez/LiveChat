@@ -1,9 +1,12 @@
-//! Restarting the audio services (P0 findings).
+//! Restarting the audio engine.
 //!
-//! A new DLL only needs the audio engine (Audiosrv, hence audiodg) to
-//! restart. A change of the endpoint's effect keys needs the endpoint
-//! builder too; stopping it also stops its dependents, and `net stop /y`
-//! leaves them stopped, so the ones that were running are started again.
+//! audiodg reads a microphone's effects when it builds that microphone's
+//! streams, and loads a new DLL only when it starts: restarting Audiosrv
+//! (hence audiodg) applies both, as Soundpad does. The endpoint builder is
+//! never restarted: that re-enumerates every audio device of the PC, and
+//! virtual devices (Voicemeeter, Sonar) stayed gone until relaunched.
+//! `net stop /y` also stops Audiosrv's dependents and leaves them stopped,
+//! so the ones that were running are started again.
 
 use std::process::Command;
 
@@ -70,52 +73,39 @@ pub fn parse_dependents(output: &str) -> Vec<String> {
         .collect()
 }
 
-/// Stops `service` with its dependents, starts `start`, then the
-/// dependents that were running. Returns what it did, for the log.
-fn restart(
-    control: &mut impl Control,
-    service: &str,
-    start: &str,
-    wanted: &[&str],
-) -> Res<Vec<String>> {
+const ENGINE: &str = "Audiosrv";
+
+/// Stops Audiosrv with its dependents, starts it, then the dependents that
+/// were running. Returns what it did, for the log.
+pub fn restart_engine(control: &mut impl Control) -> Res<Vec<String>> {
     let to_restart: Vec<String> = control
-        .dependents(service)
+        .dependents(ENGINE)
         .into_iter()
         .filter(|s| control.running(s))
         .collect();
-    let mut notes = vec![
-        control.net(&["stop", service, "/y"]),
-        control.net(&["start", start]),
-    ];
+    let mut notes = vec![control.net(&["stop", ENGINE, "/y"])];
+    // `net stop /y` fails when a dependent refuses to stop: Audiosrv still
+    // runs, and starting it would restart nothing.
+    let stopped = !control.running(ENGINE);
+    if stopped {
+        notes.push(control.net(&["start", ENGINE]));
+    }
     for dependent in &to_restart {
         if !control.running(dependent) {
             notes.push(control.net(&["start", dependent]));
         }
     }
-    let down: Vec<&&str> = wanted.iter().filter(|s| !control.running(s)).collect();
-    if down.is_empty() {
+    if !stopped {
+        return Err(format!("{ENGINE} did not stop ({})", notes.join("; ")));
+    }
+    if control.running(ENGINE) {
         Ok(notes)
     } else {
         Err(format!(
-            "not running after the restart: {down:?} ({})",
+            "{ENGINE} is not running after the restart ({})",
             notes.join("; ")
         ))
     }
-}
-
-/// Audiosrv only: enough for a new DLL or the kill switch.
-pub fn restart_engine(control: &mut impl Control) -> Res<Vec<String>> {
-    restart(control, "Audiosrv", "Audiosrv", &["Audiosrv"])
-}
-
-/// The endpoint builder and the engine: needed after an endpoint change.
-pub fn restart_all(control: &mut impl Control) -> Res<Vec<String>> {
-    restart(
-        control,
-        "AudioEndpointBuilder",
-        "Audiosrv",
-        &["AudioEndpointBuilder", "Audiosrv"],
-    )
 }
 
 #[cfg(test)]
@@ -184,6 +174,11 @@ mod tests {
         needs: BTreeMap<String, Vec<String>>,
         /// Services that refuse to start.
         broken: BTreeSet<String>,
+        /// Services that refuse to stop: `net stop /y` then fails, and
+        /// what they depend on keeps running.
+        stubborn: BTreeSet<String>,
+        /// Service -> services that start with it (a trigger).
+        triggers: BTreeMap<String, Vec<String>>,
         log: Vec<String>,
     }
 
@@ -207,11 +202,19 @@ mod tests {
                 .collect()
         }
 
-        fn stop(&mut self, service: &str) {
+        /// False when the service, or one that depends on it, refuses to
+        /// stop: the dependents stopped before it stay stopped.
+        fn stop(&mut self, service: &str) -> bool {
             for dependent in self.direct_dependents(service) {
-                self.stop(&dependent);
+                if !self.stop(&dependent) {
+                    return false;
+                }
+            }
+            if self.stubborn.contains(service) && self.running.contains(service) {
+                return false;
             }
             self.running.remove(service);
+            true
         }
 
         /// False when the service, or one it needs, refuses to start.
@@ -225,6 +228,9 @@ mod tests {
                 }
             }
             self.running.insert(service.to_owned());
+            for follower in self.triggers.get(service).cloned().unwrap_or_default() {
+                self.running.insert(follower);
+            }
             true
         }
     }
@@ -249,7 +255,9 @@ mod tests {
 
         fn net(&mut self, args: &[&str]) -> String {
             match args {
-                ["stop", service, "/y"] => self.stop(service),
+                ["stop", service, "/y"] => {
+                    let _stopped = self.stop(service);
+                }
                 ["start", service] => {
                     let _started = self.start(service);
                 }
@@ -280,67 +288,67 @@ mod tests {
     }
 
     #[test]
-    fn an_endpoint_change_restarts_both_services_and_the_dependents_that_ran() {
+    fn the_engine_restarts_with_the_dependents_that_ran_and_never_the_endpoint_builder() {
         let mut manager = audio();
-        let notes = restart_all(&mut manager).unwrap();
-        assert_eq!(notes.len(), manager.log.len(), "every action is noted");
-        assert_eq!(
-            manager.log[..2],
-            ["stop AudioEndpointBuilder /y", "start Audiosrv"]
-        );
-        let started: BTreeSet<&str> = manager.log[2..].iter().map(String::as_str).collect();
-        assert_eq!(
-            started,
-            BTreeSet::from(["start midisrv", "start LightingService"]),
-            "AarSvc was stopped: it stays stopped"
-        );
-        let expected: BTreeSet<String> = audio().running;
-        assert_eq!(manager.running, expected);
-    }
-
-    #[test]
-    fn a_dependent_already_back_is_not_started_twice() {
-        // Starting Audiosrv brings the endpoint builder back by itself.
-        let mut manager = audio();
-        restart_all(&mut manager).unwrap();
-        assert!(!manager
-            .log
-            .contains(&"start AudioEndpointBuilder".to_owned()));
-        assert_eq!(
-            manager
-                .log
-                .iter()
-                .filter(|l| *l == "start Audiosrv")
-                .count(),
-            1
-        );
-    }
-
-    #[test]
-    fn a_new_dll_restarts_the_engine_only() {
-        let mut manager = audio();
-        restart_engine(&mut manager).unwrap();
+        let notes = restart_engine(&mut manager).unwrap();
+        assert_eq!(notes, manager.log, "every action is noted");
         assert_eq!(
             manager.log,
             [
                 "stop Audiosrv /y",
                 "start Audiosrv",
                 "start LightingService"
-            ]
+            ],
+            "AarSvc was stopped: it stays stopped"
         );
-        assert!(manager.running.contains("midisrv"), "untouched");
+        assert!(
+            !manager
+                .log
+                .iter()
+                .any(|l| l.contains("AudioEndpointBuilder")),
+            "{:?}",
+            manager.log
+        );
+        assert_eq!(manager.running, audio().running, "midisrv untouched");
     }
 
     #[test]
-    fn a_service_that_does_not_come_back_fails_the_restart_by_name() {
+    fn a_dependent_already_back_is_not_started_twice() {
+        let mut manager = audio();
+        manager
+            .triggers
+            .insert("Audiosrv".to_owned(), vec!["LightingService".to_owned()]);
+        restart_engine(&mut manager).unwrap();
+        assert_eq!(manager.log, ["stop Audiosrv /y", "start Audiosrv"]);
+        assert_eq!(manager.running, audio().running);
+    }
+
+    /// A dependent that refuses to stop keeps Audiosrv up: `net start` would
+    /// then find it running and nothing would have restarted. The restart
+    /// fails, and the dependents stopped on the way are started again.
+    #[test]
+    fn an_engine_that_does_not_stop_fails_the_restart() {
+        let mut manager = audio();
+        manager.running.insert("AarSvc".to_owned());
+        manager.stubborn.insert("LightingService".to_owned());
+        let before = manager.running.clone();
+        let error = restart_engine(&mut manager).unwrap_err();
+        assert!(error.starts_with("Audiosrv did not stop"), "{error}");
+        assert!(error.contains("stop Audiosrv /y"), "{error}");
+        assert!(
+            !manager.log.iter().any(|l| l == "start Audiosrv"),
+            "{:?}",
+            manager.log
+        );
+        assert_eq!(manager.running, before, "AarSvc is started again");
+    }
+
+    #[test]
+    fn an_engine_that_does_not_come_back_fails_the_restart() {
         let mut manager = audio();
         manager.broken.insert("Audiosrv".to_owned());
-        let error = restart_all(&mut manager).unwrap_err();
-        assert!(error.contains("\"Audiosrv\""), "{error}");
-        assert!(!error.contains("\"AudioEndpointBuilder\""), "{error}");
-        assert!(error.contains("stop AudioEndpointBuilder /y"), "{error}");
-        let mut manager = audio();
-        manager.broken.insert("Audiosrv".to_owned());
-        assert!(restart_engine(&mut manager).is_err());
+        let error = restart_engine(&mut manager).unwrap_err();
+        assert!(error.starts_with("Audiosrv is not running"), "{error}");
+        assert!(error.contains("stop Audiosrv /y"), "{error}");
     }
 }

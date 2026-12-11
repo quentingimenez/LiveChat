@@ -170,7 +170,8 @@ Codes de sortie : `lc_mic_setup::cli::Exit` (0 OK, 2 usage, 3 non élevé, 4 rie
     est retenu (`MicApo\Slots\{guid}`) pour la prochaine fois qu'il sera coché.
   - **Refusé dans la liste MFX, GFX libre** : dans la même commande, le micro est remis comme
     avant, notre CLSID va dans le GFX, le son redémarre une deuxième fois et le micro est
-    vérifié de nouveau.
+    vérifié de nouveau. Deux tours au plus : rien n'est déplacé au second, aucun état du
+    registre ne fait redémarrer le son en boucle.
   - **Refusé dans les deux, ou GFX déjà pris par un fabricant** : le micro est remis comme
     avant et refusé (`MicApo\Refused\{guid}`, avec l'empreinte de son pilote,
     `{83da6326-…},3` de ses propriétés). Il n'est plus cochable tant que ce pilote reste le
@@ -265,10 +266,12 @@ Dans **Paramètres**, après « Son » :
     le son redémarre), et la page ne change ni de hauteur ni de forme. Les libellés des
     boutons ne changent pas. Seule la réponse de l'action remplace l'état affiché (sans
     réponse, l'état est relu).
-- La liste : une ligne compacte par micro branché (le micro par défaut est marqué), et par
-  micro débranché (« débranché ») ou désactivé dans Windows (« désactivé dans Windows ») qui
-  porte encore l'APO, ou dont Windows l'a retiré (« à réparer ») ; un nom long passe à la
-  ligne. Un micro équipé jamais vu tourner porte « non vérifié » et reste coché. Un micro
+- La liste : une grille encadrée, autant de colonnes que la largeur en tient (deux
+  d'habitude), une case par micro branché, et par micro débranché (« débranché ») ou désactivé
+  dans Windows (« désactivé dans Windows ») qui porte encore l'APO, ou dont Windows l'a retiré
+  (« à réparer ») ; le nom, suivi de ses étiquettes (« par défaut » en premier), à la ligne
+  quand la place manque ; un nom long passe à la ligne. Un micro équipé jamais vu tourner
+  porte « non vérifié » et reste coché. Un micro
   refusé porte « Windows n'applique pas d'effets à ce micro » : sa case ne se coche pas et il
   n'est jamais celui de la voix. Les cases partent de l'état du PC ;
   « Appliquer » s'active quand elles en diffèrent, ou sur un reste d'installation dès qu'une

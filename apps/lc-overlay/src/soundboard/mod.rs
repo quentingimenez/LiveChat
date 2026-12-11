@@ -221,6 +221,13 @@ impl SoundboardState {
         self.mic_changes.fetch_add(1, Ordering::AcqRel);
     }
 
+    /// Windows changed the microphones: counted (the voice thread looks at
+    /// them again), then `tell` lets the board know.
+    pub fn tell_microphones_changed(&self, tell: impl FnOnce()) {
+        self.microphones_changed();
+        tell();
+    }
+
     /// How many times the microphones changed so far.
     pub fn microphone_changes(&self) -> u64 {
         self.mic_changes.load(Ordering::Acquire)
@@ -750,8 +757,9 @@ pub fn init(app: &AppHandle<Wry>) {
     {
         let board = app.clone();
         let tell = move || {
-            board.state::<SoundboardState>().microphones_changed();
-            emit_to_board(&board, EVENT_MIC_DEVICES_CHANGED, ());
+            board
+                .state::<SoundboardState>()
+                .tell_microphones_changed(|| emit_to_board(&board, EVENT_MIC_DEVICES_CHANGED, ()));
         };
         let unwatched = |error: String| tracing::warn!(%error, "changements des micros non suivis");
         if let Err(error) = state.watch_microphones(tell, unwatched) {
@@ -1301,6 +1309,19 @@ mod tests {
         state.microphones_changed();
         assert_eq!(state.microphone_changes(), 1);
         state.microphones_changed();
+        assert_eq!(state.microphone_changes(), 2);
+    }
+
+    // A change Windows tells (the capture watch): counted for the voice
+    // thread by the time the board hears it, each time.
+    #[test]
+    fn a_change_windows_tells_is_counted_then_told_to_the_board() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = SoundboardState::with_cache_dir(dir.path().to_path_buf());
+        let mut told = Vec::new();
+        state.tell_microphones_changed(|| told.push(state.microphone_changes()));
+        state.tell_microphones_changed(|| told.push(state.microphone_changes()));
+        assert_eq!(told, [1, 2]);
         assert_eq!(state.microphone_changes(), 2);
     }
 

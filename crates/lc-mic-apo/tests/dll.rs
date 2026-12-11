@@ -719,6 +719,48 @@ fn the_tap_holds_the_microphone_the_apo_serves_only_while_it_is_chosen() {
     }
 }
 
+/// A stream that found every slot taken when it locked claims one in
+/// `process` once one is free: that reader carries the microphone the
+/// engine named too, so the tap carries it while the overlay names it.
+#[test]
+fn a_slot_claimed_late_carries_the_microphone_the_apo_serves() {
+    const HEADSET: &str = "{0.0.1.00000000}.{8f0c7c3e-1f2a-4b5c-9d6e-0a1b2c3d4e5f}";
+    let _serial = serial();
+    let (first, section) = locked_float(1, 4);
+    let view = section.view();
+    let squatters: Vec<Reader> = (0..MAX_READERS)
+        .filter_map(|_| Reader::claim(&view, common::now_ms(), std::process::id(), 48_000, 1))
+        .collect();
+    assert_eq!(squatters.len(), MAX_READERS - 1, "the other slots");
+    let late = Apo::plain(&apo_factory());
+    late.initialize_for(&[HEADSET], true);
+    assert_eq!(late.lock(&float(48_000, 1), 4), S_OK);
+    let freed = squatters[0].slot();
+    squatters[0].release(&view);
+    set_tap_endpoint(&view, endpoint_key(HEADSET));
+    let from = read_tap(&view, u64::MAX, &mut Vec::new()).next;
+    // A claim is tried again only this long after the one at the lock.
+    std::thread::sleep(Duration::from_millis(600));
+    let input = [0.25f32; 4];
+    let mut output = [0f32; 4];
+    late.process(&input, &mut output, 1, BUFFER_VALID);
+    let live = beat(&view, common::now_ms());
+    assert_eq!(
+        live[freed].map(|slot| slot.endpoint),
+        Some(endpoint_key(HEADSET)),
+        "the slot claimed late"
+    );
+    let mut tapped = Vec::new();
+    read_tap(&view, from, &mut tapped);
+    assert_eq!(tapped, input);
+    set_tap_endpoint(&view, 0);
+    assert_eq!(late.unlock(), S_OK);
+    for squatter in &squatters[1..] {
+        squatter.release(&view);
+    }
+    assert_eq!(first.unlock(), S_OK);
+}
+
 /// `Initialize` reads only the bytes the engine passes, whatever their
 /// size: the structures it knows, the base one, less, or none at all.
 #[test]

@@ -81,7 +81,7 @@ impl System for Machine {
     }
 
     fn restart_engine(&mut self) -> Res<Vec<String>> {
-        services::restart_engine(&mut services::Sc)
+        services::restart_engine(&mut services::Scm::open()?)
     }
 
     fn log(&mut self, message: &str) {

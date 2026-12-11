@@ -104,8 +104,11 @@ jobs:
         with:
           key: overlay-tauri
 
+      # install-action has no prebuilt tauri-cli and falls back to cargo-binstall,
+      # shipped as a .zip. Windows images from 20261207 have no `unzip`
+      # (actions/runner-images#15504); v2.90.19 extracts it with 7z instead.
       - name: Install tauri-cli
-        uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: tauri-cli@${{ env.TAURI_CLI_VERSION }}
 

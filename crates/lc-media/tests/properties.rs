@@ -972,6 +972,38 @@ mod fragment_cut {
         CutState::Waiting
     }
 
+    /// A damaged size ends the header a few bytes into the header of its next
+    /// box: what lies past the end of the header is not read, however much of
+    /// it has arrived. The tail of 1 byte is the shrunk case of the seed
+    /// `cc 667989b7…` of `a_growing_file_gives_the_same_answer` (byte 15 set
+    /// to 37, a target of 0 and a step of 1).
+    #[test]
+    fn a_header_that_ends_inside_the_header_of_a_box_gives_the_same_answer() {
+        let fragment = |wide| Fragment {
+            delay: 0,
+            keyframe: false,
+            sound: false,
+            wide,
+            shown_after: 0,
+        };
+        let wide = [
+            false, true, false, true, true, false, false, false, false, false, false, false, false,
+            false, true, false, false, false, true, false, true,
+        ];
+        let (file, _) = file(&wide.map(fragment), false);
+        // `moov` follows `ftyp`; it holds `mvhd`, then the header of `trak`.
+        let (moov, mvhd) = (12, 28);
+        for tail in 0..=8_u32 {
+            let mut bytes = file.clone();
+            bytes[moov..moov + 4].copy_from_slice(&(8 + mvhd + tail).to_be_bytes());
+            let whole =
+                CutSearch::new(0, 0).advance(&mut Cursor::new(&bytes), bytes.len() as u64, false);
+            // Without `mvex`, ffmpeg finds the samples by itself.
+            assert_eq!(whole, CutState::Indexed, "tail of {tail} bytes");
+            assert_eq!(grown(&bytes, 0, 1), whole, "tail of {tail} bytes");
+        }
+    }
+
     proptest! {
         #[test]
         fn the_entry_is_the_last_keyframe_before_the_position(

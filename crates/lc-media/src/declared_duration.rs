@@ -93,6 +93,16 @@ pub(crate) struct Mp4Box {
 
 /// Reads the header of the box at `offset`; `None` when its size is unusable.
 pub(crate) fn read_box(input: &mut (impl Read + Seek), offset: u64) -> Result<Option<Mp4Box>> {
+    read_box_before(input, offset, u64::MAX)
+}
+
+/// [`read_box`] in a parent that ends at `end`: a 64-bit size written past it
+/// is unusable, and is not read.
+fn read_box_before(
+    input: &mut (impl Read + Seek),
+    offset: u64,
+    end: u64,
+) -> Result<Option<Mp4Box>> {
     input.seek(SeekFrom::Start(offset))?;
     let mut header = [0_u8; 8];
     input.read_exact(&mut header)?;
@@ -100,6 +110,9 @@ pub(crate) fn read_box(input: &mut (impl Read + Seek), offset: u64) -> Result<Op
     let mut size = u64::from(u32::from_be_bytes([a, b, c, d]));
     let mut length = 8;
     if size == 1 {
+        if end.saturating_sub(offset) < 16 {
+            return Ok(None);
+        }
         let mut large = [0_u8; 8];
         input.read_exact(&mut large)?;
         size = u64::from_be_bytes(large);
@@ -118,6 +131,9 @@ pub(crate) fn read_box(input: &mut (impl Read + Seek), offset: u64) -> Result<Op
 
 /// Whether `parent` holds a `kind` box. A box that cannot be read to its end is
 /// an error: it may hold anything.
+///
+/// Nothing past the end of `parent` is read: whether those bytes have arrived
+/// changes nothing.
 pub(crate) fn has_child(
     input: &mut (impl Read + Seek),
     parent: &Mp4Box,
@@ -125,10 +141,11 @@ pub(crate) fn has_child(
 ) -> Result<bool> {
     let mut offset = parent.content;
     for _ in 0..MAX_MP4_BOXES {
-        if offset >= parent.end {
+        // A rest too short for the header of a box holds none, as in ffmpeg.
+        if parent.end.saturating_sub(offset) < 8 {
             return Ok(false);
         }
-        match read_box(input, offset)? {
+        match read_box_before(input, offset, parent.end)? {
             Some(child) if child.kind == kind => return Ok(true),
             Some(child) => offset = child.end,
             None => break,
@@ -439,6 +456,38 @@ mod tests {
         assert!(!declares(MP4, &[many.clone(), moov.clone()].concat()));
         assert!(!declares(MP4, &boxed(*b"moov", &many)));
         assert!(declares(MP4, &[many[8..].to_vec(), moov].concat()));
+    }
+
+    /// Bytes past the end of a box are not its own: they are not read, and
+    /// whether they arrived changes nothing.
+    #[test]
+    fn a_child_is_looked_for_inside_its_parent_only() {
+        let found = |bytes: &[u8]| {
+            let mut input = Cursor::new(bytes);
+            let parent = read_box(&mut input, 0).unwrap().unwrap();
+            has_child(&mut input, &parent, *b"mvex").ok()
+        };
+        for (mvex, header) in [(boxed(*b"mvex", b""), 8), (boxed_large(*b"mvex", b""), 16)] {
+            for inside in 0..=header {
+                let content = [boxed(*b"mvhd", b"x"), mvex[..inside].to_vec()].concat();
+                let moov = boxed(*b"moov", &content);
+                let expected = match inside {
+                    // Too short for the header of a box: it holds none, as in ffmpeg.
+                    0..8 => Some(false),
+                    // A 64-bit size past the end of the parent is not the one of
+                    // this box.
+                    _ if inside < header => None,
+                    _ => Some(true),
+                };
+                let file = [moov.clone(), mvex[inside..].to_vec()].concat();
+                assert_eq!(found(&file), expected, "{inside} of {header} bytes");
+                assert_eq!(
+                    found(&moov),
+                    expected,
+                    "{inside} of {header} bytes, received"
+                );
+            }
+        }
     }
 
     /// First frame of an MP3, up to the end of its tag.

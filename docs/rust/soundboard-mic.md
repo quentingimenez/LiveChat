@@ -125,7 +125,11 @@ dans `lc-win-audio`, `lc-mic-apo` et l'assistant.
 ## L'assistant `lc-mic-setup`
 
 L'overlay le lance en administrateur (`ShellExecuteExW` `runas`, une invite UAC rattachée à
-la fenêtre board) et attend son code de sortie. `status` tourne sans élévation.
+la fenêtre board) et attend son code de sortie. `status` tourne sans élévation, et son
+attente est bornée (`run_bounded`) : passé 10 s (`STATUS_TIMEOUT`), ou dès que le fil de la
+voix s'arrête, l'assistant est tué et l'état est lu comme un échec (`status_failed`). Un
+assistant qui ne répond plus ne retient donc jamais l'arrêt de l'overlay. Sa sortie est lue à
+côté de l'attente, pour qu'un état plus long que le tube ne le bloque pas.
 
 | Commande | Effet |
 |---|---|

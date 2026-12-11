@@ -349,10 +349,15 @@ pub fn saved_voice_lufs(app: &AppHandle<Wry>) -> Option<f32> {
 pub struct Stop(AtomicBool);
 
 impl Stop {
+    /// The thread is to stop.
+    pub fn stopping(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
     /// Waits `duration`, or less once stopping: `false` then.
     pub fn wait(&self, duration: Duration) -> bool {
         let until = Instant::now() + duration;
-        while !self.0.load(Ordering::Acquire) {
+        while !self.stopping() {
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return true;
@@ -558,24 +563,32 @@ impl VoiceIo for WinVoiceIo<'_> {
             .state::<super::SoundboardState>()
             .microphone_changes();
         let now_ms = self.now_ms();
-        let helper = self.helper.as_deref();
-        self.follow.look(changes, now_ms, || {
-            let view = super::mic_setup::read_view(helper);
-            let key = super::mic_setup::voice_key(&view);
-            match key {
-                Some(_) => tracing::info!(endpoint = ?view.voice_endpoint, "micro de la voix"),
-                None => tracing::warn!(
-                    reason = ?view.unavailable_reason,
-                    "micro de la voix inconnu"
-                ),
-            }
-            key
-        })
+        let (helper, stop) = (self.helper.as_deref(), self.stop);
+        self.follow
+            .look(changes, now_ms, || voice_key_of(helper, stop))
     }
 
     fn wait(&mut self, duration: Duration) -> bool {
         self.stop.wait(duration)
     }
+}
+
+/// The key of the microphone « Suivre ma voix » follows, by the helper
+/// (`None`: it failed); given up once `stop` is set, so that a helper
+/// that hangs never holds the thread's stop.
+#[cfg(windows)]
+fn voice_key_of(helper: Option<&std::path::Path>, stop: &Stop) -> Option<u64> {
+    let view = super::mic_setup::read_view_until(helper, &|| stop.stopping());
+    if stop.stopping() {
+        // Given up for the stop, or answered just before it: no matter.
+        return None;
+    }
+    let key = super::mic_setup::voice_key(&view);
+    match key {
+        Some(_) => tracing::info!(endpoint = ?view.voice_endpoint, "micro de la voix"),
+        None => tracing::warn!(reason = ?view.unavailable_reason, "micro de la voix inconnu"),
+    }
+    key
 }
 
 /// [`learn`] on the APO's section, with the settings of `app`.
@@ -1679,6 +1692,39 @@ mod tests {
         assert_eq!(choice.mic(at + 3, || None, &view, 1), other);
         choice.take(MicLook::Failed);
         assert_eq!(choice.mic(at + 4, || None, &view, 1), 0);
+    }
+
+    /// The helper never answers and the thread is stopped: the look gives
+    /// up at once, so the stop never waits for the helper.
+    #[cfg(windows)]
+    #[test]
+    fn a_helper_that_never_answers_never_holds_the_stop() {
+        let temp = tempfile::tempdir().unwrap();
+        let helper = crate::soundboard::mic_setup::stuck_helper(temp.path());
+        let stop = Arc::new(Stop::default());
+        let flag = Arc::clone(&stop);
+        let started = Instant::now();
+        let stopper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            flag.0.store(true, Ordering::Release);
+        });
+        assert_eq!(voice_key_of(Some(&helper), &stop), None);
+        let took = started.elapsed();
+        stopper.join().unwrap();
+        assert!(took < Duration::from_secs(2), "stopped after {took:?}");
+    }
+
+    /// The look gives the key the helper's answer names: 0 for none
+    /// equipped, an answer all the same; without the helper, none.
+    #[cfg(windows)]
+    #[test]
+    fn the_voice_look_gives_the_helpers_answer() {
+        let temp = tempfile::tempdir().unwrap();
+        let lines = ["bundled_version=7", "registered=false", "installed=false"];
+        let helper = crate::soundboard::mic_setup::fake_helper(temp.path(), &lines, 4);
+        let stop = Stop::default();
+        assert_eq!(voice_key_of(Some(&helper), &stop), Some(0), "an answer");
+        assert_eq!(voice_key_of(None, &stop), None, "no helper");
     }
 
     /// The APO set the section up again in the middle (it names no

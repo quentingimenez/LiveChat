@@ -434,7 +434,10 @@ pub fn find_helper(resource_dir: Option<&Path>) -> Option<PathBuf> {
 }
 
 #[cfg(windows)]
-pub use platform::{play_test_sound, read_view, run};
+pub use platform::{play_test_sound, read_view, read_view_until, run};
+
+#[cfg(all(windows, test))]
+pub(crate) use platform::{fake_helper, stuck_helper};
 
 #[cfg(not(windows))]
 pub use other::{play_test_sound, read_view, run};
@@ -450,7 +453,7 @@ mod platform {
     use std::os::windows::process::CommandExt as _;
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use lc_mic_ring::{beat, produce, set_gain, set_voice_muted, LiveSlot};
     use lc_win_audio::{
@@ -467,6 +470,12 @@ mod platform {
 
     /// `CREATE_NO_WINDOW`: `status` runs without flashing a console.
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    /// The helper's `status` is given up after this long, the helper
+    /// killed (it reads the registry and the microphones: well under a
+    /// second).
+    pub const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
+    /// How often a running helper is checked: its end, or the give-up.
+    const STATUS_CHECK: Duration = Duration::from_millis(20);
     /// How far ahead of the APO the chime is written.
     const LEAD_MS: u64 = 60;
     /// How often the producer beats and tops the ring up.
@@ -514,18 +523,79 @@ mod platform {
         }
     }
 
-    /// `lc-mic-setup status`, or why it is not available. Blocking.
-    fn read_status(helper: Option<&Path>) -> Result<Status, String> {
+    /// Runs `command` to its end: its exit code and what it printed.
+    /// `None` once `give_up` says so or `timeout` passed: the process is
+    /// killed then, and what it printed is not waited for.
+    fn run_bounded(
+        command: &mut std::process::Command,
+        timeout: Duration,
+        give_up: &dyn Fn() -> bool,
+    ) -> std::io::Result<Option<(Option<i32>, Vec<u8>)>> {
+        use std::io::Read as _;
+        use std::process::Stdio;
+        let mut child = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let kill = |child: &mut std::process::Child| {
+            let _killed = child.kill();
+            let _waited = child.wait();
+        };
+        // Read beside the wait: a helper that prints more than the pipe
+        // holds would stall until killed.
+        let mut stdout = child.stdout.take();
+        let reader = std::thread::Builder::new()
+            .name("lc-mic-setup-status".into())
+            .spawn(move || {
+                let mut printed = Vec::new();
+                if let Some(stdout) = stdout.as_mut() {
+                    let _read = stdout.read_to_end(&mut printed);
+                }
+                printed
+            });
+        let reader = match reader {
+            Ok(reader) => reader,
+            Err(error) => {
+                kill(&mut child);
+                return Err(error);
+            }
+        };
+        let until = Instant::now() + timeout;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    return Ok(Some((status.code(), reader.join().unwrap_or_default())));
+                }
+                Ok(None) if !give_up() && Instant::now() < until => {
+                    std::thread::sleep(STATUS_CHECK);
+                }
+                // The reader ends once the killed helper's pipe closes.
+                Ok(None) => {
+                    kill(&mut child);
+                    return Ok(None);
+                }
+                Err(error) => {
+                    kill(&mut child);
+                    return Err(error);
+                }
+            }
+        }
+    }
+
+    /// `lc-mic-setup status`, or why it is not available; given up (the
+    /// helper killed) once `give_up` says so or after [`STATUS_TIMEOUT`].
+    /// Blocking.
+    fn read_status(helper: Option<&Path>, give_up: &dyn Fn() -> bool) -> Result<Status, String> {
         let helper = helper.ok_or_else(|| "missing_helper".to_owned())?;
-        match std::process::Command::new(helper)
-            .arg("status")
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-        {
-            Ok(output) => status_from_output(
-                output.status.code(),
-                &String::from_utf8_lossy(&output.stdout),
-            ),
+        let mut command = std::process::Command::new(helper);
+        command.arg("status").creation_flags(CREATE_NO_WINDOW);
+        match run_bounded(&mut command, STATUS_TIMEOUT, give_up) {
+            Ok(Some((code, stdout))) => status_from_output(code, &String::from_utf8_lossy(&stdout)),
+            Ok(None) => {
+                tracing::warn!("lc-mic-setup status abandonné (délai dépassé ou arrêt)");
+                Err("status_failed".to_owned())
+            }
             Err(error) => {
                 tracing::warn!(%error, "lc-mic-setup status impossible");
                 Err("status_failed".to_owned())
@@ -534,9 +604,41 @@ mod platform {
     }
 
     /// The section's view: helper status plus the microphones Windows
-    /// knows. Blocking (runs the helper).
+    /// knows. Blocking (runs the helper, for [`STATUS_TIMEOUT`] at most).
     pub fn read_view(helper: Option<&Path>) -> MicSetupView {
-        build_view(read_status(helper), devices())
+        read_view_until(helper, &|| false)
+    }
+
+    /// [`read_view`], the helper given up (killed) as soon as `give_up`
+    /// says so: the view then says it failed.
+    pub fn read_view_until(helper: Option<&Path>, give_up: &dyn Fn() -> bool) -> MicSetupView {
+        build_view(read_status(helper, give_up), devices())
+    }
+
+    /// A stand-in helper: a batch file printing `stdout` and exiting with
+    /// `code`.
+    #[cfg(test)]
+    pub(crate) fn fake_helper(dir: &Path, stdout: &[&str], code: i32) -> std::path::PathBuf {
+        let mut script = String::from("@echo off\r\n");
+        for line in stdout {
+            script.push_str(&format!("echo {line}\r\n"));
+        }
+        script.push_str(&format!("exit /b {code}\r\n"));
+        let path = dir.join(format!("helper-{code}.cmd"));
+        std::fs::write(&path, script).expect("the stand-in helper written");
+        path
+    }
+
+    /// A stand-in helper that never answers: it counts in `beat.txt`
+    /// beside it, for ten seconds or so (a few thousand turns), then ends:
+    /// a test that fails leaves no process behind for long.
+    #[cfg(test)]
+    pub(crate) fn stuck_helper(dir: &Path) -> std::path::PathBuf {
+        let path = dir.join("helper-stuck.cmd");
+        let script = "@echo off\r\nset n=0\r\n:again\r\nset /a n+=1\r\n\
+            >\"%~dp0beat.txt\" echo %n%\r\nif %n% lss 4000 goto again\r\n";
+        std::fs::write(&path, script).expect("the stand-in helper written");
+        path
     }
 
     /// Runs the helper elevated for a `mic_setup_run` payload. Blocking
@@ -567,7 +669,7 @@ mod platform {
                 };
                 // The elevated helper's output is lost: it records why it
                 // failed, and `status` reads it back.
-                let status = read_status(Some(helper));
+                let status = read_status(Some(helper), &|| false);
                 let message = status
                     .as_ref()
                     .ok()
@@ -758,19 +860,6 @@ mod platform {
                 .join("lc-mic-setup.exe")
         }
 
-        /// A stand-in helper: a batch file printing `stdout` and exiting
-        /// with `code`.
-        fn fake_helper(dir: &Path, stdout: &[&str], code: i32) -> PathBuf {
-            let mut script = String::from("@echo off\r\n");
-            for line in stdout {
-                script.push_str(&format!("echo {line}\r\n"));
-            }
-            script.push_str(&format!("exit /b {code}\r\n"));
-            let path = dir.join(format!("helper-{code}.cmd"));
-            std::fs::write(&path, script).unwrap();
-            path
-        }
-
         #[test]
         fn the_view_reads_the_helper_and_lists_the_microphones() {
             // Nothing is equipped: only the plugged microphones are listed.
@@ -802,6 +891,80 @@ mod platform {
             assert_eq!(ids(&view), listed);
             let view = read_view(Some(&fake_helper(temp.path(), &lines, 9)));
             assert_eq!(view.unavailable_reason.as_deref(), Some("status_failed"));
+        }
+
+        /// What a stuck helper counted, if anything yet.
+        fn beats(dir: &Path) -> Option<String> {
+            std::fs::read_to_string(dir.join("beat.txt"))
+                .ok()
+                .filter(|beat| !beat.trim().is_empty())
+        }
+
+        /// The stuck helper was killed (and waited for): it counts no more.
+        fn assert_killed(dir: &Path) {
+            let before = beats(dir);
+            for _ in 0..5 {
+                std::thread::sleep(Duration::from_millis(100));
+                assert_eq!(beats(dir), before, "the helper still runs");
+            }
+        }
+
+        fn status_of(helper: &Path) -> std::process::Command {
+            let mut command = std::process::Command::new(helper);
+            command.arg("status").creation_flags(CREATE_NO_WINDOW);
+            command
+        }
+
+        /// A helper that never answers is given up once told (the voice
+        /// thread stopping) or once its time is over, and killed at once.
+        #[test]
+        fn a_helper_that_never_answers_is_killed_when_given_up_or_late() {
+            let temp = tempfile::tempdir().unwrap();
+            let helper = stuck_helper(temp.path());
+            // Told once it counts: it runs, and never answers.
+            let told_at = std::cell::Cell::new(None);
+            let told = || {
+                if told_at.get().is_none() && beats(temp.path()).is_some() {
+                    told_at.set(Some(Instant::now()));
+                }
+                told_at.get().is_some()
+            };
+            let ran = run_bounded(&mut status_of(&helper), Duration::from_secs(60), &told);
+            assert!(matches!(ran, Ok(None)), "{ran:?}");
+            let late = told_at.get().expect("told").elapsed();
+            assert!(late < Duration::from_secs(1), "given up {late:?} after");
+            assert_killed(temp.path());
+            std::fs::remove_file(temp.path().join("beat.txt")).unwrap();
+            let started = Instant::now();
+            let ran = run_bounded(&mut status_of(&helper), Duration::from_millis(300), &|| {
+                false
+            });
+            let took = started.elapsed();
+            assert!(matches!(ran, Ok(None)), "{ran:?}");
+            assert!(
+                (Duration::from_millis(300)..Duration::from_secs(2)).contains(&took),
+                "given up after {took:?}"
+            );
+            assert_killed(temp.path());
+        }
+
+        /// A helper that prints a lot is read to its end: it never stalls on
+        /// a full pipe until its time is over.
+        #[test]
+        fn a_helper_that_prints_a_lot_is_read_to_its_end() {
+            let temp = tempfile::tempdir().unwrap();
+            let helper = temp.path().join("helper-long.cmd");
+            let script = "@echo off\r\nfor /l %%i in (1,1,3000) do \
+                echo line %%i of a status long enough to fill any pipe\r\nexit /b 3\r\n";
+            std::fs::write(&helper, script).unwrap();
+            let ran = run_bounded(&mut status_of(&helper), Duration::from_secs(10), &|| false);
+            let Ok(Some((code, stdout))) = ran else {
+                panic!("{ran:?}");
+            };
+            assert_eq!(code, Some(3));
+            let stdout = String::from_utf8(stdout).unwrap();
+            assert_eq!(stdout.lines().count(), 3000);
+            assert!(stdout.lines().last().unwrap().starts_with("line 3000 "));
         }
 
         #[test]

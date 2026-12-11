@@ -263,7 +263,10 @@ réglage par son. Ce gain se choisit de deux façons (`soundboard.micMode`).
   doublée à chaque ouverture ratée jusqu'à 8 s : jamais de boucle rapide. Un flux perdu avant
   d'avoir tenu 8 s (`STEADY_MS`) compte comme une ouverture ratée : un micro qui se perd dès
   qu'il s'ouvre est réessayé de plus en plus rarement, pas toutes les 0,5 s ; un flux qui a
-  tenu fait repartir l'attente de 0,5 s. Une autre erreur
+  tenu fait repartir l'attente de 0,5 s. Un flux qui ne donne plus aucun paquet pendant plus
+  d'1 s (`QUIET_LIMIT_MS`, alors qu'un flux qui tourne en donne un toutes les 10 ms environ,
+  silence compris) est perdu de la même façon : un micro qui cale sans erreur ne laisse pas
+  l'APO à l'arrêt jusqu'à la fin du bail. Une autre erreur
   laisse le flux ouvert, sauf si elle revient à chaque vidage pendant 1 s. Un changement du
   composant réussi (`mic_setup_run`) relance aussi le vu-mètre depuis la page, même quand le
   micro suivi reste le même.

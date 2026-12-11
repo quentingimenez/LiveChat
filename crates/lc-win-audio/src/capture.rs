@@ -94,14 +94,16 @@ impl CaptureStream {
         }
     }
 
-    /// Throws away every packet captured since the last call. A failure
-    /// stops there and says whether the stream is lost ([`DrainError`]).
-    pub fn drain(&mut self) -> Result<(), DrainError> {
+    /// Throws away every packet captured since the last call: how many.
+    /// A failure stops there and says whether the stream is lost
+    /// ([`DrainError`]).
+    pub fn drain(&mut self) -> Result<u32, DrainError> {
         let failed = |error: windows::core::Error| DrainError::of(error.code());
+        let mut packets = 0u32;
         loop {
             // SAFETY: a started stream of this thread.
             if unsafe { self.capture.GetNextPacketSize() }.map_err(failed)? == 0 {
-                return Ok(());
+                return Ok(packets);
             }
             let mut data = std::ptr::null_mut();
             let (mut frames, mut flags) = (0u32, 0u32);
@@ -113,6 +115,7 @@ impl CaptureStream {
                     .map_err(failed)?;
                 self.capture.ReleaseBuffer(frames).map_err(failed)?;
             }
+            packets = packets.saturating_add(1);
         }
     }
 }
@@ -297,9 +300,9 @@ mod tests {
     #[test]
     fn a_drain_releases_every_packet_waiting_then_returns() {
         let (mut stream, calls) = fake(&[3, 2], None);
-        assert_eq!(stream.drain(), Ok(()));
+        assert_eq!(stream.drain(), Ok(2));
         assert_eq!(released(&calls), [3, 2]);
-        assert_eq!(stream.drain(), Ok(()), "none left");
+        assert_eq!(stream.drain(), Ok(0), "none left");
         assert_eq!(released(&calls), [3, 2]);
         drop(stream);
         assert!(calls.lock().unwrap().stopped);
@@ -321,9 +324,9 @@ mod tests {
                 assert_eq!(stream.drain(), Err(told), "{call} {code}");
                 assert_eq!(released(&calls), [], "{call} {code}");
                 calls.lock().unwrap().fails = None;
-                assert_eq!(stream.drain(), Ok(()), "{call} {code}");
                 // A failed release lost its packet; the others still wait.
                 let left: &[u32] = if call == "release" { &[2] } else { &[3, 2] };
+                assert_eq!(stream.drain(), Ok(left.len() as u32), "{call} {code}");
                 assert_eq!(released(&calls), left, "{call} {code}");
             }
         }

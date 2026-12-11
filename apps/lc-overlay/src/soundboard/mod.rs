@@ -1503,8 +1503,8 @@ mod tests {
     struct Mic(Arc<AtomicBool>);
 
     impl meter::Drain for Mic {
-        fn drain(&mut self) -> Result<(), meter::DrainFault> {
-            Ok(())
+        fn drain(&mut self) -> Result<u32, meter::DrainFault> {
+            Ok(1)
         }
     }
 

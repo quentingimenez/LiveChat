@@ -1572,4 +1572,42 @@ mod tests {
         assert!(loudest(&io.levels[..50]) < -25.0, "the other heard before");
         assert!(loudest(&io.levels[50..]) > -15.0, "the other never heard");
     }
+
+    /// Windows' default is read once a second while the helper's answer is
+    /// missing, not at all while it names a microphone, and again once a
+    /// look failed.
+    #[test]
+    fn the_default_is_read_every_second_only_while_the_helpers_answer_is_missing() {
+        let section = OwnedRing::new();
+        let view = section.view();
+        view.reset();
+        let default_key = endpoint_key(DEFAULT_ID);
+        let _apo =
+            Reader::claim_for(&view, 1, std::process::id(), default_key, RATE, 1).expect("a slot");
+        let reads = std::cell::Cell::new(0);
+        let default = || {
+            reads.set(reads.get() + 1);
+            Some(DEFAULT_ID.to_owned())
+        };
+        let mut choice = VoiceChoice::default();
+        assert_eq!(choice.mic(0, default, &view, 1), default_key);
+        assert_eq!(
+            choice.mic(DEFAULT_CHECK_MS - 1, default, &view, 1),
+            default_key
+        );
+        assert_eq!(reads.get(), 1, "read again within the second");
+        assert_eq!(choice.mic(DEFAULT_CHECK_MS, default, &view, 1), default_key);
+        assert_eq!(reads.get(), 2, "not read again after a second");
+        let other = endpoint_key(OTHER_ID);
+        choice.take(MicLook::Found(other));
+        choice.take(MicLook::Kept);
+        assert_eq!(choice.mic(10 * DEFAULT_CHECK_MS, default, &view, 1), other);
+        assert_eq!(reads.get(), 2, "read while the helper names one");
+        choice.take(MicLook::Failed);
+        assert_eq!(
+            choice.mic(11 * DEFAULT_CHECK_MS, default, &view, 1),
+            default_key
+        );
+        assert_eq!(reads.get(), 3);
+    }
 }

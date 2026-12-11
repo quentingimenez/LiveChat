@@ -359,6 +359,8 @@ fn refuse(system: &mut impl System, guid: &str, backup: Option<&str>) -> Step<bo
 /// the composite list gets the post-mix effect instead, when free, with
 /// one more restart and check for all of those; one that runs in neither
 /// is put back as it was and refused while its driver stays the same.
+/// Two rounds at most: nothing the second round tries is moved again, so
+/// no state of the registry makes the helper restart the engine forever.
 /// Nothing is checked while the component is `disabled`: the APO then
 /// takes no slot of the section.
 fn check(system: &mut impl System, endpoints: &[EndpointId], disabled: bool) -> Step<()> {
@@ -370,7 +372,7 @@ fn check(system: &mut impl System, endpoints: &[EndpointId], disabled: bool) -> 
         return Ok(());
     }
     let mut round = endpoints.to_vec();
-    loop {
+    for last in [false, true] {
         system.progress(Some(Phase::Checking));
         let checks = system.check(&round);
         let backups = registry::read_backups().map_err(fail(Exit::Registry))?;
@@ -398,7 +400,7 @@ fn check(system: &mut impl System, endpoints: &[EndpointId], disabled: bool) -> 
                     system.log(&format!("endpoint {guid} not checked: {why}"));
                 }
                 Check::Refused
-                    if slot == Some(Slot::Mfx) && plan::gfx_free(&current, APO_CLSID) =>
+                    if !last && slot == Some(Slot::Mfx) && plan::gfx_free(&current, APO_CLSID) =>
                 {
                     put_back(system, guid, backup_of(&backups, guid).as_deref())?;
                     let restored = registry::read_endpoint(guid).map_err(fail(Exit::Registry))?;
@@ -419,10 +421,11 @@ fn check(system: &mut impl System, endpoints: &[EndpointId], disabled: bool) -> 
             restart(system)?;
         }
         if again.is_empty() {
-            return Ok(());
+            break;
         }
         round = again;
     }
+    Ok(())
 }
 
 fn uninstall(system: &mut impl System) -> Step<()> {

@@ -231,7 +231,9 @@ sur aucun micro après l'installation).
     section) ; la section ne propose pas « Réparer » pour un micro à vérifier et dit de
     réactiver d'abord le composant.
   - Un casque Bluetooth ouvert par la vérification passe en mains libres (son mono, qualité
-    téléphone) le temps de ces quelques secondes.
+    téléphone) le temps de ces quelques secondes. C'est aussi le cas d'un casque déjà
+    vérifié : il est ouvert comme témoin à chaque « Appliquer » ou « Réparer » qui vérifie
+    un autre micro.
   « Tout retirer », comme tout décocher puis « Appliquer » (c'est la même commande,
   `uninstall`), efface aussi les refus, les silences comptés et les emplacements retenus.
 - **État lu sur les micros** : `status` parcourt tous les points de capture

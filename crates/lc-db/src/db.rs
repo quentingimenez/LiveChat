@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::time::Duration;
 
 use sqlx::migrate::Migrator;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
@@ -21,6 +22,15 @@ pub const SCHEMA_VERSION: &str = "3.0.0";
 
 /// Migrations embarquées dans le binaire (`crates/lc-db/migrations`).
 static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
+
+/// Pause of [`Db::close`] between two closings of a pool that still has
+/// connections.
+const CLOSE_POLL: Duration = Duration::from_millis(1);
+
+/// Longest wait of [`Db::close`] for the pool's connections: twice the
+/// default busy timeout, for a last connection's WAL checkpoint on a slow
+/// disk.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Base de données LiveChat : un pool SQLite et ses repositories.
 ///
@@ -194,8 +204,39 @@ impl Db {
     }
 
     /// Ferme le pool et attend la fin des requêtes en cours.
+    ///
+    /// Returns once every connection of the pool is closed, or after
+    /// [`CLOSE_TIMEOUT`] with a warning if one is never handed back. sqlx
+    /// 0.8's `Pool::close` can return earlier: closing an idle connection
+    /// gives the pool's semaphore a permit that the idle connection did not
+    /// hold, so its wait for the checked-out connections ends early, and a
+    /// connection on its way back to the pool (or being opened) can land in
+    /// the idle queue after the close. Such a connection closes later in the
+    /// background and, when it is the last one, checkpoints the WAL under an
+    /// exclusive lock: a base reopened meanwhile can fail with "database is
+    /// locked". The pool's size drops only once a connection is closed, so
+    /// the pool is closed again until it has none.
     pub async fn close(self) {
-        self.pool.close().await;
+        self.close_within(CLOSE_TIMEOUT).await;
+    }
+
+    /// [`Db::close`], waiting at most `bound` for the pool's connections.
+    async fn close_within(self, bound: Duration) {
+        let closed = async {
+            loop {
+                self.pool.close().await;
+                if self.pool.size() == 0 {
+                    return;
+                }
+                tokio::time::sleep(CLOSE_POLL).await;
+            }
+        };
+        if tokio::time::timeout(bound, closed).await.is_err() {
+            tracing::warn!(
+                open = self.pool.size(),
+                "connexions SQLite encore ouvertes après la fermeture de la base"
+            );
+        }
     }
 
     /// Repository `app_metadata`.
@@ -469,6 +510,25 @@ mod tests {
             pool.acquire().await.is_err(),
             "Db::close doit fermer le pool partagé"
         );
+    }
+
+    #[tokio::test]
+    async fn close_gives_up_on_a_connection_never_handed_back() {
+        // The server closes the base on shutdown: a connection kept checked
+        // out must not hold that close forever.
+        let dir = tempfile::tempdir().expect("dossier temporaire");
+        let db = Db::open(dir.path().join("livechat.sqlite"), &DbConfig::default())
+            .await
+            .expect("base fichier ouverte");
+        let held = db.pool().acquire().await.expect("connexion prise");
+        let closing = db.close_within(std::time::Duration::from_millis(50));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), closing)
+                .await
+                .is_ok(),
+            "close_within attendait encore une connexion jamais rendue"
+        );
+        drop(held);
     }
 
     #[test]

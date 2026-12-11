@@ -36,9 +36,11 @@
 // `unplugged`, `repair`, `disabled` : composant sur le MV7, sur un micro
 // débranché seulement, retiré du MV7 par Windows, désactivé ; `two`,
 // `refused`, `unchecked` : sur le casque et le MV7, sur le MV7 avec le micro
-// Steam refusé, sur le MV7 jamais vu tourner ; sans `?mic` : aucun micro
-// équipé ; le micro « Refus » simule une invite UAC refusée, le micro Steam
-// est refusé par la vérification).
+// Steam refusé, sur le MV7 jamais vu tourner ; `retry` : sur le MV7, le micro
+// Steam refusé sans pilote (recochable) ; `silent`, `silentAgain` : sur le
+// MV7 seul, où le composant n'a pas démarré, une fois puis de nouveau ; sans
+// `?mic` : aucun micro équipé ; le micro « Refus » simule une invite UAC
+// refusée, le micro Steam est refusé par la vérification).
 // Moteur de la soundboard : section `soundboard` des réglages (patch fusionné
 // tel quel) et soundboard_outputs_get (deux sorties, la première par défaut) ;
 // vu-mètre : soundboard_meter_start / _stop et soundboard_levels_get (bail de
@@ -530,7 +532,11 @@
   // `?mic=orphan`: on the MV7 without the installation record;
   // `?mic=two`: on the headset and the MV7; `?mic=refused`: on the MV7,
   // Steam's microphone refused; `?mic=unchecked`: on the MV7, never seen
-  // running there. Four microphones at most, as the helper. A run that
+  // running there; `?mic=retry`: on the MV7, Steam's microphone refused
+  // with no driver to tie that to (it is refused so again when ticked);
+  // `?mic=silent`: only on the MV7, the component never started there
+  // (« Réparer » finds the same: `?mic=silentAgain`). Four microphones at
+  // most, as the helper. A run that
   // includes the microphone named « Refus » simulates a refused UAC prompt;
   // Steam's microphone is refused by the check, as on the PC of 2026-12-11.
   // A run tells its steps (`overlay://mic-setup-progress`), restarts the
@@ -552,16 +558,25 @@
     two: [MIC_HEADSET, MIC_MV7],
     refused: [MIC_MV7],
     unchecked: [MIC_MV7],
+    retry: [MIC_MV7],
+    silent: [MIC_MV7],
+    silentAgain: [MIC_MV7],
   };
   const mic = {
     available: micParam !== 'missing',
     unavailableReason: micParam === 'missing' ? 'missing_helper' : null,
-    record: ['installed', 'unplugged', 'off', 'repair', 'disabled', 'two', 'refused', 'unchecked'].includes(micParam),
+    record: ['installed', 'unplugged', 'off', 'repair', 'disabled', 'two', 'refused', 'unchecked', 'retry', 'silent', 'silentAgain'].includes(micParam),
     disabled: micParam === 'disabled',
     equipped: (micEquipped[micParam] || []).map((id) => id.toLowerCase()),
     lost: micParam === 'repair' ? [MIC_MV7.toLowerCase()] : [],
     refused: micParam === 'refused' ? [MIC_STEAM.toLowerCase()] : [],
     unchecked: micParam === 'unchecked' ? [MIC_MV7.toLowerCase()] : [],
+    // Steam's driver gives nothing to tie a refusal to: it can be ticked
+    // again.
+    noDriver: micParam === 'retry',
+    retry: micParam === 'retry' ? [MIC_STEAM.toLowerCase()] : [],
+    silent: micParam === 'silent' ? [MIC_MV7.toLowerCase()] : [],
+    silentAgain: micParam === 'silentAgain' ? [MIC_MV7.toLowerCase()] : [],
     running: false,
     devices: [
       { id: MIC_HEADSET, name: 'Casque (Arctis 7)', default: true, plugged: true },
@@ -596,13 +611,18 @@
         unchecked: micHas(mic.unchecked, device.id),
         lost: micHas(mic.lost, device.id),
         refused: micHas(mic.refused, device.id),
+        retry: micHas(mic.retry, device.id),
+        silent: micHas(mic.silent, device.id),
+        silentAgain: micHas(mic.silentAgain, device.id),
         unplugged: !device.plugged,
         disabled: Boolean(device.off),
       }))
       .filter((device) => !(device.unplugged || device.disabled) || device.equipped || device.lost);
     // As the shell's voice_mic: the default when it can be heard, else the
     // first equipped one that can.
-    const heard = devices.filter((device) => device.equipped && !device.refused && !device.unplugged && !device.disabled);
+    const heard = devices.filter(
+      (device) => device.equipped && !device.refused && !device.silent && !device.silentAgain && !device.unplugged && !device.disabled,
+    );
     const voice = heard.find((device) => device.default) || heard[0] || null;
     return {
       available: mic.available,
@@ -702,7 +722,10 @@
             record: true,
             equipped: kept,
             lost: [],
-            refused: [...mic.refused.filter((id) => !refusing.includes(id)), ...refusing],
+            refused: mic.noDriver ? mic.refused : [...mic.refused.filter((id) => !refusing.includes(id)), ...refusing],
+            retry: mic.noDriver ? [...mic.retry.filter((id) => !refusing.includes(id)), ...refusing] : mic.retry,
+            silent: mic.silent.filter((id) => kept.includes(id)),
+            silentAgain: mic.silentAgain.filter((id) => kept.includes(id)),
             // The unplugged ones cannot be checked.
             unchecked: kept.filter((id) => !mic.devices.some((device) => device.id.toLowerCase() === id && device.plugged)),
           });
@@ -713,9 +736,14 @@
           return answer('not_installed');
         }
         Object.assign(mic, { equipped: [...mic.equipped, ...mic.lost], lost: [] });
+        // The component still never starts on a silent one.
+        if (mic.silent.length > 0) {
+          Object.assign(mic, { silentAgain: [...mic.silentAgain, ...mic.silent], silent: [] });
+          return answer('not_loaded');
+        }
         break;
       case 'uninstall':
-        Object.assign(mic, { record: false, disabled: false, equipped: [], lost: [], refused: [], unchecked: [] });
+        Object.assign(mic, { record: false, disabled: false, equipped: [], lost: [], refused: [], unchecked: [], retry: [], silent: [], silentAgain: [] });
         break;
       case 'disable':
       case 'enable':
@@ -729,9 +757,13 @@
     }
     return answer(null);
   }
-  // The chime plays when an equipped microphone is plugged in and on.
+  // The chime plays when an equipped microphone the component runs on is
+  // plugged in and on.
   function micTest() {
-    const plugged = mic.devices.some((device) => device.plugged && !device.off && micHas(mic.equipped, device.id));
+    const plugged = mic.devices.some(
+      (device) =>
+        device.plugged && !device.off && micHas(mic.equipped, device.id) && !micHas(mic.silent, device.id) && !micHas(mic.silentAgain, device.id),
+    );
     return !mic.record || mic.disabled || !plugged ? { ok: false, reason: 'mic_idle', readers: 0 } : { ok: true, reason: null, readers: 1 };
   }
 

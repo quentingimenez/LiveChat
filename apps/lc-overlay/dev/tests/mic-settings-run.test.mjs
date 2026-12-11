@@ -27,9 +27,10 @@
 // second click during a change starts nothing; a microphone ticked again
 // that Windows still refuses is told. As the user chose then: a change
 // tells its steps and its outcome beside the button clicked, « Appliquer »
-// or the component's ones, in a room kept from the start, so that nothing
-// moves when it starts or ends; what its check found goes with what is
-// wrong.
+// or the component's ones, in a room kept from the start; what its check
+// found goes with what is wrong. Since the third review of 2026-12-11:
+// nothing moves while a change runs, what was said above the list
+// included; once it ends, only its new state can change the page.
 //
 // views/mic-settings.js and the settings page run for real over
 // helpers/fake-editor-dom.mjs; the shell answers `mic_setup_status` and
@@ -89,7 +90,7 @@ const UNREADABLE = {
   devices: micView({ equipped: [] }).devices,
 };
 
-const shell = { view: micView(), running: false, runs: [], finish: null };
+const shell = { view: micView(), running: false, runs: [], finish: null, fail: null };
 
 // The page's event listeners, as the shell holds them.
 const callbacks = new Map();
@@ -112,13 +113,18 @@ window.__TAURI_INTERNALS__ = {
     if (command === 'mic_setup_run') {
       shell.runs.push(args.payload);
       shell.running = true;
-      return new Promise((resolve) => {
+      return new Promise((resolve, reject) => {
         shell.finish = (answer) => {
           shell.running = false;
           if (answer && answer.view) {
             shell.view = answer.view;
           }
           resolve(answer);
+        };
+        // The shell could not run it at all.
+        shell.fail = (error) => {
+          shell.running = false;
+          reject(error);
         };
       });
     }
@@ -224,6 +230,7 @@ beforeEach(async () => {
   shell.running = false;
   shell.runs.length = 0;
   shell.finish = null;
+  shell.fail = null;
 });
 
 test('the list stays in place, off, with the ticks the change started from, while the state read meanwhile is unreadable', async () => {
@@ -358,6 +365,116 @@ test('the component switched off says so on the line above, nothing beside its b
   shell.finish({ ok: true, reason: null, view: shell.view });
   await settle();
   assert.equal(feedback('component').textContent, '');
+});
+
+// What the component's line offers, by action.
+const componentActions = () => micSection().querySelectorAll('[data-mic-action]').map((node) => node.dataset.micAction);
+
+// P2 of the third review of 2026-12-11: a click on « Désactiver » under
+// what the last check found cleared it, the line above the list went and
+// the list moved up during the change, then down once it ended.
+// « Appliquer » with Steam's microphone ticked, which Windows refuses: the
+// line above the list tells it, the state itself says nothing. What it
+// tells.
+async function applyRefused() {
+  await open();
+  const before = shell.view;
+  tick(STEAM, true);
+  apply().click();
+  await settle();
+  const refused = { ok: true, reason: null, view: micView({ refused: [STEAM] }) };
+  shell.finish(refused);
+  await settle();
+  const said = runMessage('install', refused, before, shell.runs.at(-1).endpoints).notes.join(' ');
+  assert.notEqual(said, '', 'the refusal is not told');
+  assert.equal(micSetupModel(refused.view).status, '', 'the state says something itself');
+  assert.equal(problems().textContent, said);
+  return said;
+}
+
+test('a change started under what the last check found keeps that line until it ends, then its new state shows', async () => {
+  const said = await applyRefused();
+  const rest = skeleton();
+  const offered = componentActions();
+  button('disable').click();
+  await settle();
+  for (const phase of ['consent', 'applying', 'checking']) {
+    if (phase !== 'consent') {
+      emit('overlay://mic-setup-progress', { phase });
+      await settle();
+    }
+    assert.equal(problems().hidden, false, `the line above the list went at ${phase}`);
+    assert.equal(problems().textContent, said, `the line above the list changed at ${phase}`);
+    assert.deepEqual(componentActions(), offered, `the buttons changed at ${phase}`);
+    assert.equal(skeleton(), rest, `the section moved at ${phase}`);
+  }
+  // Its new state shows once it ends: the component is off.
+  const off = { ...micView({ refused: [STEAM] }), disabled: true };
+  shell.finish({ ok: true, reason: null, view: off });
+  await settle();
+  assert.equal(problems().textContent, micSetupModel(off).status);
+  assert.deepEqual(componentActions(), ['enable', 'uninstall']);
+});
+
+// The coordinator's decision on the same review: a change that fails
+// leaves what the last check found above the list.
+test('a change that fails under what the last check found moves nothing, before or after', async () => {
+  const said = await applyRefused();
+  const rest = skeleton();
+  button('disable').click();
+  await settle();
+  assert.equal(skeleton(), rest, 'the section moved when the change started');
+  const answer = { ok: false, reason: 'cancelled', view: shell.view };
+  shell.finish(answer);
+  await settle();
+  assert.equal(skeleton(), rest, 'the section moved when the change failed');
+  assert.equal(problems().textContent, said);
+  assert.equal(feedback('component').textContent, runMessage('disable', answer).result);
+  assert.equal(feedback('component').dataset.tone, 'error');
+  // The next tick clears it.
+  tick(HEADSET, true);
+  assert.equal(problems().hidden, true);
+});
+
+test('a change the shell cannot run says so beside its button and leaves what the last check found', async () => {
+  const said = await applyRefused();
+  const rest = skeleton();
+  button('disable').click();
+  await settle();
+  const warn = console.warn;
+  console.warn = () => {};
+  try {
+    shell.fail(new Error('the shell is gone'));
+    await settle();
+  } finally {
+    console.warn = warn;
+  }
+  assert.equal(skeleton(), rest, 'the section moved when the change failed');
+  assert.equal(problems().textContent, said);
+  assert.equal(feedback('component').textContent, runMessage('disable', null).result);
+  assert.equal(feedback('component').dataset.tone, 'error');
+});
+
+test('« Réparer » stays while the repair runs and goes once it checked the microphone', async () => {
+  shell.view = micView({ unchecked: [MV7] });
+  await open();
+  const said = problems().textContent;
+  assert.notEqual(said, '', 'the microphone to check is not told');
+  assert.deepEqual(componentActions(), ['repair', 'disable', 'uninstall']);
+  const rest = skeleton();
+  button('repair').click();
+  await settle();
+  for (const phase of ['consent', 'applying', 'checking']) {
+    if (phase !== 'consent') {
+      emit('overlay://mic-setup-progress', { phase });
+      await settle();
+    }
+    assert.equal(skeleton(), rest, `the section moved at ${phase}`);
+  }
+  shell.finish({ ok: true, reason: null, view: micView() });
+  await settle();
+  assert.deepEqual(componentActions(), ['disable', 'uninstall']);
+  assert.equal(problems().hidden, true, 'something is said with nothing wrong');
 });
 
 // The rule of the stylesheet whose selector is exactly `selector`.

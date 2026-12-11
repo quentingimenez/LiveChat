@@ -308,10 +308,13 @@ Dans **Paramètres**, après « Son » :
     désactivés dans Windows, composant retiré par Windows, réparation nécessaire, micro à
     vérifier, composant qui n'a pas démarré, désactivé, reste d'installation), sans nommer
     les micros équipés que la liste montre déjà ; quand tout va bien, elle est cachée.
-    Elle ne change pas pendant une action. Après une installation ou une réparation, elle
-    dit ce que la vérification a trouvé (refus et micros non vérifiés, y compris ceux de
-    nouveau cochés dans ce passage et toujours refusés ou non vérifiés), jusqu'à la
-    prochaine case cochée, action ou visite.
+    Elle ne change pas pendant une action, y compris quand elle dit ce qu'une vérification
+    précédente a trouvé. Après une installation ou une réparation, elle dit ce que la
+    vérification a trouvé (refus et micros non vérifiés, y compris ceux de nouveau cochés
+    dans ce passage et toujours refusés ou non vérifiés), jusqu'à la prochaine case cochée,
+    visite ou action réussie. Une action qui échoue n'a rien vérifié : la ligne garde ce
+    qu'elle disait, sauf si l'échec rapporte un nouvel état dont la phrase dit autre chose ;
+    cette phrase passe alors avant (décision du 2026-12-11).
   - L'avancement et le résultat d'une action s'affichent à droite du bouton cliqué :
     à côté d'« Appliquer », ou au bout de la ligne des boutons de « Composant » (choix de
     l'utilisateur, option C du 2026-12-11). Pendant l'action, avec un indicateur :
@@ -323,9 +326,10 @@ Dans **Paramètres**, après « Son » :
     réussi n'y dit rien : la phrase d'état dit déjà ce qu'il en est) ; un toast seulement si la
     page n'est plus affichée (avec ce que la vérification a trouvé). Le texte prend le reste
     de la ligne s'il y a la place (14 em), sinon la ligne sous les boutons, selon la place
-    et jamais selon le texte ; sa hauteur de deux lignes est réservée dès le départ, si
-    bien que rien ne bouge quand l'action commence ou finit (un texte plus long serait
-    coupé, entier dans son infobulle).
+    et jamais selon le texte ; sa hauteur de deux lignes est réservée dès le départ (un
+    texte plus long serait coupé, entier dans son infobulle). Rien ne bouge pendant
+    l'action ; à la fin, seul le nouvel état peut changer la page (la phrase « Désactivé : … »
+    qui apparaît, « Réparer » qui disparaît).
   - Pendant l'action, les listes restent en place, leurs cases désactivées, avec l'état et
     les cases de départ, le volet ouvert ou replié comme il l'était, son bouton désactivé :
     un état relu entre-temps est illisible (l'assistant tient le registre, le son

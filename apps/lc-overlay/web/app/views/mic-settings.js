@@ -16,11 +16,13 @@
 // While a change runs, the section keeps the state and the ticks it started
 // from, every control off, the panel as open or folded as it was: the
 // shell's state read meanwhile is unreadable (the helper holds the
-// registry, the audio service restarts), and the page must not jump. What
-// the run does, then what it did, shows beside the button clicked («
-// Appliquer », or the component's ones), in a room kept from the start;
-// what is wrong, and what the run's check found, on the line above the
-// microphones, hidden while nothing is.
+// registry, the audio service restarts), and the page must not move, what
+// the line above the microphones said included. What the run does, then
+// what it did, shows beside the button clicked (« Appliquer », or the
+// component's ones), in a room kept from the start; what is wrong, and
+// what the run's check found, on the line above the microphones, hidden
+// while nothing is. Once the run ends, only its new state changes the
+// page: a run that fails leaves what the last check found.
 
 import { h, icon, registerIcons } from '../core/dom.js';
 import { invoke, listen } from '../core/ipc.js';
@@ -39,13 +41,14 @@ import { notify } from '../core/toast.js';
 import { controlRow, hint, section } from './settings.js';
 import { renderView } from './view.js';
 
-// The change running: `{ action, phase, view, picks, from }`, the view and
-// ticks it started from, and the line of its button (`apply`, «
-// Appliquer »; `component`, the component's buttons); null when none runs.
+// The change running: `{ action, phase, view, picks, from, notes }`, the
+// view and ticks it started from, the line of its button (`apply`, «
+// Appliquer »; `component`, the component's buttons), and what the last
+// check found, above the microphones when it started; null when none runs.
 let micRunning = null;
 // What the last change did (`runMessage`, with `from`): beside its button,
 // and what its check found above the microphones, until the next tick,
-// change or visit.
+// visit or change that succeeds.
 let micResult = null;
 let micTesting = false;
 // Changes of the component done: each restarted the audio service, which
@@ -122,13 +125,15 @@ async function runMicAction(item, from) {
   if (micRunning) {
     return;
   }
-  micResult = null;
   if (item.action === 'refresh') {
+    micResult = null;
     loadMicSetup();
     return;
   }
   const before = micView();
-  micRunning = { action: item.action, phase: 'consent', view: before, picks: micPicks, from };
+  const shown = micResult ? micResult.notes : [];
+  micRunning = { action: item.action, phase: 'consent', view: before, picks: micPicks, from, notes: shown };
+  micResult = null;
   repaint();
   try {
     const payload = item.endpoints ? { action: item.action, endpoints: item.endpoints } : { action: item.action };
@@ -138,7 +143,7 @@ async function runMicAction(item, from) {
       micPicks = null;
       micChangesDone += 1;
     }
-    tell(runMessage(item.action, response, before, item.endpoints), from);
+    tell(runMessage(item.action, response, before, item.endpoints, shown), from);
     if (response && response.view) {
       setMicView(response.view);
     } else {
@@ -146,7 +151,7 @@ async function runMicAction(item, from) {
     }
   } catch (error) {
     micRunning = null;
-    tell(runMessage(item.action, null), from);
+    tell(runMessage(item.action, null, before, item.endpoints, shown), from);
     loadMicSetup();
     console.warn('Opération sur le micro impossible :', error);
   } finally {
@@ -293,8 +298,11 @@ function deviceLists(model) {
 // change's check found; hidden when nothing is. It stays as it was while
 // a change runs.
 function problemsLine(model) {
-  const notes = micResult ? micResult.notes.join(' ') : '';
-  const text = notes || model.status;
+  let notes = micResult ? micResult.notes : [];
+  if (micRunning) {
+    notes = micRunning.notes;
+  }
+  const text = notes.join(' ') || model.status;
   return h('p', { class: 'settings-mic-status', role: 'status', hidden: !text }, text);
 }
 

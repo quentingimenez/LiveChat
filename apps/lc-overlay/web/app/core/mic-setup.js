@@ -406,8 +406,11 @@ const SAID_ABOVE = new Set(['disable', 'enable']);
 // is left to tell there); `notes`, what its check found, with what is
 // wrong above the list; `text`, both, for a toast. `before`: the view the run
 // started from, and `endpoints` the microphones it was given, to tell what
-// its check found.
-export function runMessage(action, response, before = null, endpoints = []) {
+// its check found. `shown`: what the last check found, above the list when
+// the run started; a run that fails found nothing, so it stays there,
+// unless the state the failure reports says something new, which then
+// shows in its place.
+export function runMessage(action, response, before = null, endpoints = [], shown = []) {
   if (response && response.ok) {
     const found = action === 'install' || action === 'repair' ? checkNotes(before, response.view, endpoints) : null;
     if (found) {
@@ -419,7 +422,9 @@ export function runMessage(action, response, before = null, endpoints = []) {
   }
   const reason = response && response.reason;
   const text = RUN_FAILURES[reason] || `L’opération sur le micro a échoué${reason ? ` (${reason})` : ''}.`;
-  return { text, result: text, notes: [], error: true };
+  const said = response && response.view ? micSetupModel(response.view).status : '';
+  const notes = said && said !== micSetupModel(before).status ? [] : shown;
+  return { text, result: text, notes, error: true };
 }
 
 const TEST_FAILURES = {

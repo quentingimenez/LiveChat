@@ -777,6 +777,34 @@ test('switching the component off or on tells nothing beside its button once don
   }
 });
 
+// The coordinator's decision on the third review of 2026-12-11: a change
+// that fails found nothing, what the last one found stays above the list;
+// unless the state the failure reports says something new, which then
+// shows in its place.
+test('a failed change keeps what the last check found, unless the state it reports says something new', () => {
+  const { notes } = runMessage('install', { ok: true, view: refusedSteam() }, onMv7({ devices: [headset, { ...mv7, equipped: true }, { ...steam, refused: false }] }));
+  assert.equal(notes.length, 1);
+  assert.equal(micSetupModel(refusedSteam()).status, '', 'the state says something itself');
+  const cancelled = runMessage('disable', { ok: false, reason: 'cancelled', view: refusedSteam() }, refusedSteam(), [], notes);
+  assert.deepEqual(cancelled.notes, notes);
+  assert.equal(cancelled.text, runMessage('disable', { ok: false, reason: 'cancelled' }).text, 'the toast tells more than the failure');
+  assert.equal(cancelled.result, cancelled.text);
+  // No state with the failure, or no answer at all: kept too.
+  assert.deepEqual(runMessage('disable', { ok: false, reason: 'services' }, refusedSteam(), [], notes).notes, notes);
+  assert.deepEqual(runMessage('repair', null, refusedSteam(), [], notes).notes, notes);
+  // A state that says nothing new keeps it, one that says nothing at all too.
+  const unchecked = uncheckedMv7();
+  assert.notEqual(micSetupModel(unchecked).status, '');
+  assert.deepEqual(runMessage('repair', { ok: false, reason: 'cancelled', view: uncheckedMv7() }, unchecked, [], notes).notes, notes);
+  assert.deepEqual(runMessage('repair', { ok: false, reason: 'cancelled', view: onMv7() }, unchecked, [], notes).notes, notes);
+  // The failure reports a new state that says something else: it shows.
+  assert.deepEqual(runMessage('repair', { ok: false, reason: 'not_loaded', view: silentSteam() }, refusedSteam(), [], notes).notes, []);
+  assert.deepEqual(runMessage('enable', { ok: false, reason: 'cancelled', view: refusedSteam({ disabled: true }) }, refusedSteam(), [], notes).notes, []);
+  // A change that succeeds says what its own check found, never the last one's.
+  assert.deepEqual(runMessage('disable', { ok: true, view: refusedSteam({ disabled: true }) }, refusedSteam(), [], notes).notes, []);
+  assert.deepEqual(runMessage('repair', { ok: true, view: refusedSteam() }, refusedSteam(), [], notes).notes, []);
+});
+
 test('a refusal that cannot last is told like a lasting one after the check', () => {
   const told = runMessage('install', { ok: true, view: retrySteam() }, onMv7({ devices: [headset, { ...mv7, equipped: true }, { ...steam, refused: false }] }));
   assert.match(told.text, /Windows n’applique pas d’effets à « Microphone \(Steam Streaming Microphone\) » : il est resté comme avant\./, told.text);

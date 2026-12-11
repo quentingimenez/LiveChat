@@ -373,9 +373,9 @@
    there does (a spinner before it) and what it did. The text takes the rest
    of the line when it is wide enough, else the line under the buttons: its
    place depends on the room left, never on what it says. Its room, two
-   lines, is kept from the start, so that nothing moves when a change starts
-   or ends; a longer text is cut, whole in its tooltip. Its first line is
-   centred on the buttons. */
+   lines, is kept from the start, so that nothing moves while a change runs
+   and only its new state can move the page once it ends; a longer text is
+   cut, whole in its tooltip. Its first line is centred on the buttons. */
 .settings-mic-act {
   display: flex;
   flex-basis: 100%;

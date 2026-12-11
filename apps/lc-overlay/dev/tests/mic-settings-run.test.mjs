@@ -14,6 +14,13 @@
 // be ticked and says why; one the component was never seen running on
 // stays ticked, labelled. The state and the microphones share one row.
 //
+// The list as the user asked for it after the review of 2026-12-11: one
+// microphone a line, a box each (no switch); the ones the component is on
+// shown above, always; the others in a panel under them, folded until
+// opened, open when none is on. Both follow the state applied, not the
+// ticks: a tick moves nothing until « Appliquer ». While a change runs, the
+// panel stays as open or folded as it was, its toggle off.
+//
 // views/mic-settings.js and the settings page run for real over
 // helpers/fake-editor-dom.mjs; the shell answers `mic_setup_status` and
 // holds `mic_setup_run` until the test ends it, and its events reach the
@@ -35,14 +42,14 @@ const STEAM = '{0.0.1.00000000}.{B561A736-4331-45AF-B205-C494DBB59FB1}';
 const STEAM_NAME = 'Microphone (Steam Streaming Microphone)';
 
 // What the PC reports: the component on `equipped`.
-function micView({ equipped = [MV7], refused = [], unchecked = [] } = {}) {
+function micView({ equipped = [MV7], refused = [], unchecked = [], lost = [] } = {}) {
   const device = (id, name, isDefault) => ({
     id,
     name,
     default: isDefault,
     equipped: equipped.includes(id),
     unchecked: unchecked.includes(id),
-    lost: false,
+    lost: lost.includes(id),
     refused: refused.includes(id),
     unplugged: false,
     disabled: false,
@@ -51,10 +58,10 @@ function micView({ equipped = [MV7], refused = [], unchecked = [] } = {}) {
     available: true,
     unavailableReason: null,
     bundledVersion: 2,
-    installed: equipped.length > 0,
-    installedVersion: equipped.length > 0 ? 2 : null,
+    installed: equipped.length + lost.length > 0,
+    installedVersion: equipped.length + lost.length > 0 ? 2 : null,
     disabled: false,
-    needsRepair: false,
+    needsRepair: lost.length > 0,
     orphan: false,
     devices: [device(HEADSET, 'Casque (Arctis 7)', true), device(MV7, 'Shure MV7', false), device(STEAM, STEAM_NAME, false)],
     maxMicrophones: 4,
@@ -150,6 +157,15 @@ const status = () => statuses()[0];
 const rowLabels = () => micSection().querySelectorAll('.settings-label').map((node) => node.textContent.trim());
 const buttonLabels = () => micSection().querySelectorAll('button').map((node) => node.textContent.trim());
 const tags = (id) => box(id).parentElement.querySelectorAll('.settings-mic-tag').map((node) => node.textContent);
+// The panel of the other microphones, its toggle, and the IDs on each side.
+const toggle = () => micSection().querySelector('.settings-mic-more');
+const panel = () => micSection().querySelector(`#${toggle().getAttribute('aria-controls')}`);
+const ids = (node) => node.querySelectorAll('[data-mic-device]').map((input) => input.dataset.micDevice);
+const inPanel = () => (toggle() ? ids(panel()) : []);
+const shownAbove = () => boxes().map((input) => input.dataset.micDevice).filter((id) => !inPanel().includes(id));
+const folded = () => [toggle().getAttribute('aria-expanded'), panel().hidden];
+const FOLDED = ['false', true];
+const OPEN = ['true', false];
 
 function tick(id, checked) {
   const input = box(id);
@@ -200,7 +216,8 @@ test('the list stays in place, off, with the ticks the change started from, whil
     listed,
     'the list changed during the run',
   );
-  assert.deepEqual(ticked(), [HEADSET, MV7], 'the ticks the change started from');
+  // The MV7 above, the headset still in the panel: nothing moves before the answer.
+  assert.deepEqual(ticked(), [MV7, HEADSET], 'the ticks the change started from');
   assert.ok(
     boxes().every((input) => input.disabled),
     'a box can be ticked during the run',
@@ -275,7 +292,7 @@ test('a failed change says why on the status line and keeps the ticks to try aga
   await settle();
   assert.equal(status().textContent, runMessage('install', answer).text);
   assert.equal(status().dataset.tone, 'error');
-  assert.deepEqual(ticked(), [HEADSET, MV7]);
+  assert.deepEqual(ticked(), [MV7, HEADSET]);
   assert.equal(apply().disabled, false);
   assert.ok(boxes().filter((input) => input.dataset.micDevice !== STEAM).every((input) => !input.disabled));
 });
@@ -295,6 +312,7 @@ test('a microphone Windows runs no effect on cannot be ticked and says why', asy
   assert.equal(box(STEAM).checked, false);
   assert.deepEqual(tags(STEAM), [MIC_TAG_REFUSED]);
   assert.ok(box(STEAM).parentElement.textContent.includes(STEAM_NAME), 'its name is not shown');
+  assert.ok(inPanel().includes(STEAM), 'it is not with the other microphones');
   assert.deepEqual(tags(MV7), []);
   assert.deepEqual(tags(HEADSET), [MIC_TAG_DEFAULT], 'the default microphone is not marked');
 });
@@ -309,6 +327,8 @@ test('an installation Windows refuses on a microphone says so, and the list show
   assert.ok(status().textContent.includes(STEAM_NAME), status().textContent);
   assert.equal(box(STEAM).disabled, true);
   assert.deepEqual(ticked(), [MV7]);
+  assert.deepEqual(shownAbove(), [MV7]);
+  assert.deepEqual(inPanel(), [HEADSET, STEAM], 'the refused microphone left the panel');
 });
 
 test('a microphone the component was never seen running on stays ticked, labelled', async () => {
@@ -338,7 +358,8 @@ const busy = () =>
     .querySelectorAll('button')
     .filter((node) => node.getAttribute('aria-busy') === 'true')
     .map((node) => node.textContent.trim());
-const list = () => micSection().querySelector('.settings-mic-list');
+const lists = () => micSection().querySelectorAll('.settings-mic-list');
+const listsOff = () => lists().map((node) => node.getAttribute('aria-disabled'));
 const button = (action) => {
   const label = micSetupModel(shell.view).actions.find((item) => item.action === action).label;
   return micSection().querySelectorAll('button').find((node) => node.textContent.trim() === label);
@@ -347,16 +368,16 @@ const button = (action) => {
 test('the button of the change running is the one marked busy, and the list is marked off', async () => {
   await open();
   assert.deepEqual(busy(), [], 'a button is busy at rest');
-  assert.equal(list().getAttribute('aria-disabled'), null);
+  assert.deepEqual(listsOff(), [null, null]);
   button('disable').click();
   await settle();
   assert.deepEqual(shell.runs, [{ action: 'disable' }]);
   assert.deepEqual(busy(), [button('disable').textContent.trim()]);
-  assert.equal(list().getAttribute('aria-disabled'), 'true');
+  assert.deepEqual(listsOff(), ['true', 'true'], 'a list is not marked off');
   shell.finish({ ok: false, reason: 'cancelled', view: micView() });
   await settle();
   assert.deepEqual(busy(), []);
-  assert.equal(list().getAttribute('aria-disabled'), null);
+  assert.deepEqual(listsOff(), [null, null]);
   tick(HEADSET, true);
   apply().click();
   await settle();
@@ -390,14 +411,17 @@ test('a state that cannot be read shows no list, and is read again on demand wit
   assert.deepEqual(ticked(), [MV7], 'the state was not read again');
 });
 
-test('each microphone is a switch with its name and its tags together, a refused one marked', async () => {
+test('each microphone is a box with its name and its tags together, a refused one marked', async () => {
   shell.view = micView({ refused: [STEAM] });
   await open();
   const names = new Map(shell.view.devices.map((device) => [device.id, device.name]));
+  assert.equal(boxes().length, names.size);
   for (const input of boxes()) {
     const label = input.parentElement;
     const classes = label.className.split(' ');
-    assert.ok(classes.includes('switch'), 'not drawn as a switch');
+    assert.equal(input.getAttribute('type'), 'checkbox');
+    assert.equal(input.closest('.switch'), null, 'drawn as a switch');
+    assert.ok(classes.includes('settings-mic-device'), 'not laid out one a line');
     assert.equal(classes.includes('is-refused'), input.dataset.micDevice === STEAM, input.dataset.micDevice);
     const text = label.querySelector('.settings-mic-text');
     assert.equal(text.querySelector('.settings-mic-name').textContent, names.get(input.dataset.micDevice));
@@ -408,4 +432,143 @@ test('each microphone is a switch with its name and its tags together, a refused
     );
   }
   assert.ok(status().className.split(' ').includes('settings-mic-status'));
+  // One frame holds both lists; the toggle and its panel go together, under
+  // the list above; the toggle is a plain button with its chevron.
+  const frames = micSection().querySelectorAll('.settings-mic-devices');
+  assert.equal(frames.length, 1);
+  assert.equal(frames[0].querySelectorAll('[data-mic-device]').length, boxes().length);
+  assert.equal(toggle().parentElement, panel().parentElement);
+  assert.ok(toggle().parentElement.classList.contains('settings-mic-others'));
+  assert.equal(toggle().getAttribute('type'), 'button');
+  assert.ok(toggle().querySelector('path').getAttribute('d'), 'the toggle has no chevron');
+});
+
+test('only the microphones the component is on are shown above the others, ticked, with their tags', async () => {
+  shell.view = micView({ equipped: [MV7], unchecked: [MV7] });
+  await open();
+  assert.deepEqual(shownAbove(), [MV7]);
+  assert.deepEqual(inPanel(), [HEADSET, STEAM]);
+  assert.deepEqual(ticked(), [MV7], 'a microphone above is not ticked, or one of the panel is');
+  assert.deepEqual(tags(MV7), [MIC_TAG_UNCHECKED]);
+  assert.equal(toggle().textContent.trim(), 'Autres micros (2)');
+  // Two equipped, the default one with its tag; one Windows took it from,
+  // still meant to be on it.
+  shell.view = micView({ equipped: [HEADSET, MV7] });
+  await open();
+  assert.deepEqual(shownAbove(), [HEADSET, MV7]);
+  assert.deepEqual(tags(HEADSET), [MIC_TAG_DEFAULT]);
+  assert.equal(toggle().textContent.trim(), 'Autres micros (1)');
+  shell.view = micView({ equipped: [], lost: [MV7] });
+  await open();
+  assert.deepEqual(shownAbove(), [MV7]);
+  assert.deepEqual(ticked(), [MV7]);
+  // Every microphone equipped: no panel.
+  shell.view = micView({ equipped: [HEADSET, MV7, STEAM] });
+  await open();
+  assert.equal(toggle(), null);
+  assert.deepEqual(shownAbove(), [HEADSET, MV7, STEAM]);
+  // None equipped: every one in the panel, none above.
+  shell.view = micView({ equipped: [] });
+  await open();
+  assert.deepEqual(shownAbove(), []);
+  assert.deepEqual(inPanel(), [HEADSET, MV7, STEAM]);
+  assert.equal(lists().length, 1, 'an empty list above');
+});
+
+test('the panel starts folded, open when no microphone is equipped, and opens and folds on demand', async () => {
+  await open();
+  assert.deepEqual(folded(), FOLDED);
+  assert.equal(toggle().disabled, false);
+  toggle().click();
+  await settle();
+  assert.deepEqual(folded(), OPEN);
+  assert.equal(document.activeElement, toggle(), 'the toggle lost the focus');
+  toggle().click();
+  await settle();
+  assert.deepEqual(folded(), FOLDED);
+  // Opened, then the page left and opened again: folded again.
+  toggle().click();
+  await selectGuild(null);
+  await open();
+  assert.deepEqual(folded(), FOLDED, 'the panel stayed open from the last visit');
+  shell.view = micView({ equipped: [] });
+  await open();
+  assert.deepEqual(folded(), OPEN);
+  toggle().click();
+  await settle();
+  assert.deepEqual(folded(), FOLDED);
+});
+
+test('a tick moves no microphone until « Appliquer », then the lists follow the PC', async () => {
+  await open();
+  toggle().click();
+  await settle();
+  tick(HEADSET, true);
+  tick(MV7, false);
+  assert.deepEqual(shownAbove(), [MV7], 'an untick moved the MV7');
+  assert.deepEqual(inPanel(), [HEADSET, STEAM], 'a tick moved the headset');
+  assert.equal(box(HEADSET).checked, true);
+  assert.equal(box(MV7).checked, false);
+  assert.deepEqual(folded(), OPEN);
+  apply().click();
+  await settle();
+  assert.deepEqual(shell.runs, [{ action: 'install', endpoints: [HEADSET] }]);
+  assert.deepEqual(shownAbove(), [MV7], 'a microphone moved during the run');
+  assert.deepEqual(inPanel(), [HEADSET, STEAM]);
+  shell.finish({ ok: true, reason: null, view: micView({ equipped: [HEADSET] }) });
+  await settle();
+  assert.deepEqual(shownAbove(), [HEADSET]);
+  assert.deepEqual(inPanel(), [MV7, STEAM]);
+  assert.deepEqual(ticked(), [HEADSET]);
+});
+
+test('while a change runs the panel stays as open or folded as it was, its toggle off', async () => {
+  for (const opened of [false, true]) {
+    await open();
+    if (opened) {
+      toggle().click();
+      await settle();
+    }
+    const before = folded();
+    assert.deepEqual(before, opened ? OPEN : FOLDED);
+    tick(MV7, false);
+    apply().click();
+    await settle();
+    assert.deepEqual(shell.runs.at(-1), { action: 'uninstall' });
+    emit('overlay://mic-devices-changed', null);
+    window.dispatch('focus');
+    emit('overlay://mic-setup-progress', { phase: 'checking' });
+    await settle();
+    assert.deepEqual(folded(), before, 'the panel opened or folded during the run');
+    assert.equal(toggle().disabled, true, 'the panel can be opened or folded during the run');
+    shell.finish({ ok: false, reason: 'cancelled', view: micView() });
+    await settle();
+    assert.deepEqual(folded(), before);
+    assert.equal(toggle().disabled, false);
+  }
+});
+
+test('once a microphone is applied from none, the others fold, unless the panel was opened by hand', async () => {
+  for (const byHand of [false, true]) {
+    shell.view = micView({ equipped: [] });
+    await open();
+    if (byHand) {
+      toggle().click();
+      await settle();
+      toggle().click();
+      await settle();
+    }
+    assert.deepEqual(folded(), OPEN);
+    tick(MV7, true);
+    apply().click();
+    await settle();
+    // The view the run started from: open still, whatever is read meanwhile.
+    emit('overlay://mic-devices-changed', null);
+    await settle();
+    assert.deepEqual(folded(), OPEN, 'the panel folded during the run');
+    shell.finish({ ok: true, reason: null, view: micView({ equipped: [MV7] }) });
+    await settle();
+    assert.deepEqual(shownAbove(), [MV7]);
+    assert.deepEqual(folded(), byHand ? OPEN : FOLDED, byHand ? 'the panel opened by hand folded' : 'the panel stayed open');
+  }
 });

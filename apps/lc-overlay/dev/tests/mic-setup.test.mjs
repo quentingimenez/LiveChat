@@ -14,6 +14,8 @@
 // Windows runs no effect on can never be ticked and says why, one the
 // component was never seen running on stays ticked and says so, each step
 // of a change has its words, and what the check found is told after it.
+// The microphones the component is meant to be on are shown above the
+// others, which start folded unless none is; a tick moves none of them.
 
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -149,8 +151,14 @@ test('not installed: nothing ticked, « Appliquer » waits for a tick then insta
 });
 
 test('the list marks the default microphone', () => {
-  const labels = micSetupModel(view()).devices.map((device) => device.label);
-  assert.deepEqual(labels, ['Casque (par défaut)', 'Shure MV7']);
+  const model = micSetupModel(view());
+  assert.deepEqual(
+    model.devices.map((device) => [device.name, device.tags]),
+    [
+      ['Casque', [MIC_TAG_DEFAULT]],
+      ['Shure MV7', []],
+    ],
+  );
 });
 
 test('without any microphone nothing can be applied', () => {
@@ -518,6 +526,41 @@ test('the tags of a microphone: the default one first, why it does not record, t
   assert.deepEqual(micSetupModel(onMv7()).devices.map((device) => device.tags), [[MIC_TAG_DEFAULT], []]);
   const lostDefault = micSetupModel(view({ installed: true, devices: [{ ...headset, lost: true, unplugged: true }] }));
   assert.deepEqual(lostDefault.devices[0].tags, [MIC_TAG_DEFAULT, lostDefault.devices[0].state, MIC_TAG_LOST]);
+});
+
+const applied = (model) => model.devices.filter((device) => device.applied).map((device) => device.id);
+
+test('the microphones shown above the others are the ones the component is meant to be on, whatever is ticked', () => {
+  const cases = [
+    ['not installed', view(), []],
+    ['on one microphone', onMv7(), [MV7]],
+    ['on two microphones', onBoth(), [HEADSET, MV7]],
+    ['on an unplugged microphone', unplugged(), [USB]],
+    ['a microphone lost to Windows', lostMv7(), [MV7]],
+    ['a microphone refused by Windows', refusedSteam(), [MV7]],
+    ['a microphone never seen running', uncheckedMv7(), [MV7]],
+    ['only a microphone refused by Windows', view({ devices: [headset, steam] }), []],
+    ['a refused microphone the shell also says equipped', view({ installed: true, devices: [headset, { ...steam, equipped: true, lost: true }] }), []],
+  ];
+  for (const [name, shellView, expected] of cases) {
+    assert.deepEqual(applied(micSetupModel(shellView)), expected, name);
+  }
+  // A tick moves nothing until it is applied.
+  for (const [name, shellView, picks] of STATES) {
+    assert.deepEqual(applied(micSetupModel(shellView, picks)), applied(micSetupModel(shellView)), `${name}: a tick moved a microphone`);
+  }
+  assert.deepEqual(applied(micSetupModel(onMv7(), [HEADSET])), [MV7], 'an untick took a microphone away');
+  assert.deepEqual(applied(micSetupModel(view(), [MV7])), [], 'a tick brought a microphone up');
+});
+
+test('the other microphones start folded, open when none is shown above them', () => {
+  assert.equal(micSetupModel(onMv7()).othersOpen, false);
+  assert.equal(micSetupModel(lostMv7()).othersOpen, false, 'a microphone to repair is shown above');
+  assert.equal(micSetupModel(unplugged()).othersOpen, false, 'an unplugged one is shown above');
+  assert.equal(micSetupModel(view()).othersOpen, true);
+  assert.equal(micSetupModel(view({ devices: [headset, steam] })).othersOpen, true, 'a refused one is never shown above');
+  assert.equal(micSetupModel(view(), [MV7]).othersOpen, true, 'a tick folded them');
+  assert.equal(micSetupModel(onMv7(), []).othersOpen, false, 'an untick opened them');
 });
 
 test('each step of a change has its own words, never a button\'s nor the section\'s', () => {

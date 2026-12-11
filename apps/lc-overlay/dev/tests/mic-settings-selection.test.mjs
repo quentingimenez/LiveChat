@@ -8,7 +8,8 @@
 // opened again, the boxes show the microphones the component is on. Once
 // as many boxes are ticked as the helper accepts, the others are off, with
 // a short hint; a microphone disabled in Windows says so. The list's row
-// does not repeat the section's title.
+// does not repeat the section's title. The equipped microphones and the
+// others form two groups, each named.
 // « Régler » of the Soundboard tab opens the page on this section
 // (`openSettingsAt`), even when the page still loads its settings.
 //
@@ -153,7 +154,8 @@ test('a page still loading its settings goes to the section once it is painted',
 
 test('the boxes start on the microphones the component is on, with nothing to apply', async () => {
   await open();
-  assert.deepEqual(boxes().map((input) => input.dataset.micDevice), [HEADSET, MV7, CAM]);
+  // The MV7 above, the others in the panel under it.
+  assert.deepEqual(boxes().map((input) => input.dataset.micDevice), [MV7, HEADSET, CAM]);
   assert.deepEqual(ticked(), [MV7]);
   assert.equal(apply().disabled, true);
 });
@@ -161,7 +163,7 @@ test('the boxes start on the microphones the component is on, with nothing to ap
 test('a tick offers « Appliquer », ticking back the PC state takes it away', async () => {
   await open();
   tick(HEADSET, true);
-  assert.deepEqual(ticked(), [HEADSET, MV7]);
+  assert.deepEqual(ticked(), [MV7, HEADSET]);
   assert.equal(apply().disabled, false);
   tick(HEADSET, false);
   assert.deepEqual(ticked(), [MV7]);
@@ -231,7 +233,7 @@ test('once the last box the helper accepts is ticked, the others are off with a 
   const limitHint = () => micSection().querySelectorAll('.settings-hint').find((node) => node.textContent === '2 micros au plus.');
   assert.equal(limitHint(), undefined, 'a hint below the limit');
   tick(HEADSET, true);
-  assert.deepEqual(ticked(), [HEADSET, MV7]);
+  assert.deepEqual(ticked(), [MV7, HEADSET]);
   assert.equal(box(CAM).disabled, true, 'a third box can be ticked');
   assert.equal(box(HEADSET).disabled, false, 'a ticked box can no longer be unticked');
   assert.ok(limitHint(), 'the limit is not said');
@@ -251,13 +253,16 @@ test('a microphone disabled in Windows says so, not « débranché »', async ()
   assert.equal(tag && tag.textContent, 'désactivé dans Windows');
 });
 
-test('the boxes form one group named for what they set, in a labelled row', async () => {
+test('the boxes form two groups named for what they hold, in a labelled row', async () => {
   await open();
-  const list = micSection().querySelector('.settings-mic-list');
-  assert.ok(list, 'no list');
-  assert.equal(list.getAttribute('role'), 'group');
-  assert.equal(list.getAttribute('aria-label'), 'Micros équipés');
-  assert.equal(list.querySelectorAll('[data-mic-device]').length, boxes().length);
+  const groups = micSection().querySelectorAll('.settings-mic-list');
+  assert.deepEqual(
+    groups.map((node) => [node.getAttribute('role'), node.getAttribute('aria-label'), node.querySelectorAll('[data-mic-device]').length]),
+    [
+      ['group', 'Micros équipés', 1],
+      ['group', 'Autres micros', 2],
+    ],
+  );
   const row = micSection()
     .querySelectorAll('.settings-row')
     .find((node) => node.querySelectorAll('[data-mic-device]').length > 0);

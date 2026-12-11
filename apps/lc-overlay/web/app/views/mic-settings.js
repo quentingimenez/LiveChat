@@ -8,12 +8,18 @@
 // state the shell reports is shared with the Soundboard tab
 // (core/mic-state.js); this module holds the ticks and talks to the shell.
 //
+// The microphones, one a line: the ones the component is on above, always
+// shown; the others in a panel under them, folded until opened (open when
+// none is on). Both follow the state applied, not the ticks: a tick moves
+// nothing until « Appliquer ».
+//
 // While a change runs, the section keeps the state and the ticks it started
-// from, every control off: the shell's state read meanwhile is unreadable
-// (the helper holds the registry, the audio service restarts), and the page
-// must not jump. Its status line says what the run does, then what it did.
+// from, every control off, the panel as open or folded as it was: the
+// shell's state read meanwhile is unreadable (the helper holds the
+// registry, the audio service restarts), and the page must not jump. Its
+// status line says what the run does, then what it did.
 
-import { h } from '../core/dom.js';
+import { h, icon, registerIcons } from '../core/dom.js';
 import { invoke, listen } from '../core/ipc.js';
 import {
   MIC_RESTART_WARNING,
@@ -42,6 +48,13 @@ let micTesting = false;
 let micChangesDone = 0;
 // The IDs ticked in the list, or null while it follows the shell's view.
 let micPicks = null;
+// Whether the panel of the other microphones is open, as opened or folded
+// during the visit; null while it follows the state (`othersOpen`).
+let micOthersOpen = null;
+
+const OTHERS_ID = 'settings-mic-others';
+
+registerIcons({ unfold: 'M9 6l6 6-6 6' });
 
 function repaint() {
   if (state.page === 'settings') {
@@ -82,6 +95,7 @@ listen('overlay://mic-setup-progress', (payload) => {
 export function forgetMicPick() {
   micPicks = null;
   micResult = null;
+  micOthersOpen = null;
 }
 
 // Reads the shell's view again (on opening the page, and after a change).
@@ -200,29 +214,70 @@ function tick(model, id, checked) {
   repaint();
 }
 
-function deviceList(model) {
+function deviceRow(model, device) {
+  return h(
+    'label',
+    { class: device.refused ? 'settings-mic-device is-refused' : 'settings-mic-device' },
+    h('input', {
+      type: 'checkbox',
+      checked: device.checked,
+      disabled: Boolean(micRunning) || device.blocked,
+      'data-mic-device': device.id,
+      onChange: (event) => tick(model, device.id, event.target.checked),
+    }),
+    h(
+      'span',
+      { class: 'settings-mic-text' },
+      h('span', { class: 'settings-mic-name' }, device.name),
+      device.tags.map((tag) => h('span', { class: 'settings-mic-tag' }, tag)),
+    ),
+  );
+}
+
+function deviceGroup(model, devices, props) {
   return h(
     'div',
-    { class: 'settings-mic-list', role: 'group', 'aria-label': 'Micros équipés', 'aria-disabled': micRunning ? 'true' : null },
-    model.devices.map((device) =>
-      h(
-        'label',
-        { class: device.refused ? 'switch settings-mic-device is-refused' : 'switch settings-mic-device' },
-        h('input', {
-          type: 'checkbox',
-          checked: device.checked,
-          disabled: Boolean(micRunning) || device.blocked,
-          'data-mic-device': device.id,
-          onChange: (event) => tick(model, device.id, event.target.checked),
-        }),
-        h(
-          'span',
-          { class: 'settings-mic-text' },
-          h('span', { class: 'settings-mic-name' }, device.name),
-          device.tags.map((tag) => h('span', { class: 'settings-mic-tag' }, tag)),
-        ),
-      ),
-    ),
+    { class: 'settings-mic-list', role: 'group', 'aria-disabled': micRunning ? 'true' : null, ...props },
+    devices.map((device) => deviceRow(model, device)),
+  );
+}
+
+function toggleOthers(open) {
+  micOthersOpen = !open;
+  repaint();
+  // The page is drawn again, the toggle with it: it keeps the focus.
+  document.querySelector('.settings-mic-more').focus();
+}
+
+// The microphones the component is on, then the panel of the others.
+function deviceLists(model) {
+  const above = model.devices.filter((device) => device.applied);
+  const others = model.devices.filter((device) => !device.applied);
+  const open = micOthersOpen ?? model.othersOpen;
+  return h(
+    'div',
+    { class: 'settings-mic-devices' },
+    above.length > 0 ? deviceGroup(model, above, { 'aria-label': 'Micros équipés' }) : null,
+    others.length > 0
+      ? h(
+          'div',
+          { class: 'settings-mic-others' },
+          h(
+            'button',
+            {
+              class: 'settings-mic-more',
+              type: 'button',
+              disabled: Boolean(micRunning),
+              'aria-expanded': String(open),
+              'aria-controls': OTHERS_ID,
+              onClick: () => toggleOthers(open),
+            },
+            icon('unfold'),
+            `Autres micros (${others.length})`,
+          ),
+          deviceGroup(model, others, { id: OTHERS_ID, 'aria-label': 'Autres micros', hidden: !open }),
+        )
+      : null,
   );
 }
 
@@ -277,11 +332,11 @@ export function renderMicSetup() {
   }
   // While a change runs, the state and the ticks it started from.
   const model = micRunning ? micSetupModel(micRunning.view, micRunning.picks) : micSetupModel(micView(), micPicks);
-  // The state and the microphones on one row: the status line, the list,
+  // The state and the microphones on one row: the status line, the lists,
   // « Appliquer ».
   const stateRow = [statusLine(model)];
   if (model.apply) {
-    stateRow.push(deviceList(model), model.limit ? hint(model.limit) : null, applyButton(model.apply), hint(MIC_RESTART_WARNING));
+    stateRow.push(deviceLists(model), model.limit ? hint(model.limit) : null, applyButton(model.apply), hint(MIC_RESTART_WARNING));
   }
   const rows = [controlRow('État', stateRow)];
   // Every change but reading the state again restarts the sound: the

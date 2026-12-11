@@ -389,32 +389,86 @@
   color: var(--red-text);
 }
 
-/* The soundboard microphones: a framed grid, as many columns as the control
-   column holds (two on a usual window), so a few microphones take a few
-   lines, above « Appliquer ». A long name wraps in its cell; the tags
-   (« débranché », « à réparer », « non vérifié »…) follow it, on the next
-   line when it is full. The list stays, off, while a change runs. */
-.settings-mic-list {
-  display: grid;
+/* The soundboard microphones, framed, above « Appliquer »: one a line, the
+   box, then the name and its tags (« par défaut », « débranché », « à
+   réparer », « non vérifié »…), on the next line when the name is long. The
+   ones the component is on come first, always shown; the others fold under
+   their toggle. The frame keeps its place, off, while a change runs. */
+.settings-mic-devices {
+  display: flex;
   flex-basis: 100%;
-  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
-  gap: 0 var(--space-2);
+  flex-direction: column;
   max-width: var(--measure);
   padding: var(--space-1) var(--space-2);
   border: 1px solid var(--line);
   border-radius: var(--radius-s);
 }
 
-.settings-mic-list > .settings-mic-device {
+.settings-mic-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.settings-mic-device {
+  display: flex;
   align-items: flex-start;
   gap: var(--space-2);
   min-width: 0;
   padding: 4px 2px;
+  cursor: pointer;
 }
 
+.settings-mic-device:has(input:disabled) {
+  cursor: not-allowed;
+}
+
+/* The 16 px box on the middle of the name's first line. */
 .settings-mic-device input[type='checkbox'] {
-  flex: none;
-  margin-top: 1px;
+  margin-top: 3px;
+}
+
+/* The equipped microphones and the toggle of the others, apart. */
+.settings-mic-list + .settings-mic-others {
+  margin-top: var(--space-1);
+  padding-top: var(--space-1);
+  border-top: 1px solid var(--line);
+}
+
+.settings-mic-more {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 30px;
+  padding: 0 2px;
+  border: 0;
+  background: none;
+  color: var(--text-soft);
+  font: inherit;
+  cursor: pointer;
+}
+
+.settings-mic-more:hover:not(:disabled) {
+  color: var(--text);
+}
+
+.settings-mic-more:disabled {
+  color: var(--text-faint);
+  cursor: not-allowed;
+}
+
+.settings-mic-more .icon {
+  width: 14px;
+  height: 14px;
+  transition: transform 120ms ease;
+}
+
+.settings-mic-more[aria-expanded='true'] .icon {
+  transform: rotate(90deg);
+}
+
+/* The panel's boxes under the toggle's text. */
+.settings-mic-others > .settings-mic-list {
+  padding-left: 20px;
 }
 
 .settings-mic-text {

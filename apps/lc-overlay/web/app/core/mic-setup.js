@@ -57,14 +57,16 @@ function deviceList(view) {
       // Windows runs no effect on a refused microphone: never equipped.
       const refused = Boolean(device.refused);
       const equipped = Boolean(device.equipped) && !refused;
+      const lost = Boolean(device.lost) && !refused;
       const listed = {
         id: device.id,
-        label: `${device.name || device.id}${device.default ? ' (par défaut)' : ''}`,
         name: device.name || device.id,
         default: Boolean(device.default),
         equipped,
         unchecked: equipped && Boolean(device.unchecked),
-        lost: Boolean(device.lost) && !refused,
+        lost,
+        // The component is meant to be on it: shown above the others.
+        applied: equipped || lost,
         refused,
         unplugged: Boolean(device.unplugged),
         disabled: Boolean(device.disabled),
@@ -110,7 +112,7 @@ function limitOf(view) {
 // The microphones the component is meant to be on: the ones that carry it
 // and the ones Windows took it from.
 function wanted(devices) {
-  return devices.filter((device) => device.equipped || device.lost).map((device) => device.id);
+  return devices.filter((device) => device.applied).map((device) => device.id);
 }
 
 function sameSet(a, b) {
@@ -123,9 +125,12 @@ function names(devices) {
 
 // `view`: the shell's view, or null while it loads. `picks`: the IDs ticked
 // in the list, or null while the list follows the view. Returns the
-// status, the list with its ticks, « Appliquer » (`apply`: enabled when the
-// ticks differ from what is on the PC, with the run it starts) and the
-// other actions.
+// status, the list with its ticks (`applied` on the microphones the
+// component is meant to be on, shown above the others: the state applied,
+// never the ticks, so a tick moves nothing), whether the others start
+// unfolded (`othersOpen`: when none is above them), « Appliquer » (`apply`:
+// enabled when the ticks differ from what is on the PC, with the run it
+// starts) and the other actions.
 export function micSetupModel(view, picks = null) {
   if (!view || typeof view !== 'object') {
     return { loading: true, available: false, status: 'Lecture de l’état du micro…', devices: [], apply: null, actions: [], canTest: false };
@@ -150,6 +155,7 @@ export function micSetupModel(view, picks = null) {
     loading: false,
     available: Boolean(view.available),
     devices,
+    othersOpen: current.length === 0,
     apply: null,
     canTest: false,
     limit: full ? `${limit} micros au plus.` : null,

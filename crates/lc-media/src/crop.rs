@@ -29,7 +29,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use lc_domain::VideoCrop;
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::Command;
 use tokio::sync::watch;
 
@@ -46,7 +46,7 @@ use crate::process;
 pub const CROPDETECT_FILTER: &str = "cropdetect=limit=0.0941:round=2:reset=1:skip=0";
 
 /// Seconds of a growing source read before deciding.
-pub const GROWING_SECONDS: &str = "3";
+pub const GROWING_SECONDS: f64 = 3.0;
 
 /// Most keyframes read in a finished file: a long video is judged on its
 /// first minutes rather than decoded to its end.
@@ -228,16 +228,15 @@ pub fn verdict_from_log(log: &str) -> CropVerdict {
     decide_crop(width, height, &boxes)
 }
 
-/// ffmpeg arguments reading the first [`GROWING_SECONDS`] of the video piped
-/// on stdin.
+/// ffmpeg arguments reading the video piped on stdin. The reading has no end
+/// of its own: the detector stops it after [`GROWING_SECONDS`] (see
+/// [`GrowingWindow`]).
 pub fn growing_args() -> Vec<String> {
     [
         "-hide_banner",
         "-nostats",
         "-i",
         "pipe:0",
-        "-t",
-        GROWING_SECONDS,
         "-map",
         "0:V:0",
         "-an",
@@ -325,7 +324,9 @@ impl CropDetector {
         tokio::spawn(async move {
             let feeder = tokio::spawn(feed(input.reader(0), stdin));
             let read = async {
-                let log = read_log(stderr).await;
+                let log = read_growing_log(stderr).await;
+                // Past its window, ffmpeg would wait for the end of the source.
+                let _killed = child.start_kill();
                 let _exited = child.wait().await;
                 verdict_from_log(&log)
             };
@@ -334,8 +335,7 @@ impl CropDetector {
                 // A dropped detector closes the channel: stop in that case too.
                 _ = stopped.wait_for(|stop| *stop) => CropVerdict::Undecided,
             };
-            // ffmpeg stops reading after its seconds: the rest of the source is
-            // not its business.
+            // The reading is over: the rest of the source is not its business.
             feeder.abort();
             verdict_tx.send_replace(Some(verdict));
         });
@@ -358,17 +358,54 @@ impl CropDetector {
     }
 }
 
-/// ffmpeg's log, at most [`MAX_LOG_BYTES`]; the rest is drained unread so that
-/// ffmpeg never blocks on a full pipe.
-async fn read_log(mut stderr: impl AsyncRead + Unpin) -> String {
+/// Time of the frame of one `cropdetect` line (`… pts:3003 t:0.033367 …`),
+/// seconds.
+fn parse_frame_time(line: &str) -> Option<f64> {
+    line.split_whitespace()
+        .find_map(|token| token.strip_prefix("t:"))
+        .and_then(|value| value.parse::<f64>().ok())
+}
+
+/// The first [`GROWING_SECONDS`] of a growing reading, from its first frame.
+///
+/// ffmpeg's own `-t` cannot end this reading: since ffmpeg 7, a thread reads
+/// the input and waits for more of an input that stays open, and ffmpeg only
+/// exits once that thread returns, at the end of the download.
+#[derive(Default)]
+struct GrowingWindow {
+    first: Option<f64>,
+}
+
+impl GrowingWindow {
+    /// Whether `line` is a frame past the window: the reading is over.
+    fn is_past(&mut self, line: &str) -> bool {
+        if !line.contains("cropdetect") {
+            return false;
+        }
+        let Some(time) = parse_frame_time(line) else {
+            return false;
+        };
+        let first = *self.first.get_or_insert(time);
+        time - first >= GROWING_SECONDS
+    }
+}
+
+/// ffmpeg's log up to the end of its [`GrowingWindow`], at most
+/// [`MAX_LOG_BYTES`]: it returns at the first frame past the window, or at
+/// the end of the log when the source is shorter.
+async fn read_growing_log(stderr: impl AsyncRead + Unpin) -> String {
+    let mut log = BufReader::new(stderr);
+    let mut window = GrowingWindow::default();
     let mut kept = Vec::new();
-    let mut buffer = vec![0u8; 16 * 1024];
+    let mut line = Vec::new();
     loop {
-        match stderr.read(&mut buffer).await {
+        line.clear();
+        match log.read_until(b'\n', &mut line).await {
             Ok(0) | Err(_) => break,
+            Ok(_) if window.is_past(&String::from_utf8_lossy(&line)) => break,
             Ok(read) => {
                 let room = MAX_LOG_BYTES.saturating_sub(kept.len());
-                kept.extend_from_slice(&buffer[..read.min(room)]);
+                kept.extend_from_slice(&line[..read.min(room)]);
             }
         }
     }
@@ -603,6 +640,87 @@ mod tests {
         assert_eq!(verdict_from_log(&headless), CropVerdict::Undecided);
     }
 
+    /// A cropdetect line of the letterbox at `time` seconds.
+    fn letterbox_line(time: f64) -> String {
+        format!(
+            "[Parsed_cropdetect_0 @ 0x1] x1:0 x2:719 y1:436 y2:839 w:720 h:404 x:0 y:436 \
+             pts:1 t:{time:.6} crop=720:404:0:436\n"
+        )
+    }
+
+    const OUTPUT_HEAD: &str =
+        "Output #0, null, to 'pipe:':\n  Stream #0:0: Video: wrapped_avframe, yuv420p, 720x1280\n";
+
+    #[test]
+    fn reads_the_time_of_a_cropdetect_line() {
+        let line = "[Parsed_cropdetect_0 @ 0x55d1c0] x1:0 x2:719 y1:436 y2:839 w:720 h:404 \
+                    x:0 y:436 pts:3003 t:0.033367 limit:0.094100 crop=720:404:0:436";
+        assert_eq!(parse_frame_time(line), Some(0.033_367));
+        assert_eq!(parse_frame_time("x1:0 pts:-1 t:-1.000000"), Some(-1.0));
+        // `pts:` is not a time, and a time must be a number.
+        assert_eq!(parse_frame_time("x1:0 pts:3003 crop=720:404:0:436"), None);
+        assert_eq!(parse_frame_time("x1:0 t:soon"), None);
+    }
+
+    /// The reading keeps the frames of its first seconds, counted from its
+    /// first frame, and ends at the first frame past them.
+    #[test]
+    fn a_growing_window_ends_at_its_seconds_after_the_first_frame() {
+        let mut window = GrowingWindow::default();
+        assert!(!window.is_past(&letterbox_line(0.5)));
+        assert!(!window.is_past(&letterbox_line(3.466_667)));
+        assert!(window.is_past(&letterbox_line(3.5)));
+
+        let mut window = GrowingWindow::default();
+        assert!(!window.is_past(&letterbox_line(0.0)));
+        assert!(!window.is_past(&letterbox_line(2.966_667)));
+        assert!(window.is_past(&letterbox_line(GROWING_SECONDS)));
+        // Another line, even with a late time, is not a frame.
+        assert!(!window.is_past(OUTPUT_HEAD));
+        assert!(!window.is_past("[out#0/null @ 0x1] t:9.000000\n"));
+    }
+
+    /// Since ffmpeg 7, the thread reading the input waits for more of an
+    /// input still open, so ffmpeg itself does not exit before the end of
+    /// the download: the reading ends at its last second all the same.
+    #[tokio::test]
+    async fn a_growing_reading_ends_after_its_seconds_on_an_input_still_open() {
+        use tokio::io::AsyncWriteExt;
+        let (mut stderr, log) = tokio::io::duplex(1 << 20);
+        let mut written = String::from(OUTPUT_HEAD);
+        for frame in 0..=95 {
+            written.push_str(&letterbox_line(f64::from(frame) / 30.0));
+        }
+        stderr.write_all(written.as_bytes()).await.unwrap();
+
+        let read = tokio::time::timeout(Duration::from_secs(5), read_growing_log(log))
+            .await
+            .expect("the reading waited for the end of the log");
+        let frames: Vec<&str> = read
+            .lines()
+            .filter(|line| line.contains("cropdetect"))
+            .collect();
+        assert_eq!(frames.len(), 90, "{read}");
+        assert!(frames[89].contains("t:2.966667"), "{}", frames[89]);
+        assert_eq!(
+            verdict_from_log(&read).crop(),
+            VideoCrop::new(3_406, 0, 3_437, 0)
+        );
+        drop(stderr);
+    }
+
+    /// A source shorter than the window is read to the end of its log.
+    #[tokio::test]
+    async fn a_growing_reading_of_a_short_source_keeps_its_whole_log() {
+        let mut written = String::from(OUTPUT_HEAD);
+        for frame in 0..45 {
+            written.push_str(&letterbox_line(f64::from(frame) / 30.0));
+        }
+        written.push_str("[out#0/null @ 0x1] video:39KiB audio:0KiB\n");
+        let read = read_growing_log(written.as_bytes()).await;
+        assert_eq!(read, written);
+    }
+
     #[test]
     fn the_readings_decode_only_the_video_they_need() {
         let growing = growing_args();
@@ -610,7 +728,9 @@ mod tests {
             args.windows(2).any(|w| w[0] == pair[0] && w[1] == pair[1])
         };
         assert!(window(&growing, ["-i", "pipe:0"]));
-        assert!(window(&growing, ["-t", GROWING_SECONDS]));
+        // The reading ends on the Rust side (see `GrowingWindow`): ffmpeg's own
+        // `-t` would never end it on an input still open.
+        assert!(!growing.iter().any(|arg| arg == "-t"), "{growing:?}");
         assert!(window(&growing, ["-vf", CROPDETECT_FILTER]));
         let file = file_args(Path::new("/media/clip.mp4"));
         // Only keyframes, asked before the input.

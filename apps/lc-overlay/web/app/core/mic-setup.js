@@ -50,7 +50,7 @@ export const MIC_TAG_UNCHECKED = 'non vérifié';
 export const MIC_TAG_REFUSED = 'Windows n’applique pas d’effets à ce micro';
 
 function deviceList(view) {
-  const devices = Array.isArray(view.devices) ? view.devices : [];
+  const devices = view && Array.isArray(view.devices) ? view.devices : [];
   return devices
     .filter((device) => device && typeof device.id === 'string' && device.id)
     .map((device) => {
@@ -289,7 +289,7 @@ const RUN_FAILURES = {
 
 // The microphones of `after` that are `flag` and were not in `before`.
 function newly(flag, before, after) {
-  const was = before && typeof before === 'object' ? deviceList(before) : [];
+  const was = deviceList(before);
   return deviceList(after).filter((device) => device[flag] && !was.some((old) => old[flag] && sameEndpoint(old.id, device.id)));
 }
 
@@ -297,9 +297,6 @@ function newly(flag, before, after) {
 // microphones: the ones Windows runs no effect on (put back as they were),
 // the ones it could not check. Null when there is nothing to add.
 function checkNotes(before, after) {
-  if (!after || typeof after !== 'object') {
-    return null;
-  }
   const refused = newly('refused', before, after);
   const unchecked = newly('unchecked', before, after);
   const notes = [];

@@ -226,11 +226,17 @@ pub const REOPEN_LAST_MS: u64 = 8_000;
 /// [`REOPEN_FIRST_MS`] again. One lost sooner counts as an open that
 /// failed, so that a stream lost each time it opens never loops fast.
 pub const STEADY_MS: u64 = REOPEN_LAST_MS;
-/// A stream that gives no packet for longer than this is lost (ms): one
-/// that runs gives one every device period (10 ms or so), silence
-/// included, and one that stalls without a failure would keep the APO
-/// from running until the lease ends.
+/// A stream that gives no packet for longer than this once packets came
+/// is lost (ms; [`FIRST_PACKET_GRACE_MS`] before the first): one that runs
+/// gives one every device period (10 ms or so), silence included, and one
+/// that stalls without a failure would keep the APO from running until
+/// the lease ends.
 pub const QUIET_LIMIT_MS: u64 = 1_000;
+/// The time a stream opened has for its first packet (ms), before
+/// [`QUIET_LIMIT_MS`] applies: a Bluetooth headset sets its hands-free
+/// link up first, which can take seconds, and closing the stream
+/// meanwhile drops the link, so that it would start over and never hold.
+pub const FIRST_PACKET_GRACE_MS: u64 = 4_000;
 
 /// The wait before the next open of a lost stream, after `failed_opens`
 /// opens failed since the last stream that held ([`STEADY_MS`]), a stream
@@ -440,9 +446,10 @@ fn hold<S: Drain>(
     let _sent = opened.send(Ok(()));
     // Failures in a row that may pass, opens failed since the last stream
     // that held ([`reopen_delay_ms`]), when the stream is to be opened
-    // again, and when its last packet came (by the meter's clock).
+    // again, when its last packet came (by the meter's clock), and how
+    // long it may give none: its first packet's grace until one came.
     let (mut passing, mut failed_opens, mut reopen_at) = (0u32, 0u32, 0u64);
-    let mut heard_at = opened_at;
+    let (mut heard_at, mut quiet_limit) = (opened_at, FIRST_PACKET_GRACE_MS);
     loop {
         {
             let mut run = shared.run();
@@ -475,6 +482,7 @@ fn hold<S: Drain>(
                         tracing::info!(failed_opens, "micro du vu-mètre rouvert");
                         stream = Some(fresh);
                         (opened_at, heard_at) = (now, now);
+                        quiet_limit = FIRST_PACKET_GRACE_MS;
                     }
                     Err(_) => {
                         failed_opens = failed_opens.saturating_add(1);
@@ -489,7 +497,7 @@ fn hold<S: Drain>(
             Ok(packets) => {
                 passing = 0;
                 if packets > 0 {
-                    heard_at = now;
+                    (heard_at, quiet_limit) = (now, QUIET_LIMIT_MS);
                 }
                 false
             }
@@ -498,7 +506,7 @@ fn hold<S: Drain>(
                 passing >= PASSING_LIMIT
             }
             Err(DrainFault::Lost) => true,
-        } || now.saturating_sub(heard_at) > QUIET_LIMIT_MS;
+        } || now.saturating_sub(heard_at) > quiet_limit;
         if lost {
             // Closed now; opened again once the wait is over. A stream
             // lost before it held counts as an open that failed.
@@ -888,6 +896,14 @@ mod tests {
         std::thread::sleep(DRAIN_PERIOD * 4);
     }
 
+    /// The meter's thread drained the stream since this call.
+    fn drained(faulty: &Faulty) {
+        let drains = faulty.drains.load(Ordering::SeqCst);
+        eventually("the stream is not emptied", || {
+            faulty.drains.load(Ordering::SeqCst) > drains + 1
+        });
+    }
+
     /// The clock moves to `ms` by steps the lease outlives (renewed at
     /// each), the meter's thread taking its turns at each.
     fn advance(meter: &Meter, now: &AtomicU64, ms: u64) {
@@ -1053,9 +1069,10 @@ mod tests {
         meter.stop();
     }
 
-    /// A stream that gives no packet for more than a second is lost (a
-    /// device that stalls without a failure): closed, and opened again
-    /// after the wait; packets keep it open however long it runs.
+    /// A stream that gives no packet for more than a second once packets
+    /// came is lost (a device that stalls without a failure): closed, and
+    /// opened again after the wait; packets keep it open however long it
+    /// runs.
     #[test]
     fn a_stream_quiet_for_over_a_second_is_lost() {
         let (meter, now) = manual_meter();
@@ -1072,11 +1089,15 @@ mod tests {
         eventually("the quiet stream stays open", || faulty.closes() == 1);
         advance(&meter, &now, lost + REOPEN_FIRST_MS - 1);
         assert_eq!(faulty.opens(), 1, "opened again before the wait");
+        // The new stream gives packets, then none: lost a second after
+        // the last, before it held, and the wait is longer.
+        faulty.quiet.store(false, Ordering::SeqCst);
         let reopened = lost + REOPEN_FIRST_MS;
         advance(&meter, &now, reopened);
         assert_eq!(faulty.opens(), 2, "not opened again");
-        // Still quiet: the new stream has its own second, then it is lost
-        // before it held, and waits longer.
+        drained(&faulty);
+        faulty.quiet.store(true, Ordering::SeqCst);
+        turns();
         advance(&meter, &now, reopened + QUIET_LIMIT_MS);
         assert_eq!(faulty.closes(), 1, "the new stream lost before its second");
         let lost = reopened + QUIET_LIMIT_MS + 1;
@@ -1090,6 +1111,79 @@ mod tests {
         assert_eq!(faulty.opens(), 3, "not opened again");
         advance(&meter, &now, reopened + 3 * QUIET_LIMIT_MS);
         assert_eq!(faulty.closes(), 2, "a stream giving packets was lost");
+        meter.stop();
+    }
+
+    /// A device slow to give its first packet (a Bluetooth headset sets
+    /// its hands-free link up first) keeps its stream: closing it would
+    /// drop the link and start over, never holding. A stream opened again
+    /// has that time too.
+    #[test]
+    fn a_first_packet_seconds_after_the_open_keeps_the_stream() {
+        let (meter, now) = manual_meter();
+        let faulty = Faulty::default();
+        faulty.quiet.store(true, Ordering::SeqCst);
+        assert_eq!(meter.start(None, faulty.open()), MeterVoice::Ok);
+        advance(&meter, &now, 3_000);
+        assert_eq!(faulty.closes(), 0, "lost before its first packet came");
+        faulty.quiet.store(false, Ordering::SeqCst);
+        drained(&faulty);
+        let held = STEADY_MS + 3_000;
+        advance(&meter, &now, held);
+        assert_eq!(faulty.closes(), 0, "a stream giving packets was lost");
+        // Lost once it held: the stream opened again has the same time.
+        faulty.quiet.store(true, Ordering::SeqCst);
+        faulty.fail([DrainFault::Lost]);
+        eventually("the lost stream stays open", || faulty.closes() == 1);
+        let reopened = held + REOPEN_FIRST_MS;
+        advance(&meter, &now, reopened);
+        assert_eq!(faulty.opens(), 2, "not opened again");
+        advance(&meter, &now, reopened + 3_000);
+        assert_eq!(
+            faulty.closes(),
+            1,
+            "the new stream lost before its first packet came"
+        );
+        faulty.quiet.store(false, Ordering::SeqCst);
+        drained(&faulty);
+        advance(&meter, &now, reopened + 3_000 + STEADY_MS);
+        assert_eq!(faulty.closes(), 1, "a stream giving packets was lost");
+        meter.stop();
+    }
+
+    /// A stream that never gives a packet is lost once its first packet's
+    /// grace is over, and opened again after waits that grow: a device
+    /// that never starts never loops fast.
+    #[test]
+    fn a_stream_that_never_gives_a_packet_is_lost_after_the_grace() {
+        let (meter, now) = manual_meter();
+        let faulty = Faulty::default();
+        faulty.quiet.store(true, Ordering::SeqCst);
+        assert_eq!(meter.start(None, faulty.open()), MeterVoice::Ok);
+        advance(&meter, &now, FIRST_PACKET_GRACE_MS);
+        assert_eq!(faulty.closes(), 0, "lost before the grace was over");
+        let lost = FIRST_PACKET_GRACE_MS + 1;
+        advance(&meter, &now, lost);
+        eventually("the silent stream stays open", || faulty.closes() == 1);
+        // Lost before it held: opened again after 1 s, then 2 s.
+        advance(&meter, &now, lost + 2 * REOPEN_FIRST_MS - 1);
+        assert_eq!(faulty.opens(), 1, "opened again before the wait");
+        let reopened = lost + 2 * REOPEN_FIRST_MS;
+        advance(&meter, &now, reopened);
+        assert_eq!(faulty.opens(), 2, "not opened again");
+        advance(&meter, &now, reopened + FIRST_PACKET_GRACE_MS);
+        assert_eq!(
+            faulty.closes(),
+            1,
+            "the new stream lost before its grace was over"
+        );
+        let lost = reopened + FIRST_PACKET_GRACE_MS + 1;
+        advance(&meter, &now, lost);
+        eventually("the silent stream stays open", || faulty.closes() == 2);
+        advance(&meter, &now, lost + 4 * REOPEN_FIRST_MS - 1);
+        assert_eq!(faulty.opens(), 2, "opened again before the longer wait");
+        advance(&meter, &now, lost + 4 * REOPEN_FIRST_MS);
+        assert_eq!(faulty.opens(), 3, "not opened again");
         meter.stop();
     }
 

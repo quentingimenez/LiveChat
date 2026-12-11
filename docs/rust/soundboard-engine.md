@@ -266,7 +266,10 @@ réglage par son. Ce gain se choisit de deux façons (`soundboard.micMode`).
   tenu fait repartir l'attente de 0,5 s. Un flux qui ne donne plus aucun paquet pendant plus
   d'1 s (`QUIET_LIMIT_MS`, alors qu'un flux qui tourne en donne un toutes les 10 ms environ,
   silence compris) est perdu de la même façon : un micro qui cale sans erreur ne laisse pas
-  l'APO à l'arrêt jusqu'à la fin du bail. Une autre erreur
+  l'APO à l'arrêt jusqu'à la fin du bail. Avant son premier paquet, un flux ouvert a 4 s
+  (`FIRST_PACKET_GRACE_MS`) : un casque Bluetooth met d'abord en place sa liaison mains libres,
+  ce qui peut dépasser la seconde, et refermer le flux pendant ce temps couperait la liaison,
+  qui recommencerait sans jamais tenir. Une autre erreur
   laisse le flux ouvert, sauf si elle revient à chaque vidage pendant 1 s. Un changement du
   composant réussi (`mic_setup_run`) relance aussi le vu-mètre depuis la page, même quand le
   micro suivi reste le même.

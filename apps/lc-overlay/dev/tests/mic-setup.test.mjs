@@ -10,7 +10,10 @@
 // danger, the test sound only when it can be heard, the banner of the
 // Soundboard tab whenever the sounds reach no microphone, a toast of its own
 // for every outcome, its texts, and the wiring to the shell's three
-// commands.
+// commands. Since 2026-12-11 (Steam Streaming Microphone): a microphone
+// Windows runs no effect on can never be ticked and says why, one the
+// component was never seen running on stays ticked and says so, each step
+// of a change has its words, and what the check found is told after it.
 
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -19,9 +22,14 @@ import test from 'node:test';
 import {
   MIC_RESTART_WARNING,
   MIC_SECTION_TITLE,
+  MIC_TAG_DEFAULT,
+  MIC_TAG_LOST,
+  MIC_TAG_REFUSED,
+  MIC_TAG_UNCHECKED,
   MIC_TEST_HINT,
   micBanner,
   micSetupModel,
+  progressText,
   runMessage,
   sameEndpoint,
   testMessage,
@@ -32,6 +40,8 @@ const read = (path) => readFileSync(new URL(`../../${path}`, import.meta.url), '
 const HEADSET = '{0.0.1.00000000}.{AAAAAAAA-1111-2222-3333-444444444444}';
 const MV7 = '{0.0.1.00000000}.{6E0A2D4C-1B7F-4A39-9C2E-5D8B7F1A0C33}';
 const USB = '{0.0.1.00000000}.{DDDDDDDD-0000-0000-0000-000000000000}';
+const STEAM = '{0.0.1.00000000}.{B561A736-4331-45AF-B205-C494DBB59FB1}';
+const steam = { id: STEAM, name: 'Microphone (Steam Streaming Microphone)', default: false, equipped: false, lost: false, refused: true, unplugged: false };
 const headset = { id: HEADSET, name: 'Casque', default: true, equipped: false, lost: false, unplugged: false };
 const mv7 = { id: MV7, name: 'Shure MV7', default: false, equipped: false, lost: false, unplugged: false };
 const devices = [headset, mv7];
@@ -63,6 +73,12 @@ const unplugged = (changes = {}) =>
 // Windows took it off the MV7 (driver update).
 const lostMv7 = (changes = {}) =>
   view({ installed: true, installedVersion: 1, needsRepair: true, devices: [headset, { ...mv7, lost: true }], ...changes });
+// On the MV7, Steam's microphone refused by Windows.
+const refusedSteam = (changes = {}) =>
+  view({ installed: true, installedVersion: 1, devices: [headset, { ...mv7, equipped: true }, steam], ...changes });
+// On the MV7, never seen running there.
+const uncheckedMv7 = (changes = {}) =>
+  view({ installed: true, installedVersion: 1, devices: [headset, { ...mv7, equipped: true, unchecked: true }], ...changes });
 
 const actions = (model) => model.actions.map((item) => item.action);
 const primary = (model) => model.actions.filter((item) => item.primary).map((item) => item.action);
@@ -90,6 +106,10 @@ const STATES = [
   ['a microphone lost to Windows', lostMv7()],
   ['a repair needed, disabled', onMv7({ needsRepair: true, disabled: true })],
   ['disabled', onMv7({ disabled: true })],
+  ['a microphone refused by Windows', refusedSteam()],
+  ['a microphone refused by Windows, ticked', refusedSteam(), [MV7, STEAM]],
+  ['only a microphone refused by Windows', view({ devices: [headset, steam] })],
+  ['a microphone never seen running', uncheckedMv7()],
 ];
 
 const RUN_ACTIONS = ['install', 'repair', 'uninstall', 'disable', 'enable'];
@@ -445,6 +465,97 @@ test('every action outcome has its toast, failures as errors', () => {
   assert.equal(runMessage('repair', null).error, true, 'a broken IPC call is a failure');
 });
 
+test('a microphone Windows runs no effect on can never be ticked, says why, and is in no run', () => {
+  const model = micSetupModel(refusedSteam());
+  const refused = model.devices.find((device) => device.id === STEAM);
+  assert.equal(refused.checked, false);
+  assert.equal(refused.blocked, true, 'its box can be ticked');
+  assert.deepEqual(refused.tags, [MIC_TAG_REFUSED]);
+  assert.doesNotMatch(model.status, /Steam/, 'the status counts it equipped');
+  const picked = micSetupModel(refusedSteam(), [MV7, STEAM]);
+  assert.deepEqual(ticked(picked), [MV7], 'a tick on it is kept');
+  assert.equal(picked.apply.enabled, false, 'it alone offers « Appliquer »');
+  const withHeadset = micSetupModel(refusedSteam(), [HEADSET, STEAM, MV7]);
+  assert.deepEqual(withHeadset.apply.run, { action: 'install', endpoints: [HEADSET, MV7] });
+  // The shell never says both, but a refused microphone is never equipped
+  // nor lost.
+  const both = micSetupModel(view({ installed: true, devices: [headset, { ...steam, equipped: true, lost: true }] }));
+  assert.deepEqual(ticked(both), []);
+  assert.deepEqual(both.devices[1].tags, [MIC_TAG_REFUSED]);
+  assert.equal(micBanner(view({ installed: true, devices: [headset, { ...steam, equipped: true }] })).action, 'Régler');
+});
+
+test('a microphone the component was never seen running on stays ticked and says so', () => {
+  const model = micSetupModel(uncheckedMv7());
+  const mv7Listed = model.devices.find((device) => device.id === MV7);
+  assert.equal(mv7Listed.checked, true);
+  assert.equal(mv7Listed.blocked, false);
+  assert.deepEqual(mv7Listed.tags, [MIC_TAG_UNCHECKED]);
+  assert.equal(model.apply.enabled, false);
+  assert.equal(model.canTest, true, 'it may well run');
+  assert.equal(micBanner(uncheckedMv7()), null);
+  // Only an equipped microphone is checked.
+  const notEquipped = micSetupModel(view({ devices: [headset, { ...mv7, unchecked: true }] }));
+  assert.deepEqual(notEquipped.devices[1].tags, []);
+});
+
+test('the tags of a microphone: the default one first, why it does not record, then the repair, the check, the refusal', () => {
+  const tags = [MIC_TAG_DEFAULT, MIC_TAG_LOST, MIC_TAG_UNCHECKED, MIC_TAG_REFUSED];
+  assert.ok(tags.every(nonEmpty));
+  assert.equal(new Set(tags).size, tags.length);
+  const model = micSetupModel(
+    view({
+      installed: true,
+      devices: [
+        { id: USB, name: 'Micro USB', equipped: false, lost: true, unplugged: true },
+        { ...mv7, equipped: true, unchecked: true, unplugged: true },
+      ],
+    }),
+  );
+  assert.deepEqual(model.devices[0].tags, [model.devices[0].state, MIC_TAG_LOST]);
+  assert.deepEqual(model.devices[1].tags, [model.devices[1].state, MIC_TAG_UNCHECKED]);
+  assert.ok(nonEmpty(model.devices[0].state));
+  assert.deepEqual(micSetupModel(onMv7()).devices.map((device) => device.tags), [[MIC_TAG_DEFAULT], []]);
+  const lostDefault = micSetupModel(view({ installed: true, devices: [{ ...headset, lost: true, unplugged: true }] }));
+  assert.deepEqual(lostDefault.devices[0].tags, [MIC_TAG_DEFAULT, lostDefault.devices[0].state, MIC_TAG_LOST]);
+});
+
+test('each step of a change has its own words, never a button\'s nor the section\'s', () => {
+  const labels = [MIC_SECTION_TITLE, 'Appliquer', 'Réparer', 'Désactiver', 'Réactiver', 'Tout retirer'];
+  for (const action of RUN_ACTIONS) {
+    const steps = ['consent', 'applying', 'checking'].map((phase) => progressText(action, phase));
+    assert.ok(steps.every(nonEmpty), action);
+    assert.equal(new Set(steps).size, 3, `${action}: two steps read alike`);
+    for (const step of steps) {
+      assert.ok(!labels.some((label) => step.includes(label)), `${action}: « ${step} » repeats a name`);
+    }
+  }
+  assert.notEqual(progressText('install', 'applying'), progressText('uninstall', 'applying'), 'a removal reads as an installation');
+  assert.equal(progressText('install', 'applying'), progressText('repair', 'applying'));
+  assert.notEqual(progressText('disable', 'applying'), progressText('install', 'applying'), 'a switch reads as an installation');
+  assert.equal(progressText('install', undefined), progressText('install', 'consent'), 'a run starts at the UAC prompt');
+});
+
+test('what the check found is told after an installation or a repair', () => {
+  const done = runMessage('install', { ok: true }).text;
+  const kept = runMessage('install', { ok: true, view: refusedSteam() }, onMv7({ devices: [headset, { ...mv7, equipped: true }, { ...steam, refused: false }] }));
+  assert.equal(kept.error, false, 'the change went through');
+  assert.ok(kept.text.includes('« Microphone (Steam Streaming Microphone) »'), kept.text);
+  assert.ok(kept.text.includes(done), 'the microphones that run are not told');
+  const alone = runMessage('install', { ok: true, view: view({ devices: [headset, steam] }) }, view());
+  assert.ok(alone.text.includes('Steam'), alone.text);
+  assert.ok(!alone.text.includes(done), 'nothing runs, yet the ticked microphones are said to');
+  // Refused before the change: nothing new to tell.
+  assert.equal(runMessage('install', { ok: true, view: refusedSteam() }, refusedSteam()).text, done);
+  const unchecked = runMessage('repair', { ok: true, view: uncheckedMv7() }, onMv7());
+  assert.ok(unchecked.text.includes('« Shure MV7 »'), unchecked.text);
+  assert.ok(unchecked.text.includes(runMessage('repair', { ok: true }).text));
+  assert.notEqual(unchecked.text, kept.text);
+  // A removal or a switch checks nothing.
+  assert.equal(runMessage('disable', { ok: true, view: uncheckedMv7() }, onMv7()).text, runMessage('disable', { ok: true }).text);
+  assert.equal(runMessage('install', { ok: true, view: 'nonsense' }, onMv7()).text, done);
+});
+
 test('the test sound explains why nothing was heard', () => {
   assert.deepEqual(testMessage({ ok: true, readers: 1 }), { text: 'Son de test envoyé dans le micro.', error: false });
   assert.match(testMessage({ ok: false, reason: 'mic_idle' }).text, /Aucune application n’utilise le micro/);
@@ -517,7 +628,8 @@ test('the section has a title, the test sound a hint, and the warning names the 
   assert.match(MIC_TEST_HINT, /application/);
   assert.match(MIC_RESTART_WARNING, /administrateur/, 'the UAC prompt is not announced');
   assert.match(MIC_RESTART_WARNING, /redémarre le son/, 'the audio restart is not announced');
-  assert.match(MIC_RESTART_WARNING, /deux secondes/, 'the length of the cut is not announced');
+  // Measured on the PC of 2026-12-11: 0.5 s of silence (docs/rust/soundboard-mic.md).
+  assert.match(MIC_RESTART_WARNING, /une demi-seconde/, 'the length of the cut is not announced');
 });
 
 test('the settings page shows the section after the sound settings and refreshes it on opening', () => {

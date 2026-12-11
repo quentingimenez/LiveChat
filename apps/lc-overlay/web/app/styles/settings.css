@@ -355,28 +355,89 @@
   margin: 0;
 }
 
-/* State of the soundboard microphone: a sentence on the control line, as
-   tall as a control so the row keeps its rhythm. */
+/* State of the soundboard microphone: one sentence on the control line, as
+   tall as a control so the row keeps its rhythm, above the microphones. It
+   tells the state, what a change running does (a spinner before it), then
+   what the change did. */
 .settings-mic-status {
-  display: inline-flex;
+  display: flex;
+  flex-basis: 100%;
   align-items: center;
+  gap: var(--space-2);
   min-height: var(--control-h);
   max-width: var(--measure);
+  margin: 0;
   color: var(--text-soft);
 }
 
-/* The soundboard microphones: one switch per line, above « Appliquer »;
-   « débranché » and « à réparer » in faint text after the name. */
+.settings-mic-status[data-tone='busy']::before {
+  content: '';
+  flex: none;
+  width: 12px;
+  height: 12px;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  animation: pending-spin 700ms linear infinite;
+}
+
+.settings-mic-status[data-tone='done'] {
+  color: var(--text);
+}
+
+.settings-mic-status[data-tone='error'] {
+  color: var(--red-text);
+}
+
+/* The soundboard microphones: a framed grid, as many columns as the control
+   column holds (two on a usual window), so a few microphones take a few
+   lines, above « Appliquer ». A long name wraps in its cell; the tags
+   (« débranché », « à réparer », « non vérifié »…) follow it, on the next
+   line when it is full. The list stays, off, while a change runs. */
 .settings-mic-list {
-  display: flex;
+  display: grid;
   flex-basis: 100%;
-  flex-direction: column;
+  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+  gap: 0 var(--space-2);
+  max-width: var(--measure);
+  padding: var(--space-1) var(--space-2);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-s);
+}
+
+.settings-mic-list > .settings-mic-device {
   align-items: flex-start;
+  gap: var(--space-2);
+  min-width: 0;
+  padding: 4px 2px;
+}
+
+.settings-mic-device input[type='checkbox'] {
+  flex: none;
+  margin-top: 1px;
+}
+
+.settings-mic-text {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px var(--space-2);
+  min-width: 0;
+  line-height: 22px;
+  overflow-wrap: anywhere;
+}
+
+.settings-mic-device.is-refused .settings-mic-name {
+  color: var(--text-soft);
 }
 
 .settings-mic-tag {
   color: var(--text-faint);
   font-size: var(--text-xs);
+}
+
+.settings-mic-tag + .settings-mic-tag::before {
+  content: '· ';
 }
 
 .settings-value {

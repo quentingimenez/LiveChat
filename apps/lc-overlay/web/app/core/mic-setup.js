@@ -5,18 +5,21 @@
 //
 // The view comes from `apps/lc-overlay/src/soundboard/mic_setup.rs`
 // (`MicSetupView`, camelCase): one entry per microphone, plugged in or not,
-// saying whether it carries the component (`equipped`), lost it to Windows
-// (`lost`), is unplugged or disabled in Windows, and how many microphones
-// can carry it at once (`maxMicrophones`). Endpoint IDs compare without
-// case: the registry keeps the GUID in lower case, Windows lists it as
-// stored.
+// saying whether it carries the component (`equipped`), was never seen
+// running it (`unchecked`), lost it to Windows (`lost`), is one Windows runs
+// no effect on (`refused`: it cannot be ticked), is unplugged or disabled
+// in Windows, and how many microphones can carry it at once
+// (`maxMicrophones`). Endpoint IDs compare without case: the registry keeps
+// the GUID in lower case, Windows lists it as stored.
 
 export const MIC_SECTION_TITLE = 'Micro (soundboard)';
 
 // Applying, repairing, removing, disabling and enabling restart the audio
-// engine of Windows, after one UAC prompt.
+// engine of Windows, after one UAC prompt: the sound stopped 0.5 s as heard
+// on the PC of 2026-12-11 (docs/rust/soundboard-mic.md), the prompt itself
+// about as long.
 export const MIC_RESTART_WARNING =
-  'Chaque changement demande l’accord administrateur de Windows et redémarre le son du PC deux secondes environ : un appel en cours peut couper.';
+  'Chaque changement demande l’accord administrateur de Windows et redémarre le son du PC une demi-seconde environ : un appel en cours peut couper.';
 
 export const MIC_TEST_HINT =
   'Un court carillon part dans chaque micro équipé qu’une application utilise : écoute-le depuis Discord ou l’enregistreur vocal de Windows.';
@@ -38,22 +41,43 @@ function offline(device) {
   return device.unplugged ? 'débranché' : null;
 }
 
+// The tags after a microphone's name besides `offline`: Windows' default
+// microphone, Windows took the component from it, the component was never
+// seen running on it, Windows runs no effect on it.
+export const MIC_TAG_DEFAULT = 'par défaut';
+export const MIC_TAG_LOST = 'à réparer';
+export const MIC_TAG_UNCHECKED = 'non vérifié';
+export const MIC_TAG_REFUSED = 'Windows n’applique pas d’effets à ce micro';
+
 function deviceList(view) {
   const devices = Array.isArray(view.devices) ? view.devices : [];
   return devices
     .filter((device) => device && typeof device.id === 'string' && device.id)
     .map((device) => {
+      // Windows runs no effect on a refused microphone: never equipped.
+      const refused = Boolean(device.refused);
+      const equipped = Boolean(device.equipped) && !refused;
       const listed = {
         id: device.id,
         label: `${device.name || device.id}${device.default ? ' (par défaut)' : ''}`,
         name: device.name || device.id,
         default: Boolean(device.default),
-        equipped: Boolean(device.equipped),
-        lost: Boolean(device.lost),
+        equipped,
+        unchecked: equipped && Boolean(device.unchecked),
+        lost: Boolean(device.lost) && !refused,
+        refused,
         unplugged: Boolean(device.unplugged),
         disabled: Boolean(device.disabled),
       };
-      return { ...listed, state: offline(listed) };
+      const state = offline(listed);
+      const tags = [
+        listed.default ? MIC_TAG_DEFAULT : null,
+        state,
+        listed.lost ? MIC_TAG_LOST : null,
+        listed.unchecked ? MIC_TAG_UNCHECKED : null,
+        listed.refused ? MIC_TAG_REFUSED : null,
+      ].filter(Boolean);
+      return { ...listed, state, tags };
     });
 }
 
@@ -108,16 +132,19 @@ export function micSetupModel(view, picks = null) {
   }
   const listed = deviceList(view);
   const current = wanted(listed);
-  // A tick on a microphone gone from the list is dropped.
+  // A tick on a microphone gone from the list, or one Windows runs no
+  // effect on, is dropped.
   const ticked = Array.isArray(picks)
-    ? listed.filter((device) => picks.some((id) => sameEndpoint(id, device.id))).map((device) => device.id)
+    ? listed
+        .filter((device) => !device.refused && picks.some((id) => sameEndpoint(id, device.id)))
+        .map((device) => device.id)
     : current;
   // As many ticks as the helper accepts: the other boxes wait.
   const limit = limitOf(view);
   const full = ticked.length >= limit;
   const devices = listed.map((device) => {
     const checked = ticked.includes(device.id);
-    return { ...device, checked, blocked: full && !checked };
+    return { ...device, checked, blocked: device.refused || (full && !checked) };
   });
   const base = {
     loading: false,
@@ -220,6 +247,26 @@ export function micBanner(view) {
   return text ? { text, action: 'Régler' } : null;
 }
 
+// What a run is doing, on the status line while it goes: the UAC prompt
+// (`consent`, from the shell), the change with the audio restart
+// (`applying`), the check of the microphones just equipped (`checking`),
+// both from the elevated helper.
+const PROGRESS_CHANGE = {
+  install: 'Installation et redémarrage du son…',
+  repair: 'Installation et redémarrage du son…',
+  uninstall: 'Retrait et redémarrage du son…',
+};
+
+export function progressText(action, phase) {
+  if (phase === 'checking') {
+    return 'Vérification des micros…';
+  }
+  if (phase === 'applying') {
+    return PROGRESS_CHANGE[action] || 'Redémarrage du son…';
+  }
+  return 'En attente de l’accord de Windows…';
+}
+
 const DONE = {
   install: 'Les micros cochés reçoivent la soundboard.',
   repair: 'Composant micro réparé.',
@@ -240,9 +287,46 @@ const RUN_FAILURES = {
   services: 'Le son de Windows n’a pas redémarré : redémarre le PC.',
 };
 
-// Toast text after `mic_setup_run`, and whether it reports an error.
-export function runMessage(action, response) {
+// The microphones of `after` that are `flag` and were not in `before`.
+function newly(flag, before, after) {
+  const was = before && typeof before === 'object' ? deviceList(before) : [];
+  return deviceList(after).filter((device) => device[flag] && !was.some((old) => old[flag] && sameEndpoint(old.id, device.id)));
+}
+
+// What a successful installation or repair found while checking the
+// microphones: the ones Windows runs no effect on (put back as they were),
+// the ones it could not check. Null when there is nothing to add.
+function checkNotes(before, after) {
+  if (!after || typeof after !== 'object') {
+    return null;
+  }
+  const refused = newly('refused', before, after);
+  const unchecked = newly('unchecked', before, after);
+  const notes = [];
+  if (refused.length > 0) {
+    const kept = refused.length === 1 ? 'il est resté comme avant' : 'ils sont restés comme avant';
+    notes.push(`Windows n’applique pas d’effets à ${names(refused)} : ${kept}.`);
+  }
+  if (unchecked.length > 0) {
+    const verb =
+      unchecked.length === 1 ? 'n’a pas pu être vérifié : il le sera' : 'n’ont pas pu être vérifiés : ils le seront';
+    notes.push(`${names(unchecked)} ${verb} au prochain « Appliquer ».`);
+  }
+  if (notes.length === 0) {
+    return null;
+  }
+  return { notes, equipped: deviceList(after).some((device) => device.equipped) };
+}
+
+// Text after `mic_setup_run`, and whether it reports an error. `before`:
+// the view the run started from, to tell what its check found.
+export function runMessage(action, response, before = null) {
   if (response && response.ok) {
+    const found = action === 'install' || action === 'repair' ? checkNotes(before, response.view) : null;
+    if (found) {
+      const done = found.equipped ? [DONE[action]] : [];
+      return { text: [...found.notes, ...done].join(' '), error: false };
+    }
     return { text: DONE[action] || 'C’est fait.', error: false };
   }
   const reason = response && response.reason;

@@ -7,17 +7,35 @@
 // What the section shows comes from core/mic-setup.js (pure, tested); the
 // state the shell reports is shared with the Soundboard tab
 // (core/mic-state.js); this module holds the ticks and talks to the shell.
+//
+// While a change runs, the section keeps the state and the ticks it started
+// from, every control off: the shell's state read meanwhile is unreadable
+// (the helper holds the registry, the audio service restarts), and the page
+// must not jump. Its status line says what the run does, then what it did.
 
 import { h } from '../core/dom.js';
 import { invoke, listen } from '../core/ipc.js';
-import { MIC_RESTART_WARNING, MIC_SECTION_TITLE, MIC_TEST_HINT, micSetupModel, runMessage, testMessage } from '../core/mic-setup.js';
+import {
+  MIC_RESTART_WARNING,
+  MIC_SECTION_TITLE,
+  MIC_TEST_HINT,
+  micSetupModel,
+  progressText,
+  runMessage,
+  testMessage,
+} from '../core/mic-setup.js';
 import { loadMicView, micView, micViewLoading, onMicView, setMicView } from '../core/mic-state.js';
 import { state } from '../core/state.js';
 import { notify } from '../core/toast.js';
 import { controlRow, hint, section } from './settings.js';
 import { renderView } from './view.js';
 
+// The change running: `{ action, phase, view, picks }`, the view and ticks
+// it started from; null when none runs.
 let micRunning = null;
+// What the last change did (`{ text, error }`), on the status line until
+// the next tick, change or visit.
+let micResult = null;
 let micTesting = false;
 // Changes of the component done: each restarted the audio service, which
 // ends every capture stream open before it (the level meter's too).
@@ -51,10 +69,19 @@ function rereadIfSettings() {
 window.addEventListener('focus', rereadIfSettings);
 listen('overlay://mic-devices-changed', rereadIfSettings);
 
+// The shell tells each step of the change running (`{ phase }`).
+listen('overlay://mic-setup-progress', (payload) => {
+  if (micRunning && payload && typeof payload.phase === 'string') {
+    micRunning.phase = payload.phase;
+    repaint();
+  }
+});
+
 // Ticks left unapplied do not outlive the visit: the page opens on the
 // microphones the component is on.
 export function forgetMicPick() {
   micPicks = null;
+  micResult = null;
 }
 
 // Reads the shell's view again (on opening the page, and after a change).
@@ -62,30 +89,46 @@ export function loadMicSetup() {
   return loadMicView();
 }
 
+// Tells what a change did: on the status line while the page shows, in a
+// toast once it is left.
+function tell(message) {
+  if (settingsShows()) {
+    micResult = message;
+  } else {
+    notify(message.text, message.error);
+  }
+}
+
 async function runMicAction(item) {
+  if (micRunning) {
+    return;
+  }
+  micResult = null;
   if (item.action === 'refresh') {
     loadMicSetup();
     return;
   }
-  if (micRunning) {
-    return;
-  }
-  micRunning = item.action;
+  const before = micView();
+  micRunning = { action: item.action, phase: 'consent', view: before, picks: micPicks };
   repaint();
   try {
     const payload = item.endpoints ? { action: item.action, endpoints: item.endpoints } : { action: item.action };
     const response = await invoke('mic_setup_run', { payload });
+    micRunning = null;
     if (response && response.ok) {
       micPicks = null;
       micChangesDone += 1;
     }
+    tell(runMessage(item.action, response, before));
     if (response && response.view) {
       setMicView(response.view);
+    } else {
+      loadMicSetup();
     }
-    const message = runMessage(item.action, response);
-    notify(message.text, message.error);
   } catch (error) {
-    notify(runMessage(item.action, null).text, true);
+    micRunning = null;
+    tell(runMessage(item.action, null));
+    loadMicSetup();
     console.warn('Opération sur le micro impossible :', error);
   } finally {
     micRunning = null;
@@ -111,6 +154,8 @@ async function playTestSound() {
   }
 }
 
+// The labels stay as they are while a change runs: the status line says
+// what it does.
 function actionButton(item) {
   const classes = ['btn'];
   if (item.primary) {
@@ -119,49 +164,50 @@ function actionButton(item) {
   if (item.danger) {
     classes.push('is-quiet', 'is-danger');
   }
-  const running = micRunning === item.action;
   return h(
     'button',
     {
       class: classes.join(' '),
       type: 'button',
       disabled: Boolean(micRunning),
+      'aria-busy': micRunning && micRunning.action === item.action ? 'true' : null,
       'data-mic-action': item.action,
       onClick: () => runMicAction(item),
     },
-    running ? 'En cours…' : item.label,
+    item.label,
   );
 }
 
 function applyButton(apply) {
-  const running = micRunning === apply.run.action;
   return h(
     'button',
     {
       class: apply.primary ? 'btn is-primary' : 'btn',
       type: 'button',
       disabled: !apply.enabled || Boolean(micRunning),
+      'aria-busy': micRunning && micRunning.action === apply.run.action ? 'true' : null,
       'data-mic-apply': '',
       onClick: () => runMicAction(apply.run),
     },
-    running ? 'En cours…' : apply.label,
+    apply.label,
   );
 }
 
 function tick(model, id, checked) {
   const ticked = model.devices.filter((device) => device.checked).map((device) => device.id);
   micPicks = checked ? [...ticked.filter((known) => known !== id), id] : ticked.filter((known) => known !== id);
+  micResult = null;
   repaint();
 }
 
 function deviceList(model) {
   return h(
     'div',
-    { class: 'settings-mic-list', role: 'group', 'aria-label': 'Micros équipés' },
+    { class: 'settings-mic-list', role: 'group', 'aria-label': 'Micros équipés', 'aria-disabled': micRunning ? 'true' : null },
     model.devices.map((device) =>
       h(
         'label',
-        { class: 'switch' },
+        { class: device.refused ? 'switch settings-mic-device is-refused' : 'switch settings-mic-device' },
         h('input', {
           type: 'checkbox',
           checked: device.checked,
@@ -169,11 +215,33 @@ function deviceList(model) {
           'data-mic-device': device.id,
           onChange: (event) => tick(model, device.id, event.target.checked),
         }),
-        h('span', null, device.label),
-        device.state ? h('span', { class: 'settings-mic-tag' }, device.state) : null,
-        device.lost ? h('span', { class: 'settings-mic-tag' }, 'à réparer') : null,
+        h(
+          'span',
+          { class: 'settings-mic-text' },
+          h('span', { class: 'settings-mic-name' }, device.name),
+          device.tags.map((tag) => h('span', { class: 'settings-mic-tag' }, tag)),
+        ),
       ),
     ),
+  );
+}
+
+// The one status line: the state, what a change running does, or what the
+// last one did.
+function statusLine(model) {
+  let text = model.status;
+  let tone = null;
+  if (micRunning) {
+    text = progressText(micRunning.action, micRunning.phase);
+    tone = 'busy';
+  } else if (micResult) {
+    text = micResult.text;
+    tone = micResult.error ? 'error' : 'done';
+  }
+  return h(
+    'p',
+    { class: 'settings-mic-status', role: 'status', 'data-tone': tone, 'aria-busy': tone === 'busy' ? 'true' : null },
+    text,
   );
 }
 
@@ -207,16 +275,18 @@ export function renderMicSetup() {
   if (!micView() && !micViewLoading()) {
     queueMicrotask(loadMicSetup);
   }
-  const model = micSetupModel(micView(), micPicks);
-  const rows = [controlRow('État', h('span', { class: 'settings-mic-status', role: 'status' }, model.status))];
+  // While a change runs, the state and the ticks it started from.
+  const model = micRunning ? micSetupModel(micRunning.view, micRunning.picks) : micSetupModel(micView(), micPicks);
+  // The state and the microphones on one row: the status line, the list,
+  // « Appliquer ».
+  const stateRow = [statusLine(model)];
+  if (model.apply) {
+    stateRow.push(deviceList(model), model.limit ? hint(model.limit) : null, applyButton(model.apply), hint(MIC_RESTART_WARNING));
+  }
+  const rows = [controlRow('État', stateRow)];
   // Every change but reading the state again restarts the sound: the
   // warning goes under the first row that offers one.
   const changes = model.actions.some((item) => item.action !== 'refresh');
-  if (model.apply) {
-    rows.push(
-      controlRow('Équipés', [deviceList(model), model.limit ? hint(model.limit) : null, applyButton(model.apply), hint(MIC_RESTART_WARNING)]),
-    );
-  }
   if (model.actions.length > 0) {
     rows.push(controlRow('Composant', [...model.actions.map(actionButton), changes && !model.apply ? hint(MIC_RESTART_WARNING) : null]));
   }

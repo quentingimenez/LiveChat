@@ -13,7 +13,8 @@
 //!   at shutdown; nothing else opens the microphone. A stream lost while the
 //!   run goes on (the audio service restarted after a change of the
 //!   microphone component, the microphone reset) closes, and opens again
-//!   after a wait that grows up to [`REOPEN_LAST_MS`].
+//!   after a wait that grows up to [`REOPEN_LAST_MS`]: after each open that
+//!   failed, and each stream lost before it held for [`STEADY_MS`].
 //! - [`Levels`]: what `soundboard_levels_get` gives.
 
 use std::sync::mpsc;
@@ -220,9 +221,14 @@ pub const PASSING_LIMIT: u32 = 50;
 pub const REOPEN_FIRST_MS: u64 = 500;
 /// The longest wait between two opens of a lost stream (ms).
 pub const REOPEN_LAST_MS: u64 = 8_000;
+/// A stream that lived this long held: its loss starts the waits from
+/// [`REOPEN_FIRST_MS`] again. One lost sooner counts as an open that
+/// failed, so that a stream lost each time it opens never loops fast.
+pub const STEADY_MS: u64 = REOPEN_LAST_MS;
 
 /// The wait before the next open of a lost stream, after `failed_opens`
-/// opens failed since it was lost.
+/// opens failed since the last stream that held ([`STEADY_MS`]), a stream
+/// lost sooner counting as one.
 pub fn reopen_delay_ms(failed_opens: u32) -> u64 {
     REOPEN_FIRST_MS
         .checked_shl(failed_opens)
@@ -416,14 +422,18 @@ fn hold<S: Drain>(
             return;
         }
     };
+    // Read before the start waiting for it hears of the stream: a clock the
+    // caller moves at once never makes the stream younger than it is.
+    let mut opened_at = shared.now_ms();
     {
         let mut run = shared.run();
         run.capturing = true;
         run.release = false;
     }
     let _sent = opened.send(Ok(()));
-    // Failures in a row that may pass, opens failed since the stream was
-    // lost, and when it is to be opened again (by the meter's clock).
+    // Failures in a row that may pass, opens failed since the last stream
+    // that held ([`reopen_delay_ms`]), when the stream is to be opened
+    // again, and when the one open was opened (by the meter's clock).
     let (mut passing, mut failed_opens, mut reopen_at) = (0u32, 0u32, 0u64);
     loop {
         {
@@ -456,6 +466,7 @@ fn hold<S: Drain>(
                     Ok(fresh) => {
                         tracing::info!(failed_opens, "micro du vu-mètre rouvert");
                         stream = Some(fresh);
+                        opened_at = now;
                     }
                     Err(_) => {
                         failed_opens = failed_opens.saturating_add(1);
@@ -477,12 +488,18 @@ fn hold<S: Drain>(
             Err(DrainFault::Lost) => true,
         };
         if lost {
-            // Closed now; opened again once the wait is over.
+            // Closed now; opened again once the wait is over. A stream
+            // lost before it held counts as an open that failed.
+            let now = shared.now_ms();
             stream = None;
             passing = 0;
-            failed_opens = 0;
-            reopen_at = shared.now_ms().saturating_add(reopen_delay_ms(0));
-            tracing::warn!("micro du vu-mètre perdu : il sera rouvert");
+            failed_opens = if now.saturating_sub(opened_at) >= STEADY_MS {
+                0
+            } else {
+                failed_opens.saturating_add(1)
+            };
+            reopen_at = now.saturating_add(reopen_delay_ms(failed_opens));
+            tracing::warn!(failed_opens, "micro du vu-mètre perdu : il sera rouvert");
         }
     }
 }
@@ -858,19 +875,35 @@ mod tests {
         std::thread::sleep(DRAIN_PERIOD * 4);
     }
 
+    /// The clock moves to `ms` by steps the lease outlives (renewed at
+    /// each), the meter's thread taking its turns at each.
+    fn advance(meter: &Meter, now: &AtomicU64, ms: u64) {
+        let mut at = now.load(Ordering::SeqCst);
+        loop {
+            at = (at + 1_000).min(ms);
+            now.store(at, Ordering::SeqCst);
+            assert!(meter.renew(), "the lease ran out at {at} ms");
+            turns();
+            if at >= ms {
+                break;
+            }
+        }
+    }
+
     #[test]
     fn a_lost_stream_closes_and_opens_again_after_a_wait() {
         let (meter, now) = manual_meter();
         let faulty = Faulty::default();
         assert_eq!(meter.start(None, faulty.open()), MeterVoice::Ok);
+        advance(&meter, &now, STEADY_MS);
         faulty.fail([DrainFault::Lost]);
         eventually("the lost stream stays open", || faulty.closes() == 1);
         turns();
         assert_eq!(faulty.opens(), 1, "opened again without a wait");
-        now.store(REOPEN_FIRST_MS - 1, Ordering::SeqCst);
+        now.store(STEADY_MS + REOPEN_FIRST_MS - 1, Ordering::SeqCst);
         turns();
         assert_eq!(faulty.opens(), 1, "opened again before the wait ended");
-        now.store(REOPEN_FIRST_MS, Ordering::SeqCst);
+        now.store(STEADY_MS + REOPEN_FIRST_MS, Ordering::SeqCst);
         eventually("not opened again", || faulty.opens() == 2);
         let drains = faulty.drains.load(Ordering::SeqCst);
         eventually("the new stream is not emptied", || {
@@ -913,12 +946,13 @@ mod tests {
         let (meter, now) = manual_meter();
         let faulty = Faulty::default();
         assert_eq!(meter.start(None, faulty.open()), MeterVoice::Ok);
+        advance(&meter, &now, STEADY_MS);
         faulty.fail(std::iter::repeat_n(
             DrainFault::Passing,
             PASSING_LIMIT as usize,
         ));
         eventually("the stream stays open", || faulty.closes() == 1);
-        now.store(REOPEN_FIRST_MS, Ordering::SeqCst);
+        now.store(STEADY_MS + REOPEN_FIRST_MS, Ordering::SeqCst);
         eventually("not opened again", || faulty.opens() == 2);
         meter.stop();
     }
@@ -935,12 +969,14 @@ mod tests {
         let (meter, now) = manual_meter();
         let faulty = Faulty::default();
         assert_eq!(meter.start(None, faulty.open()), MeterVoice::Ok);
+        advance(&meter, &now, STEADY_MS);
         faulty.failing_opens.store(2, Ordering::SeqCst);
         faulty.fail([DrainFault::Lost]);
         eventually("the lost stream stays open", || faulty.closes() == 1);
-        // Lost at 0 ms: tried at 500 (fails), 1 500 (fails), then 3 500.
+        // Lost once it held: tried 500 ms after (fails), 1 500 (fails),
+        // then 3 500.
         let at = |ms: u64| {
-            now.store(ms, Ordering::SeqCst);
+            now.store(STEADY_MS + ms, Ordering::SeqCst);
             assert!(meter.renew(), "the lease ran out at {ms} ms");
             turns();
             faulty.opens()
@@ -955,6 +991,53 @@ mod tests {
         assert_eq!(faulty.closes(), 1);
         meter.stop();
         assert_eq!(faulty.closes(), 2);
+    }
+
+    /// Streams that open and are lost at once (a device that fails each
+    /// time it starts): each wait is longer, up to the bound, never a loop
+    /// every 500 ms; a stream that held starts them again.
+    #[test]
+    fn streams_lost_at_once_wait_longer_each_time_until_one_holds() {
+        let (meter, now) = manual_meter();
+        let faulty = Faulty::default();
+        assert_eq!(meter.start(None, faulty.open()), MeterVoice::Ok);
+        faulty.fail([DrainFault::Lost; 4]);
+        eventually("the lost stream stays open", || faulty.closes() == 1);
+        // Lost at 0 ms: opened (and lost) again at 1 000, 3 000, 7 000,
+        // then at 15 000 for good.
+        let at = |ms: u64| {
+            advance(&meter, &now, ms);
+            faulty.opens()
+        };
+        assert_eq!(at(999), 1, "opened again before the wait");
+        assert_eq!(at(1_000), 2, "not opened again after 1 s");
+        assert_eq!(at(2_999), 2, "opened again before 2 s");
+        assert_eq!(at(3_000), 3, "not opened again after 2 s");
+        assert_eq!(at(6_999), 3, "opened again before 4 s");
+        assert_eq!(at(7_000), 4, "not opened again after 4 s");
+        assert_eq!(at(14_999), 4, "opened again before 8 s");
+        assert_eq!(at(15_000), 5, "not opened again after 8 s");
+        assert_eq!(faulty.closes(), 4);
+        // Lost 1 ms before it held: still the longest wait.
+        advance(&meter, &now, 15_000 + STEADY_MS - 1);
+        faulty.fail([DrainFault::Lost]);
+        eventually("the lost stream stays open", || faulty.closes() == 5);
+        let lost = 15_000 + STEADY_MS - 1;
+        assert_eq!(at(lost + REOPEN_LAST_MS - 1), 5, "a short wait");
+        assert_eq!(at(lost + REOPEN_LAST_MS), 6);
+        // It held: the waits start again.
+        let opened = lost + REOPEN_LAST_MS;
+        advance(&meter, &now, opened + STEADY_MS);
+        faulty.fail([DrainFault::Lost]);
+        eventually("the lost stream stays open", || faulty.closes() == 6);
+        let lost = opened + STEADY_MS;
+        assert_eq!(at(lost + REOPEN_FIRST_MS - 1), 6);
+        assert_eq!(
+            at(lost + REOPEN_FIRST_MS),
+            7,
+            "the waits did not start again"
+        );
+        meter.stop();
     }
 
     #[test]

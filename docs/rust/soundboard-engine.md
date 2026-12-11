@@ -260,7 +260,10 @@ réglage par son. Ce gain se choisit de deux façons (`soundboard.micMode`).
 - Un flux perdu pendant que le vu-mètre tourne (service audio redémarré par un changement du
   composant micro, micro réinitialisé : `AUDCLNT_E_DEVICE_INVALIDATED`,
   `AUDCLNT_E_SERVICE_NOT_RUNNING`…) se referme et se rouvre après une attente de 0,5 s,
-  doublée à chaque ouverture ratée jusqu'à 8 s : jamais de boucle rapide. Une autre erreur
+  doublée à chaque ouverture ratée jusqu'à 8 s : jamais de boucle rapide. Un flux perdu avant
+  d'avoir tenu 8 s (`STEADY_MS`) compte comme une ouverture ratée : un micro qui se perd dès
+  qu'il s'ouvre est réessayé de plus en plus rarement, pas toutes les 0,5 s ; un flux qui a
+  tenu fait repartir l'attente de 0,5 s. Une autre erreur
   laisse le flux ouvert, sauf si elle revient à chaque vidage pendant 1 s. Un changement du
   composant réussi (`mic_setup_run`) relance aussi le vu-mètre depuis la page, même quand le
   micro suivi reste le même.

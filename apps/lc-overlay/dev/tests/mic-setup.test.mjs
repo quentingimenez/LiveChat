@@ -533,6 +533,7 @@ test('each step of a change has its own words, never a button\'s nor the section
   assert.notEqual(progressText('install', 'applying'), progressText('uninstall', 'applying'), 'a removal reads as an installation');
   assert.equal(progressText('install', 'applying'), progressText('repair', 'applying'));
   assert.notEqual(progressText('disable', 'applying'), progressText('install', 'applying'), 'a switch reads as an installation');
+  assert.notEqual(progressText('uninstall', 'applying'), progressText('disable', 'applying'), 'a removal reads as a switch');
   assert.equal(progressText('install', undefined), progressText('install', 'consent'), 'a run starts at the UAC prompt');
 });
 
@@ -541,10 +542,13 @@ test('what the check found is told after an installation or a repair', () => {
   const kept = runMessage('install', { ok: true, view: refusedSteam() }, onMv7({ devices: [headset, { ...mv7, equipped: true }, { ...steam, refused: false }] }));
   assert.equal(kept.error, false, 'the change went through');
   assert.ok(kept.text.includes('« Microphone (Steam Streaming Microphone) »'), kept.text);
-  assert.ok(kept.text.includes(done), 'the microphones that run are not told');
+  assert.ok(kept.text.endsWith(` ${done}`), 'the microphones that run are not told, after the note');
   const alone = runMessage('install', { ok: true, view: view({ devices: [headset, steam] }) }, view());
   assert.ok(alone.text.includes('Steam'), alone.text);
   assert.ok(!alone.text.includes(done), 'nothing runs, yet the ticked microphones are said to');
+  assert.match(alone.text, /comme avant\.$/, 'something follows the note');
+  // Nothing found: the plain message, whatever stays equipped.
+  assert.equal(runMessage('install', { ok: true, view: view() }, view()).text, done);
   // Refused before the change: nothing new to tell.
   assert.equal(runMessage('install', { ok: true, view: refusedSteam() }, refusedSteam()).text, done);
   const unchecked = runMessage('repair', { ok: true, view: uncheckedMv7() }, onMv7());
@@ -554,6 +558,28 @@ test('what the check found is told after an installation or a repair', () => {
   // A removal or a switch checks nothing.
   assert.equal(runMessage('disable', { ok: true, view: uncheckedMv7() }, onMv7()).text, runMessage('disable', { ok: true }).text);
   assert.equal(runMessage('install', { ok: true, view: 'nonsense' }, onMv7()).text, done);
+});
+
+test('what the check found agrees with how many microphones it found', () => {
+  // The names stand for X: one microphone or several read the same but for
+  // the agreement.
+  const shape = (text) => text.replace(/« [^»]+ »(, « [^»]+ »)*/g, 'X');
+  const one = runMessage('install', { ok: true, view: view({ devices: [headset, mv7, steam] }) }, view()).text;
+  const two = runMessage('install', { ok: true, view: view({ devices: [headset, { ...mv7, refused: true }, steam] }) }, view()).text;
+  assert.ok(two.includes('« Shure MV7 »') && two.includes('Steam'), two);
+  assert.notEqual(shape(one), shape(two), 'one refused microphone reads as several');
+  assert.match(one, / il est resté comme avant\.$/, one);
+  assert.match(two, / ils sont restés comme avant\.$/, two);
+  const lone = runMessage('repair', { ok: true, view: uncheckedMv7() }, onMv7()).text;
+  const both = runMessage(
+    'repair',
+    { ok: true, view: view({ installed: true, devices: [{ ...headset, equipped: true, unchecked: true }, { ...mv7, equipped: true, unchecked: true }] }) },
+    view({ installed: true, devices: [{ ...headset, equipped: true }, { ...mv7, equipped: true }] }),
+  ).text;
+  assert.ok(both.includes('« Casque »') && both.includes('« Shure MV7 »'), both);
+  assert.notEqual(shape(lone), shape(both), 'one unchecked microphone reads as several');
+  assert.match(lone, / n’a pas pu être vérifié : il le sera au prochain « Appliquer »\./, lone);
+  assert.match(both, / n’ont pas pu être vérifiés : ils le seront au prochain « Appliquer »\./, both);
 });
 
 test('the test sound explains why nothing was heard', () => {

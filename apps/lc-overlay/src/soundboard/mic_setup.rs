@@ -1671,7 +1671,10 @@ mod tests {
         let progress = |phase: &'static str| told.lock().unwrap().push(phase);
         let read = || reads.lock().unwrap().pop_front().flatten();
         let answer = following(100, &progress, &read, || {
-            while !reads.lock().unwrap().is_empty() {
+            // Every read made, or 5 s: a watch that never reads fails below
+            // instead of holding the run forever.
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !reads.lock().unwrap().is_empty() && std::time::Instant::now() < until {
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
             std::thread::sleep(PROGRESS_POLL * 2);

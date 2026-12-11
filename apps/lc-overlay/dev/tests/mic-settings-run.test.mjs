@@ -8,7 +8,9 @@
 // the section's one status line tells each step the shell reports
 // (`overlay://mic-setup-progress`), then what the change did, in place of a
 // toast while the page shows (a toast once it is left). The labels of the
-// buttons stay as they are. A microphone Windows runs no effect on cannot
+// buttons stay as they are; the one of the change running is marked busy.
+// A state that cannot be read is read again on demand, never by a change.
+// A microphone Windows runs no effect on cannot
 // be ticked and says why; one the component was never seen running on
 // stays ticked, labelled. The state and the microphones share one row.
 //
@@ -329,4 +331,81 @@ test('the state and the microphones share one row', async () => {
     1,
     'the microphones are split over rows',
   );
+});
+
+const busy = () =>
+  micSection()
+    .querySelectorAll('button')
+    .filter((node) => node.getAttribute('aria-busy') === 'true')
+    .map((node) => node.textContent.trim());
+const list = () => micSection().querySelector('.settings-mic-list');
+const button = (action) => {
+  const label = micSetupModel(shell.view).actions.find((item) => item.action === action).label;
+  return micSection().querySelectorAll('button').find((node) => node.textContent.trim() === label);
+};
+
+test('the button of the change running is the one marked busy, and the list is marked off', async () => {
+  await open();
+  assert.deepEqual(busy(), [], 'a button is busy at rest');
+  assert.equal(list().getAttribute('aria-disabled'), null);
+  button('disable').click();
+  await settle();
+  assert.deepEqual(shell.runs, [{ action: 'disable' }]);
+  assert.deepEqual(busy(), [button('disable').textContent.trim()]);
+  assert.equal(list().getAttribute('aria-disabled'), 'true');
+  shell.finish({ ok: false, reason: 'cancelled', view: micView() });
+  await settle();
+  assert.deepEqual(busy(), []);
+  assert.equal(list().getAttribute('aria-disabled'), null);
+  tick(HEADSET, true);
+  apply().click();
+  await settle();
+  assert.deepEqual(busy(), [apply().textContent.trim()]);
+});
+
+test('a step the shell does not name leaves the status line as it is', async () => {
+  await applyHeadset();
+  emit('overlay://mic-setup-progress', { phase: 'checking' });
+  await settle();
+  const step = status().textContent;
+  for (const payload of [{}, { phase: 2 }, null]) {
+    emit('overlay://mic-setup-progress', payload);
+    await settle();
+    assert.equal(status().textContent, step, JSON.stringify(payload));
+  }
+});
+
+test('a state that cannot be read shows no list, and is read again on demand without a change', async () => {
+  shell.view = UNREADABLE;
+  await open();
+  assert.equal(statuses().length, 1);
+  assert.equal(status().textContent, micSetupModel(UNREADABLE).status);
+  assert.equal(boxes().length, 0);
+  assert.equal(apply(), null);
+  const retry = button('refresh');
+  shell.view = micView();
+  retry.click();
+  await settle();
+  assert.deepEqual(shell.runs, [], 'reading again ran a change');
+  assert.deepEqual(ticked(), [MV7], 'the state was not read again');
+});
+
+test('each microphone is a switch with its name and its tags together, a refused one marked', async () => {
+  shell.view = micView({ refused: [STEAM] });
+  await open();
+  const names = new Map(shell.view.devices.map((device) => [device.id, device.name]));
+  for (const input of boxes()) {
+    const label = input.parentElement;
+    const classes = label.className.split(' ');
+    assert.ok(classes.includes('switch'), 'not drawn as a switch');
+    assert.equal(classes.includes('is-refused'), input.dataset.micDevice === STEAM, input.dataset.micDevice);
+    const text = label.querySelector('.settings-mic-text');
+    assert.equal(text.querySelector('.settings-mic-name').textContent, names.get(input.dataset.micDevice));
+    assert.equal(
+      text.querySelectorAll('.settings-mic-tag').length,
+      label.querySelectorAll('.settings-mic-tag').length,
+      'a tag is away from the name',
+    );
+  }
+  assert.ok(status().className.split(' ').includes('settings-mic-status'));
 });

@@ -31,15 +31,21 @@ pub struct TapRead {
 }
 
 /// Beats (the readers mix the rings and mute the voice only while the
-/// producer beats) and lists the readers that beat within
-/// `READER_TIMEOUT_MS` of `now_ms` at a supported rate. A reader still
-/// claiming its slot is not listed yet: a listed reader is listed with its
-/// own rate.
+/// producer beats) and lists the readers [`live_readers`] lists.
 pub fn beat(view: &View<'_>, now_ms: u64) -> LiveSlots {
-    let h = view.header;
     // 0 means "never beaten": a producer always beats with at least 1.
-    h.producer_heartbeat_ms
+    view.header
+        .producer_heartbeat_ms
         .store(now_ms.max(1), Ordering::Release);
+    live_readers(view, now_ms)
+}
+
+/// The readers that beat within `READER_TIMEOUT_MS` of `now_ms` at a
+/// supported rate, without beating: the overlay looks at which microphones
+/// the APO runs on with it. A reader still claiming its slot is not listed
+/// yet: a listed reader is listed with its own rate and microphone.
+pub fn live_readers(view: &View<'_>, now_ms: u64) -> LiveSlots {
+    let h = view.header;
     let mut live = [None; MAX_READERS];
     for ((index, slot), out) in h.readers.iter().enumerate().zip(live.iter_mut()) {
         if !slot.is_live(&now_ms) {

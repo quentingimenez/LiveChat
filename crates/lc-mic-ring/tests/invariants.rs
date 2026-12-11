@@ -12,11 +12,11 @@
 use std::cell::{Cell, RefCell};
 
 use lc_mic_ring::{
-    beat, endpoint_key, free_dead_claims, header_layout, is_valid_sid, process_block, produce,
-    read_tap, section_sddl, set_gain, set_tap_endpoint, set_voice_muted, snapshot, tap_endpoint,
-    Block, Field, LayoutError, LiveSlot, OwnedRing, Reader, SlotTrouble, SlotWatch, View,
-    LAYOUT_HASH, LAYOUT_VERSION, MAX_READERS, PRODUCER_TIMEOUT_MS, RAMP_MS, READER_TIMEOUT_MS,
-    SECTION_NAME,
+    beat, endpoint_key, free_dead_claims, header_layout, is_valid_sid, live_readers, process_block,
+    produce, read_tap, section_sddl, set_gain, set_tap_endpoint, set_voice_muted, snapshot,
+    tap_endpoint, Block, Field, LayoutError, LiveSlot, OwnedRing, Reader, SlotTrouble, SlotWatch,
+    View, LAYOUT_HASH, LAYOUT_VERSION, MAX_READERS, PRODUCER_TIMEOUT_MS, RAMP_MS,
+    READER_TIMEOUT_MS, SECTION_NAME,
 };
 
 const RATE: u32 = 48_000;
@@ -1350,6 +1350,37 @@ fn the_overlay_reads_which_microphone_the_tap_and_each_reader_carry() {
         set_tap_endpoint(&view, named);
         assert_eq!(tap_endpoint(&view), named);
     }
+}
+
+/// The voice thread and the meter look at which microphones the APO runs
+/// on without beating: their look must not pass for the producer's beat
+/// (the readers mute the voice and mix the rings only while it beats).
+#[test]
+fn the_live_readers_are_listed_like_a_beat_without_beating() {
+    let owned = ring(64, 64);
+    let view = owned.view();
+    let webcam = reader_of(&view, WEBCAM);
+    let headset = reader_of(&view, HEADSET);
+    let listed = live_readers(&view, 1_001);
+    assert_eq!(
+        field(&view, "producer_heartbeat_ms", None).load(),
+        0,
+        "a look beat"
+    );
+    assert_eq!(
+        listed[webcam.slot()].unwrap().endpoint,
+        endpoint_key(WEBCAM)
+    );
+    assert_eq!(
+        listed[headset.slot()].unwrap().endpoint,
+        endpoint_key(HEADSET)
+    );
+    assert_eq!(listed.iter().flatten().count(), 2);
+    assert_eq!(listed, beat(&view, 1_001), "a beat lists the same");
+    assert_eq!(field(&view, "producer_heartbeat_ms", None).load(), 1_001);
+    // A reader that stopped beating is no longer listed.
+    let later = 1_000 + READER_TIMEOUT_MS + 1;
+    assert!(live_readers(&view, later).iter().all(Option::is_none));
 }
 
 #[test]

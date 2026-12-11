@@ -54,8 +54,8 @@ pub use layout::{
 #[cfg(not(loom))]
 pub use layout::{header_layout, header_size};
 pub use producer::{
-    beat, produce, read_tap, set_gain, set_tap_endpoint, set_voice_muted, tap_endpoint, LiveSlot,
-    LiveSlots, TapRead,
+    beat, live_readers, produce, read_tap, set_gain, set_tap_endpoint, set_voice_muted,
+    tap_endpoint, LiveSlot, LiveSlots, TapRead,
 };
 pub use reader::{free_dead_claims, process_block, Block, Reader};
 pub use security::{is_valid_sid, section_sddl, SECTION_NAME};

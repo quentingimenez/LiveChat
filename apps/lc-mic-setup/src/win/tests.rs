@@ -1492,19 +1492,7 @@ fn a_refusal_forgets_the_silences() {
 fn a_proof_in_the_second_round_refuses_the_silences_of_the_first() {
     let _hklm = Hklm::new();
     steam(None);
-    // Its post-mix effect is the manufacturer's: it cannot move. Its
-    // enhancements were off.
-    endpoint(
-        &guid(WEBCAM),
-        Some(&[(GFX, Value::sz(VENDOR))]),
-        &[
-            (
-                DRIVER_CONFIGURATION,
-                Value::sz("usbvideo.inf:0:Cam.NT:1.0.0.0"),
-            ),
-            (DISABLE_SYSFX, Value::dword(1)),
-        ],
-    );
+    webcam_behind_its_maker();
     let webcam_before = read(WEBCAM);
     let mut system = Recorder::new()
         .unseen_in(STEAM, Slot::Mfx)
@@ -1519,6 +1507,52 @@ fn a_proof_in_the_second_round_refuses_the_silences_of_the_first() {
     assert!(status.last_failure.is_none());
     // The webcam's enhancements went back off: its streams change, one
     // more restart, after the last check.
+    assert_eq!(system.restarts().len(), 3, "{:?}", system.calls);
+    let last = |what: &str| system.calls.iter().rposition(|call| call.starts_with(what));
+    assert!(last("restart") > last("check"), "{:?}", system.calls);
+}
+
+/// The webcam: its post-mix effect is the manufacturer's, the APO cannot
+/// move there; its enhancements were off.
+fn webcam_behind_its_maker() {
+    endpoint(
+        &guid(WEBCAM),
+        Some(&[(GFX, Value::sz(VENDOR))]),
+        &[
+            (
+                DRIVER_CONFIGURATION,
+                Value::sz("usbvideo.inf:0:Cam.NT:1.0.0.0"),
+            ),
+            (DISABLE_SYSFX, Value::dword(1)),
+        ],
+    );
+}
+
+/// P3.1 of the third review of 2026-12-11: Steam's microphone, its
+/// enhancements off, silent in the composite list then refused in the
+/// post-mix effect, which proves the APO loads; the webcam silent in the
+/// first round, where it could not move. Both go back as they were, their
+/// enhancements off again, with one restart after the second round: three
+/// cuts in all, as for a single microphone.
+#[test]
+fn a_proof_in_the_second_round_restarts_the_engine_three_times_at_most() {
+    let _hklm = Hklm::new();
+    steam(Some(1));
+    webcam_behind_its_maker();
+    let steam_before = read(STEAM);
+    let webcam_before = read(WEBCAM);
+    let mut system = Recorder::new()
+        .unseen_in(STEAM, Slot::Mfx)
+        .refusing(STEAM, Slot::Gfx)
+        .unseen_in(WEBCAM, Slot::Mfx);
+    ok(&mut system, &install_on(&[STEAM, WEBCAM]));
+    assert_eq!(read(STEAM), steam_before, "put back as it was");
+    assert_eq!(read(WEBCAM), webcam_before, "put back as it was");
+    let mut refused = read_status().unwrap().refused;
+    refused.sort();
+    let mut both = vec![reported(STEAM), reported(WEBCAM)];
+    both.sort();
+    assert_eq!(refused, both);
     assert_eq!(system.restarts().len(), 3, "{:?}", system.calls);
     let last = |what: &str| system.calls.iter().rposition(|call| call.starts_with(what));
     assert!(last("restart") > last("check"), "{:?}", system.calls);

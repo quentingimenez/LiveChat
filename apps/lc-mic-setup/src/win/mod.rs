@@ -385,7 +385,9 @@ fn refuse(system: &mut impl System, guid: &str, backup: Option<&str>) -> Step<bo
 /// proves the APO loads. With no proof at all, the unseen ones stay
 /// equipped, silent (`registry::add_silence`): their IDs are returned.
 /// Two rounds at most: nothing the second round tries is moved again, so
-/// no state of the registry makes the helper restart the engine forever.
+/// no state of the registry makes the helper restart the engine forever;
+/// one restart after each round, for all it changed, so three cuts at
+/// most with the one before the first check.
 /// Nothing is checked while the component is `disabled`: the APO then
 /// takes no slot of the section.
 fn check(
@@ -476,6 +478,18 @@ fn check(
                 }
             }
         }
+        // Proven now, the silences of an earlier round, where nothing
+        // could move, were their places': refused before the restart of
+        // this round, which serves them too.
+        if proven {
+            for endpoint in unseen.drain(..) {
+                restart_again |= refuse(
+                    system,
+                    &endpoint.guid,
+                    backup_of(&backups, &endpoint.guid).as_deref(),
+                )?;
+            }
+        }
         if restart_again {
             system.progress(Some(Phase::Applying));
             restart(system)?;
@@ -485,24 +499,7 @@ fn check(
         }
         round = again;
     }
-    // The second round proved the APO loads: the first round's silences,
-    // where nothing could move, were their places'.
-    if proven {
-        let backups = registry::read_backups().map_err(fail(Exit::Registry))?;
-        let mut restart_again = false;
-        for endpoint in &unseen {
-            restart_again |= refuse(
-                system,
-                &endpoint.guid,
-                backup_of(&backups, &endpoint.guid).as_deref(),
-            )?;
-        }
-        if restart_again {
-            system.progress(Some(Phase::Applying));
-            restart(system)?;
-        }
-        return Ok(Vec::new());
-    }
+    // Left here, the silences no round proved to be their places'.
     let mut silent = Vec::new();
     for endpoint in unseen {
         let guid = &endpoint.guid;

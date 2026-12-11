@@ -206,10 +206,13 @@ sur aucun micro après l'installation).
     refus. Un refus sans empreinte (pilote qui n'en publie pas) ne dure pas : `status` le
     donne en `refused_retry=`, la case reste cochable avec l'étiquette du refus, et le micro
     est réessayé s'il est coché. Si ses améliorations étaient coupées avant l'installation,
-    les recouper demande un redémarrage de plus : trois coupures au plus.
+    les recouper demande un redémarrage de plus : trois coupures au plus, un redémarrage
+    avant la première vérification puis un au plus après chaque tour, pour tout ce que le
+    tour a changé.
   - **Preuve au second tour seulement** : un micro silencieux au premier tour, qui n'a pas pu
     changer de place (GFX d'un fabricant), est refusé dès que le second tour prouve que l'APO
-    se charge (un autre micro tourne dans le GFX, par exemple) ; la commande réussit.
+    se charge (un autre micro tourne dans le GFX, ou y est refusé, par exemple) ; la
+    commande réussit. Il est remis comme avant dans le même redémarrage que ce second tour.
   - **Muet : aucune preuve dans les deux tours.** L'APO ne s'est chargé nulle part. Le micro
     passé au GFX pour rien est remis à sa place équipée d'origine (liste MFX, prise en compte
     au prochain redémarrage du son) et reste équipé et coché, mais **muet** : chaque silence

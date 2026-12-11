@@ -261,19 +261,25 @@ Dans **Paramètres**, après « Son » :
     `overlay://mic-setup-progress`). Puis elle dit ce que l'action a fait (refus et micros
     non vérifiés compris), jusqu'à la prochaine case cochée, action ou visite ; un toast
     seulement si la page n'est plus affichée.
-  - Pendant l'action, la liste reste en place, ses cases désactivées, avec l'état et les
-    cases de départ : un état relu entre-temps est illisible (l'assistant tient le registre,
-    le son redémarre), et la page ne change ni de hauteur ni de forme. Les libellés des
-    boutons ne changent pas. Seule la réponse de l'action remplace l'état affiché (sans
-    réponse, l'état est relu).
-- La liste : une grille encadrée, autant de colonnes que la largeur en tient (deux
-  d'habitude), une case par micro branché, et par micro débranché (« débranché ») ou désactivé
-  dans Windows (« désactivé dans Windows ») qui porte encore l'APO, ou dont Windows l'a retiré
-  (« à réparer ») ; le nom, suivi de ses étiquettes (« par défaut » en premier), à la ligne
-  quand la place manque ; un nom long passe à la ligne. Un micro équipé jamais vu tourner
-  porte « non vérifié » et reste coché. Un micro
-  refusé porte « Windows n'applique pas d'effets à ce micro » : sa case ne se coche pas et il
-  n'est jamais celui de la voix. Les cases partent de l'état du PC ;
+  - Pendant l'action, les listes restent en place, leurs cases désactivées, avec l'état et
+    les cases de départ, le volet ouvert ou replié comme il l'était, son bouton désactivé :
+    un état relu entre-temps est illisible (l'assistant tient le registre, le son
+    redémarre), et la page ne change ni de hauteur ni de forme. Les libellés des boutons ne
+    changent pas. Seule la réponse de l'action remplace l'état affiché (sans réponse,
+    l'état est relu).
+- La liste, encadrée : un micro par ligne, une case à cocher (pas d'interrupteur), le nom
+  suivi de ses étiquettes (« par défaut » en premier), à la ligne quand le nom est long.
+  - En haut, toujours visibles, cochés : les micros équipés, y compris débranchés
+    (« débranché »), désactivés dans Windows (« désactivé dans Windows ») ou dont Windows a
+    retiré l'APO (« à réparer »). Un micro équipé jamais vu tourner porte « non vérifié ».
+  - Dessous, le volet « Autres micros (n) » : les micros branchés non équipés. Il est replié
+    par défaut, ouvert d'emblée quand aucun micro n'est équipé ; ouvert ou replié à la main,
+    il le reste jusqu'à la fin de la visite. Un micro refusé y est, sa case désactivée, avec
+    « Windows n'applique pas d'effets à ce micro » ; il n'est jamais celui de la voix.
+  - Les deux listes suivent l'état appliqué, pas les cases : un micro coché dans le volet y
+    reste, coché, et un micro décoché en haut y reste, décoché, jusqu'à « Appliquer ». La
+    réponse de l'action recalcule les listes (et, s'il n'a pas été touché, l'état du volet).
+  Les cases partent de l'état du PC ;
   « Appliquer » s'active quand elles en diffèrent, ou sur un reste d'installation dès qu'une
   case est cochée (il réécrit la fiche d'installation), et fait tous les changements en une
   commande : une invite UAC, une coupure du son. Une fois `MAX_ENDPOINTS` cases cochées (4),
@@ -472,14 +478,15 @@ de l'assistant (elle demande l'accord administrateur et redémarre le son) :
 
 | Essai | Attendu |
 |---|---|
-| Cocher un micro matériel, Appliquer | Une invite UAC, son coupé une demi-seconde environ, aucun périphérique de lecture perdu ; pendant l'action la liste reste, désactivée, la ligne d'état dit l'attente de l'accord, l'installation, la vérification ; puis « Les micros cochés reçoivent la soundboard. » |
+| Ouvrir « Autres micros », cocher un micro matériel, Appliquer | Une invite UAC, son coupé une demi-seconde environ, aucun périphérique de lecture perdu ; pendant l'action rien ne bouge (le micro coché reste dans le volet, ouvert, tout désactivé), la ligne d'état dit l'attente de l'accord, l'installation, la vérification ; puis « Les micros cochés reçoivent la soundboard. » et le micro passe en haut |
+| Aucun micro équipé, ouvrir les Paramètres | Volet « Autres micros » ouvert d'emblée ; après un Appliquer réussi, le micro est en haut et le volet replié |
 | Cocher Steam Streaming Microphone (ou un autre micro dont le pilote n'a pas de modes de traitement), Appliquer | Une invite, deux coupures ; le micro passe au GFX et le carillon s'y entend ; `setup.log` : « trying the post-mix effect » puis « the APO runs (gfx) » |
 | Micro sur lequel Windows n'applique aucun effet (ni MFX ni GFX) coché, Appliquer | Remis comme avant (FxProperties identiques au relevé d'avant), case non cochable, « Windows n'applique pas d'effets à ce micro » ; décocher puis recocher les autres ne le propose pas ; mise à jour de son pilote → de nouveau cochable |
 | Micro équipé débranché, Appliquer sur un autre, puis le rebrancher et Appliquer | « non vérifié » la première fois, plus rien la seconde |
 | Cocher deux micros, Appliquer | Une seule invite et une seule coupure ; le carillon s'entend dans les deux |
 | Deux applications sur deux micros équipés, l'un à 48 kHz, l'autre à 16 kHz (casque Bluetooth en mains libres) | Un son entier dans les deux, à la bonne hauteur, sans trou |
 | Overlay mis à jour, composant de la version précédente installé | État « Une réparation est nécessaire », bandeau « Le composant micro doit être réparé », son de test indisponible ; Réparer rend la soundboard |
-| Décocher un des deux, Appliquer | Ce micro retrouve ses valeurs d'origine, l'autre garde la soundboard |
+| Décocher un des deux, Appliquer | Il reste en haut, décoché, jusqu'à la réponse ; puis il passe dans le volet et retrouve ses valeurs d'origine, l'autre garde la soundboard |
 | Son de test, Discord ouvert sur un micro équipé | Le carillon s'entend dans le test micro de Discord |
 | Son de test, aucune application sur un micro équipé | Message « Aucune application n'utilise le micro » |
 | Débrancher le seul micro équipé | Case « débranché », bandeau de l'onglet Soundboard |

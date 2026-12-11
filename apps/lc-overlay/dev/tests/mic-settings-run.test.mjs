@@ -338,6 +338,28 @@ test('nothing moves while a change runs or once it ends: its steps, then what it
   }
 });
 
+test('the component switched off says so on the line above, nothing beside its button', async () => {
+  await open();
+  button('disable').click();
+  await settle();
+  assert.equal(feedback('component').textContent, progressText('disable', 'consent'));
+  const view = { ...micView(), disabled: true };
+  shell.view = view;
+  shell.finish({ ok: true, reason: null, view });
+  await settle();
+  assert.equal(feedback('component').textContent, '', 'told twice');
+  assert.equal(feedback('component').dataset.tone, undefined);
+  assert.equal(problems().textContent, micSetupModel(view).status);
+  assert.equal(problems().hidden, false);
+  // Switched on again: nothing beside the button either.
+  button('enable').click();
+  await settle();
+  shell.view = micView();
+  shell.finish({ ok: true, reason: null, view: shell.view });
+  await settle();
+  assert.equal(feedback('component').textContent, '');
+});
+
 // The rule of the stylesheet whose selector is exactly `selector`.
 function ruleOf(css, selector) {
   const rule = /([^{}]+)\{([^{}]*)\}/g;

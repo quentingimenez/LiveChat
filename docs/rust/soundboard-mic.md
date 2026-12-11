@@ -319,7 +319,8 @@ Dans **Paramètres**, après « Son » :
     « Installation et redémarrage du son… » (ou « Retrait… », « Redémarrage du son… »),
     « Vérification des micros… » (l'assistant, via `MicApoProgress`, relayé par
     `overlay://mic-setup-progress`) ; puis ce que l'action a fait, ou pourquoi elle a
-    échoué, jusqu'à la prochaine case cochée, action ou visite ; un toast seulement si la
+    échoué, jusqu'à la prochaine case cochée, action ou visite (Désactiver ou Réactiver
+    réussi n'y dit rien : la phrase d'état dit déjà ce qu'il en est) ; un toast seulement si la
     page n'est plus affichée (avec ce que la vérification a trouvé). Le texte prend le reste
     de la ligne s'il y a la place (14 em), sinon la ligne sous les boutons, selon la place
     et jamais selon le texte ; sa hauteur de deux lignes est réservée dès le départ, si

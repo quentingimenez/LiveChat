@@ -397,10 +397,14 @@ function checkNotes(before, after, endpoints) {
   return { notes, equipped: deviceList(after).some((device) => device.equipped) };
 }
 
+// Switching the component off or on: the line above the list says what it
+// is now, nothing is told beside the button once done.
+const SAID_ABOVE = new Set(['disable', 'enable']);
+
 // What `mic_setup_run` did, and whether it reports an error: `result`,
 // what the change did, beside the button clicked (null when nothing it did
-// is left to tell); `notes`, what its check found, with what is wrong
-// above the list; `text`, both, for a toast. `before`: the view the run
+// is left to tell there); `notes`, what its check found, with what is
+// wrong above the list; `text`, both, for a toast. `before`: the view the run
 // started from, and `endpoints` the microphones it was given, to tell what
 // its check found.
 export function runMessage(action, response, before = null, endpoints = []) {
@@ -411,7 +415,7 @@ export function runMessage(action, response, before = null, endpoints = []) {
       return { text: [...found.notes, ...(result ? [result] : [])].join(' '), result, notes: found.notes, error: false };
     }
     const text = DONE[action] || 'C’est fait.';
-    return { text, result: text, notes: [], error: false };
+    return { text, result: SAID_ABOVE.has(action) ? null : text, notes: [], error: false };
   }
   const reason = response && response.reason;
   const text = RUN_FAILURES[reason] || `L’opération sur le micro a échoué${reason ? ` (${reason})` : ''}.`;

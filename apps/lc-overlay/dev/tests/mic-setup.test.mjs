@@ -760,6 +760,23 @@ test('what the check found is apart from what the change did', () => {
   assert.deepEqual([failed.result, failed.notes], [failed.text, []]);
 });
 
+// The coordinator's decision after option C: switching the component off
+// or on tells nothing beside its button once done (the line above says
+// what it is now); a failure is told there, a toast says it all.
+test('switching the component off or on tells nothing beside its button once done, a failure does', () => {
+  for (const action of ['disable', 'enable']) {
+    const done = runMessage(action, { ok: true });
+    assert.equal(done.result, null, action);
+    assert.ok(done.text.length > 0, `${action}: no toast`);
+    const failed = runMessage(action, { ok: false, reason: 'cancelled' });
+    assert.equal(failed.result, failed.text, action);
+    assert.equal(failed.error, true);
+  }
+  for (const action of ['install', 'repair', 'uninstall']) {
+    assert.equal(runMessage(action, { ok: true }).result, runMessage(action, { ok: true }).text, action);
+  }
+});
+
 test('a refusal that cannot last is told like a lasting one after the check', () => {
   const told = runMessage('install', { ok: true, view: retrySteam() }, onMv7({ devices: [headset, { ...mv7, equipped: true }, { ...steam, refused: false }] }));
   assert.match(told.text, /Windows n’applique pas d’effets à « Microphone \(Steam Streaming Microphone\) » : il est resté comme avant\./, told.text);

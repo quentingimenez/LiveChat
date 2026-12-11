@@ -354,6 +354,7 @@ fn build_composite_args(
     args.push("libx264".to_string());
     args.push("-preset".to_string());
     args.push(config.video.cpu_preset.clone());
+    args.extend(crate::transcode::CONSTANT_FRAME_RATE.map(str::to_string));
     args.push("-pix_fmt".to_string());
     args.push("yuv420p".to_string());
     args.push("-movflags".to_string());
@@ -422,6 +423,10 @@ mod tests {
         assert!(filter.contains("[bg][o0]overlay=48:640:shortest=1:format=yuv420[b1]"));
         assert!(args.contains(&"1:a:0?".to_string()));
         assert!(args.contains(&"libx264".to_string()));
+        assert!(
+            args.windows(2).any(|pair| pair == ["-fps_mode", "cfr"]),
+            "{args:?}"
+        );
         assert_eq!(args.last().map(String::as_str), Some("card.mp4"));
     }
 

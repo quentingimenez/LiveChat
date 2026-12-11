@@ -1381,6 +1381,12 @@ const AUDIO_FROM_ZERO_FILTER: &str = "atrim=start=0";
 /// Name of the NVIDIA H.264 encoder.
 pub const NVENC_ENCODER: &str = "h264_nvenc";
 
+/// Constant frame rate, asked by every video encode. ffmpeg 5.1 and 6.1 chose
+/// it by themselves for an MP4; since ffmpeg 7, a picture that starts after
+/// the sound also starts late in the output, where the players expect its
+/// first picture repeated from the start.
+pub const CONSTANT_FRAME_RATE: [&str; 2] = ["-fps_mode", "cfr"];
+
 /// Decoding options placed before `-i` when NVENC encodes: the GPU decodes
 /// too. The CPU decode of a 1440p60 AV1 clip took 24 s on the server, the GPU
 /// one 4 s. AV1 needs FFmpeg's native decoder: the default one, libdav1d,
@@ -1427,6 +1433,7 @@ pub fn build_video_transcode_args(
         "-preset".to_string(),
         preset.to_string(),
     ]);
+    args.extend(CONSTANT_FRAME_RATE.map(str::to_string));
     if encoder == NVENC_ENCODER {
         args.extend(nvenc_quality_args());
     }
@@ -1561,6 +1568,7 @@ pub fn build_carousel_video_args(
     args.push("libx264".to_string());
     args.push("-preset".to_string());
     args.push(config.video.cpu_preset.clone());
+    args.extend(CONSTANT_FRAME_RATE.map(str::to_string));
     args.push("-pix_fmt".to_string());
     args.push("yuv420p".to_string());
     args.push("-movflags".to_string());
@@ -2241,8 +2249,9 @@ mod tests {
         )
         .join(" ");
         assert!(joined.starts_with("-y -hide_banner -hwaccel cuda -c:v av1 -i in.mp4 "));
-        assert!(joined
-            .contains("-c:v h264_nvenc -preset p4 -rc vbr -cq 23 -b:v 0 -bf 0 -pix_fmt yuv420p"));
+        assert!(joined.contains(
+            "-c:v h264_nvenc -preset p4 -fps_mode cfr -rc vbr -cq 23 -b:v 0 -bf 0 -pix_fmt yuv420p"
+        ));
         probed.video_codec = Some("h264".to_string());
         let joined = build_video_transcode_args(
             Path::new("in.mp4"),
@@ -2431,6 +2440,45 @@ mod tests {
         assert!(error.is(MediaErrorCode::InvalidMedia));
         assert!(error.message().contains("SVG"));
         assert!(!output_base.with_extension("png").exists());
+    }
+
+    /// Every video encode asks for a constant frame rate, which ffmpeg chose
+    /// by itself for an MP4 up to 6.1; a copy asks for nothing.
+    #[test]
+    fn a_video_encode_asks_for_a_constant_frame_rate() {
+        let constant = |args: &[String]| args.windows(2).any(|pair| pair == ["-fps_mode", "cfr"]);
+        let config = video_config();
+        let probed = probed_video();
+        for (encoder, preset) in [("libx264", "ultrafast"), (NVENC_ENCODER, "p4")] {
+            let args = build_video_transcode_args(
+                Path::new("in.mp4"),
+                Path::new("out.mp4"),
+                &config,
+                Some(&probed),
+                &AudioLevel::Keep,
+                encoder,
+                preset,
+            );
+            assert!(constant(&args), "{encoder}: {args:?}");
+        }
+        let images = [PathBuf::from("a.jpg"), PathBuf::from("b.jpg")];
+        for count in [1, 2] {
+            let args = build_carousel_video_args(
+                &images[..count],
+                None,
+                Path::new("out.mp4"),
+                (608, 1080),
+                &config,
+            );
+            assert!(constant(&args), "{count} pictures: {args:?}");
+        }
+        let copied = build_video_remux_args(
+            Path::new("in.mp4"),
+            Path::new("out.mp4"),
+            RemuxAudio::Copy,
+            &AudioLevel::Keep,
+        );
+        assert!(!copied.contains(&"-fps_mode".to_string()), "{copied:?}");
     }
 
     #[test]

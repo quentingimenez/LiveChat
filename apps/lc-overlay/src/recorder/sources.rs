@@ -120,6 +120,85 @@ impl MicTap {
     }
 }
 
+/// A section the component's copy is read from: the APO's, or one in
+/// memory in the tests.
+pub trait CopySection {
+    fn view(&self) -> View<'_>;
+}
+
+/// A1: the copy of the soundboard's microphone its component writes (the
+/// APO's tap), in a section opened when needed.
+pub struct CopyReader<S> {
+    section: Option<S>,
+    tap: MicTap,
+    /// The section is not looked for again before then (ms).
+    next_open: Option<u64>,
+}
+
+impl<S> Default for CopyReader<S> {
+    fn default() -> Self {
+        CopyReader {
+            section: None,
+            tap: MicTap::default(),
+            next_open: None,
+        }
+    }
+}
+
+impl<S: CopySection> CopyReader<S> {
+    /// The section at `now_ms`, opened with `open` when missing (`None`:
+    /// not there), looked for again every [`COPY_RETRY_MS`]. A section
+    /// found is read from its newest sample.
+    fn section(&mut self, now_ms: u64, open: impl FnOnce() -> Option<S>) -> Option<&S> {
+        if self.section.is_none() {
+            if self.next_open.is_some_and(|at| now_ms < at) {
+                return None;
+            }
+            match open() {
+                Some(opened) => {
+                    self.section = Some(opened);
+                    self.tap.restart();
+                    self.next_open = None;
+                }
+                None => {
+                    self.next_open = Some(now_ms.saturating_add(COPY_RETRY_MS));
+                    return None;
+                }
+            }
+        }
+        self.section.as_ref()
+    }
+
+    /// The microphone the copy carries ([`lc_mic_ring::tap_endpoint`]); 0
+    /// while its section is missing.
+    pub fn copied(&mut self, now_ms: u64, open: impl FnOnce() -> Option<S>) -> u64 {
+        self.section(now_ms, open)
+            .map_or(0, |section| lc_mic_ring::tap_endpoint(&section.view()))
+    }
+
+    /// Takes what the copy gave since the last call ([`MicTap::fetch`]):
+    /// none while its section is missing.
+    pub fn fetch(&mut self, now_ms: u64, open: impl FnOnce() -> Option<S>) -> usize {
+        if self.section(now_ms, open).is_none() {
+            return 0;
+        }
+        self.section
+            .as_ref()
+            .map_or(0, |section| self.tap.fetch(&section.view()))
+    }
+
+    /// Moves what [`Self::fetch`] took to `recorder` ([`MicTap::place`]).
+    pub fn place(&mut self, now: u64, clock: Clock, recorder: &mut Recorder) {
+        self.tap.place(now, clock, recorder);
+    }
+
+    /// Lane A1 leaves the copy: back on it, the copy is read from its
+    /// newest sample, as a new stream.
+    pub fn pause(&mut self) {
+        self.tap.restart();
+    }
+}
+
 /// Where lane A1 comes from: the Windows default microphone (an endpoint
 /// ID), held open while the recorder runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -153,6 +232,12 @@ pub fn mic_source(default: Option<&str>, copied: u64) -> Option<MicSource> {
 /// service restarted), is opened again after this long: a single device,
 /// so it is tried far more often than an application.
 pub const MIC_RETRY_MS: u64 = 2_000;
+/// The default microphone is read again this often; the microphone the
+/// component's copy carries, at each look ([`MicHolder::check`]).
+pub const MIC_CHECK_MS: u64 = 1_000;
+/// The section of the component's copy is looked for again this often
+/// while it is missing ([`CopyReader`]).
+pub const COPY_RETRY_MS: u64 = 2_000;
 /// The component's copy stood still this long while its microphone is
 /// held open: the component does not run (switched off, the microphone's
 /// enhancements off, a section it cannot share), so it adds no sound of the
@@ -191,6 +276,10 @@ pub struct MicHolder<C> {
     /// When the copy last moved, or the soundboard's microphone was taken.
     copy_moved: u64,
     retry: Retry<String>,
+    /// When the default microphone was last read ([`Self::check`]), and
+    /// which one it was.
+    checked: Option<u64>,
+    default: Option<String>,
 }
 
 impl<C> Default for MicHolder<C> {
@@ -201,6 +290,8 @@ impl<C> Default for MicHolder<C> {
             packets: false,
             copy_moved: 0,
             retry: Retry::after(MIC_RETRY_MS),
+            checked: None,
+            default: None,
         }
     }
 }
@@ -255,14 +346,45 @@ impl<C: HeldCapture> MicHolder<C> {
         }
     }
 
+    /// Looks at the source at `now_ms`: the default microphone, read with
+    /// `default` every [`MIC_CHECK_MS`], and the microphone the component's
+    /// copy carries now, `copied`, at each look. Holds the source they make
+    /// ([`mic_source`], [`Self::follow`]) when the default was read or that
+    /// source changed: a copy that turns to another microphone leaves lane
+    /// A1 at once.
+    pub fn check(
+        &mut self,
+        now_ms: u64,
+        default: impl FnOnce() -> Option<String>,
+        copied: u64,
+        open: impl FnOnce(&str, Arc<AtomicBool>) -> Result<C, String>,
+        restart: &mut impl FnMut(),
+    ) -> Result<(), String> {
+        let due = self
+            .checked
+            .is_none_or(|at| now_ms.saturating_sub(at) >= MIC_CHECK_MS);
+        if due {
+            self.checked = Some(now_ms);
+            self.default = default();
+        }
+        let wanted = mic_source(self.default.as_deref(), copied);
+        if due || wanted != self.source {
+            self.follow(wanted, now_ms, open, restart)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// How long after `now_ms` the default is read again (ms).
+    pub fn until_check(&self, now_ms: u64) -> u64 {
+        self.checked.map_or(0, |at| {
+            MIC_CHECK_MS.saturating_sub(now_ms.saturating_sub(at))
+        })
+    }
+
     /// Lane A1 reads the component's copy (the soundboard's microphone).
     pub fn reads_copy(&self) -> bool {
         matches!(self.source, Some(MicSource::Tap(_)))
-    }
-
-    /// The source followed last.
-    pub fn source(&self) -> Option<&MicSource> {
-        self.source.as_ref()
     }
 
     /// The copy gave `samples` samples at `now_ms`: whether they feed lane
@@ -566,7 +688,7 @@ mod tests {
     use lc_audio::tap::{mix_tap, TapWriter};
     use lc_mic_ring::{
         endpoint_key, header_layout, process_block, set_tap_endpoint, tap_endpoint, OwnedRing,
-        Reader,
+        Reader, View,
     };
     use lc_recorder::{Lane, MIC_LABEL, SOUNDBOARD_LABEL};
     use proptest::prelude::*;
@@ -795,6 +917,8 @@ mod tests {
         refuse: bool,
         /// For each restart of lane A1, the captures still open then.
         restarts: RefCell<Vec<usize>>,
+        /// How many times Windows' default was read.
+        default_reads: std::cell::Cell<usize>,
     }
 
     impl Bench {
@@ -840,6 +964,31 @@ mod tests {
             self.holder.copy(samples, now, &mut restart)
         }
 
+        /// A look at `now`, Windows' default being `default` (counted in
+        /// `default_reads` each time it is read) and the copy carrying the
+        /// microphone `copied`.
+        fn check(&mut self, now: u64, default: Option<&str>, copied: u64) -> Result<(), String> {
+            let open = |id: &str, record: Arc<AtomicBool>| {
+                let running = Arc::new(AtomicBool::new(true));
+                let closed = Arc::new(AtomicBool::new(false));
+                self.opened.borrow_mut().push(Opened {
+                    id: id.to_owned(),
+                    record,
+                    running: Arc::clone(&running),
+                    closed: Arc::clone(&closed),
+                });
+                Ok(FakeMic { running, closed })
+            };
+            let reads = &self.default_reads;
+            let read = || {
+                reads.set(reads.get() + 1);
+                default.map(str::to_owned)
+            };
+            let restarts = &self.restarts;
+            let mut restart = || restarts.borrow_mut().push(0);
+            self.holder.check(now, read, copied, open, &mut restart)
+        }
+
         fn last(&self) -> std::cell::Ref<'_, Opened> {
             std::cell::Ref::map(self.opened.borrow(), |opened| opened.last().unwrap())
         }
@@ -873,6 +1022,86 @@ mod tests {
         let mut none = Bench::default();
         none.follow(None, 0).unwrap();
         assert!(none.opened.borrow().is_empty());
+    }
+
+    /// The default is read every second; the microphone the copy carries
+    /// at each look, so a copy that turns to another microphone leaves
+    /// lane A1 at once.
+    #[test]
+    fn the_default_is_read_every_second_and_the_copys_microphone_at_each_look() {
+        let mut bench = Bench::default();
+        let copied = endpoint_key(COMPONENT);
+        bench.check(0, Some(COMPONENT), copied).unwrap();
+        assert_eq!(bench.default_reads.get(), 1);
+        assert!(bench.holder.reads_copy());
+        assert_eq!(bench.last().id, COMPONENT);
+        // Within the second: Windows' default is not read again.
+        bench.check(20, Some(OTHER), copied).unwrap();
+        assert_eq!(bench.default_reads.get(), 1);
+        assert!(bench.holder.reads_copy());
+        assert_eq!(bench.opened.borrow().len(), 1, "held, not opened again");
+        assert_eq!(bench.holder.until_check(20), MIC_CHECK_MS - 20);
+        // The copy turns to another microphone: A1 takes the default's
+        // packets at once.
+        bench.check(40, Some(OTHER), endpoint_key(VOICE)).unwrap();
+        assert_eq!(bench.default_reads.get(), 1);
+        assert!(!bench.holder.reads_copy(), "another microphone's copy");
+        assert_eq!(bench.last().id, COMPONENT);
+        assert!(bench.last().records());
+        // A second after the first look: the default read again.
+        bench
+            .check(MIC_CHECK_MS, Some(OTHER), endpoint_key(VOICE))
+            .unwrap();
+        assert_eq!(bench.default_reads.get(), 2);
+        assert_eq!(bench.last().id, OTHER);
+        assert_eq!(bench.holder.until_check(MIC_CHECK_MS), MIC_CHECK_MS);
+        assert_eq!(bench.holder.until_check(5 * MIC_CHECK_MS), 0);
+    }
+
+    impl CopySection for &OwnedRing {
+        fn view(&self) -> View<'_> {
+            OwnedRing::view(self)
+        }
+    }
+
+    /// The copy is read once its section is found, from its newest sample
+    /// on; a missing section is looked for again every two seconds, and a
+    /// copy left then read again starts at its newest sample.
+    #[test]
+    fn the_copy_is_read_once_found_from_its_newest_sample() {
+        let section = OwnedRing::with_sizes(16, 4_800);
+        let view = section.view();
+        view.reset();
+        let pid = std::process::id();
+        let mut voice =
+            Reader::claim_for(&view, 1_000, pid, endpoint_key(VOICE), 48_000, 1).unwrap();
+        let mut says = |level: f32| process_block(&view, &mut voice, 1_000, &mut [level; 480]);
+        let mut copy = CopyReader::<&OwnedRing>::default();
+        let looks = std::cell::Cell::new(0);
+        let missing = || {
+            looks.set(looks.get() + 1);
+            None
+        };
+        assert_eq!(copy.copied(0, missing), 0, "no section");
+        assert_eq!(copy.fetch(COPY_RETRY_MS - 1, missing), 0);
+        assert_eq!(looks.get(), 1, "not looked for again before two seconds");
+        set_tap_endpoint(&view, endpoint_key(VOICE));
+        says(0.25);
+        let found = COPY_RETRY_MS;
+        assert_eq!(copy.copied(found, || Some(&section)), endpoint_key(VOICE));
+        assert_eq!(copy.fetch(found, missing), 0, "said before it was found");
+        says(0.5);
+        assert_eq!(copy.fetch(found + 20, missing), 480);
+        let mut recorder = Recorder::new(5);
+        copy.place(TICKS_PER_SECOND, Clock::new(0), &mut recorder);
+        assert_eq!(count(&lane_a1(&recorder, 48_000), 16_384), 480);
+        // Lane A1 leaves the copy, then comes back.
+        copy.pause();
+        says(0.25);
+        assert_eq!(copy.fetch(found + 40, missing), 0, "said while left");
+        says(0.5);
+        assert_eq!(copy.fetch(found + 60, missing), 480);
+        assert_eq!(looks.get(), 1, "the section found is kept");
     }
 
     #[test]

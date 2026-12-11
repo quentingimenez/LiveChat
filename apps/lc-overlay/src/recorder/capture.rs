@@ -23,18 +23,15 @@ use lc_win_audio::{
     render_sessions, MicCapture, MicLink, ProcessLoopback,
 };
 
+use lc_mic_ring::View;
+
 use super::sources::{
-    app_key, app_label, capture_changes, mic_source, replay_end, AppStream, HeldCapture, MicHolder,
-    MicStream, MicTap, MixReader, Retry,
+    app_key, app_label, capture_changes, replay_end, AppStream, CopyReader, CopySection,
+    HeldCapture, MicHolder, MicStream, MixReader, Retry,
 };
 
 /// The tap is read this often (it holds about five seconds).
 const MIC_POLL: Duration = Duration::from_millis(20);
-/// The APO's section is looked for again this often while it is missing.
-const MIC_RETRY: Duration = Duration::from_secs(2);
-/// The default microphone is checked this often (the microphone the
-/// component's copy carries, at each read of that copy).
-const MIC_CHECK: Duration = Duration::from_secs(1);
 /// The soundboard's tap is read this often (it holds two seconds).
 const MIX_POLL: Duration = Duration::from_millis(20);
 /// The soundboard is asked for a tap again this often while it has none
@@ -164,40 +161,30 @@ fn spawn(
 /// sounds (holding it open keeps the component writing), or from its
 /// packets while that copy stands still; another one is recorded as
 /// Windows gives it. The soundboard's is the one the copy carries (the
-/// microphone the soundboard follows): the default is checked again every
-/// [`MIC_CHECK`], the copy's microphone at each read of the copy, so a
-/// copy that turns to another microphone never reaches lane A1.
+/// microphone the soundboard follows), looked at with the default at each
+/// read of the copy ([`MicHolder::check`]).
 fn microphone(shared: &Arc<Shared>) {
     let mut holder = MicHolder::<MicCapture>::default();
-    let mut copy = CopyReader::default();
+    let mut copy = CopyReader::<MicLink>::default();
     let mut restart = || shared.recorder().end_stream(StreamId::Mic);
-    let mut checked: Option<Instant> = None;
-    let mut default: Option<String> = None;
     loop {
-        let due = checked.is_none_or(|at| at.elapsed() >= MIC_CHECK);
-        if due {
-            checked = Some(Instant::now());
-            default = default_capture_endpoint();
-        }
-        let wanted = mic_source(default.as_deref(), copy.copied());
-        if due || holder.source() != wanted.as_ref() {
-            let open = |id: &str, record| start_mic(shared, id, record);
-            if let Err(error) = holder.follow(wanted, now_ms(), open, &mut restart) {
-                tracing::debug!(%error, "enregistreur : capture du micro refusée");
-            }
-            if !holder.reads_copy() {
-                copy.pause();
-            }
+        let now = now_ms();
+        let copied = copy.copied(now, open_copy);
+        let open = |id: &str, record| start_mic(shared, id, record);
+        if let Err(error) = holder.check(now, default_capture_endpoint, copied, open, &mut restart)
+        {
+            tracing::debug!(%error, "enregistreur : capture du micro refusée");
         }
         let pause = if holder.reads_copy() {
-            let samples = copy.fetch();
-            let now = now_ticks();
+            let samples = copy.fetch(now, open_copy);
+            let ticks = now_ticks();
             if holder.copy(samples, now_ms(), &mut restart) {
-                copy.tap.place(now, shared.clock, &mut shared.recorder());
+                copy.place(ticks, shared.clock, &mut shared.recorder());
             }
             MIC_POLL
         } else {
-            checked.map_or(MIC_CHECK, |at| MIC_CHECK.saturating_sub(at.elapsed()))
+            copy.pause();
+            Duration::from_millis(holder.until_check(now_ms()))
         };
         if !shared.wait(pause) {
             return;
@@ -211,62 +198,16 @@ impl HeldCapture for MicCapture {
     }
 }
 
-/// The copy of the soundboard's microphone its component writes (the APO's
-/// tap).
-#[derive(Default)]
-struct CopyReader {
-    link: Option<MicLink>,
-    tap: MicTap,
-    /// The section is not looked for again before then.
-    next_open: Option<Instant>,
+impl CopySection for MicLink {
+    fn view(&self) -> View<'_> {
+        MicLink::view(self)
+    }
 }
 
-impl CopyReader {
-    /// The section, opened when missing: looked for again every
-    /// [`MIC_RETRY`].
-    fn link(&mut self) -> Option<&MicLink> {
-        if self.link.is_none() {
-            if self.next_open.is_some_and(|at| Instant::now() < at) {
-                return None;
-            }
-            match MicLink::open() {
-                Ok(opened) => {
-                    self.link = Some(opened);
-                    self.tap.restart();
-                    self.next_open = None;
-                }
-                Err(_) => {
-                    self.next_open = Some(Instant::now() + MIC_RETRY);
-                    return None;
-                }
-            }
-        }
-        self.link.as_ref()
-    }
-
-    /// The microphone the copy carries ([`lc_mic_ring::tap_endpoint`]); 0
-    /// while its section is missing.
-    fn copied(&mut self) -> u64 {
-        self.link()
-            .map_or(0, |link| lc_mic_ring::tap_endpoint(&link.view()))
-    }
-
-    /// Takes what the copy gave since the last call: none while its section
-    /// is missing.
-    fn fetch(&mut self) -> usize {
-        if self.link().is_none() {
-            return 0;
-        }
-        self.link
-            .as_ref()
-            .map_or(0, |link| self.tap.fetch(&link.view()))
-    }
-
-    /// Lane A1 leaves the copy: back on it, the copy is read from its
-    /// newest sample, as a new stream.
-    fn pause(&mut self) {
-        self.tap.restart();
-    }
+/// The APO's section, which holds the component's copy; `None` while it is
+/// missing.
+fn open_copy() -> Option<MicLink> {
+    MicLink::open().ok()
 }
 
 /// Opens microphone `id`. Its packets go to lane A1 while `record` is set,

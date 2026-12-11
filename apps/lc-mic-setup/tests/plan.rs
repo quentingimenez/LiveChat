@@ -4,13 +4,15 @@
 //! must change nothing, the manufacturer's effects must keep running before
 //! ours, changes made by someone else after the installation must survive
 //! the removal, and a leftover CLSID of ours must never stay in the list
-//! once its COM class is gone.
+//! once its COM class is gone. The post-mix effect, for a microphone whose
+//! driver reports no processing modes, follows the same rules, and a
+//! manufacturer's one is never replaced.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use lc_mic_ring::install::APO_CLSID;
 use lc_mic_setup::plan::{
-    carries, effective_mfx, install, remove_leftover, uninstall, Backup, Endpoint, Value,
-    MODE_DEFAULT, REG_DWORD, REG_MULTI_SZ, REG_SZ,
+    carries, effective_mfx, gfx_free, install, install_in, remove_leftover, slot_for, slot_of,
+    uninstall, Backup, Endpoint, Slot, Value, MODE_DEFAULT, REG_DWORD, REG_MULTI_SZ, REG_SZ,
 };
 use proptest::prelude::*;
 
@@ -237,6 +239,7 @@ fn a_leftover_without_backup_loses_only_our_class() {
         mfx: Some(Value::sz(VENDOR)),
         composite_mfx: Some(list(&[VENDOR, APO_CLSID, OTHER])),
         mfx_modes: Some(list(&[MODE_DEFAULT, MODE_COMMS])),
+        gfx: Some(Value::sz(OTHER)),
         disable_sysfx: Some(Value::dword(0)),
     };
     let removed = remove_leftover(&endpoint, APO_CLSID);
@@ -321,11 +324,29 @@ fn value_decoding_is_strict() {
 fn the_backup_text_is_versioned_and_strict() {
     let (_, backup) = install(&Endpoint::default(), APO_CLSID, None);
     let text = backup.to_text();
-    assert!(text.starts_with("lc-mic-setup backup 1\n"));
-    assert_eq!(Backup::from_text(&text), Some(backup));
+    assert!(text.starts_with("lc-mic-setup backup 2\n"));
+    assert!(
+        text.ends_with("\ngfx=absent\ninstalled_gfx=absent"),
+        "{text}"
+    );
+    assert_eq!(Backup::from_text(&text), Some(backup.clone()));
     assert_eq!(Backup::from_text(""), None);
     assert_eq!(
-        Backup::from_text(&text.replace("backup 1", "backup 2")),
+        Backup::from_text(&text.replace("backup 2", "backup 3")),
+        None
+    );
+    // The backups overlay 3.36 left on the PCs it installed the APO on:
+    // no post-mix lines, still read, and only them.
+    let v1 = text
+        .replace("backup 2", "backup 1")
+        .replace("\ngfx=absent\ninstalled_gfx=absent", "");
+    assert_eq!(Backup::from_text(&v1), Some(backup));
+    assert_eq!(
+        Backup::from_text(&text.replace("backup 2", "backup 1")),
+        None
+    );
+    assert_eq!(
+        Backup::from_text(&text.replace("\ngfx=absent\ninstalled_gfx=absent", "")),
         None
     );
     assert_eq!(Backup::from_text(&format!("{text}\nextra")), None);
@@ -364,6 +385,7 @@ fn a_repair_after_a_driver_update_puts_back_the_driver_s_values() {
         mfx: None,
         composite_mfx: Some(list(&[OTHER])),
         mfx_modes: Some(list(&[MODE_COMMS])),
+        gfx: None,
         disable_sysfx: Some(Value::dword(1)),
     };
     let (repaired, backup) = install(&updated, APO_CLSID, Some(&backup));
@@ -388,6 +410,144 @@ fn a_repair_after_the_fx_key_was_deleted_deletes_it_on_removal() {
         uninstall(&repaired, &backup, APO_CLSID),
         Endpoint::default()
     );
+}
+
+/// Steam Streaming Microphone (2026-12-11): no effect in the composite
+/// list, the post-mix effect free. Ours goes there alone, enhancements on,
+/// and removal gives the endpoint back.
+#[test]
+fn the_post_mix_effect_takes_our_class_alone_and_gives_the_endpoint_back() {
+    let endpoint = Endpoint {
+        fx_key: true,
+        disable_sysfx: Some(Value::dword(1)),
+        ..Endpoint::default()
+    };
+    let (target, backup) = install_in(&endpoint, APO_CLSID, None, Slot::Gfx);
+    assert_eq!(target.gfx, Some(Value::sz(APO_CLSID)));
+    assert_eq!(
+        (target.composite_mfx.clone(), target.mfx_modes.clone()),
+        (None, None)
+    );
+    assert_eq!(target.disable_sysfx, Some(Value::dword(0)));
+    assert_eq!(slot_of(&target, APO_CLSID), Some(Slot::Gfx));
+    assert!(carries(&target, APO_CLSID));
+    assert_eq!(uninstall(&target, &backup, APO_CLSID), endpoint);
+    // From no key at all: the key goes with our value.
+    let (target, backup) = install_in(&Endpoint::default(), APO_CLSID, None, Slot::Gfx);
+    assert!(target.fx_key);
+    assert_eq!(uninstall(&target, &backup, APO_CLSID), Endpoint::default());
+}
+
+#[test]
+fn the_place_of_our_class_is_read_from_the_endpoint() {
+    let with_gfx = |value: &str| Endpoint {
+        fx_key: true,
+        gfx: Some(Value::sz(value)),
+        ..Endpoint::default()
+    };
+    assert_eq!(slot_of(&with_gfx(APO_CLSID), APO_CLSID), Some(Slot::Gfx));
+    assert_eq!(
+        slot_of(&with_gfx(&APO_CLSID.to_lowercase()), APO_CLSID),
+        Some(Slot::Gfx)
+    );
+    assert_eq!(slot_of(&with_gfx(VENDOR), APO_CLSID), None);
+    let in_list = Endpoint {
+        composite_mfx: Some(list(&[VENDOR, APO_CLSID])),
+        ..with_gfx(VENDOR)
+    };
+    assert_eq!(slot_of(&in_list, APO_CLSID), Some(Slot::Mfx));
+    assert_eq!(slot_of(&Endpoint::default(), APO_CLSID), None);
+    // A list that is not a REG_SZ is not ours.
+    let odd = Endpoint {
+        gfx: Some(list(&[APO_CLSID])),
+        ..Endpoint::default()
+    };
+    assert_eq!(slot_of(&odd, APO_CLSID), None);
+    assert_eq!(Slot::from_name("gfx"), Some(Slot::Gfx));
+    assert_eq!(Slot::from_name("mfx"), Some(Slot::Mfx));
+    assert_eq!(Slot::from_name("GFX"), None);
+}
+
+/// A manufacturer's post-mix effect is someone else's: never overwritten.
+#[test]
+fn only_a_free_post_mix_effect_takes_our_class() {
+    let with = |gfx: Option<Value>| Endpoint {
+        fx_key: true,
+        gfx,
+        ..Endpoint::default()
+    };
+    assert!(gfx_free(&with(None), APO_CLSID));
+    assert!(gfx_free(&with(Some(Value::sz(""))), APO_CLSID));
+    assert!(gfx_free(
+        &with(Some(Value::sz(&APO_CLSID.to_lowercase()))),
+        APO_CLSID
+    ));
+    assert!(!gfx_free(&with(Some(Value::sz(VENDOR))), APO_CLSID));
+    assert!(
+        !gfx_free(&with(Some(Value::dword(7))), APO_CLSID),
+        "unknown: not ours"
+    );
+    // The place: where it is, else the post-mix effect when learned and
+    // free, else the composite list.
+    let free = with(None);
+    let taken = with(Some(Value::sz(VENDOR)));
+    assert_eq!(slot_for(&free, APO_CLSID, None), Slot::Mfx);
+    assert_eq!(slot_for(&free, APO_CLSID, Some(Slot::Mfx)), Slot::Mfx);
+    assert_eq!(slot_for(&free, APO_CLSID, Some(Slot::Gfx)), Slot::Gfx);
+    assert_eq!(slot_for(&taken, APO_CLSID, Some(Slot::Gfx)), Slot::Mfx);
+    let (in_list, _) = install(&free, APO_CLSID, None);
+    assert_eq!(
+        slot_for(&in_list, APO_CLSID, Some(Slot::Gfx)),
+        Slot::Mfx,
+        "where it is"
+    );
+    let (in_gfx, _) = install_in(&free, APO_CLSID, None, Slot::Gfx);
+    assert_eq!(slot_for(&in_gfx, APO_CLSID, None), Slot::Gfx, "where it is");
+}
+
+/// A leftover of ours in the post-mix effect goes, someone else's stays.
+#[test]
+fn a_leftover_in_the_post_mix_effect_is_removed() {
+    let endpoint = Endpoint {
+        fx_key: true,
+        gfx: Some(Value::sz(APO_CLSID)),
+        composite_mfx: Some(list(&[VENDOR])),
+        ..Endpoint::default()
+    };
+    assert_eq!(
+        remove_leftover(&endpoint, APO_CLSID),
+        Endpoint {
+            gfx: None,
+            ..endpoint.clone()
+        }
+    );
+    // Removal with a backup that does not know it (overlay 3.36's).
+    let (_, backup) = install(&Endpoint::default(), APO_CLSID, None);
+    let back = uninstall(&endpoint, &backup, APO_CLSID);
+    assert_eq!(back.gfx, None);
+    let theirs = Endpoint {
+        gfx: Some(Value::sz(VENDOR)),
+        ..endpoint
+    };
+    assert_eq!(remove_leftover(&theirs, APO_CLSID), theirs);
+    assert_eq!(
+        uninstall(&theirs, &backup, APO_CLSID).gfx,
+        Some(Value::sz(VENDOR))
+    );
+}
+
+/// The post-mix effect rewritten by someone else after the installation
+/// (a driver update) is left alone by the removal.
+#[test]
+fn a_post_mix_effect_rewritten_since_is_left_alone() {
+    let (target, backup) = install_in(&Endpoint::default(), APO_CLSID, None, Slot::Gfx);
+    let rewritten = Endpoint {
+        gfx: Some(Value::sz(VENDOR)),
+        ..target
+    };
+    let back = uninstall(&rewritten, &backup, APO_CLSID);
+    assert_eq!(back.gfx, Some(Value::sz(VENDOR)));
+    assert!(back.fx_key, "their value keeps the key");
 }
 
 // ------------------------------------------------------------- properties
@@ -449,9 +609,14 @@ fn endpoint() -> impl Strategy<Value = Endpoint> {
         proptest::option::of(prop_oneof![clsid_list(), garbage()]),
         proptest::option::of(prop_oneof![mode_list(), garbage()]),
         proptest::option::of(prop_oneof![any::<u32>().prop_map(Value::dword), garbage()]),
+        proptest::option::of(prop_oneof![
+            foreign_clsid().prop_map(|c| Value::sz(&c)),
+            Just(Value::sz("")),
+            garbage()
+        ]),
     )
         .prop_map(
-            |(fx_key, fx_others, mfx, composite_mfx, mfx_modes, disable_sysfx)| {
+            |(fx_key, fx_others, mfx, composite_mfx, mfx_modes, disable_sysfx, gfx)| {
                 if fx_key {
                     Endpoint {
                         fx_key,
@@ -459,6 +624,7 @@ fn endpoint() -> impl Strategy<Value = Endpoint> {
                         mfx,
                         composite_mfx,
                         mfx_modes,
+                        gfx,
                         disable_sysfx,
                     }
                 } else {
@@ -591,6 +757,25 @@ proptest! {
         let (_, _, back) = round_trip(&endpoint);
         let after = back.composite_mfx.as_ref().and_then(Value::as_list).unwrap_or_default();
         prop_assert_eq!(count(&after, APO_CLSID), 0);
+    }
+
+    #[test]
+    fn the_post_mix_effect_round_trips_where_it_is_free(endpoint in endpoint()) {
+        prop_assume!(gfx_free(&endpoint, APO_CLSID));
+        let (target, backup) = install_in(&endpoint, APO_CLSID, None, Slot::Gfx);
+        prop_assert_eq!(slot_of(&target, APO_CLSID), Some(Slot::Gfx));
+        prop_assert_eq!(&target.composite_mfx, &endpoint.composite_mfx);
+        prop_assert_eq!(&target.mfx_modes, &endpoint.mfx_modes);
+        let (again, backup_again) = install_in(&target, APO_CLSID, Some(&backup), Slot::Gfx);
+        prop_assert_eq!(&again, &target);
+        prop_assert_eq!(uninstall(&again, &backup_again, APO_CLSID), endpoint);
+    }
+
+    #[test]
+    fn the_composite_list_leaves_the_post_mix_effect_alone(endpoint in endpoint()) {
+        let (target, backup) = install(&endpoint, APO_CLSID, None);
+        prop_assert_eq!(&target.gfx, &endpoint.gfx);
+        prop_assert_eq!(Backup::from_text(&backup.to_text()), Some(backup));
     }
 
     #[test]

@@ -5,7 +5,8 @@
 //!   elevated run of the microphone helper.
 //! - Windows only: the capture endpoints ([`capture_devices`]) and their
 //!   changes ([`CaptureWatch`]), the user's SID ([`current_user_sid`]), an elevated run that waits for the
-//!   exit code ([`run_elevated`]), and [`MicLink`], the overlay's end of the
+//!   exit code ([`run_elevated`]) and the progress it leaves in the registry
+//!   ([`machine_string`]), and [`MicLink`], the overlay's end of the
 //!   microphone APO's shared section (`lc-mic-ring`), with
 //!   [`LocalSection`] standing in for the APO's section in tests.
 //! - The soundboard's engine: [`keys`] (every OS: the push-to-talk key's
@@ -43,6 +44,8 @@ mod link;
 #[cfg(windows)]
 mod loopback;
 #[cfg(windows)]
+mod machine_value;
+#[cfg(windows)]
 mod sessions;
 #[cfg(windows)]
 mod token;
@@ -60,6 +63,8 @@ pub use link::{now_ms, LinkError, LocalSection, MicLink};
 pub use loopback::{
     MicCapture, Packet, ProcessLoopback, CAPTURE_RATE, LOOPBACK_CHANNELS, MIC_CHANNELS,
 };
+#[cfg(windows)]
+pub use machine_value::machine_string;
 #[cfg(windows)]
 pub use sessions::{
     capture_sessions, process_path, processes, render_sessions, AudioSession, ProcessEntry,

@@ -15,6 +15,9 @@ path = "src/main.rs"
 lc-mic-ring.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+# The check after an installation opens the microphones and reads the APO's
+# section, as the overlay does.
+lc-win-audio.workspace = true
 sha2.workspace = true
 windows-core = "0.62"
 windows = { version = "0.62", features = [
@@ -24,6 +27,7 @@ windows = { version = "0.62", features = [
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Registry",
+    "Win32_System_Services",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_UI_Shell",

@@ -296,13 +296,11 @@ mod tests {
         let _real = super::super::fake::real_hklm();
         let system = system_dir();
         assert!(system.is_absolute(), "{}", system.display());
-        for tool in ["icacls.exe", "sc.exe", "net.exe"] {
-            assert!(
-                system.join(tool).is_file(),
-                "{tool} not in {}",
-                system.display()
-            );
-        }
+        assert!(
+            system.join("icacls.exe").is_file(),
+            "icacls.exe not in {}",
+            system.display()
+        );
         let data = data_dir().unwrap();
         let dll = dll_dir().unwrap();
         assert!(

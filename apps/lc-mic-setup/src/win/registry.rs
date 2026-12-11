@@ -10,8 +10,10 @@ use lc_mic_ring::install::{
     APO_CLSID, REGISTRY_KEY, VALUE_APO_VERSION, VALUE_DISABLED, VALUE_DLL_PATH, VALUE_USER_SID,
 };
 use lc_mic_setup::cli::{parse_endpoint, EndpointId};
-use lc_mic_setup::plan::{Endpoint, Value, COMPOSITE_MFX, DISABLE_SYSFX, MFX, MFX_MODES};
-use lc_mic_setup::status::LastFailure;
+use lc_mic_setup::plan::{
+    Endpoint, Slot, Value, COMPOSITE_MFX, DISABLE_SYSFX, GFX, MFX, MFX_MODES,
+};
+use lc_mic_setup::status::{LastFailure, Progress, PROGRESS_KEY, VALUE_PROGRESS};
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_FILE_NOT_FOUND, ERROR_NOT_ALL_ASSIGNED, HANDLE, LUID,
 };
@@ -36,6 +38,10 @@ const CAPTURE_ID_PREFIX: &str = "{0.0.1.00000000}.";
 /// Value of a microphone's key under [`backups_path`]: the endpoint's
 /// values before the installation (`Backup::to_text`).
 pub const VALUE_BACKUP: &str = "Backup";
+/// Value of a microphone's key under [`backups_path`] (`REG_DWORD` 1): the
+/// APO was seen running on it since its values were last written, under
+/// the driver kept beside it ([`VALUE_DRIVER`]).
+pub const VALUE_CHECKED: &str = "Checked";
 
 pub type Res<T> = Result<T, String>;
 
@@ -325,7 +331,7 @@ pub fn read_endpoint(guid: &str) -> Res<Endpoint> {
         Mode::Read,
     )?;
     let props = open(&format!(r"{}\Properties", endpoint_path(guid)), Mode::Read)?;
-    let tracked = [MFX, COMPOSITE_MFX, MFX_MODES];
+    let tracked = [MFX, COMPOSITE_MFX, MFX_MODES, GFX];
     Ok(Endpoint {
         fx_key: fx.is_some(),
         fx_others: fx.as_ref().is_some_and(|k| {
@@ -336,6 +342,7 @@ pub fn read_endpoint(guid: &str) -> Res<Endpoint> {
         mfx: fx.as_ref().and_then(|k| k.get(MFX)),
         composite_mfx: fx.as_ref().and_then(|k| k.get(COMPOSITE_MFX)),
         mfx_modes: fx.as_ref().and_then(|k| k.get(MFX_MODES)),
+        gfx: fx.as_ref().and_then(|k| k.get(GFX)),
         disable_sysfx: props.as_ref().and_then(|k| k.get(DISABLE_SYSFX)),
     })
 }
@@ -348,6 +355,7 @@ pub fn write_endpoint(guid: &str, current: &Endpoint, target: &Endpoint) -> Res<
         for (name, before, after) in [
             (COMPOSITE_MFX, &current.composite_mfx, &target.composite_mfx),
             (MFX_MODES, &current.mfx_modes, &target.mfx_modes),
+            (GFX, &current.gfx, &target.gfx),
         ] {
             if before != after {
                 fx.put(name, after.as_ref())?;
@@ -359,6 +367,7 @@ pub fn write_endpoint(guid: &str, current: &Endpoint, target: &Endpoint) -> Res<
         if let Some(fx) = open(&fx_path, Mode::Restore)? {
             fx.delete(COMPOSITE_MFX)?;
             fx.delete(MFX_MODES)?;
+            fx.delete(GFX)?;
             let empty = fx.names().is_empty();
             drop(fx);
             if empty {
@@ -468,7 +477,8 @@ pub fn read_ours() -> Res<Option<Installed>> {
 }
 
 /// One key per microphone the APO is installed on, named by its `{guid}`,
-/// under our key: its backup (`Backup::to_text`) in [`VALUE_BACKUP`].
+/// under our key: its backup (`Backup::to_text`) in [`VALUE_BACKUP`], and
+/// [`VALUE_CHECKED`] once the APO was seen running there.
 pub fn backups_path() -> String {
     format!(r"{REGISTRY_KEY}\Endpoints")
 }
@@ -533,6 +543,68 @@ pub fn delete_backup(guid: &str) -> Res<()> {
     drop_old_record(guid)
 }
 
+/// Records whether the APO was seen running on `guid`, beside its backup
+/// (written first), with the driver it ran under.
+pub fn set_checked(guid: &str, checked: bool) -> Res<()> {
+    let driver = if checked { driver_of(guid)? } else { None };
+    let key = open(&format!(r"{}\{guid}", backups_path()), Mode::Write)?.ok_or("backup key")?;
+    key.put(VALUE_CHECKED, checked.then(|| Value::dword(1)).as_ref())?;
+    key.put(VALUE_DRIVER, driver.as_deref().map(Value::sz).as_ref())
+}
+
+/// True when the APO was seen running on `guid` since it was written,
+/// under the driver it has now: a new driver may build its chain
+/// otherwise.
+pub fn is_checked(guid: &str) -> Res<bool> {
+    let Some(key) = open(&format!(r"{}\{guid}", backups_path()), Mode::Read)? else {
+        return Ok(false);
+    };
+    let checked = key.get_dword(VALUE_CHECKED).is_some_and(|value| value != 0);
+    Ok(checked && key.get_sz(VALUE_DRIVER) == driver_of(guid)?)
+}
+
+// ------------------------------------------------------------ slots
+
+/// Value of a microphone's key under [`slots_path`]: where the APO runs on
+/// it, when that is not the composite list (`Slot::name`).
+pub const VALUE_SLOT: &str = "Slot";
+
+/// One key per microphone the APO ran on in its post-mix effect only,
+/// named by its `{guid}`, under our key: it keeps that place when it is
+/// ticked again, without trying the composite list first, while its driver
+/// stays the one kept beside it ([`VALUE_DRIVER`]).
+pub fn slots_path() -> String {
+    format!(r"{REGISTRY_KEY}\Slots")
+}
+
+/// The place learned for `guid`, unless it was learned under another
+/// driver: a new driver may run the composite list.
+pub fn read_slot(guid: &str) -> Res<Option<Slot>> {
+    let Some(key) = open(&format!(r"{}\{guid}", slots_path()), Mode::Read)? else {
+        return Ok(None);
+    };
+    let slot = key
+        .get_sz(VALUE_SLOT)
+        .and_then(|name| Slot::from_name(&name));
+    let driver = driver_of(guid)?;
+    Ok(slot.filter(|_| key.get_sz(VALUE_DRIVER) == driver))
+}
+
+/// Records `slot` for `guid` with its driver now; the composite list, the
+/// default, is recorded as nothing.
+pub fn write_slot(guid: &str, slot: Slot) -> Res<()> {
+    let path = format!(r"{}\{guid}", slots_path());
+    match slot {
+        Slot::Mfx => delete_tree(&path),
+        Slot::Gfx => {
+            let driver = driver_of(guid)?;
+            let key = open(&path, Mode::Write)?.ok_or("slot key")?;
+            key.set(VALUE_SLOT, &Value::sz(slot.name()))?;
+            key.put(VALUE_DRIVER, driver.as_deref().map(Value::sz).as_ref())
+        }
+    }
+}
+
 pub fn write_ours(values: &[(&str, Option<Value>)]) -> Res<()> {
     let key = open(REGISTRY_KEY, Mode::Write)?.ok_or("LiveChat key")?;
     for (name, value) in values {
@@ -557,6 +629,123 @@ fn delete_with_empty_parent(path: &str) -> Res<()> {
         }
     }
     Ok(())
+}
+
+// ------------------------------------------------------------ refusals
+
+/// `DEVPKEY_Device_ConfigurationId` in a capture endpoint's `Properties`
+/// (`REG_SZ`, `<inf>:<hash>:<section>:<version>:<hardware id>`): it changes
+/// whenever the microphone's driver does.
+pub const DRIVER_CONFIGURATION: &str = "{83da6326-97a6-4088-9453-a1923f573b29},3";
+/// Value of a refused microphone's key under [`refusals_path`], of a
+/// learned place's under [`slots_path`] and beside [`VALUE_CHECKED`]: the
+/// microphone's [`DRIVER_CONFIGURATION`] then (missing when Windows gave
+/// none).
+pub const VALUE_DRIVER: &str = "Driver";
+
+/// One key per microphone Windows ran no effect on, named by its `{guid}`,
+/// under our key: gone with the installation record.
+pub fn refusals_path() -> String {
+    format!(r"{REGISTRY_KEY}\Refused")
+}
+
+/// The driver of capture endpoint `guid`, as Windows describes it.
+pub fn driver_of(guid: &str) -> Res<Option<String>> {
+    Ok(
+        open(&format!(r"{}\Properties", endpoint_path(guid)), Mode::Read)?
+            .and_then(|key| key.get_sz(DRIVER_CONFIGURATION)),
+    )
+}
+
+pub fn write_refusal(guid: &str, driver: Option<&str>) -> Res<()> {
+    open(&format!(r"{}\{guid}", refusals_path()), Mode::Write)?
+        .ok_or("refusal key")?
+        .put(VALUE_DRIVER, driver.map(Value::sz).as_ref())
+}
+
+pub fn delete_refusal(guid: &str) -> Res<()> {
+    delete_tree(&format!(r"{}\{guid}", refusals_path()))
+}
+
+/// Every refused microphone, by `{guid}` (sorted), with the driver it was
+/// refused with.
+pub fn read_refusals() -> Res<Vec<(String, Option<String>)>> {
+    let mut refusals = Vec::new();
+    if let Some(key) = open(&refusals_path(), Mode::Read)? {
+        for name in key.subkeys() {
+            let Some(id) = endpoint_id(&name) else {
+                continue;
+            };
+            let driver = open(&format!(r"{}\{name}", refusals_path()), Mode::Read)?
+                .and_then(|key| key.get_sz(VALUE_DRIVER));
+            refusals.push((id.guid, driver));
+        }
+    }
+    refusals.sort();
+    Ok(refusals)
+}
+
+// ------------------------------------------------------------ silences
+
+/// Value of a silent microphone's key under [`silences_path`]: how many
+/// checks found it open with no reader of the APO anywhere, under the
+/// driver kept beside it ([`VALUE_DRIVER`]).
+pub const VALUE_TRIES: &str = "Tries";
+
+/// One key per microphone the APO never started on while nothing proved
+/// it loads anywhere, named by its `{guid}`, under our key: gone with the
+/// installation record.
+pub fn silences_path() -> String {
+    format!(r"{REGISTRY_KEY}\Silent")
+}
+
+/// How many checks found `guid` silent under its driver now (none under
+/// another driver).
+pub fn silences(guid: &str) -> Res<u32> {
+    let Some(key) = open(&format!(r"{}\{guid}", silences_path()), Mode::Read)? else {
+        return Ok(0);
+    };
+    let driver = driver_of(guid)?;
+    Ok(if key.get_sz(VALUE_DRIVER) == driver {
+        key.get_dword(VALUE_TRIES).unwrap_or(0)
+    } else {
+        0
+    })
+}
+
+/// Counts one more silence of `guid` under its driver now: the count.
+pub fn add_silence(guid: &str) -> Res<u32> {
+    let tries = silences(guid)?.saturating_add(1);
+    let driver = driver_of(guid)?;
+    let key = open(&format!(r"{}\{guid}", silences_path()), Mode::Write)?.ok_or("silence key")?;
+    key.set(VALUE_TRIES, &Value::dword(tries))?;
+    key.put(VALUE_DRIVER, driver.as_deref().map(Value::sz).as_ref())?;
+    Ok(tries)
+}
+
+pub fn delete_silence(guid: &str) -> Res<()> {
+    delete_tree(&format!(r"{}\{guid}", silences_path()))
+}
+
+// ------------------------------------------------------------ progress
+
+/// Leaves `progress` for the overlay, or clears it (`None`), with
+/// `SOFTWARE\LiveChat` when left empty.
+pub fn write_progress(progress: Option<&Progress>) -> Res<()> {
+    match progress {
+        Some(progress) => open(PROGRESS_KEY, Mode::Write)?
+            .ok_or("progress key")?
+            .set(VALUE_PROGRESS, &Value::sz(&progress.to_value())),
+        None => delete_with_empty_parent(PROGRESS_KEY),
+    }
+}
+
+/// The progress left in the registry, if any (the overlay reads it itself).
+#[cfg(test)]
+pub fn read_progress() -> Res<Option<Progress>> {
+    Ok(open(PROGRESS_KEY, Mode::Read)?
+        .and_then(|key| key.get_sz(VALUE_PROGRESS))
+        .and_then(|value| Progress::from_value(&value)))
 }
 
 // ------------------------------------------------------------ last failure
@@ -601,6 +790,7 @@ mod tests {
     use super::super::fake::{elevated, endpoint, list, Hklm};
     use super::*;
     use lc_mic_setup::plan::{self, MODE_DEFAULT};
+    use lc_mic_setup::status::Phase;
 
     const GUID: &str = "{6e0a2d4c-1b7f-4a39-9c2e-5d8b7f1a0c33}";
     /// A manufacturer's effect.
@@ -681,6 +871,7 @@ mod tests {
                 (MFX, Value::sz(VENDOR)),
                 (COMPOSITE_MFX, list(&[VENDOR])),
                 (MFX_MODES, list(&[MODE_DEFAULT])),
+                (GFX, Value::sz(VENDOR)),
             ]),
             &[(DISABLE_SYSFX, Value::dword(1))],
         );
@@ -692,6 +883,7 @@ mod tests {
                 mfx: Some(Value::sz(VENDOR)),
                 composite_mfx: Some(list(&[VENDOR])),
                 mfx_modes: Some(list(&[MODE_DEFAULT])),
+                gfx: Some(Value::sz(VENDOR)),
                 disable_sysfx: Some(Value::dword(1)),
             }
         );
@@ -735,6 +927,10 @@ mod tests {
             ),
             (Some(vec![]), vec![]),
             (None, vec![(DISABLE_SYSFX, Value::dword(0))]),
+            (
+                Some(vec![(GFX, Value::sz(VENDOR))]),
+                vec![(DISABLE_SYSFX, Value::dword(1))],
+            ),
         ]
     }
 
@@ -762,6 +958,51 @@ mod tests {
             write_endpoint(GUID, &installed, &back).unwrap();
             assert_eq!(read_endpoint(GUID).unwrap(), original, "{fx:?} {props:?}");
         }
+    }
+
+    /// The post-mix effect, on every shape where it is free: written, then
+    /// removed whole.
+    #[test]
+    fn the_post_mix_effect_goes_in_and_out_through_the_registry() {
+        for (fx, props) in shapes() {
+            let _hklm = Hklm::new();
+            endpoint(GUID, fx.as_deref(), &props);
+            let original = read_endpoint(GUID).unwrap();
+            if !plan::gfx_free(&original, APO_CLSID) {
+                continue;
+            }
+            let (target, backup) = plan::install_in(&original, APO_CLSID, None, Slot::Gfx);
+            write_endpoint(GUID, &original, &target).unwrap();
+            let installed = read_endpoint(GUID).unwrap();
+            assert_eq!(installed, target, "{fx:?} {props:?}");
+            assert_eq!(plan::slot_of(&installed, APO_CLSID), Some(Slot::Gfx));
+            let back = plan::uninstall(&installed, &backup, APO_CLSID);
+            write_endpoint(GUID, &installed, &back).unwrap();
+            assert_eq!(read_endpoint(GUID).unwrap(), original, "{fx:?} {props:?}");
+        }
+    }
+
+    /// The marks kept beside a microphone's backup: seen running, and the
+    /// place it runs in when that is the post-mix effect.
+    #[test]
+    fn the_check_and_the_place_of_a_microphone_are_kept() {
+        let _hklm = Hklm::new();
+        assert!(!is_checked(GUID).unwrap());
+        write_backup(GUID, "text").unwrap();
+        set_checked(GUID, true).unwrap();
+        assert!(is_checked(GUID).unwrap());
+        set_checked(GUID, false).unwrap();
+        assert!(!is_checked(GUID).unwrap());
+        set_checked(GUID, true).unwrap();
+        delete_backup(GUID).unwrap();
+        assert!(!is_checked(GUID).unwrap(), "goes with the backup");
+        assert_eq!(read_slot(GUID).unwrap(), None);
+        write_slot(GUID, Slot::Gfx).unwrap();
+        assert_eq!(read_slot(GUID).unwrap(), Some(Slot::Gfx));
+        write_slot(GUID, Slot::Mfx).unwrap();
+        assert_eq!(read_slot(GUID).unwrap(), None);
+        let key = format!(r"{}\{GUID}", slots_path());
+        assert!(open(&key, Mode::Read).unwrap().is_none(), "nothing left");
     }
 
     #[test]
@@ -1063,6 +1304,59 @@ mod tests {
             .set(VALUE_LAST_FAILURE, &Value::sz("not a failure"))
             .unwrap();
         assert_eq!(read_failure().unwrap(), None);
+    }
+
+    /// The overlay reads the progress while the elevated command runs; the
+    /// command clears it at its end, without leaving `SOFTWARE\LiveChat`
+    /// behind on a PC with nothing else of ours.
+    #[test]
+    fn the_progress_reads_back_and_leaves_with_its_empty_parent() {
+        let parent = PROGRESS_KEY.rsplit_once('\\').unwrap().0;
+        let _hklm = Hklm::new();
+        let checking = Progress {
+            at: 1_765_000_000,
+            phase: Phase::Checking,
+        };
+        write_progress(Some(&checking)).unwrap();
+        assert_eq!(read_progress().unwrap(), Some(checking));
+        write_progress(None).unwrap();
+        assert_eq!(read_progress().unwrap(), None);
+        assert!(open(parent, Mode::Read).unwrap().is_none());
+        write_ours(&[(VALUE_APO_VERSION, dword(1))]).unwrap();
+        write_progress(Some(&checking)).unwrap();
+        write_progress(None).unwrap();
+        assert!(read_ours().unwrap().is_some(), "the record stays");
+    }
+
+    #[test]
+    fn a_refusal_keeps_the_driver_it_was_refused_with() {
+        let _hklm = Hklm::new();
+        endpoint(
+            GUID,
+            None,
+            &[(DRIVER_CONFIGURATION, Value::sz("oem48.inf:1:S.NT:1.0:ROOT"))],
+        );
+        assert_eq!(
+            driver_of(GUID).unwrap().as_deref(),
+            Some("oem48.inf:1:S.NT:1.0:ROOT")
+        );
+        write_refusal(GUID, driver_of(GUID).unwrap().as_deref()).unwrap();
+        let other = "{aaaaaaaa-1111-2222-3333-444444444444}";
+        write_refusal(other, None).unwrap();
+        assert_eq!(
+            read_refusals().unwrap(),
+            [
+                (
+                    GUID.to_owned(),
+                    Some("oem48.inf:1:S.NT:1.0:ROOT".to_owned())
+                ),
+                (other.to_owned(), None),
+            ]
+        );
+        delete_refusal(GUID).unwrap();
+        delete_refusal(GUID).unwrap();
+        assert_eq!(read_refusals().unwrap(), [(other.to_owned(), None)]);
+        assert_eq!(driver_of(other).unwrap(), None, "no endpoint, no driver");
     }
 
     #[test]

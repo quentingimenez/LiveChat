@@ -203,6 +203,7 @@ fn every_exit_code_is_distinct_and_reads_back() {
         Exit::Registry,
         Exit::Files,
         Exit::Services,
+        Exit::NotLoaded,
     ];
     let codes: Vec<i32> = all.iter().map(|e| e.code()).collect();
     let mut unique = codes;
@@ -214,6 +215,9 @@ fn every_exit_code_is_distinct_and_reads_back() {
     }
     assert_eq!(Exit::Ok.code(), 0);
     assert_eq!(Exit::Usage.code(), 2);
+    // The overlay reads these numbers from the helper it ships with.
+    assert_eq!(Exit::Services.code(), 9);
+    assert_eq!(Exit::NotLoaded.code(), 10);
     assert_eq!(
         Exit::from_code(1),
         None,

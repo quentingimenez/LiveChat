@@ -4,6 +4,7 @@
 //! files, services and the log go through `System`, so the tests check what
 //! each command asks of them without elevation or an audio restart.
 
+mod check;
 #[cfg(test)]
 mod fake;
 mod files;
@@ -17,9 +18,10 @@ use std::path::{Path, PathBuf};
 use lc_mic_ring::install::{
     APO_CLSID, APO_VERSION, VALUE_APO_VERSION, VALUE_DISABLED, VALUE_DLL_PATH, VALUE_USER_SID,
 };
+use lc_mic_setup::check::Check;
 use lc_mic_setup::cli::{Command, EndpointId, Exit};
-use lc_mic_setup::plan::{self, Backup};
-use lc_mic_setup::status::{self, unix_now, LastFailure, Status};
+use lc_mic_setup::plan::{self, Backup, Slot};
+use lc_mic_setup::status::{self, unix_now, LastFailure, Phase, Progress, Status};
 
 use registry::{dword, sz, Res};
 
@@ -52,10 +54,20 @@ trait System {
     /// loads a new DLL.
     fn restart_engine(&mut self) -> Res<Vec<String>>;
     fn log(&mut self, message: &str);
+    /// Tells the overlay what the command is doing (`None`: it is done).
+    fn progress(&mut self, phase: Option<Phase>);
+    /// Opens each of `endpoints` and watches the APO's section for a
+    /// reader of it (`lc_mic_setup::check`): one answer each, in order.
+    /// `witnesses` are opened beside them, never judged: their readers
+    /// show the APO loads.
+    fn check(&mut self, endpoints: &[EndpointId], witnesses: &[EndpointId]) -> Vec<Check>;
 }
 
 /// This PC.
-struct Machine;
+struct Machine {
+    /// When the command started (`Progress::at`).
+    started: u64,
+}
 
 impl System for Machine {
     fn prepare_data_dir(&mut self) -> Res<()> {
@@ -81,11 +93,25 @@ impl System for Machine {
     }
 
     fn restart_engine(&mut self) -> Res<Vec<String>> {
-        services::restart_engine(&mut services::Sc)
+        services::restart_engine(&mut services::Scm::open()?)
     }
 
     fn log(&mut self, message: &str) {
         files::log(message);
+    }
+
+    fn progress(&mut self, phase: Option<Phase>) {
+        let progress = phase.map(|phase| Progress {
+            at: self.started,
+            phase,
+        });
+        if let Err(message) = registry::write_progress(progress.as_ref()) {
+            files::log(&format!("progress not recorded: {message}"));
+        }
+    }
+
+    fn check(&mut self, endpoints: &[EndpointId], witnesses: &[EndpointId]) -> Vec<Check> {
+        check::check(endpoints, witnesses)
     }
 }
 
@@ -96,19 +122,29 @@ pub fn run(command: &Command) -> Exit {
             return Exit::NotElevated;
         }
     }
-    execute(&mut Machine, command)
+    execute(
+        &mut Machine {
+            started: unix_now(),
+        },
+        command,
+    )
 }
 
 /// Runs `command` once the privileges it needs are held.
 fn execute(system: &mut impl System, command: &Command) -> Exit {
+    if *command == Command::Status {
+        return status();
+    }
+    system.progress(Some(Phase::Applying));
     let result = match command {
-        Command::Status => return status(),
+        Command::Status => Ok(()),
         Command::Install { endpoints, sid } => install(system, endpoints, sid),
         Command::Uninstall => uninstall(system),
         Command::Repair => repair(system),
         Command::Disable => set_disabled(system, true),
         Command::Enable => set_disabled(system, false),
     };
+    system.progress(None);
     // The overlay runs the command elevated and sees only its exit code:
     // the failure goes where `status` reads it, until a command succeeds.
     // « Nothing installed » is an answer, not a failure.
@@ -218,6 +254,7 @@ fn install(system: &mut impl System, endpoints: &[EndpointId], sid: &str) -> Ste
     })?;
     let dll_text = dll.to_string_lossy().into_owned();
     let installed = registry::read_ours().map_err(fail(Exit::Registry))?;
+    let disabled = installed.as_ref().is_some_and(|i| i.disabled);
     // audiodg picks up a new DLL, or a class registered again (repair),
     // only when the engine restarts.
     let reload = new_dll
@@ -242,25 +279,36 @@ fn install(system: &mut impl System, endpoints: &[EndpointId], sid: &str) -> Ste
             changed |= put_back(system, &guid, backup.as_deref())?;
         }
     }
+    // The microphones to check: the ones this run writes, and the ones the
+    // APO was never seen running on. The others, seen running under their
+    // driver now, witness the check: their readers show the APO loads.
+    let mut to_check = Vec::new();
+    let mut witnesses = Vec::new();
     for endpoint in endpoints {
-        let current = registry::read_endpoint(&endpoint.guid).map_err(fail(Exit::Registry))?;
-        let previous = backups
-            .iter()
-            .find(|(guid, _)| *guid == endpoint.guid)
-            .and_then(|(_, text)| text.as_deref())
-            .and_then(Backup::from_text);
-        let (target, backup) = plan::install(&current, APO_CLSID, previous.as_ref());
-        // The backup is stored before the endpoint changes: an interrupted
-        // installation can always be undone.
-        registry::write_backup(&endpoint.guid, &backup.to_text()).map_err(fail(Exit::Registry))?;
-        registry::write_endpoint(&endpoint.guid, &current, &target)
-            .map_err(fail(Exit::Registry))?;
-        changed |= current != target;
+        let guid = &endpoint.guid;
+        let current = registry::read_endpoint(guid).map_err(fail(Exit::Registry))?;
+        let learned = registry::read_slot(guid).map_err(fail(Exit::Registry))?;
+        // Where it is already, so never in both places.
+        let slot = plan::slot_for(&current, APO_CLSID, learned);
+        let previous = backup_of(&backups, guid);
+        let previous = previous.as_deref().and_then(Backup::from_text);
+        let written = equip(guid, &current, slot, previous.as_ref())?;
+        changed |= written;
+        if written || !registry::is_checked(guid).map_err(fail(Exit::Registry))? {
+            to_check.push(endpoint.clone());
+        } else {
+            witnesses.push(endpoint.clone());
+        }
     }
 
-    if changed || reload {
+    // A check judges the streams a restart of this command built: one that
+    // failed earlier left the streams of before, which may well not run
+    // values written since.
+    let checking = !to_check.is_empty() && !disabled;
+    if changed || reload || checking {
         restart(system)?;
     }
+    let silent = check(system, &to_check, &witnesses, disabled)?;
     for note in system.delete_dlls(Some(&dll)) {
         system.log(&note);
     }
@@ -268,7 +316,205 @@ fn install(system: &mut impl System, endpoints: &[EndpointId], sid: &str) -> Ste
         "installed {} (new DLL={new_dll}, endpoints changed={changed})",
         dll.display()
     ));
-    Ok(())
+    if silent.is_empty() {
+        Ok(())
+    } else {
+        Err(fail(Exit::NotLoaded)(format!(
+            "no reader of the APO showed anywhere: {} left equipped, silent",
+            silent.join(", ")
+        )))
+    }
+}
+
+/// The backup text kept for `guid` among `backups`.
+fn backup_of(backups: &[(String, Option<String>)], guid: &str) -> Option<String> {
+    backups
+        .iter()
+        .find(|(known, _)| known == guid)
+        .and_then(|(_, text)| text.clone())
+}
+
+/// Installs the APO on `guid` (its values `current`) in `slot`, the backup
+/// stored first: an interrupted installation can always be undone. True
+/// when a value changed; the APO is then no longer known to run there.
+fn equip(
+    guid: &str,
+    current: &plan::Endpoint,
+    slot: Slot,
+    previous: Option<&Backup>,
+) -> Step<bool> {
+    let (target, backup) = plan::install_in(current, APO_CLSID, previous, slot);
+    registry::write_backup(guid, &backup.to_text()).map_err(fail(Exit::Registry))?;
+    registry::write_endpoint(guid, current, &target).map_err(fail(Exit::Registry))?;
+    let changed = *current != target;
+    if changed {
+        registry::set_checked(guid, false).map_err(fail(Exit::Registry))?;
+    }
+    Ok(changed)
+}
+
+/// Puts `guid` back as it was and refuses it while its driver stays the
+/// same: Windows runs no effect of ours on it. True when its enhancements
+/// went back off (the streams the restart built had them on).
+fn refuse(system: &mut impl System, guid: &str, backup: Option<&str>) -> Step<bool> {
+    let before = registry::read_endpoint(guid).map_err(fail(Exit::Registry))?;
+    put_back(system, guid, backup)?;
+    let after = registry::read_endpoint(guid).map_err(fail(Exit::Registry))?;
+    let driver = registry::driver_of(guid).map_err(fail(Exit::Registry))?;
+    registry::write_refusal(guid, driver.as_deref()).map_err(fail(Exit::Registry))?;
+    registry::write_slot(guid, Slot::Mfx).map_err(fail(Exit::Registry))?;
+    registry::delete_silence(guid).map_err(fail(Exit::Registry))?;
+    system.log(&format!(
+        "endpoint {guid} refused: Windows runs no effect on it (driver {})",
+        driver.as_deref().unwrap_or("unknown")
+    ));
+    Ok(after.disable_sysfx != before.disable_sysfx)
+}
+
+/// Checks that the APO runs on each microphone of `endpoints`, the engine
+/// restarted since they were written. One that runs is no longer refused,
+/// and keeps its place for the next time. One Windows runs no effect on in
+/// the composite list gets the post-mix effect instead, when free, with
+/// one more restart and check for all of those; one that runs in neither
+/// is put back as it was and refused while its driver stays the same.
+/// A silence is a refusal only once the APO is proven to run on this PC
+/// (`Check::Refused`, or a reader in either round, `witnesses` included):
+/// one unseen (`Check::Unseen`) tries the post-mix effect all the same
+/// and, unseen there too, goes back to the place it was equipped in. One
+/// unseen where it could not move is refused once the second round
+/// proves the APO loads. With no proof at all, the unseen ones stay
+/// equipped, silent (`registry::add_silence`): their IDs are returned.
+/// Two rounds at most: nothing the second round tries is moved again, so
+/// no state of the registry makes the helper restart the engine forever;
+/// one restart after each round, for all it changed, so three cuts at
+/// most with the one before the first check.
+/// Nothing is checked while the component is `disabled`: the APO then
+/// takes no slot of the section.
+fn check(
+    system: &mut impl System,
+    endpoints: &[EndpointId],
+    witnesses: &[EndpointId],
+    disabled: bool,
+) -> Step<Vec<String>> {
+    if endpoints.is_empty() {
+        return Ok(Vec::new());
+    }
+    if disabled {
+        system.log("microphones not checked: the component is disabled");
+        return Ok(Vec::new());
+    }
+    let mut round = endpoints.to_vec();
+    // A reader seen in any round proves the DLL loads on this PC: a later
+    // silence is then the place's.
+    let mut proven = false;
+    // Moved to the post-mix effect while nothing proved the APO runs.
+    let mut moved_unseen: Vec<String> = Vec::new();
+    // Unseen while nothing proved it yet: refused if a later round does.
+    let mut unseen = Vec::new();
+    for last in [false, true] {
+        system.progress(Some(Phase::Checking));
+        let checks = system.check(&round, witnesses);
+        proven |= checks
+            .iter()
+            .any(|check| matches!(check, Check::Runs | Check::Refused));
+        let backups = registry::read_backups().map_err(fail(Exit::Registry))?;
+        let mut again = Vec::new();
+        // Putting the enhancements of a microphone back off changes the
+        // streams the restart built: one more restart for that too.
+        let mut restart_again = false;
+        for (endpoint, check) in round.iter().zip(checks) {
+            let guid = &endpoint.guid;
+            let current = registry::read_endpoint(guid).map_err(fail(Exit::Registry))?;
+            let slot = plan::slot_of(&current, APO_CLSID);
+            let check = match check {
+                Check::Unseen if proven => Check::Refused,
+                other => other,
+            };
+            let unproven = check == Check::Unseen;
+            match check {
+                Check::Runs => {
+                    registry::set_checked(guid, true).map_err(fail(Exit::Registry))?;
+                    registry::delete_refusal(guid).map_err(fail(Exit::Registry))?;
+                    registry::delete_silence(guid).map_err(fail(Exit::Registry))?;
+                    if let Some(slot) = slot {
+                        registry::write_slot(guid, slot).map_err(fail(Exit::Registry))?;
+                    }
+                    system.log(&format!(
+                        "endpoint {guid}: the APO runs ({})",
+                        slot.map_or("nowhere", Slot::name)
+                    ));
+                }
+                Check::Unchecked(why) => {
+                    system.log(&format!("endpoint {guid} not checked: {why}"));
+                }
+                Check::Refused | Check::Unseen
+                    if !last && slot == Some(Slot::Mfx) && plan::gfx_free(&current, APO_CLSID) =>
+                {
+                    if unproven {
+                        moved_unseen.push(guid.clone());
+                    }
+                    put_back(system, guid, backup_of(&backups, guid).as_deref())?;
+                    let restored = registry::read_endpoint(guid).map_err(fail(Exit::Registry))?;
+                    equip(guid, &restored, Slot::Gfx, None)?;
+                    system.log(&format!(
+                        "endpoint {guid}: no effect in the composite list, trying the post-mix effect"
+                    ));
+                    again.push(endpoint.clone());
+                    restart_again = true;
+                }
+                Check::Refused => {
+                    restart_again |= refuse(system, guid, backup_of(&backups, guid).as_deref())?;
+                }
+                // Nothing proves the APO loads yet: not refused. The
+                // composite list it was equipped in is put back.
+                Check::Unseen => {
+                    if moved_unseen.contains(guid) {
+                        put_back(system, guid, backup_of(&backups, guid).as_deref())?;
+                        let restored =
+                            registry::read_endpoint(guid).map_err(fail(Exit::Registry))?;
+                        equip(guid, &restored, Slot::Mfx, None)?;
+                    }
+                    unseen.push(endpoint.clone());
+                }
+            }
+        }
+        // Proven now, the silences of an earlier round, where nothing
+        // could move, were their places': refused before the restart of
+        // this round, which serves them too.
+        if proven {
+            for endpoint in unseen.drain(..) {
+                restart_again |= refuse(
+                    system,
+                    &endpoint.guid,
+                    backup_of(&backups, &endpoint.guid).as_deref(),
+                )?;
+            }
+        }
+        if restart_again {
+            system.progress(Some(Phase::Applying));
+            restart(system)?;
+        }
+        if again.is_empty() {
+            break;
+        }
+        round = again;
+    }
+    // Left here, the silences no round proved to be their places'.
+    let mut silent = Vec::new();
+    for endpoint in unseen {
+        let guid = &endpoint.guid;
+        let slot = plan::slot_of(
+            &registry::read_endpoint(guid).map_err(fail(Exit::Registry))?,
+            APO_CLSID,
+        );
+        let tries = registry::add_silence(guid).map_err(fail(Exit::Registry))?;
+        system.log(&format!(
+            "endpoint {guid} silent: no reader of the APO anywhere (left in {}, silence {tries})",
+            slot.map_or("nowhere", Slot::name)
+        ));
+        silent.push(endpoint.id);
+    }
+    Ok(silent)
 }
 
 fn uninstall(system: &mut impl System) -> Step<()> {
@@ -342,6 +588,33 @@ fn read_status() -> Res<Status> {
             lost.extend(registry::endpoint_id(&guid).map(|id| id.id));
         }
     }
+    // A refusal lapses when the driver changes: the microphone may be
+    // tried again. Without a driver to tie it to, it cannot last.
+    let mut refused = Vec::new();
+    let mut refused_retry = Vec::new();
+    for (guid, driver) in registry::read_refusals()? {
+        if equipped.contains(&guid) || !registry::endpoint_exists(&guid)? {
+            continue;
+        }
+        let list = match driver {
+            None => &mut refused_retry,
+            Some(driver) if registry::driver_of(&guid)?.as_ref() == Some(&driver) => &mut refused,
+            Some(_) => continue,
+        };
+        list.extend(registry::endpoint_id(&guid).map(|id| id.id));
+    }
+    let (mut unchecked, mut silent, mut silent_again) = (Vec::new(), Vec::new(), Vec::new());
+    for guid in &equipped {
+        if registry::is_checked(guid)? {
+            continue;
+        }
+        let list = match registry::silences(guid)? {
+            0 => &mut unchecked,
+            1 => &mut silent,
+            _ => &mut silent_again,
+        };
+        list.extend(registry::endpoint_id(guid).map(|id| id.id));
+    }
     Ok(Status {
         bundled_version: APO_VERSION,
         registered,
@@ -354,7 +627,12 @@ fn read_status() -> Res<Status> {
             .iter()
             .filter_map(|guid| registry::endpoint_id(guid).map(|id| id.id))
             .collect(),
+        unchecked,
         lost,
+        refused,
+        refused_retry,
+        silent,
+        silent_again,
         last_failure: registry::read_failure()?,
     })
 }

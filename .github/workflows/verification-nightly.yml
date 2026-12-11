@@ -372,10 +372,14 @@ jobs:
           DEBIAN_FRONTEND=noninteractive sudo apt-get install -y --no-install-recommends pkg-config libfontconfig1-dev
       # Many ignored tests shell out to the real binaries instead of linking
       # them: ffmpeg/ffprobe for the media tests, yt-dlp for the downloads.
-      - name: Install ffmpeg and yt-dlp
+      - name: Install ffmpeg
         run: |
           sudo apt-get update
-          DEBIAN_FRONTEND=noninteractive sudo apt-get install -y --no-install-recommends ffmpeg yt-dlp
+          DEBIAN_FRONTEND=noninteractive sudo apt-get install -y --no-install-recommends ffmpeg
+      # The yt-dlp of production, pinned in deploy/server.Dockerfile (same step
+      # as media-ffmpeg), not the older one of the distribution.
+      - name: Install production's yt-dlp
+        run: bash scripts/ci/install-production-ytdlp.sh "$RUNNER_TEMP/yt-dlp"
       - name: Install stable toolchain
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
       - name: Cache cargo

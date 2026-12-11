@@ -48,9 +48,11 @@
   pas le stage `--mutants` du 20/11 (§5).
 - **`ignored`** : ubuntu-latest, `cargo nextest run -p lc-media -p lc-server -p xtask
   --all-features --locked --run-ignored only --no-fail-fast -E "$NEXTEST_FILTER"`
-  (FFmpeg et yt-dlp installés par apt). `NEXTEST_FILTER` est posé par le step `Select`
+  (FFmpeg installé par apt, yt-dlp de production par
+  `scripts/ci/install-production-ytdlp.sh`, version et SHA-256 lus dans
+  `deploy/server.Dockerfile`). `NEXTEST_FILTER` est posé par le step `Select`
   depuis [`scripts/release/ignored-nightly-tests.json`](../../scripts/release/ignored-nightly-tests.json),
-  qui inventorie et classe les 116 tests ignorés : 92 déterministes exécutés chaque nuit,
+  qui inventorie et classe les 118 tests ignorés : 94 déterministes exécutés chaque nuit,
   24 qui exigent un service externe ou des credentials (tikwm/TikTok, CDN TikTok, X,
   Tenor, Giphy, Imgur, YouTube, Dailymotion, images Brave, test-videos.co.uk,
   gateway Discord, directs réels (relais d'un live TikTok, YouTube ou Twitch)). Le run

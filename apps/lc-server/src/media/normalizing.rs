@@ -52,9 +52,6 @@ const PROBE_RETRY_BYTES: u64 = 8 * 1024 * 1024;
 const DECISION_POLL: Duration = Duration::from_millis(100);
 /// Delay between two searches while a window waits for its position.
 const CUT_POLL: Duration = Duration::from_millis(100);
-/// Furthest from zero that a sound in its own file starts, next to a source that
-/// is entered, microseconds.
-const MAX_AUDIO_START_US: u64 = 30_000;
 /// Longest wait for the crop reading once the first fragment exists: the play
 /// starts with the whole picture rather than wait longer. The reading runs from
 /// the first byte, next to the meter, and is mostly done by then.
@@ -800,6 +797,7 @@ impl NormalizingSource {
                 OutputInputs::Split {
                     video: feed(&acquired.main),
                     audio: audio.path().to_path_buf(),
+                    origin_us: split_origin(&probed),
                 }
             }
             None => OutputInputs::Single {
@@ -949,6 +947,7 @@ impl NormalizingSource {
                 Some(audio) => OutputInputs::Split {
                     video: main,
                     audio: audio.path().to_path_buf(),
+                    origin_us: split_origin(&shared.probed),
                 },
                 None => OutputInputs::Single { from: main },
             },
@@ -1236,7 +1235,8 @@ fn feed(file: &GrowingFile) -> InputFeed {
 ///
 /// ffmpeg would decode a piped source from its start: an MP4 is entered at the
 /// position instead, once it was downloaded up to there. Positions count from
-/// the start of the source, as when ffmpeg reads it whole.
+/// the start of the source, as when ffmpeg reads it whole; a sound apart is
+/// read on the same clock (see [`split_origin`]).
 async fn enter_source(shared: &Shared, start_cs: u64) -> Option<InputFeed> {
     let source = &shared.acquired.main;
     let mut search = CutSearch::new(start_cs, micros(shared.probed.start_sec?));
@@ -1244,8 +1244,7 @@ async fn enter_source(shared: &Shared, start_cs: u64) -> Option<InputFeed> {
         match advance(&mut search, source).await {
             CutState::Found(cut) => {
                 let file = source.clone();
-                let usable = audio_starts_with_the_source(shared).await;
-                return usable.then_some(InputFeed::Cut { file, cut });
+                return Some(InputFeed::Cut { file, cut });
             }
             // ffmpeg finds nothing near the start of a pipe that it already
             // read: with a sound apart, the window would go on without picture.
@@ -1259,17 +1258,13 @@ async fn enter_source(shared: &Shared, start_cs: u64) -> Option<InputFeed> {
     None
 }
 
-/// Whether a sound in its own file starts at zero: it keeps its dates next to a
-/// cut, which starts there.
-async fn audio_starts_with_the_source(shared: &Shared) -> bool {
-    let Some(audio) = &shared.acquired.audio else {
-        return true;
-    };
-    let probed = shared.processes.probe_growing(&shared.config, audio).await;
-    probed
-        .ok()
-        .and_then(|probed| probed.start_sec)
-        .is_some_and(|start| micros(start).unsigned_abs() <= MAX_AUDIO_START_US)
+/// Where the picture of a split source starts, on the dates its sound file
+/// shares (`probed` is its main file, the picture): every output counts from
+/// it, as from the start of a file of both. A sound that starts later stays
+/// late, and the one before the picture is not played. Unknown, the dates are
+/// taken as they are.
+fn split_origin(probed: &ProbeInfo) -> i64 {
+    probed.start_sec.map_or(0, micros)
 }
 
 /// Seconds as microseconds.

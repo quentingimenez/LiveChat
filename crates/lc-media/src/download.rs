@@ -794,6 +794,17 @@ pub(crate) fn ytdlp_common_args(
     args
 }
 
+/// What the merge of a picture and a sound in two files asks of ffmpeg: both
+/// keep their dates (`-copyts`), all moved together so that the first is at
+/// zero. Left to ffmpeg, each file would count from its own start, and a sound
+/// that starts after its picture in its file would come out with it.
+const MERGE_KEEPS_DATES: [&str; 4] = [
+    "--postprocessor-args",
+    "Merger+ffmpeg_i1:-copyts",
+    "--postprocessor-args",
+    "Merger+ffmpeg_o:-avoid_negative_ts make_zero",
+];
+
 /// Construit les arguments `yt-dlp` (hors cookies et sortie).
 pub fn build_ytdlp_args(
     config: &MediaConfig,
@@ -824,6 +835,7 @@ pub fn build_ytdlp_args(
     if options.merge {
         args.push("--merge-output-format".to_string());
         args.push("mp4".to_string());
+        args.extend(MERGE_KEEPS_DATES.map(String::from));
     }
     args.push("-o".to_string());
     args.push(temp_dir.join("download.%(ext)s").display().to_string());
@@ -2104,6 +2116,14 @@ mod tests {
             .expect("print du chemin");
         assert!(title_print < path_print, "ordre des --print : {args:?}");
         assert!(args.contains(&"--merge-output-format".to_string()));
+        // The merge keeps the dates of both files.
+        let kept = [
+            "--postprocessor-args",
+            "Merger+ffmpeg_i1:-copyts",
+            "--postprocessor-args",
+            "Merger+ffmpeg_o:-avoid_negative_ts make_zero",
+        ];
+        assert!(args.windows(4).any(|items| items == kept), "{args:?}");
         assert!(args.contains(&"2048M".to_string()));
         assert!(args
             .windows(2)
@@ -2117,6 +2137,7 @@ mod tests {
         let args = build_ytdlp_args(&config, "https://youtu.be/abc", temp_dir, &android);
         assert!(args.contains(&"youtube:player_client=android".to_string()));
         assert!(!args.contains(&"--merge-output-format".to_string()));
+        assert!(!args.contains(&"--postprocessor-args".to_string()));
     }
 
     #[test]
@@ -2727,5 +2748,91 @@ mod tests {
 
         headers.remove(reqwest::header::ACCEPT_RANGES);
         assert!(ranged_plan_for_response(&headers, 4, 16 * BYTES_PER_MB).is_none());
+    }
+
+    /// A DASH manifest of a picture and a sound in two files.
+    const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT4S"
+     minBufferTime="PT1S" profiles="urn:mpeg:dash:profile:isoff-on-demand:2011">
+  <Period>
+    <AdaptationSet mimeType="video/mp4" contentType="video">
+      <Representation id="picture" codecs="avc1.64000d" bandwidth="500000" width="320" height="180">
+        <BaseURL>video.mp4</BaseURL>
+      </Representation>
+    </AdaptationSet>
+    <AdaptationSet mimeType="audio/mp4" contentType="audio">
+      <Representation id="sound" codecs="mp4a.40.2" bandwidth="128000" audioSamplingRate="48000">
+        <BaseURL>audio.m4a</BaseURL>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>
+"#;
+
+    /// yt-dlp merges a picture and a sound in two files as their dates say,
+    /// with the arguments the server gives it: here from a DASH manifest on
+    /// disk, the picture 0.5 s late in its file, the sound 80 ms after it in
+    /// its own. The merged file starts with them, near zero.
+    #[tokio::test]
+    #[ignore = "nécessite yt-dlp et ffmpeg installés"]
+    async fn a_merge_keeps_a_sound_apart_in_time_with_its_picture() {
+        let config = MediaConfig::default();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = dir.path().join("source.mp4");
+        crate::sync_check::make_signal_source(&config, &source, 0.5, 0.58).await;
+        let source = source.to_str().expect("utf-8 path");
+        // Each track in its own file, keeping its dates.
+        for (streams, name) in [("0:v", "video.mp4"), ("0:a", "audio.m4a")] {
+            let to = dir.path().join(name);
+            let to = to.to_str().expect("utf-8 path");
+            let args = [
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-copyts",
+                "-i",
+                source,
+                "-map",
+                streams,
+                "-c",
+                "copy",
+                "-movflags",
+                "+faststart",
+                to,
+            ];
+            crate::sync_check::run(&config.tools.ffmpeg, &args).await;
+        }
+        let manifest = dir.path().join("manifest.mpd");
+        std::fs::write(&manifest, MANIFEST).expect("manifest");
+        let url = format!("file://{}", manifest.display());
+        let temp = dir.path().join("download");
+        std::fs::create_dir_all(&temp).expect("download folder");
+        let options = YtdlpOptions {
+            format_override: Some("bv+ba".to_string()),
+            ..YtdlpOptions::default()
+        };
+        let mut args = vec!["--enable-file-urls".to_string()];
+        args.extend(build_ytdlp_args(&config, &url, &temp, &options));
+        let output = tokio::process::Command::new(&config.tools.ytdlp)
+            .args(&args)
+            .output()
+            .await
+            .expect("yt-dlp runs");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let merged = temp.join("download.mp4");
+        let lag = crate::sync_check::picture_lag(&config, &merged).await;
+        let sound = crate::sync_check::sound_start(&config, &merged).await;
+        println!("merged: sound from {sound:.4} s, the picture {lag:+.4} s after the sound");
+        assert!(
+            lag.abs() <= 0.02,
+            "the picture comes {lag} s after the sound"
+        );
+        // Moved with the picture to zero, not left at the dates of its file.
+        assert!(sound < 0.3, "the merged sound starts at {sound} s");
     }
 }

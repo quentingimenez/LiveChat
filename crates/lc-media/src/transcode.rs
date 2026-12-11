@@ -1351,16 +1351,32 @@ pub(crate) fn audio_level_filter(level: &AudioLevel) -> Option<String> {
 
 /// Audio filter of a level (and the output rate `loudnorm` needs).
 pub(crate) fn push_audio_level(args: &mut Vec<String>, level: &AudioLevel) {
-    let Some(filter) = audio_level_filter(level) else {
+    push_audio_filters(args, level, false);
+}
+
+/// The same, keeping the sound from date zero on: a sound in its own file,
+/// moved onto the clock of its picture, may start before it.
+pub(crate) fn push_audio_level_from_zero(args: &mut Vec<String>, level: &AudioLevel) {
+    push_audio_filters(args, level, true);
+}
+
+/// Audio filters of a level, after a trim of the sound before zero if asked.
+fn push_audio_filters(args: &mut Vec<String>, level: &AudioLevel, from_zero: bool) {
+    let trim = from_zero.then(|| AUDIO_FROM_ZERO_FILTER.to_string());
+    let filters: Vec<String> = trim.into_iter().chain(audio_level_filter(level)).collect();
+    if filters.is_empty() {
         return;
-    };
+    }
     args.push("-af".to_string());
-    args.push(filter);
+    args.push(filters.join(","));
     if matches!(level, AudioLevel::Loudnorm(_)) {
         args.push("-ar".to_string());
         args.push(NORMALIZED_AUDIO_RATE.to_string());
     }
 }
+
+/// Drops the sound dated before zero, to the sample.
+const AUDIO_FROM_ZERO_FILTER: &str = "atrim=start=0";
 
 /// Name of the NVIDIA H.264 encoder.
 pub const NVENC_ENCODER: &str = "h264_nvenc";

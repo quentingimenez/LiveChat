@@ -1,6 +1,6 @@
 name: media-ffmpeg
 
-# Runs the `local` ignored tests (real ffmpeg, no internet) on pull requests,
+# Runs the `local` ignored tests (real ffmpeg and yt-dlp, no internet) on pull requests,
 # with the ffmpeg of production: the server image is built on Debian bookworm
 # (deploy/server.Dockerfile, DEBIAN_RELEASE), whose ffmpeg is 5.1, while
 # ubuntu-latest ships 6.1. `ci-gate` waits for every check run created on the
@@ -23,6 +23,7 @@ on:
       - "apps/lc-overlay/dev/check-server-windows.mjs"
       - "Cargo.lock"
       - "deploy/server.Dockerfile"
+      - "scripts/ci/install-production-ytdlp.sh"
       - "scripts/release/ignored-nightly-tests.json"
       - ".github/workflows/media-ffmpeg.yml"
   pull_request:
@@ -37,6 +38,7 @@ on:
       - "apps/lc-overlay/dev/check-server-windows.mjs"
       - "Cargo.lock"
       - "deploy/server.Dockerfile"
+      - "scripts/ci/install-production-ytdlp.sh"
       - "scripts/release/ignored-nightly-tests.json"
       - ".github/workflows/media-ffmpeg.yml"
   workflow_dispatch:
@@ -76,6 +78,10 @@ jobs:
         run: |
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ffmpeg jq pkg-config libfontconfig1-dev
+      # The merge test (download.rs) runs the yt-dlp of production: the version
+      # and hash pinned in deploy/server.Dockerfile (same step as the nightly).
+      - name: Install production's yt-dlp
+        run: bash scripts/ci/install-production-ytdlp.sh "$RUNNER_TEMP/yt-dlp"
       # Fails loudly when Debian or deploy/server.Dockerfile moves off the
       # ffmpeg production runs: update this job together with production.
       - name: Assert production's ffmpeg version

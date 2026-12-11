@@ -31,8 +31,9 @@
 //! priming of the sound and one AAC frame for production's ffmpeg; its sound
 //! starts after its picture as in the source, within milliseconds from the
 //! start of an output and half a picture from a window between two (see
-//! [`expected`]). Not with the sound apart in a file that starts elsewhere than
-//! the picture's (see [`why_undated`]), which only those windows escape.
+//! [`expected`]). Positions count from the start of the source, or from the
+//! start of the picture when the sound is apart: both of its files are read on
+//! that clock. Every window is checked so.
 //! These bounds let a whole window moved by up to 23 ms either way pass (the
 //! margin of production's ffmpeg 5.1), and a cut window moved 30 ms early too.
 //! A sound alone is streamed as an MP3, outside this contract: the test only
@@ -694,8 +695,8 @@ struct Window {
     encoded: bool,
     /// Whether its sound is copied from an output.
     sound_copied: bool,
-    /// Why its dates are not checked against the source, if they are not.
-    undated: Option<&'static str>,
+    /// Where its positions count from, seconds of the source.
+    origin: f64,
 }
 
 async fn ffmpeg(config: &MediaConfig, args: &[&str]) {
@@ -996,8 +997,9 @@ struct Expected {
 
 /// What a window from `start_cs` may be, from a source whose picture starts
 /// `picture_late` seconds after its start and its sound `sound_late` seconds
-/// after it: each track where the source has it, both up to the end of the
-/// source, give or take what ffmpeg 6.1 was measured to do, and the rounding
+/// after it, its positions counted from `origin` seconds of the source: each
+/// track where the source has it, both up to the end of the source, give or
+/// take what ffmpeg 6.1 was measured to do, and the rounding
 /// ([`ROUNDING_SEC`]); then [`FFMPEG_5_1_SEC`] wider on each edge.
 ///
 /// - The picture starts at its first picture from there. An `encoded` picture
@@ -1021,11 +1023,13 @@ struct Expected {
 fn expected(
     picture_late: f64,
     sound_late: f64,
+    origin: f64,
     start_cs: u64,
     encoded: bool,
     sound_copied: bool,
 ) -> Expected {
-    let at = start_cs as f64 / 100.0;
+    // The window starts there in the source.
+    let at = origin + start_cs as f64 / 100.0;
     let end = SOURCE_SEC - at;
     // The first picture from the start of the window, and how much earlier or
     // later the window may show it.
@@ -1132,37 +1136,37 @@ fn a_window_is_expected_where_its_source_has_its_tracks() {
     let measured = [
         (
             "first output of a late sound",
-            expected(0.0, 1.0, 0, false, false),
+            expected(0.0, 1.0, 0.0, 0, false, false),
             placed([0.0, 6.0], [0.956, 6.012]),
         ),
         (
             "first output, on time",
-            expected(0.0, 0.0, 0, true, false),
+            expected(0.0, 0.0, 0.0, 0, true, false),
             placed([0.0, 6.0], [-0.021_333, 6.016]),
         ),
         (
             "first output of a late picture, copied",
-            expected(1.0, 0.0, 0, false, false),
+            expected(1.0, 0.0, 0.0, 0, false, false),
             placed([1.0, 6.0], [-0.021_333, 6.016]),
         ),
         (
             "first output of a late picture, encoded",
-            expected(1.0, 0.0, 0, true, false),
+            expected(1.0, 0.0, 0.0, 0, true, false),
             placed([0.0, 6.0], [-0.021_333, 6.016]),
         ),
         (
             "window, picture at the start",
-            expected(0.0, 1.0, 234, true, false),
+            expected(0.0, 1.0, 0.0, 234, true, false),
             placed([0.0, 3.68], [-0.021_333, 3.690_7]),
         ),
         (
             "window, picture one place later",
-            expected(0.0, 0.0, 234, true, false),
+            expected(0.0, 0.0, 0.0, 234, true, false),
             placed([0.04, 3.68], [-0.021_333, 3.690_7]),
         ),
         (
             "window in an output",
-            expected(0.0, 1.0, 234, true, true),
+            expected(0.0, 1.0, 0.0, 234, true, true),
             placed([0.04, 3.68], [0.002, 3.671_3]),
         ),
     ];
@@ -1197,7 +1201,7 @@ fn a_window_is_expected_where_its_source_has_its_tracks() {
             );
         }
     }
-    let on_time = expected(0.0, 0.0, 234, true, false);
+    let on_time = expected(0.0, 0.0, 0.0, 234, true, false);
     let window = placed([0.04, 3.68], [-0.081_333, 3.690_7]);
     assert_eq!(
         misplaced(&window, &on_time),
@@ -1214,41 +1218,31 @@ fn a_window_is_expected_where_its_source_has_its_tracks() {
         },
     )];
     assert_eq!(misplaced(&silent, &on_time), ["no `soun` packet"]);
-}
-
-/// Why the dates of a window are not checked against its source, if they are
-/// not: with the sound apart in a file that does not start with the file of
-/// the picture. The server counts each file of `OutputInputs::Split` from its
-/// own start, and seeks the sound of a window entered at a keyframe from its
-/// own start too (`build_fragmented_args` in `lc_media::fragmented` gives
-/// ffmpeg two inputs without a common clock), so a sound or a picture that
-/// starts late in its own file comes out on time. A known defect, whose fix
-/// checks these windows too; until then their form and their tracks are
-/// checked, and no date of theirs is taken for right. Files that start
-/// together are read right: their windows are checked. The real test pins
-/// which windows go unchecked.
-fn why_undated(apart: Option<(f64, f64)>) -> Option<&'static str> {
-    apart
-        .filter(|(picture, sound)| (picture - sound).abs() > SAME_START_SEC)
-        .map(|_| "the sound apart in a file that does not start with the picture's")
+    // Counted from a picture 1 s late, as a sound apart is: the picture at
+    // zero, the sound before it cut there, both 1 s shorter.
+    let from_picture = expected(1.0, 0.0, 1.0, 0, false, false);
+    let window = placed([0.0, 5.0], [-0.021_333, 5.016]);
+    assert_eq!(misplaced(&window, &from_picture), Vec::<String>::new());
+    let from_source = expected(1.0, 0.0, 0.0, 0, false, false);
+    assert_eq!(
+        misplaced(&window, &from_source),
+        [
+            "`vide` starts at 0.0000 s, not within 0.9767..1.0233 s",
+            "`vide` ends at 5.0000 s, not within 5.9767..6.0233 s",
+            "`soun` ends at 5.0160 s, not within 5.9767..6.0660 s",
+            "the sound starts -0.0213 s after the picture, not within -1.0253..-1.0173 s"
+        ]
+    );
 }
 
 /// The entry of a window in `windows.json`, as the overlay's check reads it
-/// (`readEntry`): its file, its name, and where its tracks may be (`expected`)
-/// or why its dates are not checked (`undated`).
-fn manifest_entry(file: &str, window: &str, dates: Result<Expected, &str>) -> serde_json::Value {
-    match dates {
-        Ok(expected) => serde_json::json!({
-            "file": file,
-            "window": window,
-            "expected": expected_json(&expected),
-        }),
-        Err(reason) => serde_json::json!({ "file": file, "window": window, "undated": reason }),
-    }
+/// (`readEntry`): its file, its name, and where its tracks may be (`expected`).
+fn manifest_entry(file: &str, window: &str, expected: &Expected) -> serde_json::Value {
+    serde_json::json!({ "file": file, "window": window, "expected": expected_json(expected) })
 }
 
-/// The entries of [`manifest_entry`], as the tests of the overlay's check read
-/// them (`check-server-windows.test.mjs`): changing the keys on one side fails
+/// The entry of [`manifest_entry`], as the tests of the overlay's check read
+/// it (`check-server-windows.test.mjs`): changing the keys on one side fails
 /// the tests of the other.
 const MANIFEST_FIXTURE: &str =
     include_str!("../../../apps/lc-overlay/dev/tests/fixtures/server-windows.json");
@@ -1262,10 +1256,7 @@ fn the_manifest_has_the_keys_the_overlay_check_reads() {
         gap: bounds(0.89, 0.91),
     };
     let written = serde_json::json!({
-        "windows": [
-            manifest_entry("window.mp4", "dated", Ok(expected)),
-            manifest_entry("window.mp4", "undated", Err("a reason")),
-        ],
+        "windows": [manifest_entry("window.mp4", "dated", &expected)],
     });
     let fixture: serde_json::Value = serde_json::from_str(MANIFEST_FIXTURE).expect("fixture");
     assert_eq!(written, fixture);
@@ -1323,7 +1314,7 @@ async fn windows_have_the_form_the_overlay_aligns() {
     let mut played = Vec::new();
     let mut refused = Vec::new();
     let mut late = Vec::new();
-    let mut undated = Vec::new();
+    let mut checked = Vec::new();
     for (index, (source_name, picture_late, sound_late)) in [
         ("on time", 0.0, 0.0),
         ("sound late", 0.0, 1.0),
@@ -1337,20 +1328,35 @@ async fn windows_have_the_form_the_overlay_aligns() {
         make_source(&config, &source, picture_late, sound_late).await;
         // The same source as it may be downloaded: its picture and its sound
         // apart, or fragmented as YouTube's DASH, whose edit lists ffmpeg's
-        // DASH muxer keeps.
+        // DASH muxer keeps when it waits for the first fragment (`delay_moov`):
+        // each file keeps the dates of the source.
         let (video, sound) = (path("video.mp4"), path("sound.m4a"));
         copy(&config, &source, "0:v", "+faststart", &video).await;
         copy(&config, &source, "0:a", "+faststart", &sound).await;
         let (dash, video_dash) = (path("dash.mp4"), path("video-dash.mp4"));
-        let fragmented = "dash+frag_keyframe+empty_moov+default_base_moof+global_sidx";
         let edited = "dash+frag_keyframe+empty_moov+delay_moov+default_base_moof+global_sidx";
         copy(&config, &source, "0", edited, &dash).await;
-        copy(&config, &source, "0:v", fragmented, &video_dash).await;
+        copy(&config, &source, "0:v", edited, &video_dash).await;
+        // As the server, positions count from the start of the source, or of
+        // the picture when the sound is apart.
+        let source_start = start_of(&config, &source).await;
+        let picture_start = start_of(&config, &video).await;
+        let sound_start = start_of(&config, &sound).await;
+        println!(
+            "{source_name}: source from {source_start} s, picture file from {picture_start} s, \
+             sound file from {sound_start} s"
+        );
+        let dash_start = start_of(&config, &video_dash).await;
+        assert!(
+            (dash_start - picture_start).abs() <= SAME_START_SEC,
+            "{source_name}: the fragmented picture starts at {dash_start} s, not {picture_start} s"
+        );
 
         let file = |path: &Path| InputFeed::File(path.to_path_buf());
         let apart = |video: InputFeed| OutputInputs::Split {
             video,
             audio: sound.clone(),
+            origin_us: (picture_start * 1_000_000.0).round() as i64,
         };
         let with_card = |mut written: FragmentedJob| {
             written.card = Some(Arc::clone(&card));
@@ -1370,15 +1376,6 @@ async fn windows_have_the_form_the_overlay_aligns() {
             other => panic!("{source_name}: the first output cannot be entered: {other:?}"),
         };
         let window = |inputs| job(inputs, WINDOW_CS, window_encode(), level.clone());
-        // The sound apart is read right when its file starts with the picture's.
-        let starts = (
-            start_of(&config, &video).await,
-            start_of(&config, &sound).await,
-        );
-        println!(
-            "{source_name}: picture file from {} s, sound file from {} s",
-            starts.0, starts.1
-        );
         let jobs = vec![
             (
                 "first output, encoded",
@@ -1452,15 +1449,17 @@ async fn windows_have_the_form_the_overlay_aligns() {
             start_cs: 0,
             encoded: false,
             sound_copied: false,
-            undated: None,
+            origin: source_start,
         }];
         for (number, (case, written)) in jobs.into_iter().enumerate() {
             let output = path(&format!("window-{number}.mp4"));
             let start_cs = written.start_cs;
             let encoded = matches!(written.video, VideoTreatment::Encode { .. });
             let sound_copied = matches!(written.inputs, OutputInputs::Normalized { .. });
-            let apart = matches!(written.inputs, OutputInputs::Split { .. });
-            let undated = why_undated(apart.then_some(starts));
+            let origin = match &written.inputs {
+                OutputInputs::Split { .. } => picture_start,
+                _ => source_start,
+            };
             let (bytes, output) = write(&config, output, written).await;
             windows.push(Window {
                 case,
@@ -1469,7 +1468,7 @@ async fn windows_have_the_form_the_overlay_aligns() {
                 start_cs,
                 encoded,
                 sound_copied,
-                undated,
+                origin,
             });
         }
         // A sound alone is an MP3, outside the contract.
@@ -1515,28 +1514,22 @@ async fn windows_have_the_form_the_overlay_aligns() {
             }
             let measured = spans(&config, &window.path).await;
             println!("{name}: {measured:?}");
-            let dates = match window.undated {
-                None => Ok(expected(
-                    picture_late,
-                    sound_late,
-                    window.start_cs,
-                    window.encoded,
-                    window.sound_copied,
-                )),
-                Some(reason) => {
-                    undated.push(name.clone());
-                    Err(reason)
-                }
-            };
-            if let Ok(expected) = &dates {
-                for wrong in misplaced(&measured, expected) {
-                    refused.push(format!("{name}: {wrong}"));
-                }
+            let expected = expected(
+                picture_late,
+                sound_late,
+                window.origin,
+                window.start_cs,
+                window.encoded,
+                window.sound_copied,
+            );
+            checked.push(name.clone());
+            for wrong in misplaced(&measured, &expected) {
+                refused.push(format!("{name}: {wrong}"));
             }
             if let Some(dir) = &forms_dir {
                 let file = format!("{index}-{}.mp4", played.len());
                 std::fs::copy(&window.path, dir.join(&file)).expect("copy the window");
-                played.push(manifest_entry(&file, &name, dates));
+                played.push(manifest_entry(&file, &name, &expected));
             }
         }
     }
@@ -1550,19 +1543,9 @@ async fn windows_have_the_form_the_overlay_aligns() {
         "windows that the overlay cannot place, or not where their source has them:\n{}",
         refused.join("\n")
     );
-    // Only the windows of a sound apart in a file that does not start with the
-    // picture's go without their dates: a wider exclusion fails here.
-    let apart = [
-        "first output, sound apart",
-        "window in the whole file, sound apart",
-        "window decoded from the start of a pipe, sound apart",
-        "window in a fragmented source, sound apart",
-    ];
-    let pinned: Vec<String> = ["sound late", "picture late"]
-        .iter()
-        .flat_map(|source| apart.map(|case| format!("{source}, {case}")))
-        .collect();
-    assert_eq!(undated, pinned, "the windows whose dates are not checked");
+    // Every window of the three sources is checked against its source, those
+    // of a sound apart included: its first output copied, then 12 others.
+    assert_eq!(checked.len(), 3 * 13, "windows checked: {checked:?}");
     // The late tracks reach the overlay as empty edits: the form it moves is
     // the one checked here.
     for (source_name, handler) in [("sound late", "soun"), ("picture late", "vide")] {

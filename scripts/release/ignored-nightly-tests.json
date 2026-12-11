@@ -255,6 +255,12 @@
                   },
                   {
                       "file":  "crates/lc-media/src/fragmented.rs",
+                      "function":  "a_sound_apart_keeps_its_time_with_the_picture",
+                      "filter":  "fragmented::tests::a_sound_apart_keeps_its_time_with_the_picture",
+                      "category":  "local"
+                  },
+                  {
+                      "file":  "crates/lc-media/src/fragmented.rs",
                       "function":  "first_fragment_reports_an_ffmpeg_that_fails_early",
                       "filter":  "fragmented::tests::first_fragment_reports_an_ffmpeg_that_fails_early",
                       "category":  "local"
@@ -275,6 +281,12 @@
                       "file":  "crates/lc-media/src/finalize.rs",
                       "function":  "a_finalized_file_keeps_its_sound_in_time_with_its_picture",
                       "filter":  "finalize::tests::a_finalized_file_keeps_its_sound_in_time_with_its_picture",
+                      "category":  "local"
+                  },
+                  {
+                      "file":  "crates/lc-media/src/download.rs",
+                      "function":  "a_merge_keeps_a_sound_apart_in_time_with_its_picture",
+                      "filter":  "download::tests::a_merge_keeps_a_sound_apart_in_time_with_its_picture",
                       "category":  "local"
                   },
                   {

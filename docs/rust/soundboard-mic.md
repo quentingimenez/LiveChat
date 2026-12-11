@@ -15,7 +15,7 @@ partagée est décrite dans `crates/lc-mic-ring`.
 | Pièce | Rôle |
 |---|---|
 | `crates/lc-mic-ring` | Contrat partagé : disposition de la mémoire partagée, lecture côté APO, écriture côté overlay, nom et SDDL de la section, constantes d'installation (`install.rs` : CLSID, version, clés de registre, dossiers) |
-| `crates/lc-mic-apo` | La DLL chargée par `audiodg.exe` : un APO dans le slot **MFX**, objet COM agrégeable écrit à la main |
+| `crates/lc-mic-apo` | La DLL chargée par `audiodg.exe` : un APO dans le slot **MFX** (ou **GFX** sur un micro sans modes de traitement), objet COM agrégeable écrit à la main |
 | `apps/lc-mic-setup` | L'assistant lancé en administrateur : `install`, `uninstall`, `repair`, `status`, `disable`, `enable` |
 | `crates/lc-win-audio` | Les appels Windows de l'overlay : liste des micros (branchés ou non) et suivi de leurs changements (`CaptureWatch`), SID de l'utilisateur, lancement élevé, ouverture de la section (`MicLink`) |
 | `apps/lc-overlay/src/soundboard/mic_setup.rs` | Les commandes `mic_setup_status`, `mic_setup_run`, `mic_test_sound` de la fenêtre board |
@@ -27,6 +27,12 @@ dans `lc-win-audio`, `lc-mic-apo` et l'assistant.
 ## L'APO
 
 - **Slot MFX** (effet de mode) : le slot EFX n'est jamais instancié sur les micros testés.
+- **Slot GFX** (effet post-mix, valeur unique `{d04e05a6-…},2`), pour un micro dont le pilote
+  ne déclare aucun mode de traitement : Windows n'y monte pas la chaîne par mode (MFX, EFX),
+  seulement la chaîne GFX. Constaté le 2026-12-11 sur Steam Streaming Microphone (pilote
+  dérivé de l'exemple MSVAD, `KSPROPERTY_AUDIOSIGNALPROCESSING_MODES` renvoie
+  `ERROR_SET_NOT_FOUND`) : notre CLSID dans la liste MFX composite n'était jamais chargé,
+  alors qu'en GFX l'APO se charge (`LockForProcess`, 1 canal, 44,1 kHz).
 - **Agrégation** : le moteur audio crée l'APO agrégé. `#[implement]` de windows-rs refuse
   l'agrégation, et un refus fait échouer l'ouverture du micro dans l'application : l'objet COM
   est écrit à la main (`com.rs`) et accepte toujours d'être agrégé.
@@ -136,7 +142,7 @@ côté de l'attente, pour qu'un état plus long que le tube ne le bloque pas.
 | `install --endpoint <id> [--endpoint <id>…] --sid <SID>` | Pose l'APO sur exactement ces micros : copie la DLL dans `Program Files\LiveChat\MicApo\lc_mic_apo-v<ver>-<sha>.dll`, enregistre le CLSID, écrit chaque point de capture, remet dans leur état d'origine les micros équipés absents de la liste, redémarre le son une fois |
 | `uninstall` | Remet tous les micros équipés (et ceux dont une sauvegarde reste) dans leur état d'origine, désenregistre, supprime la DLL et les dossiers |
 | `repair` | `install` de nouveau, pour l'utilisateur enregistré, sur les micros équipés et ceux dont Windows a retiré l'APO |
-| `status` | État en lignes `clé=valeur` (`lc_mic_setup::status`), dont une ligne `endpoint=` par micro qui porte l'APO et une ligne `lost=` par micro dont Windows l'a retiré ; code 0 si quelque chose de nôtre est sur le PC, 4 sinon |
+| `status` | État en lignes `clé=valeur` (`lc_mic_setup::status`), dont une ligne `endpoint=` par micro qui porte l'APO, `unchecked=` par micro équipé où l'APO n'a jamais été vu tourner, `lost=` par micro dont Windows l'a retiré et `refused=` par micro sur lequel Windows n'applique pas d'effets ; code 0 si quelque chose de nôtre est sur le PC, 4 sinon |
 | `disable` / `enable` | Interrupteur `Disabled` : l'APO laisse passer les micros |
 
 Codes de sortie : `lc_mic_setup::cli::Exit` (0 OK, 2 usage, 3 non élevé, 4 rien d'installé,
@@ -148,11 +154,38 @@ Codes de sortie : `lc_mic_setup::cli::Exit` (0 OK, 2 usage, 3 non élevé, 4 rie
   calculé par une fonction pure (`plan.rs`) puis écrit. Notre CLSID est ajouté **en dernier**
   dans la liste MFX composite (`{d04e05a6-…},14`), après les effets du fabricant qui restent en
   place ; le mode par défaut est ajouté aux modes MFX ; « Améliorations audio » est réactivé.
-  Les valeurs d'origine de chaque micro sont sauvegardées dans
-  `HKLM\SOFTWARE\LiveChat\MicApo\Endpoints\{guid}\Backup` **avant** l'écriture.
+  Sur un micro où la vérification a montré qu'il faut le GFX, notre CLSID va seul dans le GFX
+  (`{d04e05a6-…},2`), jamais à la place de celui d'un fabricant. Les valeurs d'origine de
+  chaque micro sont sauvegardées dans `HKLM\SOFTWARE\LiveChat\MicApo\Endpoints\{guid}\Backup`
+  **avant** l'écriture (texte « lc-mic-setup backup 2 », qui garde aussi le GFX ; les
+  sauvegardes « backup 1 » de l'overlay 3.36, sans GFX, restent lues).
+- **Vérification** : juste après le redémarrage, chaque micro écrit par la commande, et chaque
+  micro équipé où l'APO n'a jamais été vu tourner, est ouvert (mode partagé, un fil par micro,
+  2 s au plus pour s'ouvrir) pendant que l'assistant lit la section de l'anneau : le micro
+  tourne dès qu'un lecteur porte sa clé (`endpoint_key`). Un micro ouvert 3 s entières
+  (`WAIT_MS`) sans lecteur est refusé ; un micro qui ne s'ouvre pas, ou une section illisible,
+  le laisse « non vérifié ». La décision est une fonction pure (`check.rs`, `Watch`), testée sur
+  tous les systèmes ; `win/check.rs` ne fait que l'alimenter.
+  - **Il tourne** : marque `Checked` à côté de sa sauvegarde ; s'il tourne dans le GFX, ce choix
+    est retenu (`MicApo\Slots\{guid}`) pour la prochaine fois qu'il sera coché.
+  - **Refusé dans la liste MFX, GFX libre** : dans la même commande, le micro est remis comme
+    avant, notre CLSID va dans le GFX, le son redémarre une deuxième fois et le micro est
+    vérifié de nouveau.
+  - **Refusé dans les deux, ou GFX déjà pris par un fabricant** : le micro est remis comme
+    avant et refusé (`MicApo\Refused\{guid}`, avec l'empreinte de son pilote,
+    `{83da6326-…},3` de ses propriétés). Il n'est plus cochable tant que ce pilote reste le
+    même ; un nouveau pilote efface le refus. Si ses améliorations étaient coupées avant
+    l'installation, les recouper demande un redémarrage de plus : trois coupures au plus.
+  - **Non vérifié** (débranché, ouverture refusée) : il reste équipé et coché, avec l'étiquette
+    « non vérifié », et il est vérifié au prochain « Appliquer » ou « Réparer » où il est
+    branché. Les micros équipés par une version précédente, qui ne vérifiait rien, sont dans ce
+    cas.
+  - Composant désactivé : rien n'est vérifié (l'APO ne prend alors aucune place dans la
+    section).
+  « Tout retirer » efface aussi les refus et les emplacements retenus.
 - **État lu sur les micros** : `status` parcourt tous les points de capture
-  (`MMDevices\Audio\Capture`) et retient ceux dont la liste MFX composite nomme notre CLSID :
-  ce qui tourne vraiment, avec ou sans fiche d'installation. Un micro qui porte l'APO sans
+  (`MMDevices\Audio\Capture`) et retient ceux dont la liste MFX composite ou le GFX nomme notre
+  CLSID : ce qui tourne vraiment, avec ou sans fiche d'installation. Un micro qui porte l'APO sans
   sauvegarde (reste d'une version précédente) ne perd que notre CLSID au retrait. Un micro dont
   la sauvegarde reste mais qui ne porte plus le CLSID (le pilote a réécrit ses effets) est
   signalé `lost` : « Réparer » le rééquipe.
@@ -163,17 +196,30 @@ Codes de sortie : `lc_mic_setup::cli::Exit` (0 OK, 2 usage, 3 non élevé, 4 rie
   tiers (une mise à jour du pilote) a réécrites depuis l'installation : les siennes deviennent
   les valeurs d'origine, et la désinstallation les remet.
 - **Clé d'installation** `HKLM\SOFTWARE\LiveChat\MicApo` : `UserSid`, `DllPath`, `ApoVersion`,
-  `Disabled`, et la sous-clé `Endpoints` des sauvegardes. La fiche d'un seul micro des versions
+  `Disabled`, et les sous-clés `Endpoints` (sauvegardes et marques `Checked`), `Slots` et
+  `Refused`. Pendant une commande élevée, `HKLM\SOFTWARE\LiveChat\MicApoProgress` dit où elle en
+  est (`<début> applying|checking`) ; l'overlay la lit pour l'afficher, l'assistant l'efface en
+  finissant. La fiche d'un seul micro des versions
   précédentes (`Endpoint` et `Backup` à la racine) est lue une fois comme la sauvegarde de son
   micro, et effacée dès que ce micro est réécrit ou remis.
 - **Services** : tout changement (installation, micro ajouté ou retiré, retrait, nouvelle DLL,
   réparation, interrupteur) redémarre **Audiosrv seul**, une fois par commande quel que soit le
-  nombre de micros, puis relance les services dépendants qui tournaient. Une réinstallation
-  identique ne redémarre rien. AudioEndpointBuilder n'est jamais redémarré. Le son du PC coupe
-  environ deux secondes : la section de réglages le dit avant chaque action. Si Audiosrv tourne
-  encore après `net stop /y` (un service dépendant refuse de s'arrêter), la commande échoue
-  (« Le son de Windows n'a pas redémarré ») au lieu d'annoncer un redémarrage qui n'a pas eu
-  lieu ; les dépendants déjà arrêtés sont relancés.
+  nombre de micros (une fois de plus pour un micro passé au GFX ou remis après un refus, voir
+  plus haut), puis relance les services dépendants qui tournaient. Une réinstallation identique
+  ne redémarre rien. AudioEndpointBuilder n'est jamais redémarré. L'assistant pilote lui-même
+  le gestionnaire de services (`win/services.rs`, plus de `net.exe`) : il arrête les dépendants
+  qui tournaient (dans l'ordre que donne `EnumDependentServicesW`), puis Audiosrv, en regardant
+  l'état toutes les 25 ms, 20 s au plus par service ; il relance Audiosrv **sur tous les
+  chemins**, erreur comprise, puis les dépendants qui tournaient avant, et eux seuls. Chaque
+  étape va dans `setup.log` avec son heure (« Audiosrv stopped at 156 ms »…). Un service qui ne
+  s'arrête pas fait échouer la commande (« Le son de Windows n'a pas redémarré ») au lieu
+  d'annoncer un redémarrage qui n'a pas eu lieu ; un Audiosrv qui ne repart pas aussi, avec
+  toutes les étapes ; un dépendant qui ne repart pas est noté sans faire échouer.
+  **Coupure entendue : 0,5 s** (504 ms le 2026-12-11, son de test à −26 dBFS sur la sortie par
+  défaut, relu en boucle locale), contre 2 938 ms avec `net stop /y` + `net start`, qui
+  attendaient l'arrêt en sondant lentement. L'invite UAC coupe elle aussi le son environ
+  0,44 s en s'affichant (bureau sécurisé), avant le redémarrage. La section de réglages
+  annonce « une demi-seconde environ » avant chaque action.
 - **Sécurité** : outils système appelés par chemin absolu, dossiers connus résolus par l'API
   (`SHGetKnownFolderPath`), ACL posées sur les dossiers (Administrateurs et SYSTEM en contrôle
   total, lecture pour les autres ; les droits qu'un utilisateur aurait laissés sur un dossier
@@ -197,18 +243,34 @@ hors du dépôt, a tranché :
 | FxProperties remises, sans redémarrage | L'APO se charge encore |
 
 Installer comme retirer demande donc un redémarrage, et Audiosrv seul suffit : une coupure
-d'environ deux secondes par « Appliquer », sans périphérique perdu.
+d'une demi-seconde environ par « Appliquer » depuis que l'assistant pilote les services
+lui-même (voir « Services » plus haut), sans périphérique perdu.
 
 ## La section « Micro (soundboard) »
 
 Dans **Paramètres**, après « Son » :
 
-- **État** : aucun micro équipé, micros équipés, micros équipés débranchés ou désactivés dans
-  Windows, composant retiré par Windows, réparation nécessaire, désactivé, reste
-  d'installation.
-- **Équipés** : une case par micro branché (le micro par défaut est marqué), et par micro
-  débranché (« débranché ») ou désactivé dans Windows (« désactivé dans Windows ») qui porte
-  encore l'APO, ou dont Windows l'a retiré (« à réparer »). Les cases partent de l'état du PC ;
+- **État**, une seule ligne : la phrase d'état, puis la liste des micros et « Appliquer ».
+  - La phrase dit l'état (aucun micro équipé, micros équipés, micros équipés débranchés ou
+    désactivés dans Windows, composant retiré par Windows, réparation nécessaire, désactivé,
+    reste d'installation). Pendant une action, elle dit l'étape en cours, à la place, avec un
+    indicateur : « En attente de l'accord de Windows… » (l'overlay, juste avant l'invite),
+    « Installation et redémarrage du son… » (ou « Retrait… », « Redémarrage du son… »),
+    « Vérification des micros… » (l'assistant, via `MicApoProgress`, relayé par
+    `overlay://mic-setup-progress`). Puis elle dit ce que l'action a fait (refus et micros
+    non vérifiés compris), jusqu'à la prochaine case cochée, action ou visite ; un toast
+    seulement si la page n'est plus affichée.
+  - Pendant l'action, la liste reste en place, ses cases désactivées, avec l'état et les
+    cases de départ : un état relu entre-temps est illisible (l'assistant tient le registre,
+    le son redémarre), et la page ne change ni de hauteur ni de forme. Les libellés des
+    boutons ne changent pas. Seule la réponse de l'action remplace l'état affiché (sans
+    réponse, l'état est relu).
+- La liste : une ligne compacte par micro branché (le micro par défaut est marqué), et par
+  micro débranché (« débranché ») ou désactivé dans Windows (« désactivé dans Windows ») qui
+  porte encore l'APO, ou dont Windows l'a retiré (« à réparer ») ; un nom long passe à la
+  ligne. Un micro équipé jamais vu tourner porte « non vérifié » et reste coché. Un micro
+  refusé porte « Windows n'applique pas d'effets à ce micro » : sa case ne se coche pas et il
+  n'est jamais celui de la voix. Les cases partent de l'état du PC ;
   « Appliquer » s'active quand elles en diffèrent, ou sur un reste d'installation dès qu'une
   case est cochée (il réécrit la fiche d'installation), et fait tous les changements en une
   commande : une invite UAC, une coupure du son. Une fois `MAX_ENDPOINTS` cases cochées (4),
@@ -346,11 +408,19 @@ de la fenêtre au premier plan.
     de HKCU (`RegOverridePredefKey`, `win/fake.rs`) : installer sur plusieurs micros en un seul
     redémarrage, réinstaller, changer de DLL, retirer un micro de la liste, déplacer, retirer,
     reste d'installation sans fiche, fiche d'un seul micro des versions précédentes, micro
-    retiré par Windows, réparer, désactiver, état, échecs à chaque étape. Fichiers, services
-    et journal passent par le trait `System`, enregistré dans les tests (`win/tests.rs`) ;
-    les fonctions de fichiers tournent dans un dossier temporaire, le redémarrage des services
-    sur un gestionnaire simulé (Audiosrv et ses dépendants, jamais AudioEndpointBuilder, et un
-    dépendant qui refuse de s'arrêter).
+    retiré par Windows, réparer, désactiver, état, échecs à chaque étape, et la vérification :
+    micro refusé dans la liste MFX qui tourne dans le GFX (deux redémarrages, emplacement
+    retenu), refusé partout ou GFX d'un fabricant (remis, refusé tant que le pilote ne change
+    pas), non vérifié puis vérifié, micro d'une version précédente revérifié. Fichiers,
+    services, journal, avancement et vérification passent par le trait `System`, enregistré
+    dans les tests (`win/tests.rs`, où un micro peut refuser un emplacement seulement) ; les
+    fonctions de fichiers tournent dans un dossier temporaire. Le redémarrage des services
+    (`win/services.rs`) tourne sur un gestionnaire simulé, au temps compté en regards : ordre
+    d'arrêt et de relance, jamais AudioEndpointBuilder, le délai de 20 s tenu au regard près,
+    un Audiosrv qui s'arrête en retard, qui ne s'arrête pas, qui ne repart pas, un dépendant
+    qui ne s'arrête pas ou ne repart pas, une liste de dépendants illisible ; un test lit le
+    vrai gestionnaire du PC, sans rien changer. La décision de la vérification (`Watch`,
+    `tests/check.rs`) a ses propres tests et propriétés.
     Seule l'option `REG_OPTION_BACKUP_RESTORE`, qui demande les privilèges d'un assistant
     élevé, est remplacée par l'option simple dans les tests. Les dossiers du journal sont
     créés pour de bon dans un dossier temporaire : sur le runner, élevé, le test vérifie leur
@@ -384,7 +454,7 @@ de la fenêtre au premier plan.
 - `overlay-tauri` : construit le composant, l'embarque, vérifie après installation que
   l'assistant tourne sur un Windows propre (`status` → 4) et que le dossier `mic/` disparaît à
   la désinstallation. Le job **tests JS de l'overlay** couvre la section et le bandeau
-  (`mic-setup.test.mjs`, `mic-settings-selection.test.mjs`,
+  (`mic-setup.test.mjs`, `mic-settings-selection.test.mjs`, `mic-settings-run.test.mjs`,
   `soundboard-mic-banner.test.mjs`).
 - En local, `cargo xtask verify` tourne dans Coder (Linux) ; son étape clippy lancée sur le PC
   Windows est le job **clippy (windows)**.
@@ -399,7 +469,10 @@ de l'assistant (elle demande l'accord administrateur et redémarre le son) :
 
 | Essai | Attendu |
 |---|---|
-| Cocher un micro matériel, Appliquer | Une invite UAC, son coupé environ 2 s, aucun périphérique de lecture perdu, état « Équipé : … » |
+| Cocher un micro matériel, Appliquer | Une invite UAC, son coupé une demi-seconde environ, aucun périphérique de lecture perdu ; pendant l'action la liste reste, désactivée, la ligne d'état dit l'attente de l'accord, l'installation, la vérification ; puis « Les micros cochés reçoivent la soundboard. » |
+| Cocher Steam Streaming Microphone (ou un autre micro dont le pilote n'a pas de modes de traitement), Appliquer | Une invite, deux coupures ; le micro passe au GFX et le carillon s'y entend ; `setup.log` : « trying the post-mix effect » puis « the APO runs (gfx) » |
+| Micro sur lequel Windows n'applique aucun effet (ni MFX ni GFX) coché, Appliquer | Remis comme avant (FxProperties identiques au relevé d'avant), case non cochable, « Windows n'applique pas d'effets à ce micro » ; décocher puis recocher les autres ne le propose pas ; mise à jour de son pilote → de nouveau cochable |
+| Micro équipé débranché, Appliquer sur un autre, puis le rebrancher et Appliquer | « non vérifié » la première fois, plus rien la seconde |
 | Cocher deux micros, Appliquer | Une seule invite et une seule coupure ; le carillon s'entend dans les deux |
 | Deux applications sur deux micros équipés, l'un à 48 kHz, l'autre à 16 kHz (casque Bluetooth en mains libres) | Un son entier dans les deux, à la bonne hauteur, sans trou |
 | Overlay mis à jour, composant de la version précédente installé | État « Une réparation est nécessaire », bandeau « Le composant micro doit être réparé », son de test indisponible ; Réparer rend la soundboard |

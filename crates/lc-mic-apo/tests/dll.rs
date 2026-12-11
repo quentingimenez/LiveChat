@@ -736,6 +736,36 @@ fn the_tap_holds_the_microphone_the_apo_serves_only_while_it_is_chosen() {
     }
 }
 
+/// P3.1 of the review of 2026-12-11: in the post-mix effect, the engine
+/// initialises the APO with the structure of Windows 10
+/// (`APOInitSystemEffects2`: `Initialize size=88` in the APO's log on the
+/// PC of the defect), whose collection ends with the microphone. The
+/// reader the APO claims names that microphone: the setup helper's check
+/// looks for it there. That Windows passes the collection to a post-mix
+/// effect is checked by hand (docs/rust/soundboard-mic.md).
+#[test]
+fn a_post_mix_instance_names_its_microphone_in_its_reader() {
+    const STEAM: &str = "{0.0.1.00000000}.{b561a736-4331-45af-b205-c494dbb59fb1}";
+    const OTHER: &str = "{0.0.1.00000000}.{11111111-2222-3333-4444-555555555555}";
+    let _serial = serial();
+    let apo = Apo::plain(&apo_factory());
+    apo.initialize_for(&[OTHER, STEAM], false);
+    assert_eq!(apo.lock(&float(48_000, 1), 4), S_OK);
+    let section =
+        ProducerSection::open(common::use_test_section()).expect("the APO created its section");
+    let view = section.view();
+    let input = [0.25f32; 4];
+    let mut output = [0f32; 4];
+    apo.process(&input, &mut output, 1, BUFFER_VALID);
+    let named: Vec<u64> = beat(&view, common::now_ms())
+        .iter()
+        .flatten()
+        .map(|slot| slot.endpoint)
+        .collect();
+    assert!(named.contains(&endpoint_key(STEAM)), "{named:?}");
+    assert_eq!(apo.unlock(), S_OK);
+}
+
 /// A stream that found every slot taken when it locked claims one in
 /// `process` once one is free: that reader carries the microphone the
 /// engine named too, so the tap carries it while the overlay names it.

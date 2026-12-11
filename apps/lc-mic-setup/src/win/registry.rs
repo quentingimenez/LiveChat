@@ -685,6 +685,48 @@ pub fn read_refusals() -> Res<Vec<(String, Option<String>)>> {
     Ok(refusals)
 }
 
+// ------------------------------------------------------------ silences
+
+/// Value of a silent microphone's key under [`silences_path`]: how many
+/// checks found it open with no reader of the APO anywhere, under the
+/// driver kept beside it ([`VALUE_DRIVER`]).
+pub const VALUE_TRIES: &str = "Tries";
+
+/// One key per microphone the APO never started on while nothing proved
+/// it loads anywhere, named by its `{guid}`, under our key: gone with the
+/// installation record.
+pub fn silences_path() -> String {
+    format!(r"{REGISTRY_KEY}\Silent")
+}
+
+/// How many checks found `guid` silent under its driver now (none under
+/// another driver).
+pub fn silences(guid: &str) -> Res<u32> {
+    let Some(key) = open(&format!(r"{}\{guid}", silences_path()), Mode::Read)? else {
+        return Ok(0);
+    };
+    let driver = driver_of(guid)?;
+    Ok(if key.get_sz(VALUE_DRIVER) == driver {
+        key.get_dword(VALUE_TRIES).unwrap_or(0)
+    } else {
+        0
+    })
+}
+
+/// Counts one more silence of `guid` under its driver now: the count.
+pub fn add_silence(guid: &str) -> Res<u32> {
+    let tries = silences(guid)?.saturating_add(1);
+    let driver = driver_of(guid)?;
+    let key = open(&format!(r"{}\{guid}", silences_path()), Mode::Write)?.ok_or("silence key")?;
+    key.set(VALUE_TRIES, &Value::dword(tries))?;
+    key.put(VALUE_DRIVER, driver.as_deref().map(Value::sz).as_ref())?;
+    Ok(tries)
+}
+
+pub fn delete_silence(guid: &str) -> Res<()> {
+    delete_tree(&format!(r"{}\{guid}", silences_path()))
+}
+
 // ------------------------------------------------------------ progress
 
 /// Leaves `progress` for the overlay, or clears it (`None`), with

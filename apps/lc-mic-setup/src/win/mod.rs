@@ -58,7 +58,9 @@ trait System {
     fn progress(&mut self, phase: Option<Phase>);
     /// Opens each of `endpoints` and watches the APO's section for a
     /// reader of it (`lc_mic_setup::check`): one answer each, in order.
-    fn check(&mut self, endpoints: &[EndpointId]) -> Vec<Check>;
+    /// `witnesses` are opened beside them, never judged: their readers
+    /// show the APO loads.
+    fn check(&mut self, endpoints: &[EndpointId], witnesses: &[EndpointId]) -> Vec<Check>;
 }
 
 /// This PC.
@@ -108,8 +110,8 @@ impl System for Machine {
         }
     }
 
-    fn check(&mut self, endpoints: &[EndpointId]) -> Vec<Check> {
-        check::check(endpoints)
+    fn check(&mut self, endpoints: &[EndpointId], witnesses: &[EndpointId]) -> Vec<Check> {
+        check::check(endpoints, witnesses)
     }
 }
 
@@ -278,8 +280,10 @@ fn install(system: &mut impl System, endpoints: &[EndpointId], sid: &str) -> Ste
         }
     }
     // The microphones to check: the ones this run writes, and the ones the
-    // APO was never seen running on.
+    // APO was never seen running on. The others, seen running under their
+    // driver now, witness the check: their readers show the APO loads.
     let mut to_check = Vec::new();
+    let mut witnesses = Vec::new();
     for endpoint in endpoints {
         let guid = &endpoint.guid;
         let current = registry::read_endpoint(guid).map_err(fail(Exit::Registry))?;
@@ -292,6 +296,8 @@ fn install(system: &mut impl System, endpoints: &[EndpointId], sid: &str) -> Ste
         changed |= written;
         if written || !registry::is_checked(guid).map_err(fail(Exit::Registry))? {
             to_check.push(endpoint.clone());
+        } else {
+            witnesses.push(endpoint.clone());
         }
     }
 
@@ -302,7 +308,7 @@ fn install(system: &mut impl System, endpoints: &[EndpointId], sid: &str) -> Ste
     if changed || reload || checking {
         restart(system)?;
     }
-    let unseen = check(system, &to_check, disabled)?;
+    let silent = check(system, &to_check, &witnesses, disabled)?;
     for note in system.delete_dlls(Some(&dll)) {
         system.log(&note);
     }
@@ -310,12 +316,12 @@ fn install(system: &mut impl System, endpoints: &[EndpointId], sid: &str) -> Ste
         "installed {} (new DLL={new_dll}, endpoints changed={changed})",
         dll.display()
     ));
-    if unseen.is_empty() {
+    if silent.is_empty() {
         Ok(())
     } else {
         Err(fail(Exit::NotLoaded)(format!(
-            "no reader of the APO showed anywhere: {} left equipped, unchecked",
-            unseen.join(", ")
+            "no reader of the APO showed anywhere: {} left equipped, silent",
+            silent.join(", ")
         )))
     }
 }
@@ -357,6 +363,7 @@ fn refuse(system: &mut impl System, guid: &str, backup: Option<&str>) -> Step<bo
     let driver = registry::driver_of(guid).map_err(fail(Exit::Registry))?;
     registry::write_refusal(guid, driver.as_deref()).map_err(fail(Exit::Registry))?;
     registry::write_slot(guid, Slot::Mfx).map_err(fail(Exit::Registry))?;
+    registry::delete_silence(guid).map_err(fail(Exit::Registry))?;
     system.log(&format!(
         "endpoint {guid} refused: Windows runs no effect on it (driver {})",
         driver.as_deref().unwrap_or("unknown")
@@ -371,15 +378,22 @@ fn refuse(system: &mut impl System, guid: &str, backup: Option<&str>) -> Step<bo
 /// one more restart and check for all of those; one that runs in neither
 /// is put back as it was and refused while its driver stays the same.
 /// A silence is a refusal only once the APO is proven to run on this PC
-/// (`Check::Refused`, or a reader in the first round): one unseen
-/// (`Check::Unseen`) tries the post-mix effect all the same and, unseen
-/// there too, goes back to the place it was equipped in, unchecked. The
-/// IDs of the microphones left unseen are returned.
+/// (`Check::Refused`, or a reader in either round, `witnesses` included):
+/// one unseen (`Check::Unseen`) tries the post-mix effect all the same
+/// and, unseen there too, goes back to the place it was equipped in. One
+/// unseen where it could not move is refused once the second round
+/// proves the APO loads. With no proof at all, the unseen ones stay
+/// equipped, silent (`registry::add_silence`): their IDs are returned.
 /// Two rounds at most: nothing the second round tries is moved again, so
 /// no state of the registry makes the helper restart the engine forever.
 /// Nothing is checked while the component is `disabled`: the APO then
 /// takes no slot of the section.
-fn check(system: &mut impl System, endpoints: &[EndpointId], disabled: bool) -> Step<Vec<String>> {
+fn check(
+    system: &mut impl System,
+    endpoints: &[EndpointId],
+    witnesses: &[EndpointId],
+    disabled: bool,
+) -> Step<Vec<String>> {
     if endpoints.is_empty() {
         return Ok(Vec::new());
     }
@@ -393,10 +407,11 @@ fn check(system: &mut impl System, endpoints: &[EndpointId], disabled: bool) -> 
     let mut proven = false;
     // Moved to the post-mix effect while nothing proved the APO runs.
     let mut moved_unseen: Vec<String> = Vec::new();
+    // Unseen while nothing proved it yet: refused if a later round does.
     let mut unseen = Vec::new();
     for last in [false, true] {
         system.progress(Some(Phase::Checking));
-        let checks = system.check(&round);
+        let checks = system.check(&round, witnesses);
         proven |= checks
             .iter()
             .any(|check| matches!(check, Check::Runs | Check::Refused));
@@ -418,6 +433,7 @@ fn check(system: &mut impl System, endpoints: &[EndpointId], disabled: bool) -> 
                 Check::Runs => {
                     registry::set_checked(guid, true).map_err(fail(Exit::Registry))?;
                     registry::delete_refusal(guid).map_err(fail(Exit::Registry))?;
+                    registry::delete_silence(guid).map_err(fail(Exit::Registry))?;
                     if let Some(slot) = slot {
                         registry::write_slot(guid, slot).map_err(fail(Exit::Registry))?;
                     }
@@ -447,8 +463,8 @@ fn check(system: &mut impl System, endpoints: &[EndpointId], disabled: bool) -> 
                 Check::Refused => {
                     restart_again |= refuse(system, guid, backup_of(&backups, guid).as_deref())?;
                 }
-                // Nothing proves the APO loads at all: never refused. The
-                // composite list it was equipped in is put back, unchecked.
+                // Nothing proves the APO loads yet: not refused. The
+                // composite list it was equipped in is put back.
                 Check::Unseen => {
                     if moved_unseen.contains(guid) {
                         put_back(system, guid, backup_of(&backups, guid).as_deref())?;
@@ -456,15 +472,7 @@ fn check(system: &mut impl System, endpoints: &[EndpointId], disabled: bool) -> 
                             registry::read_endpoint(guid).map_err(fail(Exit::Registry))?;
                         equip(guid, &restored, Slot::Mfx, None)?;
                     }
-                    system.log(&format!(
-                        "endpoint {guid} not checked: no reader of the APO anywhere (left in {})",
-                        if moved_unseen.contains(guid) {
-                            Slot::Mfx.name()
-                        } else {
-                            slot.map_or("nowhere", Slot::name)
-                        }
-                    ));
-                    unseen.push(endpoint.id.clone());
+                    unseen.push(endpoint.clone());
                 }
             }
         }
@@ -477,7 +485,39 @@ fn check(system: &mut impl System, endpoints: &[EndpointId], disabled: bool) -> 
         }
         round = again;
     }
-    Ok(unseen)
+    // The second round proved the APO loads: the first round's silences,
+    // where nothing could move, were their places'.
+    if proven {
+        let backups = registry::read_backups().map_err(fail(Exit::Registry))?;
+        let mut restart_again = false;
+        for endpoint in &unseen {
+            restart_again |= refuse(
+                system,
+                &endpoint.guid,
+                backup_of(&backups, &endpoint.guid).as_deref(),
+            )?;
+        }
+        if restart_again {
+            system.progress(Some(Phase::Applying));
+            restart(system)?;
+        }
+        return Ok(Vec::new());
+    }
+    let mut silent = Vec::new();
+    for endpoint in unseen {
+        let guid = &endpoint.guid;
+        let slot = plan::slot_of(
+            &registry::read_endpoint(guid).map_err(fail(Exit::Registry))?,
+            APO_CLSID,
+        );
+        let tries = registry::add_silence(guid).map_err(fail(Exit::Registry))?;
+        system.log(&format!(
+            "endpoint {guid} silent: no reader of the APO anywhere (left in {}, silence {tries})",
+            slot.map_or("nowhere", Slot::name)
+        ));
+        silent.push(endpoint.id);
+    }
+    Ok(silent)
 }
 
 fn uninstall(system: &mut impl System) -> Step<()> {
@@ -566,11 +606,17 @@ fn read_status() -> Res<Status> {
         };
         list.extend(registry::endpoint_id(&guid).map(|id| id.id));
     }
-    let mut unchecked = Vec::new();
+    let (mut unchecked, mut silent, mut silent_again) = (Vec::new(), Vec::new(), Vec::new());
     for guid in &equipped {
-        if !registry::is_checked(guid)? {
-            unchecked.extend(registry::endpoint_id(guid).map(|id| id.id));
+        if registry::is_checked(guid)? {
+            continue;
         }
+        let list = match registry::silences(guid)? {
+            0 => &mut unchecked,
+            1 => &mut silent,
+            _ => &mut silent_again,
+        };
+        list.extend(registry::endpoint_id(guid).map(|id| id.id));
     }
     Ok(Status {
         bundled_version: APO_VERSION,
@@ -588,6 +634,8 @@ fn read_status() -> Res<Status> {
         lost,
         refused,
         refused_retry,
+        silent,
+        silent_again,
         last_failure: registry::read_failure()?,
     })
 }

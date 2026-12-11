@@ -10,11 +10,15 @@
 //! `win::check`, fakes in the tests), and never waits for a microphone
 //! longer than [`Timing`] allows.
 //!
-//! A microphone is refused only when it was open for a whole [`WAIT_MS`]
-//! with no reader of it, while something proves the APO runs in the engine
-//! restarted for the check: a reader of a microphone being checked, or any
-//! reader beating once the readers of the engine before had time to die out
-//! ([`READER_TIMEOUT_MS`]). Without that proof the APO may not have loaded
+//! A reader counts only once the readers of the engine before the restart
+//! had time to die out ([`READER_TIMEOUT_MS`] past the first look at the
+//! section): a slot of the old engine still looks live that long. A
+//! microphone runs when such a reader names it. One is refused only when it
+//! was open for a whole [`WAIT_MS`] with no reader of it, while such a
+//! reader proves the APO runs in the engine restarted for the check: the
+//! reader of a microphone checked, of a witness (a microphone known to run
+//! the APO, opened only to show it loads) or of any application's stream.
+//! Without that proof the APO may not have loaded
 //! at all (its DLL, its section): the microphone is [`Check::Unseen`], never
 //! refused. One that could not be opened (unplugged, disabled, kept by
 //! Windows' privacy settings or another application), that the helper could
@@ -157,27 +161,28 @@ impl Watch {
     }
 
     /// The section at `now_ms`: `live`, the endpoint keys of its live
-    /// readers, one per live slot. A microphone read runs; one open a whole
-    /// [`WAIT_MS`] by now without a reader is silent.
+    /// readers, one per live slot. Once the readers of the engine before
+    /// are gone, a microphone read runs; one open a whole [`WAIT_MS`] by
+    /// now without a reader is silent.
     pub fn readers(&mut self, now_ms: u64, live: impl IntoIterator<Item = u64>) {
         let live: Vec<u64> = live.into_iter().collect();
         let began = *self.began.get_or_insert(now_ms);
-        // A reader of the engine before the restart is no longer live then.
-        if !live.is_empty() && now_ms > began.saturating_add(READER_TIMEOUT_MS) {
-            self.proof = true;
-        }
         self.crowded |= live.len() >= MAX_READERS;
         self.unnamed |= live.contains(&0);
-        let read: Vec<usize> = self
-            .keys
-            .iter()
-            .enumerate()
-            .filter(|(_, key)| live.contains(key))
-            .map(|(index, _)| index)
-            .collect();
-        for index in read {
-            self.proof = true;
-            self.decide(index, Seen::Runs);
+        // Until then, a live slot may be one of the engine before the
+        // restart: it proves nothing of the one checked.
+        if now_ms > began.saturating_add(READER_TIMEOUT_MS) {
+            self.proof |= !live.is_empty();
+            let read: Vec<usize> = self
+                .keys
+                .iter()
+                .enumerate()
+                .filter(|(_, key)| live.contains(key))
+                .map(|(index, _)| index)
+                .collect();
+            for index in read {
+                self.decide(index, Seen::Runs);
+            }
         }
         self.silent_by(now_ms);
     }
@@ -324,14 +329,18 @@ pub fn join_by(threads: Vec<(usize, JoinHandle<()>)>, wait: Duration) -> Vec<usi
 }
 
 /// Checks the microphones `ids` (endpoint IDs): one answer each, in order.
-/// `listed`: the capture microphones Windows lists, by ID, with whether
-/// each is active, or why they could not be listed. Each active one is
-/// opened by `open` and held on a thread of its own while `section` is read
-/// every `timing.poll`, at a time of `now_ms` (the ring's clock), until all
-/// are decided or `timing.give_up`. Returns within `timing.give_up` plus
-/// `timing.join_wait` whatever the microphones do.
+/// `witnesses`: microphones the APO is known to run on, opened beside them
+/// so that a reader shows the APO loads in the engine, never judged nor
+/// waited for. `listed`: the capture microphones Windows lists, by ID,
+/// with whether each is active, or why they could not be listed. Each
+/// active one is opened by `open` and held on a thread of its own while
+/// `section` is read every `timing.poll`, at a time of `now_ms` (the
+/// ring's clock), until all of `ids` are decided or `timing.give_up`.
+/// Returns within `timing.give_up` plus `timing.join_wait` whatever the
+/// microphones do.
 pub fn run<M: Held + 'static>(
     ids: &[String],
+    witnesses: &[String],
     listed: Result<Vec<(String, bool)>, String>,
     open: &Opener<M>,
     section: &mut dyn FnMut(u64) -> Section,
@@ -351,7 +360,9 @@ pub fn run<M: Held + 'static>(
     let stop = Arc::new(AtomicBool::new(false));
     let (tell, told) = mpsc::channel();
     let mut threads = Vec::new();
-    for (index, id) in ids.iter().enumerate() {
+    // A witness's index is past the microphones checked: the watch ignores
+    // what is told of it.
+    for (index, id) in ids.iter().chain(witnesses).enumerate() {
         let active = listed
             .iter()
             .find(|(known, _)| known.eq_ignore_ascii_case(id))

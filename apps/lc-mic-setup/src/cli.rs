@@ -180,8 +180,9 @@ pub enum Exit {
     Services,
     /// The microphones were equipped, and no reader of the APO showed on
     /// any of them nor anywhere else in the restarted engine: nothing
-    /// proves the APO loads (its DLL, its section). They stay equipped,
-    /// unchecked; nothing is refused for it.
+    /// proves the APO loads (its DLL, its section), no witness included.
+    /// They stay equipped, silent (`status`: `silent`, then
+    /// `silent_again`); nothing is refused for it.
     NotLoaded,
 }
 

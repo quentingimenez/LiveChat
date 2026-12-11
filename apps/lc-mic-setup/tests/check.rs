@@ -3,8 +3,11 @@
 //! proven to run in the engine; without that proof it is unseen, never
 //! refused. One that could not be opened, or watched, that had no slot to
 //! show in, or whose reader may be one naming no microphone is left
-//! unchecked. The run around it opens the microphones on threads of their
-//! own and never waits for one past its bounds.
+//! unchecked. A reader counts, for its microphone as for the proof, only
+//! once the readers of the engine before the restart are gone. The run
+//! around it opens the microphones on threads of their own, with the
+//! witnesses (microphones known to run the APO, opened to show it loads,
+//! never judged), and never waits for one past its bounds.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::HashMap;
@@ -31,9 +34,32 @@ fn unchecked(why: &str) -> Check {
     Check::Unchecked(why.to_owned())
 }
 
+/// The first look a reader of the engine restarted for the check can be
+/// told from one of the engine before, the first look being at 0.
+const FRESH: u64 = READER_TIMEOUT_MS + 1;
+
+/// A watch of `ids` whose first look at the section was at 0, empty.
+fn looked(ids: &[&str]) -> Watch {
+    let mut watch = watch(ids);
+    watch.readers(0, []);
+    watch
+}
+
+/// Runs `f`, which must end within `limit`: a test of a bound fails
+/// instead of hanging when the bound is gone.
+fn within<T: Send + 'static>(limit: Duration, f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (done, ended) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _sent = done.send(f());
+    });
+    ended
+        .recv_timeout(limit)
+        .unwrap_or_else(|_| panic!("did not end within {limit:?}"))
+}
+
 #[test]
 fn a_microphone_read_by_the_apo_runs_and_one_left_unread_for_the_wait_is_refused() {
-    let mut watch = watch(&[CABLE, STEAM]);
+    let mut watch = looked(&[CABLE, STEAM]);
     watch.opened(0, 1_000);
     watch.opened(1, 1_000);
     watch.readers(1_050, [endpoint_key(CABLE)]);
@@ -59,10 +85,10 @@ fn each_microphone_has_a_whole_wait_from_its_own_opening() {
 
 #[test]
 fn a_reader_seen_once_is_enough() {
-    let mut watch = watch(&[STEAM]);
+    let mut watch = looked(&[STEAM]);
     watch.opened(0, 0);
-    watch.readers(10, [endpoint_key(STEAM)]);
-    watch.readers(10 + 2 * WAIT_MS, []);
+    watch.readers(FRESH, [endpoint_key(STEAM)]);
+    watch.readers(FRESH + 2 * WAIT_MS, []);
     assert_eq!(watch.finish(), [Check::Runs]);
 }
 
@@ -70,10 +96,26 @@ fn a_reader_seen_once_is_enough() {
 fn a_reader_seen_before_the_microphone_is_open_counts() {
     // Another application already holds the microphone: its stream runs
     // the APO before ours starts.
-    let mut watch = watch(&[STEAM]);
-    watch.readers(5, [endpoint_key(STEAM)]);
+    let mut watch = looked(&[STEAM]);
+    watch.readers(FRESH, [endpoint_key(STEAM)]);
     assert!(watch.done());
     assert_eq!(watch.finish(), [Check::Runs]);
+}
+
+/// P3.5 of the second review of 2026-12-11: a slot of the engine before
+/// the restart still looks live for a reader timeout; one naming the
+/// microphone proves nothing of the engine restarted for the check.
+#[test]
+fn its_own_reader_counts_only_once_the_old_engine_is_gone() {
+    for (late, expected) in [(0, Check::Unseen), (1, Check::Runs)] {
+        let mut watch = watch(&[STEAM]);
+        watch.opened(0, 100);
+        watch.readers(100, [endpoint_key(STEAM)]);
+        assert!(!watch.done(), "a stale slot decided it");
+        watch.readers(100 + READER_TIMEOUT_MS + late, [endpoint_key(STEAM)]);
+        watch.readers(101 + WAIT_MS, []);
+        assert_eq!(watch.finish(), [expected], "{late} ms past the timeout");
+    }
 }
 
 /// The defect P1 of the review of 2026-12-11: with no reader anywhere, a
@@ -133,13 +175,13 @@ fn every_slot_taken_leaves_a_silent_microphone_unchecked() {
         (MAX_READERS - 2, Check::Refused),
         (MAX_READERS - 1, unchecked(WHY_CROWDED)),
     ] {
-        let mut watch = watch(&[CABLE, STEAM]);
+        let mut watch = looked(&[CABLE, STEAM]);
         watch.opened(0, 0);
         watch.opened(1, 0);
         // CABLE's reader and `others` more: a slot is free or none is.
         let live =
             std::iter::once(endpoint_key(CABLE)).chain((0..others).map(|i| 1_000 + i as u64));
-        watch.readers(1, live);
+        watch.readers(FRESH, live);
         watch.readers(1 + WAIT_MS, []);
         assert_eq!(watch.finish(), [Check::Runs, expected], "{others} others");
     }
@@ -149,10 +191,10 @@ fn every_slot_taken_leaves_a_silent_microphone_unchecked() {
 /// the silent microphone's.
 #[test]
 fn a_reader_naming_no_microphone_leaves_a_silent_one_unchecked() {
-    let mut watch = watch(&[CABLE, STEAM]);
+    let mut watch = looked(&[CABLE, STEAM]);
     watch.opened(0, 0);
     watch.opened(1, 0);
-    watch.readers(1, [endpoint_key(CABLE), 0]);
+    watch.readers(FRESH, [endpoint_key(CABLE), 0]);
     watch.readers(1 + WAIT_MS, []);
     assert_eq!(watch.finish(), [Check::Runs, unchecked(WHY_UNNAMED)]);
 }
@@ -174,10 +216,10 @@ fn a_microphone_not_opened_is_unchecked_not_refused() {
 
 #[test]
 fn a_section_closed_to_the_helper_leaves_the_silent_microphones_unchecked() {
-    let mut watch = watch(&[CABLE, STEAM]);
+    let mut watch = looked(&[CABLE, STEAM]);
     watch.opened(0, 0);
     watch.opened(1, 0);
-    watch.readers(1, [endpoint_key(CABLE)]);
+    watch.readers(FRESH, [endpoint_key(CABLE)]);
     watch.section_failed("access denied");
     watch.readers(1 + WAIT_MS, []);
     assert_eq!(
@@ -191,9 +233,9 @@ fn a_section_closed_to_the_helper_leaves_the_silent_microphones_unchecked() {
 /// unchecked, whatever was seen of it.
 #[test]
 fn a_stuck_microphone_is_unchecked_whatever_was_seen() {
-    let mut watch = watch(&[CABLE, STEAM]);
+    let mut watch = looked(&[CABLE, STEAM]);
     watch.opened(0, 0);
-    watch.readers(1, [endpoint_key(CABLE), endpoint_key(STEAM)]);
+    watch.readers(FRESH, [endpoint_key(CABLE), endpoint_key(STEAM)]);
     watch.stuck(0);
     watch.stuck(7);
     assert_eq!(watch.finish(), [unchecked(WHY_STUCK), Check::Runs]);
@@ -215,9 +257,9 @@ fn finishing_early_leaves_the_undecided_unchecked() {
 
 #[test]
 fn a_decided_microphone_stays_decided() {
-    let mut watch = watch(&[STEAM]);
+    let mut watch = looked(&[STEAM]);
     watch.opened(0, 0);
-    watch.readers(1, [endpoint_key(STEAM)]);
+    watch.readers(FRESH, [endpoint_key(STEAM)]);
     watch.open_failed(0, "late failure");
     watch.skip(0, "late skip");
     watch.section_failed("late");
@@ -252,10 +294,11 @@ fn the_check_gives_up_after_the_opening_a_wait_and_a_second() {
 
 proptest! {
     /// Whatever happens, one answer per microphone; a microphone runs only
-    /// once a reader of it was seen, and is refused or unseen only after a
-    /// poll that came a whole wait after its opening with no reader of it
-    /// seen yet: refused when a reader of a microphone watched was seen,
-    /// unseen when none was.
+    /// once a reader of it was seen a reader timeout past the first look,
+    /// and is refused or unseen only after a poll that came a whole wait
+    /// after its opening with no such reader of it seen yet: refused when
+    /// such a reader of a microphone watched was seen, unseen when none
+    /// was.
     #[test]
     fn refusals_need_a_whole_silent_wait_and_a_proof(
         steps in proptest::collection::vec((0u8..5, 0usize..3, 0u64..2_000), 0..40),
@@ -266,6 +309,7 @@ proptest! {
         let mut opened_at: [Option<u64>; 3] = [None; 3];
         let mut seen = [false; 3];
         let mut could_refuse = [false; 3];
+        let mut began: Option<u64> = None;
         let mut now = 0u64;
         for (kind, index, step) in steps {
             now += step;
@@ -275,8 +319,11 @@ proptest! {
                     watch.opened(index, now);
                 }
                 1 | 2 => {
+                    let first = *began.get_or_insert(now);
                     let live: Vec<u64> = if kind == 1 {
-                        seen[index] = true;
+                        if now > first + READER_TIMEOUT_MS {
+                            seen[index] = true;
+                        }
                         vec![keys[index]]
                     } else {
                         Vec::new()
@@ -450,13 +497,27 @@ fn ids(ids: &[&str]) -> Vec<String> {
     ids.iter().map(|id| (*id).to_owned()).collect()
 }
 
+/// How long a test of a bound waits for the run before failing.
+const LIMIT: Duration = Duration::from_secs(10);
+
 /// Runs the check of `checked` on `pc`, its section read from the held
 /// microphones: the answers and how long it took.
 fn check_on(pc: &Pc, checked: &[&str], timing: &Timing) -> (Vec<Check>, Duration) {
+    check_with(pc, checked, &[], timing)
+}
+
+/// The same with the `witnesses` opened beside them.
+fn check_with(
+    pc: &Pc,
+    checked: &[&str],
+    witnesses: &[&str],
+    timing: &Timing,
+) -> (Vec<Check>, Duration) {
     let started = Instant::now();
     let pc_read = pc.clone();
     let checks = run(
         &ids(checked),
+        &ids(witnesses),
         pc.listed(),
         &pc.opener(),
         &mut |_| pc_read.readers(),
@@ -506,6 +567,7 @@ fn without_a_section_the_silent_microphones_are_unseen() {
     let pc = Pc::new(&[(STEAM, Behaviour::default())]);
     let checks = run(
         &ids(&[STEAM]),
+        &[],
         pc.listed(),
         &pc.opener(),
         &mut |_| Section::Missing,
@@ -520,6 +582,7 @@ fn an_unreadable_section_leaves_the_microphones_unchecked() {
     let pc = Pc::new(&[(STEAM, Behaviour::default())]);
     let checks = run(
         &ids(&[STEAM]),
+        &[],
         pc.listed(),
         &pc.opener(),
         &mut |_| Section::Unreadable("Incompatible".to_owned()),
@@ -534,6 +597,7 @@ fn microphones_not_listed_or_not_active_are_not_opened() {
     let pc = Pc::new(&[(CABLE, Behaviour::default()), (STEAM, Behaviour::default())]);
     let checks = run(
         &ids(&[CABLE, STEAM]),
+        &[],
         Ok(vec![(CABLE.to_uppercase(), false)]),
         &pc.opener(),
         &mut |_| pc.readers(),
@@ -549,6 +613,7 @@ fn microphones_not_listed_or_not_active_are_not_opened() {
     );
     let unlisted = run(
         &ids(&[CABLE]),
+        &ids(&[STEAM]),
         Err("E_FAIL".to_owned()),
         &pc.opener(),
         &mut |_| pc.readers(),
@@ -586,7 +651,8 @@ fn a_microphone_that_never_opens_is_unchecked_after_the_open_wait() {
             ..Behaviour::default()
         },
     )]);
-    let (checks, took) = check_on(&pc, &[CABLE], &FAST);
+    let mine = pc.clone();
+    let (checks, took) = within(LIMIT, move || check_on(&mine, &[CABLE], &FAST));
     assert_eq!(checks, [unchecked("not opened: busy")]);
     assert!(took >= FAST.open_wait, "{took:?}");
     assert!(pc.counts(CABLE).opens.load(Ordering::SeqCst) > 2);
@@ -608,7 +674,7 @@ fn giving_up_stops_the_attempts_to_open() {
         give_up: Duration::from_millis(100),
         ..FAST
     };
-    let (checks, took) = check_on(&pc, &[CABLE], &timing);
+    let (checks, took) = within(LIMIT, move || check_on(&pc, &[CABLE], &timing));
     assert_eq!(checks, [unchecked("no answer in time")], "not left behind");
     assert!(took < Duration::from_secs(2), "{took:?}");
 }
@@ -636,7 +702,7 @@ fn a_thread_stuck_in_its_stream_is_left_behind_its_microphone_unchecked() {
             },
         ),
     ]);
-    let (checks, took) = check_on(&pc, &[CABLE, STEAM], &FAST);
+    let (checks, took) = within(LIMIT, move || check_on(&pc, &[CABLE, STEAM], &FAST));
     gate.open();
     assert_eq!(checks, [unchecked(WHY_STUCK), Check::Runs]);
     assert!(took < FAST.join_wait + Duration::from_secs(1), "{took:?}");
@@ -656,7 +722,7 @@ fn a_thread_stuck_opening_is_left_behind_once_the_watch_gives_up() {
         give_up: Duration::from_millis(100),
         ..FAST
     };
-    let (checks, took) = check_on(&pc, &[CABLE], &timing);
+    let (checks, took) = within(LIMIT, move || check_on(&pc, &[CABLE], &timing));
     gate.open();
     assert_eq!(checks, [unchecked(WHY_STUCK)]);
     assert!(
@@ -678,10 +744,98 @@ fn join_by_joins_the_threads_that_end_and_leaves_the_others() {
         ),
     ];
     let started = Instant::now();
-    let stuck = join_by(threads, Duration::from_millis(200));
+    let stuck = within(LIMIT, move || join_by(threads, Duration::from_millis(200)));
     let took = started.elapsed();
     gate.open();
     assert_eq!(stuck, [5]);
     assert!(took >= Duration::from_millis(200), "{took:?}");
     assert!(took < Duration::from_secs(2), "{took:?}");
+}
+
+/// P2-1 of the second review of 2026-12-11: with no application on an
+/// equipped microphone, a lone silent one proves nothing. A witness (a
+/// microphone the APO was seen running on, opened beside it, never
+/// judged) shows the APO loads in the engine restarted for the check.
+#[test]
+fn a_witness_the_apo_runs_on_proves_it_loads_and_a_silent_microphone_is_refused() {
+    let pc = Pc::new(&[
+        (
+            HEADSET,
+            Behaviour {
+                runs: true,
+                ..Behaviour::default()
+            },
+        ),
+        (STEAM, Behaviour::default()),
+    ]);
+    let (alone, _) = check_on(&pc, &[STEAM], &FAST);
+    assert_eq!(alone, [Check::Unseen], "without a witness");
+    assert_eq!(pc.counts(HEADSET).opens.load(Ordering::SeqCst), 0);
+    let (witnessed, _) = check_with(&pc, &[STEAM], &[HEADSET], &FAST);
+    assert_eq!(witnessed, [Check::Refused], "the witness has no answer");
+    assert_eq!(pc.counts(HEADSET).opens.load(Ordering::SeqCst), 1);
+    assert!(!pc.counts(HEADSET).held.load(Ordering::SeqCst), "closed");
+}
+
+/// A witness Windows does not list as active is not opened, and the run
+/// never waits for a witness: it ends once the microphones checked are
+/// decided.
+#[test]
+fn a_witness_is_opened_only_when_active_and_never_waited_for() {
+    let pc = Pc::new(&[
+        (
+            HEADSET,
+            Behaviour {
+                runs: true,
+                ..Behaviour::default()
+            },
+        ),
+        (
+            CABLE,
+            Behaviour {
+                never_opens: true,
+                ..Behaviour::default()
+            },
+        ),
+        (
+            STEAM,
+            Behaviour {
+                runs: true,
+                ..Behaviour::default()
+            },
+        ),
+    ]);
+    let timing = Timing {
+        open_wait: Duration::from_secs(60),
+        ..FAST
+    };
+    let mine = pc.clone();
+    let (checks, took) = within(LIMIT, move || {
+        let started = Instant::now();
+        let checks = run(
+            &ids(&[STEAM]),
+            &ids(&[HEADSET, CABLE]),
+            Ok(vec![
+                (STEAM.to_owned(), true),
+                (HEADSET.to_owned(), false),
+                (CABLE.to_owned(), true),
+            ]),
+            &mine.opener(),
+            &mut |_| mine.readers(),
+            &clock(),
+            &timing,
+        );
+        (checks, started.elapsed())
+    });
+    assert_eq!(checks, [Check::Runs]);
+    assert_eq!(
+        pc.counts(HEADSET).opens.load(Ordering::SeqCst),
+        0,
+        "inactive"
+    );
+    assert!(pc.counts(CABLE).opens.load(Ordering::SeqCst) > 0);
+    assert!(
+        took < Duration::from_secs(2),
+        "waited for a witness: {took:?}"
+    );
 }

@@ -51,14 +51,17 @@ fn listed(devices: Vec<CaptureDevice>) -> Vec<(String, bool)> {
         .collect()
 }
 
-/// One answer per microphone of `endpoints`, in order.
-pub fn check(endpoints: &[EndpointId]) -> Vec<Check> {
+/// One answer per microphone of `endpoints`, in order, `witnesses` opened
+/// beside them.
+pub fn check(endpoints: &[EndpointId], witnesses: &[EndpointId]) -> Vec<Check> {
     let ids: Vec<String> = endpoints.iter().map(|e| e.id.clone()).collect();
+    let witnesses: Vec<String> = witnesses.iter().map(|e| e.id.clone()).collect();
     let listed = capture_devices().map(listed);
     let open: Opener<Mic> = Arc::new(|id: &str| CaptureStream::open(id).map(Mic));
     let mut link = None;
     run(
         &ids,
+        &witnesses,
         listed,
         &open,
         &mut |now| read_section(&mut link, now),

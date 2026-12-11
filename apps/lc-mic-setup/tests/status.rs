@@ -31,6 +31,8 @@ fn status(registered: bool, installed: Option<Installed>) -> Status {
         lost: Vec::new(),
         refused: Vec::new(),
         refused_retry: Vec::new(),
+        silent: Vec::new(),
+        silent_again: Vec::new(),
         last_failure: None,
     }
 }
@@ -50,6 +52,8 @@ fn an_installation_reads_back_whole() {
         lost: vec![HEADSET.to_owned()],
         refused: vec![STEAM.to_owned()],
         refused_retry: vec![WEBCAM.to_owned()],
+        silent: vec![ENDPOINT.to_owned()],
+        silent_again: vec![HEADSET.to_owned()],
         ..on(&[ENDPOINT, HEADSET])
     };
     let text = full.to_text();
@@ -118,6 +122,30 @@ fn a_refusal_without_a_driver_is_reported_to_be_tried_again() {
     assert!(!parsed.needs_repair());
 }
 
+/// P2-1 of the second review of 2026-12-11: equipped, opened, and no
+/// reader of the APO anywhere: reported apart from the unchecked ones, the
+/// first time (a repair may help) and again (it did not); still equipped.
+#[test]
+fn a_silent_microphone_is_reported_apart_from_the_unchecked_ones() {
+    let with = Status {
+        silent: vec![HEADSET.to_owned()],
+        silent_again: vec![ENDPOINT.to_owned()],
+        ..on(&[ENDPOINT, HEADSET])
+    };
+    let text = with.to_text();
+    assert!(text.contains(&format!("silent={HEADSET}\n")), "{text}");
+    assert!(
+        text.contains(&format!("silent_again={ENDPOINT}\n")),
+        "{text}"
+    );
+    let parsed = Status::parse(&text).unwrap();
+    assert_eq!(parsed.silent, [HEADSET]);
+    assert_eq!(parsed.silent_again, [ENDPOINT]);
+    assert!(parsed.unchecked.is_empty());
+    assert_eq!(parsed.endpoints, [ENDPOINT, HEADSET]);
+    assert!(!parsed.needs_repair());
+}
+
 /// Q2 of 2026-12-11: equipped, but never seen running: reported apart,
 /// still equipped, and no repair called for.
 #[test]
@@ -143,6 +171,8 @@ fn a_line_break_in_a_value_drops_the_value_instead_of_adding_a_key() {
     with.lost = vec!["y\ninstalled=false".to_owned()];
     with.refused = vec!["z\rregistered=false".to_owned()];
     with.refused_retry = vec!["v\rinstalled=false".to_owned()];
+    with.silent = vec!["s\ninstalled=false".to_owned()];
+    with.silent_again = vec!["t\rinstalled=false".to_owned()];
     with.unchecked = vec!["w\ninstalled=false".to_owned()];
     let parsed = Status::parse(&with.to_text()).unwrap();
     assert!(parsed.registered);
@@ -150,6 +180,7 @@ fn a_line_break_in_a_value_drops_the_value_instead_of_adding_a_key() {
     assert!(parsed.lost.is_empty());
     assert!(parsed.refused.is_empty());
     assert!(parsed.refused_retry.is_empty());
+    assert!(parsed.silent.is_empty() && parsed.silent_again.is_empty());
     assert!(parsed.unchecked.is_empty());
     assert_eq!(parsed.endpoints, [HEADSET], "only the broken one goes");
     assert_eq!(parsed.installed.unwrap().dll, None);
@@ -372,6 +403,8 @@ fn any_status() -> impl Strategy<Value = Status> {
         ids(),
         ids(),
         ids(),
+        ids(),
+        ids(),
         proptest::option::of(failure),
     )
         .prop_map(
@@ -384,6 +417,8 @@ fn any_status() -> impl Strategy<Value = Status> {
                 lost,
                 refused,
                 refused_retry,
+                silent,
+                silent_again,
                 last_failure,
             )| {
                 Status {
@@ -395,6 +430,8 @@ fn any_status() -> impl Strategy<Value = Status> {
                     lost,
                     refused,
                     refused_retry,
+                    silent,
+                    silent_again,
                     last_failure,
                 }
             },

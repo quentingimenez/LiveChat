@@ -6,7 +6,7 @@
 // littéral de couleur thémable), pas la teinte exacte.
 
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import test from 'node:test';
 
 import {
@@ -111,6 +111,22 @@ test('the themeable colours are tokens, not hardcoded values', () => {
     const css = read(`styles/${name}`).toLowerCase();
     for (const literal of THEMED_LITERALS) {
       assert.ok(!css.includes(literal), `${name} still hardcodes ${literal}`);
+    }
+  }
+});
+
+// P3 of the third review of 2026-12-11: the room of the text beside the
+// microphone buttons named its line height `--line`, the colour of the
+// borders, inside its rule.
+test('no feature sheet redefines a token of the theme', () => {
+  const themed = declaredTokens(read('styles/theme-light.css'));
+  const sheets = readdirSync(new URL('../../web/app/styles/', import.meta.url)).filter(
+    (name) => name.endsWith('.css') && name !== 'base.css' && name !== 'theme-light.css',
+  );
+  assert.ok(sheets.includes('settings.css'), 'the feature sheets are not where they were');
+  for (const name of sheets) {
+    for (const token of declaredTokens(read(`styles/${name}`))) {
+      assert.ok(!themed.has(token), `${name} redefines ${token}, a token of the theme`);
     }
   }
 });

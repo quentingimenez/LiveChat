@@ -497,7 +497,7 @@ test('the room of what a change says is kept from the start: two lines, beside t
   const box = ruleOf(css, '.settings-mic-feedback');
   assert.ok(box, 'no rule for the text beside the buttons');
   // A height, not a least height: the text never makes it grow.
-  assert.match(box, /(^|[^-])height:[^;]*2 \* var\(--line\)/, 'no room kept for two lines');
+  assert.match(box, /(^|[^-])height:[^;]*2 \* var\(--line-h\)/, 'no room kept for two lines');
   // Beside or under by the room left, whatever the text says.
   assert.match(box, /flex:\s*1 1 \d+(\.\d+)?em/, 'its place depends on its text');
   const text = ruleOf(css, '.settings-mic-feedback > span');

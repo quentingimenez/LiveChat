@@ -165,14 +165,18 @@ réglage par son. Ce gain se choisit de deux façons (`soundboard.micMode`).
   `mic_setup_run`, et 30 s après une lecture ratée (`MicFollow`). Un changement de micro
   repart sur un nouveau flux (ce que l'ancien micro venait d'écrire n'est pas lu) ; ce qui a
   été appris reste.
-- **Avant la première réponse de l'assistant, et chaque fois qu'il échoue** (absent, état
-  illisible), le fil suit le micro par défaut de Windows tant qu'une instance de l'APO le lit
-  (`VoiceChoice`, `live_readers`, sans battre à la place du producteur) : le composant est
-  alors sur ce micro, et « Suivre ma voix » le suivrait. La clé est écrite avant la lecture de
-  l'assistant, qui peut être lente : l'enregistreur lit le micro par défaut dans la copie dès
-  son premier regard, sans bascule. Le micro par défaut est relu chaque seconde tant que la
-  réponse manque. Quand l'assistant répond, son micro reprend la main : le même micro ne
-  relance rien (ni flux ni apprentissage), un autre fait repartir le flux.
+- **Le micro par défaut de Windows l'emporte tant qu'une instance de l'APO le lit**
+  (`VoiceChoice`, `equipped_default`, `live_readers`, sans battre à la place du
+  producteur) : le composant est alors sur ce micro, et « Suivre ma voix » le suit. Cela vaut
+  avant la première réponse de l'assistant, quand il échoue (absent, état illisible) et quand
+  le micro par défaut change avant sa réponse suivante : le fil relit le micro par défaut
+  chaque seconde, et aussitôt après chaque réponse ou échec de l'assistant. La clé est écrite
+  avant la lecture de l'assistant, qui peut être lente : l'enregistreur lit le micro par défaut
+  dans la copie dès son premier regard, sans bascule, et suit un nouveau micro par défaut
+  équipé dans la seconde, sans attendre l'assistant (sinon A1 entendrait l'ancien micro brut,
+  avec les sons de la soundboard, jusqu'à sa réponse). Hors de ce cas, le micro que
+  l'assistant a nommé : le même micro ne relance rien (ni flux ni apprentissage), un autre fait
+  repartir le flux ; aucun avant sa première réponse ni après un échec.
 - Sans micro choisi (aucun micro équipé branché et activé, ou l'assistant muet et aucune
   instance de l'APO sur le micro par défaut), rien n'est appris ni affiché, et la copie revient
   à la première instance venue.

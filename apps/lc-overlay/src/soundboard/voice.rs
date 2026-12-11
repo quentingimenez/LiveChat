@@ -13,11 +13,12 @@
 //! follows ([`super::mic_setup::voice_mic`]). The thread asks the tap for
 //! it ([`lc_mic_ring::set_tap_endpoint`]), whatever order the applications
 //! opened the microphones in, looks at the microphones again after each
-//! change ([`MicFollow`]), and learns nothing while none is followed. Until
-//! the helper first answers, and after it failed, it follows Windows'
-//! default microphone while an APO stream runs on it ([`VoiceChoice`]): the
-//! replay recorder then reads that default from the tap from its first
-//! look.
+//! change ([`MicFollow`]), and learns nothing while none is followed.
+//! Windows' default microphone wins while an APO stream runs on it
+//! ([`VoiceChoice`], read again every second): before the helper first
+//! answers, after it failed and when the default changes before its next
+//! answer; the replay recorder then reads that default from the tap from
+//! its first look.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -262,15 +263,17 @@ pub enum MicLook {
     Failed,
 }
 
-/// Windows' default microphone is read again this often while the helper's
-/// answer is missing ([`VoiceChoice`]).
+/// Windows' default microphone is read again this often, and at once
+/// after each answer of the helper ([`VoiceChoice`]).
 pub const DEFAULT_CHECK_MS: u64 = 1_000;
 
-/// The microphone the voice thread follows: the one the helper named last.
-/// Until its first answer, and after a look that failed, Windows' default
-/// microphone while an APO stream runs on it: the component is on it, so
-/// « Suivre ma voix » follows it ([`super::mic_setup::voice_mic`]). Else
-/// none.
+/// The microphone the voice thread follows: Windows' default microphone
+/// while an APO stream runs on it ([`super::mic_setup::equipped_default`]):
+/// the component is on it, so « Suivre ma voix » follows it
+/// ([`super::mic_setup::voice_mic`]), whether the helper answered yet or
+/// not, and within a second of a change of the default. Else the
+/// microphone the helper named last; none before its first answer and
+/// after a look that failed.
 #[derive(Debug, Default)]
 pub struct VoiceChoice {
     /// What the helper named last; `None` before its first answer and
@@ -282,19 +285,21 @@ pub struct VoiceChoice {
 }
 
 impl VoiceChoice {
-    /// Takes what a look gave.
+    /// Takes what a look gave: an answer or a failure has the default read
+    /// again at once.
     pub fn take(&mut self, look: MicLook) {
         match look {
-            MicLook::Kept => {}
+            MicLook::Kept => return,
             MicLook::Found(key) => self.found = Some(key),
             MicLook::Failed => self.found = None,
         }
+        self.default_read = None;
     }
 
-    /// The microphone to follow at `now_ms`, its key (0: none): while the
-    /// helper's answer is missing, the default `default` reads (again every
-    /// [`DEFAULT_CHECK_MS`]) if one of the readers of `view` reads it at
-    /// `ring_ms`, on the ring's clock.
+    /// The microphone to follow at `now_ms`, its key (0: none): the default
+    /// `default` reads (again every [`DEFAULT_CHECK_MS`]) if one of the
+    /// readers of `view` reads it at `ring_ms`, on the ring's clock; else
+    /// the helper's answer.
     pub fn mic(
         &mut self,
         now_ms: u64,
@@ -302,9 +307,6 @@ impl VoiceChoice {
         view: &View<'_>,
         ring_ms: u64,
     ) -> u64 {
-        if let Some(key) = self.found {
-            return key;
-        }
         if self
             .default_read
             .is_none_or(|at| now_ms.saturating_sub(at) >= DEFAULT_CHECK_MS)
@@ -314,7 +316,7 @@ impl VoiceChoice {
         }
         let live = lc_mic_ring::live_readers(view, ring_ms);
         super::mic_setup::equipped_default(self.default.as_deref(), &live)
-            .map_or(0, lc_mic_ring::endpoint_key)
+            .map_or(self.found.unwrap_or(0), lc_mic_ring::endpoint_key)
     }
 }
 
@@ -1083,6 +1085,8 @@ mod tests {
         save_fails: bool,
         /// The section is set up again at the end of this wait (counted from 1).
         reset_at: Option<usize>,
+        /// Windows takes this default microphone at the end of this wait.
+        default_at: Option<(usize, String)>,
         /// Each save asked for, and whether the thread was stopped then.
         saves: Vec<(f32, bool)>,
         /// The level stored, at each wait.
@@ -1113,6 +1117,7 @@ mod tests {
                 audible: false,
                 save_fails: false,
                 reset_at: None,
+                default_at: None,
                 saves: Vec::new(),
                 level: Arc::clone(level),
                 levels: Vec::new(),
@@ -1216,6 +1221,11 @@ mod tests {
                 for (reader, mic, _) in &mut self.apos {
                     *reader = Reader::claim_for(&view, self.now, std::process::id(), *mic, RATE, 1)
                         .expect("a slot");
+                }
+            }
+            if let Some((at, default)) = &self.default_at {
+                if *at == self.waits.len() {
+                    self.default = Some(default.clone());
                 }
             }
             self.stopped = self.waits.len() >= self.polls;
@@ -1403,6 +1413,8 @@ mod tests {
     /// its readers with them.
     const DEFAULT_ID: &str = "{0.0.1.00000000}.{default}";
     const OTHER_ID: &str = "{0.0.1.00000000}.{other}";
+    /// A microphone the component is not on (no APO stream reads it).
+    const BARE_ID: &str = "{0.0.1.00000000}.{bare}";
 
     /// A capture lane A1 holds in these tests: it never stops.
     struct StillOpen;
@@ -1473,11 +1485,10 @@ mod tests {
     }
 
     /// The helper failed: the voice is followed on the equipped default all
-    /// the same, lane A1 included; and so whenever a later look fails.
+    /// the same, lane A1 included.
     #[test]
     fn after_the_helper_failed_the_tap_carries_the_equipped_default() {
         let default = endpoint_key(DEFAULT_ID);
-        let other = endpoint_key(OTHER_ID);
         let level = Arc::new(LevelCell::default());
         let mut io = default_and_other(400, &level);
         io.mics = [MicLook::Failed].into();
@@ -1500,8 +1511,27 @@ mod tests {
             panic!("{:?}", io.saves);
         };
         assert!((saved + 30.0).abs() < 0.3, "learned {saved} LUFS");
-        // The other one named, then a look failed: back on the default.
-        let mut io = default_and_other(60, &level);
+    }
+
+    /// No APO stream runs on the default microphone (the component is not
+    /// on it) and the helper failed: no microphone is named, nothing is
+    /// learned nor shown; and so once a look fails after the helper named
+    /// one.
+    #[test]
+    fn with_the_default_not_equipped_a_failed_helper_names_no_microphone() {
+        let other = endpoint_key(OTHER_ID);
+        let level = Arc::new(LevelCell::default());
+        let mut io = FakeVoiceIo::new(0, 400, &level).hearing(&[(other, -10.0)]);
+        io.default = Some(DEFAULT_ID.to_owned());
+        io.mics = [MicLook::Failed].into();
+        learn(&mut io, None, &level);
+        assert!(io.looked.iter().all(|&mic| mic == 0), "{:?}", io.looked);
+        assert!(io.tapped.iter().all(|&mic| mic == 0), "{:?}", io.tapped);
+        assert!(io.saves.is_empty(), "{:?}", io.saves);
+        assert!(io.levels.iter().all(Option::is_none), "{:?}", io.levels);
+        // The other one named, then a look failed: none any more.
+        let mut io = FakeVoiceIo::new(0, 60, &level).hearing(&[(other, -10.0)]);
+        io.default = Some(DEFAULT_ID.to_owned());
         io.mics = std::iter::once(MicLook::Found(other))
             .chain(std::iter::repeat_n(MicLook::Kept, 29))
             .chain([MicLook::Failed])
@@ -1513,26 +1543,10 @@ mod tests {
             io.tapped
         );
         assert!(
-            io.tapped[30..].iter().all(|&mic| mic == default),
+            io.tapped[30..].iter().all(|&mic| mic == 0),
             "{:?}",
             io.tapped
         );
-    }
-
-    /// No APO stream runs on the default microphone (the component is not
-    /// on it) and the helper failed: no microphone is named, nothing is
-    /// learned nor shown.
-    #[test]
-    fn with_the_default_not_equipped_a_failed_helper_names_no_microphone() {
-        let level = Arc::new(LevelCell::default());
-        let mut io = FakeVoiceIo::new(0, 400, &level).hearing(&[(endpoint_key(OTHER_ID), -10.0)]);
-        io.default = Some(DEFAULT_ID.to_owned());
-        io.mics = [MicLook::Failed].into();
-        learn(&mut io, None, &level);
-        assert!(io.looked.iter().all(|&mic| mic == 0), "{:?}", io.looked);
-        assert!(io.tapped.iter().all(|&mic| mic == 0), "{:?}", io.tapped);
-        assert!(io.saves.is_empty(), "{:?}", io.saves);
-        assert!(io.levels.iter().all(Option::is_none), "{:?}", io.levels);
     }
 
     /// The helper answers late, naming the default followed until then: the
@@ -1557,38 +1571,72 @@ mod tests {
         assert_eq!(late, at_once);
     }
 
-    /// The helper answers late with another microphone than the default
-    /// followed until then: the tap turns to it, and what is shown with it.
+    /// Windows' default turns to a microphone the component is not on, and
+    /// the helper names another, equipped one: the tap turns to it at the
+    /// answer (the default is read again then, not up to a second later),
+    /// and what is shown with it.
     #[test]
     fn the_helpers_answer_of_another_microphone_turns_the_tap_to_it() {
         let default = endpoint_key(DEFAULT_ID);
         let other = endpoint_key(OTHER_ID);
         let level = Arc::new(LevelCell::default());
         let mut io = default_and_other(200, &level);
-        io.mics = std::iter::once(MicLook::Failed)
-            .chain(std::iter::repeat_n(MicLook::Kept, 49))
+        io.mics = std::iter::once(MicLook::Found(default))
+            .chain(std::iter::repeat_n(MicLook::Kept, 54))
             .chain([MicLook::Found(other)])
             .collect();
+        io.default_at = Some((55, BARE_ID.to_owned()));
         learn(&mut io, None, &level);
         assert!(
-            io.tapped[..50].iter().all(|&mic| mic == default),
+            io.tapped[..55].iter().all(|&mic| mic == default),
             "{:?}",
             io.tapped
         );
         assert!(
-            io.tapped[50..].iter().all(|&mic| mic == other),
+            io.tapped[55..].iter().all(|&mic| mic == other),
             "{:?}",
             io.tapped
         );
-        assert!(loudest(&io.levels[..50]) < -25.0, "the other heard before");
-        assert!(loudest(&io.levels[50..]) > -15.0, "the other never heard");
+        assert!(loudest(&io.levels[..55]) < -25.0, "the other heard before");
+        assert!(loudest(&io.levels[55..]) > -15.0, "the other never heard");
     }
 
-    /// Windows' default is read once a second while the helper's answer is
-    /// missing, not at all while it names a microphone, and again once a
-    /// look failed.
+    /// Windows' default turns to another equipped microphone (an APO stream
+    /// runs on it) and the helper says nothing more: the tap carries it
+    /// within the second, never the former one with the board's sounds in
+    /// lane A1 until the helper answers.
     #[test]
-    fn the_default_is_read_every_second_only_while_the_helpers_answer_is_missing() {
+    fn a_new_equipped_default_is_followed_within_a_second_without_the_helper() {
+        let default = endpoint_key(DEFAULT_ID);
+        let other = endpoint_key(OTHER_ID);
+        let level = Arc::new(LevelCell::default());
+        let mut io = default_and_other(100, &level);
+        io.mics = [MicLook::Found(default)].into();
+        io.default_at = Some((45, OTHER_ID.to_owned()));
+        learn(&mut io, None, &level);
+        let turned = io
+            .tapped
+            .iter()
+            .position(|&mic| mic == other)
+            .unwrap_or_else(|| panic!("never turned: {:?}", io.tapped));
+        assert!((45..55).contains(&turned), "turned at {turned}");
+        assert!(
+            io.tapped[..turned].iter().all(|&mic| mic == default),
+            "{:?}",
+            io.tapped
+        );
+        assert!(
+            io.tapped[turned..].iter().all(|&mic| mic == other),
+            "{:?}",
+            io.tapped
+        );
+    }
+
+    /// Windows' default is read once a second, and again at once after each
+    /// answer of the helper (or a failed look); while equipped it wins over
+    /// the answer, which counts only otherwise.
+    #[test]
+    fn the_default_is_read_every_second_and_again_after_each_answer() {
         let section = OwnedRing::new();
         let view = section.view();
         view.reset();
@@ -1611,15 +1659,26 @@ mod tests {
         assert_eq!(reads.get(), 2, "not read again after a second");
         let other = endpoint_key(OTHER_ID);
         choice.take(MicLook::Found(other));
+        let at = DEFAULT_CHECK_MS + 1;
+        assert_eq!(choice.mic(at, default, &view, 1), default_key);
+        assert_eq!(reads.get(), 3, "not read again after the answer");
         choice.take(MicLook::Kept);
-        assert_eq!(choice.mic(10 * DEFAULT_CHECK_MS, default, &view, 1), other);
-        assert_eq!(reads.get(), 2, "read while the helper names one");
+        assert_eq!(choice.mic(at + 1, default, &view, 1), default_key);
+        assert_eq!(reads.get(), 3, "read again with nothing new");
+        let at = at + DEFAULT_CHECK_MS;
+        assert_eq!(choice.mic(at, default, &view, 1), default_key);
+        assert_eq!(reads.get(), 4, "not read every second with an answer");
         choice.take(MicLook::Failed);
-        assert_eq!(
-            choice.mic(11 * DEFAULT_CHECK_MS, default, &view, 1),
-            default_key
-        );
-        assert_eq!(reads.get(), 3);
+        assert_eq!(choice.mic(at + 1, default, &view, 1), default_key);
+        assert_eq!(reads.get(), 5, "not read again after a failed look");
+        // A default the component is not on, or none: the helper's answer.
+        choice.take(MicLook::Found(other));
+        let bare = || Some(BARE_ID.to_owned());
+        assert_eq!(choice.mic(at + 2, bare, &view, 1), other);
+        choice.take(MicLook::Found(other));
+        assert_eq!(choice.mic(at + 3, || None, &view, 1), other);
+        choice.take(MicLook::Failed);
+        assert_eq!(choice.mic(at + 4, || None, &view, 1), 0);
     }
 
     /// The APO set the section up again in the middle (it names no

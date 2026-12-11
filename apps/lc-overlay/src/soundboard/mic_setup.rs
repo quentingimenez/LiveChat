@@ -204,8 +204,9 @@ pub fn voice_key(view: &MicSetupView) -> Option<u64> {
 
 /// Windows' default microphone `default` while an APO stream runs on it:
 /// one of the live readers `live` ([`lc_mic_ring::live_readers`]) reads
-/// it, so the component is on it. What the voice thread and the meter go
-/// by while the helper's view is missing.
+/// it, so the component is on it. The microphone the voice thread follows
+/// whenever there is one, and the one the meter opens while the helper's
+/// view is missing.
 pub fn equipped_default<'a>(
     default: Option<&'a str>,
     live: &lc_mic_ring::LiveSlots,

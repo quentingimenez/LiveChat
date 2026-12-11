@@ -36,8 +36,9 @@ dans Paramètres. Rien n'est écrit sur le disque ni envoyé tant qu'il ne sauve
   quand elle porte le micro par défaut, relu à chaque lecture de la copie : une copie d'un autre
   micro, ou qui n'en nomme aucun (micro par défaut sans le composant), n'est jamais lue, et A1
   prend alors le micro par défaut tel que Windows le donne. La soundboard nomme le micro par
-  défaut équipé dès qu'une instance de l'APO le lit, avant même la réponse de l'assistant et
-  quand il échoue : A1 est sur la copie dès son premier regard quand une application tenait
+  défaut équipé dès qu'une instance de l'APO le lit, avant même la réponse de l'assistant,
+  quand il échoue, et dans la seconde quand Windows passe à un autre micro équipé : A1 est sur
+  la copie dès son premier regard quand une application tenait
   déjà le micro. Quand A1 l'ouvre la première, la copie le nomme juste après : la même capture
   continue, seuls ses paquets cessent d'alimenter A1, qui repart une fois (aucune
   réouverture).
@@ -134,7 +135,8 @@ le replay qui attendait le board ; une sauvegarde encore en cours à ce moment n
   section cherchée de nouveau toutes les deux secondes, lue depuis son échantillon le plus récent),
   et A1 qui ne garde que le micro par défaut quand deux micros équipés sont ouverts
   (`recorder::sources`) ; la copie qui porte le micro par défaut équipé avant la réponse de
-  l'assistant ou après son échec, lue par A1 dès son premier regard (`soundboard::voice`) ;
+  l'assistant ou après son échec, lue par A1 dès son premier regard, puis un nouveau micro par
+  défaut équipé dans la seconde sans réponse de l'assistant (`soundboard::voice`) ;
   le son de test refusé quand seul l'overlay tient le micro, et entendu
   quand une autre application utilise l'un des micros équipés (`soundboard::mic_setup`,
   Windows).
@@ -157,6 +159,7 @@ des fils de capture (`recorder/capture.rs`) ou de `lc-win-audio` :
 | Micro par défaut = celui du composant, jouer un son de la soundboard en parlant | A1 : la voix seule ; A2 : le son |
 | Composant sur deux micros, le micro par défaut et un autre ouvert par Discord, parler dans chacun | A1 : la voix du micro par défaut seulement |
 | Assistant absent (dossier `mic/` renommé), micro par défaut équipé ouvert par Discord, jouer un son de la soundboard en parlant | A1 : la voix seule ; le vu-mètre montre la voix |
+| Composant sur deux micros ouverts par Discord, changer le micro par défaut de Windows de l'un à l'autre en jouant un son de la soundboard | A1 : la voix seule du nouveau micro, au plus une seconde de l'ancien |
 | Micro par défaut = celui du composant, composant désactivé (Paramètres du micro), parler | A1 « Micro » avec la voix, après 2 s |
 | Redémarrer le service audio (Réparer le composant) pendant l'enregistrement | A1 repart quelques secondes après |
 | Son de test du composant, enregistreur allumé, aucune autre application sur le micro | « Aucune application n'utilise le micro » |

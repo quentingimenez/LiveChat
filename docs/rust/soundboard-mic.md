@@ -56,9 +56,10 @@ dans `lc-win-audio`, `lc-mic-apo` et l'assistant.
   porte qu'un micro. L'APO lit le sien à `Initialize` (dernier périphérique de
   `pDeviceCollection`, l'endpoint) et le garde dans son slot (`endpoint`, clé
   `endpoint_key` de l'ID, insensible à la casse comme Windows) ; l'overlay écrit dans
-  l'en-tête le micro qu'il veut (`tap_endpoint`, celui de `voice_mic` ; avant la réponse de
-  l'assistant ou quand il échoue, le micro par défaut de Windows si une instance de l'APO le
-  lit, voir `soundboard-engine.md`). Seules les instances
+  l'en-tête le micro qu'il veut (`tap_endpoint`, celui de `voice_mic` : le micro par défaut
+  de Windows dès qu'une instance de l'APO le lit, avant même la réponse de l'assistant ou
+  quand il échoue, sinon celui que l'assistant a nommé, voir `soundboard-engine.md`). Seules
+  les instances
   de ce micro écrivent la copie, et l'une d'elles la prend aussitôt à une instance d'un autre
   micro, quel que soit l'ordre d'ouverture des applications. Tant que l'overlay n'en nomme
   aucun (0), la première instance vivante la garde, comme en v1. Un bloc de l'ancien micro
@@ -224,7 +225,7 @@ Le vu-mètre de « Suivre ma voix » (section « Soundboard », voir `soundboard
 dans `soundboard/mic_setup.rs`) et donne dans `voiceEndpoint` de `mic_setup_status` : le
 micro par défaut de Windows s'il est équipé, branché et activé, sinon le premier micro
 équipé, branché et activé dans l'ordre de Windows, sinon aucun (`mic_failed`). C'est le
-choix retenu par l'utilisateur. La voix est apprise sur ce même micro (le fil de la voix demande
+choix retenu par l'utilisateur, confirmé le 2026-12-10. La voix est apprise sur ce même micro (le fil de la voix demande
 sa copie à l'APO, voir `soundboard-engine.md`), et le gain appris vaut pour tous les micros
 équipés. La page
 relit l'état quand Windows change les micros (`overlay://mic-devices-changed`, nouveau micro

@@ -121,6 +121,18 @@ fn serial() -> Serial {
     }
 }
 
+/// Runs its closure when dropped, a failed assert included: the tests share
+/// the section in one process under `cargo test`, so what a test takes from
+/// it (reader slots, the tap's microphone) is given back however it ends,
+/// and never fails the next tests.
+struct GiveBack<F: FnMut()>(F);
+
+impl<F: FnMut()> Drop for GiveBack<F> {
+    fn drop(&mut self) {
+        (self.0)();
+    }
+}
+
 fn apo_factory() -> IClassFactory {
     factory(dll().get_class_object)
 }
@@ -566,6 +578,15 @@ fn a_claim_left_by_a_dead_process_is_freed_when_a_stream_locks() {
         .unwrap();
     let claim = u64::from(claimer.id()) << 32 | 1 << 31 | 77;
     lease.store(claim);
+    // Releasing a reader whose slot was taken over does nothing.
+    let _give_back = GiveBack(|| {
+        if lease.load() == claim {
+            lease.store(0);
+        }
+        for squatter in &squatters {
+            squatter.release(&view);
+        }
+    });
     let lock = || {
         let apo = Apo::plain(&apo_factory());
         apo.initialize();
@@ -592,10 +613,6 @@ fn a_claim_left_by_a_dead_process_is_freed_when_a_stream_locks() {
     );
     assert_eq!(now & 1 << 31, 0, "the claim did not end");
     assert_eq!(freed.unlock(), S_OK);
-
-    for squatter in &squatters {
-        squatter.release(&view);
-    }
     assert_eq!(first.unlock(), S_OK);
 }
 
@@ -731,6 +748,13 @@ fn a_slot_claimed_late_carries_the_microphone_the_apo_serves() {
     let squatters: Vec<Reader> = (0..MAX_READERS)
         .filter_map(|_| Reader::claim(&view, common::now_ms(), std::process::id(), 48_000, 1))
         .collect();
+    // Releasing the reader that gave its slot back already does nothing.
+    let _give_back = GiveBack(|| {
+        set_tap_endpoint(&view, 0);
+        for squatter in &squatters {
+            squatter.release(&view);
+        }
+    });
     assert_eq!(squatters.len(), MAX_READERS - 1, "the other slots");
     let late = Apo::plain(&apo_factory());
     late.initialize_for(&[HEADSET], true);
@@ -753,11 +777,7 @@ fn a_slot_claimed_late_carries_the_microphone_the_apo_serves() {
     let mut tapped = Vec::new();
     read_tap(&view, from, &mut tapped);
     assert_eq!(tapped, input);
-    set_tap_endpoint(&view, 0);
     assert_eq!(late.unlock(), S_OK);
-    for squatter in &squatters[1..] {
-        squatter.release(&view);
-    }
     assert_eq!(first.unlock(), S_OK);
 }
 

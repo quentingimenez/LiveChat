@@ -2790,6 +2790,7 @@ name = "lc-mic-setup"
 version = "3.28.0"
 dependencies = [
  "lc-mic-ring",
+ "lc-win-audio",
  "proptest",
  "sha2 0.10.9",
  "tempfile",

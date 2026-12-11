@@ -1,13 +1,16 @@
 //! The `status` output the overlay reads back: it round-trips, a value can
 //! never smuggle a key onto another line, and `present` / `needs_repair`
 //! drive the uninstaller's prompt and the overlay's « Réparer » button.
+//! The progress an elevated command leaves for the board reads back too.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use lc_mic_setup::status::{Installed, LastFailure, Status};
+use lc_mic_setup::status::{Installed, LastFailure, Phase, Progress, Status};
 use proptest::prelude::*;
 
 const ENDPOINT: &str = "{0.0.1.00000000}.{6e0a2d4c-1b7f-4a39-9c2e-5d8b7f1a0c33}";
 const HEADSET: &str = "{0.0.1.00000000}.{aaaaaaaa-1111-2222-3333-444444444444}";
+/// A microphone Windows applies no effect to.
+const STEAM: &str = "{0.0.1.00000000}.{b561a736-4331-45af-b205-c494dbb59fb1}";
 
 fn installed(version: Option<u32>) -> Installed {
     Installed {
@@ -23,7 +26,9 @@ fn status(registered: bool, installed: Option<Installed>) -> Status {
         registered,
         installed,
         endpoints: Vec::new(),
+        unchecked: Vec::new(),
         lost: Vec::new(),
+        refused: Vec::new(),
         last_failure: None,
     }
 }
@@ -39,7 +44,9 @@ fn on(endpoints: &[&str]) -> Status {
 #[test]
 fn an_installation_reads_back_whole() {
     let full = Status {
+        unchecked: vec![ENDPOINT.to_owned()],
         lost: vec![HEADSET.to_owned()],
+        refused: vec![STEAM.to_owned()],
         ..on(&[ENDPOINT, HEADSET])
     };
     let text = full.to_text();
@@ -70,6 +77,42 @@ fn microphones_are_reported_without_an_installation_record() {
     assert_eq!(parsed.installed, None);
 }
 
+/// A microphone Windows ran no effect on after the installation: put back,
+/// and reported apart, so the board never shows it as carrying the APO.
+#[test]
+fn a_refused_microphone_is_reported_apart_from_the_equipped_ones() {
+    let with = Status {
+        refused: vec![STEAM.to_owned()],
+        ..on(&[HEADSET])
+    };
+    let text = with.to_text();
+    assert!(text.contains(&format!("refused={STEAM}\n")), "{text}");
+    let parsed = Status::parse(&text).unwrap();
+    assert_eq!(parsed.refused, [STEAM]);
+    assert_eq!(parsed.endpoints, [HEADSET], "not equipped");
+    assert!(parsed.lost.is_empty(), "not lost either");
+    assert!(
+        !parsed.needs_repair(),
+        "a repair would only meet the same refusal"
+    );
+}
+
+/// Q2 of 2026-12-11: equipped, but never seen running: reported apart,
+/// still equipped, and no repair called for.
+#[test]
+fn an_unchecked_microphone_is_still_equipped() {
+    let with = Status {
+        unchecked: vec![HEADSET.to_owned()],
+        ..on(&[ENDPOINT, HEADSET])
+    };
+    let text = with.to_text();
+    assert!(text.contains(&format!("unchecked={HEADSET}\n")), "{text}");
+    let parsed = Status::parse(&text).unwrap();
+    assert_eq!(parsed.unchecked, [HEADSET]);
+    assert_eq!(parsed.endpoints, [ENDPOINT, HEADSET]);
+    assert!(!parsed.needs_repair());
+}
+
 #[test]
 fn a_line_break_in_a_value_drops_the_value_instead_of_adding_a_key() {
     let mut record = installed(Some(3));
@@ -77,10 +120,14 @@ fn a_line_break_in_a_value_drops_the_value_instead_of_adding_a_key() {
     let mut with = status(true, Some(record));
     with.endpoints = vec![format!("{ENDPOINT}\nregistered=false"), HEADSET.to_owned()];
     with.lost = vec!["y\ninstalled=false".to_owned()];
+    with.refused = vec!["z\rregistered=false".to_owned()];
+    with.unchecked = vec!["w\ninstalled=false".to_owned()];
     let parsed = Status::parse(&with.to_text()).unwrap();
     assert!(parsed.registered);
     assert_eq!(parsed.bundled_version, 3);
     assert!(parsed.lost.is_empty());
+    assert!(parsed.refused.is_empty());
+    assert!(parsed.unchecked.is_empty());
     assert_eq!(parsed.endpoints, [HEADSET], "only the broken one goes");
     assert_eq!(parsed.installed.unwrap().dll, None);
 }
@@ -245,6 +292,35 @@ fn a_recorded_failure_alone_is_present_for_the_uninstaller_to_clear_it() {
     assert!(!with.needs_repair());
 }
 
+#[test]
+fn progress_reads_back_with_the_time_of_its_command() {
+    for (phase, name) in [(Phase::Applying, "applying"), (Phase::Checking, "checking")] {
+        let progress = Progress {
+            at: 1_765_000_000,
+            phase,
+        };
+        assert_eq!(progress.to_value(), format!("1765000000 {name}"));
+        assert_eq!(phase.name(), name);
+        assert_eq!(Progress::from_value(&progress.to_value()), Some(progress));
+    }
+}
+
+#[test]
+fn a_malformed_progress_is_refused() {
+    for bad in [
+        "",
+        "12",
+        "12 ",
+        "x applying",
+        "-1 applying",
+        "12 done",
+        "12 Applying",
+        "12 applying now",
+    ] {
+        assert_eq!(Progress::from_value(bad), None, "{bad:?}");
+    }
+}
+
 fn value() -> impl Strategy<Value = Option<String>> {
     proptest::option::of("[^\r\n]{0,40}".prop_map(|s| s.trim().to_owned()))
 }
@@ -270,16 +346,31 @@ fn any_status() -> impl Strategy<Value = Status> {
         proptest::option::of(record),
         ids(),
         ids(),
+        ids(),
+        ids(),
         proptest::option::of(failure),
     )
         .prop_map(
-            |(bundled_version, registered, installed, endpoints, lost, last_failure)| Status {
+            |(
                 bundled_version,
                 registered,
                 installed,
                 endpoints,
+                unchecked,
                 lost,
+                refused,
                 last_failure,
+            )| {
+                Status {
+                    bundled_version,
+                    registered,
+                    installed,
+                    endpoints,
+                    unchecked,
+                    lost,
+                    refused,
+                    last_failure,
+                }
             },
         )
 }
@@ -293,5 +384,13 @@ proptest! {
     #[test]
     fn any_text_parses_without_panicking(text in "(?s).{0,300}") {
         drop(Status::parse(&text));
+        let _ignored = Progress::from_value(&text);
+    }
+
+    #[test]
+    fn every_progress_reads_back(at in any::<u64>(), checking in any::<bool>()) {
+        let phase = if checking { Phase::Checking } else { Phase::Applying };
+        let progress = Progress { at, phase };
+        prop_assert_eq!(Progress::from_value(&progress.to_value()), Some(progress));
     }
 }

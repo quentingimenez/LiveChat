@@ -766,8 +766,14 @@ pub async fn mic_setup_run(
     let helper = mic_setup::find_helper(app.path().resource_dir().ok().as_deref());
     let parent = board_hwnd(&window);
     let state = app.state::<soundboard::SoundboardState>();
+    let board = app.clone();
     run_mic_setup(&state, move || {
-        mic_setup::run(helper.as_deref(), &payload, parent)
+        let progress = |phase: &'static str| {
+            if let Err(error) = events::emit_mic_setup_progress(&board, phase) {
+                tracing::debug!(%error, phase, "échec d'émission de l'avancement du micro");
+            }
+        };
+        mic_setup::run(helper.as_deref(), &payload, parent, &progress)
     })
     .await
 }

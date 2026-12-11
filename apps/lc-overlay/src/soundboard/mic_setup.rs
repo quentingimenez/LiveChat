@@ -16,7 +16,7 @@
 use std::path::{Path, PathBuf};
 
 use lc_mic_setup::cli::{parse_args, parse_endpoint, Command, Exit, MAX_ENDPOINTS};
-use lc_mic_setup::status::Status;
+use lc_mic_setup::status::{Phase, Progress, Status};
 use lc_win_audio::DeviceState;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -63,9 +63,17 @@ pub struct MicDevice {
     pub default: bool,
     /// Its effect list names the APO.
     pub equipped: bool,
+    /// Equipped, but the APO was never seen running on it (unplugged
+    /// during the check…): checked again at the next « Appliquer » or
+    /// « Réparer » that reaches it.
+    pub unchecked: bool,
     /// The APO was installed on it and Windows took it off (driver
     /// update): « Réparer » puts it back.
     pub lost: bool,
+    /// Windows ran no effect on it when the APO was installed on it: the
+    /// helper put it back as it was, and it cannot be ticked while its
+    /// driver stays the same.
+    pub refused: bool,
     /// Not plugged in, or not known to Windows: listed only when it is
     /// equipped or lost.
     pub unplugged: bool,
@@ -122,7 +130,7 @@ pub fn build_view(status: Result<Status, String>, known: Vec<KnownMic>) -> MicSe
                 devices: known
                     .into_iter()
                     .filter(|mic| mic.state == DeviceState::Active)
-                    .map(|mic| listed(mic, false, false))
+                    .map(listed)
                     .collect(),
                 ..MicSetupView::default()
             };
@@ -133,8 +141,13 @@ pub fn build_view(status: Result<Status, String>, known: Vec<KnownMic>) -> MicSe
         .iter()
         .map(|mic| {
             let equipped = names(&status.endpoints, &mic.id);
-            let lost = names(&status.lost, &mic.id);
-            listed(mic.clone(), equipped, lost)
+            MicDevice {
+                equipped,
+                unchecked: equipped && names(&status.unchecked, &mic.id),
+                lost: names(&status.lost, &mic.id),
+                refused: names(&status.refused, &mic.id),
+                ..listed(mic.clone())
+            }
         })
         .filter(|device| !(device.unplugged || device.disabled) || device.equipped || device.lost)
         .collect();
@@ -150,7 +163,9 @@ pub fn build_view(status: Result<Status, String>, known: Vec<KnownMic>) -> MicSe
                     name: UNKNOWN_MIC_NAME.to_owned(),
                     default: false,
                     equipped: !lost,
+                    unchecked: !lost && names(&status.unchecked, id),
                     lost,
+                    refused: false,
                     unplugged: true,
                     disabled: false,
                 });
@@ -175,13 +190,16 @@ pub fn build_view(status: Result<Status, String>, known: Vec<KnownMic>) -> MicSe
 }
 
 /// The microphone « Suivre ma voix » listens to, among those the APO is on
-/// that are plugged in and enabled in Windows: Windows' default microphone
+/// that are plugged in and enabled in Windows, never one Windows refused
+/// (the APO never runs there): Windows' default microphone
 /// when it is one of them, else the first of them in the order Windows
 /// lists them; `None` when none can be heard. The level meter holds it open
 /// so that the APO's tap carries the voice; the gain it learns goes to
 /// every equipped microphone.
 pub fn voice_mic(devices: &[MicDevice]) -> Option<&MicDevice> {
-    let heard = |device: &&MicDevice| device.equipped && !device.unplugged && !device.disabled;
+    let heard = |device: &&MicDevice| {
+        device.equipped && !device.refused && !device.unplugged && !device.disabled
+    };
     let mut candidates = devices.iter().filter(heard);
     let first = candidates.clone().next();
     candidates.find(|device| device.default).or(first)
@@ -217,13 +235,16 @@ pub fn equipped_default<'a>(
     })
 }
 
-fn listed(mic: KnownMic, equipped: bool, lost: bool) -> MicDevice {
+/// `mic` as the list shows it, carrying nothing of ours.
+fn listed(mic: KnownMic) -> MicDevice {
     MicDevice {
         id: mic.id,
         name: mic.name,
         default: mic.default,
-        equipped,
-        lost,
+        equipped: false,
+        unchecked: false,
+        lost: false,
+        refused: false,
         unplugged: mic.state == DeviceState::Absent,
         disabled: mic.state == DeviceState::Disabled,
     }
@@ -253,6 +274,57 @@ pub fn failure_since(status: &Status, started: u64) -> Option<&str> {
         .as_ref()
         .filter(|failure| failure.at >= started)
         .map(|failure| failure.message.as_str())
+}
+
+/// The first phase of a run the board is told, before the UAC prompt; the
+/// helper's own follow (`Phase::name`).
+pub const PHASE_CONSENT: &str = "consent";
+
+/// The phase of a run to tell the board, read from the helper's progress
+/// (`read`) during a run started at `started` (seconds since the Unix
+/// epoch), the board told `last` already: `None` when it says nothing new
+/// (no progress, one of an earlier run, the same phase).
+pub fn next_phase(last: Option<Phase>, read: Option<Progress>, started: u64) -> Option<Phase> {
+    read.filter(|progress| progress.at >= started)
+        .map(|progress| progress.phase)
+        .filter(|phase| last != Some(*phase))
+}
+
+/// How often the elevated helper's progress is read.
+const PROGRESS_POLL: std::time::Duration = std::time::Duration::from_millis(150);
+
+/// Runs `elevated` (the helper's run, blocking) while a thread tells
+/// `progress` each new phase `read` gives (the helper's progress, from the
+/// registry) for a run started at `started`. Without that thread, the run
+/// goes on untold.
+pub fn following<T>(
+    started: u64,
+    progress: &(dyn Fn(&'static str) + Sync),
+    read: &(dyn Fn() -> Option<Progress> + Sync),
+    elevated: impl FnOnce() -> T,
+) -> T {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let watcher = std::thread::Builder::new()
+            .name("lc-mic-setup-progress".into())
+            .spawn_scoped(scope, || {
+                let mut last = None;
+                while !done.load(Ordering::Acquire) {
+                    if let Some(phase) = next_phase(last, read(), started) {
+                        progress(phase.name());
+                        last = Some(phase);
+                    }
+                    std::thread::sleep(PROGRESS_POLL);
+                }
+            });
+        let result = elevated();
+        done.store(true, Ordering::Release);
+        if let Ok(watcher) = watcher {
+            let _joined = watcher.join();
+        }
+        result
+    })
 }
 
 /// Payload of `mic_setup_run`: `endpoints` only with `install`, the
@@ -457,15 +529,16 @@ mod platform {
 
     use lc_mic_ring::{beat, produce, set_gain, set_voice_muted, LiveSlot};
     use lc_win_audio::{
-        capture_devices, current_user_sid, now_ms, run_elevated, Elevated, LinkError, MicLink,
+        capture_devices, current_user_sid, machine_string, now_ms, run_elevated, Elevated,
+        LinkError, MicLink,
     };
     use serde_json::Value;
 
-    use lc_mic_setup::status::{unix_now, Status};
+    use lc_mic_setup::status::{unix_now, Progress, Status, PROGRESS_KEY, VALUE_PROGRESS};
 
     use super::{
-        build_view, command_for, failure_since, reason_for_exit, status_from_output, KnownMic,
-        MicRunResponse, MicSetupView, MicTestResponse, TestTone,
+        build_view, command_for, failure_since, following, reason_for_exit, status_from_output,
+        KnownMic, MicRunResponse, MicSetupView, MicTestResponse, TestTone, PHASE_CONSENT,
     };
 
     /// `CREATE_NO_WINDOW`: `status` runs without flashing a console.
@@ -642,8 +715,15 @@ mod platform {
     }
 
     /// Runs the helper elevated for a `mic_setup_run` payload. Blocking
-    /// (waits for the UAC prompt and the audio service restart).
-    pub fn run(helper: Option<&Path>, payload: &Value, parent: isize) -> MicRunResponse {
+    /// (waits for the UAC prompt and the audio service restart); `progress`
+    /// is told each phase of the run: `consent` (the UAC prompt), then the
+    /// helper's (`lc_mic_setup::status::Phase`).
+    pub fn run(
+        helper: Option<&Path>,
+        payload: &Value,
+        parent: isize,
+        progress: &(dyn Fn(&'static str) + Sync),
+    ) -> MicRunResponse {
         let respond = |reason: Option<&str>| MicRunResponse {
             ok: reason.is_none(),
             reason: reason.map(str::to_owned),
@@ -661,7 +741,15 @@ mod platform {
         };
         tracing::info!(args = ?command.to_args(), "lc-mic-setup élevé");
         let started = unix_now();
-        match run_elevated(helper, &command.to_args(), parent) {
+        progress(PHASE_CONSENT);
+        let read = || {
+            machine_string(PROGRESS_KEY, VALUE_PROGRESS)
+                .and_then(|value| Progress::from_value(&value))
+        };
+        let elevated = following(started, progress, &read, || {
+            run_elevated(helper, &command.to_args(), parent)
+        });
+        match elevated {
             Ok(Elevated::Cancelled) => respond(Some("cancelled")),
             Ok(Elevated::Exited(code)) => {
                 let Some(reason) = reason_for_exit(code) else {
@@ -971,7 +1059,9 @@ mod platform {
         fn a_run_is_refused_before_any_elevation_when_it_cannot_go_on() {
             let _flags = FLAGS.lock().unwrap_or_else(PoisonError::into_inner);
             let uninstall = json!({ "action": "uninstall" });
-            let response = run(None, &uninstall, 0);
+            let told = Mutex::new(Vec::new());
+            let progress = |phase: &'static str| told.lock().unwrap().push(phase);
+            let response = run(None, &uninstall, 0, &progress);
             assert_eq!(
                 (response.ok, response.reason.as_deref()),
                 (false, Some("unavailable"))
@@ -980,17 +1070,26 @@ mod platform {
                 response.view.unavailable_reason.as_deref(),
                 Some("missing_helper")
             );
-            let response = run(Some(&nowhere()), &json!({ "action": "format" }), 0);
+            let response = run(
+                Some(&nowhere()),
+                &json!({ "action": "format" }),
+                0,
+                &progress,
+            );
             assert_eq!(response.reason.as_deref(), Some("bad_request"));
             let _running = Flag::take(&RUNNING).unwrap();
             for _ in 0..2 {
-                let response = run(Some(&nowhere()), &uninstall, 0);
+                let response = run(Some(&nowhere()), &uninstall, 0, &progress);
                 assert_eq!(
                     response.reason.as_deref(),
                     Some("busy"),
                     "one run at a time"
                 );
             }
+            assert!(
+                told.lock().unwrap().is_empty(),
+                "no prompt, no progress: {told:?}"
+            );
         }
 
         #[test]
@@ -1261,7 +1360,12 @@ mod other {
         build_view(Err("windows_only".to_owned()), Vec::new())
     }
 
-    pub fn run(_helper: Option<&Path>, _payload: &Value, _parent: isize) -> MicRunResponse {
+    pub fn run(
+        _helper: Option<&Path>,
+        _payload: &Value,
+        _parent: isize,
+        _progress: &(dyn Fn(&'static str) + Sync),
+    ) -> MicRunResponse {
         MicRunResponse {
             ok: false,
             reason: Some("unavailable".to_owned()),
@@ -1287,7 +1391,7 @@ mod other {
             let view = read_view(None);
             assert!(!view.available);
             assert_eq!(view.unavailable_reason.as_deref(), Some("windows_only"));
-            let response = run(None, &serde_json::json!({ "action": "repair" }), 0);
+            let response = run(None, &serde_json::json!({ "action": "repair" }), 0, &|_| {});
             assert_eq!(
                 (response.ok, response.reason.as_deref()),
                 (false, Some("unavailable"))
@@ -1340,7 +1444,9 @@ mod tests {
                 disabled: false,
             }),
             endpoints: endpoints.iter().map(|id| id.to_ascii_lowercase()).collect(),
+            unchecked: Vec::new(),
             lost: Vec::new(),
+            refused: Vec::new(),
             last_failure: None,
         }
     }
@@ -1424,10 +1530,161 @@ mod tests {
                 name: "Micro USB".to_owned(),
                 default: false,
                 equipped: false,
+                unchecked: false,
                 lost: true,
+                refused: false,
                 unplugged: true,
                 disabled: false,
             })
+        );
+    }
+
+    /// The defect of 2026-12-11: Windows never ran the APO on Steam
+    /// Streaming Microphone. The helper puts such a microphone back and
+    /// reports it refused: the board lists it apart, never equipped.
+    #[test]
+    fn a_refused_microphone_is_listed_apart_from_the_equipped_ones() {
+        let mut status = status_on(&[MV7]);
+        status.refused = vec![HEADSET.to_ascii_lowercase()];
+        let view = build_view(Ok(status), known());
+        let headset = view.devices.iter().find(|d| d.id == HEADSET).unwrap();
+        assert!(headset.refused && !headset.equipped && !headset.lost);
+        assert!(view
+            .devices
+            .iter()
+            .filter(|d| d.id != HEADSET)
+            .all(|d| !d.refused));
+        assert_eq!(view.voice_endpoint.as_deref(), Some(MV7));
+        assert!(!view.needs_repair);
+        assert_eq!(
+            serde_json::to_value(headset).unwrap()["refused"],
+            json!(true)
+        );
+        // A refused microphone unplugged is not listed, as any other.
+        let mut status = status_on(&[MV7]);
+        status.refused = vec![USB.to_ascii_lowercase()];
+        let view = build_view(Ok(status), known());
+        assert!(view.devices.iter().all(|d| d.id != USB));
+    }
+
+    /// The voice is never followed on a microphone Windows refused, even
+    /// the default one the helper would still call equipped.
+    #[test]
+    fn the_voice_is_never_heard_on_a_refused_microphone() {
+        let mut steam = listed_mic(HEADSET, true, true, false, false);
+        steam.refused = true;
+        let devices = [steam.clone(), listed_mic(MV7, false, true, false, false)];
+        assert_eq!(voice_of(&devices), Some(MV7));
+        assert_eq!(voice_of(&[steam]), None);
+    }
+
+    /// Q2 of 2026-12-11: a microphone the helper could not open after
+    /// equipping it stays equipped, ticked, and heard; the board only
+    /// labels it. A lost one is not equipped, hence never unchecked.
+    #[test]
+    fn an_unchecked_microphone_stays_equipped_and_heard() {
+        let mut status = status_on(&[HEADSET, MV7]);
+        status.unchecked = vec![HEADSET.to_ascii_lowercase()];
+        let view = build_view(Ok(status), known());
+        let headset = view.devices.iter().find(|d| d.id == HEADSET).unwrap();
+        assert!(headset.unchecked && headset.equipped && !headset.refused);
+        assert!(view
+            .devices
+            .iter()
+            .filter(|d| d.id != HEADSET)
+            .all(|d| !d.unchecked));
+        assert_eq!(view.voice_endpoint.as_deref(), Some(HEADSET), "the default");
+        assert_eq!(
+            serde_json::to_value(headset).unwrap()["unchecked"],
+            json!(true)
+        );
+        let mut status = status_on(&[MV7]);
+        status.lost = vec![HEADSET.to_ascii_lowercase()];
+        status.unchecked = vec![HEADSET.to_ascii_lowercase()];
+        let view = build_view(Ok(status), known());
+        let headset = view.devices.iter().find(|d| d.id == HEADSET).unwrap();
+        assert!(headset.lost && !headset.unchecked);
+        // Equipped and unknown to Windows: still labelled.
+        let mut status = status_on(&[CAM]);
+        status.unchecked = vec![CAM.to_ascii_lowercase()];
+        let view = build_view(Ok(status), known());
+        let webcam = view
+            .devices
+            .iter()
+            .find(|d| same_endpoint(&d.id, CAM))
+            .unwrap();
+        assert!(webcam.unchecked && webcam.equipped && webcam.unplugged);
+        // Lost and unknown to Windows: never unchecked either.
+        let mut status = status_on(&[MV7]);
+        status.lost = vec![CAM.to_ascii_lowercase()];
+        status.unchecked = vec![CAM.to_ascii_lowercase()];
+        let view = build_view(Ok(status), known());
+        let webcam = view
+            .devices
+            .iter()
+            .find(|d| same_endpoint(&d.id, CAM))
+            .unwrap();
+        assert!(webcam.lost && !webcam.equipped && !webcam.unchecked);
+    }
+
+    #[test]
+    fn the_board_is_told_each_new_phase_of_its_own_run_once() {
+        let at = |at, phase| Some(Progress { at, phase });
+        assert_eq!(next_phase(None, None, 100), None);
+        assert_eq!(
+            next_phase(None, at(99, Phase::Applying), 100),
+            None,
+            "left by an earlier run"
+        );
+        assert_eq!(
+            next_phase(None, at(100, Phase::Applying), 100),
+            Some(Phase::Applying)
+        );
+        assert_eq!(
+            next_phase(Some(Phase::Applying), at(101, Phase::Applying), 100),
+            None
+        );
+        assert_eq!(
+            next_phase(Some(Phase::Applying), at(101, Phase::Checking), 100),
+            Some(Phase::Checking)
+        );
+    }
+
+    /// While the elevated run blocks, the board hears each phase of this
+    /// run once, in order; nothing once the run returned.
+    #[test]
+    fn the_phases_are_told_while_the_run_blocks_and_stop_with_it() {
+        use std::collections::VecDeque;
+        use std::sync::Mutex;
+        let at = |phase| Some(Progress { at: 100, phase });
+        let reads = Mutex::new(VecDeque::from([
+            None,
+            Some(Progress {
+                at: 99,
+                phase: Phase::Checking,
+            }),
+            at(Phase::Applying),
+            at(Phase::Applying),
+            at(Phase::Checking),
+        ]));
+        let told = Mutex::new(Vec::new());
+        let progress = |phase: &'static str| told.lock().unwrap().push(phase);
+        let read = || reads.lock().unwrap().pop_front().flatten();
+        let answer = following(100, &progress, &read, || {
+            while !reads.lock().unwrap().is_empty() {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            std::thread::sleep(PROGRESS_POLL * 2);
+            42
+        });
+        assert_eq!(answer, 42);
+        assert_eq!(*told.lock().unwrap(), ["applying", "checking"]);
+        reads.lock().unwrap().push_back(at(Phase::Applying));
+        std::thread::sleep(PROGRESS_POLL * 2);
+        assert_eq!(
+            told.lock().unwrap().len(),
+            2,
+            "the watch ended with the run"
         );
     }
 
@@ -1483,7 +1740,9 @@ mod tests {
             name: id.to_owned(),
             default,
             equipped,
+            unchecked: false,
             lost: false,
+            refused: false,
             unplugged,
             disabled,
         }

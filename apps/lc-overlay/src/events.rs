@@ -60,6 +60,11 @@ pub const EVENT_SHORTCUT_CONFLICTS: &str = "overlay://shortcut-conflicts";
 /// page and its level meter, read their state again (board window only, no
 /// payload).
 pub const EVENT_MIC_DEVICES_CHANGED: &str = "overlay://mic-devices-changed";
+/// What a run of the microphone helper is doing, `{ "phase": … }`:
+/// `consent` (the UAC prompt), `applying` (effects written, the audio engine
+/// restarting), `checking` (the microphones just equipped opened) (board
+/// window only).
+pub const EVENT_MIC_SETUP_PROGRESS: &str = "overlay://mic-setup-progress";
 /// A replay was saved; the board opens it in the montage editor (board
 /// window only).
 pub const EVENT_RECORDER_REPLAY: &str = "overlay://recorder-replay";
@@ -410,6 +415,15 @@ pub fn emit_recorder_replay(
         EventTarget::labeled(BOARD_LABEL),
         EVENT_RECORDER_REPLAY,
         replay,
+    )
+}
+
+/// Tells the board what the microphone helper's run is doing.
+pub fn emit_mic_setup_progress(app: &AppHandle<Wry>, phase: &str) -> tauri::Result<()> {
+    app.emit_to(
+        EventTarget::labeled(BOARD_LABEL),
+        EVENT_MIC_SETUP_PROGRESS,
+        serde_json::json!({ "phase": phase }),
     )
 }
 

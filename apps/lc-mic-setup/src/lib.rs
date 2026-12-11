@@ -5,11 +5,13 @@
 //!
 //! This library holds the parts every OS builds and tests: the command line
 //! and exit codes shared with the overlay ([`cli`]), the output of `status`
-//! that the overlay reads back ([`status`]) and the registry change on the
-//! endpoint as pure data ([`plan`]). The binary applies them to the Windows
+//! that the overlay reads back ([`status`]), the registry change on the
+//! endpoint as pure data ([`plan`]) and the check that the APO runs on the
+//! microphones just equipped ([`check`]). The binary applies them to the Windows
 //! registry, copies the DLL and restarts the audio services.
 #![forbid(unsafe_code)]
 
+pub mod check;
 pub mod cli;
 pub mod plan;
 pub mod status;

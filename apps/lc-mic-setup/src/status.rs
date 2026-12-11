@@ -4,7 +4,8 @@
 //! `Exit::NotInstalled` otherwise, so a PC without the APO sees no UAC
 //! prompt when the overlay is removed).
 //!
-//! One `key=value` per line (`endpoint` and `lost` once per microphone).
+//! One `key=value` per line (`endpoint`, `unchecked`, `lost` and `refused`
+//! once per microphone).
 //! Unknown keys are ignored; a known key with a malformed value, or a
 //! missing required key, rejects the whole text.
 
@@ -21,9 +22,17 @@ pub struct Status {
     /// names the APO, read from the endpoints themselves: what really runs,
     /// with or without a record.
     pub endpoints: Vec<String>,
+    /// Those of [`Status::endpoints`] the APO was never seen running on
+    /// since they were equipped (unplugged during the check, equipped by an
+    /// older helper…): checked again at the next installation or repair.
+    pub unchecked: Vec<String>,
     /// Capture endpoints the APO was installed on (a backup is kept) that
     /// no longer carry it: Windows rewrote their effects (driver update).
     pub lost: Vec<String>,
+    /// Capture endpoints Windows ran no effect on when the APO was
+    /// installed on them: put back as they were, and refused while their
+    /// driver stays the same.
+    pub refused: Vec<String>,
     /// Why the last elevated command failed, until one succeeds: the
     /// overlay cannot read the output of a helper it runs elevated.
     pub last_failure: Option<LastFailure>,
@@ -65,6 +74,60 @@ impl LastFailure {
     pub fn from_value(value: &str) -> Option<LastFailure> {
         let (at, message) = value.split_once(' ').unwrap_or((value, ""));
         Some(LastFailure::new(at.parse().ok()?, message))
+    }
+}
+
+/// What an elevated command is doing, for the board that waits for it:
+/// the helper leaves it in the registry, the overlay reads it meanwhile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    /// Writing the microphones' effects and restarting the audio engine.
+    Applying,
+    /// Opening the microphones just equipped to see the APO run on them.
+    Checking,
+}
+
+impl Phase {
+    const ALL: [Phase; 2] = [Phase::Applying, Phase::Checking];
+
+    /// The word of the registry value and of the board's event.
+    pub fn name(self) -> &'static str {
+        match self {
+            Phase::Applying => "applying",
+            Phase::Checking => "checking",
+        }
+    }
+}
+
+/// Key (under HKLM) of the running command's progress, its own so that
+/// clearing it leaves nothing behind on a PC without the APO.
+pub const PROGRESS_KEY: &str = r"SOFTWARE\LiveChat\MicApoProgress";
+/// `REG_SZ` of [`PROGRESS_KEY`]: [`Progress::to_value`].
+pub const VALUE_PROGRESS: &str = "Progress";
+
+/// An elevated command's progress.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Progress {
+    /// When the command started, in seconds since the Unix epoch: a value
+    /// older than the run the overlay started belongs to another run.
+    pub at: u64,
+    pub phase: Phase,
+}
+
+impl Progress {
+    /// `<at> <phase>`: the registry value.
+    pub fn to_value(self) -> String {
+        format!("{} {}", self.at, self.phase.name())
+    }
+
+    /// Reads [`Progress::to_value`] back (`None` for anything else).
+    pub fn from_value(value: &str) -> Option<Progress> {
+        let (at, name) = value.split_once(' ')?;
+        let phase = Phase::ALL.into_iter().find(|phase| phase.name() == name)?;
+        Some(Progress {
+            at: at.parse().ok()?,
+            phase,
+        })
     }
 }
 
@@ -117,7 +180,12 @@ impl Status {
             }
             lines.push(format!("disabled={}", installed.disabled));
         }
-        for (key, ids) in [("endpoint", &self.endpoints), ("lost", &self.lost)] {
+        for (key, ids) in [
+            ("endpoint", &self.endpoints),
+            ("unchecked", &self.unchecked),
+            ("lost", &self.lost),
+            ("refused", &self.refused),
+        ] {
             for id in ids.iter().filter(|id| one_line(id)) {
                 lines.push(format!("{key}={id}"));
             }
@@ -142,7 +210,9 @@ impl Status {
         let mut installed = None;
         let mut record = Installed::default();
         let mut endpoints = Vec::new();
+        let mut unchecked = Vec::new();
         let mut lost = Vec::new();
+        let mut refused = Vec::new();
         let mut last_failure = None;
         for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
             let (key, value) = line.split_once('=')?;
@@ -154,7 +224,9 @@ impl Status {
                 "dll" => record.dll = Some(value.to_owned()),
                 "disabled" => record.disabled = boolean(value)?,
                 "endpoint" => endpoints.push(value.to_owned()),
+                "unchecked" => unchecked.push(value.to_owned()),
                 "lost" => lost.push(value.to_owned()),
+                "refused" => refused.push(value.to_owned()),
                 "last_failure" => last_failure = Some(LastFailure::from_value(value)?),
                 _ => {}
             }
@@ -164,7 +236,9 @@ impl Status {
             registered: registered?,
             installed: installed?.then_some(record),
             endpoints,
+            unchecked,
             lost,
+            refused,
             last_failure,
         })
     }

@@ -1082,6 +1082,8 @@ mod tests {
                 default: false,
                 equipped: true,
                 lost: false,
+                unchecked: false,
+                refused: false,
                 unplugged: false,
                 disabled: false,
             }],

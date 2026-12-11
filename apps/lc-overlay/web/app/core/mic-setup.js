@@ -7,10 +7,11 @@
 // (`MicSetupView`, camelCase): one entry per microphone, plugged in or not,
 // saying whether it carries the component (`equipped`), was never seen
 // running it (`unchecked`), lost it to Windows (`lost`), is one Windows runs
-// no effect on (`refused`: it cannot be ticked), is unplugged or disabled
-// in Windows, and how many microphones can carry it at once
-// (`maxMicrophones`). Endpoint IDs compare without case: the registry keeps
-// the GUID in lower case, Windows lists it as stored.
+// no effect on (`refused`: it cannot be ticked; `retry`: refused at its last
+// try with no driver to tie that to, so ticking it tries it again), is
+// unplugged or disabled in Windows, and how many microphones can carry it
+// at once (`maxMicrophones`). Endpoint IDs compare without case: the
+// registry keeps the GUID in lower case, Windows lists it as stored.
 
 export const MIC_SECTION_TITLE = 'Micro (soundboard)';
 
@@ -58,6 +59,9 @@ function deviceList(view) {
       const refused = Boolean(device.refused);
       const equipped = Boolean(device.equipped) && !refused;
       const lost = Boolean(device.lost) && !refused;
+      // Refused at its last try, it may be ticked again: once equipped, it
+      // runs.
+      const retry = Boolean(device.retry) && !refused && !equipped && !lost;
       const listed = {
         id: device.id,
         name: device.name || device.id,
@@ -68,6 +72,9 @@ function deviceList(view) {
         // The component is meant to be on it: shown above the others.
         applied: equipped || lost,
         refused,
+        retry,
+        // Windows ran no effect on it, for good or at its last try.
+        declined: refused || retry,
         unplugged: Boolean(device.unplugged),
         disabled: Boolean(device.disabled),
       };
@@ -77,7 +84,7 @@ function deviceList(view) {
         state,
         listed.lost ? MIC_TAG_LOST : null,
         listed.unchecked ? MIC_TAG_UNCHECKED : null,
-        listed.refused ? MIC_TAG_REFUSED : null,
+        listed.declined ? MIC_TAG_REFUSED : null,
       ].filter(Boolean);
       return { ...listed, state, tags };
     });
@@ -121,6 +128,28 @@ function sameSet(a, b) {
 
 function names(devices) {
   return devices.map((device) => `« ${device.name} »`).join(', ');
+}
+
+// How the microphones that could not be checked read, one or several.
+function notChecked(devices, done) {
+  const one = devices.length === 1;
+  const verb = one ? 'n’a pas' : 'n’ont pas';
+  const checked = one ? 'vérifié' : 'vérifiés';
+  return `${names(devices)} ${verb} ${done} ${checked} : « Réparer » ${one ? 'le' : 'les'} vérifiera`;
+}
+
+// When the unplugged or disabled ones of `devices` can be checked: once
+// back, as `silentWhy` names their state.
+function onceBack(devices) {
+  const one = devices.length === 1;
+  const plural = one ? '' : 's';
+  if (devices.every((device) => device.disabled)) {
+    return ` une fois réactivé${plural} dans Windows`;
+  }
+  if (devices.every((device) => !device.disabled)) {
+    return ` une fois rebranché${plural}`;
+  }
+  return ` une fois rebranché${plural} ou réactivé${plural} dans Windows`;
 }
 
 // `view`: the shell's view, or null while it loads. `picks`: the IDs ticked
@@ -208,11 +237,17 @@ export function micSetupModel(view, picks = null) {
   if (lost.length > 0) {
     parts.push(`Windows a retiré le composant de ${names(lost)}.`);
   }
+  // Equipped and recording, never seen running: « Réparer » checks them.
+  const unverified = equipped.filter((device) => device.unchecked && !device.state);
   if (view.needsRepair) {
     // The lost microphones already say why.
     if (lost.length === 0) {
       parts.push('Une réparation est nécessaire.');
     }
+  } else if (unverified.length > 0) {
+    parts.push(`${notChecked(unverified, 'encore été')}.`);
+  }
+  if (view.needsRepair || unverified.length > 0) {
     actions.push({ action: 'repair', label: 'Réparer', primary: true });
   }
   if (view.disabled) {
@@ -291,6 +326,7 @@ const RUN_FAILURES = {
   not_installed: 'Le composant micro n’est pas installé.',
   missing_dll: 'Un fichier du composant micro manque : réinstalle LiveChat.',
   services: 'Le son de Windows n’a pas redémarré : redémarre le PC.',
+  not_loaded: 'Windows n’a lancé le composant sur aucun micro : ils restent équipés, non vérifiés. Réessaie avec « Réparer », puis redémarre le PC si rien ne change.',
 };
 
 // The microphones of `after` that are `flag` and were not in `before`.
@@ -301,19 +337,23 @@ function newly(flag, before, after) {
 
 // What a successful installation or repair found while checking the
 // microphones: the ones Windows runs no effect on (put back as they were),
-// the ones it could not check. Null when there is nothing to add.
+// the ones it could not check, which « Réparer » checks once they record.
+// Null when there is nothing to add.
 function checkNotes(before, after) {
-  const refused = newly('refused', before, after);
+  const refused = newly('declined', before, after);
   const unchecked = newly('unchecked', before, after);
   const notes = [];
   if (refused.length > 0) {
     const kept = refused.length === 1 ? 'il est resté comme avant' : 'ils sont restés comme avant';
     notes.push(`Windows n’applique pas d’effets à ${names(refused)} : ${kept}.`);
   }
-  if (unchecked.length > 0) {
-    const verb =
-      unchecked.length === 1 ? 'n’a pas pu être vérifié : il le sera' : 'n’ont pas pu être vérifiés : ils le seront';
-    notes.push(`${names(unchecked)} ${verb} au prochain « Appliquer ».`);
+  const recording = unchecked.filter((device) => !device.state);
+  const away = unchecked.filter((device) => device.state);
+  if (recording.length > 0) {
+    notes.push(`${notChecked(recording, 'pu être')}.`);
+  }
+  if (away.length > 0) {
+    notes.push(`${notChecked(away, 'pu être')}${onceBack(away)}.`);
   }
   if (notes.length === 0) {
     return null;

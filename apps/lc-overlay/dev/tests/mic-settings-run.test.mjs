@@ -12,7 +12,9 @@
 // A state that cannot be read is read again on demand, never by a change.
 // A microphone Windows runs no effect on cannot
 // be ticked and says why; one the component was never seen running on
-// stays ticked, labelled. The state and the microphones share one row.
+// stays ticked, labelled, and « Réparer » checks it. One refused with no
+// driver to tie the refusal to keeps its box, labelled, to be tried again.
+// The state and the microphones share one row.
 //
 // The list as the user asked for it after the review of 2026-12-11: one
 // microphone a line, a box each (no switch); the ones the component is on
@@ -42,7 +44,7 @@ const STEAM = '{0.0.1.00000000}.{B561A736-4331-45AF-B205-C494DBB59FB1}';
 const STEAM_NAME = 'Microphone (Steam Streaming Microphone)';
 
 // What the PC reports: the component on `equipped`.
-function micView({ equipped = [MV7], refused = [], unchecked = [], lost = [] } = {}) {
+function micView({ equipped = [MV7], refused = [], unchecked = [], lost = [], retry = [] } = {}) {
   const device = (id, name, isDefault) => ({
     id,
     name,
@@ -51,6 +53,7 @@ function micView({ equipped = [MV7], refused = [], unchecked = [], lost = [] } =
     unchecked: unchecked.includes(id),
     lost: lost.includes(id),
     refused: refused.includes(id),
+    retry: retry.includes(id),
     unplugged: false,
     disabled: false,
   });
@@ -382,6 +385,28 @@ test('the button of the change running is the one marked busy, and the list is m
   apply().click();
   await settle();
   assert.deepEqual(busy(), [apply().textContent.trim()]);
+});
+
+test('« Réparer » checks a microphone never seen running', async () => {
+  shell.view = micView({ unchecked: [MV7] });
+  await open();
+  assert.ok(status().textContent.includes('« Réparer »'), status().textContent);
+  button('repair').click();
+  await settle();
+  assert.deepEqual(shell.runs, [{ action: 'repair' }]);
+});
+
+test('a microphone refused with no driver to tie that to keeps its box, labelled, and ticking it tries it again', async () => {
+  shell.view = micView({ retry: [STEAM] });
+  await open();
+  assert.equal(box(STEAM).disabled, false);
+  assert.deepEqual(tags(STEAM), [MIC_TAG_REFUSED]);
+  assert.ok(!box(STEAM).parentElement.className.split(' ').includes('is-refused'), 'drawn as a box that cannot be ticked');
+  assert.ok(inPanel().includes(STEAM));
+  tick(STEAM, true);
+  apply().click();
+  await settle();
+  assert.deepEqual(shell.runs, [{ action: 'install', endpoints: [MV7, STEAM] }]);
 });
 
 test('a step the shell does not name leaves the status line as it is', async () => {

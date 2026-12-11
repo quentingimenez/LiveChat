@@ -178,9 +178,14 @@ pub enum Exit {
     Files,
     /// The audio services could not be restarted.
     Services,
+    /// The microphones were equipped, and no reader of the APO showed on
+    /// any of them nor anywhere else in the restarted engine: nothing
+    /// proves the APO loads (its DLL, its section). They stay equipped,
+    /// unchecked; nothing is refused for it.
+    NotLoaded,
 }
 
-const EXITS: [(Exit, i32); 9] = [
+const EXITS: [(Exit, i32); 10] = [
     (Exit::Ok, 0),
     (Exit::Usage, 2),
     (Exit::NotElevated, 3),
@@ -190,6 +195,7 @@ const EXITS: [(Exit, i32); 9] = [
     (Exit::Registry, 7),
     (Exit::Files, 8),
     (Exit::Services, 9),
+    (Exit::NotLoaded, 10),
 ];
 
 impl Exit {

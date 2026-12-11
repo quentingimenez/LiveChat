@@ -699,6 +699,7 @@ mod tests {
             lost: false,
             unchecked: false,
             refused: false,
+            retry: false,
             unplugged,
             disabled: false,
         };
@@ -765,6 +766,7 @@ mod tests {
                 lost: false,
                 unchecked: false,
                 refused: false,
+                retry: false,
                 unplugged: false,
                 disabled: false,
             }],

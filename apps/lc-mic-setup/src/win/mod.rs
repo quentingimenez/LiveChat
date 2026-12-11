@@ -295,10 +295,14 @@ fn install(system: &mut impl System, endpoints: &[EndpointId], sid: &str) -> Ste
         }
     }
 
-    if changed || reload {
+    // A check judges the streams a restart of this command built: one that
+    // failed earlier left the streams of before, which may well not run
+    // values written since.
+    let checking = !to_check.is_empty() && !disabled;
+    if changed || reload || checking {
         restart(system)?;
     }
-    check(system, &to_check, disabled)?;
+    let unseen = check(system, &to_check, disabled)?;
     for note in system.delete_dlls(Some(&dll)) {
         system.log(&note);
     }
@@ -306,7 +310,14 @@ fn install(system: &mut impl System, endpoints: &[EndpointId], sid: &str) -> Ste
         "installed {} (new DLL={new_dll}, endpoints changed={changed})",
         dll.display()
     ));
-    Ok(())
+    if unseen.is_empty() {
+        Ok(())
+    } else {
+        Err(fail(Exit::NotLoaded)(format!(
+            "no reader of the APO showed anywhere: {} left equipped, unchecked",
+            unseen.join(", ")
+        )))
+    }
 }
 
 /// The backup text kept for `guid` among `backups`.
@@ -359,22 +370,36 @@ fn refuse(system: &mut impl System, guid: &str, backup: Option<&str>) -> Step<bo
 /// the composite list gets the post-mix effect instead, when free, with
 /// one more restart and check for all of those; one that runs in neither
 /// is put back as it was and refused while its driver stays the same.
+/// A silence is a refusal only once the APO is proven to run on this PC
+/// (`Check::Refused`, or a reader in the first round): one unseen
+/// (`Check::Unseen`) tries the post-mix effect all the same and, unseen
+/// there too, goes back to the place it was equipped in, unchecked. The
+/// IDs of the microphones left unseen are returned.
 /// Two rounds at most: nothing the second round tries is moved again, so
 /// no state of the registry makes the helper restart the engine forever.
 /// Nothing is checked while the component is `disabled`: the APO then
 /// takes no slot of the section.
-fn check(system: &mut impl System, endpoints: &[EndpointId], disabled: bool) -> Step<()> {
+fn check(system: &mut impl System, endpoints: &[EndpointId], disabled: bool) -> Step<Vec<String>> {
     if endpoints.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     if disabled {
         system.log("microphones not checked: the component is disabled");
-        return Ok(());
+        return Ok(Vec::new());
     }
     let mut round = endpoints.to_vec();
+    // A reader seen in any round proves the DLL loads on this PC: a later
+    // silence is then the place's.
+    let mut proven = false;
+    // Moved to the post-mix effect while nothing proved the APO runs.
+    let mut moved_unseen: Vec<String> = Vec::new();
+    let mut unseen = Vec::new();
     for last in [false, true] {
         system.progress(Some(Phase::Checking));
         let checks = system.check(&round);
+        proven |= checks
+            .iter()
+            .any(|check| matches!(check, Check::Runs | Check::Refused));
         let backups = registry::read_backups().map_err(fail(Exit::Registry))?;
         let mut again = Vec::new();
         // Putting the enhancements of a microphone back off changes the
@@ -384,6 +409,11 @@ fn check(system: &mut impl System, endpoints: &[EndpointId], disabled: bool) -> 
             let guid = &endpoint.guid;
             let current = registry::read_endpoint(guid).map_err(fail(Exit::Registry))?;
             let slot = plan::slot_of(&current, APO_CLSID);
+            let check = match check {
+                Check::Unseen if proven => Check::Refused,
+                other => other,
+            };
+            let unproven = check == Check::Unseen;
             match check {
                 Check::Runs => {
                     registry::set_checked(guid, true).map_err(fail(Exit::Registry))?;
@@ -399,9 +429,12 @@ fn check(system: &mut impl System, endpoints: &[EndpointId], disabled: bool) -> 
                 Check::Unchecked(why) => {
                     system.log(&format!("endpoint {guid} not checked: {why}"));
                 }
-                Check::Refused
+                Check::Refused | Check::Unseen
                     if !last && slot == Some(Slot::Mfx) && plan::gfx_free(&current, APO_CLSID) =>
                 {
+                    if unproven {
+                        moved_unseen.push(guid.clone());
+                    }
                     put_back(system, guid, backup_of(&backups, guid).as_deref())?;
                     let restored = registry::read_endpoint(guid).map_err(fail(Exit::Registry))?;
                     equip(guid, &restored, Slot::Gfx, None)?;
@@ -414,6 +447,25 @@ fn check(system: &mut impl System, endpoints: &[EndpointId], disabled: bool) -> 
                 Check::Refused => {
                     restart_again |= refuse(system, guid, backup_of(&backups, guid).as_deref())?;
                 }
+                // Nothing proves the APO loads at all: never refused. The
+                // composite list it was equipped in is put back, unchecked.
+                Check::Unseen => {
+                    if moved_unseen.contains(guid) {
+                        put_back(system, guid, backup_of(&backups, guid).as_deref())?;
+                        let restored =
+                            registry::read_endpoint(guid).map_err(fail(Exit::Registry))?;
+                        equip(guid, &restored, Slot::Mfx, None)?;
+                    }
+                    system.log(&format!(
+                        "endpoint {guid} not checked: no reader of the APO anywhere (left in {})",
+                        if moved_unseen.contains(guid) {
+                            Slot::Mfx.name()
+                        } else {
+                            slot.map_or("nowhere", Slot::name)
+                        }
+                    ));
+                    unseen.push(endpoint.id.clone());
+                }
             }
         }
         if restart_again {
@@ -425,7 +477,7 @@ fn check(system: &mut impl System, endpoints: &[EndpointId], disabled: bool) -> 
         }
         round = again;
     }
-    Ok(())
+    Ok(unseen)
 }
 
 fn uninstall(system: &mut impl System) -> Step<()> {
@@ -500,15 +552,19 @@ fn read_status() -> Res<Status> {
         }
     }
     // A refusal lapses when the driver changes: the microphone may be
-    // tried again.
+    // tried again. Without a driver to tie it to, it cannot last.
     let mut refused = Vec::new();
+    let mut refused_retry = Vec::new();
     for (guid, driver) in registry::read_refusals()? {
-        if !equipped.contains(&guid)
-            && registry::endpoint_exists(&guid)?
-            && registry::driver_of(&guid)? == driver
-        {
-            refused.extend(registry::endpoint_id(&guid).map(|id| id.id));
+        if equipped.contains(&guid) || !registry::endpoint_exists(&guid)? {
+            continue;
         }
+        let list = match driver {
+            None => &mut refused_retry,
+            Some(driver) if registry::driver_of(&guid)?.as_ref() == Some(&driver) => &mut refused,
+            Some(_) => continue,
+        };
+        list.extend(registry::endpoint_id(&guid).map(|id| id.id));
     }
     let mut unchecked = Vec::new();
     for guid in &equipped {
@@ -531,6 +587,7 @@ fn read_status() -> Res<Status> {
         unchecked,
         lost,
         refused,
+        refused_retry,
         last_failure: registry::read_failure()?,
     })
 }

@@ -44,8 +44,11 @@ struct Recorder {
     restart: Res<Vec<String>>,
     /// What the check finds on a microphone, by ID; `Runs` for the others.
     checks: Vec<(&'static str, Check)>,
-    /// Microphones Windows runs no effect on in one place only.
-    refuses: Vec<(&'static str, Slot)>,
+    /// What the check finds on a microphone in one place only.
+    places: Vec<(&'static str, Slot, Check)>,
+    /// A restart of this command went through: the check sees the streams
+    /// it built.
+    restarted: bool,
     calls: Vec<String>,
     /// The progress told to the overlay, `done` for `None`.
     phases: Vec<String>,
@@ -60,7 +63,8 @@ impl Recorder {
             dll: Ok((PathBuf::from(path), new)),
             restart: Ok(vec!["restarted".to_owned()]),
             checks: Vec::new(),
-            refuses: Vec::new(),
+            places: Vec::new(),
+            restarted: false,
             calls: Vec::new(),
             phases: Vec::new(),
             logs: Vec::new(),
@@ -97,7 +101,14 @@ impl Recorder {
     /// Windows runs no effect of ours on microphone `id` in `slot`, and
     /// runs it in the other one.
     fn refusing(mut self, id: &'static str, slot: Slot) -> Recorder {
-        self.refuses.push((id, slot));
+        self.places.push((id, slot, Check::Refused));
+        self
+    }
+
+    /// No reader of the APO shows anywhere while microphone `id` is in
+    /// `slot`; it runs in the other one.
+    fn unseen_in(mut self, id: &'static str, slot: Slot) -> Recorder {
+        self.places.push((id, slot, Check::Unseen));
         self
     }
 
@@ -133,6 +144,7 @@ impl System for Recorder {
 
     fn restart_engine(&mut self) -> Res<Vec<String>> {
         self.calls.push("restart_engine".to_owned());
+        self.restarted |= self.restart.is_ok();
         self.restart.clone()
     }
 
@@ -148,16 +160,23 @@ impl System for Recorder {
     fn check(&mut self, endpoints: &[EndpointId]) -> Vec<Check> {
         let ids: Vec<&str> = endpoints.iter().map(|e| e.guid.as_str()).collect();
         self.calls.push(format!("check {}", ids.join(" ")));
+        // P2-a of the review of 2026-12-11: a check in streams no restart
+        // of this command built (one failed before) judges the old values.
+        assert!(
+            self.restarted,
+            "checked before any restart of this command: {:?}",
+            self.calls
+        );
         endpoints
             .iter()
             .map(|endpoint| {
                 let slot = slot_of(&registry::read_endpoint(&endpoint.guid).unwrap(), APO_CLSID);
-                let refused = self
-                    .refuses
+                let place = self
+                    .places
                     .iter()
-                    .any(|(id, refused)| guid(id) == endpoint.guid && Some(*refused) == slot);
-                if refused {
-                    return Check::Refused;
+                    .find(|(id, place, _)| guid(id) == endpoint.guid && Some(*place) == slot);
+                if let Some((_, _, check)) = place {
+                    return check.clone();
                 }
                 self.checks
                     .iter()
@@ -1174,7 +1193,11 @@ fn the_microphones_written_or_never_seen_running_are_checked() {
     let mut older = Recorder::same_dll();
     ok(&mut older, &install(HEADSET));
     assert_eq!(older.checked(), [guid(HEADSET)]);
-    assert_eq!(older.restarts(), Vec::<&str>::new(), "nothing to restart");
+    assert_eq!(
+        older.restarts(),
+        ["restart_engine"],
+        "nothing written, the engine restarted all the same to check it"
+    );
     registry::set_checked(&guid(HEADSET), false).unwrap();
     let mut repair = Recorder::same_dll();
     ok(&mut repair, &Command::Repair);
@@ -1195,6 +1218,216 @@ fn a_microphone_written_again_is_unchecked_until_seen_running() {
     let mut repair = Recorder::same_dll().finding(MIC, unreachable);
     ok(&mut repair, &Command::Repair);
     assert_eq!(read_status().unwrap().unchecked, [reported(MIC)]);
+}
+
+/// P2-a of the review of 2026-12-11: a restart that failed leaves the
+/// streams of before; « Appliquer » again, with nothing to write, restarts
+/// the engine before checking, so the old streams never refuse anything.
+#[test]
+fn after_a_failed_restart_the_next_run_restarts_before_checking() {
+    let _hklm = Hklm::new();
+    steam(None);
+    let mut failed = Recorder::new();
+    failed.restart = Err("Audiosrv did not stop".to_owned());
+    assert_eq!(execute(&mut failed, &install(STEAM)), Exit::Services);
+    assert!(failed.checked().is_empty(), "{:?}", failed.calls);
+    assert_eq!(read_status().unwrap().unchecked, [reported(STEAM)]);
+    let mut again = Recorder::same_dll();
+    ok(&mut again, &install(STEAM));
+    let calls: Vec<&str> = again.calls.iter().map(String::as_str).collect();
+    let restart = calls.iter().position(|c| *c == "restart_engine");
+    let check = calls.iter().position(|c| c.starts_with("check "));
+    assert!(
+        restart.is_some() && restart < check,
+        "restarted, then checked: {calls:?}"
+    );
+    let status = read_status().unwrap();
+    assert!(status.unchecked.is_empty() && status.refused.is_empty());
+    assert_eq!(
+        slot_of(&read(STEAM), APO_CLSID),
+        Some(Slot::Mfx),
+        "not moved"
+    );
+}
+
+/// P1 of the review of 2026-12-11: no reader of the APO anywhere (its DLL
+/// did not load, its section was not made) proves nothing about the
+/// microphone. The post-mix effect is tried all the same; nothing showing
+/// there either, the microphone goes back to the place it was equipped in,
+/// unchecked, never refused, and the command fails with the reason.
+#[test]
+fn a_silence_with_no_reader_anywhere_never_refuses_a_microphone() {
+    let _hklm = Hklm::new();
+    steam(None);
+    let mut system = Recorder::new()
+        .unseen_in(STEAM, Slot::Mfx)
+        .unseen_in(STEAM, Slot::Gfx);
+    assert_eq!(execute(&mut system, &install(STEAM)), Exit::NotLoaded);
+    assert_eq!(system.checked(), [guid(STEAM), guid(STEAM)], "both places");
+    assert_eq!(system.restarts(), ["restart_engine", "restart_engine"]);
+    assert_eq!(
+        slot_of(&read(STEAM), APO_CLSID),
+        Some(Slot::Mfx),
+        "back in the place it was equipped in"
+    );
+    assert_eq!(read(STEAM).gfx, None);
+    let status = read_status().unwrap();
+    assert_eq!(status.endpoints, [reported(STEAM)]);
+    assert_eq!(status.unchecked, [reported(STEAM)]);
+    assert!(status.refused.is_empty() && status.refused_retry.is_empty());
+    assert_eq!(registry::read_slot(&guid(STEAM)).unwrap(), None);
+    let failure = status.last_failure.unwrap().message;
+    assert!(failure.starts_with("NotLoaded: "), "{failure}");
+    assert!(failure.contains(&guid(STEAM)), "{failure}");
+    assert!(system.logged("no reader of the APO"), "{:?}", system.logs);
+    // Taken off, it is as it was.
+    ok(&mut Recorder::new(), &Command::Uninstall);
+    assert!(!carried(STEAM));
+}
+
+/// Unseen in the composite list, it runs in the post-mix effect: that
+/// proves the APO loads, and the place is kept.
+#[test]
+fn an_unseen_microphone_that_runs_in_the_post_mix_effect_keeps_that_place() {
+    let _hklm = Hklm::new();
+    steam(None);
+    let mut system = Recorder::new().unseen_in(STEAM, Slot::Mfx);
+    ok(&mut system, &install(STEAM));
+    assert_eq!(read(STEAM).gfx, Some(Value::sz(APO_CLSID)));
+    assert_eq!(registry::read_slot(&guid(STEAM)).unwrap(), Some(Slot::Gfx));
+    assert!(read_status().unwrap().unchecked.is_empty());
+}
+
+/// A reader seen in the first round proves the APO loads on this PC: a
+/// silence of the second round, with no reader anywhere, is then the
+/// post-mix effect's refusal.
+#[test]
+fn a_proof_in_the_first_round_makes_a_silence_of_the_second_a_refusal() {
+    let _hklm = Hklm::new();
+    vendor_mic(MIC);
+    steam(None);
+    let steam_before = read(STEAM);
+    let mut system = Recorder::new()
+        .refusing(STEAM, Slot::Mfx)
+        .unseen_in(STEAM, Slot::Gfx);
+    ok(&mut system, &install_on(&[MIC, STEAM]));
+    assert_eq!(read(STEAM), steam_before, "put back as it was");
+    let status = read_status().unwrap();
+    assert_eq!(status.refused, [reported(STEAM)]);
+    assert_eq!(status.endpoints, [reported(MIC)]);
+}
+
+/// Unseen where it cannot move (a manufacturer's post-mix effect): it
+/// stays where it is, unchecked, after one restart and one check.
+#[test]
+fn an_unseen_microphone_that_cannot_move_stays_unchecked() {
+    let _hklm = Hklm::new();
+    endpoint(
+        &guid(STEAM),
+        Some(&[(GFX, Value::sz(VENDOR))]),
+        &[(DRIVER_CONFIGURATION, Value::sz(STEAM_DRIVER))],
+    );
+    let mut system = Recorder::new().finding(STEAM, Check::Unseen);
+    assert_eq!(execute(&mut system, &install(STEAM)), Exit::NotLoaded);
+    assert!(carried(STEAM));
+    assert_eq!(read(STEAM).gfx, Some(Value::sz(VENDOR)), "never replaced");
+    assert_eq!(system.restarts(), ["restart_engine"]);
+    assert_eq!(system.checked(), [guid(STEAM)]);
+    let status = read_status().unwrap();
+    assert_eq!(status.unchecked, [reported(STEAM)]);
+    assert!(status.refused.is_empty());
+}
+
+/// P3.3 of the review of 2026-12-11: the APO seen running is tied to the
+/// driver it ran under; a new driver, and the microphone is checked again.
+#[test]
+fn a_check_lasts_while_the_driver_stays_the_same() {
+    let _hklm = Hklm::new();
+    steam(None);
+    installed_on(&[STEAM]);
+    let mut same = Recorder::same_dll();
+    ok(&mut same, &install(STEAM));
+    assert!(same.checked().is_empty(), "{:?}", same.calls);
+    assert!(read_status().unwrap().unchecked.is_empty());
+    endpoint(
+        &guid(STEAM),
+        None,
+        &[(
+            DRIVER_CONFIGURATION,
+            Value::sz("oem52.inf:0:Steam.NT:9.0.0.0:ROOT\\Steam"),
+        )],
+    );
+    assert!(carried(STEAM), "the effects are still there");
+    assert_eq!(read_status().unwrap().unchecked, [reported(STEAM)]);
+    let mut again = Recorder::same_dll();
+    ok(&mut again, &install(STEAM));
+    assert_eq!(again.checked(), [guid(STEAM)]);
+    assert!(read_status().unwrap().unchecked.is_empty());
+}
+
+/// The post-mix place learned under one driver is learned again under
+/// another: the composite list is tried first.
+#[test]
+fn a_learned_post_mix_place_lapses_with_the_driver() {
+    let _hklm = Hklm::new();
+    steam(None);
+    bare(HEADSET);
+    ok(
+        &mut Recorder::new().refusing(STEAM, Slot::Mfx),
+        &install_on(&[HEADSET, STEAM]),
+    );
+    assert_eq!(registry::read_slot(&guid(STEAM)).unwrap(), Some(Slot::Gfx));
+    ok(&mut Recorder::same_dll(), &install(HEADSET));
+    endpoint(
+        &guid(STEAM),
+        None,
+        &[(
+            DRIVER_CONFIGURATION,
+            Value::sz("oem52.inf:0:Steam.NT:9.0.0.0:ROOT\\Steam"),
+        )],
+    );
+    assert_eq!(registry::read_slot(&guid(STEAM)).unwrap(), None);
+    let mut again = Recorder::same_dll();
+    ok(&mut again, &install_on(&[HEADSET, STEAM]));
+    assert_eq!(slot_of(&read(STEAM), APO_CLSID), Some(Slot::Mfx));
+    assert_eq!(again.checked(), [guid(STEAM)]);
+}
+
+/// P3.3 of the review of 2026-12-11: a refusal with no driver to tie it
+/// to cannot last. It is reported to be tried again, and ticking the
+/// microphone tries it.
+#[test]
+fn a_refusal_without_a_driver_does_not_last() {
+    let _hklm = Hklm::new();
+    bare(STEAM);
+    assert_eq!(registry::driver_of(&guid(STEAM)).unwrap(), None);
+    ok(
+        &mut Recorder::new().finding(STEAM, Check::Refused),
+        &install(STEAM),
+    );
+    assert!(!carried(STEAM), "put back as it was");
+    let status = read_status().unwrap();
+    assert!(status.refused.is_empty(), "not a lasting refusal");
+    assert_eq!(status.refused_retry, [reported(STEAM)]);
+    // Ticked again and not opened: equipped, unchecked, no refusal.
+    let unopened = Check::Unchecked("not opened".to_owned());
+    ok(
+        &mut Recorder::same_dll().finding(STEAM, unopened),
+        &install(STEAM),
+    );
+    let status = read_status().unwrap();
+    assert_eq!(status.endpoints, [reported(STEAM)]);
+    assert_eq!(status.unchecked, [reported(STEAM)]);
+    assert!(
+        status.refused_retry.is_empty() && status.refused.is_empty(),
+        "{status:?}"
+    );
+    let mut again = Recorder::same_dll();
+    ok(&mut again, &install(STEAM));
+    assert_eq!(again.checked(), [guid(STEAM)]);
+    let status = read_status().unwrap();
+    assert_eq!(status.endpoints, [reported(STEAM)]);
+    assert!(status.refused_retry.is_empty() && status.unchecked.is_empty());
 }
 
 /// The APO takes no slot of the section while the switch is off: nothing

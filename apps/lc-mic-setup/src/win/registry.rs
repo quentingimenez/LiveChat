@@ -39,7 +39,8 @@ const CAPTURE_ID_PREFIX: &str = "{0.0.1.00000000}.";
 /// values before the installation (`Backup::to_text`).
 pub const VALUE_BACKUP: &str = "Backup";
 /// Value of a microphone's key under [`backups_path`] (`REG_DWORD` 1): the
-/// APO was seen running on it since its values were last written.
+/// APO was seen running on it since its values were last written, under
+/// the driver kept beside it ([`VALUE_DRIVER`]).
 pub const VALUE_CHECKED: &str = "Checked";
 
 pub type Res<T> = Result<T, String>;
@@ -543,18 +544,23 @@ pub fn delete_backup(guid: &str) -> Res<()> {
 }
 
 /// Records whether the APO was seen running on `guid`, beside its backup
-/// (written first).
+/// (written first), with the driver it ran under.
 pub fn set_checked(guid: &str, checked: bool) -> Res<()> {
-    open(&format!(r"{}\{guid}", backups_path()), Mode::Write)?
-        .ok_or("backup key")?
-        .put(VALUE_CHECKED, checked.then(|| Value::dword(1)).as_ref())
+    let driver = if checked { driver_of(guid)? } else { None };
+    let key = open(&format!(r"{}\{guid}", backups_path()), Mode::Write)?.ok_or("backup key")?;
+    key.put(VALUE_CHECKED, checked.then(|| Value::dword(1)).as_ref())?;
+    key.put(VALUE_DRIVER, driver.as_deref().map(Value::sz).as_ref())
 }
 
-/// True when the APO was seen running on `guid` since it was written.
+/// True when the APO was seen running on `guid` since it was written,
+/// under the driver it has now: a new driver may build its chain
+/// otherwise.
 pub fn is_checked(guid: &str) -> Res<bool> {
-    Ok(open(&format!(r"{}\{guid}", backups_path()), Mode::Read)?
-        .and_then(|key| key.get_dword(VALUE_CHECKED))
-        .is_some_and(|value| value != 0))
+    let Some(key) = open(&format!(r"{}\{guid}", backups_path()), Mode::Read)? else {
+        return Ok(false);
+    };
+    let checked = key.get_dword(VALUE_CHECKED).is_some_and(|value| value != 0);
+    Ok(checked && key.get_sz(VALUE_DRIVER) == driver_of(guid)?)
 }
 
 // ------------------------------------------------------------ slots
@@ -565,26 +571,37 @@ pub const VALUE_SLOT: &str = "Slot";
 
 /// One key per microphone the APO ran on in its post-mix effect only,
 /// named by its `{guid}`, under our key: it keeps that place when it is
-/// ticked again, without trying the composite list first.
+/// ticked again, without trying the composite list first, while its driver
+/// stays the one kept beside it ([`VALUE_DRIVER`]).
 pub fn slots_path() -> String {
     format!(r"{REGISTRY_KEY}\Slots")
 }
 
+/// The place learned for `guid`, unless it was learned under another
+/// driver: a new driver may run the composite list.
 pub fn read_slot(guid: &str) -> Res<Option<Slot>> {
-    Ok(open(&format!(r"{}\{guid}", slots_path()), Mode::Read)?
-        .and_then(|key| key.get_sz(VALUE_SLOT))
-        .and_then(|name| Slot::from_name(&name)))
+    let Some(key) = open(&format!(r"{}\{guid}", slots_path()), Mode::Read)? else {
+        return Ok(None);
+    };
+    let slot = key
+        .get_sz(VALUE_SLOT)
+        .and_then(|name| Slot::from_name(&name));
+    let driver = driver_of(guid)?;
+    Ok(slot.filter(|_| key.get_sz(VALUE_DRIVER) == driver))
 }
 
-/// Records `slot` for `guid`; the composite list, the default, is
-/// recorded as nothing.
+/// Records `slot` for `guid` with its driver now; the composite list, the
+/// default, is recorded as nothing.
 pub fn write_slot(guid: &str, slot: Slot) -> Res<()> {
     let path = format!(r"{}\{guid}", slots_path());
     match slot {
         Slot::Mfx => delete_tree(&path),
-        Slot::Gfx => open(&path, Mode::Write)?
-            .ok_or("slot key")?
-            .set(VALUE_SLOT, &Value::sz(slot.name())),
+        Slot::Gfx => {
+            let driver = driver_of(guid)?;
+            let key = open(&path, Mode::Write)?.ok_or("slot key")?;
+            key.set(VALUE_SLOT, &Value::sz(slot.name()))?;
+            key.put(VALUE_DRIVER, driver.as_deref().map(Value::sz).as_ref())
+        }
     }
 }
 
@@ -620,8 +637,9 @@ fn delete_with_empty_parent(path: &str) -> Res<()> {
 /// (`REG_SZ`, `<inf>:<hash>:<section>:<version>:<hardware id>`): it changes
 /// whenever the microphone's driver does.
 pub const DRIVER_CONFIGURATION: &str = "{83da6326-97a6-4088-9453-a1923f573b29},3";
-/// Value of a refused microphone's key under [`refusals_path`]: its
-/// [`DRIVER_CONFIGURATION`] when it was refused (missing when Windows gave
+/// Value of a refused microphone's key under [`refusals_path`], of a
+/// learned place's under [`slots_path`] and beside [`VALUE_CHECKED`]: the
+/// microphone's [`DRIVER_CONFIGURATION`] then (missing when Windows gave
 /// none).
 pub const VALUE_DRIVER: &str = "Driver";
 

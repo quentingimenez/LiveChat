@@ -4,8 +4,8 @@
 //! `Exit::NotInstalled` otherwise, so a PC without the APO sees no UAC
 //! prompt when the overlay is removed).
 //!
-//! One `key=value` per line (`endpoint`, `unchecked`, `lost` and `refused`
-//! once per microphone).
+//! One `key=value` per line (`endpoint`, `unchecked`, `lost`, `refused` and
+//! `refused_retry` once per microphone).
 //! Unknown keys are ignored; a known key with a malformed value, or a
 //! missing required key, rejects the whole text.
 
@@ -33,6 +33,10 @@ pub struct Status {
     /// installed on them: put back as they were, and refused while their
     /// driver stays the same.
     pub refused: Vec<String>,
+    /// Capture endpoints Windows ran no effect on at their last try, refused
+    /// while Windows gave no driver to tie the refusal to: it cannot last,
+    /// and they are tried again when ticked.
+    pub refused_retry: Vec<String>,
     /// Why the last elevated command failed, until one succeeds: the
     /// overlay cannot read the output of a helper it runs elevated.
     pub last_failure: Option<LastFailure>,
@@ -185,6 +189,7 @@ impl Status {
             ("unchecked", &self.unchecked),
             ("lost", &self.lost),
             ("refused", &self.refused),
+            ("refused_retry", &self.refused_retry),
         ] {
             for id in ids.iter().filter(|id| one_line(id)) {
                 lines.push(format!("{key}={id}"));
@@ -213,6 +218,7 @@ impl Status {
         let mut unchecked = Vec::new();
         let mut lost = Vec::new();
         let mut refused = Vec::new();
+        let mut refused_retry = Vec::new();
         let mut last_failure = None;
         for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
             let (key, value) = line.split_once('=')?;
@@ -227,6 +233,7 @@ impl Status {
                 "unchecked" => unchecked.push(value.to_owned()),
                 "lost" => lost.push(value.to_owned()),
                 "refused" => refused.push(value.to_owned()),
+                "refused_retry" => refused_retry.push(value.to_owned()),
                 "last_failure" => last_failure = Some(LastFailure::from_value(value)?),
                 _ => {}
             }
@@ -239,6 +246,7 @@ impl Status {
             unchecked,
             lost,
             refused,
+            refused_retry,
             last_failure,
         })
     }

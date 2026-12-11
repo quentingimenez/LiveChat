@@ -1,127 +1,96 @@
-//! The check after an installation, on this PC: each microphone just
-//! equipped is opened in shared mode on a thread of its own, and the APO's
-//! section is read until `lc_mic_setup::check::Watch` decides them all.
-//! What is decided, and when, is `Watch`'s (tested on every OS); this
-//! module only feeds it what the microphones and the section say.
+//! The check after an installation, on this PC: what
+//! `lc_mic_setup::check::run` needs from Windows. Which microphones are
+//! opened, how long each is waited for, what is decided and when are
+//! `run`'s and `Watch`'s (tested on every OS); this module only lists the
+//! microphones, opens them and reads the APO's section.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
-use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::sync::Arc;
 
-use lc_mic_ring::{endpoint_key, live_readers};
-use lc_mic_setup::check::{Check, Watch, WAIT_MS};
+use lc_mic_ring::live_readers;
+use lc_mic_setup::check::{run, Check, Held, Opener, Section, TIMING};
 use lc_mic_setup::cli::EndpointId;
 use lc_win_audio::capture::CaptureStream;
-use lc_win_audio::{capture_devices, now_ms, DeviceState, LinkError, MicLink};
+use lc_win_audio::{capture_devices, now_ms, CaptureDevice, DeviceState, LinkError, MicLink};
 
-/// How long a microphone may take to open: the engine has just restarted.
-const OPEN_WAIT: Duration = Duration::from_secs(2);
-/// Pause between two attempts to open a microphone.
-const OPEN_RETRY: Duration = Duration::from_millis(100);
-/// How often the section is read.
-const POLL: Duration = Duration::from_millis(50);
-/// How often a held microphone's packets are thrown away.
-const DRAIN: Duration = Duration::from_millis(20);
-/// The whole check gives up after this long: every microphone had its
-/// opening time and a whole wait.
-const GIVE_UP: Duration = Duration::from_millis(2_000 + WAIT_MS + 1_000);
+/// A microphone held open in shared mode.
+struct Mic(CaptureStream);
 
-/// What a microphone's thread says.
-enum Held {
-    Opened(usize),
-    Failed(usize, String),
+impl Held for Mic {
+    fn drain(&mut self) {
+        let _drained = self.0.drain();
+    }
 }
 
-/// Opens `id` (retrying for `OPEN_WAIT`) and keeps it started until `stop`.
-fn hold(index: usize, id: String, stop: Arc<AtomicBool>, tell: mpsc::Sender<Held>) {
-    let until = Instant::now() + OPEN_WAIT;
-    let mut stream = loop {
-        match CaptureStream::open(&id) {
-            Ok(stream) => break stream,
-            Err(error) if Instant::now() >= until || stop.load(Ordering::Acquire) => {
-                let _told = tell.send(Held::Failed(index, error));
-                return;
-            }
-            Err(_) => std::thread::sleep(OPEN_RETRY),
+/// One read of the section: opened once, then read at `now`.
+fn read_section(link: &mut Option<MicLink>, now: u64) -> Section {
+    if link.is_none() {
+        match MicLink::open() {
+            Ok(opened) => *link = Some(opened),
+            // No APO has run anywhere yet: no section.
+            Err(LinkError::NotFound) => return Section::Missing,
+            Err(error) => return Section::Unreadable(format!("{error:?}")),
         }
-    };
-    let _told = tell.send(Held::Opened(index));
-    while !stop.load(Ordering::Acquire) {
-        let _drained = stream.drain();
-        std::thread::sleep(DRAIN);
     }
+    link.as_ref().map_or(Section::Missing, |link| {
+        Section::Readers(
+            live_readers(&link.view(), now)
+                .into_iter()
+                .flatten()
+                .map(|slot| slot.endpoint)
+                .collect(),
+        )
+    })
+}
+
+/// The microphones Windows lists, each with whether it can record: only
+/// an active one is opened.
+fn listed(devices: Vec<CaptureDevice>) -> Vec<(String, bool)> {
+    devices
+        .into_iter()
+        .map(|device| (device.id, device.state == DeviceState::Active))
+        .collect()
 }
 
 /// One answer per microphone of `endpoints`, in order.
 pub fn check(endpoints: &[EndpointId]) -> Vec<Check> {
-    let mut watch = Watch::new(endpoints.iter().map(|e| endpoint_key(&e.id)).collect());
-    let devices = match capture_devices() {
-        Ok(devices) => devices,
-        Err(error) => {
-            for index in 0..endpoints.len() {
-                watch.skip(index, &format!("microphones not listed: {error}"));
-            }
-            return watch.finish();
-        }
-    };
-    let stop = Arc::new(AtomicBool::new(false));
-    let (tell, told) = mpsc::channel();
-    let mut threads: Vec<JoinHandle<()>> = Vec::new();
-    for (index, endpoint) in endpoints.iter().enumerate() {
-        let state = devices
-            .iter()
-            .find(|device| device.id.eq_ignore_ascii_case(&endpoint.id))
-            .map(|device| device.state);
-        if state != Some(DeviceState::Active) {
-            watch.skip(index, &format!("state {state:?}"));
-            continue;
-        }
-        let (id, stop, tell) = (endpoint.id.clone(), Arc::clone(&stop), tell.clone());
-        match std::thread::Builder::new()
-            .name("lc-mic-setup-check".into())
-            .spawn(move || hold(index, id, stop, tell))
-        {
-            Ok(thread) => threads.push(thread),
-            Err(error) => watch.open_failed(index, &error.to_string()),
-        }
-    }
-    drop(tell);
+    let ids: Vec<String> = endpoints.iter().map(|e| e.id.clone()).collect();
+    let listed = capture_devices().map(listed);
+    let open: Opener<Mic> = Arc::new(|id: &str| CaptureStream::open(id).map(Mic));
+    let mut link = None;
+    run(
+        &ids,
+        listed,
+        &open,
+        &mut |now| read_section(&mut link, now),
+        &now_ms,
+        &TIMING,
+    )
+}
 
-    let until = Instant::now() + GIVE_UP;
-    let mut link: Option<MicLink> = None;
-    while !watch.done() && Instant::now() < until {
-        while let Ok(held) = told.try_recv() {
-            match held {
-                Held::Opened(index) => watch.opened(index, now_ms()),
-                Held::Failed(index, why) => watch.open_failed(index, &why),
-            }
-        }
-        if link.is_none() {
-            match MicLink::open() {
-                Ok(opened) => link = Some(opened),
-                // No APO has run anywhere yet: no section.
-                Err(LinkError::NotFound) => {}
-                Err(error) => watch.section_failed(&format!("{error:?}")),
-            }
-        }
-        let now = now_ms();
-        let live: Vec<u64> = link
-            .as_ref()
-            .map(|link| {
-                live_readers(&link.view(), now)
-                    .into_iter()
-                    .flatten()
-                    .map(|slot| slot.endpoint)
-                    .collect()
-            })
-            .unwrap_or_default();
-        watch.readers(now, live);
-        std::thread::sleep(POLL);
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_an_active_microphone_is_listed_as_one_to_open() {
+        let device = |id: &str, state| CaptureDevice {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            default: false,
+            state,
+        };
+        let devices = vec![
+            device("active", DeviceState::Active),
+            device("disabled", DeviceState::Disabled),
+            device("absent", DeviceState::Absent),
+        ];
+        assert_eq!(
+            listed(devices),
+            [
+                ("active".to_owned(), true),
+                ("disabled".to_owned(), false),
+                ("absent".to_owned(), false),
+            ]
+        );
     }
-    stop.store(true, Ordering::Release);
-    for thread in threads {
-        let _joined = thread.join();
-    }
-    watch.finish()
 }

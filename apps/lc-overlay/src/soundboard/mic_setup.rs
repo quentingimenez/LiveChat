@@ -74,6 +74,10 @@ pub struct MicDevice {
     /// helper put it back as it was, and it cannot be ticked while its
     /// driver stays the same.
     pub refused: bool,
+    /// Windows ran no effect on it at its last try, but gave no driver to
+    /// tie the refusal to: it cannot last. Labelled as refused, its box
+    /// stays, and ticking it tries it again.
+    pub retry: bool,
     /// Not plugged in, or not known to Windows: listed only when it is
     /// equipped or lost.
     pub unplugged: bool,
@@ -146,6 +150,7 @@ pub fn build_view(status: Result<Status, String>, known: Vec<KnownMic>) -> MicSe
                 unchecked: equipped && names(&status.unchecked, &mic.id),
                 lost: names(&status.lost, &mic.id),
                 refused: names(&status.refused, &mic.id),
+                retry: names(&status.refused_retry, &mic.id),
                 ..listed(mic.clone())
             }
         })
@@ -166,6 +171,7 @@ pub fn build_view(status: Result<Status, String>, known: Vec<KnownMic>) -> MicSe
                     unchecked: !lost && names(&status.unchecked, id),
                     lost,
                     refused: false,
+                    retry: false,
                     unplugged: true,
                     disabled: false,
                 });
@@ -245,6 +251,7 @@ fn listed(mic: KnownMic) -> MicDevice {
         unchecked: false,
         lost: false,
         refused: false,
+        retry: false,
         unplugged: mic.state == DeviceState::Absent,
         disabled: mic.state == DeviceState::Disabled,
     }
@@ -393,6 +400,7 @@ pub fn reason_for_exit(code: i32) -> Option<&'static str> {
         Some(Exit::Registry) => Some("registry"),
         Some(Exit::Files) => Some("files"),
         Some(Exit::Services) => Some("services"),
+        Some(Exit::NotLoaded) => Some("not_loaded"),
         Some(Exit::Usage) => Some("failed"),
         None => Some("crashed"),
     }
@@ -1447,6 +1455,7 @@ mod tests {
             unchecked: Vec::new(),
             lost: Vec::new(),
             refused: Vec::new(),
+            refused_retry: Vec::new(),
             last_failure: None,
         }
     }
@@ -1533,6 +1542,7 @@ mod tests {
                 unchecked: false,
                 lost: true,
                 refused: false,
+                retry: false,
                 unplugged: true,
                 disabled: false,
             })
@@ -1563,6 +1573,30 @@ mod tests {
         // A refused microphone unplugged is not listed, as any other.
         let mut status = status_on(&[MV7]);
         status.refused = vec![USB.to_ascii_lowercase()];
+        let view = build_view(Ok(status), known());
+        assert!(view.devices.iter().all(|d| d.id != USB));
+    }
+
+    /// P3.3 of the review of 2026-12-11: a refusal the helper could tie
+    /// to no driver cannot last. The board labels the microphone refused
+    /// and keeps its box: `retry`, never `refused`.
+    #[test]
+    fn a_refusal_without_a_driver_is_listed_to_be_tried_again() {
+        let mut status = status_on(&[MV7]);
+        status.refused_retry = vec![HEADSET.to_ascii_lowercase()];
+        let view = build_view(Ok(status), known());
+        let headset = view.devices.iter().find(|d| d.id == HEADSET).unwrap();
+        assert!(headset.retry && !headset.refused && !headset.equipped);
+        assert!(view
+            .devices
+            .iter()
+            .filter(|d| d.id != HEADSET)
+            .all(|d| !d.retry));
+        assert!(!view.needs_repair);
+        assert_eq!(serde_json::to_value(headset).unwrap()["retry"], json!(true));
+        // Unplugged, it is not listed, as any other.
+        let mut status = status_on(&[MV7]);
+        status.refused_retry = vec![USB.to_ascii_lowercase()];
         let view = build_view(Ok(status), known());
         assert!(view.devices.iter().all(|d| d.id != USB));
     }
@@ -1746,6 +1780,7 @@ mod tests {
             unchecked: false,
             lost: false,
             refused: false,
+            retry: false,
             unplugged,
             disabled,
         }
@@ -2134,6 +2169,7 @@ mod tests {
         assert_eq!(reason_for_exit(Exit::Registry.code()), Some("registry"));
         assert_eq!(reason_for_exit(Exit::Files.code()), Some("files"));
         assert_eq!(reason_for_exit(Exit::Services.code()), Some("services"));
+        assert_eq!(reason_for_exit(Exit::NotLoaded.code()), Some("not_loaded"));
         assert_eq!(reason_for_exit(Exit::Usage.code()), Some("failed"));
         assert_eq!(reason_for_exit(1), Some("crashed"));
         assert_eq!(reason_for_exit(-1_073_741_819), Some("crashed"));

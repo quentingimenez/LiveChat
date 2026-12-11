@@ -11,6 +11,7 @@ const ENDPOINT: &str = "{0.0.1.00000000}.{6e0a2d4c-1b7f-4a39-9c2e-5d8b7f1a0c33}"
 const HEADSET: &str = "{0.0.1.00000000}.{aaaaaaaa-1111-2222-3333-444444444444}";
 /// A microphone Windows applies no effect to.
 const STEAM: &str = "{0.0.1.00000000}.{b561a736-4331-45af-b205-c494dbb59fb1}";
+const WEBCAM: &str = "{0.0.1.00000000}.{cccccccc-5555-6666-7777-888888888888}";
 
 fn installed(version: Option<u32>) -> Installed {
     Installed {
@@ -29,6 +30,7 @@ fn status(registered: bool, installed: Option<Installed>) -> Status {
         unchecked: Vec::new(),
         lost: Vec::new(),
         refused: Vec::new(),
+        refused_retry: Vec::new(),
         last_failure: None,
     }
 }
@@ -47,6 +49,7 @@ fn an_installation_reads_back_whole() {
         unchecked: vec![ENDPOINT.to_owned()],
         lost: vec![HEADSET.to_owned()],
         refused: vec![STEAM.to_owned()],
+        refused_retry: vec![WEBCAM.to_owned()],
         ..on(&[ENDPOINT, HEADSET])
     };
     let text = full.to_text();
@@ -97,6 +100,24 @@ fn a_refused_microphone_is_reported_apart_from_the_equipped_ones() {
     );
 }
 
+/// P3.3 of the review of 2026-12-11: a microphone refused while Windows
+/// gave no driver to tie the refusal to is reported apart from the lasting
+/// refusals: the board keeps its box active, and ticking it tries it again.
+#[test]
+fn a_refusal_without_a_driver_is_reported_to_be_tried_again() {
+    let with = Status {
+        refused_retry: vec![STEAM.to_owned()],
+        ..on(&[HEADSET])
+    };
+    let text = with.to_text();
+    assert!(text.contains(&format!("refused_retry={STEAM}\n")), "{text}");
+    let parsed = Status::parse(&text).unwrap();
+    assert_eq!(parsed.refused_retry, [STEAM]);
+    assert!(parsed.refused.is_empty(), "not a lasting refusal");
+    assert_eq!(parsed.endpoints, [HEADSET], "not equipped");
+    assert!(!parsed.needs_repair());
+}
+
 /// Q2 of 2026-12-11: equipped, but never seen running: reported apart,
 /// still equipped, and no repair called for.
 #[test]
@@ -121,12 +142,14 @@ fn a_line_break_in_a_value_drops_the_value_instead_of_adding_a_key() {
     with.endpoints = vec![format!("{ENDPOINT}\nregistered=false"), HEADSET.to_owned()];
     with.lost = vec!["y\ninstalled=false".to_owned()];
     with.refused = vec!["z\rregistered=false".to_owned()];
+    with.refused_retry = vec!["v\rinstalled=false".to_owned()];
     with.unchecked = vec!["w\ninstalled=false".to_owned()];
     let parsed = Status::parse(&with.to_text()).unwrap();
     assert!(parsed.registered);
     assert_eq!(parsed.bundled_version, 3);
     assert!(parsed.lost.is_empty());
     assert!(parsed.refused.is_empty());
+    assert!(parsed.refused_retry.is_empty());
     assert!(parsed.unchecked.is_empty());
     assert_eq!(parsed.endpoints, [HEADSET], "only the broken one goes");
     assert_eq!(parsed.installed.unwrap().dll, None);
@@ -348,6 +371,7 @@ fn any_status() -> impl Strategy<Value = Status> {
         ids(),
         ids(),
         ids(),
+        ids(),
         proptest::option::of(failure),
     )
         .prop_map(
@@ -359,6 +383,7 @@ fn any_status() -> impl Strategy<Value = Status> {
                 unchecked,
                 lost,
                 refused,
+                refused_retry,
                 last_failure,
             )| {
                 Status {
@@ -369,6 +394,7 @@ fn any_status() -> impl Strategy<Value = Status> {
                     unchecked,
                     lost,
                     refused,
+                    refused_retry,
                     last_failure,
                 }
             },

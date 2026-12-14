@@ -6,7 +6,8 @@
 //! answer before anything is written (guest, overlay without member, board
 //! hidden by the rights, item of another guild, media without sound, malformed
 //! payload); shortcut, name, order and category cap conflicts are 409; the
-//! listed sounds carry a media URL signed for the calling device; every write
+//! listed sounds carry a media URL and a sound URL (`audioUrl`) signed for the
+//! calling device, which no other device, asset or expiry reuses; every write
 //! that changes something pushes `soundboard.changed` to that member's
 //! devices only, and a refused write pushes nothing.
 
@@ -14,7 +15,8 @@
 
 use std::sync::Arc;
 
-use axum::http::{Method, StatusCode};
+use axum::body::{to_bytes, Body};
+use axum::http::{header, HeaderMap, Method, Request, StatusCode};
 use axum::Router;
 use lc_domain::rights::{Action, RightsRole, Surface};
 use lc_domain::soundboard::SOUNDBOARD_MAX_CATEGORIES;
@@ -25,6 +27,7 @@ use lc_domain::{
 use lc_protocol::ServerMessage;
 use serde_json::{json, Value};
 use time::Duration;
+use tower::ServiceExt as _;
 
 use crate::http::admin::hub::AdminHub;
 
@@ -396,6 +399,120 @@ async fn a_member_builds_their_soundboard_and_reads_it_back() {
         item_ids(&fixture.soundboard(&alice.token).await),
         vec![sound.id.to_canonical()]
     );
+}
+
+/// Path and query of an absolute URL on the API origin.
+fn path_of<'a>(fixture: &Fixture, url: &'a str) -> &'a str {
+    let origin = fixture.harness.state.config.api_origin();
+    url.strip_prefix(origin.as_str())
+        .expect("absolute URL on the API origin")
+}
+
+/// Raw answer of an unauthenticated request (signed URLs carry no Bearer).
+async fn fetch(fixture: &Fixture, method: Method, uri: &str) -> (StatusCode, HeaderMap, Vec<u8>) {
+    let request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .body(Body::empty())
+        .unwrap();
+    let response = fixture.app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    (status, headers, body.to_vec())
+}
+
+#[tokio::test]
+async fn every_sound_carries_a_signed_audio_url() {
+    let fixture = Fixture::new().await;
+    let alice = fixture.join(GuildRole::Member, "Alice").await;
+    let bob = fixture.join(GuildRole::Member, "Bob").await;
+    let sound = fixture.item_aged("son.mp3", MediaKind::Audio, 1).await;
+    let clip = fixture.item_aged("clip.mp4", MediaKind::Video, 2).await;
+
+    let board = fixture.soundboard(&alice.token).await;
+    let entries = board["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    let mut audio_urls = Vec::new();
+    for entry in entries {
+        let item = &entry["item"];
+        let media_url = item["mediaUrl"].as_str().unwrap();
+        let audio_url = item["audioUrl"].as_str().expect("audioUrl on every sound");
+        // The media URL with `/audio` after the asset: same client, `exp` and
+        // `sig`, for a video as for an audio.
+        let (media_path, query) = media_url.split_once('?').unwrap();
+        assert_eq!(audio_url, format!("{media_path}/audio?{query}"));
+        assert!(path_of(&fixture, audio_url).starts_with(&format!(
+            "/overlay/media-board/media/{}/audio?clientId={}&exp=",
+            item["assetId"].as_str().unwrap(),
+            alice.client_id.to_canonical()
+        )));
+        audio_urls.push(path_of(&fixture, audio_url).to_owned());
+    }
+    // `mediaUrl` and `mediaUrlExpiresAt` keep their contract.
+    assert!(entries[0]["item"]["mediaUrlExpiresAt"].is_u64());
+    let (sound_audio, clip_audio) = (&audio_urls[0], &audio_urls[1]);
+
+    // The audio's URL serves its file; the video's answers the ADTS stream
+    // (`HEAD` runs no ffmpeg).
+    let (status, headers, body) = fetch(&fixture, Method::GET, sound_audio).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, b"0123456789");
+    assert_eq!(headers[header::CONTENT_TYPE], "audio/mpeg");
+    let (status, headers, _) = fetch(&fixture, Method::HEAD, clip_audio).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CONTENT_TYPE], "audio/aac");
+
+    // Refused: Bob's signature under Alice's id, a signature of another asset,
+    // an expired one.
+    let bob_board = fixture.soundboard(&bob.token).await;
+    let bob_sound = path_of(
+        &fixture,
+        bob_board["entries"][0]["item"]["audioUrl"]
+            .as_str()
+            .unwrap(),
+    )
+    .to_owned();
+    let (status, _) = call_app(&fixture.app, Method::GET, &bob_sound, None, &[], None).await;
+    assert_eq!(status, StatusCode::OK, "Bob's own URL plays for Bob");
+    let stolen = bob_sound.replace(
+        &bob.client_id.to_canonical(),
+        &alice.client_id.to_canonical(),
+    );
+    let (status, body) = call_app(&fixture.app, Method::GET, &stolen, None, &[], None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"], "media_url_invalid");
+
+    let sound_key = sound.media_asset_id.to_canonical();
+    let clip_key = clip.media_asset_id.to_canonical();
+    let other_asset = sound_audio.replace(&sound_key, &clip_key);
+    let (status, body) = call_app(&fixture.app, Method::GET, &other_asset, None, &[], None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"], "media_url_invalid");
+
+    let secret = fixture
+        .harness
+        .state
+        .config
+        .media_url_secret
+        .expose_secret();
+    let expired_at = u64::try_from(fixed_now().unix_timestamp()).unwrap() - 1;
+    let client_key = alice.client_id.to_canonical();
+    let expired_sig =
+        crate::media_url::sign_board(secret.as_bytes(), &sound_key, &client_key, expired_at)
+            .unwrap();
+    let expired = format!(
+        "/overlay/media-board/media/{sound_key}/audio?clientId={client_key}&exp={expired_at}&sig={expired_sig}"
+    );
+    let (status, body) = call_app(&fixture.app, Method::GET, &expired, None, &[], None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"], "media_url_expired");
+
+    // Without the signature, nothing.
+    let unsigned = sound_audio.split('?').next().unwrap();
+    let (status, body) = call_app(&fixture.app, Method::GET, unsigned, None, &[], None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"], "media_url_invalid");
 }
 
 #[tokio::test]

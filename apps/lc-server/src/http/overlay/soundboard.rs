@@ -30,9 +30,13 @@
 //!
 //! Each listed sound carries a summary of its board item, with a media URL
 //! signed for the calling device exactly like the board list
-//! (`mediaUrl`, `mediaUrlExpiresAt`); the overlay caches the file by
-//! `assetId`. A media is offered once its file is ready and has a sound
-//! (`media_assets.has_audio`): a picture, a silent video and a live are not.
+//! (`mediaUrl`, `mediaUrlExpiresAt`), and `audioUrl`: the same signed URL on
+//! `GET /overlay/media-board/media/{assetId}/audio` (same `exp` and `sig`),
+//! which streams the sound alone — the MP3 of an audio as it is, the AAC track
+//! of a video as ADTS, without its picture (see [`super::media_audio`]). The
+//! overlay plays a sound from `audioUrl` when its shortcut is pressed. A media
+//! is offered once its file is ready and has a sound (`media_assets.has_audio`):
+//! a picture, a silent video and a live are not.
 //!
 //! Errors, in the order they are checked: `401 unauthorized`,
 //! `403 read_only_session` (writes of a guest session, before anything else),
@@ -452,13 +456,28 @@ struct Signer<'a> {
 
 impl Signer<'_> {
     fn sign(&self, asset_id: &str) -> Option<String> {
-        match crate::media_url::sign_board_url(
+        Self::signed(crate::media_url::sign_board_url(
             self.secret,
             &self.api_origin,
             asset_id,
             &self.client_id,
             self.expires_at_sec,
-        ) {
+        ))
+    }
+
+    /// URL of the sound alone (`…/media/{assetId}/audio`), same signature.
+    fn sign_audio(&self, asset_id: &str) -> Option<String> {
+        Self::signed(crate::media_url::sign_board_audio_url(
+            self.secret,
+            &self.api_origin,
+            asset_id,
+            &self.client_id,
+            self.expires_at_sec,
+        ))
+    }
+
+    fn signed(url: Result<String, crate::media_url::MediaUrlError>) -> Option<String> {
+        match url {
             Ok(url) => Some(url),
             Err(sign_error) => {
                 tracing::warn!(%sign_error, "signature d'une URL de la soundboard impossible");
@@ -472,6 +491,7 @@ impl Signer<'_> {
 /// be signed.
 fn entry_view_json(view: &SoundboardEntryView, signer: &Signer<'_>) -> Option<Value> {
     let media_url = signer.sign(&view.asset_id.to_canonical())?;
+    let audio_url = signer.sign_audio(&view.asset_id.to_canonical())?;
     let artwork = view.artwork.and_then(|artwork| {
         signer
             .sign(&artwork.asset_id.to_canonical())
@@ -490,6 +510,7 @@ fn entry_view_json(view: &SoundboardEntryView, signer: &Signer<'_>) -> Option<Va
                 "failed": view.status == MediaStatus::Failed,
                 "mediaUrl": media_url,
                 "mediaUrlExpiresAt": signer.expires_at_sec.saturating_mul(1000),
+                "audioUrl": audio_url,
                 "artwork": artwork,
                 "favorite": view.favorite,
             }),

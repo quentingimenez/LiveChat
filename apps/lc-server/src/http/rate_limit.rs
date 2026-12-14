@@ -26,7 +26,8 @@
 //!   session cookie, and one console visit loads several assets and API
 //!   calls, which used up the auth budget in a few screens;
 //! - **media** ([`MEDIA_RATE_LIMIT_MAX`]): `GET`/`HEAD` on the two media
-//!   routes. The board grid loads one thumbnail per card (and several `Range`
+//!   routes and on the sound of a board media (`…/media/{assetId}/audio`,
+//!   one request per soundboard press). The board grid loads one thumbnail per card (and several `Range`
 //!   requests per video); the URLs are HMAC-signed, so a large budget does not
 //!   help a brute force;
 //! - **legacy** ([`LEGACY_RATE_LIMIT_MAX`]): `/socket.io*`, polled every few
@@ -334,19 +335,25 @@ fn has_path_prefix(path: &str, prefix: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
-/// Vrai pour un téléchargement média `GET`/`HEAD` : `/overlay/media/{asset_id}`
-/// ou `/overlay/media-board/media/{asset_id}`, avec `{asset_id}` réduit à un
-/// unique segment de chemin non vide. Ces requêtes seules relèvent de
+/// Vrai pour un téléchargement média `GET`/`HEAD` : `/overlay/media/{asset_id}`,
+/// `/overlay/media-board/media/{asset_id}` ou le son seul d'un média du board,
+/// `/overlay/media-board/media/{asset_id}/audio`, avec `{asset_id}` réduit à
+/// un unique segment de chemin non vide. Ces requêtes seules relèvent de
 /// [`MEDIA_RATE_LIMIT_MAX`].
 fn is_media_request(method: &Method, path: &str) -> bool {
     if !matches!(*method, Method::GET | Method::HEAD) {
         return false;
     }
-    ["/overlay/media/", "/overlay/media-board/media/"]
-        .iter()
-        .any(|prefix| {
-            path.strip_prefix(prefix)
-                .is_some_and(|asset_id| !asset_id.is_empty() && !asset_id.contains('/'))
+    let is_asset_id = |asset_id: &str| !asset_id.is_empty() && !asset_id.contains('/');
+    if path
+        .strip_prefix("/overlay/media/")
+        .is_some_and(is_asset_id)
+    {
+        return true;
+    }
+    path.strip_prefix("/overlay/media-board/media/")
+        .is_some_and(|rest| {
+            is_asset_id(rest) || rest.strip_suffix("/audio").is_some_and(is_asset_id)
         })
 }
 
@@ -488,6 +495,8 @@ mod tests {
             (Method::GET, "/overlay/media/abc"),
             (Method::HEAD, "/overlay/media/abc"),
             (Method::GET, "/overlay/media-board/media/abc"),
+            (Method::GET, "/overlay/media-board/media/abc/audio"),
+            (Method::HEAD, "/overlay/media-board/media/abc/audio"),
         ] {
             assert!(is_media_request(&method, path), "{method} {path}");
         }
@@ -497,6 +506,12 @@ mod tests {
             (Method::GET, "/overlay/media"),
             (Method::GET, "/overlay/media/"),
             (Method::GET, "/overlay/media/a/b"),
+            // Only the board media has a sound route, and only one segment.
+            (Method::GET, "/overlay/media/abc/audio"),
+            (Method::GET, "/overlay/media-board/media//audio"),
+            (Method::GET, "/overlay/media-board/media/a/b/audio"),
+            (Method::GET, "/overlay/media-board/media/abc/other"),
+            (Method::POST, "/overlay/media-board/media/abc/audio"),
             (Method::GET, "/overlay/mediax/a"),
             (Method::GET, "/overlay/media-board/items"),
             (Method::GET, "/health"),
@@ -510,6 +525,11 @@ mod tests {
         for (method, path, bucket) in [
             (Method::GET, "/overlay/media/abc", Bucket::Media),
             (Method::GET, "/overlay/media-board/media/abc", Bucket::Media),
+            (
+                Method::GET,
+                "/overlay/media-board/media/abc/audio",
+                Bucket::Media,
+            ),
             (Method::POST, "/admin/auth/secret", Bucket::Auth),
             (Method::GET, "/admin/auth/discord", Bucket::Auth),
             (Method::GET, "/admin/auth/discord/callback", Bucket::Auth),

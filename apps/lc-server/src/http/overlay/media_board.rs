@@ -17,6 +17,7 @@
 //! | `POST` | `/overlay/media-board/import` | Bearer + `X-LiveChat-Source-Token` | `{results:[...]}` (see [`super::media_import`]) |
 //! | `GET` | `/overlay/media-board/ingestions` | Bearer | `{items:[...]}` |
 //! | `GET` | `/overlay/media-board/media/{assetId}?clientId=&exp=&sig=` | URL signée | flux binaire (`Range` supporté) |
+//! | `GET` | `/overlay/media-board/media/{assetId}/audio?clientId=&exp=&sig=` | même URL signée | son seul : le MP3 d'un audio tel quel, la piste AAC d'une vidéo en ADTS progressif (see [`super::media_audio`]) |
 //! | `PATCH` | `/overlay/media-board/items/{itemId}` | Bearer | `{updated:true, item:{id,title,message}}` |
 //! | `DELETE` | `/overlay/media-board/items/{itemId}` | Bearer | `{deleted}` |
 //!
@@ -1272,6 +1273,51 @@ pub async fn get_media(
     method: axum::http::Method,
     headers: HeaderMap,
 ) -> Response {
+    let media = match authorize_board_media(&state, &asset_id_raw, query).await {
+        Ok(media) => media,
+        Err(response) => return response,
+    };
+    serve_board_file(&media, method, &headers).await
+}
+
+/// A board media the signed URL may read: its asset `READY`, its file found
+/// and confined, and the signed expiry.
+pub(crate) struct BoardMedia {
+    pub(crate) asset: MediaAsset,
+    pub(crate) file_path: std::path::PathBuf,
+    exp_sec: u64,
+    now_sec: u64,
+}
+
+/// Serves the board media file as it is, `Range` and `HEAD` included, kept by
+/// the client until the URL expires.
+pub(crate) async fn serve_board_file(
+    media: &BoardMedia,
+    method: axum::http::Method,
+    headers: &HeaderMap,
+) -> Response {
+    let range = headers.get(axum::http::header::RANGE).cloned();
+    super::media::serve_file(
+        &media.asset,
+        &media.file_path,
+        method,
+        range.as_ref(),
+        super::media::MediaCache::UntilExpiry {
+            expires_at_sec: media.exp_sec,
+            now_sec: media.now_sec,
+        },
+    )
+    .await
+}
+
+/// Checks of a signed board media URL, shared by `GET …/media/{assetId}` and
+/// `GET …/media/{assetId}/audio`: signature `board:{assetId}`, expiry, active
+/// client, board or history access of its guild, asset `READY` and its file.
+pub(crate) async fn authorize_board_media(
+    state: &AppState,
+    asset_id_raw: &str,
+    query: BoardMediaQuery,
+) -> Result<BoardMedia, Response> {
     // Mêmes avertissements que la route de lecture : un refus ici laisse une
     // carte de board sans image, sans que le client puisse le distinguer d'un
     // média encore en cours de chargement.
@@ -1282,7 +1328,7 @@ pub async fn get_media(
                 asset_id = asset_id_raw,
                 "média du board demandé sans signature : refus"
             );
-            return super::media::media_url_invalid();
+            return Err(super::media::media_url_invalid());
         }
     };
     let Ok(asset_id) = MediaAssetId::parse(asset_id_raw.trim()) else {
@@ -1290,21 +1336,21 @@ pub async fn get_media(
             asset_id = asset_id_raw,
             "identifiant de média du board illisible : refus"
         );
-        return super::media::media_not_found();
+        return Err(super::media::media_not_found());
     };
     let Ok(client_id) = OverlayClientId::parse(client_id_raw.trim()) else {
         tracing::warn!(
             client_id = client_id_raw,
             "client overlay illisible : média du board refusé"
         );
-        return super::media::media_url_invalid();
+        return Err(super::media::media_url_invalid());
     };
     let Ok(exp_sec) = exp_raw.trim().parse::<u64>() else {
         tracing::warn!(
             exp = exp_raw,
             "expiration illisible : média du board refusé"
         );
-        return super::media::media_url_invalid();
+        return Err(super::media::media_url_invalid());
     };
     if sig.len() != 64 || !sig.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         tracing::warn!(
@@ -1312,13 +1358,13 @@ pub async fn get_media(
             sig_len = sig.len(),
             "signature mal formée : média du board refusé"
         );
-        return super::media::media_url_invalid();
+        return Err(super::media::media_url_invalid());
     }
 
     let secret = state.config.media_url_secret.expose_secret();
     if secret.is_empty() {
         tracing::warn!("MEDIA_URL_SECRET absent : média du board refusé");
-        return super::media::media_url_invalid();
+        return Err(super::media::media_url_invalid());
     }
     let asset_key = asset_id.to_canonical();
     let client_key = client_id.to_canonical();
@@ -1329,10 +1375,10 @@ pub async fn get_media(
             exp_sec,
             "signature d'URL de média du board invalide : refus"
         );
-        return super::media::media_url_invalid();
+        return Err(super::media::media_url_invalid());
     }
 
-    let timestamp = now(&state);
+    let timestamp = now(state);
     let now_sec = u64::try_from(timestamp.unix_timestamp()).unwrap_or(0);
     if !crate::media_url::is_expiry_within_max(exp_sec, now_sec) {
         tracing::warn!(
@@ -1342,7 +1388,7 @@ pub async fn get_media(
             max_ttl_sec = lc_protocol::MEDIA_URL_TTL_MAX_SEC,
             "URL de média du board au-delà du plafond d'expiration : refus"
         );
-        return super::media::media_url_invalid();
+        return Err(super::media::media_url_invalid());
     }
     if crate::media_url::is_expired(exp_sec, now_sec) {
         tracing::warn!(
@@ -1352,27 +1398,24 @@ pub async fn get_media(
             now_sec,
             "URL de média du board expirée : refus"
         );
-        return super::media::media_url_expired();
+        return Err(super::media::media_url_expired());
     }
 
-    let db = match db(&state) {
-        Ok(db) => db,
-        Err(response) => return response,
-    };
+    let db = db(state)?;
     let client = match db.overlay_clients().get(client_id).await {
         Ok(Some(client)) => client,
         Ok(None) => {
             tracing::warn!(client_id = %client_key, "client overlay inconnu : média du board refusé");
-            return super::media::media_url_invalid();
+            return Err(super::media::media_url_invalid());
         }
-        Err(db_error) => return db_failure("overlay_media_board.media_client", &db_error),
+        Err(db_error) => return Err(db_failure("overlay_media_board.media_client", &db_error)),
     };
     if !client.is_active() {
         tracing::warn!(
             client_id = %client_key,
             "client overlay inactif : média du board refusé"
         );
-        return super::media::media_url_invalid();
+        return Err(super::media::media_url_invalid());
     }
 
     let role = match db.guild_members().get_for_overlay_client(client.id).await {
@@ -1381,12 +1424,12 @@ pub async fn get_media(
             lc_domain::OverlaySessionMode::InviteReadOnly => GuildRole::Guest,
             lc_domain::OverlaySessionMode::Normal => GuildRole::Member,
         },
-        Err(db_error) => return db_failure("overlay_media_board.media_member", &db_error),
+        Err(db_error) => return Err(db_failure("overlay_media_board.media_member", &db_error)),
     };
     // Two ways in: a media of the guild's board, for who may see the board;
     // or the picture of a media the guild played, for who may read the queue
     // (the history shows it, and that media need not be on the board).
-    let board_visible = ensure_board_visible_for(&state, db, &client.guild_id, role).await;
+    let board_visible = ensure_board_visible_for(state, db, &client.guild_id, role).await;
     let on_board = match &board_visible {
         Ok(()) => match db
             .media_board()
@@ -1394,7 +1437,9 @@ pub async fn get_media(
             .await
         {
             Ok(on_board) => on_board,
-            Err(db_error) => return db_failure("overlay_media_board.media_binding", &db_error),
+            Err(db_error) => {
+                return Err(db_failure("overlay_media_board.media_binding", &db_error))
+            }
         },
         Err(_) => false,
     };
@@ -1406,31 +1451,29 @@ pub async fn get_media(
             && match super::queue::history_picture_exists(db, &client.guild_id, asset_id).await {
                 Ok(in_history) => in_history,
                 Err(sqlx_error) => {
-                    return db_failure(
+                    return Err(db_failure(
                         "overlay_media_board.media_history",
                         &lc_db::DbError::from(sqlx_error),
-                    )
+                    ))
                 }
             };
         if !in_history {
-            if let Err(response) = board_visible {
-                return response;
-            }
+            board_visible?;
             tracing::warn!(
                 asset_id = %asset_key,
                 guild_id = client.guild_id.as_str(),
                 "média absent du board et de l'historique de la guilde : refus"
             );
-            return super::media::media_not_found();
+            return Err(super::media::media_not_found());
         }
     }
     let asset = match db.media_assets().get(asset_id).await {
         Ok(Some(asset)) => asset,
         Ok(None) => {
             tracing::warn!(asset_id = %asset_key, "média du board inconnu : refus");
-            return super::media::media_not_found();
+            return Err(super::media::media_not_found());
         }
-        Err(db_error) => return db_failure("overlay_media_board.media_asset", &db_error),
+        Err(db_error) => return Err(db_failure("overlay_media_board.media_asset", &db_error)),
     };
     if !asset.is_ready() || asset.is_expired_at(timestamp) {
         tracing::warn!(
@@ -1439,24 +1482,15 @@ pub async fn get_media(
             expires_at = ?asset.expires_at,
             "média du board indisponible ou expiré : refus"
         );
-        return super::media::media_not_found();
+        return Err(super::media::media_not_found());
     }
-    let file_path = match super::media::resolve_media_file(&state, &asset).await {
-        Ok(path) => path,
-        Err(response) => return response,
-    };
-    let range = headers.get(axum::http::header::RANGE).cloned();
-    super::media::serve_file(
-        &asset,
-        &file_path,
-        method,
-        range.as_ref(),
-        super::media::MediaCache::UntilExpiry {
-            expires_at_sec: exp_sec,
-            now_sec,
-        },
-    )
-    .await
+    let file_path = super::media::resolve_media_file(state, &asset).await?;
+    Ok(BoardMedia {
+        asset,
+        file_path,
+        exp_sec,
+        now_sec,
+    })
 }
 
 /// Board item update shared by `PATCH /overlay/media-board/items/{itemId}` and

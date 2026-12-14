@@ -1,3 +1,5 @@
+import org.gradle.testing.jacoco.plugins.JacocoTaskExtension
+
 plugins {
     alias(libs.plugins.android.application)
 }
@@ -58,12 +60,20 @@ android {
     }
 
     buildTypes {
+        debug {
+            // JaCoCo on the Robolectric tests: ./gradlew coverage writes the report.
+            enableUnitTestCoverage = true
+        }
         release {
             // Small app, no reflection to protect: an unshrunk build is the one the tests run.
             isMinifyEnabled = false
             // Signed in CI by a separate step, the only one that sees the key.
             signingConfig = null
         }
+    }
+
+    testCoverage {
+        jacocoVersion = libs.versions.jacoco.get()
     }
 
     testOptions {
@@ -85,6 +95,20 @@ android {
 // (job `android (audit)`) reads that file, and a build that resolves anything
 // else fails. Update it with:
 //   ./gradlew :app:dependencies --configuration releaseRuntimeClasspath --write-locks
+// Robolectric loads the app classes through its own class loader, without a
+// code source: JaCoCo skips such classes unless told otherwise, and every
+// class tested under Robolectric would show 0 %. AGP applies the jacoco
+// plugin late (enableUnitTestCoverage): wait for it, so that its extension is
+// on the test tasks before this runs.
+pluginManager.withPlugin("jacoco") {
+    tasks.withType<Test>().configureEach {
+        extensions.configure<JacocoTaskExtension> {
+            isIncludeNoLocationClasses = true
+            excludes = listOf("jdk.internal.*")
+        }
+    }
+}
+
 configurations.matching { it.name == "releaseRuntimeClasspath" }.configureEach {
     resolutionStrategy.activateDependencyLocking()
 }

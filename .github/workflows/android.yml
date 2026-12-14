@@ -61,6 +61,24 @@ jobs:
       - name: Verify
         run: ./gradlew --console=plain verify
 
+      # JaCoCo already recorded the unit tests of `verify`: this only writes
+      # the reports of both modules. No threshold.
+      - name: Coverage reports
+        run: |
+          ./gradlew --console=plain coverage
+          cd ..
+          node scripts/ci/coverage-summary.mjs --title "App Android" --jacoco android/core/build/reports/jacoco/test/jacocoTestReport.xml --jacoco android/app/build/reports/coverage/test/debug/report.xml >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the coverage report
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: coverage-android
+          path: |
+            android/core/build/reports/jacoco/test/
+            android/app/build/reports/coverage/test/debug/
+          if-no-files-found: error
+          retention-days: 14
+
       - name: Mutation testing (kill or justify)
         run: |
           ./gradlew --console=plain :core:pitest

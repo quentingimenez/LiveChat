@@ -23,6 +23,8 @@ uiautomator = "2.4.1"
 ktlint = "1.8.0"
 pitest = "1.30.2"
 pitestJunit5 = "1.2.3"
+# Coverage of the unit tests (:core and :app), report with ./gradlew coverage.
+jacoco = "0.8.14"
 
 [libraries]
 serialization-json = { module = "org.jetbrains.kotlinx:kotlinx-serialization-json", version.ref = "serialization" }

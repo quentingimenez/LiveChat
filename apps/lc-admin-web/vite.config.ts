@@ -23,5 +23,14 @@ export default defineConfig({
     pool: 'threads',
     maxWorkers: 1,
     minWorkers: 1,
+    // `npm run test:coverage` (CI: job `admin-web` of rust.yml). Every source
+    // file counts, loaded by a test or not, so an untested module shows at 0 %.
+    coverage: {
+      provider: 'v8',
+      include: ['src/**/*.{ts,tsx}'],
+      exclude: ['src/**/*.test.{ts,tsx}', 'src/test-setup.ts', 'src/**/*.d.ts'],
+      reporter: ['text-summary', 'lcov', 'html'],
+      reportsDirectory: 'coverage',
+    },
   },
 });

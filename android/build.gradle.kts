@@ -37,6 +37,14 @@ tasks.register<JavaExec>("ktlintFormat") {
     args(listOf("--format") + ktlintSources)
 }
 
+// Coverage reports of the unit tests, XML and HTML:
+// core/build/reports/jacoco/test/ and app/build/reports/coverage/test/debug/.
+tasks.register("coverage") {
+    group = "verification"
+    description = "Coverage reports of the unit tests of both modules."
+    dependsOn(":core:jacocoTestReport", ":app:createDebugUnitTestCoverageReport")
+}
+
 // The one verification command, replayed as is by .github/workflows/android.yml.
 tasks.register("verify") {
     group = "verification"

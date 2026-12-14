@@ -79,8 +79,24 @@ jobs:
         with:
           node-version: 24
 
-      - name: Run overlay JS tests
-        run: node --test apps/lc-overlay/dev/tests/*.test.mjs
+      # Coverage rides along with the suite: V8 counts what the tests load
+      # under apps/lc-overlay/web, the summary lists the sources no test loads.
+      # No threshold: only a failing test or a missing report fails the job.
+      - name: Run overlay JS tests (with coverage)
+        run: |
+          mkdir -p apps/lc-overlay/coverage
+          node --test --experimental-test-coverage --test-coverage-include='apps/lc-overlay/web/**' --test-reporter=spec --test-reporter-destination=stdout --test-reporter=lcov --test-reporter-destination=apps/lc-overlay/coverage/lcov.info apps/lc-overlay/dev/tests/*.test.mjs
+
+      - name: Coverage summary
+        run: node scripts/ci/coverage-summary.mjs --title "Overlay JS" --lcov apps/lc-overlay/coverage/lcov.info --expect apps/lc-overlay/web --ext .js >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the coverage report
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: coverage-overlay-js
+          path: apps/lc-overlay/coverage/
+          if-no-files-found: error
+          retention-days: 14
 
   installer:
     name: installeur NSIS (windows)

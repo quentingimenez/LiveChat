@@ -4,6 +4,7 @@ plugins {
     alias(libs.plugins.kotlin.jvm)
     // FakeServer, the local stand-in for lc-server, is shared with the tests of :app.
     `java-test-fixtures`
+    jacoco
 }
 
 // Bytecode for Android (Java 17), compiled by whatever JDK runs Gradle.
@@ -35,6 +36,21 @@ dependencies {
 
 tasks.test {
     useJUnitPlatform()
+}
+
+// Line and branch coverage of the unit tests (the JaCoCo agent rides along
+// with `test`); ./gradlew coverage writes the reports of both modules.
+jacoco {
+    toolVersion = libs.versions.jacoco.get()
+}
+
+tasks.jacocoTestReport {
+    dependsOn(tasks.test)
+    reports {
+        xml.required = true
+        html.required = true
+        csv.required = false
+    }
 }
 
 // Mutation testing of the pure logic. `-Ppitest.classes=a.B,a.C*` limits the

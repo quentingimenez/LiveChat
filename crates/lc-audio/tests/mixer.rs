@@ -9,12 +9,23 @@
 //! leaves nothing to play; a sound resuming goes on when another starts;
 //! overlap is capped at `MAX_VOICES`; `forget` drops a sound that left the
 //! soundboard; playback reports positions in milliseconds.
+//!
+//! A sound fed while it plays (`Sound::Feed`): it plays its frames in
+//! order at its gain and frees them; run dry, it is silent without ending
+//! and holds its position, then goes on as it was when frames come back;
+//! it ends after its last frame once its writer finished or went; stopped,
+//! cut or forgotten, its writer sees it go once its fade is over (at once
+//! when paused); paused, its ring is not read; stopped or paused while dry,
+//! it is stopped or paused at once (it no longer holds the sound active,
+//! the push-to-talk key and the muted voice with it); replay does not
+//! replay it; the playback gives its duration.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod common;
 
 use common::{clip_of, constant_clip};
-use lc_audio::mixer::{Mixer, Mode, FADE_FRAMES, MAX_VOICES};
+use lc_audio::feed::{feed, FeedWriter};
+use lc_audio::mixer::{Mixer, Mode, Sound, FADE_FRAMES, MAX_VOICES};
 
 fn render(mixer: &mut Mixer, frames: usize) -> Vec<f32> {
     let mut out = vec![f32::NAN; frames * 2];
@@ -263,4 +274,237 @@ fn playback_reports_milliseconds() {
     assert_eq!(state[0].position_ms, 500);
     assert_eq!(state[0].duration_ms, 2000);
     assert!(!state[0].paused);
+}
+
+// ---- Sounds fed while they play.
+
+/// A sound fed through a ring of `capacity` frames, and its writer.
+fn fed(capacity: usize, duration_ms: u64) -> (FeedWriter, Sound) {
+    let (writer, reader) = feed(capacity);
+    (
+        writer,
+        Sound::Feed {
+            reader,
+            duration_ms,
+        },
+    )
+}
+
+/// `frames` frames of `value` on both sides.
+fn frames_of(frames: usize, value: f32) -> Vec<f32> {
+    vec![value; frames * 2]
+}
+
+fn position_ms(mixer: &Mixer) -> u64 {
+    mixer.playback()[0].position_ms
+}
+
+#[test]
+fn a_fed_sound_plays_its_frames_in_order_at_its_gain() {
+    let ramp = |i: usize| i as f32 / 4_000.0;
+    let (mut writer, sound) = fed(10_000, 0);
+    let samples: Vec<f32> = (0..2_000).flat_map(|i| [ramp(i), -ramp(i)]).collect();
+    assert_eq!(writer.push(&samples), 2_000);
+    let mut mixer = Mixer::new(Mode::Cut);
+    mixer.play_sound("a", sound, 0.5);
+    let out = render(&mut mixer, 1_500);
+    for i in 0..1_500 {
+        assert!(close(out[2 * i], ramp(i) * 0.5), "frame {i} left");
+        assert!(close(out[2 * i + 1], -ramp(i) * 0.5), "frame {i} right");
+    }
+    assert_eq!(writer.buffered_frames(), 500, "played frames are freed");
+    let playing: Vec<String> = mixer.playback().into_iter().map(|v| v.item_id).collect();
+    assert_eq!(playing, ["a"]);
+}
+
+#[test]
+fn a_dry_feed_is_silent_holds_its_place_and_goes_on() {
+    let (mut writer, sound) = fed(48_000, 0);
+    writer.push(&frames_of(4_800, 0.4));
+    let mut mixer = Mixer::new(Mode::Cut);
+    mixer.play_sound("a", sound, 1.0);
+    let out = render(&mut mixer, 9_600);
+    assert!(out[..9_600].iter().all(|&x| x == 0.4), "its 100 ms");
+    assert!(out[9_600..].iter().all(|&x| x == 0.0), "then silence");
+    assert!(mixer.is_active(), "a late network is not the end");
+    assert_eq!(position_ms(&mixer), 100);
+    // Still dry: silent, the position holds.
+    assert!(render(&mut mixer, 4_800).iter().all(|&x| x == 0.0));
+    assert_eq!(mixer.playback().len(), 1);
+    assert_eq!(position_ms(&mixer), 100);
+    // Frames again: they play at once, as they are (no fade).
+    writer.push(&frames_of(2_400, 0.2));
+    assert!(render(&mut mixer, 2_400).iter().all(|&x| x == 0.2));
+    assert_eq!(position_ms(&mixer), 150);
+}
+
+#[test]
+fn a_fed_sound_ends_after_its_last_frame() {
+    // Finished with frames left: they play first.
+    let (mut writer, sound) = fed(1_000, 0);
+    writer.push(&frames_of(500, 0.25));
+    writer.finish();
+    let mut mixer = Mixer::new(Mode::Cut);
+    mixer.play_sound("a", sound, 1.0);
+    assert!(render(&mut mixer, 300).iter().all(|&x| x == 0.25));
+    assert!(mixer.is_active());
+    let out = render(&mut mixer, 300);
+    assert!(out[..400].iter().all(|&x| x == 0.25));
+    assert!(out[400..].iter().all(|&x| x == 0.0));
+    assert!(!mixer.is_active());
+    assert!(mixer.playback().is_empty());
+
+    // Its last frame read right at the end of a render: over too.
+    let (mut writer, sound) = fed(1_000, 0);
+    writer.push(&frames_of(300, 0.25));
+    writer.finish();
+    mixer.play_sound("b", sound, 1.0);
+    render(&mut mixer, 300);
+    assert!(!mixer.is_active());
+
+    // A writer gone without finishing (a broken download) ends it too.
+    let (mut writer, sound) = fed(1_000, 0);
+    writer.push(&frames_of(10, 0.25));
+    drop(writer);
+    mixer.play_sound("c", sound, 1.0);
+    let out = render(&mut mixer, 20);
+    assert!(out[..20].iter().all(|&x| x == 0.25));
+    assert!(out[20..].iter().all(|&x| x == 0.0));
+    assert!(!mixer.is_active());
+}
+
+/// A way a sound is ended, by its name.
+type End = (&'static str, fn(&mut Mixer));
+
+#[test]
+fn a_fed_sound_stopped_cut_or_forgotten_lets_its_writer_go() {
+    let ends: [End; 3] = [
+        ("stop", |mixer: &mut Mixer| mixer.stop()),
+        ("cut", |mixer: &mut Mixer| {
+            mixer.play("b", constant_clip(48_000, 0.1), 1.0)
+        }),
+        ("forget", |mixer: &mut Mixer| mixer.forget("a")),
+    ];
+    for (how, end) in ends {
+        let (mut writer, sound) = fed(48_000, 0);
+        writer.push(&frames_of(48_000, 0.1));
+        let mut mixer = Mixer::new(Mode::Cut);
+        mixer.play_sound("a", sound, 1.0);
+        render(&mut mixer, 100);
+        end(&mut mixer);
+        assert!(!writer.is_abandoned(), "{how}: still fading out");
+        render(&mut mixer, FADE_FRAMES + 10);
+        assert!(
+            writer.is_abandoned(),
+            "{how}: its voice went, its writer must stop downloading"
+        );
+    }
+    // Paused, then stopped: it goes at once.
+    let (mut writer, sound) = fed(48_000, 0);
+    writer.push(&frames_of(48_000, 0.1));
+    let mut mixer = Mixer::new(Mode::Cut);
+    mixer.play_sound("a", sound, 1.0);
+    render(&mut mixer, 100);
+    mixer.pause_toggle();
+    render(&mut mixer, FADE_FRAMES);
+    mixer.stop();
+    assert!(writer.is_abandoned());
+}
+
+#[test]
+fn a_paused_feed_is_not_read() {
+    let (mut writer, sound) = fed(10_000, 0);
+    writer.push(&frames_of(10_000, 0.1));
+    let mut mixer = Mixer::new(Mode::Cut);
+    mixer.play_sound("a", sound, 1.0);
+    render(&mut mixer, 100);
+    mixer.pause_toggle();
+    // The fade out plays the sound on.
+    render(&mut mixer, FADE_FRAMES);
+    let left = 10_000 - 100 - FADE_FRAMES;
+    assert_eq!(writer.buffered_frames(), left);
+    assert!(render(&mut mixer, 5_000).iter().all(|&x| x == 0.0));
+    assert_eq!(
+        writer.buffered_frames(),
+        left,
+        "a paused sound reads nothing"
+    );
+    assert!(mixer.playback()[0].paused);
+    mixer.pause_toggle();
+    render(&mut mixer, 100);
+    assert_eq!(writer.buffered_frames(), left - 100, "resumed, it reads on");
+}
+
+#[test]
+fn a_dry_feed_stopped_goes_at_once() {
+    let (mut writer, sound) = fed(1_000, 0);
+    writer.push(&frames_of(100, 0.3));
+    let mut mixer = Mixer::new(Mode::Cut);
+    mixer.play_sound("a", sound, 1.0);
+    render(&mut mixer, 200);
+    assert!(mixer.is_active(), "dry, it still plays");
+    mixer.stop();
+    assert!(render(&mut mixer, 10).iter().all(|&x| x == 0.0));
+    // Silent already: nothing to fade, nothing to wait for. Held, it would
+    // keep the sound active (push-to-talk held, voice muted) for as long
+    // as the network stalls.
+    assert!(!mixer.is_active(), "a stopped dry feed still holds the mix");
+    assert!(writer.is_abandoned(), "its writer still downloads");
+}
+
+#[test]
+fn a_dry_feed_paused_is_paused_at_once() {
+    let (mut writer, sound) = fed(1_000, 0);
+    writer.push(&frames_of(100, 0.3));
+    let mut mixer = Mixer::new(Mode::Cut);
+    mixer.play_sound("a", sound, 1.0);
+    render(&mut mixer, 200);
+    mixer.pause_toggle();
+    assert!(render(&mut mixer, 10).iter().all(|&x| x == 0.0));
+    assert!(!mixer.is_active(), "a paused dry feed still holds the mix");
+    assert!(mixer.playback()[0].paused);
+    // Frames coming in while paused wait for the resume.
+    writer.push(&frames_of(500, 0.3));
+    assert!(render(&mut mixer, 100).iter().all(|&x| x == 0.0));
+    assert_eq!(writer.buffered_frames(), 500);
+    mixer.pause_toggle();
+    let out = left(&render(&mut mixer, FADE_FRAMES + 10));
+    for (i, &x) in out.iter().enumerate() {
+        let gain = (i as f32 / FADE_FRAMES as f32).min(1.0);
+        assert!(close(x, 0.3 * gain), "resume {i}: {x}");
+    }
+}
+
+#[test]
+fn replay_after_a_fed_sound_does_nothing() {
+    let mut mixer = Mixer::new(Mode::Overlap);
+    mixer.play("a", constant_clip(10_000, 0.1), 1.0);
+    let (_writer, sound) = fed(100, 0);
+    mixer.play_sound("b", sound, 1.0);
+    assert_eq!(mixer.last_item(), Some("b"));
+    assert!(
+        !mixer.replay(),
+        "a fed sound is fetched again by its caller"
+    );
+    let playing: Vec<String> = mixer.playback().into_iter().map(|v| v.item_id).collect();
+    assert_eq!(playing, ["a", "b"], "nothing started again");
+    mixer.play("c", constant_clip(10_000, 0.1), 1.0);
+    assert!(mixer.replay(), "a sound held whole is replayed");
+}
+
+#[test]
+fn playback_gives_a_fed_sound_its_duration() {
+    let (mut writer, sound) = fed(48_000, 12_345);
+    writer.push(&frames_of(24_000, 0.1));
+    let (_unknown_writer, unknown) = fed(10, 0);
+    let mut mixer = Mixer::new(Mode::Overlap);
+    mixer.play_sound("a", sound, 1.0);
+    mixer.play_sound("b", unknown, 1.0);
+    render(&mut mixer, 24_000);
+    let state = mixer.playback();
+    assert_eq!(state[0].duration_ms, 12_345);
+    assert_eq!(state[0].position_ms, 500);
+    assert!(!state[0].paused);
+    assert_eq!(state[1].duration_ms, 0, "unknown");
+    assert_eq!(state[1].position_ms, 0, "dry from the start");
 }

@@ -6,7 +6,14 @@
 //!   modes a sound played again restarts: its older voice fades out.
 //! - Stopping, cutting and pausing fade the sound out over [`FADE_FRAMES`],
 //!   resuming fades it back in, so nothing clicks. A sound starts as it is.
-//! - [`Mixer::replay`] starts the last sound played again from its start.
+//! - [`Mixer::replay`] starts the last sound played again from its start
+//!   (a sound held whole; a [`Sound::Feed`] is played again by its caller,
+//!   who fetches it again).
+//! - A [`Sound`] is either held whole ([`Sound::Clip`]) or fed while it
+//!   plays ([`Sound::Feed`]): a feed that runs dry before its end is
+//!   silent until frames come back, and its frames are freed as they are
+//!   played; one stopped or paused while dry is stopped or paused at once
+//!   (it is silent already).
 //! - The output is always finite and within `[-1, 1]`.
 //!
 //! Fades are computed from frame counters, never accumulated, so the mix
@@ -15,6 +22,7 @@
 use std::sync::Arc;
 
 use crate::decode::{sanitize, Clip};
+use crate::feed::{FeedReader, Next};
 use crate::{CHANNELS, RATE};
 
 /// Fade length of a stop, a cut, a pause and a resume (5 ms).
@@ -43,6 +51,57 @@ pub struct VoiceState {
     pub paused: bool,
 }
 
+/// What a voice plays.
+#[derive(Debug)]
+pub enum Sound {
+    /// A sound held whole.
+    Clip(Arc<Clip>),
+    /// A sound fed while it plays, of `duration_ms` when known (0 when
+    /// not).
+    Feed {
+        reader: FeedReader,
+        duration_ms: u64,
+    },
+}
+
+impl Sound {
+    /// The frame at `position`, or why there is none.
+    fn next(&mut self, position: usize) -> Next {
+        match self {
+            Sound::Clip(clip) => {
+                let at = position * CHANNELS;
+                match (clip.samples().get(at), clip.samples().get(at + 1)) {
+                    (Some(&left), Some(&right)) => Next::Frame([left, right]),
+                    _ => Next::End,
+                }
+            }
+            Sound::Feed { reader, .. } => reader.pull(),
+        }
+    }
+
+    fn ended(&self, position: usize) -> bool {
+        match self {
+            Sound::Clip(clip) => position >= clip.frames(),
+            Sound::Feed { reader, .. } => reader.is_over(),
+        }
+    }
+
+    fn duration_ms(&self) -> u64 {
+        match self {
+            Sound::Clip(clip) => clip.duration_ms(),
+            Sound::Feed { duration_ms, .. } => *duration_ms,
+        }
+    }
+
+    /// The clip, for a sound held whole.
+    fn clip(&self) -> Option<Arc<Clip>> {
+        match self {
+            Sound::Clip(clip) => Some(Arc::clone(clip)),
+            Sound::Feed { .. } => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
     Playing,
@@ -55,12 +114,12 @@ enum State {
     Stopping,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct Voice {
     item_id: String,
-    clip: Arc<Clip>,
+    sound: Sound,
     gain: f32,
-    /// Next frame of the clip.
+    /// Next frame of the sound.
     position: usize,
     state: State,
     /// Level the current fade started from and goes to.
@@ -102,7 +161,8 @@ impl Voice {
 #[derive(Debug, Clone)]
 struct Last {
     item_id: String,
-    clip: Arc<Clip>,
+    /// `None` for a feed: [`Mixer::replay`] cannot play it again.
+    clip: Option<Arc<Clip>>,
     gain: f32,
 }
 
@@ -142,12 +202,18 @@ impl Mixer {
 
     /// Starts `clip` from its start, at `gain` (bounded to `0..=MAX_GAIN`).
     pub fn play(&mut self, item_id: &str, clip: Arc<Clip>, gain: f32) {
+        self.play_sound(item_id, Sound::Clip(clip), gain);
+    }
+
+    /// Starts `sound` from its start, at `gain` (bounded to `0..=MAX_GAIN`).
+    pub fn play_sound(&mut self, item_id: &str, sound: Sound, gain: f32) {
         let gain = bounded_gain(gain);
+        let clip = sound.clip();
         let cut = self.mode == Mode::Cut;
         self.stop_where(|voice| cut || voice.item_id == item_id);
         self.voices.push(Voice {
             item_id: item_id.to_owned(),
-            clip: Arc::clone(&clip),
+            sound,
             gain,
             position: 0,
             state: State::Playing,
@@ -225,12 +291,18 @@ impl Mixer {
     }
 
     /// Starts the last sound played again from its start (as [`Mixer::play`]
-    /// would); `false` when no sound was played yet.
+    /// would); `false` when no sound was played yet, or when the last one
+    /// was a feed (its caller fetches it again).
     pub fn replay(&mut self) -> bool {
-        let Some(last) = self.last.clone() else {
+        let Some(Last {
+            item_id,
+            clip: Some(clip),
+            gain,
+        }) = self.last.clone()
+        else {
             return false;
         };
-        self.play(&last.item_id, last.clip, last.gain);
+        self.play(&item_id, clip, gain);
         true
     }
 
@@ -243,13 +315,20 @@ impl Mixer {
     pub fn render(&mut self, out: &mut [f32]) {
         out.fill(0.0);
         for voice in &mut self.voices {
-            let samples = voice.clip.samples();
             for frame in out.as_chunks_mut::<CHANNELS>().0.iter_mut() {
                 if voice.state == State::Paused {
                     break;
                 }
-                let at = voice.position * CHANNELS;
-                let (Some(&left), Some(&right)) = (samples.get(at), samples.get(at + 1)) else {
+                // A feed that runs dry is silent for the rest of the render;
+                // one fading out is silent already, so its fade is over: a
+                // stopped sound goes (its writer sees it), a paused one is
+                // paused, instead of waiting for frames that may never come.
+                let Next::Frame([left, right]) = voice.sound.next(voice.position) else {
+                    match voice.state {
+                        State::Stopping => voice.fade_done = FADE_FRAMES,
+                        State::Pausing => voice.state = State::Paused,
+                        _ => {}
+                    }
                     break;
                 };
                 let gain = voice.gain * voice.level();
@@ -272,7 +351,7 @@ impl Mixer {
             }
         }
         self.voices.retain(|voice| {
-            let ended = voice.position >= voice.clip.frames();
+            let ended = voice.sound.ended(voice.position);
             let stopped = voice.state == State::Stopping && voice.fade_done >= FADE_FRAMES;
             !(ended || stopped)
         });
@@ -295,7 +374,7 @@ impl Mixer {
             .map(|voice| VoiceState {
                 item_id: voice.item_id.clone(),
                 position_ms: voice.position as u64 * 1000 / u64::from(RATE),
-                duration_ms: voice.clip.duration_ms(),
+                duration_ms: voice.sound.duration_ms(),
                 paused: matches!(voice.state, State::Paused | State::Pausing),
             })
             .collect()

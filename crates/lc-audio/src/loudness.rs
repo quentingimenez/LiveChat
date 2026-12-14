@@ -194,6 +194,51 @@ pub fn mic_loudness(clip: &Clip) -> Option<f32> {
     integrated_lufs(&mono, RATE)
 }
 
+/// [`mic_loudness`] of a sound measured as it plays, block after block of
+/// 48 kHz stereo: the same value once the whole sound went through
+/// [`SoundLoudness::push`], holding only the loudness of its blocks (ten
+/// numbers a second), never its samples.
+#[derive(Debug, Clone)]
+pub struct SoundLoudness {
+    blocks: Blocks,
+    /// Mean squares of the blocks over the absolute gate.
+    gated: Vec<f64>,
+    mono: Vec<f32>,
+}
+
+impl Default for SoundLoudness {
+    fn default() -> SoundLoudness {
+        SoundLoudness::new()
+    }
+}
+
+impl SoundLoudness {
+    pub fn new() -> SoundLoudness {
+        SoundLoudness {
+            blocks: Blocks::new(RATE, false),
+            gated: Vec::new(),
+            mono: Vec::new(),
+        }
+    }
+
+    /// Takes the next interleaved stereo frames of the sound.
+    pub fn push(&mut self, stereo: &[f32]) {
+        self.mono.clear();
+        self.mono.extend(downmix(stereo));
+        let gated = &mut self.gated;
+        self.blocks.push(&self.mono, true, |mean_square, _| {
+            if lufs(mean_square) > ABSOLUTE_GATE_LUFS {
+                gated.push(mean_square);
+            }
+        });
+    }
+
+    /// The loudness of what was pushed (`None`: silence, or under 400 ms).
+    pub fn value(&self) -> Option<f32> {
+        gated_lufs(self.gated.iter().copied())
+    }
+}
+
 /// One second-order section, transposed direct form II.
 #[derive(Debug, Clone)]
 pub(crate) struct Biquad {

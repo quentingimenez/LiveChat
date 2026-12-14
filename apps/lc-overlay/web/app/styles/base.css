@@ -187,7 +187,10 @@ textarea {
   /* The scrollbar's room is always kept: its appearance must not resize the
      grid thumbnails. */
   scrollbar-gutter: stable;
-  padding: 20px 24px 28px;
+  /* That gutter is part of the right margin: 12 px of padding plus the 12 px
+     bar (scrollbar.css) leave the same 24 px as the left padding, so the
+     content sits in the middle of the view. */
+  padding: 20px 12px 28px 24px;
   min-height: 0;
 }
 

@@ -97,6 +97,7 @@ Conventions appliquées dans tout le module :
 | `POST` | `/overlay/media-board/items/{itemId}/edit` | `Authorization: Bearer` | `media_edit.rs:edit_item` | `202 {ingestionId}` |
 | `GET` | `/overlay/media-board/ingestions` | `Authorization: Bearer` | `media_board.rs:list_ingestions` | `200 {items:[…]}` |
 | `GET` | `/overlay/media-board/media/{assetId}` | URL signée (`clientId`, `exp`, `sig`) | `media_board.rs:get_media` | `200`/`206`, binaire |
+| `GET` | `/overlay/media-board/media/{assetId}/audio` | même URL signée (`board:{assetId}`) | `media_audio.rs:get_media_audio` | son seul : MP3 tel quel (`200`/`206`) ou ADTS en flux (`200`, §7.3 bis) |
 | `PATCH` | `/overlay/media-board/items/{itemId}` | `Authorization: Bearer` | `media_board.rs:update_item` | `200 {updated:true,item}` |
 | `DELETE` | `/overlay/media-board/items/{itemId}` | `Authorization: Bearer` | `media_board.rs:delete_item` | `200 {deleted}` |
 | `GET` | `/overlay/soundboard` | `Authorization: Bearer` (membre, `ViewBoard`) | `soundboard.rs:get_soundboard` | `200 {guildId,categories,entries,limits}` (§7.7) |
@@ -948,6 +949,55 @@ dans le board, puis renvoyées par `upload`). Corps JSON :
 - partage le streaming `serve_file` (`Range` → `206`, `HEAD`), sans
   `touch_asset`.
 
+### 7.3 bis `GET`/`HEAD /overlay/media-board/media/{assetId}/audio` (`media_audio.rs:get_media_audio`)
+
+Le son seul d'un média du board, pour la soundboard, qui le lit en flux HTTP à
+l'appui du raccourci, sans rien garder sur disque ni en mémoire. Aucun fichier
+n'est stocké en plus côté serveur.
+
+- **mêmes contrôles que §7.3**, dans le même ordre et avec les mêmes refus
+  (`media_board.rs:authorize_board_media`, partagé) : la signature est celle
+  de l'URL média (`board:{assetId}`), donc le `sig` de `mediaUrl` vaut ici pour
+  le même client et la même `exp` ; aucun nouvel espace de signature ;
+- **audio** (MP3 du pipeline) : le fichier tel quel, exactement comme §7.3
+  (`Range` → `206`, `HEAD`, `Accept-Ranges: bytes`, `Cache-Control: private,
+  max-age=…, immutable`) ;
+- **vidéo** avec un son (`media_assets.has_audio = 1`) : sa première piste
+  audio en ADTS, écrite par ffmpeg pendant qu'il lit le fichier et envoyée au
+  fur et à mesure (`Body::from_stream`) : `200`, `Content-Type: audio/aac`,
+  `Accept-Ranges: none`, `Cache-Control: no-store`, sans `Content-Length` ;
+  `Range` est ignoré (toujours depuis le début). `HEAD` répond ces en-têtes
+  sans lancer ffmpeg ;
+- vidéo sans son ou pas encore sondée (`has_audio` à `0` ou `NULL`), image,
+  live → `404 media_not_found`, comme un média introuvable ; ffmpeg introuvable
+  ou piste illisible → `500 internal_error`.
+
+Commande (binaire `FFMPEG_BINARY`, comme le reste du pipeline) :
+
+```text
+ffmpeg -hide_banner -nostdin -loglevel error -i <fichier> -map 0:a:0 -vn -sn -dn -c:a copy -f adts pipe:1
+```
+
+Toute vidéo que le pipeline rend `READY` porte de l'AAC
+(`lc_media::transcode::plan_video` : un fichier ou une piste copiés doivent
+déjà être en AAC, tout le reste est encodé en AAC ; le pipeline progressif et
+l'éditeur encodent aussi en AAC) : la piste est donc **copiée**, sans
+décodage. Le serveur ne stocke pas le codec audio d'un asset, et sonder le
+fichier à chaque appui retarderait chaque son ; un fichier hors de cette règle
+(stocké par un ancien pipeline, profil AAC que l'ADTS ne porte pas) fait
+refuser le muxer ADTS avant tout octet. La réponse attend donc les premiers
+octets de ffmpeg : si la copie se termine sans en écrire, la piste est
+**réencodée** (`-c:a aac -b:a 192k -f adts`), et seulement dans ce cas.
+
+Le processus vit dans le corps de la réponse (`kill_on_drop`) : un client qui
+se déconnecte (Stop de l'utilisateur) le tue. Comme les fenêtres d'un média
+prêt, l'extraction ne prend aucun créneau (copier une piste ou encoder de
+l'audio n'utilise pas NVENC, seule ressource bornée). Le chemin est sous
+`/overlay/media-board/media/` : pas de timeout de requête (`app.rs:
+timeout_scope`) ; `audio/aac` n'est jamais compressé
+(`app.rs:compression_predicate`) ; le limiteur le compte dans le budget média
+(`rate_limit.rs:is_media_request`).
+
 ### 7.4 `PATCH /overlay/media-board/items/{itemId}` (`media_board.rs:428`)
 
 - session `INVITE_READ_ONLY` → `403 {"error":"read_only_session"}` (avant la
@@ -1041,15 +1091,18 @@ remettre sans catégorie se fait par un `PUT` sans `categoryId`.
   entries:[{itemId,categoryId,position,volume,accelerator,item}],
   limits:{entries:500,categories:50}}`, dans l'ordre du membre. `item` résume
   l'item du board : `{title, kind, assetId, durationSec, processing, failed,
-  mediaUrl, mediaUrlExpiresAt, artwork:{url,width,height}|null, favorite}` ;
-  `mediaUrl` est signé pour l'appareil appelant exactement comme la liste du
-  board, l'overlay met le fichier en cache par `assetId`. Comme sur le board,
-  `processing` vaut l'asset `PROCESSING` (un média téléchargé à nouveau garde
-  son son pendant ce temps) et `failed` l'asset `FAILED` : l'overlay ne
-  l'attend ni ne le télécharge, et le compte à part (« 1 import échoué »),
-  sauf s'il en a déjà le fichier ; sa touche dit « Import échoué », comme la
-  carte du board, et garde « Indisponible ici » pour un fichier que cet
-  appareil n'a pas pu télécharger. `position` est le rang du
+  mediaUrl, mediaUrlExpiresAt, audioUrl, artwork:{url,width,height}|null,
+  favorite}` ; `mediaUrl` est signé pour l'appareil appelant exactement comme
+  la liste du board. `audioUrl` est la même URL signée (même `exp`, même `sig`)
+  sur `…/media/{assetId}/audio` (§7.3 bis), pour un audio comme pour une
+  vidéo : l'overlay y lit le son en flux quand son raccourci est pressé (le
+  MP3 tel quel, ou la piste AAC d'une vidéo sans son image) et n'en garde
+  rien. Comme sur le board, `processing` vaut l'asset `PROCESSING` et `failed`
+  l'asset `FAILED` : les routes média refusent un asset qui n'est pas `READY`,
+  l'overlay montre donc le son « en préparation » ou le compte à part
+  (« 1 import échoué ») sans le demander ; sa touche dit « Import échoué »,
+  comme la carte du board, et garde « Indisponible ici » pour un fichier que
+  cet appareil n'a pas su lire. `position` est le rang du
   son dans la liste ; `limits` ne borne que les catégories (`{categories:50}`).
 - `PUT /overlay/soundboard/entries/{itemId}` `{categoryId?, volume?,
   accelerator?}` écrit **tous** les réglages du son : un champ absent prend sa
@@ -1207,6 +1260,18 @@ Soundboard personnelle (`soundboard_tests.rs`, routeur réel avec un hub qui enr
 | `unusable_items_and_payloads_are_refused_before_any_write` | `404`, `422 not_audible`, `400` (volume, nom, raccourci, identifiants), `409 order_mismatch` ; aucune ligne écrite, aucun push |
 | `guests_devices_without_member_and_hidden_boards_are_refused` | `401`, `403 read_only_session`, `403 member_required`, `403 forbidden` (`ViewBoard`) |
 | `every_change_is_pushed_to_the_members_devices_only` | `soundboard.changed` aux appareils actifs du membre seulement, jamais diffusé à la guilde |
+| `every_sound_carries_a_signed_audio_url` | `audioUrl` = `mediaUrl` + `/audio` (même `exp`/`sig`) pour un audio et une vidéo, lisible par l'appareil ; signature d'un autre appareil, d'un autre asset, expirée ou absente refusée |
+
+Son seul d'un média du board (`media_audio_tests.rs`, routeur réel ; `needs ffmpeg` = ignoré, classé `local`, lancé par `media-ffmpeg.yml`) :
+
+| Test | Couverture |
+|------|------------|
+| `an_audio_is_served_as_its_file_exactly_like_the_media_route` | mêmes octets et en-têtes que la route média, `Range` → `206`, `HEAD` |
+| `a_media_without_a_known_sound_is_refused_like_a_missing_media` | vidéo muette, vidéo pas sondée, image → `404 media_not_found` sans ffmpeg ; la route média les sert toujours |
+| `head_on_a_video_answers_the_stream_headers_without_running_ffmpeg` | `HEAD` : `audio/aac`, `Accept-Ranges: none`, `no-store`, sans longueur, ffmpeg absent ; `GET` sans ffmpeg → `500` immédiat |
+| `a_video_sends_its_aac_track_alone_copied_as_adts` (needs ffmpeg) | ADTS trame par trame sur toute la durée, sans image (ffprobe), taille d'une copie et non d'un réencodage, ni gzip ni `206` |
+| `a_video_whose_sound_is_not_aac_is_encoded_to_aac` (needs ffmpeg) | piste MP3 dans un MP4 → ADTS AAC de la bonne durée |
+| `the_sound_starts_before_ffmpeg_ends_and_a_disconnect_stops_ffmpeg` (needs ffmpeg) | premiers octets pendant que ffmpeg tourne encore ; client parti → ffmpeg arrêté |
 
 Commandes :
 

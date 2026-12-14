@@ -25,14 +25,23 @@ function ruleOf(css, selector) {
   return null;
 }
 
-// Padding horizontal de la vue : deuxième valeur du raccourci (ou la seule).
+// Padding horizontal de la vue, côté par côté : la droite est plus étroite que
+// la gauche, la gouttière de la barre complète la marge (base.css).
 function inlinePaddingOf(view) {
   const shorthand = /padding:\s*([^;]+)/.exec(view)?.[1];
   assert.ok(shorthand, 'the view must keep its padding');
   const values = shorthand.trim().split(/\s+/).map((value) => /(-?\d+)px/.exec(value)?.[1]);
   assert.ok(values.every(Boolean), 'the view padding must stay in pixels');
-  const inline = values.length === 1 ? values[0] : values[1];
-  return Number(inline);
+  const [top, right = top, , left = right] = values.map(Number);
+  return { left, right };
+}
+
+// Les deux côtés d'un `margin-inline` / `padding-inline` (une ou deux valeurs).
+function inlineSidesOf(body, property) {
+  const value = new RegExp(`${property}:\\s*([^;]+)`).exec(body)?.[1];
+  assert.ok(value, `the head must set ${property}`);
+  const [left, right = left] = value.trim().split(/\s+/).map((part) => Number(/^(-?\d+)px$/.exec(part)?.[1]));
+  return { left, right };
 }
 
 test('the head covers the view padding, not just the content column', () => {
@@ -42,14 +51,20 @@ test('the head covers the view padding, not just the content column', () => {
   assert.ok(view, 'the view rule must exist');
   assert.ok(head, 'the head rule must exist');
   const inline = inlinePaddingOf(view);
-  assert.ok(inline > 0, 'the view keeps an inline padding');
+  assert.ok(inline.left > 0 && inline.right > 0, 'the view keeps an inline padding on both sides');
 
   // The hover preview is fixed and may reach into the view padding: a head
   // boxed to the content column leaves those strips unmasked.
-  assert.match(head, /margin-inline:\s*-(\d+)px/, 'the head must pull out to the view padding box');
-  assert.match(head, /padding-inline:\s*(\d+)px/, 'the head must pad its content back onto the column');
-  assert.equal(Number(/margin-inline:\s*-(\d+)px/.exec(head)?.[1]), inline, 'the pull-out matches the view inline padding');
-  assert.equal(Number(/padding-inline:\s*(\d+)px/.exec(head)?.[1]), inline, 'the padding matches the view inline padding');
+  assert.deepEqual(
+    inlineSidesOf(head, 'margin-inline'),
+    { left: -inline.left, right: -inline.right },
+    'the head must pull out to the view padding box, on each side',
+  );
+  assert.deepEqual(
+    inlineSidesOf(head, 'padding-inline'),
+    inline,
+    'the head must pad its content back onto the column, on each side',
+  );
 });
 
 test('the width stays automatic so the head follows the view at every size', () => {

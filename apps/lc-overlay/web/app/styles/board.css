@@ -18,8 +18,8 @@
   z-index: 4;
   display: flex;
   flex-direction: column;
-  margin-inline: -24px;
-  padding-inline: 24px;
+  margin-inline: -24px -12px;
+  padding-inline: 24px 12px;
   background: var(--slate-800);
 }
 
@@ -223,8 +223,8 @@
    icon at its right end, while the search (which now fills its line) and the
    actions keep the first. The size panel then turns vertical and keeps opening
    to the left: the icon sits on the row's right edge, with only the view's
-   39 px padding beyond it, so a 46 px panel on its right would overflow the
-   window and add a horizontal scrollbar. Below the board window's 960 px
+   right padding and scrollbar gutter beyond it, so a 46 px panel on its right
+   would overflow the window and add a horizontal scrollbar. Below the board window's 960 px
    minimum, this mode is a graceful fallback rather than the everyday layout. */
 @container board-toolbar (max-width: 740px) {
   .board-tools {

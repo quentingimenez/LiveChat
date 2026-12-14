@@ -942,12 +942,13 @@ pub fn soundboard_playback_get(
     Ok(app.state::<soundboard::SoundboardState>().playback())
 }
 
-/// `soundboard_cache_get` — the state of each sound's file on this device.
+/// `soundboard_cache_get` — whether each sound can be played now (ready,
+/// still converted by the server, failed); nothing of it is on this device.
 #[tauri::command]
 pub fn soundboard_cache_get(
     window: WebviewWindow<Wry>,
     app: AppHandle<Wry>,
-) -> Result<soundboard::cache::CacheView, String> {
+) -> Result<soundboard::sounds::CacheView, String> {
     ensure_allowed(&window, "soundboard_cache_get")?;
     Ok(app.state::<soundboard::SoundboardState>().cache_view())
 }
@@ -2480,7 +2481,7 @@ mod tests {
     #[allow(clippy::panic)]
     fn each_run_of_the_mic_helper_counts_a_change_once_it_is_over() {
         let dir = tempfile::tempdir().expect("dir");
-        let state = std::sync::Arc::new(crate::soundboard::SoundboardState::with_cache_dir(
+        let state = std::sync::Arc::new(crate::soundboard::SoundboardState::with_leftover_cache(
             dir.path().to_path_buf(),
         ));
         let during = std::sync::Arc::clone(&state);

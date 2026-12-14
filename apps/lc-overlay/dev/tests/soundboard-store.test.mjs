@@ -548,9 +548,9 @@ test('an engine refusal is read for the sound or the pick asked', async () => {
     commands: { soundboard_play: 'not_cached', soundboard_random: 'unknown_item', soundboard_next: 'not_cached', soundboard_previous: 'unknown_item' },
   });
   env.store.applyCache({ items: { 's-boom': 'pending', 's-door': 'failed' } });
-  assert.match((await env.store.play('s-boom')).message, /encore en téléchargement/);
-  // A sound marked unavailable here will not be downloaded later.
-  assert.match((await env.store.play('s-door')).message, /n’a pas pu être téléchargé/);
+  assert.match((await env.store.play('s-boom')).message, /encore en préparation sur le serveur/);
+  // A sound marked failed (file missing or unreadable) will not play later.
+  assert.match((await env.store.play('s-door')).message, /son fichier est absent ou illisible/);
   // Its import failed on the server: no device will ever have it.
   entryOf(env.store, 's-door').item.failed = true;
   assert.match((await env.store.play('s-door')).message, /^L’import de ce média n’a pas abouti/);
@@ -560,13 +560,13 @@ test('an engine refusal is read for the sound or the pick asked', async () => {
   assert.match((await env.store.random('c-m')).message, /pas encore synchronisés/);
   assert.match((await env.store.random(null)).message, /pas encore synchronisés/);
   assert.match((await env.store.transport('previous')).message, /pas encore synchronisés/);
-  assert.match((await env.store.transport('next')).message, /Aucun son n’est prêt sur cet appareil/);
+  assert.match((await env.store.transport('next')).message, /^Aucun son n’est prêt : ils sont en préparation sur le serveur/);
   env.commandAnswers.set('soundboard_random', 'not_cached');
   assert.match((await env.store.random('c-b')).message, /Aucun son de cette catégorie n’est prêt/);
-  assert.match((await env.store.random(null)).message, /Aucun son n’est prêt sur cet appareil/);
+  assert.match((await env.store.random(null)).message, /^Aucun son n’est prêt : ils sont en préparation sur le serveur/);
   // Replay plays the last sound again: one sound, not a pick.
   env.commandAnswers.set('soundboard_replay', 'not_cached');
-  assert.match((await env.store.transport('replay')).message, /Ce son est encore en téléchargement/);
+  assert.match((await env.store.transport('replay')).message, /Ce son est encore en préparation sur le serveur/);
 });
 
 test('a pick refused on an empty soundboard or category says it has no sound', async () => {
@@ -583,7 +583,7 @@ test('the engine commands and their refusals', async () => {
   const refused = await env.store.play('s-boom');
   assert.equal(refused.ok, false);
   assert.equal(refused.code, 'not_cached');
-  assert.match(refused.message, /téléchargement/);
+  assert.match(refused.message, /en préparation sur le serveur/);
   for (const [action, name] of [
     ['stop', 'soundboard_stop'],
     ['pause_toggle', 'soundboard_pause_toggle'],

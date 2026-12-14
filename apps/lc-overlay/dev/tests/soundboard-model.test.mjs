@@ -19,6 +19,9 @@
 //  - every error of docs/rust/server-overlay.md §7.7 reads in French, the
 //    engine's errors too, and the shortcut check and lost-shortcut reasons
 //    name what took the shortcut;
+//  - a sound is fetched while it plays, nothing of it is kept on the device:
+//    a `not_cached` refusal says the sound is still prepared by the server
+//    (or unavailable), never that it is downloading to this device;
 //  - playback, cache and conflict payloads of the shell are read defensively.
 
 import assert from 'node:assert/strict';
@@ -469,7 +472,7 @@ test('the engine refusals read in French', () => {
   assert.equal(commandErrorCode({ code: 'unknown_item', message: 'x' }), 'unknown_item');
   assert.equal(commandErrorCode({ message: 'brut' }), 'brut');
   assert.equal(commandErrorCode(null), null);
-  assert.match(playErrorMessage('not_cached'), /encore en téléchargement/);
+  assert.match(playErrorMessage('not_cached'), /encore en préparation sur le serveur/);
   assert.match(playErrorMessage('unknown_item'), /pas encore synchronisé/);
   assert.match(playErrorMessage('no_engine'), /moteur audio/);
   assert.equal(playErrorMessage('autre'), 'Lecture impossible.');
@@ -479,8 +482,8 @@ test('the engine refusals read in French', () => {
 // pick among several (random, next, previous) alike: the message says what
 // went wrong with what was asked.
 test('an engine refusal reads for what was asked', () => {
-  // One sound whose file could not come to this device will not come later.
-  assert.match(playErrorMessage('not_cached', { failed: true }), /n’a pas pu être téléchargé/);
+  // One sound whose file is missing or unreadable will not become playable.
+  assert.match(playErrorMessage('not_cached', { failed: true }), /son fichier est absent ou illisible par l’overlay/);
   assert.doesNotMatch(playErrorMessage('not_cached', { failed: true }), /réessaie/);
   // One whose import failed on the server will never be ready anywhere.
   const importFailed = playErrorMessage('not_cached', { failed: true, importFailed: true });
@@ -492,15 +495,35 @@ test('an engine refusal reads for what was asked', () => {
   assert.match(playErrorMessage('unknown_item', { failed: true, importFailed: true }), /pas encore synchronisé/);
   assert.equal(playErrorMessage('autre', { failed: true }), 'Lecture impossible.');
   assert.equal(playErrorMessage('autre', { failed: true, importFailed: true }), 'Lecture impossible.');
-  // A pick: nothing to pick from, or nothing ready on this device.
+  // A pick: nothing to pick from, or nothing ready (prepared on the server,
+  // or unavailable).
   assert.match(playErrorMessage('unknown_item', { pick: true, empty: true }), /aucun son/i);
   assert.match(playErrorMessage('unknown_item', { pick: true, empty: true, category: true }), /Cette catégorie n’a aucun son/);
   assert.match(playErrorMessage('unknown_item', { pick: true }), /pas encore synchronisés/);
-  assert.match(playErrorMessage('not_cached', { pick: true }), /Aucun son n’est prêt sur cet appareil/);
+  assert.match(playErrorMessage('not_cached', { pick: true }), /^Aucun son n’est prêt : ils sont en préparation sur le serveur/);
   assert.match(playErrorMessage('not_cached', { pick: true, category: true }), /Aucun son de cette catégorie n’est prêt/);
   // The engine that cannot start reads the same whatever was asked.
   assert.equal(playErrorMessage('no_engine', { pick: true, category: true }), playErrorMessage('no_engine'));
   assert.equal(playErrorMessage('autre', { pick: true }), 'Lecture impossible.');
+});
+
+// Nothing of a sound is kept on this device: it is fetched while it plays, so
+// `not_cached` means the sound is not ready (the server still converts it, or
+// it failed). Whatever was asked, the refusal never speaks of a download or a
+// copy on this device; the one of a pending sound says the server prepares it
+// and is worth a retry.
+test('a not_cached refusal says the server prepares the sound, never a download here', () => {
+  const contexts = [{}, { failed: true }, { failed: true, importFailed: true }, { pick: true }, { pick: true, category: true }];
+  for (const context of contexts) {
+    const message = playErrorMessage('not_cached', context);
+    assert.doesNotMatch(message, /télécharg|cache|sur cet appareil|\bici\b/i, `${JSON.stringify(context)}: ${message}`);
+  }
+  assert.match(playErrorMessage('not_cached'), /^Ce son est encore en préparation sur le serveur : réessaie/);
+  for (const context of [{ pick: true }, { pick: true, category: true }]) {
+    assert.match(playErrorMessage('not_cached', context), /n’est prêt : ils sont en préparation sur le serveur ou indisponibles\.$/, JSON.stringify(context));
+  }
+  // A failed sound will not become ready: no retry is offered.
+  assert.doesNotMatch(playErrorMessage('not_cached', { failed: true }), /préparation|réessaie/);
 });
 
 test('a refusal code is read without the spaces around it', () => {
@@ -645,12 +668,12 @@ test('the cache state of the sounds', () => {
 });
 
 // A media whose import failed on the server will never be ready, on any
-// device: it is not counted as a file this device failed to download.
-test('a failed import is counted apart from a download that failed here', () => {
+// device: it is not counted as a file the overlay cannot play.
+test('a failed import is counted apart from a file the overlay cannot play', () => {
   const soundboard = board();
   soundboard.entries.find((entry) => entry.itemId === 's-door').item.failed = true;
   soundboard.entries.find((entry) => entry.itemId === 's-boom').item.failed = true;
-  // s-boom's file was already on this device: it still plays.
+  // The shell still says s-boom is ready: its pad says nothing.
   const cache = { items: { 's-boom': 'ready', 's-bruh': 'failed', 's-door': 'failed', 's-loose': 'pending' } };
   assert.deepEqual(cacheSummary(cache, soundboard.entries), { pending: 1, failed: 1, importFailed: 1 });
   // Each pad says the same as the status line.
@@ -672,7 +695,7 @@ test('only a sound the server could not import is read as a failed import', () =
 });
 
 test('without a list of sounds no cache state is counted', () => {
-  // A cache that reports every media as still downloading.
+  // A shell that reports every media as still prepared by the server.
   const everythingPending = { items: new Proxy({}, { get: () => 'pending' }) };
   assert.deepEqual(cacheSummary(everythingPending, [{ itemId: 'a' }]), { pending: 1, failed: 0, importFailed: 0 });
   for (const entries of [null, undefined, 'abc', { itemId: 'a' }]) {

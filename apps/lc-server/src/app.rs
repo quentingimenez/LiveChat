@@ -82,7 +82,9 @@ pub const MAX_REQUEST_BODY_BYTES: usize = 1024 * 1024;
 ///
 /// - `/ws` : WebSocket de longue durée (liveness bornée par le hub) ;
 /// - `/overlay/media/` : streaming média `Range`/`206` ;
-/// - `/overlay/media-board/media/` : réception d'un upload brut et aperçus ;
+/// - `/overlay/media-board/media/` : réception d'un upload brut et aperçus, et
+///   le son seul d'un média du board (`…/{assetId}/audio`), qui dure ce que
+///   dure le son ;
 /// - `/overlay/live/` : relais du direct, attente bornée par `INIT_WAIT` puis flux ;
 /// - `PUT /overlay/media-board/uploads/<id>/parts` : un fragment d'upload.
 ///
@@ -1071,6 +1073,10 @@ mod tests {
             .route("/admin/api/overview", axum::routing::get(slow))
             .route("/overlay/media/abc", axum::routing::get(slow))
             .route("/overlay/media-board/media/abc", axum::routing::get(slow))
+            .route(
+                "/overlay/media-board/media/abc/audio",
+                axum::routing::get(slow),
+            )
             .route("/overlay/media-board/items", axum::routing::post(slow))
             .route("/overlay/media-board/uploads", axum::routing::post(slow))
             .route(
@@ -1110,6 +1116,8 @@ mod tests {
         for (method, path) in [
             (Method::GET, "/overlay/media/abc"),
             (Method::GET, "/overlay/media-board/media/abc"),
+            // The sound of a board media streams as long as the sound lasts.
+            (Method::GET, "/overlay/media-board/media/abc/audio"),
             (Method::PUT, "/overlay/media-board/uploads/abc/parts"),
         ] {
             let (status, _, _) = send(&app, request(method, path)).await;

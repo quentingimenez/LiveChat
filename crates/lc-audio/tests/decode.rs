@@ -7,7 +7,11 @@
 //!   stereo 48 kHz in MP4;
 //! - `video-660-mono-32k.mp4`: 1 s of H.264 picture (first track) with a
 //!   660 Hz mono 32 kHz AAC sound track;
-//! - `video-silent.mp4`: the same picture with no sound track.
+//! - `video-silent.mp4`: the same picture with no sound track;
+//! - `tone-440L-1000R-48k.aac`: the sound track of `tone-440L-1000R-48k.m4a`
+//!   copied as is into ADTS (`ffmpeg -map 0:a:0 -vn -c:a copy -f adts`,
+//!   AAC-LC 48 kHz stereo, 1.024 s), what the server's `/audio` route
+//!   sends the soundboard for a video.
 //!
 //! Protects: every file comes out at 48 kHz stereo with its length, its
 //! tone at its frequency and level, its sides in place; the sound track of
@@ -15,13 +19,23 @@
 //! and a truncated file fail or decode what they hold, without a panic;
 //! the length cap, to the frame; the channel mapping; a damaged middle
 //! skipped; whole frames only in a clip; a message per failure.
+//!
+//! Streaming (`decode_stream`): the blocks of every file, joined, are its
+//! `decode_bytes` (to 1e-6, the same length; to the bit at 48 kHz), also
+//! from a source that cannot seek (HTTP) and for a truncated file; every
+//! block is whole frames, finite and bounded; a sink that stops gets a
+//! prefix of the sound and is never called again; a failure is the one
+//! `decode_bytes` gives, before any block.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod common;
 
+use std::io::Cursor;
+
 use common::{channel, fixture, middle, power, rms};
 use lc_audio::decode::{
-    decode_bytes, decode_bytes_capped, decode_file, to_stereo, Clip, DecodeError,
+    decode_bytes, decode_bytes_capped, decode_file, decode_stream, to_stereo, Clip, DecodeError,
+    Flow, MediaSource, ReadOnlySource, StreamEnd,
 };
 use lc_audio::RATE;
 
@@ -252,4 +266,267 @@ fn every_failure_says_what_went_wrong() {
     assert_eq!(distinct.len(), errors.len(), "{messages:?}");
     assert!(messages[0].contains("disque plein"));
     assert!(messages[3].contains("paquet 3"));
+}
+
+// ---- Streaming: `decode_stream`.
+
+/// Every kind of file the soundboard streams.
+const STREAMED: [&str; 4] = [
+    "tone-440-mono-44k1.mp3",
+    "tone-440L-1000R-48k.m4a",
+    "tone-440L-1000R-48k.aac",
+    "video-660-mono-32k.mp4",
+];
+
+fn read(name: &str) -> Vec<u8> {
+    std::fs::read(fixture(name)).unwrap()
+}
+
+/// A source that can seek (a file in memory).
+fn seekable(bytes: Vec<u8>) -> Box<dyn MediaSource> {
+    Box::new(Cursor::new(bytes))
+}
+
+/// A source that cannot seek: an HTTP body, as the soundboard reads it.
+fn unseekable(bytes: Vec<u8>) -> Box<dyn MediaSource> {
+    Box::new(ReadOnlySource::new(Cursor::new(bytes)))
+}
+
+/// What `decode_stream` gave a sink that takes everything.
+struct Streamed {
+    end: Result<StreamEnd, DecodeError>,
+    /// Its blocks, joined.
+    samples: Vec<f32>,
+    blocks: usize,
+}
+
+/// Streams `source`, checking every block: whole frames, not empty,
+/// finite and within `[-1, 1]`.
+fn stream(source: Box<dyn MediaSource>, what: &str) -> Streamed {
+    let mut samples = Vec::new();
+    let mut blocks = 0;
+    let end = decode_stream(source, &mut |block: &[f32]| {
+        assert!(
+            !block.is_empty() && block.len().is_multiple_of(2),
+            "{what}: a block of {} samples",
+            block.len()
+        );
+        assert!(
+            block.iter().all(|x| x.is_finite() && x.abs() <= 1.0),
+            "{what}: a sample out of [-1, 1]"
+        );
+        samples.extend_from_slice(block);
+        blocks += 1;
+        Flow::More
+    });
+    Streamed {
+        end,
+        samples,
+        blocks,
+    }
+}
+
+fn assert_same(got: &[f32], want: &[f32], what: &str) {
+    assert_eq!(
+        got.len(),
+        want.len(),
+        "{what}: {} frames streamed, {} decoded whole",
+        got.len() / 2,
+        want.len() / 2
+    );
+    for (i, (g, w)) in got.iter().zip(want).enumerate() {
+        assert!(
+            (g - w).abs() <= 1e-6,
+            "{what}: sample {i} is {g} streamed, {w} decoded whole"
+        );
+    }
+}
+
+/// `source` (holding `bytes`) streams as `decode_bytes(bytes)` decodes:
+/// the same samples and length, or the same failure before any block.
+fn assert_streams_as_decode_bytes(
+    source: Box<dyn MediaSource>,
+    bytes: &[u8],
+    what: &str,
+) -> Streamed {
+    let streamed = stream(source, what);
+    match decode_bytes(bytes.to_vec()) {
+        Ok(clip) => {
+            let end = streamed
+                .end
+                .clone()
+                .unwrap_or_else(|error| panic!("{what}: \"{error}\" streamed, a clip whole"));
+            assert_same(&streamed.samples, clip.samples(), what);
+            assert_eq!(
+                end,
+                StreamEnd {
+                    frames: clip.frames(),
+                    stopped: false
+                },
+                "{what}"
+            );
+        }
+        Err(error) => {
+            assert_eq!(streamed.end, Err(error), "{what}");
+            assert_eq!(streamed.blocks, 0, "{what}: blocks before a failure");
+        }
+    }
+    streamed
+}
+
+#[test]
+fn a_streamed_file_is_its_whole_decoding() {
+    for name in STREAMED {
+        let bytes = read(name);
+        let streamed = assert_streams_as_decode_bytes(seekable(bytes.clone()), &bytes, name);
+        // Handed as it is decoded, not at the end in one piece.
+        assert!(streamed.blocks > 10, "{name}: {} blocks", streamed.blocks);
+    }
+}
+
+#[test]
+fn a_file_at_48k_streams_to_the_bit() {
+    // No resampling at the engine's rate: the very samples of the decoder.
+    for name in ["tone-440L-1000R-48k.m4a", "tone-440L-1000R-48k.aac"] {
+        let bytes = read(name);
+        let streamed = stream(seekable(bytes.clone()), name);
+        assert_eq!(
+            streamed.samples,
+            decode_bytes(bytes).unwrap().samples(),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_source_that_cannot_seek_streams_as_a_file() {
+    // What the soundboard reads over HTTP: MP3 for a sound, ADTS for the
+    // sound track of a video.
+    for name in ["tone-440-mono-44k1.mp3", "tone-440L-1000R-48k.aac"] {
+        let bytes = read(name);
+        let what = format!("{name} from a source that cannot seek");
+        let streamed = assert_streams_as_decode_bytes(unseekable(bytes.clone()), &bytes, &what);
+        assert!(streamed.end.is_ok(), "{what}");
+    }
+}
+
+#[test]
+fn the_sound_track_sent_as_adts_keeps_its_sides_and_its_length() {
+    let streamed = stream(
+        unseekable(read("tone-440L-1000R-48k.aac")),
+        "aac from a source that cannot seek",
+    );
+    let frames = streamed.end.clone().unwrap().frames;
+    assert_about_one_second(frames, "aac");
+    let (left, right) = (channel(&streamed.samples, 0), channel(&streamed.samples, 1));
+    assert_tone(&left, 440.0, "aac left");
+    assert_tone(&right, 1000.0, "aac right");
+    assert_level(&left, "aac left");
+    assert_level(&right, "aac right");
+    // The same AAC frames as the MP4's (ADTS has no edit list to trim the
+    // encoder's priming and padding): within two packets of it.
+    let m4a = decode_file(&fixture("tone-440L-1000R-48k.m4a")).unwrap();
+    assert!(
+        frames.abs_diff(m4a.frames()) <= 2 * 1024,
+        "{frames} frames in ADTS, {} in MP4",
+        m4a.frames()
+    );
+}
+
+#[test]
+fn a_truncated_file_streams_what_it_holds() {
+    for name in STREAMED {
+        let bytes = read(name);
+        let half = bytes[..bytes.len() / 2].to_vec();
+        assert_streams_as_decode_bytes(seekable(half.clone()), &half, &format!("half of {name}"));
+    }
+    // A download that breaks off.
+    for name in ["tone-440-mono-44k1.mp3", "tone-440L-1000R-48k.aac"] {
+        let bytes = read(name);
+        let half = bytes[..bytes.len() / 2].to_vec();
+        let what = format!("half of {name} from a source that cannot seek");
+        let streamed = assert_streams_as_decode_bytes(unseekable(half.clone()), &half, &what);
+        assert!(streamed.end.is_ok(), "{what}");
+    }
+}
+
+#[test]
+fn a_sink_that_stops_gets_a_prefix_and_is_never_called_again() {
+    for name in STREAMED {
+        let bytes = read(name);
+        let all = stream(seekable(bytes.clone()), name);
+        let blocks = all.blocks;
+        assert!(blocks > 3, "{name}: {blocks} blocks");
+        // The first blocks, one in the middle, and the last two (at 32 and
+        // 44.1 kHz, handed by the resampler's end).
+        let mut stops = vec![0, 1, blocks / 2, blocks - 2, blocks - 1];
+        stops.dedup();
+        for stop_at in stops {
+            let what = format!("{name} stopped at block {stop_at}");
+            let mut got = Vec::new();
+            let mut calls = 0;
+            let end = decode_stream(seekable(bytes.clone()), &mut |block: &[f32]| {
+                assert!(calls <= stop_at, "{what}: called again after the stop");
+                calls += 1;
+                got.extend_from_slice(block);
+                if calls > stop_at {
+                    Flow::Stop
+                } else {
+                    Flow::More
+                }
+            })
+            .unwrap();
+            assert_eq!(calls, stop_at + 1, "{what}");
+            assert_eq!(
+                end,
+                StreamEnd {
+                    frames: got.len() / 2,
+                    stopped: true
+                },
+                "{what}"
+            );
+            assert!(
+                got[..] == all.samples[..got.len()],
+                "{what}: not the start of the sound"
+            );
+            if stop_at == 0 {
+                assert!(
+                    got.len() * 4 < all.samples.len(),
+                    "{what}: {} of {} samples for one block",
+                    got.len(),
+                    all.samples.len()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_stream_fails_as_decode_bytes_does_before_any_block() {
+    let silent = read("video-silent.mp4");
+    let streamed =
+        assert_streams_as_decode_bytes(seekable(silent.clone()), &silent, "silent video");
+    assert_eq!(streamed.end, Err(DecodeError::NoAudioTrack));
+    let streamed = assert_streams_as_decode_bytes(seekable(Vec::new()), &[], "no bytes");
+    assert_eq!(streamed.end, Err(DecodeError::Unsupported));
+    let html = b"<!doctype html><html><body>not a sound</body></html>".repeat(40);
+    let streamed = assert_streams_as_decode_bytes(seekable(html.clone()), &html, "a web page");
+    assert!(matches!(
+        streamed.end,
+        Err(DecodeError::Unsupported | DecodeError::Malformed(_))
+    ));
+    // Noise: whatever `decode_bytes` makes of it, the stream makes too.
+    let mut state = 0x2545_F491_4F6C_DD1Du64;
+    for size in [16, 1_000, 4_096, 65_536] {
+        let noise: Vec<u8> = (0..size)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 32) as u8
+            })
+            .collect();
+        let what = format!("{size} random bytes");
+        assert_streams_as_decode_bytes(seekable(noise.clone()), &noise, &what);
+    }
 }

@@ -220,8 +220,8 @@ Soundboard (onglet Soundboard) :
   `soundboard_stop`, `soundboard_pause_toggle`, `soundboard_replay`,
   `soundboard_next`, `soundboard_previous`, `soundboard_random` (comme le
   shell : `unknown_item` sans son où piocher, `not_cached` quand aucun n'est
-  prêt sur l'appareil) ; la lecture émet `overlay://soundboard-playback` dix fois par seconde. « Sad violin » est
-  en téléchargement, « Ah shit, here we go again » en échec.
+  prêt : en préparation sur le serveur ou indisponible) ; la lecture émet `overlay://soundboard-playback` dix fois par seconde. « Sad violin » est
+  en préparation sur le serveur, « Ah shit, here we go again » en échec.
 - Vu-mètre et aperçu : `soundboard_meter_start` / `_stop` et
   `soundboard_levels_get` (bail de 2 s renouvelé par chaque lecture des
   niveaux, comme le shell) ; `soundboard_preview` (mêmes erreurs que

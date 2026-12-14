@@ -420,9 +420,10 @@
   color: var(--blue-text);
 }
 
-/* The engine has not downloaded the sound yet, or could not, or the server's
-   import of the media failed: said on the pad itself, where the click would
-   fail. */
+/* The server still prepares the sound, the overlay cannot read its file (or
+   it has none), or the server's import of the media failed: said on the pad
+   itself, where the click would fail. Nothing is downloaded to this device:
+   a ready sound is fetched while it plays. */
 .sb-pad.is-pending .sb-pad-art,
 .sb-pad.is-failed .sb-pad-art,
 .sb-pad.is-import-failed .sb-pad-art {
@@ -430,16 +431,16 @@
 }
 
 .sb-pad.is-pending .sb-pad-meta::after {
-  content: 'Téléchargement…';
+  content: 'En préparation…';
   color: var(--text-faint);
 }
 
 .sb-pad.is-failed .sb-pad-meta::after {
-  content: 'Indisponible ici';
+  content: 'Indisponible';
   color: var(--red-text);
 }
 
-/* No device will have it: the words of the board's card, not « ici ». */
+/* No device will play it: the words of the board's card. */
 .sb-pad.is-import-failed .sb-pad-meta::after {
   content: 'Import échoué';
   color: var(--red-text);

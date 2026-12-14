@@ -26,6 +26,7 @@
 //! | `DELETE` | `/overlay/media-board/montage-sources/{sourceId}` | `Authorization: Bearer` — **writes refused in `invite_read_only`** |
 //! | `GET` | `/overlay/media-board/ingestions` | `Authorization: Bearer` |
 //! | `GET` | `/overlay/media-board/media/{assetId}` | URL signée (`clientId`, `exp`, `sig`) |
+//! | `GET` | `/overlay/media-board/media/{assetId}/audio` | même URL signée (`board:{assetId}`) : le son seul, pour la soundboard |
 //! | `PATCH` | `/overlay/media-board/items/{itemId}` | `Authorization: Bearer` — **écriture refusée en `invite_read_only`** |
 //! | `DELETE` | `/overlay/media-board/items/{itemId}` | `Authorization: Bearer` — **écriture refusée en `invite_read_only`** |
 //! | `POST` | `/overlay/say` | `Authorization: Bearer` — speech synthesis (`/dire`), **refused in `invite_read_only`** |
@@ -101,6 +102,7 @@ pub(crate) mod guild;
 mod ingest_code;
 mod live;
 mod media;
+mod media_audio;
 pub(crate) mod media_board;
 mod media_cache;
 pub(crate) mod media_compose;
@@ -269,6 +271,8 @@ mod guild_tests;
 #[cfg(test)]
 mod ingestion_tests;
 #[cfg(test)]
+mod media_audio_tests;
+#[cfg(test)]
 mod media_compose_tests;
 #[cfg(test)]
 mod media_cover_tests;
@@ -384,6 +388,10 @@ pub fn router() -> Router<AppState> {
         .route(
             "/overlay/media-board/media/{asset_id}",
             get(media_board::get_media),
+        )
+        .route(
+            "/overlay/media-board/media/{asset_id}/audio",
+            get(media_audio::get_media_audio),
         )
         .route("/overlay/guild", get(guild::get_guild))
         .route(

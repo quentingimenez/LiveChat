@@ -7,7 +7,17 @@
 //!   overlap; the same script rendered in other chunk sizes gives the same
 //!   output sample for sample; a lone voice is its clip times its gain.
 //! - Decoding: any bytes, and any cut of a real file, never panic and only
-//!   yield finite samples within `[-1, 1]`.
+//!   yield finite samples within `[-1, 1]`; any cut or scramble of a real
+//!   file streams (`decode_stream`) as `decode_bytes` decodes it, the same
+//!   samples or the same failure before any block.
+//! - Feed: any sequence of pushes (any size, odd samples, out-of-range and
+//!   non-finite values), reads and ends, on a ring of any capacity (1
+//!   pinned), behaves as a bounded queue: what fits is taken, frames come
+//!   out in order made finite and bounded, `Wait` when empty, `End` only
+//!   once finished (or the writer dropped) and empty; the counts agree;
+//!   the writer sees the reader go.
+//! - Sound loudness: a sound measured block by block, cut anywhere, reads
+//!   exactly its `mic_loudness` (lengths around one 400 ms block pinned).
 //! - Selector: in every scope, each cycle of draws plays every candidate
 //!   once, never the same sound twice in a row, only current candidates.
 //! - Levels: scaling a signal by `g` moves its `rms_dbfs` by `20·log10(g)`;
@@ -25,13 +35,15 @@
 
 mod common;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
+use std::io::Cursor;
 use std::sync::Arc;
 
 use common::{clip_of, fixture};
-use lc_audio::decode::{decode_bytes, Clip};
+use lc_audio::decode::{decode_bytes, decode_stream, Clip, Flow, StreamEnd};
+use lc_audio::feed::{feed, Next};
 use lc_audio::levels::{rms_dbfs, LevelCell};
-use lc_audio::loudness::{integrated_lufs, NoiseFloor, VoiceLoudness};
+use lc_audio::loudness::{integrated_lufs, mic_loudness, NoiseFloor, SoundLoudness, VoiceLoudness};
 use lc_audio::mixer::{Mixer, Mode, MAX_VOICES};
 use lc_audio::select::Selector;
 use lc_audio::voicing::Voicing;
@@ -400,6 +412,193 @@ proptest! {
             }
         }
         prop_assert!(frames >= 85, "{} frames in 0.9 s", frames);
+    }
+}
+
+// Each case decodes a damaged file twice, whole and streamed.
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    #[test]
+    fn any_cut_or_scramble_of_a_real_file_streams_as_it_decodes(
+        name in prop::sample::select(vec![
+            "tone-440-mono-44k1.mp3",
+            "tone-440L-1000R-48k.m4a",
+            "tone-440L-1000R-48k.aac",
+            "video-660-mono-32k.mp4",
+        ]),
+        cut in 0.0f64..1.0,
+        flips in prop::collection::vec((0.0f64..1.0, any::<u8>()), 0..8),
+    ) {
+        let mut bytes = std::fs::read(fixture(name)).unwrap();
+        let keep = (bytes.len() as f64 * cut) as usize;
+        bytes.truncate(keep.max(1));
+        let len = bytes.len();
+        for (at, value) in flips {
+            let index = ((len as f64 * at) as usize).min(len - 1);
+            bytes[index] = value;
+        }
+        let mut streamed = Vec::new();
+        let mut calls = 0usize;
+        let end = decode_stream(Box::new(Cursor::new(bytes.clone())), &mut |block: &[f32]| {
+            calls += 1;
+            streamed.extend_from_slice(block);
+            Flow::More
+        });
+        match decode_bytes(bytes) {
+            Ok(clip) => {
+                prop_assert_eq!(end, Ok(StreamEnd { frames: clip.frames(), stopped: false }));
+                prop_assert_eq!(streamed.len(), clip.samples().len());
+                for (i, (s, w)) in streamed.iter().zip(clip.samples()).enumerate() {
+                    prop_assert!((s - w).abs() <= 1e-6, "sample {}: {} streamed, {} whole", i, s, w);
+                }
+            }
+            Err(error) => {
+                prop_assert_eq!(end, Err(error));
+                prop_assert_eq!(calls, 0, "blocks before a failure");
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum FeedOp {
+    /// The writer pushes `frames` frames, and one sample more when `odd`.
+    Push {
+        frames: usize,
+        odd: bool,
+    },
+    Next,
+    Finish,
+}
+
+fn feed_op() -> impl Strategy<Value = FeedOp> {
+    prop_oneof![
+        3 => (0usize..40, any::<bool>()).prop_map(|(frames, odd)| FeedOp::Push { frames, odd }),
+        4 => Just(FeedOp::Next),
+        1 => Just(FeedOp::Finish),
+    ]
+}
+
+/// Frame `k` as the writer gives it, and as the reader must get it (made
+/// finite and bounded).
+fn fed_frame(k: usize) -> ([f32; 2], [f32; 2]) {
+    match k % 13 {
+        0 => ([f32::NAN, 3.0], [0.0, 1.0]),
+        1 => ([-5.0, f32::NEG_INFINITY], [-1.0, 0.0]),
+        _ => {
+            let x = (k % 1000) as f32 / 1000.0 - 0.5;
+            ([x, -x], [x, -x])
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    #[test]
+    fn a_feed_is_a_bounded_queue(
+        capacity in prop_oneof![Just(1usize), 1usize..17],
+        ops in prop::collection::vec(feed_op(), 0..200),
+        drop_writer in any::<bool>(),
+    ) {
+        let (mut writer, mut reader) = feed(capacity);
+        let mut model: VecDeque<[f32; 2]> = VecDeque::new();
+        let mut ended = false;
+        let mut next_frame = 0usize;
+        for op in ops {
+            match op {
+                FeedOp::Push { frames, odd } => {
+                    let mut stereo = Vec::new();
+                    for k in next_frame..next_frame + frames {
+                        stereo.extend_from_slice(&fed_frame(k).0);
+                    }
+                    if odd {
+                        stereo.push(0.25);
+                    }
+                    let taken = frames.min(capacity - model.len());
+                    prop_assert_eq!(writer.push(&stereo), taken);
+                    for k in next_frame..next_frame + taken {
+                        model.push_back(fed_frame(k).1);
+                    }
+                    next_frame += taken;
+                }
+                FeedOp::Next => {
+                    let want = match model.pop_front() {
+                        Some(frame) => Next::Frame(frame),
+                        None if ended => Next::End,
+                        None => Next::Wait,
+                    };
+                    prop_assert_eq!(reader.pull(), want);
+                }
+                FeedOp::Finish => {
+                    writer.finish();
+                    ended = true;
+                }
+            }
+            prop_assert_eq!(writer.free_frames(), capacity - model.len());
+            prop_assert_eq!(writer.buffered_frames(), model.len());
+            prop_assert_eq!(reader.available_frames(), model.len());
+            prop_assert_eq!(reader.is_over(), ended && model.is_empty());
+            prop_assert!(!writer.is_abandoned());
+        }
+        // The end, by `finish` or by the writer dropped: every frame left
+        // first, then `End` for good.
+        let writer = if drop_writer {
+            drop(writer);
+            None
+        } else {
+            writer.finish();
+            Some(writer)
+        };
+        while let Some(frame) = model.pop_front() {
+            prop_assert_eq!(reader.pull(), Next::Frame(frame));
+        }
+        prop_assert_eq!(reader.pull(), Next::End);
+        prop_assert_eq!(reader.pull(), Next::End);
+        prop_assert!(reader.is_over());
+        drop(reader);
+        if let Some(writer) = writer {
+            prop_assert!(writer.is_abandoned(), "the writer sees the reader go");
+        }
+    }
+}
+
+// Each case measures up to three seconds of sound twice.
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
+
+    #[test]
+    fn a_sound_measured_block_by_block_reads_its_mic_loudness(
+        frames in prop_oneof![
+            prop::sample::select(vec![0usize, 1, 19_199, 19_200, 19_201, 24_000]),
+            0usize..144_000,
+        ],
+        level_db in -90.0f32..=0.0,
+        seed in any::<u32>(),
+        blocks in prop::collection::vec(1usize..20_000, 1..16),
+    ) {
+        let gain = 10f32.powf(level_db / 20.0);
+        let (left, right) = (white(frames, seed), white(frames, seed ^ 0x9E37_79B9));
+        let mut stereo = Vec::with_capacity(frames * 2);
+        for (l, r) in left.iter().zip(&right) {
+            stereo.push(l * gain);
+            stereo.push(r * gain);
+        }
+        let whole = mic_loudness(&Clip::from_stereo(stereo.clone()));
+        let mut meter = SoundLoudness::new();
+        let mut sizes = blocks.iter().copied().cycle();
+        let mut rest = &stereo[..];
+        while !rest.is_empty() {
+            let take = (sizes.next().unwrap() * 2).min(rest.len());
+            meter.push(&rest[..take]);
+            rest = &rest[take..];
+        }
+        prop_assert_eq!(meter.value(), whole, "{} frames at {} dB in blocks of {:?}", frames, level_db, blocks);
+        // Under one 400 ms block, nothing is measured.
+        if frames < 19_200 {
+            prop_assert_eq!(meter.value(), None);
+        }
     }
 }
 

@@ -35,10 +35,18 @@ pub struct Entry {
     pub volume: u32,
     pub accelerator: Option<String>,
     pub title: String,
-    /// The file of the board item: the cache key.
+    /// The file of the board item.
     pub asset_id: Option<String>,
     /// Signed for this device, valid for a while; `None` for a live.
     pub media_url: Option<String>,
+    /// The sound alone, streamed (a video's sound track without its
+    /// picture), signed like `media_url`; `None` from a server without it,
+    /// which leaves `media_url` to play.
+    pub audio_url: Option<String>,
+    /// When the signed URLs stop working (Unix ms), when given.
+    pub url_expires_at_ms: Option<u64>,
+    /// Length of the media, when known.
+    pub duration_ms: Option<u64>,
     /// The server is still converting the file.
     pub processing: bool,
     /// The server's import of the media failed: it will never be ready.
@@ -59,6 +67,8 @@ impl Snapshot {
     pub fn same_soundboard(&self, other: &Snapshot) -> bool {
         let unsigned = |entry: &Entry| Entry {
             media_url: None,
+            audio_url: None,
+            url_expires_at_ms: None,
             ..entry.clone()
         };
         self.guild_id == other.guild_id
@@ -158,6 +168,13 @@ fn entry(value: &Value) -> Option<Entry> {
         title: text(item, "title").unwrap_or_default(),
         asset_id: text(item, "assetId"),
         media_url: text(item, "mediaUrl"),
+        audio_url: text(item, "audioUrl"),
+        url_expires_at_ms: item.get("mediaUrlExpiresAt").and_then(Value::as_u64),
+        duration_ms: item
+            .get("durationSec")
+            .and_then(Value::as_f64)
+            .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
+            .map(|seconds| (seconds * 1000.0).round() as u64),
         processing: item.get("processing").and_then(Value::as_bool) == Some(true),
         failed: item.get("failed").and_then(Value::as_bool) == Some(true),
     })
@@ -240,6 +257,11 @@ impl SyncGate {
             self.running = true;
             true
         }
+    }
+
+    /// A sync runs, or is due to run again.
+    pub fn is_running(&self) -> bool {
+        self.running
     }
 
     /// The sync ended; `true`: run it again.
@@ -466,5 +488,55 @@ mod tests {
         assert!(!gate.finish(), "nothing new: stop");
         assert!(gate.request(), "idle again");
         assert!(!gate.finish());
+    }
+
+    #[test]
+    fn the_gate_runs_until_the_last_sync_asked_for_ends() {
+        let mut gate = SyncGate::default();
+        assert!(!gate.is_running());
+        gate.request();
+        assert!(gate.is_running());
+        // Asked for again while it runs: still running after the first.
+        gate.request();
+        assert!(gate.finish());
+        assert!(gate.is_running());
+        assert!(!gate.finish());
+        assert!(!gate.is_running());
+    }
+
+    #[test]
+    fn a_sound_keeps_its_audio_url_expiry_and_length() {
+        let snapshot = parse_snapshot(&json!({
+            "guildId": "1",
+            "categories": [],
+            "entries": [
+                { "itemId": "v", "item": { "assetId": "a", "mediaUrl": "https://x/a",
+                    "audioUrl": "https://x/a/audio", "mediaUrlExpiresAt": 1_700_000_000_000_u64,
+                    "durationSec": 2.5 } },
+                { "itemId": "old", "item": { "assetId": "b", "mediaUrl": "https://x/b",
+                    "durationSec": null } },
+                { "itemId": "odd", "item": { "assetId": "c", "durationSec": -3 } },
+            ]
+        }))
+        .unwrap();
+        let video = snapshot.entry("v").unwrap();
+        assert_eq!(video.audio_url.as_deref(), Some("https://x/a/audio"));
+        assert_eq!(video.url_expires_at_ms, Some(1_700_000_000_000));
+        assert_eq!(video.duration_ms, Some(2_500));
+        let old = snapshot.entry("old").unwrap();
+        assert_eq!(
+            (
+                old.audio_url.as_deref(),
+                old.url_expires_at_ms,
+                old.duration_ms
+            ),
+            (None, None, None)
+        );
+        assert_eq!(snapshot.entry("odd").unwrap().duration_ms, None);
+        // Signed again with another expiry: the same soundboard.
+        let mut resigned = snapshot.clone();
+        resigned.entries[0].audio_url = Some("https://x/a/audio?sig=2".into());
+        resigned.entries[0].url_expires_at_ms = Some(1_700_000_900_000);
+        assert!(snapshot.same_soundboard(&resigned));
     }
 }

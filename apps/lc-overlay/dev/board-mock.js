@@ -52,8 +52,8 @@
 // member_required ; image, vidéo muette ou live : not_audible ; doublons :
 // 409 ; pas de route de retrait : tout média sonore du board y est), les
 // commandes du moteur (soundboard_play… : lecture simulée, progression
-// 10 fois par seconde ; « Sad violin » en téléchargement, « Ah shit… » en
-// échec) et des raccourcis (soundboard_check_accelerator,
+// 10 fois par seconde ; « Sad violin » en préparation sur le serveur,
+// « Ah shit… » en échec) et des raccourcis (soundboard_check_accelerator,
 // shortcut_conflicts_get : « Fanfare… » perd le sien contre le raccourci de
 // board de « Chat qui tombe »). `?readonly` : session en lecture seule d'un
 // membre ; `?soundboard=empty` : aucun média sonore sur le board. Console :
@@ -1267,12 +1267,13 @@
     return refuse(404, 'request_error');
   }
 
-  // Engine cache (P4): « Sad violin » is still downloading, « Ah shit… »
-  // failed; every other sound is ready.
+  // Sound states of the engine (P4): « Sad violin » is still converted by the
+  // server, « Ah shit… » failed; every other sound is ready (fetched while it
+  // plays, nothing is kept on the device).
   const soundboardCacheStates = emptySoundboard ? {} : { 'item-9': 'pending', 'item-5': 'failed' };
 
-  // Like the engine (`soundboard/cache.rs`): the media of a failed import is
-  // never fetched, one being imported waits for its file.
+  // Like the engine (`soundboard/sounds.rs`): the media of a failed import is
+  // failed, one the server still converts is pending.
   function engineCacheState(itemId) {
     const item = boardItem(guilds.activeGuildId, itemId);
     if (item && item.failed) {
@@ -1357,7 +1358,7 @@
   }
 
   // Like the shell (P4): nothing to pick from is `unknown_item`, nothing
-  // ready on this device `not_cached`.
+  // ready (still converted by the server, or failed) `not_cached`.
   function stepSound(delta) {
     if (activeSoundboardEntries().length === 0) {
       return Promise.reject('unknown_item');
@@ -1469,7 +1470,8 @@
     soundboards,
     playback: soundboardPlayback,
     osRefused,
-    // `__mock.soundboard.cache('item-9', 'ready')` : état du cache d'un son.
+    // `__mock.soundboard.cache('item-9', 'ready')` : état d'un son pour le
+    // moteur (prêt, en préparation sur le serveur, en échec).
     cache(itemId, state) {
       soundboardCacheStates[itemId] = state;
       emit('overlay://soundboard-cache', soundboardCache());

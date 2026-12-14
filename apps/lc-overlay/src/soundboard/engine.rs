@@ -15,11 +15,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use lc_audio::decode::Clip;
 use lc_audio::engine::{Core, MonitorSink, Settings, Tick};
 use lc_audio::levels::LevelCell;
 use lc_audio::loudness::SOUND_MIC_LUFS;
-use lc_audio::mixer::{Mixer, Mode};
+use lc_audio::mixer::{Mixer, Mode, Sound};
 use lc_audio::ptt::PttAction;
 use lc_audio::tap::TapWriter;
 use lc_mic_ring::{SlotTrouble, View};
@@ -59,7 +58,8 @@ pub fn db_to_gain(db: Option<f32>) -> f32 {
 }
 
 /// Loudness the board's sounds reach the microphone at (LUFS): the median
-/// of the clips measured ([`lc_audio::loudness::mic_loudness`]), or
+/// of the sounds measured while they played whole
+/// ([`lc_audio::loudness::SoundLoudness`]), or
 /// [`SOUND_MIC_LUFS`] before any is.
 pub fn sound_reference(measured: &[f32]) -> f32 {
     let mut sorted = measured.to_vec();
@@ -133,14 +133,14 @@ impl EngineConfig {
 pub enum Command {
     Play {
         item_id: String,
-        clip: Arc<Clip>,
+        sound: Sound,
         gain: f32,
     },
     /// A preview of the settings: in the headphones only, replacing the
     /// previous one.
     Preview {
         item_id: String,
-        clip: Arc<Clip>,
+        sound: Sound,
         gain: f32,
     },
     /// Stops the sounds and the preview.
@@ -273,14 +273,14 @@ impl<I: Io> Loop<'_, I> {
         match command {
             Command::Play {
                 item_id,
-                clip,
+                sound,
                 gain,
-            } => self.core.mixer().play(&item_id, clip, gain),
+            } => self.core.mixer().play_sound(&item_id, sound, gain),
             Command::Preview {
                 item_id,
-                clip,
+                sound,
                 gain,
-            } => self.core.preview().play(&item_id, clip, gain),
+            } => self.core.preview().play_sound(&item_id, sound, gain),
             Command::Stop => {
                 self.core.mixer().stop();
                 self.core.preview().stop();
@@ -518,6 +518,13 @@ impl Engine {
     /// Queues a command; `false` once the thread is gone.
     pub fn send(&self, command: Command) -> bool {
         self.commands.send(command).is_ok()
+    }
+
+    /// A way in for another thread (a sound fetched while it plays hands
+    /// its feed over from its own thread); it stops working once the
+    /// engine is shut down.
+    pub fn commands(&self) -> Sender<Command> {
+        self.commands.clone()
     }
 
     /// The playback as of the last loop.
@@ -879,6 +886,7 @@ mod windows_io {
 
 #[cfg(test)]
 mod tests {
+    use lc_audio::decode::Clip;
     use lc_mic_ring::{process_block, snapshot, OwnedRing, Reader};
 
     use super::*;
@@ -981,8 +989,8 @@ mod tests {
         }
     }
 
-    fn clip(ms: usize, level: f32) -> Arc<Clip> {
-        Arc::new(Clip::from_stereo(vec![level; ms * 48 * 2]))
+    fn clip(ms: usize, level: f32) -> Sound {
+        Sound::Clip(Arc::new(Clip::from_stereo(vec![level; ms * 48 * 2])))
     }
 
     fn config(settings: SoundboardSettings) -> EngineConfig {
@@ -1218,7 +1226,7 @@ mod tests {
             SoundboardSettings::default(),
             vec![Command::Play {
                 item_id: "a".into(),
-                clip: clip(200, 0.25),
+                sound: clip(200, 0.25),
                 gain: 1.0,
             }],
         );
@@ -1270,7 +1278,7 @@ mod tests {
             settings,
             vec![Command::Preview {
                 item_id: "a".into(),
-                clip: clip(200, 0.25),
+                sound: clip(200, 0.25),
                 gain: 1.0,
             }],
         );
@@ -1316,7 +1324,7 @@ mod tests {
                 },
                 vec![Command::Preview {
                     item_id: "a".into(),
-                    clip: clip(203, 0.25),
+                    sound: clip(203, 0.25),
                     gain: 1.0,
                 }],
             );
@@ -1343,7 +1351,7 @@ mod tests {
             vec![
                 Command::Preview {
                     item_id: "a".into(),
-                    clip: clip(5_000, 0.25),
+                    sound: clip(5_000, 0.25),
                     gain: 1.0,
                 },
                 Command::Stop,
@@ -1394,7 +1402,7 @@ mod tests {
                 SoundboardSettings::default(),
                 vec![Command::Play {
                     item_id: "a".into(),
-                    clip: clip(2_500, 0.25),
+                    sound: clip(2_500, 0.25),
                     gain: 1.0,
                 }],
             );
@@ -1492,7 +1500,7 @@ mod tests {
             settings,
             vec![Command::Play {
                 item_id: "a".into(),
-                clip: clip(50, 0.1),
+                sound: clip(50, 0.1),
                 gain: 1.0,
             }],
         );
@@ -1529,7 +1537,7 @@ mod tests {
             settings,
             vec![Command::Play {
                 item_id: "a".into(),
-                clip: clip(50, 0.1),
+                sound: clip(50, 0.1),
                 gain: 1.0,
             }],
         );
@@ -1550,7 +1558,7 @@ mod tests {
         sender
             .send(Command::Play {
                 item_id: "a".into(),
-                clip: clip(5_000, 0.1),
+                sound: clip(5_000, 0.1),
                 gain: 1.0,
             })
             .unwrap();
@@ -1700,19 +1708,19 @@ mod tests {
             vec![
                 Command::Play {
                     item_id: "a".into(),
-                    clip: clip(2_000, 0.1),
+                    sound: clip(2_000, 0.1),
                     gain: 1.0,
                 },
                 Command::Play {
                     item_id: "b".into(),
-                    clip: clip(2_000, 0.1),
+                    sound: clip(2_000, 0.1),
                     gain: 1.0,
                 },
                 // Cut: b replaced a; b leaves the soundboard.
                 Command::Forget(vec!["b".into()]),
                 Command::Play {
                     item_id: "c".into(),
-                    clip: clip(30, 0.1),
+                    sound: clip(30, 0.1),
                     gain: 1.0,
                 },
                 Command::PauseToggle,
@@ -1764,7 +1772,7 @@ mod tests {
         .unwrap();
         assert!(engine.send(Command::Play {
             item_id: "a".into(),
-            clip: clip(5_000, 0.1),
+            sound: clip(5_000, 0.1),
             gain: 1.0,
         }));
         let (_, start) = published

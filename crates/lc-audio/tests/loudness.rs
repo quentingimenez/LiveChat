@@ -19,17 +19,23 @@
 //! older than about 3 minutes; the integrated loudness of a whole signal
 //! needs no minimum; a sound normalised by the server reaches the
 //! microphone 3 dB lower when it was stereo than when it was mono, near
-//! `SOUND_MIC_LUFS`, exactly as `MicResampler` sends it; `rms_dbfs` reads
-//! full scale as 0 dBFS and nothing from silence.
+//! `SOUND_MIC_LUFS`, exactly as `MicResampler` sends it; a sound measured
+//! as it streams (`SoundLoudness`) reads exactly the `mic_loudness` of the
+//! same sound, cut as the stream cuts it, needs a whole 400 ms block and
+//! reads nothing from silence; `rms_dbfs` reads full scale as 0 dBFS and
+//! nothing from silence.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod common;
 
+use std::io::Cursor;
+
 use common::{channel, fixture, voice};
-use lc_audio::decode::{decode_file, Clip};
+use lc_audio::decode::{decode_bytes, decode_file, decode_stream, Clip, Flow};
 use lc_audio::levels::{rms_dbfs, LevelCell};
 use lc_audio::loudness::{
-    integrated_lufs, mic_loudness, KWeighting, NoiseFloor, VoiceLoudness, SOUND_MIC_LUFS,
+    integrated_lufs, mic_loudness, KWeighting, NoiseFloor, SoundLoudness, VoiceLoudness,
+    SOUND_MIC_LUFS,
 };
 use lc_audio::stream::MicResampler;
 use lc_audio::RATE;
@@ -841,6 +847,68 @@ fn mic_loudness_of_silence_is_none() {
         mic_loudness(&Clip::from_stereo(vec![0.0; 48_000 * 2])),
         None
     );
+}
+
+#[test]
+fn a_sound_measured_as_it_streams_reads_its_mic_loudness() {
+    for name in [
+        "tone-440-mono-44k1.mp3",
+        "tone-440L-1000R-48k.m4a",
+        "tone-440L-1000R-48k.aac",
+        "video-660-mono-32k.mp4",
+    ] {
+        let bytes = std::fs::read(fixture(name)).unwrap();
+        let clip = decode_bytes(bytes.clone()).unwrap();
+        let want = mic_loudness(&clip).expect("a tone has a loudness");
+        // What the soundboard does: each block measured as it streams.
+        let mut streamed = SoundLoudness::new();
+        let mut sizes = Vec::new();
+        decode_stream(Box::new(Cursor::new(bytes)), &mut |block: &[f32]| {
+            streamed.push(block);
+            sizes.push(block.len());
+            Flow::More
+        })
+        .unwrap();
+        assert!(sizes.len() > 10, "{name}: {} blocks", sizes.len());
+        assert_near(
+            streamed.value().expect("streamed"),
+            want,
+            1e-4,
+            &format!("{name} streamed"),
+        );
+        // The clip's own samples cut where the stream cut them: exactly.
+        let mut cut = SoundLoudness::new();
+        let mut rest = clip.samples();
+        for size in sizes {
+            cut.push(&rest[..size]);
+            rest = &rest[size..];
+        }
+        assert!(rest.is_empty(), "{name}: the stream is the clip's length");
+        assert_eq!(cut.value(), Some(want), "{name} cut as streamed");
+    }
+}
+
+#[test]
+fn a_sound_measured_as_it_plays_needs_a_whole_block_of_sound() {
+    assert_eq!(SoundLoudness::new().value(), None);
+    assert_eq!(SoundLoudness::default().value(), None);
+    let mut silence = SoundLoudness::new();
+    for _ in 0..30 {
+        silence.push(&[0.0; 4_800 * 2]);
+    }
+    assert_eq!(silence.value(), None, "3 s of silence");
+    // 400 ms of a −23 LUFS tone is one block (19 200 frames at 48 kHz),
+    // a frame less is none.
+    let mono = sine(RATE, amplitude(-23.0), 0.4);
+    assert_eq!(mono.len(), 19_200);
+    let stereo: Vec<f32> = mono.iter().flat_map(|&x| [x, x]).collect();
+    let mut meter = SoundLoudness::new();
+    meter.push(&stereo[..stereo.len() - 2]);
+    assert_eq!(meter.value(), None, "19 199 frames");
+    meter.push(&stereo[stereo.len() - 2..]);
+    let lufs = meter.value().expect("one block");
+    assert_eq!(Some(lufs), mic_loudness(&Clip::from_stereo(stereo)));
+    assert_near(lufs, -23.0, 0.5, "a −23 LUFS tone in one block");
 }
 
 #[test]

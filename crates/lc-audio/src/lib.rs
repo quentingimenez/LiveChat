@@ -5,8 +5,11 @@
 //! microphone (through the microphone APO's ring, `lc-mic-ring`) and into
 //! their headphones. Everything here works on 48 kHz stereo `f32`:
 //!
-//! - [`decode`]: a board file (MP3, AAC in MP4, the sound track of an MP4
-//!   video) to a [`decode::Clip`] at 48 kHz stereo (symphonia, rubato);
+//! - [`decode`]: a board file (MP3, AAC in MP4 or ADTS, the sound track of
+//!   an MP4 video) to 48 kHz stereo (symphonia, rubato), as it is read
+//!   ([`decode::decode_stream`]) or whole into a [`decode::Clip`];
+//! - [`feed`]: the bounded ring a sound is fed through while it plays, the
+//!   only memory a streamed sound takes;
 //! - [`mixer`]: the [`mixer::Mixer`] (cut or overlap, pause, replay, gain per
 //!   sound, short fades so nothing clicks);
 //! - [`fill`]: the [`fill::FillController`], which keeps the microphone ring
@@ -32,6 +35,7 @@
 pub mod decode;
 pub mod drift;
 pub mod engine;
+pub mod feed;
 pub mod fill;
 pub mod levels;
 pub mod loudness;

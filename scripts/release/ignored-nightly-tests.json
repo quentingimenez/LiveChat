@@ -8,6 +8,24 @@
                       "category":  "network"
                   },
                   {
+                      "file":  "apps/lc-server/src/http/overlay/media_audio_tests.rs",
+                      "function":  "a_video_sends_its_aac_track_alone_copied_as_adts",
+                      "filter":  "http::overlay::media_audio_tests::a_video_sends_its_aac_track_alone_copied_as_adts",
+                      "category":  "local"
+                  },
+                  {
+                      "file":  "apps/lc-server/src/http/overlay/media_audio_tests.rs",
+                      "function":  "a_video_whose_sound_is_not_aac_is_encoded_to_aac",
+                      "filter":  "http::overlay::media_audio_tests::a_video_whose_sound_is_not_aac_is_encoded_to_aac",
+                      "category":  "local"
+                  },
+                  {
+                      "file":  "apps/lc-server/src/http/overlay/media_audio_tests.rs",
+                      "function":  "the_sound_starts_before_ffmpeg_ends_and_a_disconnect_stops_ffmpeg",
+                      "filter":  "http::overlay::media_audio_tests::the_sound_starts_before_ffmpeg_ends_and_a_disconnect_stops_ffmpeg",
+                      "category":  "local"
+                  },
+                  {
                       "file":  "apps/lc-server/src/http/overlay/media_cover_tests.rs",
                       "function":  "the_frame_the_editor_shows_becomes_the_picture",
                       "filter":  "http::overlay::media_cover_tests::the_frame_the_editor_shows_becomes_the_picture",

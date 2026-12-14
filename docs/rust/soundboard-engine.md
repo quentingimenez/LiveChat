@@ -3,18 +3,19 @@
 L'overlay joue les sons de la soundboard de la guilde active **dans le micro de l'utilisateur**
 (par l'anneau de l'APO, voir [`soundboard-mic.md`](soundboard-mic.md)) et, s'il le veut, **dans
 son casque**. Ce document décrit ce que la P4 livre : la caisse `lc-audio`, les nouveaux modules
-de `lc-win-audio`, la synchro, le cache et la boucle de mélange de l'overlay, la section de
-réglages « Soundboard », et l'interface que les phases suivantes utilisent (raccourcis P5,
-onglet P6, enregistreur P8).
+de `lc-win-audio`, la synchro, la lecture des sons en flux et la boucle de mélange de l'overlay,
+la section de réglages « Soundboard », et l'interface que les phases suivantes utilisent
+(raccourcis P5, onglet P6, enregistreur P8).
 
 ## Les pièces
 
 | Pièce | Rôle |
 |---|---|
-| `crates/lc-audio` | Tout le moteur sans OS ni `unsafe` (`forbid(unsafe_code)`), testé sous Linux : décodage, mixeur, remplissage de l'anneau, dérive du casque, sélection, push-to-talk, prise pour l'enregistreur, cœur `engine::Core` |
+| `crates/lc-audio` | Tout le moteur sans OS ni `unsafe` (`forbid(unsafe_code)`), testé sous Linux : décodage (en flux ou entier), anneau d'alimentation d'un son (`feed`), mixeur, remplissage de l'anneau, dérive du casque, sélection, push-to-talk, prise pour l'enregistreur, cœur `engine::Core` |
 | `crates/lc-win-audio` | Les appels Windows du moteur : `render.rs` (flux WASAPI partagé du casque, `RenderStream`), `devices.rs` (`render_devices`, liste des sorties), `input.rs` (`SendInput` par scan code), `keys.rs` (table `KeyboardEvent.code` → scan code, compilée partout), `clock.rs` (QPC, `MmcssScope`, timer haute résolution) |
 | `apps/lc-overlay/src/soundboard/sync.rs` | Lecture de `GET /overlay/soundboard`, comparaison de deux instantanés, ordre de lecture, raccourcis de la soundboard |
-| `apps/lc-overlay/src/soundboard/cache.rs` | Fichiers des sons sur disque, téléchargements, sons décodés en mémoire |
+| `apps/lc-overlay/src/soundboard/sounds.rs` | Les sons tels que l'appareil les voit (`ready`, `pending`, `failed`), l'URL que chacun lit, leur volume mesuré, les arrêts ; aucun fichier. Suppression de l'ancien dossier de cache |
+| `apps/lc-overlay/src/soundboard/stream.rs` | Un son lu pendant qu'il arrive : `HttpSource` (lecture HTTP au fil de l'eau), `play` (décodage dans l'anneau, remise au moteur) |
 | `apps/lc-overlay/src/soundboard/engine.rs` | Le fil de mélange : `Io` (la couche OS), `WinIo` sous Windows, `NullIo` ailleurs et dans les tests |
 | `apps/lc-overlay/src/soundboard/devices.rs` | Quand ouvrir l'anneau de l'APO et le casque (`Opened`, derrière le trait `Devices`) : la règle se teste sans OS, `WinDevices` n'est que les appels |
 | `apps/lc-overlay/src/soundboard/mod.rs` | État partagé, interface du contrat (`dispatch`, `bindings`, `mix_tap`), synchro, événements |
@@ -28,16 +29,37 @@ est dans `lc-win-audio`.
 
 Tout tourne en `f32` stéréo entrelacé à 48 kHz (`lc_audio::RATE`, `CHANNELS`).
 
-- **Décodage** (`decode.rs`) : symphonia (MP3, AAC dans MP4, piste son d'une vidéo MP4), puis
-  rubato vers 48 kHz. Mono copié des deux côtés, plus de deux canaux réduits à gauche et droite
-  avec le centre à −3 dB. Un son est borné à `MAX_CLIP_SECONDS` (10 min, `Clip::truncated`) ; un
-  paquet illisible est sauté, un flux coupé garde ce qui précède, un fichier dont rien ne se
+- **Décodage** (`decode.rs`) : symphonia (MP3, AAC dans MP4 ou en ADTS, piste son d'une vidéo
+  MP4), puis rubato vers 48 kHz. Mono copié des deux côtés, plus de deux canaux réduits à gauche
+  et droite avec le centre à −3 dB. Deux façons de lire un fichier :
+  - **en flux** (`decode_stream`, ce que joue la soundboard) : le fichier est lu au fur et à
+    mesure, chaque bloc décodé est rééchantillonné à 48 kHz stéréo de façon incrémentale et
+    remis à un `sink` qui répond `Flow::More` ou `Flow::Stop` (arrêt immédiat). Seul le bloc
+    en cours est tenu : un fichier de n'importe quelle longueur prend la même mémoire, sans
+    limite de durée. Les blocs mis bout à bout sont ceux que donne `decode_bytes` pour le même
+    fichier ;
+  - **entier** (`decode_bytes`, `Clip` : sons courts et tests) : borné à `MAX_CLIP_SECONDS`
+    (10 min, `Clip::truncated`).
+
+  Un paquet illisible est sauté, un flux coupé garde ce qui précède, un fichier dont rien ne se
   décode est refusé. Échantillons non finis remis à zéro.
+- **Alimentation d'un son** (`feed.rs`, `feed(capacity_frames)` → `FeedWriter` / `FeedReader`) :
+  l'anneau par lequel passe un son lu en flux, un écrivain (le fil de décodage) et un lecteur
+  (le fil de mélange), en atomiques, sans verrou ni allocation après sa création. Sa taille est
+  fixe : l'écrivain attend de la place (`free_frames`) au lieu de grandir. L'écrivain dit quand
+  le son est entier (`finish`, ou en étant lâché : le son finit après ce qu'il a écrit) ; un
+  lecteur lâché (son arrêté, coupé ou oublié) est vu par l'écrivain (`is_abandoned`), qui arrête
+  le téléchargement. Un anneau à sec avant la fin (`Next::Wait`) est un réseau en retard, pas la
+  fin : le son reprend quand les trames reviennent.
 - **Mixeur** (`mixer.rs`) : mode **couper** (un nouveau son arrête les autres) ou **superposer**
   (au plus 16 voix, la plus ancienne part en premier). Un son relancé recommence. Arrêt, coupure,
   pause et reprise passent par un fondu de 5 ms (`FADE_FRAMES`) ; un son démarre tel quel. Gain
   par son jusqu'à 200 %, sortie toujours finie et dans `[-1, 1]`. Les fondus se calculent sur des
-  compteurs de trames : le mixage ne dépend pas du découpage des rendus.
+  compteurs de trames : le mixage ne dépend pas du découpage des rendus. Une voix joue un
+  `Sound` : `Sound::Clip` (tenu entier) ou `Sound::Feed` (lu dans un anneau `feed`, avec la
+  durée annoncée par le serveur, 0 si inconnue) ; un `Feed` à sec est muet jusqu'au retour des
+  trames, et ses trames sont libérées à mesure qu'elles sont jouées. `Mixer::replay` ne rejoue
+  qu'un `Clip` : un `Feed` est relancé par l'overlay, qui le récupère à nouveau.
 - **Remplissage du micro** (`fill.rs`, `FillController`) : un par lecteur de l'APO (un micro
   équipé dans un mode de traitement), qui garde l'anneau de ce lecteur environ 30 ms en avance
   (marge qui grandit après un manque, 120 ms au plus, et repart de 30 ms pour un nouveau
@@ -101,7 +123,7 @@ les tests.
 - **Overlay tué** : plus de battement ; l'APO repasse le micro tel quel après
   `PRODUCER_TIMEOUT_MS` (250 ms, `lc-mic-ring`).
 
-## Synchro et cache
+## Synchro et lecture en flux
 
 - **Synchro** : `GET /overlay/soundboard` de la guilde active, au démarrage, au changement de
   guilde active, à la reconnexion ou au changement du board de cette guilde, et sur
@@ -116,19 +138,57 @@ les tests.
   Les sons retirés sont oubliés par le moteur (arrêtés s'ils jouent).
 - **Ordre de lecture** (suivant, précédent) : les catégories dans leur ordre avec leurs sons, puis
   les sons sans catégorie.
-- **Cache disque** : `%LOCALAPPDATA%\<identifiant de l'app>\soundboard-cache` (à côté de la
-  configuration d'une instance isolée), un fichier `<assetId>.media` par son — `assetId` limité à
-  `[A-Za-z0-9_-]{1,128}`, rien ne sort du dossier. Téléchargement un par un (500 Mio au plus par
-  fichier) dans `<assetId>.part` puis renommé. Erreurs réseau, 5xx, 429 et 403 (URL signée
-  expirée) : nouvel essai à la synchro suivante ; les autres : « failed » pour la session.
-  Au-delà de 2 Gio, les fichiers les plus anciens partent, jamais ceux de la soundboard active
-  ni le `.part` en cours.
-- **Sons décodés** : un fil de décodage, budget mémoire de 512 Mio (LRU). Un son demandé passe
-  devant les préchargements ; un préchargement n'évince jamais un son déjà décodé. Un fichier
-  illisible est supprimé et le son passe « failed ».
-- **Jouer un son pas encore sur disque** : erreur `not_cached` (le board le grise grâce à
-  `overlay://soundboard-cache`) ; aléatoire, suivant et précédent ne choisissent que des sons
-  prêts.
+- **Rien n'est stocké** : la synchro ne télécharge aucun son. Elle garde seulement, par son, son
+  `assetId`, l'URL signée à lire et l'état montré au board (`sounds.rs`, `Sounds::track`). Un
+  son n'est récupéré qu'au moment où il est joué, et rien n'en reste après : ni fichier sur le
+  disque, ni échantillons en mémoire.
+- **États des sons** (`ItemState`, `soundboard_cache_get` et `overlay://soundboard-cache`) :
+  `ready` (jouable), `pending` (le serveur convertit encore le média, `processing`) ou `failed`
+  (import en échec côté serveur, fichier que cette version ne sait pas décoder, ou pas de
+  fichier du tout : un direct, un item sans asset). Un fichier illisible n'est marqué `failed`
+  qu'après une lecture qui échoue au décodage, pour la session ; le son retente sa chance s'il
+  quitte la soundboard puis y revient. Une erreur réseau ou HTTP ne change pas l'état.
+- **Ce qu'un son lit** : `audioUrl` quand le serveur la donne (pour une vidéo, la piste son seule
+  en ADTS, extraite par ffmpeg sans réencodage et envoyée au fur et à mesure : l'image n'est
+  jamais téléchargée), sinon `mediaUrl` (serveur plus ancien).
+- **Une lecture** (appui sur un raccourci, clic sur le board, aperçu) : un fil
+  `soundboard-stream` à lui, lancé sans bloquer l'appelant :
+  1. **Signature** : si l'URL expire dans moins de 60 s (`RESIGN_MARGIN_MS`,
+     d'après `mediaUrlExpiresAt`), une synchro la signe à nouveau avant l'ouverture (attente
+     d'au plus `RESIGN_WAIT`) ; un 401 ou un 403 à l'ouverture (`FetchError::Expired`) fait la
+     même chose **une fois**, puis l'URL re-signée est ouverte. Un second refus n'est pas
+     retenté.
+  2. **Lecture HTTP au fil de l'eau** (`stream::HttpSource`, client partagé `shared_client`
+     pour garder la connexion ouverte d'une lecture à l'autre) : seul le tampon de la réponse
+     est tenu. Quand le serveur annonce `Accept-Ranges: bytes` et une longueur, une connexion
+     coupée reprend à l'octet où elle s'est arrêtée par une requête `Range` (au plus
+     `MAX_REOPENS` reprises par son), et un saut demandé par le décodeur aussi ; un petit saut
+     en avant (`SKIP_BYTES`) lit et jette les octets sur la même connexion. Un serveur qui
+     répond `200` à une requête `Range` est refusé plutôt que relu depuis le début. Délai de
+     20 s par lecture (`READ_TIMEOUT`, appliqué à chaque lecture, pas au son entier). Sans
+     `Range` (la piste son d'une vidéo, envoyée au fur et à mesure en `200`), une coupure finit
+     le son là où il en est.
+  3. **Décodage bloc par bloc** (`lc_audio::decode::decode_stream`) dans un anneau `feed` d'une
+     seconde (`FEED_FRAMES`, 384 Ko) ; le décodage attend que le moteur fasse de la place.
+  4. **Remise au moteur** (`Command::Play` ou `Command::Preview` avec un `Sound::Feed`) dès
+     que 100 ms sont prêtes (`START_FRAMES`) ; un son plus court part à la fin de son
+     décodage. Ce qui a été décodé avant une coupure du flux est joué. Un arrêt arrivé entre la
+     demande et la remise l'emporte (voir `soundboard_stop` plus bas).
+  5. **Fin** : le son est décodé jusqu'au bout, ou le moteur l'a lâché (arrêt, coupure par un
+     autre son en mode couper, son oublié par la synchro, fermeture de l'overlay) : le fil le
+     voit (`is_abandoned`) et coupe le téléchargement. Le moteur lit l'anneau ; à sec, il joue
+     du silence jusqu'au retour des trames.
+- **Mémoire** : aucun son au repos ; environ 384 Ko par son en cours de lecture, quelle que soit
+  sa longueur.
+- **Rejouer** (`Replay`) relance le dernier son joué (pas un aperçu) en le récupérant à
+  nouveau ; rien sans son joué auparavant. **Aléatoire, suivant et précédent** ne choisissent
+  que des sons `ready`.
+- **Jouer un son qui n'est pas `ready`** : erreur `not_cached` (le nom reste celui du contrat ;
+  le board le grise grâce à `overlay://soundboard-cache`).
+- **Ancien cache** : les versions précédentes téléchargeaient chaque son dans
+  `%LOCALAPPDATA%\<identifiant de l'app>\soundboard-cache` (à côté de la configuration d'une
+  instance isolée) ; ce dossier est supprimé au démarrage (`sounds::remove_leftover_cache`, qui
+  ne supprime qu'un dossier nommé `soundboard-cache`).
 
 ## Volume des sons dans le micro
 
@@ -140,10 +200,13 @@ réglage par son. Ce gain se choisit de deux façons (`soundboard.micMode`).
 - **Suivre ma voix** (`"voice"`, défaut) : `gain = voix − référence des sons + écart`, en dB, au
   plus +12 dB (`MAX_MIC_GAIN_DB`, le maximum de l'APO). L'écart (`micOffsetDb`) va de −20 à
   +12 dB, 0 par défaut. Tant que la voix est inconnue (`voiceLufs` à `null`), le gain est 0 dB.
-- **Référence des sons** (`sound_reference`) : la médiane du volume dans le micro
-  (`lc_audio::loudness::mic_loudness`, le mélange mono que reçoit l'APO) des sons décodés de la
-  synchro en cours, un par fichier ; −21 LUFS (`SOUND_MIC_LUFS`) tant qu'aucun n'est mesuré. Le
-  moteur n'est reconfiguré que quand elle bouge d'au moins 0,5 dB (`REFERENCE_STEP_DB`).
+- **Référence des sons** (`sound_reference`) : la médiane du volume dans le micro (le mélange
+  mono que reçoit l'APO) des sons de la synchro en cours, un par fichier ; −21 LUFS
+  (`SOUND_MIC_LUFS`) tant qu'aucun n'est mesuré. Ce volume se mesure pendant la lecture
+  (`lc_audio::loudness::SoundLoudness`, même valeur que `mic_loudness` sur le son entier), et
+  n'est retenu que pour un son joué en entier (pas arrêté ni refusé) ; seuls ces nombres sont
+  gardés, jamais les échantillons, et un son qui quitte la soundboard emporte le sien. Le moteur
+  n'est reconfiguré que quand la référence bouge d'au moins 0,5 dB (`REFERENCE_STEP_DB`).
 - **Fixe** (`"fixed"`) : le gain est le réglage (`micGainDb`), de −40 à +12 dB par pas de 1 dB,
   ou `null` pour muet ; la voix est ignorée.
 - Le casque garde son propre gain (`monitorGainDb`), de −40 à +6 dB ou `null` pour muet.
@@ -299,8 +362,10 @@ pub fn bindings(app: &AppHandle<Wry>) -> Vec<SoundboardBinding>;
 pub fn mix_tap(app: &AppHandle<Wry>) -> Option<lc_audio::tap::MixTap>;
 ```
 
-- `dispatch` depuis le fil des raccourcis (P5) : une action qui échoue (son pas en cache, aucun
-  moteur) est journalisée, jamais remontée.
+- `dispatch` depuis le fil des raccourcis (P5) : une action qui échoue (son pas `ready`, aucun
+  moteur) est journalisée, jamais remontée ; elle ne bloque jamais : le son est récupéré et
+  décodé dans son propre fil (`soundboard-stream`), et un échec de récupération ou de décodage
+  n'est que journalisé (plus l'état `failed` pour un fichier illisible).
 - `bindings` : un raccourci par son qui en a un (libellé : son titre), puis un par catégorie
   avec un raccourci aléatoire (libellé : le nom de la catégorie), tirés de la dernière synchro.
 - `reapply_for_session(app)` est appelé après chaque synchro qui change la soundboard, y compris
@@ -335,11 +400,14 @@ pub fn mix_tap(app: &AppHandle<Wry>) -> Option<lc_audio::tap::MixTap>;
 | `soundboard_outputs_get` | `{}` | `{ outputs: [{ id, name, default }] }` |
 
 - `Playback = { playing: [{ itemId, positionMs, durationMs, paused }], mode: "cut" | "overlap" }`.
-- `soundboard_stop` annule aussi les sons et aperçus demandés qui attendent encore leur décodage :
-  aucun ne démarre après l'arrêt (le son décodé reste en mémoire pour la prochaine lecture). Un
-  son décodé juste avant l'arrêt mais pas encore remis au moteur ne part pas non plus :
-  l'annulation et l'envoi de `Stop` se font sous le verrou du cache, et la remise d'un son
-  décodé vérifie sous ce même verrou qu'aucune annulation n'est venue depuis son décodage.
+  Pour un son lu en flux, `durationMs` est la durée annoncée par le serveur (`durationSec`), 0
+  quand elle est inconnue.
+- `soundboard_stop` annule aussi les sons et aperçus demandés qui ne sont pas encore remis au
+  moteur (URL en cours d'ouverture, premiers 100 ms en cours de décodage) : aucun ne démarre
+  après l'arrêt. L'arrêt compte une annulation et envoie `Stop` sous le verrou de `Sounds`
+  (`cancel_plays_then`), et la remise d'un son vérifie sous ce même verrou qu'aucune annulation
+  n'est venue depuis sa demande (`unless_cancelled`) : elle passe avant les deux, ou jamais. Le
+  son refusé arrête son téléchargement.
 - `overlay://soundboard-playback` (`Playback`), `overlay://soundboard-cache` (même charge que
   `soundboard_cache_get`), `overlay://soundboard-changed` (`{ guildId }`).
 - `soundboard_outputs_get` **n'est pas dans le contrat** : la section de réglages en a besoin pour
@@ -367,7 +435,7 @@ pub fn mix_tap(app: &AppHandle<Wry>) -> Option<lc_audio::tap::MixTap>;
   son stéréo large s'y lit comme l'entendent les amis, et un son dont les deux côtés s'annulent
   n'y montre rien. Aucun autre chemin n'ouvre le micro.
 - Aperçu (`soundboard_preview`, hors contrat : le son de test des réglages) : un son du soundboard
-  actif, trouvé comme pour `soundboard_play` (mêmes erreurs, même cache), joué dans un mélangeur à
+  actif, trouvé et lu en flux comme pour `soundboard_play` (mêmes erreurs), joué dans un mélangeur à
   part (un aperçu à la fois : un nouveau remplace le précédent ; `soundboard_stop` l'arrête aussi).
   Il va **dans le casque seulement**, au volume du casque (à 0 dB quand ce volume est muet :
   `monitorGainDb` à `null` coupe les sons, pas l'aperçu, qui a son propre gain `preview_gain` dans
@@ -426,6 +494,28 @@ sans cette carte, par son caractère sur un clavier américain.
   `tone-440L-1000R-48k.m4a` (AAC stéréo 48 kHz, 440 Hz à gauche, 1000 Hz à droite),
   `video-660-mono-32k.mp4` (image H.264 puis son AAC mono 32 kHz), `video-silent.mp4` (image
   sans son).
+- `crates/lc-audio/src/feed.rs` (tests en fin de module) : ordre des trames à travers le
+  bouclage de l'anneau, l'écrivain n'écrase jamais ce qui n'est pas lu, anneau à sec qui attend
+  la fin, écrivain lâché qui finit le son après ses trames, lecteur lâché vu par l'écrivain,
+  échantillons rendus finis et bornés.
+- `apps/lc-overlay/src/soundboard/stream.rs` : un son lu en flux donne les mêmes échantillons
+  que `decode_bytes` sur le fichier entier (donc `decode_stream` contre le décodage complet) et
+  le même volume que `mic_loudness` ; l'anneau ne tient jamais plus de `FEED_FRAMES` ; un son
+  lâché arrête la lecture du fichier avant sa fin ; un son refusé n'est plus décodé ; un son
+  plus court que `START_FRAMES` part entier ; un fichier qui n'est pas un son le dit.
+  `HttpSource` contre un petit serveur HTTP local : lecture au fil de l'eau, reprise par `Range`
+  après une connexion coupée, saut lointain par `Range` et saut court lu sur place, serveur qui
+  ignore `Range` refusé, 401/403, 404 et 5xx distingués, URL non HTTP refusée.
+- `apps/lc-overlay/src/soundboard/sounds.rs` : emplacement de l'ancien dossier de cache, sa
+  suppression (et rien d'autre), `audioUrl` préférée à `mediaUrl`, états `ready` / `pending` /
+  `failed`, fichier illisible `failed` mais pas un échec réseau, volume gardé seulement pour un
+  son joué en entier, arrêt qui l'emporte sur un démarrage en route.
+- `apps/lc-overlay/src/soundboard/mod.rs` : de bout en bout sur un faux serveur (`Opener` de
+  test) et le moteur sur `NullIo` — rien n'est récupéré avant une lecture, chaque lecture
+  récupère le son à nouveau et « Rejouer » relance le dernier, une vidéo ne lit que sa piste
+  son, URL expirée re-signée une fois, URL proche de l'expiration re-signée avant l'ouverture,
+  fichier illisible signalé au board, arrêt qui annule les sons en cours de décodage ou de
+  remise, l'ancien dossier de cache n'est jamais recréé.
 - `apps/lc-overlay/src/soundboard/devices.rs` : la règle d'ouverture sur un faux `Devices` ;
   `engine.rs` : le fil de mélange sur `NullIo`, et sous Windows `WinDevices` sur les vrais
   appareils (une sortie inconnue est introuvable, l'anneau est là ou introuvable).
@@ -443,6 +533,9 @@ sans cette carte, par son caractère sur un clavier américain.
   pour la relâcher. Un arrêt normal la relâche.
 - **Client du micro en mode RAW** : le slot MFX n'est pas traversé, la soundboard n'y est pas
   entendue (limite de la P2).
+- **Lecture en flux** (choix produit : aucun stockage) : un son part 0,2 à 0,4 s après l'appui
+  (réseau, plus les 100 ms tamponnées), chaque lecture est un téléchargement, et sans serveur
+  joignable aucun son ne joue.
 
 ## Matrice manuelle
 

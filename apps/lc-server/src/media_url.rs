@@ -166,6 +166,34 @@ pub fn sign_board_url(
     ))
 }
 
+/// Builds the absolute URL of the sound alone of a board media, signed for a
+/// client.
+///
+/// ```text
+/// {apiUrl}/overlay/media-board/media/{assetId}/audio?clientId={clientId}&exp={exp}&sig={hex}
+/// ```
+///
+/// Same signature as [`sign_board_url`] (`board:{assetId}`): the media URL and
+/// the sound URL of one asset, client and expiry carry the same `sig`, and
+/// either route checks it with [`verify_board`].
+pub fn sign_board_audio_url(
+    secret: &[u8],
+    api_url: &str,
+    asset_id: &str,
+    client_id: &str,
+    exp_sec: u64,
+) -> Result<String, MediaUrlError> {
+    let signature = sign_board(secret, asset_id, client_id, exp_sec)?;
+    Ok(format!(
+        "{}/overlay/media-board/media/{}/audio?clientId={}&exp={}&sig={}",
+        api_url.trim_end_matches('/'),
+        asset_id,
+        client_id,
+        exp_sec,
+        signature
+    ))
+}
+
 /// Signed key of a live relay (`live:{jobId}`).
 #[must_use]
 pub fn live_signature_key(job_id: &str) -> String {
@@ -324,6 +352,24 @@ mod tests {
             &playback
         ));
         assert_eq!(board_signature_key(ASSET), format!("board:{ASSET}"));
+    }
+
+    #[test]
+    fn board_audio_url_carries_the_board_signature_of_its_media_url() {
+        let media = sign_board_url(SECRET, "https://api.example.test/", ASSET, CLIENT, EXP)
+            .expect("URL board signée");
+        let audio = sign_board_audio_url(SECRET, "https://api.example.test/", ASSET, CLIENT, EXP)
+            .expect("URL du son signée");
+        assert!(audio.starts_with(&format!(
+            "https://api.example.test/overlay/media-board/media/{ASSET}/audio?clientId={CLIENT}&exp={EXP}&sig="
+        )));
+        // Same signature as the media URL: no new namespace.
+        let signature = audio.rsplit("sig=").next().expect("signature");
+        assert_eq!(Some(signature), media.rsplit("sig=").next());
+        assert!(verify_board(SECRET, ASSET, CLIENT, EXP, signature));
+        assert!(!verify_board(SECRET, ASSET, CLIENT, EXP + 1, signature));
+        let other_client = "9f8e7d6c-5b4a-4321-8fed-cba987654321";
+        assert!(!verify_board(SECRET, ASSET, other_client, EXP, signature));
     }
 
     #[test]

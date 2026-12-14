@@ -40,14 +40,20 @@ export const ERROR_MESSAGES = {
 
 // Refusals of the shell's engine. `not_cached` and `unknown_item` answer one
 // sound (`soundboard_play`) and a pick among several (random, next,
-// previous) alike: the message depends on what was asked.
+// previous) alike: the message depends on what was asked. Nothing of a sound
+// is kept on this device: it is fetched while it plays, so `not_cached` means
+// the sound is not ready (the server still converts it, or it failed), never
+// a file still coming to this device.
 const NO_ENGINE_MESSAGE = 'Le moteur audio n’est pas prêt : vérifie le micro de la soundboard dans les Paramètres.';
 const SOUND_MESSAGES = {
   // The engine's copy of the soundboard does not have it (yet).
   unknown_item: 'Ce son n’est pas encore synchronisé sur cet appareil : réessaie dans un instant.',
-  not_cached: 'Ce son est encore en téléchargement sur cet appareil : réessaie dans un instant.',
-  failed: 'Ce son n’a pas pu être téléchargé sur cet appareil : il ne peut pas y être joué.',
-  // The server's import of the media failed: no device will ever have it.
+  // `pending`: the server still converts the media.
+  not_cached: 'Ce son est encore en préparation sur le serveur : réessaie dans un instant.',
+  // `failed` without a failed import: the overlay cannot read its file, or
+  // the media has no file (a live).
+  failed: 'Ce son ne peut pas être joué : son fichier est absent ou illisible par l’overlay.',
+  // The server's import of the media failed: no device will ever play it.
   importFailed: 'L’import de ce média n’a pas abouti : il ne peut pas être joué.',
 };
 const PICK_MESSAGES = {
@@ -55,8 +61,8 @@ const PICK_MESSAGES = {
   emptyCategory: 'Cette catégorie n’a aucun son.',
   // The soundboard shown has sounds, the engine's copy none yet.
   unknown_item: 'Les sons ne sont pas encore synchronisés sur cet appareil : réessaie dans un instant.',
-  not_cached: 'Aucun son n’est prêt sur cet appareil : ils sont en téléchargement ou indisponibles ici.',
-  notCachedCategory: 'Aucun son de cette catégorie n’est prêt sur cet appareil : ils sont en téléchargement ou indisponibles ici.',
+  not_cached: 'Aucun son n’est prêt : ils sont en préparation sur le serveur ou indisponibles.',
+  notCachedCategory: 'Aucun son de cette catégorie n’est prêt : ils sont en préparation sur le serveur ou indisponibles.',
 };
 
 // Where a shortcut already lives (`source` of the shell's shortcut plan).
@@ -352,8 +358,9 @@ export function commandErrorCode(error) {
 
 // `context`: `pick` for random, next and previous, `category` when the pick
 // keeps to one category, `empty` when the soundboard (or that category) shown
-// has no sound, `failed` when the sound asked is unavailable on this device,
-// `importFailed` when it is because the server's import of the media failed.
+// has no sound, `failed` when the sound asked cannot be played (its file is
+// missing or unreadable by the overlay), `importFailed` when it is because
+// the server's import of the media failed.
 export function playErrorMessage(code, context = {}) {
   if (code === 'no_engine') {
     return NO_ENGINE_MESSAGE;
@@ -453,9 +460,10 @@ export function cacheStateOf(cache, itemId) {
   return CACHE_STATES.has(value) ? value : null;
 }
 
-// What the pad of `entry` says of its file: `pending` on its way, `failed` a
-// file this device could not fetch, `importFailed` a media whose import
-// failed on the server (`item.failed`), which no device will have; null when
+// What the pad of `entry` says of its sound (fetched while it plays, never
+// kept here): `pending` a media the server still converts, `failed` a file
+// missing or unreadable by the overlay, `importFailed` a media whose import
+// failed on the server (`item.failed`), which no device will play; null when
 // it is ready or not known yet.
 export function padCacheState(cache, entry) {
   const value = cacheStateOf(cache, entry && entry.itemId);

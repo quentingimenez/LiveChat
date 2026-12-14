@@ -88,7 +88,7 @@ test('a click on a sound plays it, an engine refusal is a toast', async () => {
   shell.answers.set('soundboard_play', 'not_cached');
   pad('s-door').querySelector('.sb-pad-play').click();
   await settle();
-  assert.ok(toastMessages().some((message) => /téléchargement/.test(message)));
+  assert.ok(toastMessages().some((message) => /en préparation sur le serveur/.test(message)), toastMessages().join(' | '));
 });
 
 test('the transport buttons send their commands', async () => {

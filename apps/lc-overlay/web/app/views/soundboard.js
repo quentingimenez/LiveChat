@@ -419,7 +419,8 @@ function syncPad(node) {
   if (fill) {
     paintFill(fill, itemId, playing);
   }
-  // Said like the status line: a failed import is not a file missing here.
+  // Said like the status line: a failed import is not a file the overlay
+  // cannot read.
   const cached = padCacheState(store.cache, entryOf(itemId));
   node.classList.toggle('is-pending', cached === 'pending');
   node.classList.toggle('is-failed', cached === 'failed');
@@ -437,10 +438,10 @@ function cacheText() {
   const summary = cacheSummary(store.cache, store.soundboard.entries);
   const parts = [];
   if (summary.pending > 0) {
-    parts.push(`${summary.pending} son${summary.pending > 1 ? 's' : ''} en téléchargement`);
+    parts.push(`${summary.pending} son${summary.pending > 1 ? 's' : ''} en préparation`);
   }
   if (summary.failed > 0) {
-    parts.push(`${summary.failed} indisponible${summary.failed > 1 ? 's' : ''} ici`);
+    parts.push(`${summary.failed} indisponible${summary.failed > 1 ? 's' : ''}`);
   }
   if (summary.importFailed > 0) {
     const plural = summary.importFailed > 1 ? 's' : '';
@@ -1319,8 +1320,9 @@ function toolbar(access) {
   );
 }
 
-// The state line under the toolbar: lost shortcuts, the engine's downloads,
-// how sounds mix, and how full the soundboard is.
+// The state line under the toolbar: lost shortcuts, the sounds the server
+// still prepares or that cannot play, how sounds mix, and how full the
+// soundboard is.
 function statusLine() {
   const lostCount = store.lostCount();
   const { entries } = store.soundboard;

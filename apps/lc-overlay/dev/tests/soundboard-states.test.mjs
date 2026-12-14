@@ -13,8 +13,9 @@
 //    a search without result each say what is going on and what to do;
 //  - the control room bar says what plays, for how long, paused or not, how
 //    many sounds overlap and how they mix;
-//  - the status line counts the sounds, the downloads, the failures and the
-//    lost shortcuts (singular and plural);
+//  - the status line counts the sounds, those the server still prepares, the
+//    failures and the lost shortcuts (singular and plural); a pending sound
+//    reads « en préparation », never as a download to this device;
 //  - sections and pads show their names, counts, durations, volumes,
 //    favorites, shortcuts (lost or not) and pictures.
 
@@ -512,7 +513,7 @@ test('the sound count is singular for one sound and has no cap', async () => {
   assert.ok(!count.textContent.includes('/'), 'no cap shown');
 });
 
-test('the status line counts sounds, downloads, failures and lost shortcuts', async () => {
+test('the status line counts sounds, sounds in preparation, failures and lost shortcuts', async () => {
   await open();
   const count = viewRoot.querySelector('.sb-count');
   assert.equal(count.textContent, '4 sons');
@@ -523,11 +524,11 @@ test('the status line counts sounds, downloads, failures and lost shortcuts', as
   assert.equal(viewRoot.querySelector('.sb-lost'), null);
 
   emit('overlay://soundboard-cache', { items: { 's-bruh': 'pending' } });
-  assert.equal(viewRoot.querySelector('.sb-cache').textContent, '1 son en téléchargement');
+  assert.equal(viewRoot.querySelector('.sb-cache').textContent, '1 son en préparation');
   emit('overlay://soundboard-cache', { items: { 's-bruh': 'pending', 's-door': 'pending', 's-boom': 'failed' } });
-  assert.equal(viewRoot.querySelector('.sb-cache').textContent, '2 sons en téléchargement, 1 indisponible ici');
+  assert.equal(viewRoot.querySelector('.sb-cache').textContent, '2 sons en préparation, 1 indisponible');
   emit('overlay://soundboard-cache', { items: { 's-door': 'failed', 's-boom': 'failed' } });
-  assert.equal(viewRoot.querySelector('.sb-cache').textContent, '2 indisponibles ici');
+  assert.equal(viewRoot.querySelector('.sb-cache').textContent, '2 indisponibles');
 
   emit('overlay://shortcut-conflicts', [LOST_SOUND]);
   await settle();
@@ -537,8 +538,8 @@ test('the status line counts sounds, downloads, failures and lost shortcuts', as
   assert.equal(viewRoot.querySelector('.sb-lost').textContent, '2 raccourcis inactifs');
 });
 
-// A media whose import failed on the server is neither on its way nor a file
-// this device failed to fetch.
+// A media whose import failed on the server is neither still prepared by the
+// server nor a file the overlay cannot read.
 test('the status line counts a failed import apart', async () => {
   shell.body = () => {
     const body = soundboardBody();
@@ -549,7 +550,7 @@ test('the status line counts a failed import apart', async () => {
   };
   await open();
   emit('overlay://soundboard-cache', { items: { 's-bruh': 'pending', 's-door': 'failed', 's-loose': 'failed' } });
-  assert.equal(viewRoot.querySelector('.sb-cache').textContent, '1 son en téléchargement, 1 indisponible ici, 1 import échoué');
+  assert.equal(viewRoot.querySelector('.sb-cache').textContent, '1 son en préparation, 1 indisponible, 1 import échoué');
   // Each pad says which one it is, like the status line.
   const marks = () =>
     Object.fromEntries(
@@ -574,21 +575,57 @@ test('the status line counts a failed import apart', async () => {
   });
 });
 
+// The soundboard stylesheet without its comments, and the body of the one rule
+// that lists `selector`.
+function soundboardCss() {
+  return readFileSync(new URL('../../web/app/styles/soundboard.css', import.meta.url), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+}
+
+function rule(selector) {
+  const blocks = [...soundboardCss().matchAll(/([^{}]+)\{([^}]*)\}/g)];
+  const found = blocks.filter(([, selectors]) => selectors.split(',').map((part) => part.trim()).includes(selector));
+  assert.equal(found.length, 1, `one rule for ${selector}`);
+  return found[0][2];
+}
+
 // The pad of a failed import says it in the words of the board's card; a
-// file this device could not fetch is said to be missing here only.
-test('a pad tells a failed import from a file missing on this device', () => {
-  const css = readFileSync(new URL('../../web/app/styles/soundboard.css', import.meta.url), 'utf8');
-  const rule = (selector) => {
-    const blocks = [...css.replace(/\/\*[\s\S]*?\*\//g, '').matchAll(/([^{}]+)\{([^}]*)\}/g)];
-    const found = blocks.filter(([, selectors]) => selectors.split(',').map((part) => part.trim()).includes(selector));
-    assert.equal(found.length, 1, `one rule for ${selector}`);
-    return found[0][2];
-  };
+// file the overlay cannot read (or a media without file) is unavailable.
+test('a pad tells a failed import from a file the overlay cannot play', () => {
   assert.match(rule('.sb-pad.is-import-failed .sb-pad-meta::after'), /content:\s*'Import échoué'/);
   assert.match(rule('.sb-pad.is-import-failed .sb-pad-meta::after'), /color:\s*var\(--red-text\)/);
-  assert.match(rule('.sb-pad.is-failed .sb-pad-meta::after'), /content:\s*'Indisponible ici'/);
+  assert.match(rule('.sb-pad.is-failed .sb-pad-meta::after'), /content:\s*'Indisponible'/);
   assert.match(rule('.sb-pad.is-import-failed .sb-pad-meta'), /display:\s*flex/, 'the mark shows on a pad without duration');
   assert.match(rule('.sb-pad.is-import-failed .sb-pad-art'), /opacity:\s*0\.55/);
+});
+
+// Nothing of a sound is kept on this device: it is fetched while it plays.
+// A `pending` sound is one the server still converts, so its pad, the status
+// line and the refusal of a click say « en préparation », never a download to
+// this device.
+test('a pending sound is announced in preparation, never as a download', async () => {
+  await open();
+  emit('overlay://soundboard-cache', { items: { 's-bruh': 'pending' } });
+  assert.ok(pad('s-bruh').classList.contains('is-pending'));
+  const status = viewRoot.querySelector('.sb-cache').textContent;
+  assert.equal(status, '1 son en préparation');
+  assert.doesNotMatch(status, /télécharg|appareil/i);
+
+  assert.match(rule('.sb-pad.is-pending .sb-pad-meta::after'), /content:\s*'En préparation…'/);
+  // No mark the stylesheet draws on a pad speaks of a download or of « ici ».
+  const marks = [...soundboardCss().matchAll(/content:\s*'([^']*)'/g)].map(([, text]) => text);
+  assert.ok(marks.includes('En préparation…'), marks.join(' | '));
+  for (const text of marks) {
+    assert.doesNotMatch(text, /télécharg|\bici\b/i, text);
+  }
+
+  shell.answers.set('soundboard_play', 'not_cached');
+  pad('s-bruh').querySelector('.sb-pad-play').click();
+  await settle();
+  const refusals = toastMessages().filter((message) => /n’est prêt|préparation/.test(message));
+  assert.ok(refusals.some((message) => /^Ce son est encore en préparation sur le serveur : réessaie/.test(message)), toastMessages().join(' | '));
+  for (const message of refusals) {
+    assert.doesNotMatch(message, /télécharg|sur cet appareil/i, message);
+  }
 });
 
 // --- Sections and pads ------------------------------------------------------------------

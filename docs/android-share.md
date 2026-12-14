@@ -135,6 +135,7 @@ Coder du projet les contient.
 | Unitaires et propriétés (`android/core`), Robolectric (`android/app`) | `./gradlew verify` | job `android` |
 | Mutation de `android/core` (PIT), chaque survivant tué ou justifié dans `scripts/pitest-report.py` | `./gradlew :core:pitest`, puis depuis la racine du dépôt `python3 android/scripts/pitest-report.py` | job `android` |
 | Bout en bout sur émulateur (`android/app/src/androidTest`) | `./gradlew :app:connectedDebugAndroidTest` | jobs `android (émulateur API 26)` et `android (émulateur API 35)` |
+| Couverture des tests unitaires (JaCoCo, `core` et Robolectric de `app`) : `core/build/reports/jacoco/test/html/` et `app/build/reports/coverage/test/debug/` | `./gradlew coverage` (après `verify`, qui enregistre la couverture) | job `android` (artefact `coverage-android`, sans seuil) |
 | Audit des dépendances livrées dans l'APK (`android/app/gradle.lockfile`) | OSV-Scanner | job `android (audit)` |
 
 ### Changer une dépendance

@@ -219,6 +219,10 @@ jobs:
           Stop-Process -Id $running.Id -Force
           $uninstaller = Get-ChildItem $dir -Filter "uninstall*.exe" | Select-Object -First 1
           if (-not $uninstaller) { Write-Error "désinstalleur absent"; exit 1 }
+          # Icône du projet, pas celle par défaut de NSIS, sur l'installeur et
+          # le désinstalleur (bundle.windows.nsis.installerIcon / uninstallerIcon).
+          node apps/lc-overlay/scripts/check-installer-icon.mjs apps/lc-overlay/icons/icon.ico $installer.FullName $uninstaller.FullName
+          if ($LASTEXITCODE -ne 0) { Write-Error "icône du projet absente de l'installeur ou du désinstalleur"; exit 1 }
           $removal = Start-Process $uninstaller.FullName -ArgumentList "/S" -Wait -PassThru
           if ($removal.ExitCode -ne 0) { Write-Error "désinstallation silencieuse : code $($removal.ExitCode)"; exit 1 }
           if (Test-Path (Join-Path $dir "mic")) { Write-Error "le dossier mic/ reste après la désinstallation"; exit 1 }

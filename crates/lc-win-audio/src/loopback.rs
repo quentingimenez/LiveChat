@@ -621,12 +621,20 @@ mod tests {
         assert_eq!(missing, [0.0f32; 4].as_slice());
     }
 
+    /// Longest wait for the first packets of a capture. On an idle machine
+    /// the first one comes in tens of milliseconds; on the CI's Windows
+    /// runner (no audio output, 4 CPUs) kept busy by 16 spinning
+    /// processes, it came 0.9 to 1.1 s after the capture began, then one
+    /// every 10 ms.
+    const FIRST_PACKET: Duration = Duration::from_secs(10);
+
     /// The capture of this test process, which plays nothing: no sound of
     /// the user is ever captured. Only the plumbing is checked (start,
     /// packets of silence stamped by the performance counter, stop);
-    /// hearing a real application is a manual test. A machine without an
-    /// audio output (the CI's Windows runners) refuses the activation: the
-    /// test then only checks that no output exists and says so.
+    /// hearing a real application is a manual test. The CI's Windows
+    /// runners have no audio output and still capture a process; a machine
+    /// that refuses the activation must have no output either, and the
+    /// test then says so.
     #[test]
     fn capturing_a_silent_process_starts_hears_nothing_and_stops() {
         let packets = Arc::new(AtomicUsize::new(0));
@@ -655,9 +663,9 @@ mod tests {
         });
         let capture = match capture {
             Ok(capture) => capture,
-            // A machine without sound (a CI runner) may refuse the
-            // activation: there is nothing to capture there. With an
-            // output, the capture must start.
+            // Only a machine without sound may refuse the activation:
+            // there is nothing to capture there. With an output, the
+            // capture must start.
             Err(error) => {
                 let outputs = crate::sessions::active_outputs().unwrap_or(0);
                 assert_eq!(outputs, 0, "refused with {outputs} output(s): {error}");
@@ -665,11 +673,17 @@ mod tests {
                 return;
             }
         };
-        std::thread::sleep(Duration::from_millis(300));
+        // A loaded machine delays the first packet: wait for the packets
+        // (about 100 ms of them) rather than for a fixed time.
+        let began = Instant::now();
+        while packets.load(Ordering::Relaxed) < 10 && began.elapsed() < FIRST_PACKET {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert!(capture.is_running());
         assert!(
-            packets.load(Ordering::Relaxed) > 0,
-            "no packet in 300 ms: a silent process still delivers some"
+            packets.load(Ordering::Relaxed) >= 10,
+            "{} packets in {FIRST_PACKET:?}: a silent process still delivers some",
+            packets.load(Ordering::Relaxed)
         );
         let stopping = Instant::now();
         drop(capture);

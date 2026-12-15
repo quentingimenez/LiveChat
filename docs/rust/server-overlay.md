@@ -98,6 +98,7 @@ Conventions appliquées dans tout le module :
 | `GET` | `/overlay/media-board/ingestions` | `Authorization: Bearer` | `media_board.rs:list_ingestions` | `200 {items:[…]}` |
 | `GET` | `/overlay/media-board/media/{assetId}` | URL signée (`clientId`, `exp`, `sig`) | `media_board.rs:get_media` | `200`/`206`, binaire |
 | `GET` | `/overlay/media-board/media/{assetId}/audio` | même URL signée (`board:{assetId}`) | `media_audio.rs:get_media_audio` | son seul : MP3 tel quel (`200`/`206`) ou ADTS en flux (`200`, §7.3 bis) |
+| `GET` | `/overlay/media-board/media/{assetId}/card` | même URL signée (`board:{assetId}`) | `media_card.rs:get_media_card` | image réduite à la taille d'une carte, 384 × 240 (`200`/`206`, §7.3 ter) |
 | `PATCH` | `/overlay/media-board/items/{itemId}` | `Authorization: Bearer` | `media_board.rs:update_item` | `200 {updated:true,item}` |
 | `DELETE` | `/overlay/media-board/items/{itemId}` | `Authorization: Bearer` | `media_board.rs:delete_item` | `200 {deleted}` |
 | `GET` | `/overlay/soundboard` | `Authorization: Bearer` (membre, `ViewBoard`) | `soundboard.rs:get_soundboard` | `200 {guildId,categories,entries,limits}` (§7.7) |
@@ -512,12 +513,21 @@ Payload d'un item (`item_payload`, `media_board.rs:1457-1480`, complété par
   "failed": false,
   "mediaUrl": "https://api…/overlay/media-board/media/<uuid>?clientId=…&exp=…&sig=…",
   "mediaUrlExpiresAt": 1762785600000,
+  "card": { "url": "https://api…/overlay/media-board/media/<uuid image>/card?clientId=…&exp=…&sig=…",
+            "version": 12345 } | null,
   "media": { "id": "<uuid>", "kind": "video", "mime": "video/mp4",
              "durationSec": 30, "width": 1280, "height": 720,
              "isVertical": false, "sizeBytes": 12345,
              "sourceUrl": "https://…", "edited": false }
 }
 ```
+
+`card` est la copie à la taille d'une carte de l'image que la carte montre
+(§7.3 ter) : la pochette d'un audio, la miniature d'une vidéo, l'image
+elle-même. `version` est la taille en octets de cette image, comme
+`thumbnail.version` : elle change quand l'image est réécrite sur place. `null`
+quand la carte n'a pas d'image (audio sans pochette, vidéo sans miniature,
+live) ; l'overlay garde alors son affichage d'avant.
 
 `processing` est vrai tant que l'asset est `PROCESSING` : la carte vient d'un
 ajout issu d'un flux progressif (§7.2) et le média est encore en cours
@@ -998,6 +1008,53 @@ timeout_scope`) ; `audio/aac` n'est jamais compressé
 (`app.rs:compression_predicate`) ; le limiteur le compte dans le budget média
 (`rate_limit.rs:is_media_request`).
 
+### 7.3 ter `GET`/`HEAD /overlay/media-board/media/{assetId}/card` (`media_card.rs:get_media_card`)
+
+L'image d'un média réduite à la taille d'une carte du board. Une carte fait
+environ 232 px de large, alors que l'image qu'elle montre est le média
+lui-même (jusqu'à 1800 px de côté) ou la miniature d'une vidéo (640 à
+1280 px). Un navigateur garde chaque image dessinée à sa taille d'origine : sur
+un board de 285 cartes, 461 Mio d'images décodées pour 33 Mio affichés, et un
+processus GPU de l'overlay qui montait à 1 Go après un défilement complet.
+
+- **mêmes contrôles que §7.3** (`authorize_board_media`) : la signature est
+  celle de l'URL média de l'image (`board:{assetId}`), aucun nouvel espace ;
+- **image** qui a plus de pixels qu'une carte (384 × 240, ou taille inconnue) :
+  sa copie de 384 × 240, remplie puis rognée autour du centre comme le fait
+  `object-fit: cover`, première image d'une image animée. `image/jpeg` pour un
+  JPEG, `image/png` pour tout le reste (la transparence est gardée). Servie
+  comme le média (`Range`, `HEAD`, `Cache-Control: private, max-age=…,
+  immutable`) ;
+- **image pas plus grande qu'une carte**, ou dont la copie ne peut pas être
+  faite (ffmpeg introuvable, fichier illisible) : l'image elle-même, exactement
+  comme §7.3. Une carte ne reste jamais vide parce que sa copie a échoué ;
+- vidéo, audio, live → `404 media_not_found` : leur carte montre leur
+  miniature ou leur pochette, qui est une image avec son propre asset.
+
+Commande (`lc_media::card_picture::build_card_args`, 15 s au plus) :
+
+```text
+ffmpeg -y -hide_banner -nostdin -v error -i <image> -an -sn -dn -frames:v 1 -vf scale=384:240:force_original_aspect_ratio=increase:flags=lanczos,crop=384:240 -q:v 4 -f mjpeg <copie>
+```
+
+(`-c:v png -f image2` à la place de `-q:v 4 -f mjpeg` pour une copie PNG.)
+
+La copie est faite à la première demande et gardée dans
+`<MEDIA_STORAGE_DIR>/cards/<assetId>-<taille>-<date>.<ext>` : la taille et la
+date sont celles du fichier source, donc une image réécrite sur place (la
+miniature choisie dans l'éditeur) reçoit une nouvelle copie. Elle est écrite à
+côté puis renommée. Quatre copies au plus sont faites en même temps
+(`media_card.rs:CARD_RUNS`) : un board ouvert pour la première fois demande
+toutes ses cartes d'un coup. Le dossier `cards/` est à part du stockage : la
+purge des orphelins ne regarde que les fichiers de la racine ; elle supprime
+les copies qui n'ont pas été réécrites depuis 30 jours
+(`lc_media::card_picture::sweep_card_cache`, compteur `card_files` du log
+« purge média terminée »). Le limiteur compte la route dans le budget média.
+
+Le board reçoit l'URL dans `card` (§6.1) et l'overlay la charge pour ses cartes
+(`web/app/core/detail-drawer.js:cardPicture`) ; la fenêtre de détail garde les
+images entières.
+
 ### 7.4 `PATCH /overlay/media-board/items/{itemId}` (`media_board.rs:428`)
 
 - session `INVITE_READ_ONLY` → `403 {"error":"read_only_session"}` (avant la
@@ -1272,6 +1329,28 @@ Son seul d'un média du board (`media_audio_tests.rs`, routeur réel ; `needs ff
 | `a_video_sends_its_aac_track_alone_copied_as_adts` (needs ffmpeg) | ADTS trame par trame sur toute la durée, sans image (ffprobe), taille d'une copie et non d'un réencodage, ni gzip ni `206` |
 | `a_video_whose_sound_is_not_aac_is_encoded_to_aac` (needs ffmpeg) | piste MP3 dans un MP4 → ADTS AAC de la bonne durée |
 | `the_sound_starts_before_ffmpeg_ends_and_a_disconnect_stops_ffmpeg` (needs ffmpeg) | premiers octets pendant que ffmpeg tourne encore ; client parti → ffmpeg arrêté |
+
+Image de carte d'un média du board (`media_card_tests.rs`, routeur réel ; `needs ffmpeg` = ignoré, classé `local`, lancé par `media-ffmpeg.yml`) :
+
+| Test | Couverture |
+|------|------------|
+| `a_picture_no_larger_than_a_card_is_served_as_it_is` | 384 × 240 : mêmes octets et en-têtes que la route média, aucune copie gardée, ffmpeg absent |
+| `a_card_already_made_is_served_without_running_ffmpeg` | copie gardée servie (`image/jpeg`, longueur, `Range` → `206`, `HEAD`, cache jusqu'à l'expiration) ; la route média sert toujours l'image entière |
+| `the_copy_of_a_png_is_a_png` | source PNG de taille inconnue → copie `.png`, `image/png` |
+| `a_picture_whose_copy_cannot_be_made_is_served_whole` | ffmpeg absent → l'image entière (`GET`, `HEAD`), aucun fichier laissé |
+| `a_picture_rewritten_in_place_never_gets_the_copy_of_the_old_one` | fichier réécrit sous le même asset → l'ancienne copie n'est plus servie |
+| `only_a_picture_has_a_card` | vidéo, audio → `404 media_not_found` ; la route média les sert toujours |
+| `the_card_route_refuses_what_the_media_route_refuses` | sans signature, autre appareil, expirée, validité trop longue, asset inconnu : même statut et même code que la route média |
+| `a_large_picture_is_reduced_to_a_card_once_and_kept` (needs ffmpeg) | paysage JPEG, portrait PNG, bandeau PNG → 384 × 240 du même type, plus légère, gardée et relue sans être refaite |
+| `a_file_that_is_not_a_picture_is_served_whole_and_leaves_nothing` (needs ffmpeg) | ffmpeg échoue sur le fichier → l'image entière, dossier `cards/` vide |
+
+Autres tests du même changement : `lc_media::card_picture::tests` (arguments
+ffmpeg, format, seuil 384 × 240, nom de la copie, balayage par âge),
+`media_url::tests::board_card_url_carries_the_board_signature_of_its_media_url`,
+`media_board::tests::board_list_gives_the_card_picture_of_an_image_and_of_an_audio_artwork`,
+`media::purge::tests::keeps_card_pictures_past_the_orphan_grace_and_removes_old_ones`,
+`rate_limit::tests` (chemin `/card` dans le budget média), et côté overlay
+`apps/lc-overlay/dev/tests/detail-drawer.test.mjs`.
 
 Commandes :
 

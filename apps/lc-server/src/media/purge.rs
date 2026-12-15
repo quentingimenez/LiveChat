@@ -50,6 +50,9 @@ pub struct PurgeReport {
     pub staged_files_removed: usize,
     /// Fichiers orphelins (absents de la base) supprimés.
     pub orphan_files_removed: usize,
+    /// Card pictures (`cards/`) removed because nothing rewrote them for
+    /// `lc_media::card_picture::CARD_CACHE_MAX_AGE`.
+    pub card_files_removed: usize,
 }
 
 impl PurgeReport {
@@ -65,6 +68,7 @@ impl PurgeReport {
             + self.expired_evicted
             + self.staged_files_removed
             + self.orphan_files_removed
+            + self.card_files_removed
     }
 }
 
@@ -121,12 +125,23 @@ pub async fn purge_once(
     let (staged_files_removed, orphan_files_removed) =
         purge_storage_files(db, storage, &root, now).await?;
 
+    // 5. Card pictures: they live in their own directory, which the sweep of
+    //    the storage root above does not look into. An old one is removed
+    //    whether its picture still exists or not; one still on a board is made
+    //    again at its next request.
+    let card_files_removed = lc_media::card_picture::sweep_card_cache(
+        &root,
+        datetime_to_ms(now),
+        lc_media::card_picture::CARD_CACHE_MAX_AGE,
+    );
+
     Ok(PurgeReport {
         failed_removed,
         processing_removed,
         expired_evicted,
         staged_files_removed,
         orphan_files_removed,
+        card_files_removed,
     })
 }
 
@@ -371,6 +386,7 @@ pub fn spawn_purge_worker(state: &AppState) -> Option<JoinHandle<()>> {
                     expired = report.expired_evicted,
                     staged_files = report.staged_files_removed,
                     orphan_files = report.orphan_files_removed,
+                    card_files = report.card_files_removed,
                     "purge média terminée"
                 ),
                 Err(error) => warn!(error = %error, "purge média incomplète"),
@@ -828,6 +844,42 @@ mod tests {
         assert_eq!(report.orphan_files_removed, 1);
         assert!(!orphan.exists());
         assert!(!staged.exists());
+    }
+
+    /// A card picture has no asset row: the orphan sweep must leave it alone
+    /// (it would be made again every hour), and only its own age removes it.
+    #[tokio::test]
+    async fn keeps_card_pictures_past_the_orphan_grace_and_removes_old_ones() {
+        let fixture = fixture().await;
+        let cards = fixture
+            .storage
+            .root()
+            .join(lc_media::card_picture::CARD_CACHE_DIR);
+        std::fs::create_dir_all(&cards).expect("dossier des cartes");
+        let card = cards.join("asset-10-20.jpg");
+        std::fs::write(&card, b"carte").expect("fichier");
+
+        // Well past the orphan grace: a file of the storage root would go.
+        let after_grace = fixture.now + ORPHAN_GRACE + TimeDuration::days(1);
+        let report = purge_once(&fixture.db, &fixture.storage, after_grace)
+            .await
+            .expect("purge après la grâce");
+        assert_eq!(report.orphan_files_removed, 0);
+        assert_eq!(report.card_files_removed, 0);
+        assert!(card.exists());
+        assert!(report.is_empty());
+
+        let max_age =
+            TimeDuration::try_from(lc_media::card_picture::CARD_CACHE_MAX_AGE).expect("durée");
+        let old = fixture.now + max_age + TimeDuration::minutes(1);
+        let report = purge_once(&fixture.db, &fixture.storage, old)
+            .await
+            .expect("purge des vieilles cartes");
+        assert_eq!(report.card_files_removed, 1);
+        assert_eq!(report.orphan_files_removed, 0);
+        assert_eq!(report.total(), 1);
+        assert!(!card.exists());
+        assert!(cards.exists(), "the directory itself stays");
     }
 
     /// Régression : un `storage_path` non canonicalisé (chemin importé du

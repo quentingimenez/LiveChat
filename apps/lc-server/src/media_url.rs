@@ -194,6 +194,34 @@ pub fn sign_board_audio_url(
     ))
 }
 
+/// Builds the absolute URL of the card-size copy of a board picture, signed
+/// for a client.
+///
+/// ```text
+/// {apiUrl}/overlay/media-board/media/{assetId}/card?clientId={clientId}&exp={exp}&sig={hex}
+/// ```
+///
+/// Same signature as [`sign_board_url`] (`board:{assetId}`): who may read a
+/// picture may read its smaller copy, and the route checks it with
+/// [`verify_board`].
+pub fn sign_board_card_url(
+    secret: &[u8],
+    api_url: &str,
+    asset_id: &str,
+    client_id: &str,
+    exp_sec: u64,
+) -> Result<String, MediaUrlError> {
+    let signature = sign_board(secret, asset_id, client_id, exp_sec)?;
+    Ok(format!(
+        "{}/overlay/media-board/media/{}/card?clientId={}&exp={}&sig={}",
+        api_url.trim_end_matches('/'),
+        asset_id,
+        client_id,
+        exp_sec,
+        signature
+    ))
+}
+
 /// Signed key of a live relay (`live:{jobId}`).
 #[must_use]
 pub fn live_signature_key(job_id: &str) -> String {
@@ -365,6 +393,24 @@ mod tests {
         )));
         // Same signature as the media URL: no new namespace.
         let signature = audio.rsplit("sig=").next().expect("signature");
+        assert_eq!(Some(signature), media.rsplit("sig=").next());
+        assert!(verify_board(SECRET, ASSET, CLIENT, EXP, signature));
+        assert!(!verify_board(SECRET, ASSET, CLIENT, EXP + 1, signature));
+        let other_client = "9f8e7d6c-5b4a-4321-8fed-cba987654321";
+        assert!(!verify_board(SECRET, ASSET, other_client, EXP, signature));
+    }
+
+    #[test]
+    fn board_card_url_carries_the_board_signature_of_its_media_url() {
+        let media = sign_board_url(SECRET, "https://api.example.test/", ASSET, CLIENT, EXP)
+            .expect("URL board signée");
+        let card = sign_board_card_url(SECRET, "https://api.example.test/", ASSET, CLIENT, EXP)
+            .expect("URL de l'image de carte signée");
+        assert!(card.starts_with(&format!(
+            "https://api.example.test/overlay/media-board/media/{ASSET}/card?clientId={CLIENT}&exp={EXP}&sig="
+        )));
+        // Same signature as the media URL: no new namespace.
+        let signature = card.rsplit("sig=").next().expect("signature");
         assert_eq!(Some(signature), media.rsplit("sig=").next());
         assert!(verify_board(SECRET, ASSET, CLIENT, EXP, signature));
         assert!(!verify_board(SECRET, ASSET, CLIENT, EXP + 1, signature));

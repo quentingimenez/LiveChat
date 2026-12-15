@@ -419,6 +419,41 @@ fn board_row_payload(
         },
         _ => None,
     };
+    // The card-size copy of the picture a card shows (see
+    // `super::media_card`): the picture of an audio, the thumbnail of a video,
+    // an image itself. `null` when the card has no picture.
+    let card_picture = match asset.kind {
+        lc_domain::MediaKind::Audio => row
+            .item
+            .artwork_asset_id
+            .as_ref()
+            .and(row.artwork.as_ref())
+            .filter(|artwork| artwork.is_ready()),
+        lc_domain::MediaKind::Video => row.thumbnail.as_ref().filter(|picture| picture.is_ready()),
+        lc_domain::MediaKind::Image => Some(&asset).filter(|image| image.is_ready()),
+        lc_domain::MediaKind::Live => None,
+    };
+    let card = card_picture.and_then(|picture| {
+        match crate::media_url::sign_board_card_url(
+            context.secret.as_bytes(),
+            context.api_origin,
+            &picture.id.to_canonical(),
+            context.client_id,
+            context.expires_at_sec,
+        ) {
+            Ok(url) => Some(serde_json::json!({
+                "url": url,
+                // Same rule as `thumbnail.version`: a picture replaced in
+                // place keeps its URL, its size tells the client to fetch it
+                // again.
+                "version": picture.size_bytes,
+            })),
+            Err(error) => {
+                tracing::warn!(%error, "signature de l'image de carte impossible");
+                None
+            }
+        }
+    });
     let mut payload = item_payload(&row.item, &asset);
     if let Some(object) = payload.as_object_mut() {
         object.insert("mediaUrl".to_owned(), serde_json::json!(media_url));
@@ -464,6 +499,7 @@ fn board_row_payload(
         );
         object.insert("artwork".to_owned(), serde_json::json!(artwork));
         object.insert("thumbnail".to_owned(), serde_json::json!(thumbnail));
+        object.insert("card".to_owned(), serde_json::json!(card));
         object.insert(
             "artworkOnOverlay".to_owned(),
             serde_json::json!(row.item.artwork_on_overlay),
@@ -1296,10 +1332,22 @@ pub(crate) async fn serve_board_file(
     method: axum::http::Method,
     headers: &HeaderMap,
 ) -> Response {
+    serve_board_file_as(media, &media.file_path, &media.asset.mime, method, headers).await
+}
+
+/// Serves `file` of type `mime` in place of the board media's own file (its
+/// card-size copy), with the same `Range`, `HEAD` and cache rules.
+pub(crate) async fn serve_board_file_as(
+    media: &BoardMedia,
+    file: &std::path::Path,
+    mime: &str,
+    method: axum::http::Method,
+    headers: &HeaderMap,
+) -> Response {
     let range = headers.get(axum::http::header::RANGE).cloned();
-    super::media::serve_file(
+    let mut response = super::media::serve_file(
         &media.asset,
-        &media.file_path,
+        file,
         method,
         range.as_ref(),
         super::media::MediaCache::UntilExpiry {
@@ -1307,7 +1355,15 @@ pub(crate) async fn serve_board_file(
             now_sec: media.now_sec,
         },
     )
-    .await
+    .await;
+    if mime != media.asset.mime {
+        if let Ok(value) = axum::http::HeaderValue::from_str(mime) {
+            response
+                .headers_mut()
+                .insert(axum::http::header::CONTENT_TYPE, value);
+        }
+    }
+    response
 }
 
 /// Checks of a signed board media URL, shared by `GET …/media/{assetId}` and
@@ -3845,6 +3901,93 @@ mod tests {
         assert_eq!(alpha["thumbnail"]["width"], json!(cover.width));
         assert_eq!(body["items"][1]["favorite"], json!(false));
         assert!(body["items"][1]["thumbnail"].is_null());
+
+        // The card-size copy of what the card shows: the thumbnail of this
+        // video, on the `/card` route with the thumbnail's own signature.
+        let thumbnail_url = alpha["thumbnail"]["url"].as_str().expect("url miniature");
+        let (thumbnail_path, signed_query) = thumbnail_url.split_once('?').expect("URL signée");
+        assert_eq!(
+            alpha["card"]["url"],
+            json!(format!("{thumbnail_path}/card?{signed_query}")),
+            "{alpha}"
+        );
+        assert!(thumbnail_path.ends_with(&cover.id.to_canonical()));
+        assert_eq!(alpha["card"]["version"], alpha["thumbnail"]["version"]);
+        assert_eq!(alpha["card"]["version"], json!(cover.size_bytes));
+        // A video without a picture has no card picture either: the overlay
+        // keeps its own fallback.
+        assert!(body["items"][1]["card"].is_null(), "{}", body["items"][1]);
+    }
+
+    /// An image is its own card picture; an audio has one only with a picture.
+    #[tokio::test]
+    async fn board_list_gives_the_card_picture_of_an_image_and_of_an_audio_artwork() {
+        let dir = TempDir::new().expect("tempdir");
+        let (state, db, client) = harness(dir.path()).await;
+        let image = insert_asset(&db, dir.path(), "photo.png", MediaKind::Image).await;
+        let audio = insert_asset(&db, dir.path(), "son.mp3", MediaKind::Audio).await;
+        let bare_audio = insert_asset(&db, dir.path(), "nu.mp3", MediaKind::Audio).await;
+        let artwork = insert_asset(&db, dir.path(), "pochette.png", MediaKind::Image).await;
+        for asset in [&image, &audio, &bare_audio, &artwork] {
+            db.media_assets()
+                .update_status(asset.id, MediaStatus::Ready, None)
+                .await
+                .expect("asset prêt");
+        }
+        insert_item(&db, &image, Some("image"), None, None, fixed_now()).await;
+        let with_artwork = insert_item(
+            &db,
+            &audio,
+            Some("audio"),
+            None,
+            None,
+            fixed_now() - TimeDuration::minutes(1),
+        )
+        .await;
+        insert_item(
+            &db,
+            &bare_audio,
+            Some("audio nu"),
+            None,
+            None,
+            fixed_now() - TimeDuration::minutes(2),
+        )
+        .await;
+        db.media_board()
+            .set_artwork(with_artwork, Some(artwork.id))
+            .await
+            .expect("pochette");
+
+        let body = list(&state, &client, None, query(None, None, None)).await;
+        assert_eq!(
+            titles(&body),
+            vec![
+                "image".to_owned(),
+                "audio".to_owned(),
+                "audio nu".to_owned()
+            ]
+        );
+        let card_path = |index: usize| {
+            body["items"][index]["card"]["url"]
+                .as_str()
+                .map(|url| url.split('?').next().unwrap_or_default().to_owned())
+        };
+        let expected = |asset: &MediaAsset| {
+            Some(format!(
+                "http://127.0.0.1:8099/overlay/media-board/media/{}/card",
+                asset.id.to_canonical()
+            ))
+        };
+        // The image itself, not a cover.
+        assert_eq!(card_path(0), expected(&image), "{}", body["items"][0]);
+        assert_eq!(body["items"][0]["card"]["version"], json!(image.size_bytes));
+        // The audio's picture, never the audio file.
+        assert_eq!(card_path(1), expected(&artwork), "{}", body["items"][1]);
+        assert!(body["items"][2]["card"].is_null(), "{}", body["items"][2]);
+        // Signed like the media URL of the same asset: same query string.
+        let image_media = body["items"][0]["mediaUrl"].as_str().expect("mediaUrl");
+        let image_card = body["items"][0]["card"]["url"].as_str().expect("card url");
+        assert_eq!(image_card.split('?').nth(1), image_media.split('?').nth(1));
     }
 
     /// Applique une matrice de droits connue au serveur de test.

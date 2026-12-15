@@ -44,13 +44,22 @@ export function withVersion(url, version) {
   return `${url}${url.includes('?') ? '&' : '?'}v=${encodeURIComponent(version)}`;
 }
 
+// The card-size copy of the picture a card shows, when the server makes one
+// (`card: { url, version }`, server 3.31 and later; an older server sends no
+// `card`). A browser keeps every picture it draws at the picture's own size:
+// a board of full-size pictures held hundreds of megabytes of textures.
+export function cardCopyOf(item) {
+  const card = item && item.card;
+  return card && typeof card.url === 'string' && card.url ? card : null;
+}
+
 // What a card compares to know whether its picture is still the same one: the
 // path (a new signature is the same picture) and its version (a rewritten
 // cover is a new picture).
 export function pictureKey(item) {
   const picture = cardPicture(item);
-  const thumbnail = (item && item.thumbnail) || null;
-  const version = thumbnail && thumbnail.version !== null && thumbnail.version !== undefined ? thumbnail.version : '';
+  const versioned = cardCopyOf(item) || (item && item.thumbnail) || null;
+  const version = versioned && versioned.version !== null && versioned.version !== undefined ? versioned.version : '';
   return `${picture.kind}:${mediaPath(picture.url)}:${version}`;
 }
 
@@ -92,9 +101,14 @@ export function realignPreviewAt(previewAt, actualDuration) {
 // What a board card shows: `{ url, kind }` with `kind` `image` or `video`
 // (`url` null when there is nothing to load). An audio shows its picture, a
 // video its thumbnail (a light image instead of loading the video), anything
-// else the media itself.
+// else the media itself. When the server makes a card-size copy of that
+// picture, the card shows the copy: the full picture is for the detail window.
 export function cardPicture(item) {
   const media = (item && item.media) || {};
+  const copy = cardCopyOf(item);
+  if (copy) {
+    return { url: withVersion(copy.url, copy.version), kind: 'image' };
+  }
   const picture = media.kind === 'audio' ? artworkOf(item) : thumbnailOf(item);
   if (picture) {
     return { url: withVersion(picture.url, picture.version), kind: 'image' };

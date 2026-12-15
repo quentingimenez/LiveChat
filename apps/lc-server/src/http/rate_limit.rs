@@ -336,8 +336,9 @@ fn has_path_prefix(path: &str, prefix: &str) -> bool {
 }
 
 /// Vrai pour un téléchargement média `GET`/`HEAD` : `/overlay/media/{asset_id}`,
-/// `/overlay/media-board/media/{asset_id}` ou le son seul d'un média du board,
-/// `/overlay/media-board/media/{asset_id}/audio`, avec `{asset_id}` réduit à
+/// `/overlay/media-board/media/{asset_id}`, le son seul d'un média du board,
+/// `/overlay/media-board/media/{asset_id}/audio`, ou son image de carte,
+/// `/overlay/media-board/media/{asset_id}/card`, avec `{asset_id}` réduit à
 /// un unique segment de chemin non vide. Ces requêtes seules relèvent de
 /// [`MEDIA_RATE_LIMIT_MAX`].
 fn is_media_request(method: &Method, path: &str) -> bool {
@@ -353,7 +354,9 @@ fn is_media_request(method: &Method, path: &str) -> bool {
     }
     path.strip_prefix("/overlay/media-board/media/")
         .is_some_and(|rest| {
-            is_asset_id(rest) || rest.strip_suffix("/audio").is_some_and(is_asset_id)
+            is_asset_id(rest)
+                || rest.strip_suffix("/audio").is_some_and(is_asset_id)
+                || rest.strip_suffix("/card").is_some_and(is_asset_id)
         })
 }
 
@@ -497,6 +500,10 @@ mod tests {
             (Method::GET, "/overlay/media-board/media/abc"),
             (Method::GET, "/overlay/media-board/media/abc/audio"),
             (Method::HEAD, "/overlay/media-board/media/abc/audio"),
+            // One card picture per board item: the media budget, not the
+            // general one.
+            (Method::GET, "/overlay/media-board/media/abc/card"),
+            (Method::HEAD, "/overlay/media-board/media/abc/card"),
         ] {
             assert!(is_media_request(&method, path), "{method} {path}");
         }
@@ -512,6 +519,11 @@ mod tests {
             (Method::GET, "/overlay/media-board/media/a/b/audio"),
             (Method::GET, "/overlay/media-board/media/abc/other"),
             (Method::POST, "/overlay/media-board/media/abc/audio"),
+            (Method::GET, "/overlay/media/abc/card"),
+            (Method::GET, "/overlay/media-board/media//card"),
+            (Method::GET, "/overlay/media-board/media/a/b/card"),
+            (Method::GET, "/overlay/media-board/media/abc/cards"),
+            (Method::POST, "/overlay/media-board/media/abc/card"),
             (Method::GET, "/overlay/mediax/a"),
             (Method::GET, "/overlay/media-board/items"),
             (Method::GET, "/health"),
@@ -528,6 +540,11 @@ mod tests {
             (
                 Method::GET,
                 "/overlay/media-board/media/abc/audio",
+                Bucket::Media,
+            ),
+            (
+                Method::GET,
+                "/overlay/media-board/media/abc/card",
                 Bucket::Media,
             ),
             (Method::POST, "/admin/auth/secret", Bucket::Auth),

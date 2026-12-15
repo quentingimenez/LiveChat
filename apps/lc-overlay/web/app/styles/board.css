@@ -785,7 +785,9 @@
   fill: currentColor;
 }
 
-/* A live card says LIVE, red while its platform says it runs. */
+/* A live card says LIVE, red while its platform says it runs. On the scrim the
+   text follows the theme (the light scrim is white); on the red, it stays white
+   (theme-contrast.test.mjs). */
 .live-badge {
   position: absolute;
   left: 6px;
@@ -795,11 +797,12 @@
   font-size: 11px;
   font-weight: 700;
   letter-spacing: 0.04em;
-  color: #fff;
+  color: var(--text);
   background: var(--scrim);
 }
 
 .live-badge.is-online {
+  color: #ffffff;
   background: #d93636;
 }
 

@@ -27,6 +27,7 @@
 //! | `GET` | `/overlay/media-board/ingestions` | `Authorization: Bearer` |
 //! | `GET` | `/overlay/media-board/media/{assetId}` | URL signée (`clientId`, `exp`, `sig`) |
 //! | `GET` | `/overlay/media-board/media/{assetId}/audio` | même URL signée (`board:{assetId}`) : le son seul, pour la soundboard |
+//! | `GET` | `/overlay/media-board/media/{assetId}/card` | même URL signée (`board:{assetId}`) : l'image réduite à la taille d'une carte du board |
 //! | `PATCH` | `/overlay/media-board/items/{itemId}` | `Authorization: Bearer` — **écriture refusée en `invite_read_only`** |
 //! | `DELETE` | `/overlay/media-board/items/{itemId}` | `Authorization: Bearer` — **écriture refusée en `invite_read_only`** |
 //! | `POST` | `/overlay/say` | `Authorization: Bearer` — speech synthesis (`/dire`), **refused in `invite_read_only`** |
@@ -105,6 +106,7 @@ mod media;
 mod media_audio;
 pub(crate) mod media_board;
 mod media_cache;
+mod media_card;
 pub(crate) mod media_compose;
 pub(crate) mod media_cover;
 pub(crate) mod media_edit;
@@ -273,6 +275,8 @@ mod ingestion_tests;
 #[cfg(test)]
 mod media_audio_tests;
 #[cfg(test)]
+mod media_card_tests;
+#[cfg(test)]
 mod media_compose_tests;
 #[cfg(test)]
 mod media_cover_tests;
@@ -392,6 +396,10 @@ pub fn router() -> Router<AppState> {
         .route(
             "/overlay/media-board/media/{asset_id}/audio",
             get(media_audio::get_media_audio),
+        )
+        .route(
+            "/overlay/media-board/media/{asset_id}/card",
+            get(media_card::get_media_card),
         )
         .route("/overlay/guild", get(guild::get_guild))
         .route(

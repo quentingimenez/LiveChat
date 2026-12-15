@@ -107,6 +107,87 @@ test('an image card shows the image', () => {
   assert.deepEqual(cardPicture({ media: { kind: 'image' } }), { url: null, kind: 'image' });
 });
 
+// --- card-size copy (server 3.31+) ---
+// Measured on a board of 285 cards: 461 MiB of pictures decoded at their own
+// size for 33 MiB shown. The card must load the small copy whenever the server
+// offers one, and nothing else may start using it.
+
+const CARD = 'https://h/overlay/media-board/media';
+
+test('regression: a card loads the card-size copy, not the full picture', () => {
+  const image = {
+    media: { kind: 'image' },
+    mediaUrl: `${CARD}/i?exp=1&sig=a`,
+    card: { url: `${CARD}/i/card?exp=1&sig=a`, version: 900 },
+  };
+  assert.deepEqual(cardPicture(image), { url: `${CARD}/i/card?exp=1&sig=a&v=900`, kind: 'image' });
+  assert.notEqual(mediaPath(cardPicture(image).url), mediaPath(image.mediaUrl));
+
+  const video = {
+    media: { kind: 'video' },
+    mediaUrl: `${CARD}/v?sig=a`,
+    thumbnail: { url: `${CARD}/t?sig=b`, version: 13301 },
+    card: { url: `${CARD}/t/card?sig=b`, version: 13301 },
+  };
+  assert.deepEqual(cardPicture(video), { url: `${CARD}/t/card?sig=b&v=13301`, kind: 'image' });
+
+  const audio = {
+    media: { kind: 'audio' },
+    mediaUrl: `${CARD}/a?sig=a`,
+    artwork: { url: `${CARD}/c?sig=c` },
+    card: { url: `${CARD}/c/card?sig=c`, version: 4096 },
+  };
+  assert.deepEqual(cardPicture(audio), { url: `${CARD}/c/card?sig=c&v=4096`, kind: 'image' });
+});
+
+test('the full pictures stay what the detail window reads', () => {
+  const video = {
+    media: { kind: 'video' },
+    thumbnail: { url: `${CARD}/t?sig=b`, version: 1 },
+    card: { url: `${CARD}/t/card?sig=b`, version: 1 },
+  };
+  assert.equal(thumbnailOf(video).url, `${CARD}/t?sig=b`);
+  const audio = { media: { kind: 'audio' }, artwork: { url: `${CARD}/c?sig=c` }, card: { url: `${CARD}/c/card?sig=c` } };
+  assert.equal(artworkOf(audio).url, `${CARD}/c?sig=c`);
+  // The preview of the detail window does not depend on the card's copy.
+  assert.equal(previewKey(audio), previewKey({ ...audio, card: null }));
+});
+
+test('a server that makes no copy leaves the card as it was', () => {
+  const items = [
+    { media: { kind: 'image' }, mediaUrl: `${CARD}/i?sig=a` },
+    { media: { kind: 'video' }, mediaUrl: `${CARD}/v?sig=a` },
+    { media: { kind: 'video' }, mediaUrl: `${CARD}/v?sig=a`, thumbnail: { url: `${CARD}/t?sig=b`, version: 7 } },
+    { media: { kind: 'audio' }, mediaUrl: `${CARD}/a?sig=a` },
+    { media: { kind: 'audio' }, mediaUrl: `${CARD}/a?sig=a`, artwork: { url: `${CARD}/c?sig=c` } },
+  ];
+  for (const item of items) {
+    // An older server sends no `card`; a newer one sends null for a card
+    // without a picture; a malformed one must not blank the card either.
+    for (const card of [null, {}, { url: '' }, { url: 42 }, 'x']) {
+      assert.deepEqual(cardPicture({ ...item, card }), cardPicture(item), JSON.stringify({ item, card }));
+      assert.equal(pictureKey({ ...item, card }), pictureKey(item));
+    }
+  }
+  // Still a video element for a video nobody has a picture of.
+  assert.equal(cardPicture({ ...items[1], card: null }).kind, 'video');
+});
+
+test('a card with a copy rebuilds when its picture is replaced, not when its URL is re-signed', () => {
+  const before = {
+    media: { kind: 'image' },
+    mediaUrl: `${CARD}/i?exp=100&sig=x`,
+    card: { url: `${CARD}/i/card?exp=100&sig=x`, version: 13301 },
+  };
+  const resigned = { ...before, card: { ...before.card, url: `${CARD}/i/card?exp=900&sig=z` } };
+  const replaced = { ...before, card: { ...before.card, version: 20480 } };
+  assert.equal(pictureKey(before), pictureKey(resigned));
+  assert.notEqual(pictureKey(before), pictureKey(replaced));
+  assert.match(cardPicture(replaced).url, /[?&]v=20480$/);
+  // A server update that starts making copies swaps the picture once.
+  assert.notEqual(pictureKey(before), pictureKey({ ...before, card: null }));
+});
+
 test('regression: a card seeks its video past the black first frame', () => {
   // Many uploads open on a black fade-in: seeking to 0.1 s showed a black card.
   const clip = { media: { kind: 'video', durationSec: 30 }, mediaUrl: 'https://h/m/v?sig=1' };

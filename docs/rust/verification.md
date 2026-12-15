@@ -53,7 +53,7 @@
   `scripts/ci/install-production-ytdlp.sh`, version et SHA-256 lus dans
   `deploy/server.Dockerfile`). `NEXTEST_FILTER` est posé par le step `Select`
   depuis [`scripts/release/ignored-nightly-tests.json`](../../scripts/release/ignored-nightly-tests.json),
-  qui inventorie et classe les 121 tests ignorés : 97 déterministes exécutés chaque nuit,
+  qui inventorie et classe les 123 tests ignorés : 99 déterministes exécutés chaque nuit,
   24 qui exigent un service externe ou des credentials (tikwm/TikTok, CDN TikTok, X,
   Tenor, Giphy, Imgur, YouTube, Dailymotion, images Brave, test-videos.co.uk,
   gateway Discord, directs réels (relais d'un live TikTok, YouTube ou Twitch)). Le run

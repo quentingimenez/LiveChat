@@ -26,6 +26,18 @@
                       "category":  "local"
                   },
                   {
+                      "file":  "apps/lc-server/src/http/overlay/media_card_tests.rs",
+                      "function":  "a_file_that_is_not_a_picture_is_served_whole_and_leaves_nothing",
+                      "filter":  "http::overlay::media_card_tests::a_file_that_is_not_a_picture_is_served_whole_and_leaves_nothing",
+                      "category":  "local"
+                  },
+                  {
+                      "file":  "apps/lc-server/src/http/overlay/media_card_tests.rs",
+                      "function":  "a_large_picture_is_reduced_to_a_card_once_and_kept",
+                      "filter":  "http::overlay::media_card_tests::a_large_picture_is_reduced_to_a_card_once_and_kept",
+                      "category":  "local"
+                  },
+                  {
                       "file":  "apps/lc-server/src/http/overlay/media_cover_tests.rs",
                       "function":  "the_frame_the_editor_shows_becomes_the_picture",
                       "filter":  "http::overlay::media_cover_tests::the_frame_the_editor_shows_becomes_the_picture",

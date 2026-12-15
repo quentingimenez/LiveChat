@@ -4,6 +4,10 @@
       "artwork": null,
       "artworkOnOverlay": false,
       "canEdit": true,
+      "card": {
+        "url": "http://localhost:3000/overlay/media-board/media/e3a6ca5c-c3dd-47e4-9b1a-8560345e604a/card?clientId=456507e6-a06f-4660-89a9-2e09523b8f17&exp=1794896100&sig=255c3761d2411c0d2ddb6ef9329189fd3aeb3b40b9e10620922b5b4e96e4468e",
+        "version": 2000002
+      },
       "createdAt": "2026-11-17T05:29:18.798Z",
       "createdByAuthorId": "discord:1001",
       "createdByMemberId": null,
@@ -40,6 +44,7 @@
       "artwork": null,
       "artworkOnOverlay": false,
       "canEdit": true,
+      "card": null,
       "createdAt": "2026-11-17T05:29:18.797Z",
       "createdByAuthorId": "discord:1001",
       "createdByMemberId": null,
@@ -76,6 +81,7 @@
       "artwork": null,
       "artworkOnOverlay": false,
       "canEdit": true,
+      "card": null,
       "createdAt": "2026-11-17T05:29:18.796Z",
       "createdByAuthorId": "discord:1001",
       "createdByMemberId": null,

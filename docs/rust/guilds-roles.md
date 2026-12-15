@@ -341,6 +341,7 @@ Toutes les routes authentifiées acceptent uniquement `Authorization: Bearer <to
 | `POST` | `/overlay/say` | `TriggerPlayback` |
 | `GET` | `/overlay/media-board/media/{assetId}` | `ViewBoard` (invité selon `guests_can_view_board`) |
 | `GET` | `/overlay/media-board/media/{assetId}/audio` | idem (même URL signée, son seul) |
+| `GET` | `/overlay/media-board/media/{assetId}/card` | idem (même URL signée, image à la taille d'une carte) |
 | `PATCH` | `/overlay/media-board/items/{itemId}` | `EditAnyMedia` (admin) ou `EditOwnMedia` + auteur (membre) |
 | `DELETE` | `/overlay/media-board/items/{itemId}` | `EditAnyMedia` (admin) ou `EditOwnMedia` + auteur (membre) |
 | `GET` | `/overlay/admin/members` | `ManageMembers` |
@@ -389,6 +390,7 @@ rôle admin, cf. plus bas).
 | `POST /overlay/media-board/items` | `{"url":"…","title":"…","playOnce":false}` ; `url` obligatoire. `message` n'est lu que pour un `playOnce` (texte affiché pour cette lecture) et n'est jamais stocké sur l'item | `{created, item}` (`created:false` si déjà épinglé) | `400 invalid_payload`, `403 read_only_session`, `403 forbidden`, `422 media_ingestion_failed` |
 | `GET /overlay/media-board/media/{assetId}?clientId=&exp=&sig=` | aucun | flux binaire (`200`, `206`, `416`) | `403 media_url_invalid`, `403 media_url_expired`, `403 forbidden`, `404 media_not_found`, `404 media_not_found_on_disk` |
 | `GET /overlay/media-board/media/{assetId}/audio?clientId=&exp=&sig=` | aucun | son seul : MP3 tel quel (`200`, `206`, `416`) ou ADTS `audio/aac` en flux (`200`) | mêmes refus, plus `404 media_not_found` pour un média sans son connu et `500 internal_error` si ffmpeg échoue |
+| `GET /overlay/media-board/media/{assetId}/card?clientId=&exp=&sig=` | aucun | image réduite à 384 × 240, ou l'image elle-même si elle est petite ou si la copie échoue (`200`, `206`, `416`) | mêmes refus, plus `404 media_not_found` pour un média qui n'est pas une image |
 | `PATCH /overlay/media-board/items/{itemId}` | `{"title":"…","message":"…"}` ; au moins un des deux | `{updated:true,item:{id,title,message}}` | `400 invalid_payload`, `403 read_only_session`, `403 forbidden`, `404 item_not_found` |
 | `DELETE /overlay/media-board/items/{itemId}` | aucun | `{deleted:true ou false}` | `403 read_only_session`, `403 forbidden` |
 | `GET /overlay/admin/members` | aucun | `{count, items}` | `403 forbidden` |

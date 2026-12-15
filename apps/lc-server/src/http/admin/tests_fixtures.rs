@@ -36,7 +36,8 @@ fn fixtures_dir() -> PathBuf {
 }
 
 /// Recursive shape: objects keep their sorted keys, arrays the union of their
-/// element shapes, scalars their JSON type. `null` is its own type so that a
+/// element shapes (in a fixed order, whatever the order of the elements),
+/// scalars their JSON type. `null` is its own type so that a
 /// field becoming nullable (or no longer nullable) is noticed.
 fn shape(value: &Value) -> Value {
     match value {
@@ -52,6 +53,9 @@ fn shape(value: &Value) -> Value {
                     variants.push(item_shape);
                 }
             }
+            // The variants are a set: items that come back in another order
+            // (same creation date) are the same list.
+            variants.sort_by_key(Value::to_string);
             Value::Array(variants)
         }
         Value::Object(map) => {
@@ -691,4 +695,29 @@ fn shape_ignores_values_but_not_types_or_keys() {
     assert_ne!(shape(&json!({"a": 1})), shape(&json!({"a": 1, "b": 2})));
     assert_ne!(shape(&json!({"a": null})), shape(&json!({"a": 1})));
     assert_eq!(shape(&json!([1, 2, 3])), shape(&json!([4])));
+}
+
+/// Regression: board items created in the same millisecond come back in either
+/// order. Once an image had a `card` and the other items `null`, the fixture
+/// check failed one run in two.
+#[test]
+fn shape_of_a_list_does_not_depend_on_the_order_of_its_items() {
+    let with_card = json!({"card": {"url": "u", "version": 1}, "id": "a"});
+    let without_card = json!({"card": null, "id": "b"});
+    assert_eq!(
+        shape(&json!([with_card, without_card, without_card])),
+        shape(&json!([without_card, with_card]))
+    );
+    // Nested lists too.
+    assert_eq!(
+        shape(&json!({"items": [[1, "a"], [null]]})),
+        shape(&json!({"items": [[null], ["b", 2]]}))
+    );
+    // A list that lost or gained a kind of item is still another shape.
+    assert_ne!(
+        shape(&json!([with_card, without_card])),
+        shape(&json!([without_card]))
+    );
+    assert_ne!(shape(&json!([1, "a"])), shape(&json!([1])));
+    assert_ne!(shape(&json!([])), shape(&json!([null])));
 }

@@ -255,9 +255,15 @@ Détails d'implémentation :
 - `CloseRequested` sur les 2 fenêtres → `api.prevent_close()` + `hide()` : le
   shell ne détruit jamais ses fenêtres (comme l'`auxiliary-window-service`
   Electron).
+- La page de la board est cachée avec sa fenêtre (`Webview::hide`, soit
+  `SetIsVisible(false)` de WebView2), à la fermeture comme au démarrage caché,
+  et remontrée par `show_board` : sans cela WebView2 la croyait visible
+  (`document.hidden` restait faux), elle gardait ses minuteries et son rendu
+  GPU.
 - Board fermée depuis 2 min : sa page demande `board_release`
   (`web/app/core/page-release.js`) et le shell la remplace par `about:blank`,
-  ce qui rend sa mémoire et ses textures GPU. Refusé tant que la fenêtre est
+  ce qui rend la mémoire de la page (le processus GPU de WebView2, lui, garde
+  ce qu'il a alloué). Refusé tant que la fenêtre est
   visible (même minimisée : la barre des tâches la rouvre sans passer par
   `show_board`), qu'un envoi de fichier tourne ou qu'un `show_board` est en
   route ; la page attend aussi qu'aucun dialogue, réglage non enregistré,

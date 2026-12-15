@@ -795,8 +795,8 @@ fn may_release_board_page(
 }
 
 /// Gives back the page of a closed board (`board_release`): an empty page
-/// takes its place, with its pictures, memory and GPU textures, until the
-/// board is shown again. `true` when the page was released.
+/// takes its place and the page's memory is given back to the system, until
+/// the board is shown again. `true` when the page was released.
 pub fn release_board_page(app: &AppHandle<Wry>) -> bool {
     let Some(board) = window(app, BOARD_LABEL) else {
         return false;

@@ -249,7 +249,7 @@ document.addEventListener('visibilitychange', () => {
   }
 });
 
-// A board left closed gives its page back (pictures, memory, GPU textures):
+// A board left closed gives its page and its memory back:
 // the shell loads it again when the board is shown.
 initPageRelease({
   doc: document,

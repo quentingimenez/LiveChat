@@ -39,6 +39,8 @@ pub mod media_url;
 pub mod rights;
 pub mod runtime;
 pub mod shutdown;
+#[cfg(all(test, unix))]
+pub(crate) mod test_script;
 pub mod wiring;
 pub mod ws;
 

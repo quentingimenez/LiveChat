@@ -734,8 +734,13 @@ pub(crate) mod fake_tools {
                 ("fake-ytdlp-live", "yt-dlp"),
                 ("fake-ffmpeg-relay", "ffmpeg"),
             ] {
+                let from = fixtures.join(format!("{name}.{extension}"));
                 let to = dir.path().join(format!("{copy}.{extension}"));
-                std::fs::copy(fixtures.join(format!("{name}.{extension}")), &to).unwrap();
+                // Not `std::fs::copy` on Unix: see `test_script`.
+                #[cfg(unix)]
+                crate::test_script::write_script(&to, &std::fs::read_to_string(from).unwrap());
+                #[cfg(not(unix))]
+                std::fs::copy(from, &to).unwrap();
             }
             let stream = [INIT, FRAGMENT_1, FRAGMENT_2].concat();
             std::fs::write(dir.path().join("stream.mp4"), stream).unwrap();

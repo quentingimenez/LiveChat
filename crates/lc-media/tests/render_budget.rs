@@ -10,10 +10,14 @@
 //! The stand-in ffmpeg (`fixtures/fake-ffmpeg-slow.sh`) takes one second; the
 //! download timeout is set shorter. Unix only: the stand-in is a shell
 //! script. It runs from a copy made executable here: a copied tree (cargo
-//! mutants) does not keep the mode of the committed file.
+//! mutants) does not keep the mode of the committed file. The copy is written
+//! by `support::write_script`, so that running it never fails with "Text file
+//! busy" when the tests run as threads of one process (`cargo test`).
 
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod support;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -32,15 +36,13 @@ const LONG_SEC: f64 = 3_900.0;
 /// The configuration of a slow ffmpeg, and the folder of its stand-in (kept
 /// alive by the caller).
 fn slow_config() -> (MediaConfig, tempfile::TempDir) {
-    use std::os::unix::fs::PermissionsExt as _;
     let dir = tempfile::tempdir().unwrap();
     let ffmpeg = dir.path().join("ffmpeg");
-    std::fs::copy(
+    let script = std::fs::read_to_string(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-ffmpeg-slow.sh"),
-        &ffmpeg,
     )
     .unwrap();
-    std::fs::set_permissions(&ffmpeg, std::fs::Permissions::from_mode(0o755)).unwrap();
+    support::write_script(&ffmpeg, &script);
     let mut config = MediaConfig::default();
     config.tools.ffmpeg = ffmpeg;
     config.video.encoder = VideoEncoder::LibX264;

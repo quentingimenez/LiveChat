@@ -826,12 +826,8 @@ fn fake_ffprobe(directory: &Path, json: &str) -> PathBuf {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt as _;
         let path = directory.join("fake-ffprobe.sh");
-        std::fs::write(&path, format!("#!/bin/sh\nprintf '%s\\n' '{json}'\n"))
-            .expect("fake ffprobe");
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
-            .expect("fake ffprobe permissions");
+        crate::test_script::write_script(&path, &format!("#!/bin/sh\nprintf '%s\\n' '{json}'\n"));
         path
     }
 }

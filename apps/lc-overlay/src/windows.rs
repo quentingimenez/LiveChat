@@ -7,7 +7,7 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use tauri::{
-    AppHandle, Manager, PhysicalPosition, PhysicalSize, Url, WebviewUrl, WebviewWindow,
+    AppHandle, Manager, PhysicalPosition, PhysicalSize, Url, Webview, WebviewUrl, WebviewWindow,
     WebviewWindowBuilder, WindowEvent, Wry,
 };
 
@@ -522,6 +522,9 @@ fn hide_on_close(app: &AppHandle<Wry>, label: &str, on_hide: Option<fn(&AppHandl
             if let Err(error) = target.hide() {
                 tracing::warn!(%error, "échec hide sur CloseRequested");
             }
+            if target.label() == BOARD_LABEL {
+                set_page_visible(&target, false);
+            }
             if let Some(on_hide) = on_hide {
                 on_hide(&handle);
             }
@@ -693,14 +696,28 @@ pub fn show_board(app: &AppHandle<Wry>) {
 }
 
 fn show_board_now(app: &AppHandle<Wry>) {
-    if let Some(url) = app.state::<BoardPage>().finish_show() {
-        if let Some(board) = window(app, BOARD_LABEL) {
+    let released = app.state::<BoardPage>().finish_show();
+    if let Some(board) = window(app, BOARD_LABEL) {
+        if let Some(url) = released {
             if let Err(error) = board.navigate(url) {
                 tracing::warn!(%error, "rechargement de la page du board impossible");
             }
         }
+        set_page_visible(&board, true);
     }
     reveal(app, BOARD_LABEL, true);
+}
+
+/// Tells WebView2 whether the page of a window is on screen. Hiding the window
+/// alone leaves the page `visible`: the board page never knew it was closed,
+/// so it kept its timers running and never gave itself back (`board_release`).
+/// Hidden, it gets `document.hidden` and WebView2 lowers its priority.
+fn set_page_visible(window: &WebviewWindow<Wry>, visible: bool) {
+    let page: &Webview<Wry> = window.as_ref();
+    let result = if visible { page.show() } else { page.hide() };
+    if let Err(error) = result {
+        tracing::warn!(label = window.label(), visible, %error, "visibilité de la page impossible à changer");
+    }
 }
 
 /// The page that replaces a released board page: nothing to run, nothing to
@@ -965,6 +982,9 @@ pub fn bootstrap_windows(app: &AppHandle<Wry>) {
         .is_empty()
     {
         show_board(app);
+    } else if let Some(board) = window(app, BOARD_LABEL) {
+        // Created hidden: its page is hidden too until the board is shown.
+        set_page_visible(&board, false);
     }
     spawn_topmost_guard(app.clone());
 }

@@ -255,6 +255,22 @@ Détails d'implémentation :
 - `CloseRequested` sur les 2 fenêtres → `api.prevent_close()` + `hide()` : le
   shell ne détruit jamais ses fenêtres (comme l'`auxiliary-window-service`
   Electron).
+- La page de la board est cachée avec sa fenêtre (`Webview::hide`, soit
+  `SetIsVisible(false)` de WebView2), à la fermeture comme au démarrage caché,
+  et remontrée par `show_board` : sans cela WebView2 la croyait visible
+  (`document.hidden` restait faux), elle gardait ses minuteries et son rendu
+  GPU.
+- Board fermée depuis 2 min : sa page demande `board_release`
+  (`web/app/core/page-release.js`) et le shell la remplace par `about:blank`,
+  ce qui rend la mémoire de la page (le processus GPU de WebView2, lui, garde
+  ce qu'il a alloué). Refusé tant que la fenêtre est
+  visible (même minimisée : la barre des tâches la rouvre sans passer par
+  `show_board`), qu'un envoi de fichier tourne ou qu'un `show_board` est en
+  route ; la page attend aussi qu'aucun dialogue, réglage non enregistré,
+  aperçu en lecture ni envoi en attente ne la retienne. `show_board`, seule
+  porte d'affichage de la board, recharge la page sur le thread principal
+  avant de la montrer (`windows::BoardPage`). La vue mémorisée par le tray
+  pour l'ancienne page est oubliée à la libération.
 - Premier lancement sans guilde : `bootstrap_windows` ouvre la board (elle
   remplace l'ancienne fenêtre d'appairage).
 - Single-instance : le plugin est enregistré **en premier** ; une deuxième
@@ -421,7 +437,7 @@ Commandes exposées (via `tauri::generate_handler!`) :
 `overlay_log`, `overlay_report_playback_state`, `overlay_report_playback_stop`,
 `pairing_consume`, `media_board_get_bindings`, `media_board_set_bindings`,
 `media_board_trigger`, `media_board_stop`, `media_board_stop_local`, `overlay_check_updates`,
-`overlay_install_update`, `open_repository`, `board_take_pending_view`, `settings_get`,
+`overlay_install_update`, `open_repository`, `board_take_pending_view`, `board_release`, `settings_get`,
 `settings_set`, `settings_identify_displays`, `settings_test_media`,
 `settings_preview_layout`, `settings_placement_start`,
 `settings_placement_cancel`, `overlay_placement_finish` et les commandes de

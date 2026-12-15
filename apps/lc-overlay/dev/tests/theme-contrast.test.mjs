@@ -147,6 +147,61 @@ test('le thème clair surcharge aussi la bordure des champs', () => {
   assert.notEqual(light.get('--field-line'), dark.get('--field-line'), '--field-line doit être redéfini par le thème clair');
 });
 
+// --scrim est translucide : la vignette transparaît dessous. Le fond réel est
+// le voile composé sur la vignette ; on prend les deux extrêmes (noir, blanc).
+function rgba(value) {
+  const match = String(value).match(/^rgba\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*([\d.]+)\s*\)$/);
+  assert.ok(match, `couleur attendue en rgba(r, g, b, a) : ${value}`);
+  return { rgb: match.slice(1, 4).map(Number), alpha: Number(match[4]) };
+}
+
+function over(scrim, underneath) {
+  const { rgb, alpha } = rgba(scrim);
+  const hex = rgb.map((c) => Math.round(c * alpha + underneath * (1 - alpha)).toString(16).padStart(2, '0'));
+  return `#${hex.join('')}`;
+}
+
+function scrimText(rule) {
+  const color = rule.match(/(?:^|;)\s*color\s*:\s*var\((--[a-z0-9-]+)\)\s*;/);
+  return color ? color[1] : null;
+}
+
+// Les pastilles posées sur --scrim (badge LIVE, état de lecture) suivent le
+// thème : leur texte vient d'un jeton, et ce jeton tient 4,5:1 sur le voile.
+// Ce test mord : l'ancien `.live-badge { color: #fff }` donnait du blanc sur le
+// voile blanc du thème clair (1,1:1).
+for (const selector of ['.live-badge', '.card-badge']) {
+  test(`${selector} : texte d'un jeton du thème, lisible sur --scrim dans les deux thèmes`, () => {
+    const rule = ruleOf(read('styles/board.css'), selector);
+    assert.ok(rule, `règle ${selector} introuvable`);
+    assert.match(rule, /background\s*:\s*var\(--scrim\)/, `${selector} doit être posé sur --scrim`);
+    const token = scrimText(rule);
+    assert.ok(token, `${selector} doit prendre sa couleur d'un jeton du thème (color: var(--…)), pas d'une couleur fixe`);
+    for (const [name, tokens] of [['sombre', dark], ['clair', light]]) {
+      for (const [under, label] of [[0, 'noire'], [255, 'blanche']]) {
+        const bg = over(tokens.get('--scrim'), under);
+        const ratio = contrast(tokens.get(token), bg);
+        assert.ok(
+          ratio >= 4.5,
+          `${name} : ${selector} ${token} (${tokens.get(token)}) sur --scrim au-dessus d'une vignette ${label} ` +
+            `(${bg}) = ${ratio.toFixed(2)}:1, sous 4,5:1`,
+        );
+      }
+    }
+  });
+}
+
+test('.live-badge.is-online : texte blanc lisible sur le rouge, dans les deux thèmes', () => {
+  const rule = ruleOf(read('styles/board.css'), '.live-badge.is-online');
+  assert.ok(rule, 'règle .live-badge.is-online introuvable');
+  const fg = rule.match(/(?:^|;)\s*color\s*:\s*(#[0-9a-f]{6})\s*;/i);
+  const bg = rule.match(/background\s*:\s*(#[0-9a-f]{6})\s*;/i);
+  assert.ok(fg, '.live-badge.is-online doit fixer sa couleur de texte : sinon il hérite du jeton de --scrim');
+  assert.ok(bg, '.live-badge.is-online doit garder un fond plein');
+  const ratio = contrast(fg[1], bg[1]);
+  assert.ok(ratio >= 4.5, `${fg[1]} sur ${bg[1]} = ${ratio.toFixed(2)}:1, sous 4,5:1`);
+});
+
 // Sans ce branchement, les couples ci-dessus passeraient alors que les champs
 // gardent l'ancienne bordure --line.
 test('les contrôles de saisie peignent leur bordure avec --field-line', () => {

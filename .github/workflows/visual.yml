@@ -1,0 +1,84 @@
+name: visual
+
+# Régression visuelle (tools/visual) : captures Playwright du board de l'overlay
+# (shell Tauri simulé) et de la console d'admin (dist construit, API simulée),
+# comparées aux références versionnées de tools/visual/tests/__screenshots__.
+#
+# Le runner est épinglé sur Ubuntu 24.04, le système de l'espace Coder où les
+# références sont produites (`npm run update`, voir tools/visual/README.md) :
+# même Chromium (version de @playwright/test), mêmes polices
+# (`playwright install --with-deps`). En cas d'échec, l'artefact
+# `visual-report` contient pour chaque vue la référence, la capture et le diff.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "apps/lc-overlay/web/**"
+      - "apps/lc-overlay/dev/**"
+      - "apps/lc-admin-web/**"
+      - "tools/visual/**"
+      - "tools/bombadil/static-server.mjs"
+      - ".github/workflows/visual.yml"
+  pull_request:
+    paths:
+      - "apps/lc-overlay/web/**"
+      - "apps/lc-overlay/dev/**"
+      - "apps/lc-admin-web/**"
+      - "tools/visual/**"
+      - "tools/bombadil/static-server.mjs"
+      - ".github/workflows/visual.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: visual-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  screenshots:
+    name: régression visuelle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Node 24
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            apps/lc-admin-web/package-lock.json
+            tools/visual/package-lock.json
+      - name: Build the admin console
+        working-directory: apps/lc-admin-web
+        run: |
+          npm ci
+          npm run build
+      - name: npm ci
+        working-directory: tools/visual
+        run: npm ci
+      - name: Playwright Chromium and fonts
+        working-directory: tools/visual
+        run: npx playwright install --with-deps chromium
+      - name: typecheck
+        working-directory: tools/visual
+        run: npm run typecheck
+      - name: Unit tests (static server)
+        working-directory: tools/visual
+        run: npm run unit
+      - name: Screenshots
+        working-directory: tools/visual
+        run: npm test
+      - name: Upload the report
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: visual-report
+          path: |
+            tools/visual/playwright-report/
+            tools/visual/test-results/
+          retention-days: 14

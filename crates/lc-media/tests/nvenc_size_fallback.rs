@@ -14,6 +14,8 @@
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod support;
+
 use std::path::{Path, PathBuf};
 
 use lc_media::compose::{apply_compose, ComposeClip, ComposeRecipe, ComposeSource, ComposeTrack};
@@ -26,7 +28,6 @@ const LIMIT: u64 = 1_000;
 /// writing `nvenc_bytes` for an NVENC render and `x264_bytes` for a libx264
 /// one, and logging the encoder of each render.
 fn stand_in(nvenc_bytes: u64, x264_bytes: u64) -> (MediaConfig, tempfile::TempDir) {
-    use std::os::unix::fs::PermissionsExt as _;
     let dir = tempfile::tempdir().unwrap();
     let ffmpeg = dir.path().join("ffmpeg");
     let log = dir.path().join("renders.log");
@@ -46,8 +47,7 @@ head -c "$bytes" /dev/zero > "$last"
 "#,
         log = log.display()
     );
-    std::fs::write(&ffmpeg, script).unwrap();
-    std::fs::set_permissions(&ffmpeg, std::fs::Permissions::from_mode(0o755)).unwrap();
+    support::write_script(&ffmpeg, &script);
     let mut config = MediaConfig::default();
     config.tools.ffmpeg = ffmpeg;
     config.video.encoder = VideoEncoder::H264Nvenc;

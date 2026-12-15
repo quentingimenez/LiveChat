@@ -12,6 +12,8 @@
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod support;
+
 use std::path::{Path, PathBuf};
 
 use lc_media::edit::{
@@ -23,14 +25,11 @@ const LIMIT: u64 = 1_000;
 
 /// A stand-in ffmpeg writing `bytes` bytes to its output, in `dir`.
 fn stand_in(dir: &Path, bytes: u64) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt as _;
     let path = dir.join("ffmpeg");
-    std::fs::write(
+    support::write_script(
         &path,
-        format!("#!/bin/sh\nfor last; do :; done\nhead -c {bytes} /dev/zero > \"$last\"\n"),
-    )
-    .unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        &format!("#!/bin/sh\nfor last; do :; done\nhead -c {bytes} /dev/zero > \"$last\"\n"),
+    );
     path
 }
 

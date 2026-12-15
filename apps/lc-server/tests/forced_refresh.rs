@@ -10,6 +10,10 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[cfg(unix)]
+#[path = "../src/test_script.rs"]
+mod test_script;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -221,7 +225,6 @@ fn ytdlp_downloading(dir: &Path, picture: &[u8]) -> PathBuf {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt as _;
         let path = dir.join("yt-dlp");
         let script = format!(
             "#!/bin/sh\n\
@@ -236,8 +239,7 @@ fn ytdlp_downloading(dir: &Path, picture: &[u8]) -> PathBuf {
              echo download.png\n",
             source.display()
         );
-        std::fs::write(&path, script).expect("script");
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("script");
+        test_script::write_script(&path, &script);
         path
     }
 }
@@ -260,7 +262,6 @@ fn ytdlp_on_an_ended_live(dir: &Path) -> PathBuf {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt as _;
         let path = dir.join("yt-dlp");
         let script = "#!/bin/sh\n\
                       case \"$*\" in *--dump-single-json*)\n\
@@ -268,8 +269,7 @@ fn ytdlp_on_an_ended_live(dir: &Path) -> PathBuf {
                       \x20 exit 1 ;;\n\
                       esac\n\
                       echo '[lc-media] live_status=is_live'\n";
-        std::fs::write(&path, script).expect("script");
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("script");
+        test_script::write_script(&path, script);
         path
     }
 }

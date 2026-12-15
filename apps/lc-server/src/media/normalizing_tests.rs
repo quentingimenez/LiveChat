@@ -1175,17 +1175,13 @@ pub(super) fn ffmpeg_with_nvenc(dir: &std::path::Path) -> PathBuf {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt as _;
         let path = dir.join("ffmpeg");
-        std::fs::write(
+        crate::test_script::write_script(
             &path,
             "#!/bin/sh
 echo h264_nvenc
 ",
-        )
-        .expect("script");
-        let mode = std::fs::Permissions::from_mode(0o755);
-        std::fs::set_permissions(&path, mode).expect("script");
+        );
         path
     }
 }

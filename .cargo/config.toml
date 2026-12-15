@@ -19,3 +19,10 @@ retry = 3
 # paths, no collision regardless of artifact state.
 # Do not "simplify" this alias back to debug.
 xtask = "run --release --package xtask --locked --"
+# `cargo coverage`: line and region coverage of the workspace test suite
+# (cargo-llvm-cov + nextest, same selection as the `test` jobs of rust.yml).
+# Add `--html` for target/llvm-cov/html/index.html, or `--lcov --output-path
+# target/llvm-cov/lcov.info`. Needs `cargo install cargo-llvm-cov` and
+# `rustup component add llvm-tools-preview`. Doctests are not measured
+# (`--doctests` requires nightly).
+coverage = "llvm-cov nextest --workspace --all-features --locked --no-fail-fast"

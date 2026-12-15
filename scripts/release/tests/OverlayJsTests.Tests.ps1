@@ -12,7 +12,8 @@ Test-Case 'overlay workflow runs the overlay JS tests in CI' {
     ).Groups[1].Value
     Assert-True ($job.Length -gt 0) 'js-tests job not found before the installer job'
 
-    Assert-True ($job -match 'node --test apps/lc-overlay/dev/tests/\*\.test\.mjs') `
+    # Options may sit between `--test` and the files (coverage, reporters).
+    Assert-True ($job -match 'node --test(?: --\S+)* apps/lc-overlay/dev/tests/\*\.test\.mjs') `
         'js-tests must run every overlay test file'
     Assert-True ($job -match 'actions/setup-node@[0-9a-f]{40}') `
         'js-tests must use a SHA-pinned setup-node action'

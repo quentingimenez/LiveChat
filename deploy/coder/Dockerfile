@@ -12,6 +12,8 @@ ARG PLAYWRIGHT_VERSION=1.65.1
 # Keep in sync with .github/workflows/verification-nightly.yml.
 ARG NEXTEST_VERSION=0.9.151
 ARG MUTANTS_VERSION=27.1.0
+# `cargo coverage` (.cargo/config.toml); same version as the coverage job of rust.yml.
+ARG LLVM_COV_VERSION=0.9.4
 # Keep in sync with android/build-logic versions (compileSdk, buildToolsVersion)
 # and with the JDK of .github/workflows/android.yml.
 ARG ANDROID_CMDLINE_TOOLS_BUILD=17093898
@@ -87,12 +89,13 @@ RUN set -eu; \
     export CARGO_HOME=/opt/cargo; \
     curl --fail --silent --show-error --location --proto '=https' https://sh.rustup.rs \
         | sh -s -- -y --no-modify-path --profile default --default-toolchain stable; \
-    /opt/cargo/bin/rustup component add rustfmt clippy; \
+    /opt/cargo/bin/rustup component add rustfmt clippy llvm-tools-preview; \
     curl --fail --silent --show-error --location --proto '=https' \
         https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.sh \
         | PATH="/opt/cargo/bin:$PATH" bash; \
     PATH="/opt/cargo/bin:$PATH" cargo binstall --no-confirm \
         "cargo-nextest@${NEXTEST_VERSION}" "cargo-mutants@${MUTANTS_VERSION}" \
+        "cargo-llvm-cov@${LLVM_COV_VERSION}" \
         cargo-deny cargo-audit
 USER root
 

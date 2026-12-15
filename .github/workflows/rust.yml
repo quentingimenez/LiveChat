@@ -97,9 +97,20 @@ jobs:
       - name: npm run typecheck
         working-directory: apps/lc-admin-web
         run: npm run typecheck
-      - name: npm test
+      # The suite with coverage (vitest + v8): every file of src/ counts.
+      - name: npm run test:coverage
         working-directory: apps/lc-admin-web
-        run: npm test
+        run: npm run test:coverage
+      - name: Coverage summary
+        working-directory: apps/lc-admin-web
+        run: node ../../scripts/ci/coverage-summary.mjs --title "Console admin" --lcov coverage/lcov.info >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload the coverage report
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: coverage-admin-web
+          path: apps/lc-admin-web/coverage/
+          if-no-files-found: error
+          retention-days: 14
       - name: npm run build
         working-directory: apps/lc-admin-web
         run: npm run build
@@ -244,6 +255,70 @@ jobs:
         env:
           LC_SERVER_BIN: ${{ github.workspace }}/target/debug/lc-server
         run: npm run e2e
+
+  # Line coverage of the workspace suite (`cargo coverage`, the alias of
+  # .cargo/config.toml: cargo-llvm-cov + nextest, same selection as the test
+  # jobs), published as an artifact (lcov + HTML) and summarised on the run
+  # page. Instrumented, the workspace builds and runs a second time: like the
+  # image job, it runs on `main` (and by hand, `gh workflow run rust.yml`), not
+  # on every pull request, where `test (…)` already gates the suite. No
+  # threshold: the job fails only if the measure breaks (no report).
+  coverage:
+    name: coverage (rust)
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Rust toolchain (llvm-tools)
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+          components: llvm-tools-preview
+      - name: Linux system dependencies (Tauri)
+        run: bash scripts/ci/install-linux-tauri-deps.sh
+      - name: Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: coverage
+      # `rust-embed` embeds apps/lc-admin-web/dist: same build as the test job.
+      - name: Node 24 (embedded admin assets)
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: apps/lc-admin-web/package-lock.json
+      - name: Build the admin console for the embed tests
+        working-directory: apps/lc-admin-web
+        run: |
+          npm ci
+          npm run build
+      - name: Install cargo-nextest and cargo-llvm-cov
+        uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2
+        with:
+          tool: nextest,cargo-llvm-cov@0.9.4
+      # The suite is gated by `test (…)`; a test failing under instrumentation
+      # only shows as a failed step here, and the report is still written.
+      - name: cargo coverage
+        continue-on-error: true
+        run: cargo coverage --no-report
+      - name: Coverage reports (lcov, HTML, summary)
+        run: |
+          set -euo pipefail
+          mkdir -p target/llvm-cov
+          cargo llvm-cov report --lcov --output-path target/llvm-cov/lcov.info
+          cargo llvm-cov report --html
+          node scripts/ci/coverage-summary.mjs --title "Rust (workspace)" --lcov target/llvm-cov/lcov.info >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload the coverage report
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: coverage-rust
+          path: |
+            target/llvm-cov/lcov.info
+            target/llvm-cov/html/
+          if-no-files-found: error
+          retention-days: 14
 
   # Loom models of the shared mic ring (crates/lc-mic-ring/tests/loom.rs):
   # `--cfg loom` swaps the crate's atomics for loom's, which explores every

@@ -2,3 +2,5 @@
 /gen/schemas/
 # Microphone component staged by scripts/build-mic.ps1 for tauri.mic.conf.json.
 /mic/
+# Coverage of the JS tests (node --test --experimental-test-coverage).
+/coverage/

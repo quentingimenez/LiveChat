@@ -3,15 +3,17 @@
 //! (1400×880, qui porte aussi l'appairage).
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use tauri::{
-    AppHandle, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindow,
+    AppHandle, Manager, PhysicalPosition, PhysicalSize, Url, WebviewUrl, WebviewWindow,
     WebviewWindowBuilder, WindowEvent, Wry,
 };
 
 use crate::config::OverlayConfig;
 use crate::display::{self, DisplayInfo, DisplaySelection, OverlayGeometry, SelectionSource};
+use crate::net::upload::UploadRegistry;
 use crate::state::AppState;
 #[cfg(windows)]
 use crate::win32;
@@ -675,9 +677,132 @@ pub fn hide_overlay(app: &AppHandle<Wry>) {
 }
 
 /// Shows the board and checks for updates right away.
+///
+/// A board page given back while the board was closed (`board_release`) is
+/// loaded again first. The show is announced at once and done on the main
+/// thread, where `board_release` runs too: a release cannot slip in before it
+/// and leave the board shown on an empty page.
 pub fn show_board(app: &AppHandle<Wry>) {
-    reveal(app, BOARD_LABEL, true);
+    app.state::<BoardPage>().begin_show();
+    let handle = app.clone();
+    if let Err(error) = app.run_on_main_thread(move || show_board_now(&handle)) {
+        tracing::warn!(%error, "affichage du board hors du thread principal");
+        show_board_now(app);
+    }
     crate::updater::check_in_background(app);
+}
+
+fn show_board_now(app: &AppHandle<Wry>) {
+    if let Some(url) = app.state::<BoardPage>().finish_show() {
+        if let Some(board) = window(app, BOARD_LABEL) {
+            if let Err(error) = board.navigate(url) {
+                tracing::warn!(%error, "rechargement de la page du board impossible");
+            }
+        }
+    }
+    reveal(app, BOARD_LABEL, true);
+}
+
+/// The page that replaces a released board page: nothing to run, nothing to
+/// keep in memory.
+const RELEASED_BOARD_PAGE: &str = "about:blank";
+
+/// The board page while the board is closed: whether it was given back
+/// (`board_release`) and the address to load again when the board is shown.
+#[derive(Debug, Default)]
+pub struct BoardPage {
+    state: Mutex<BoardPageState>,
+}
+
+#[derive(Debug, Default)]
+struct BoardPageState {
+    /// Address of the released page, to load again.
+    released: Option<Url>,
+    /// `show_board` calls announced and not done yet.
+    shows_pending: usize,
+}
+
+impl BoardPage {
+    fn lock(&self) -> MutexGuard<'_, BoardPageState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// A `show_board` call is on its way: no release until it is done.
+    fn begin_show(&self) {
+        self.lock().shows_pending += 1;
+    }
+
+    /// The `show_board` call is done; the address to load again, once.
+    fn finish_show(&self) -> Option<Url> {
+        let mut state = self.lock();
+        state.shows_pending = state.shows_pending.saturating_sub(1);
+        state.released.take()
+    }
+
+    /// Records the address of the page given back, when a release is allowed
+    /// (see [`may_release_board_page`]); `false` otherwise.
+    fn release(&self, visible: bool, uploading: bool, url: Url) -> bool {
+        let mut state = self.lock();
+        let allowed = may_release_board_page(
+            visible,
+            uploading,
+            state.released.is_some(),
+            state.shows_pending,
+        );
+        if allowed {
+            state.released = Some(url);
+        }
+        allowed
+    }
+
+    /// The empty page could not be loaded: the board page is still there.
+    fn cancel_release(&self) {
+        self.lock().released = None;
+    }
+}
+
+/// Whether the board page may be given back now (pure, for tests). Never while
+/// the window is shown, even minimized: it comes back from the taskbar without
+/// going through `show_board`. Never while an upload runs: its page sends the
+/// file. Never twice: the empty page's address is not the board's. Never while
+/// a `show_board` call is on its way.
+fn may_release_board_page(
+    visible: bool,
+    uploading: bool,
+    released: bool,
+    shows_pending: usize,
+) -> bool {
+    !visible && !uploading && !released && shows_pending == 0
+}
+
+/// Gives back the page of a closed board (`board_release`): an empty page
+/// takes its place, with its pictures, memory and GPU textures, until the
+/// board is shown again. `true` when the page was released.
+pub fn release_board_page(app: &AppHandle<Wry>) -> bool {
+    let Some(board) = window(app, BOARD_LABEL) else {
+        return false;
+    };
+    let (Ok(url), Ok(blank)) = (board.url(), Url::parse(RELEASED_BOARD_PAGE)) else {
+        return false;
+    };
+    let page = app.state::<BoardPage>();
+    let visible = board.is_visible().unwrap_or(true);
+    let uploading = app.state::<UploadRegistry>().has_active();
+    if !page.release(visible, uploading, url) {
+        return false;
+    }
+    if let Err(error) = board.navigate(blank) {
+        tracing::warn!(%error, "libération de la page du board impossible");
+        page.cancel_release();
+        return false;
+    }
+    // No show is on its way: a view stored for the page that went away was
+    // shown by it already, and must not come back when the board is reopened.
+    app.state::<AppState>().take_pending_board_view();
+    tracing::info!("page du board libérée, board fermé");
+    true
 }
 
 /// Whether a board in that window state would get in the way of an automatic
@@ -912,6 +1037,85 @@ mod tests {
         assert_eq!(board_layer(true, false, true), BoardLayer::Settle);
         // Hidden or minimised while still topmost: drop the flag as well.
         assert_eq!(board_layer(false, false, true), BoardLayer::Settle);
+    }
+
+    fn board_url() -> Url {
+        Url::parse("http://tauri.localhost/board.html").expect("valid url")
+    }
+
+    #[test]
+    fn only_a_closed_idle_board_gives_its_page_back() {
+        assert!(may_release_board_page(false, false, false, 0));
+        // Shown, or minimized (still visible): the taskbar brings it back
+        // without `show_board`, so it must keep its page.
+        assert!(!may_release_board_page(true, false, false, 0));
+        assert!(
+            !may_release_board_page(false, true, false, 0),
+            "an upload is sent from the page"
+        );
+        assert!(
+            !may_release_board_page(false, false, true, 0),
+            "released already"
+        );
+        assert!(
+            !may_release_board_page(false, false, false, 1),
+            "a show is on its way"
+        );
+    }
+
+    #[test]
+    fn a_released_page_is_loaded_again_once_when_the_board_is_shown() {
+        let page = BoardPage::default();
+        assert!(page.release(false, false, board_url()));
+        // The empty page is not the board: a second release keeps the address.
+        assert!(!page.release(
+            false,
+            false,
+            Url::parse(RELEASED_BOARD_PAGE).expect("valid url")
+        ));
+        page.begin_show();
+        assert_eq!(page.finish_show(), Some(board_url()));
+        page.begin_show();
+        assert_eq!(page.finish_show(), None, "loaded again once");
+        // Shown and closed again: the page can be given back again.
+        assert!(page.release(false, false, board_url()));
+    }
+
+    #[test]
+    fn a_show_on_its_way_holds_the_page() {
+        let page = BoardPage::default();
+        page.begin_show();
+        page.begin_show();
+        assert!(!page.release(false, false, board_url()));
+        assert_eq!(page.finish_show(), None);
+        assert!(
+            !page.release(false, false, board_url()),
+            "one show still on its way"
+        );
+        assert_eq!(page.finish_show(), None);
+        assert!(page.release(false, false, board_url()));
+    }
+
+    #[test]
+    fn a_refused_or_cancelled_release_leaves_nothing_to_reload() {
+        let page = BoardPage::default();
+        assert!(!page.release(true, false, board_url()));
+        assert!(!page.release(false, true, board_url()));
+        page.begin_show();
+        page.begin_show();
+        assert_eq!(page.finish_show(), None);
+        assert_eq!(page.finish_show(), None);
+        assert!(page.release(false, false, board_url()));
+        page.cancel_release();
+        page.begin_show();
+        assert_eq!(page.finish_show(), None, "the board page never went away");
+    }
+
+    #[test]
+    fn a_show_done_without_announce_does_not_wrap_around() {
+        let page = BoardPage::default();
+        assert_eq!(page.finish_show(), None);
+        assert!(page.release(false, false, board_url()));
     }
 
     #[test]

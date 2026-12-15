@@ -648,7 +648,8 @@ après les correctifs `AUD-A6-002/003/004/005/008/015` (task-43).
   fenêtre `pairing` (fichier restant à supprimer).
 - La matrice `commands::COMMAND_MATRIX` limite les commandes par label :
   overlay = handshake/télémétrie ; board = media-board, lecture config,
-  check_updates, appairage, guildes et `board_take_pending_view` ; les deux
+  check_updates, appairage, guildes, `board_take_pending_view` et
+  `board_release` (la page d'une board fermée se libère) ; les deux
   ont `overlay_report_error` et `overlay_log` (journal du PC). Toute autre
   combinaison est refusée avec un message explicite (testé par
   `commands::tests::command_matrix_is_window_scoped`).

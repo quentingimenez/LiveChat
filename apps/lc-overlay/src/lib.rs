@@ -204,6 +204,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         // peuvent appeler des commandes dès leur chargement initial).
         .manage(AppState::new(initial_store()))
         .manage(net::upload::UploadRegistry::default())
+        .manage(windows::BoardPage::default())
         .manage(updater::UpdaterState::default())
         .manage(recorder::RecorderState::default())
         .manage(log)
@@ -263,6 +264,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             commands::overlay_install_update,
             repository::open_repository,
             commands::board_take_pending_view,
+            commands::board_release,
             commands::board_take_guild_removals,
             commands::media_upload_start,
             commands::media_upload_chunk,

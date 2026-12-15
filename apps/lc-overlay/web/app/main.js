@@ -20,6 +20,7 @@ import { initTheme } from './core/theme.js';
 import { initBoardCardSize } from './core/board-card-size.js';
 import { initSingleLineDescriptions } from './core/measure.js';
 import { invoke, listen } from './core/ipc.js';
+import { initPageRelease, mediaPlaying, pageHoldsWork } from './core/page-release.js';
 import { activeGuild, state } from './core/state.js';
 import { notify } from './core/toast.js';
 import {
@@ -246,6 +247,20 @@ document.addEventListener('visibilitychange', () => {
     loadQueueOnFocus();
     reloadItemsWhenVisible();
   }
+});
+
+// A board left closed gives its page back (pictures, memory, GPU textures):
+// the shell loads it again when the board is shown.
+initPageRelease({
+  doc: document,
+  holdsWork: () =>
+    pageHoldsWork({
+      dialogOpen: Boolean(document.getElementById('dialog-root')?.firstElementChild),
+      settingsDirty: settingsFormDirty(),
+      mediaPlaying: mediaPlaying(document),
+      uploads: state.uploads,
+    }),
+  release: () => invoke('board_release'),
 });
 
 // The tray stores the view before the board exists: consume it once.

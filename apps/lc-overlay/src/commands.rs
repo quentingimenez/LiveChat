@@ -105,6 +105,7 @@ const COMMAND_MATRIX: &[(&str, &[&str])] = &[
             "settings_placement_cancel",
             "board_take_pending_view",
             "board_take_guild_removals",
+            "board_release",
             "media_upload_start",
             "media_upload_chunk",
             "media_upload_finish",
@@ -580,6 +581,16 @@ pub fn board_take_pending_view(
 ) -> Result<Option<String>, String> {
     ensure_allowed(&window, "board_take_pending_view")?;
     Ok(state.take_pending_board_view())
+}
+
+/// `board_release` — the page of a board left closed gives itself back: an
+/// empty page replaces it until the board is shown (`windows::show_board`).
+/// `false` when the shell keeps it (board on screen or minimized, upload in
+/// progress, show on its way); the page asks again later.
+#[tauri::command]
+pub fn board_release(window: WebviewWindow<Wry>, app: AppHandle<Wry>) -> Result<bool, String> {
+    ensure_allowed(&window, "board_release")?;
+    Ok(windows::release_board_page(&app))
 }
 
 /// `board_take_guild_removals` — guilds purged automatically since the last
@@ -2799,6 +2810,7 @@ mod tests {
         assert!(command_allowed("board", "settings_placement_cancel"));
         assert!(command_allowed("board", "board_take_pending_view"));
         assert!(command_allowed("board", "board_take_guild_removals"));
+        assert!(command_allowed("board", "board_release"));
         assert!(command_allowed("board", "media_upload_start"));
         assert!(command_allowed("board", "media_upload_chunk"));
         assert!(command_allowed("board", "media_artwork_upload"));
@@ -2852,6 +2864,10 @@ mod tests {
 
         // The pending view can only be consumed by the board.
         assert!(!command_allowed("overlay", "board_take_pending_view"));
+        // Only the board page can give itself back: the overlay page never
+        // makes the shell unload the board.
+        assert!(!command_allowed("overlay", "board_release"));
+        assert!(!command_allowed("unknown", "board_release"));
 
         // Fenêtre inconnue : tout est refusé.
         assert!(!command_allowed("unknown", "overlay_get_config"));

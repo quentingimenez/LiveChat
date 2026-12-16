@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
+use tauri::utils::config::WindowConfig;
 use tauri::{
     AppHandle, Manager, PhysicalPosition, PhysicalSize, Url, Webview, WebviewUrl, WebviewWindow,
     WebviewWindowBuilder, WindowEvent, Wry,
@@ -756,14 +757,7 @@ fn rebuild_board(
     app: &AppHandle<Wry>,
     released: Option<&ReleasedBoard>,
 ) -> Option<WebviewWindow<Wry>> {
-    let Some(config) = app
-        .config()
-        .app
-        .windows
-        .iter()
-        .find(|window| window.label == BOARD_LABEL)
-        .cloned()
-    else {
+    let Some(config) = board_window_config(&app.config().app.windows).cloned() else {
         tracing::warn!("fenêtre board absente de la configuration");
         return None;
     };
@@ -780,16 +774,26 @@ fn rebuild_board(
         if let Some(geometry) = released.geometry {
             restore_board_geometry(&board, geometry);
         }
-        // The configured page is the board; any other address it was on comes
-        // back too.
-        if board.url().ok().as_ref() != Some(&released.url) {
-            if let Err(error) = board.navigate(released.url.clone()) {
+        if let Some(url) = page_to_load_again(board.url().ok().as_ref(), &released.url) {
+            if let Err(error) = board.navigate(url.clone()) {
                 tracing::warn!(%error, "rechargement de la page du board impossible");
             }
         }
     }
     tracing::info!("fenêtre du board reconstruite");
     Some(board)
+}
+
+/// The configuration the board window is built from (pure, for tests).
+fn board_window_config(windows: &[WindowConfig]) -> Option<&WindowConfig> {
+    windows.iter().find(|window| window.label == BOARD_LABEL)
+}
+
+/// The address a rebuilt board must go back to (pure, for tests): none when it
+/// already shows it, as the configured page; any other address it was on
+/// comes back.
+fn page_to_load_again<'a>(shown: Option<&Url>, released: &'a Url) -> Option<&'a Url> {
+    (shown != Some(released)).then_some(released)
 }
 
 /// Tells WebView2 whether the page of a window is on screen. Hiding the window
@@ -941,8 +945,10 @@ const REPAINT_AFTER_BOARD_DESTROYED: [Duration; 2] =
 /// its page, its renderer process and the frame WebView2 kept for it, until
 /// the board is shown again. `true` when the board was released.
 ///
-/// The page that asks is the board's own: the window is destroyed once its
-/// command has answered, from the main thread.
+/// The page that asks is the board's own, from a command that runs on the main
+/// thread, where `run_on_main_thread` would destroy its webview at once, in the
+/// middle of that command. Posted from another thread, the destruction waits
+/// for the event loop, once the command has answered.
 pub fn release_board_page(app: &AppHandle<Wry>) -> bool {
     let Some(board) = window(app, BOARD_LABEL) else {
         return false;
@@ -961,11 +967,14 @@ pub fn release_board_page(app: &AppHandle<Wry>) -> bool {
         return false;
     }
     let handle = app.clone();
-    if let Err(error) = app.run_on_main_thread(move || destroy_released_board(&handle)) {
-        tracing::warn!(%error, "destruction du board libéré impossible à planifier");
-        page.cancel_release();
-        return false;
-    }
+    tauri::async_runtime::spawn(async move {
+        let target = handle.clone();
+        if let Err(error) = handle.run_on_main_thread(move || destroy_released_board(&target)) {
+            tracing::warn!(%error, "destruction du board libéré impossible à planifier");
+            // The board is still there, with its page: nothing to build again.
+            handle.state::<BoardPage>().cancel_release();
+        }
+    });
     // No show is on its way: a view stored for the page that goes away was
     // shown by it already, and must not come back when the board is reopened.
     app.state::<AppState>().take_pending_board_view();
@@ -1273,6 +1282,44 @@ mod tests {
             BoardShow::Rebuild,
             "a board missing for any reason is built again"
         );
+    }
+
+    fn configured_windows(raw: &str) -> Vec<tauri::utils::config::WindowConfig> {
+        let config: serde_json::Value = serde_json::from_str(raw).expect("valid tauri config");
+        serde_json::from_value(config["app"]["windows"].clone()).expect("window configs")
+    }
+
+    #[test]
+    fn a_released_board_is_built_again_hidden_in_every_channel() {
+        for raw in [
+            include_str!("../tauri.conf.json"),
+            include_str!("../tauri.beta.conf.json"),
+        ] {
+            let windows = configured_windows(raw);
+            let board = board_window_config(&windows).expect("the board can be built again");
+            assert_eq!(board.label, BOARD_LABEL);
+            // Shown once back in place: built visible, it would flash where
+            // the configuration puts it.
+            assert!(!board.visible, "the board is built hidden");
+        }
+        let without_board: Vec<_> = configured_windows(include_str!("../tauri.conf.json"))
+            .into_iter()
+            .filter(|window| window.label != BOARD_LABEL)
+            .collect();
+        assert!(board_window_config(&without_board).is_none());
+    }
+
+    #[test]
+    fn a_rebuilt_board_goes_back_to_the_page_it_showed() {
+        let board = board_url();
+        let settings = Url::parse("http://tauri.localhost/board.html#settings").expect("valid url");
+        assert_eq!(
+            page_to_load_again(Some(&board), &board),
+            None,
+            "already on it: loading it twice would only slow the show"
+        );
+        assert_eq!(page_to_load_again(Some(&board), &settings), Some(&settings));
+        assert_eq!(page_to_load_again(None, &settings), Some(&settings));
     }
 
     #[test]

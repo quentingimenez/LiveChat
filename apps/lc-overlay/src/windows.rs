@@ -635,9 +635,20 @@ fn sync_board_layer(app: &AppHandle<Wry>) {
 
 /// Les fenêtres du shell ne se détruisent pas à la fermeture : elles se cachent.
 pub fn install_window_events(app: &AppHandle<Wry>) {
-    hide_on_close(app, BOARD_LABEL, Some(crate::updater::check_in_background));
+    install_board_window_events(app);
+    // On Windows the board's layer follows a desktop-wide foreground hook,
+    // installed once for every board window to come.
+    #[cfg(windows)]
     track_board_layer(app);
     hide_on_close(app, OVERLAY_LABEL, None);
+}
+
+/// Events of the board window itself, installed again on a rebuilt board:
+/// closing it hides it, and outside Windows its focus decides its layer.
+fn install_board_window_events(app: &AppHandle<Wry>) {
+    hide_on_close(app, BOARD_LABEL, Some(crate::updater::check_in_background));
+    #[cfg(not(windows))]
+    track_board_layer(app);
 }
 
 fn reveal(app: &AppHandle<Wry>, label: &str, focus: bool) {
@@ -681,10 +692,10 @@ pub fn hide_overlay(app: &AppHandle<Wry>) {
 
 /// Shows the board and checks for updates right away.
 ///
-/// A board page given back while the board was closed (`board_release`) is
-/// loaded again first. The show is announced at once and done on the main
-/// thread, where `board_release` runs too: a release cannot slip in before it
-/// and leave the board shown on an empty page.
+/// A board given back while it was closed (`board_release`) had its window
+/// destroyed: it is built again first, where it stood. The show is announced
+/// at once and done on the main thread, where the release destroys the window
+/// too: a release cannot slip in before it and leave no board to show.
 pub fn show_board(app: &AppHandle<Wry>) {
     app.state::<BoardPage>().begin_show();
     let handle = app.clone();
@@ -695,17 +706,90 @@ pub fn show_board(app: &AppHandle<Wry>) {
     crate::updater::check_in_background(app);
 }
 
+/// How the board gets on screen (see [`board_show_plan`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BoardShow {
+    /// The window is there with its page: show it.
+    Show,
+    /// The window is there but its page was given back: load it again.
+    Reload,
+    /// No window: build it again from the configuration.
+    Rebuild,
+}
+
+/// How to show the board (pure, for tests). A released board has no window
+/// any more: a hidden webview keeps the last frame it drew, with its tiles, in
+/// WebView2's GPU process, so the release destroys the window instead of
+/// hiding an empty page in it.
+fn board_show_plan(window_exists: bool, released: bool) -> BoardShow {
+    match (window_exists, released) {
+        (true, false) => BoardShow::Show,
+        (true, true) => BoardShow::Reload,
+        (false, _) => BoardShow::Rebuild,
+    }
+}
+
 fn show_board_now(app: &AppHandle<Wry>) {
     let released = app.state::<BoardPage>().finish_show();
-    if let Some(board) = window(app, BOARD_LABEL) {
-        if let Some(url) = released {
-            if let Err(error) = board.navigate(url) {
-                tracing::warn!(%error, "rechargement de la page du board impossible");
+    let existing = window(app, BOARD_LABEL);
+    let board = match board_show_plan(existing.is_some(), released.is_some()) {
+        BoardShow::Show => existing,
+        BoardShow::Reload => {
+            if let (Some(board), Some(released)) = (existing.as_ref(), released.as_ref()) {
+                if let Err(error) = board.navigate(released.url.clone()) {
+                    tracing::warn!(%error, "rechargement de la page du board impossible");
+                }
             }
+            existing
         }
+        BoardShow::Rebuild => rebuild_board(app, released.as_ref()),
+    };
+    if let Some(board) = board {
         set_page_visible(&board, true);
     }
     reveal(app, BOARD_LABEL, true);
+}
+
+/// Builds the board window again from the configuration, hidden, back where it
+/// stood when it was released, on the page it showed.
+fn rebuild_board(
+    app: &AppHandle<Wry>,
+    released: Option<&ReleasedBoard>,
+) -> Option<WebviewWindow<Wry>> {
+    let Some(config) = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|window| window.label == BOARD_LABEL)
+        .cloned()
+    else {
+        tracing::warn!("fenêtre board absente de la configuration");
+        return None;
+    };
+    let board =
+        match WebviewWindowBuilder::from_config(app, &config).and_then(|builder| builder.build()) {
+            Ok(board) => board,
+            Err(error) => {
+                tracing::warn!(%error, "reconstruction de la fenêtre du board impossible");
+                return None;
+            }
+        };
+    install_board_window_events(app);
+    if let Some(released) = released {
+        if let Some(geometry) = released.geometry {
+            restore_board_geometry(&board, geometry);
+        }
+        // The configured page is the board; any other address it was on comes
+        // back too.
+        if board.url().ok().as_ref() != Some(&released.url) {
+            if let Err(error) = board.navigate(released.url.clone()) {
+                tracing::warn!(%error, "rechargement de la page du board impossible");
+            }
+        }
+    }
+    tracing::info!("fenêtre du board reconstruite");
+    Some(board)
 }
 
 /// Tells WebView2 whether the page of a window is on screen. Hiding the window
@@ -720,12 +804,60 @@ fn set_page_visible(window: &WebviewWindow<Wry>, visible: bool) {
     }
 }
 
-/// The page that replaces a released board page: nothing to run, nothing to
-/// keep in memory.
-const RELEASED_BOARD_PAGE: &str = "about:blank";
+/// Where the board window stood when it was released, to build it there again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BoardGeometry {
+    pub position: PhysicalPosition<i32>,
+    pub size: PhysicalSize<u32>,
+    pub maximized: bool,
+}
 
-/// The board page while the board is closed: whether it was given back
-/// (`board_release`) and the address to load again when the board is shown.
+/// The board window's place, `None` when the window cannot tell.
+fn board_geometry(board: &WebviewWindow<Wry>) -> Option<BoardGeometry> {
+    Some(BoardGeometry {
+        position: board.outer_position().ok()?,
+        size: board.inner_size().ok()?,
+        maximized: board.is_maximized().unwrap_or(false),
+    })
+}
+
+/// The position and size to give a rebuilt board (pure, for tests): none for a
+/// maximized one, which is maximized again instead and keeps the configured
+/// size to come back to.
+fn geometry_to_restore(
+    geometry: BoardGeometry,
+) -> Option<(PhysicalPosition<i32>, PhysicalSize<u32>)> {
+    (!geometry.maximized).then_some((geometry.position, geometry.size))
+}
+
+fn restore_board_geometry(board: &WebviewWindow<Wry>, geometry: BoardGeometry) {
+    match geometry_to_restore(geometry) {
+        Some((position, size)) => {
+            if let Err(error) = board.set_size(size) {
+                tracing::warn!(%error, "taille du board reconstruit");
+            }
+            if let Err(error) = board.set_position(position) {
+                tracing::warn!(%error, "position du board reconstruit");
+            }
+        }
+        None => {
+            if let Err(error) = board.maximize() {
+                tracing::warn!(%error, "agrandissement du board reconstruit");
+            }
+        }
+    }
+}
+
+/// A board given back (`board_release`): the page it showed and where its
+/// window stood, to build it again when it is shown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleasedBoard {
+    pub url: Url,
+    pub geometry: Option<BoardGeometry>,
+}
+
+/// The board while it is closed: whether it was given back (`board_release`)
+/// and what to build again when it is shown.
 #[derive(Debug, Default)]
 pub struct BoardPage {
     state: Mutex<BoardPageState>,
@@ -733,8 +865,8 @@ pub struct BoardPage {
 
 #[derive(Debug, Default)]
 struct BoardPageState {
-    /// Address of the released page, to load again.
-    released: Option<Url>,
+    /// The board released, to build again.
+    released: Option<ReleasedBoard>,
     /// `show_board` calls announced and not done yet.
     shows_pending: usize,
 }
@@ -751,16 +883,16 @@ impl BoardPage {
         self.lock().shows_pending += 1;
     }
 
-    /// The `show_board` call is done; the address to load again, once.
-    fn finish_show(&self) -> Option<Url> {
+    /// The `show_board` call is done; the board to build again, once.
+    fn finish_show(&self) -> Option<ReleasedBoard> {
         let mut state = self.lock();
         state.shows_pending = state.shows_pending.saturating_sub(1);
         state.released.take()
     }
 
-    /// Records the address of the page given back, when a release is allowed
-    /// (see [`may_release_board_page`]); `false` otherwise.
-    fn release(&self, visible: bool, uploading: bool, url: Url) -> bool {
+    /// Records the board given back, when a release is allowed (see
+    /// [`may_release_board_page`]); `false` otherwise.
+    fn release(&self, visible: bool, uploading: bool, board: ReleasedBoard) -> bool {
         let mut state = self.lock();
         let allowed = may_release_board_page(
             visible,
@@ -769,12 +901,17 @@ impl BoardPage {
             state.shows_pending,
         );
         if allowed {
-            state.released = Some(url);
+            state.released = Some(board);
         }
         allowed
     }
 
-    /// The empty page could not be loaded: the board page is still there.
+    /// Whether the board was given back and not shown since.
+    fn is_released(&self) -> bool {
+        self.lock().released.is_some()
+    }
+
+    /// The window could not be destroyed: the board is still there.
     fn cancel_release(&self) {
         self.lock().released = None;
     }
@@ -783,8 +920,7 @@ impl BoardPage {
 /// Whether the board page may be given back now (pure, for tests). Never while
 /// the window is shown, even minimized: it comes back from the taskbar without
 /// going through `show_board`. Never while an upload runs: its page sends the
-/// file. Never twice: the empty page's address is not the board's. Never while
-/// a `show_board` call is on its way.
+/// file. Never twice. Never while a `show_board` call is on its way.
 fn may_release_board_page(
     visible: bool,
     uploading: bool,
@@ -794,32 +930,74 @@ fn may_release_board_page(
     !visible && !uploading && !released && shows_pending == 0
 }
 
-/// Gives back the page of a closed board (`board_release`): an empty page
-/// takes its place and the page's memory is given back to the system, until
-/// the board is shown again. `true` when the page was released.
+/// When the overlay is asked to draw after the board window is destroyed.
+/// WebView2 tears the board down in the background, and its GPU process gives
+/// the board's memory back only once that is done and it has something to
+/// draw: an idle overlay draws nothing (`overlay://repaint`).
+const REPAINT_AFTER_BOARD_DESTROYED: [Duration; 2] =
+    [Duration::from_secs(2), Duration::from_secs(10)];
+
+/// Gives back a closed board (`board_release`): its window is destroyed, with
+/// its page, its renderer process and the frame WebView2 kept for it, until
+/// the board is shown again. `true` when the board was released.
+///
+/// The page that asks is the board's own: the window is destroyed once its
+/// command has answered, from the main thread.
 pub fn release_board_page(app: &AppHandle<Wry>) -> bool {
     let Some(board) = window(app, BOARD_LABEL) else {
         return false;
     };
-    let (Ok(url), Ok(blank)) = (board.url(), Url::parse(RELEASED_BOARD_PAGE)) else {
+    let Ok(url) = board.url() else {
         return false;
     };
     let page = app.state::<BoardPage>();
     let visible = board.is_visible().unwrap_or(true);
     let uploading = app.state::<UploadRegistry>().has_active();
-    if !page.release(visible, uploading, url) {
+    let released = ReleasedBoard {
+        url,
+        geometry: board_geometry(&board),
+    };
+    if !page.release(visible, uploading, released) {
         return false;
     }
-    if let Err(error) = board.navigate(blank) {
-        tracing::warn!(%error, "libération de la page du board impossible");
+    let handle = app.clone();
+    if let Err(error) = app.run_on_main_thread(move || destroy_released_board(&handle)) {
+        tracing::warn!(%error, "destruction du board libéré impossible à planifier");
         page.cancel_release();
         return false;
     }
-    // No show is on its way: a view stored for the page that went away was
+    // No show is on its way: a view stored for the page that goes away was
     // shown by it already, and must not come back when the board is reopened.
     app.state::<AppState>().take_pending_board_view();
-    tracing::info!("page du board libérée, board fermé");
+    tracing::info!("board fermé libéré : sa fenêtre va être détruite");
     true
+}
+
+/// Destroys the window of a released board, unless a show took it back first.
+fn destroy_released_board(app: &AppHandle<Wry>) {
+    if !app.state::<BoardPage>().is_released() {
+        return;
+    }
+    let Some(board) = window(app, BOARD_LABEL) else {
+        return;
+    };
+    if let Err(error) = board.destroy() {
+        tracing::warn!(%error, "destruction de la fenêtre du board impossible");
+        app.state::<BoardPage>().cancel_release();
+        return;
+    }
+    tracing::info!("fenêtre du board détruite, board fermé");
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        let mut waited = Duration::ZERO;
+        for at in REPAINT_AFTER_BOARD_DESTROYED {
+            std::thread::sleep(at.saturating_sub(waited));
+            waited = at;
+            if let Err(error) = crate::events::emit_repaint(&handle) {
+                tracing::debug!(%error, "demande de dessin à l'overlay impossible");
+            }
+        }
+    });
 }
 
 /// Whether a board in that window state would get in the way of an automatic
@@ -1063,6 +1241,80 @@ mod tests {
         Url::parse("http://tauri.localhost/board.html").expect("valid url")
     }
 
+    fn released(url: Url) -> ReleasedBoard {
+        ReleasedBoard {
+            url,
+            geometry: None,
+        }
+    }
+
+    fn geometry(maximized: bool) -> BoardGeometry {
+        BoardGeometry {
+            position: PhysicalPosition::new(-1200, 40),
+            size: PhysicalSize::new(2100, 1500),
+            maximized,
+        }
+    }
+
+    #[test]
+    fn a_released_board_is_rebuilt_not_kept_hidden() {
+        // A hidden webview keeps the last frame it drew, with its tiles, in the
+        // GPU process: only a destroyed board gives them back. Once released,
+        // the board window is gone and showing it builds a new one.
+        assert_eq!(board_show_plan(false, true), BoardShow::Rebuild);
+        assert_eq!(board_show_plan(true, false), BoardShow::Show);
+        assert_eq!(
+            board_show_plan(true, true),
+            BoardShow::Reload,
+            "a board whose destruction failed still has a window: its page comes back"
+        );
+        assert_eq!(
+            board_show_plan(false, false),
+            BoardShow::Rebuild,
+            "a board missing for any reason is built again"
+        );
+    }
+
+    #[test]
+    fn a_board_shown_before_its_destruction_is_kept() {
+        // The destruction runs later on the main thread: a show that took the
+        // board back first, or a release that was cancelled, leaves it alone.
+        let page = BoardPage::default();
+        assert!(!page.is_released());
+        assert!(page.release(false, false, released(board_url())));
+        assert!(page.is_released(), "the window is to be destroyed");
+        page.begin_show();
+        assert!(page.finish_show().is_some());
+        assert!(!page.is_released(), "shown again: nothing to destroy");
+        assert!(page.release(false, false, released(board_url())));
+        page.cancel_release();
+        assert!(!page.is_released(), "cancelled: nothing to destroy");
+    }
+
+    #[test]
+    fn a_rebuilt_board_comes_back_where_it_stood() {
+        let page = BoardPage::default();
+        let stood = ReleasedBoard {
+            url: board_url(),
+            geometry: Some(geometry(false)),
+        };
+        assert!(page.release(false, false, stood.clone()));
+        page.begin_show();
+        assert_eq!(page.finish_show(), Some(stood));
+        assert_eq!(
+            geometry_to_restore(geometry(false)),
+            Some((
+                PhysicalPosition::new(-1200, 40),
+                PhysicalSize::new(2100, 1500)
+            ))
+        );
+        assert_eq!(
+            geometry_to_restore(geometry(true)),
+            None,
+            "a maximized board is maximized again, not given its maximized frame"
+        );
+    }
+
     #[test]
     fn only_a_closed_idle_board_gives_its_page_back() {
         assert!(may_release_board_page(false, false, false, 0));
@@ -1086,19 +1338,16 @@ mod tests {
     #[test]
     fn a_released_page_is_loaded_again_once_when_the_board_is_shown() {
         let page = BoardPage::default();
-        assert!(page.release(false, false, board_url()));
-        // The empty page is not the board: a second release keeps the address.
-        assert!(!page.release(
-            false,
-            false,
-            Url::parse(RELEASED_BOARD_PAGE).expect("valid url")
-        ));
+        assert!(page.release(false, false, released(board_url())));
+        // Released already: a second release keeps the first address.
+        let elsewhere = Url::parse("http://tauri.localhost/other.html").expect("valid url");
+        assert!(!page.release(false, false, released(elsewhere)));
         page.begin_show();
-        assert_eq!(page.finish_show(), Some(board_url()));
+        assert_eq!(page.finish_show(), Some(released(board_url())));
         page.begin_show();
         assert_eq!(page.finish_show(), None, "loaded again once");
         // Shown and closed again: the page can be given back again.
-        assert!(page.release(false, false, board_url()));
+        assert!(page.release(false, false, released(board_url())));
     }
 
     #[test]
@@ -1106,26 +1355,26 @@ mod tests {
         let page = BoardPage::default();
         page.begin_show();
         page.begin_show();
-        assert!(!page.release(false, false, board_url()));
+        assert!(!page.release(false, false, released(board_url())));
         assert_eq!(page.finish_show(), None);
         assert!(
-            !page.release(false, false, board_url()),
+            !page.release(false, false, released(board_url())),
             "one show still on its way"
         );
         assert_eq!(page.finish_show(), None);
-        assert!(page.release(false, false, board_url()));
+        assert!(page.release(false, false, released(board_url())));
     }
 
     #[test]
     fn a_refused_or_cancelled_release_leaves_nothing_to_reload() {
         let page = BoardPage::default();
-        assert!(!page.release(true, false, board_url()));
-        assert!(!page.release(false, true, board_url()));
+        assert!(!page.release(true, false, released(board_url())));
+        assert!(!page.release(false, true, released(board_url())));
         page.begin_show();
         page.begin_show();
         assert_eq!(page.finish_show(), None);
         assert_eq!(page.finish_show(), None);
-        assert!(page.release(false, false, board_url()));
+        assert!(page.release(false, false, released(board_url())));
         page.cancel_release();
         page.begin_show();
         assert_eq!(page.finish_show(), None, "the board page never went away");
@@ -1135,7 +1384,7 @@ mod tests {
     fn a_show_done_without_announce_does_not_wrap_around() {
         let page = BoardPage::default();
         assert_eq!(page.finish_show(), None);
-        assert!(page.release(false, false, board_url()));
+        assert!(page.release(false, false, released(board_url())));
     }
 
     #[test]

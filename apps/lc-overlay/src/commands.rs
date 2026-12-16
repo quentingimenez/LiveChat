@@ -583,8 +583,9 @@ pub fn board_take_pending_view(
     Ok(state.take_pending_board_view())
 }
 
-/// `board_release` — the page of a board left closed gives itself back: an
-/// empty page replaces it until the board is shown (`windows::show_board`).
+/// `board_release` — the page of a board left closed gives itself back: the
+/// shell destroys the board's window and builds it again when the board is
+/// shown (`windows::show_board`).
 /// `false` when the shell keeps it (board on screen or minimized, upload in
 /// progress, show on its way); the page asks again later.
 #[tauri::command]

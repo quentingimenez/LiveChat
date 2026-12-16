@@ -3,8 +3,8 @@
 // Closing the board only hides its window: the page kept running, with every
 // picture it had decoded, for as long as the overlay ran. Once the board has
 // stayed hidden for RELEASE_AFTER_HIDDEN_MS and the page holds nothing the user
-// would lose, the page asks the shell to unload it (`board_release`): an empty
-// page takes its place, and the shell loads the board again when it is shown
+// would lose, the page asks the shell to unload it (`board_release`): the shell
+// destroys the board's window, and builds it again when the board is shown
 // (windows.rs). The shell refuses while the board is still on the screen
 // (minimized) or an upload runs; the page then asks again later.
 

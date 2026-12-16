@@ -915,22 +915,31 @@ async fn open_uploads_are_limited_per_client_and_expire_when_idle() {
     let (app, db, state, _hub) = harness(&dir.path().join("media"), 4).await;
     insert_client(&db, OverlaySessionMode::Normal, TOKEN).await;
     let description = json!({"filename": "photo.png", "size": 10});
+    // Opening the sessions may take any time on a loaded machine: the purge
+    // instants are placed from these two readings, which bound the last
+    // activity of every session, never from a later `Instant::now()`.
+    let first_opened = Instant::now();
     for _ in 0..super::media_upload::MAX_SESSIONS_PER_CLIENT {
         open_upload(&app, TOKEN, description.clone()).await;
     }
+    let last_opened = Instant::now();
     let (status, body) = send_json(&app, create_request(TOKEN, &description)).await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(body["error"], "too_many_uploads");
 
     let idle = super::media_upload::IDLE_TIMEOUT;
+    // No session was touched before `first_opened`: just short of
+    // `IDLE_TIMEOUT` after it, none of them is idle yet.
     state
         .uploads
-        .purge_idle(Instant::now() + idle - StdDuration::from_secs(5));
+        .purge_idle(first_opened + idle - StdDuration::from_millis(1));
     assert_eq!(
         state.uploads.len(),
         super::media_upload::MAX_SESSIONS_PER_CLIENT
     );
-    state.uploads.purge_idle(Instant::now() + idle);
+    // No session was touched after `last_opened`: `IDLE_TIMEOUT` after it,
+    // all of them are idle.
+    state.uploads.purge_idle(last_opened + idle);
     assert!(state.uploads.is_empty());
     open_upload(&app, TOKEN, description).await;
 }

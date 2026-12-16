@@ -252,24 +252,31 @@ Détails d'implémentation :
   après tout changement de style — avec `SW_SHOW`, qui l'active même avec
   `WS_EX_NOACTIVATE` : les cartes sont donc configurées cachées puis montrées
   par `win32::show_without_activation`, sans aucun setter tao ensuite.
-- `CloseRequested` sur les 2 fenêtres → `api.prevent_close()` + `hide()` : le
-  shell ne détruit jamais ses fenêtres (comme l'`auxiliary-window-service`
-  Electron).
+- `CloseRequested` sur les 2 fenêtres → `api.prevent_close()` + `hide()` (comme
+  l'`auxiliary-window-service` Electron). Seule la fenêtre de la board libérée
+  est détruite (voir plus bas).
 - La page de la board est cachée avec sa fenêtre (`Webview::hide`, soit
   `SetIsVisible(false)` de WebView2), à la fermeture comme au démarrage caché,
   et remontrée par `show_board` : sans cela WebView2 la croyait visible
   (`document.hidden` restait faux), elle gardait ses minuteries et son rendu
   GPU.
 - Board fermée depuis 2 min : sa page demande `board_release`
-  (`web/app/core/page-release.js`) et le shell la remplace par `about:blank`,
-  ce qui rend la mémoire de la page (le processus GPU de WebView2, lui, garde
-  ce qu'il a alloué). Refusé tant que la fenêtre est
+  (`web/app/core/page-release.js`) et le shell détruit la fenêtre de la board.
+  Une WebView cachée, même sur `about:blank`, garde dans le processus GPU de
+  WebView2 la dernière image qu'elle a dessinée, avec ses tuiles (~40 Mo) ;
+  détruite, elle les rend. Le processus GPU ne rend toutefois la mémoire
+  libérée que lorsqu'il dessine, et l'overlay au repos ne dessine rien : 2 s
+  puis 10 s après la destruction, le shell envoie `overlay://repaint` et
+  l'overlay dessine quelques images d'un pixel presque transparent
+  (`web/overlay.js`). Refusé tant que la fenêtre est
   visible (même minimisée : la barre des tâches la rouvre sans passer par
   `show_board`), qu'un envoi de fichier tourne ou qu'un `show_board` est en
   route ; la page attend aussi qu'aucun dialogue, réglage non enregistré,
   aperçu en lecture ni envoi en attente ne la retienne. `show_board`, seule
-  porte d'affichage de la board, recharge la page sur le thread principal
-  avant de la montrer (`windows::BoardPage`). La vue mémorisée par le tray
+  porte d'affichage de la board, reconstruit la fenêtre depuis sa
+  configuration (`tauri.conf.json`) sur le thread principal, à la position et
+  à la taille qu'elle avait (ou agrandie), avant de la montrer
+  (`windows::BoardPage`, `windows::board_show_plan`). La vue mémorisée par le tray
   pour l'ancienne page est oubliée à la libération.
 - Premier lancement sans guilde : `bootstrap_windows` ouvre la board (elle
   remplace l'ancienne fenêtre d'appairage).
@@ -418,6 +425,7 @@ la board. L'infobulle reste `tray_tooltip`.
 | `overlay://device-settings` | fenêtre `board` | `SettingsView` complet |
 | `overlay://navigate` | fenêtre `board` | `{ "view": "settings" }` (demande du tray) |
 | `overlay://placement` | fenêtre `overlay` | `{ "active": true, "layout" }` au début d'un placement, `{ "active": false }` à la fin |
+| `overlay://repaint` | fenêtre `overlay` | aucun ; 2 s et 10 s après la destruction de la board libérée, pour que le processus GPU rende sa mémoire |
 
 Le volume effectif ajouté à `overlay://play` vaut volume général × volume de la
 guilde propriétaire du média. `overlay://settings` porte aussi `guildVolumes`

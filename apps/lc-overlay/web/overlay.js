@@ -323,6 +323,39 @@
   // Before rendererReady: the shell only starts a placement once it is ready.
   window.livechatOverlay.onPlacement(onPlacement);
 
+  // Once the shell has destroyed a board left closed, WebView2's GPU process
+  // gives the board's memory back only when it draws, and an idle overlay
+  // draws nothing (windows.rs, overlay://repaint). Two frames of one pixel,
+  // almost fully transparent, are enough (one was, when measured); each frame
+  // must change it, or there is nothing to draw.
+  const REPAINT_FRAMES = 2;
+  let repainting = false;
+  const repaint = () => {
+    if (repainting || !document.body) {
+      return;
+    }
+    repainting = true;
+    const pixel = document.createElement('div');
+    pixel.style.cssText =
+      'position: fixed; left: 0; top: 0; width: 2px; height: 2px; pointer-events: none; z-index: 2147483647';
+    document.body.appendChild(pixel);
+    let frame = 0;
+    const step = () => {
+      if (frame === REPAINT_FRAMES) {
+        pixel.remove();
+        repainting = false;
+        return;
+      }
+      pixel.style.background = frame % 2 === 0 ? 'rgba(1, 1, 1, 0.01)' : 'rgba(2, 2, 2, 0.01)';
+      frame += 1;
+      window.requestAnimationFrame(step);
+    };
+    window.requestAnimationFrame(step);
+  };
+  if (typeof window.livechatOverlay.onRepaint === 'function') {
+    window.livechatOverlay.onRepaint(repaint);
+  }
+
   const bootstrap = async () => {
     await overlayLegacyBootstrapUtils.bootstrapOverlay({
       getConfig: () => window.livechatOverlay.getConfig(),

@@ -58,10 +58,11 @@
     pause: 'overlay://pause',
     seek: 'overlay://seek',
     settings: 'overlay://settings',
-    placement: 'overlay://placement'
+    placement: 'overlay://placement',
+    repaint: 'overlay://repaint'
   });
 
-  const EVENT_LIST = [EVENTS.play, EVENTS.stop, EVENTS.pause, EVENTS.seek, EVENTS.settings, EVENTS.placement];
+  const EVENT_LIST = [EVENTS.play, EVENTS.stop, EVENTS.pause, EVENTS.seek, EVENTS.settings, EVENTS.placement, EVENTS.repaint];
 
   // ---------------------------------------------------------------------------
   // Détection Tauri 2.
@@ -638,7 +639,10 @@
       'overlay://settings': EVENTS.settings,
       placement: EVENTS.placement,
       'overlay:placement': EVENTS.placement,
-      'overlay://placement': EVENTS.placement
+      'overlay://placement': EVENTS.placement,
+      repaint: EVENTS.repaint,
+      'overlay:repaint': EVENTS.repaint,
+      'overlay://repaint': EVENTS.repaint
     };
 
     return aliases[name] || null;
@@ -648,7 +652,7 @@
     const eventName = normalizeEventName(rawEventName);
 
     if (!eventName) {
-      console.warn(LOG_PREFIX + ' __bridgeMockEmit : événement inconnu « ' + rawEventName + ' » (attendu : play, stop, pause, seek, settings, placement).');
+      console.warn(LOG_PREFIX + ' __bridgeMockEmit : événement inconnu « ' + rawEventName + ' » (attendu : play, stop, pause, seek, settings, placement, repaint).');
       return 0;
     }
 
@@ -741,6 +745,12 @@
     // Zone placement start / end ({ active, layout? }), overlay window only.
     onPlacement: function (callback) {
       return subscribeEvent('onPlacement', EVENTS.placement, callback);
+    },
+
+    // The shell asks for a few frames once it has destroyed the board (no
+    // payload), overlay window only: see overlay.js.
+    onRepaint: function (callback) {
+      return subscribeEvent('onRepaint', EVENTS.repaint, callback);
     },
 
     // Ends the zone placement: { zone: {x, y, width, height} } saves it,

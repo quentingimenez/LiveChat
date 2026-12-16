@@ -71,6 +71,11 @@ pub const EVENT_RECORDER_REPLAY: &str = "overlay://recorder-replay";
 /// The « sauver le replay » shortcut could not save: the error's code, for
 /// a toast (board window only).
 pub const EVENT_RECORDER_SAVE_FAILED: &str = "overlay://recorder-save-failed";
+/// Asks the overlay page to draw a few frames (overlay window only, no
+/// payload). WebView2's GPU process gives back the memory of a destroyed board
+/// only once it draws, and an idle overlay draws nothing
+/// (`windows::release_board_page`).
+pub const EVENT_REPAINT: &str = "overlay://repaint";
 
 /// Délai maximal de rétention des événements avant que le renderer ne soit prêt.
 pub const READY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -247,6 +252,11 @@ pub fn emit_to_overlay(app: &AppHandle<Wry>, event: &OverlayEvent) -> tauri::Res
 /// Émet `overlay://pause` vers la seule fenêtre overlay.
 pub fn emit_pause(app: &AppHandle<Wry>, payload: Value) -> tauri::Result<()> {
     app.emit_to(EventTarget::labeled(OVERLAY_LABEL), EVENT_PAUSE, payload)
+}
+
+/// Emits `overlay://repaint` to the overlay window only.
+pub fn emit_repaint(app: &AppHandle<Wry>) -> tauri::Result<()> {
+    app.emit_to(EventTarget::labeled(OVERLAY_LABEL), EVENT_REPAINT, ())
 }
 
 /// Emits `overlay://settings` to the overlay window only.
@@ -702,6 +712,7 @@ mod tests {
         assert_eq!(EVENT_DEVICE_SETTINGS, "overlay://device-settings");
         assert_eq!(EVENT_NAVIGATE, "overlay://navigate");
         assert_eq!(EVENT_GUILD_REMOVED, "overlay://guild-removed");
+        assert_eq!(EVENT_REPAINT, "overlay://repaint");
     }
 
     #[test]

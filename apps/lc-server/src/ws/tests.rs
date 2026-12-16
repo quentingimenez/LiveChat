@@ -21,10 +21,10 @@ use axum::http::{header, Request, StatusCode};
 use futures_util::{SinkExt, StreamExt};
 use lc_db::{BoardItemEdit, Db};
 use lc_domain::{
-    Guild, GuildId, GuildMember, GuildMemberId, GuildRole, JobSource, JobStatus, MediaAsset,
-    MediaAssetId, MediaBoardItem, MediaBoardItemId, MediaKind as DomainMediaKind, MediaStatus,
-    OverlayClient, OverlayClientId, OverlaySessionMode, PlaybackJob, PlaybackJobId, RightsAction,
-    RightsRole, RightsTable, Surface,
+    datetime_to_ms, Guild, GuildId, GuildMember, GuildMemberId, GuildRole, JobSource, JobStatus,
+    MediaAsset, MediaAssetId, MediaBoardItem, MediaBoardItemId, MediaKind as DomainMediaKind,
+    MediaStatus, OverlayClient, OverlayClientId, OverlaySessionMode, PlaybackJob, PlaybackJobId,
+    RightsAction, RightsRole, RightsTable, Surface,
 };
 use lc_playback::PlaybackStateEvent;
 use lc_protocol::{
@@ -1301,6 +1301,11 @@ async fn seek_request_moves_the_job_clock() {
     let mut socket = connect(server.addr).await;
     handshake(&mut socket, TOKEN).await;
 
+    // The server reads its clock while it handles the request, between these
+    // two readings. On a loaded machine any time may pass before and during
+    // that handling, so the position is bounded by the time actually played
+    // instead of a fixed tolerance around 12 s.
+    let sent_at = UtcDateTime::now();
     send_value(
         &mut socket,
         &envelope(
@@ -1314,6 +1319,7 @@ async fn seek_request_moves_the_job_clock() {
     assert_eq!(ack["payload"]["ref"], "cli-seek-forward-0001");
     assert_eq!(ack["payload"]["ok"], true);
     let seek = recv_until_type(&mut socket, "seek").await;
+    let answered_at = UtcDateTime::now();
     assert_eq!(seek["payload"]["jobId"], job_id.to_canonical());
     assert_eq!(seek["payload"]["paused"], false);
     let position = seek["payload"]["positionMs"]
@@ -1322,9 +1328,15 @@ async fn seek_request_moves_the_job_clock() {
     let remaining = seek["payload"]["remainingMs"]
         .as_u64()
         .expect("restant du seek");
+    // Time played at `at`, in the whole milliseconds the job clock is kept in.
+    let played_ms = |at: UtcDateTime| {
+        u64::try_from(datetime_to_ms(at) - datetime_to_ms(started)).expect("time played")
+    };
+    let earliest = played_ms(sent_at) + 10_000;
+    let latest = played_ms(answered_at) + 10_000;
     assert!(
-        (11_000..=13_000).contains(&position),
-        "position attendue autour de 12 s, reçue {position}"
+        (earliest..=latest).contains(&position),
+        "expected the time played plus 10 s, between {earliest} and {latest} ms, got {position}"
     );
     assert_eq!(position + remaining, 30_000);
 

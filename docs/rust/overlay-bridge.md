@@ -395,6 +395,7 @@ Notes de contrat :
 | `onPause` | — (nouveau) | `overlay://pause` | `{ paused, guildId?, jobId?, remainingMs? }` | fenêtre `overlay` uniquement |
 | `onSeek` | — (nouveau) | `overlay://seek` | `{ jobId, positionMs, remainingMs, paused, guildId? }` | fenêtre `overlay` uniquement |
 | `onSettings` | `overlay:settings` | `overlay://settings` | `OverlaySettingsPayload` | fenêtre `overlay` uniquement |
+| `onRepaint` | — (nouveau) | `overlay://repaint` | aucun (board libérée détruite, voir `lc-overlay-shell.md`) | fenêtre `overlay` uniquement |
 | — | — | `overlay://device-settings` | `SettingsView` complet (voir §14) | fenêtre `board` uniquement |
 | — | — | `overlay://guild-removed` | `GuildRemoval` (voir §13.2) | fenêtre `board` uniquement |
 | — | — | `overlay://media-ingestion` | résultat d'ingestion + `guildId` (voir §13.4) | fenêtre `board` uniquement |

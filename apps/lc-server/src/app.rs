@@ -256,6 +256,8 @@ pub struct AppState {
     pub events: AdminEvents,
     /// Relays of the lives being played (`GET /overlay/live/{jobId}`).
     pub live: Arc<crate::media::live::LiveRelays>,
+    /// Outcome of the database snapshots (`crate::backup`), read by `/health`.
+    pub backup: Arc<crate::backup::BackupMonitor>,
 }
 
 impl AppState {
@@ -312,6 +314,7 @@ impl AppState {
             runtime,
             events,
             live,
+            backup: Arc::default(),
         }
     }
 

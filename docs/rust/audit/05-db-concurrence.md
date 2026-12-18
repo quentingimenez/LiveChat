@@ -63,7 +63,7 @@ migrateur), `AUD-A5-004` (invariant `PLAYING` non contraint). `AUD-A5-002` et
 | `AUD-A5-011` | Moyenne | Haute | Jobs `FAILED` depuis `PENDING` sans `finished_at` → jamais purgés |
 | `AUD-A5-012` | Moyenne | Haute | `Db::connect` ignore `?mode=ro` / `immutable` (ouverture RO réellement RW) |
 | `AUD-A5-013` | Basse | Moyenne | Aucun CHECK sur durées/priorité/offset/remaining (valeurs négatives acceptées) |
-| `AUD-A5-014` | Basse | Moyenne | Pas de checkpoint WAL explicite à la fermeture ; sauvegarde/`VACUUM INTO` non outillés |
+| `AUD-A5-014` | Basse | Moyenne | Pas de checkpoint WAL explicite à la fermeture ; ~~sauvegarde/`VACUUM INTO` non outillés~~ (traité, voir suivi) |
 | `AUD-A5-015` | Basse | Haute | `run_migrations=false` sur base vide → erreur Sqlx opaque au lieu de `SchemaVersion` |
 | `AUD-A5-016` | Basse | Haute | `verify.rs` : échantillon comparé à la mémoire, version dupliquée, pas de test de boot |
 | `AUD-A5-017` | Basse | Moyenne | `GuildId`/`PairingCode` : validation laxiste (zéros de tête, code 1 caractère) |
@@ -457,6 +457,13 @@ migrateur), `AUD-A5-004` (invariant `PLAYING` non contraint). `AUD-A5-002` et
 - **Test** : test tuant le process pendant écriture, réouverture, `integrity_check` ok ;
   test `VACUUM INTO` sur base en WAL.
 - **Effort** : S.
+- **Suivi (2026-12)** : volet sauvegarde traité. `Db::backup_to` fait `VACUUM INTO` puis
+  `integrity_check` avant de publier l'instantané (`crates/lc-db/tests/backup.rs`, dont
+  un écrivain actif pendant la copie) ; le serveur en écrit un toutes les
+  `BACKUP_INTERVAL_HOURS` et l'hôte les copie dans le cloud (`docs/rust/packaging.md`
+  §7.3). La reprise après kill -9 est couverte par `apps/lc-server/tests/kill_recover.rs`.
+  **Reste ouvert** : le `wal_checkpoint` explicite à la fermeture et un
+  `journal_size_limit`.
 
 ### AUD-A5-015 — `run_migrations=false` sur base vide → erreur opaque au lieu de `SchemaVersion`
 

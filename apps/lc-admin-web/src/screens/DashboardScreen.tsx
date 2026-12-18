@@ -48,11 +48,13 @@ const HEALTH_LABELS: Record<string, string> = {
   ytdlp: 'yt-dlp',
   piper: 'Synthèse vocale',
   ingestions: 'Ingestion',
+  backup: 'Sauvegarde',
 };
 
 const STATE_LABELS: Record<string, Record<string, string>> = {
   database: { ok: 'Accessible', warn: 'Non configurée', error: 'Inaccessible' },
   discord: { ok: 'Connecté', warn: 'Non configuré', error: 'Déconnecté' },
+  backup: { ok: 'À jour', warn: 'Non configurée', error: 'En retard' },
 };
 
 /**

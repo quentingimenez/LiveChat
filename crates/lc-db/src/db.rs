@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use sqlx::migrate::Migrator;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
-use sqlx::SqlitePool;
+use sqlx::{Connection, SqliteConnection, SqlitePool};
 
 use crate::config::DbConfig;
 use crate::error::{DbError, DbResult};
@@ -239,6 +239,46 @@ impl Db {
         }
     }
 
+    /// Writes a consistent snapshot of the live base to `dest`.
+    ///
+    /// The snapshot is taken with `VACUUM INTO` while writers keep committing
+    /// (WAL: the copy reads one transaction). The file it writes is in rollback
+    /// journal mode and stands alone, with no `-wal` beside it; it is checked
+    /// with [`verify_snapshot`]. It is written to `<dest>.tmp` first and renamed
+    /// onto `dest` only once checked: a failure leaves `dest` as it was and
+    /// removes the temporary file; one left by a crash is removed first.
+    /// `dest`'s directory must exist: a snapshot creates no directory.
+    pub async fn backup_to(&self, dest: &Path) -> DbResult<()> {
+        let temporary = temporary_snapshot_path(dest);
+        remove_if_present(&temporary)?;
+        if let Err(error) = self.write_snapshot(&temporary).await {
+            if let Err(cleanup) = remove_if_present(&temporary) {
+                tracing::warn!(
+                    error = %cleanup,
+                    path = %temporary.display(),
+                    "temporary snapshot file left after a failed snapshot"
+                );
+            }
+            return Err(error);
+        }
+        std::fs::rename(&temporary, dest)?;
+        Ok(())
+    }
+
+    async fn write_snapshot(&self, temporary: &Path) -> DbResult<()> {
+        let target = temporary.to_str().ok_or_else(|| {
+            DbError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "snapshot path is not valid UTF-8",
+            ))
+        })?;
+        sqlx::query("VACUUM INTO ?")
+            .bind(target)
+            .execute(&self.pool)
+            .await?;
+        verify_snapshot(temporary).await
+    }
+
     /// Repository `app_metadata`.
     pub fn metadata(&self) -> MetadataRepository {
         MetadataRepository::new(self.pool.clone())
@@ -431,6 +471,44 @@ fn requests_read_only(url: &str) -> bool {
             key.eq_ignore_ascii_case("mode") && value.eq_ignore_ascii_case("ro")
         })
     })
+}
+
+/// Checks that `path` is a sound SQLite file: `PRAGMA integrity_check` must
+/// answer `ok` alone. The file is opened read-only and never created, so a
+/// missing file is an error and nothing is written beside it.
+pub async fn verify_snapshot(path: &Path) -> DbResult<()> {
+    let options = SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(false)
+        .read_only(true);
+    let mut connection = SqliteConnection::connect_with(&options).await?;
+    let report: Vec<String> = sqlx::query_scalar("PRAGMA integrity_check")
+        .fetch_all(&mut connection)
+        .await?;
+    connection.close().await?;
+    if report == ["ok"] {
+        Ok(())
+    } else {
+        Err(DbError::Corrupt {
+            table: "snapshot",
+            detail: report.join("; "),
+        })
+    }
+}
+
+/// `<dest>.tmp`, beside the snapshot it becomes.
+fn temporary_snapshot_path(dest: &Path) -> PathBuf {
+    let mut name = dest.as_os_str().to_owned();
+    name.push(".tmp");
+    PathBuf::from(name)
+}
+
+/// Removes a file, a missing one included.
+fn remove_if_present(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
 }
 
 #[cfg(test)]

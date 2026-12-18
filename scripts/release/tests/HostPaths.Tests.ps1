@@ -105,8 +105,12 @@ Test-Case 'deploy-server reads the GitHub variables before it deploys' {
     $deploy = $branch.IndexOf('Invoke-ServerDeploy')
     Assert-True ($read -ge 0) 'deploy-server never asks GitHub for the host paths'
     Assert-True ($deploy -gt $read) 'the host paths are read after the deploy started'
-    # plan, check and bump run in CI and on forks: they must not need GitHub variables.
-    Assert-Equal 1 ([regex]::Matches($text, 'Import-GitHubVariables')).Count 'only deploy-server reads the GitHub variables'
+    # plan, check and bump run in CI and on forks: they must not need GitHub
+    # variables. Only the commands that reach the host read them.
+    $readers = @([regex]::Matches($text, "(?s)\n    '([a-z-]+)' \{(?:(?!\n    \}).)*?Import-GitHubVariables") |
+        ForEach-Object { $_.Groups[1].Value })
+    Assert-Equal 'deploy-server,install-backup' ($readers -join ',') 'only the host commands read the GitHub variables'
+    Assert-Equal $readers.Count ([regex]::Matches($text, 'Import-GitHubVariables')).Count 'every read sits in a host command'
 }
 
 Test-Case 'No host layout of a real server in the repository' {

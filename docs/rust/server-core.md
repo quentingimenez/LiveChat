@@ -146,6 +146,10 @@ global) : c'est elle qu'utilisent les tests.
 | `DEFAULT_DURATION` | `5` | secondes |
 | `PLAYBACK_JOB_RETENTION_HOURS` | `72` | |
 | `MEDIA_STORAGE_DIR` | `./data/media` | |
+| `BACKUP_DIR` | — | optionnel ; absent/vide ⇒ aucun instantané (`/health` `backup=disabled`) ; voir `packaging.md` §7.3 |
+| `BACKUP_INTERVAL_HOURS` | `6` | de 1 à 168, vérifié même sans `BACKUP_DIR` |
+| `BACKUP_KEEP` | `28` | instantanés gardés, de 1 à 1000 |
+| `BACKUP_OFFSITE_MAX_AGE_HOURS` | — | de 1 à 720 ; posé, exige un marqueur `offsite-ok` plus récent que cet âge |
 | `MEDIA_CACHE_TTL_HOURS` | `12` | |
 | `MEDIA_CACHE_MAX_TOTAL_MB` | `5120` | |
 | `MEDIA_BOARD_MAX_TOTAL_MB` | `15360` | |
@@ -229,7 +233,8 @@ Exemple (sans dépendance configurée) :
   "engine": "disabled",
   "discord": "disabled",
   "uptimeSec": 0,
-  "activeJobs": 0
+  "activeJobs": 0,
+  "backup": "disabled"
 }
 ```
 
@@ -242,6 +247,7 @@ Exemple (sans dépendance configurée) :
 | `engine` | `ok` \| `down` \| `disabled` | état du superviseur de lecture ; `disabled` sans moteur démarré ; `down` si dégradé ou arrêté |
 | `engineFailures` | entier ≥ 0, absent si `engine=disabled` | nombre d’échecs consécutifs du moteur (compteur remis à zéro après un tick réussi) |
 | `discord` | `ok` \| `down` \| `disabled` | `disabled` sans configuration ; `down` tant que le bot n'est pas connecté (Phase 6) |
+| `backup` | `ok` \| `stale` \| `disabled` | `disabled` sans `BACKUP_DIR` ou sans base ; `stale` si le dernier essai a échoué, si le dernier instantané (ou le démarrage) date de plus de 2 intervalles, ou si le marqueur `offsite-ok` est trop vieux ; **ne change pas `status`** |
 | `uptimeSec` | entier ≥ 0 | secondes depuis le démarrage (horloge injectable) |
 | `activeJobs` | entier \| `null` | jobs au statut `PLAYING` ; absent (`null`) si base indisponible |
 

@@ -186,4 +186,5 @@ jobs:
         env:
           DISCORD_ALERT_WEBHOOK: ${{ secrets.DISCORD_ALERT_WEBHOOK }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: node scripts/ci/notify-discord.mjs "🔴 LiveChat : la nightly Bombadil a échoué. $RUN_URL"
+        run: |
+          node scripts/ci/notify-discord.mjs "🔴 LiveChat : la nightly Bombadil a échoué. $RUN_URL"

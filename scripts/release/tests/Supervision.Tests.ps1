@@ -108,3 +108,22 @@ foreach ($nightly in 'verification-nightly.yml', 'bombadil-nightly.yml') {
         Assert-True ($notify -match 'DISCORD_ALERT_WEBHOOK: \$\{\{ secrets\.DISCORD_ALERT_WEBHOOK \}\}') 'webhook from a secret'
     }
 }
+
+Test-Case 'no workflow has a plain run line that YAML refuses' {
+    # A plain (unquoted, one-line) scalar cannot hold ': ': GitHub then refuses
+    # the whole file ("Invalid workflow file") and the workflow never runs. The
+    # first notify steps of the nightlies did that with a French message.
+    $dir = [IO.Path]::Combine($script:RepoRoot, '.github', 'workflows')
+    $bad = @()
+    foreach ($file in Get-ChildItem -LiteralPath $dir -Filter '*.yml') {
+        $lines = Get-Content -LiteralPath $file.FullName -Encoding UTF8
+        for ($i = 0; $i -lt $lines.Count; $i++) {
+            $match = [regex]::Match($lines[$i], '^\s*(?:- )?run: (.*)$')
+            if (-not $match.Success) { continue }
+            $value = $match.Groups[1].Value
+            if ($value -match '^[|>''"]') { continue }
+            if ($value -match ': ') { $bad += "$($file.Name):$($i + 1)" }
+        }
+    }
+    Assert-Equal '' ($bad -join ', ') 'plain run lines that contain ": "'
+}

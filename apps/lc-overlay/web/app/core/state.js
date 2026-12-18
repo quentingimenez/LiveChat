@@ -59,6 +59,13 @@ export const state = {
 
 export const ROLE_LABELS = { admin: 'Admin', member: 'Membre', guest: 'Invité' };
 export const KIND_LABELS = { all: 'Tous', video: 'Vidéo', image: 'Image', audio: 'Audio', live: 'Direct' };
+
+// The icon (core/dom.js) a media kind is drawn with, on its thumbnail and on
+// its card's meta line. There is no `live` icon: a live is drawn as a video,
+// and its thumbnail carries the LIVE badge.
+export function kindIconName(kind) {
+  return kind === 'audio' || kind === 'image' ? kind : 'video';
+}
 export const ERROR_LABELS = {
   live_offline: 'Ce direct n’est pas en cours : rien n’a été joué.',
   live_check_failed: 'Impossible de vérifier ce direct pour le moment : rien n’a été joué.',

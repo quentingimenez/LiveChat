@@ -1,6 +1,7 @@
 //! Cycle de vie et politiques des deux fenêtres du shell :
 //! `overlay` (plein écran transparent, click-through, topmost) et `board`
-//! (1400×880, qui porte aussi l'appairage).
+//! (1400×880, ramenée à 4/5 d'un écran trop petit pour elle ; elle porte aussi
+//! l'appairage).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -8,8 +9,8 @@ use std::time::Duration;
 
 use tauri::utils::config::WindowConfig;
 use tauri::{
-    AppHandle, Manager, PhysicalPosition, PhysicalSize, Url, Webview, WebviewUrl, WebviewWindow,
-    WebviewWindowBuilder, WindowEvent, Wry,
+    AppHandle, LogicalSize, Manager, PhysicalPosition, PhysicalSize, Url, Webview, WebviewUrl,
+    WebviewWindow, WebviewWindowBuilder, WindowEvent, Wry,
 };
 
 use crate::config::OverlayConfig;
@@ -770,6 +771,9 @@ fn rebuild_board(
             }
         };
     install_board_window_events(app);
+    // Like the board of a new start, fitted to its screen; a saved place then
+    // takes over, and a maximized one comes back down to the fitted size.
+    fit_board_to_screen(app, &board);
     if let Some(released) = released {
         if let Some(geometry) = released.geometry {
             restore_board_geometry(&board, geometry);
@@ -782,6 +786,79 @@ fn rebuild_board(
     }
     tracing::info!("fenêtre du board reconstruite");
     Some(board)
+}
+
+/// The largest share of its screen's work area a board opens on. The
+/// configured 1400 × 880 was drawn on a 1440p screen, where it leaves the
+/// desktop around it; on a 1440 × 900 desktop (2880 × 1800 at 200 %) it
+/// covered nearly all of it. The board page works its default card width out
+/// from the same share (`BOARD_SCREEN_SHARE` in web/app/core/board-card-size.js).
+const BOARD_SCREEN_SHARE: f64 = 0.8;
+
+/// The size a board opens at on a screen whose work area is `work_area`, all
+/// in logical pixels (pure, for tests): on each side its configured `design`
+/// size, or four fifths of the screen in whole pixels where that is smaller,
+/// never below its `minimum`.
+fn fitted_board_size(
+    design: LogicalSize<f64>,
+    minimum: LogicalSize<f64>,
+    work_area: LogicalSize<f64>,
+) -> LogicalSize<f64> {
+    let side = |design: f64, minimum: f64, screen: f64| {
+        design
+            .min((screen * BOARD_SCREEN_SHARE).floor())
+            .max(minimum)
+    };
+    LogicalSize::new(
+        side(design.width, minimum.width, work_area.width),
+        side(design.height, minimum.height, work_area.height),
+    )
+}
+
+/// Gives a board just built from the configuration the size that fits the
+/// screen it is on ([`fitted_board_size`]), centred there as the
+/// configuration centres it. An unknown screen keeps the configured size.
+fn fit_board_to_screen(app: &AppHandle<Wry>, board: &WebviewWindow<Wry>) {
+    let Some(config) = board_window_config(&app.config().app.windows) else {
+        return;
+    };
+    let monitor = match board.current_monitor() {
+        Ok(Some(monitor)) => monitor,
+        Ok(None) => {
+            tracing::debug!("écran du board inconnu : taille configurée gardée");
+            return;
+        }
+        Err(error) => {
+            tracing::warn!(%error, "écran du board illisible : taille configurée gardée");
+            return;
+        }
+    };
+    let work_area = monitor
+        .work_area()
+        .size
+        .to_logical::<f64>(monitor.scale_factor());
+    let size = fitted_board_size(
+        LogicalSize::new(config.width, config.height),
+        LogicalSize::new(
+            config.min_width.unwrap_or(config.width),
+            config.min_height.unwrap_or(config.height),
+        ),
+        work_area,
+    );
+    if let Err(error) = board.set_size(size) {
+        tracing::warn!(%error, "taille du board à l'ouverture");
+        return;
+    }
+    if let Err(error) = board.center() {
+        tracing::warn!(%error, "centrage du board à l'ouverture");
+    }
+    tracing::info!(
+        width = size.width,
+        height = size.height,
+        screen_width = work_area.width,
+        screen_height = work_area.height,
+        "board ajusté à son écran"
+    );
 }
 
 /// The configuration the board window is built from (pure, for tests).
@@ -1160,6 +1237,11 @@ pub fn bootstrap_windows(app: &AppHandle<Wry>) {
     // la géométrie a changé. Un repli ne réécrit jamais la sélection.
     let _display = position_overlay(app, true);
     apply_overlay_flags(app);
+    // The board was built hidden at its configured size: it fits its screen
+    // before it is ever shown.
+    if let Some(board) = window(app, BOARD_LABEL) {
+        fit_board_to_screen(app, &board);
+    }
     // First launch without a guild: open the board so pairing can happen (it
     // replaces the former `pairing` window).
     if app
@@ -1207,6 +1289,81 @@ mod tests {
         let beta = board_window_size(include_str!("../tauri.beta.conf.json"));
         assert_eq!(stable, (1400, 880, 960, 640));
         assert_eq!(beta, stable);
+    }
+
+    fn logical(width: f64, height: f64) -> LogicalSize<f64> {
+        LogicalSize::new(width, height)
+    }
+
+    const DESIGN: (f64, f64) = (1400.0, 880.0);
+    const MINIMUM: (f64, f64) = (960.0, 640.0);
+
+    fn opening(work_area: LogicalSize<f64>) -> LogicalSize<f64> {
+        fitted_board_size(
+            logical(DESIGN.0, DESIGN.1),
+            logical(MINIMUM.0, MINIMUM.1),
+            work_area,
+        )
+    }
+
+    #[test]
+    fn a_board_opens_on_four_fifths_of_a_small_screen() {
+        // The screen that showed the defect: 2880 × 1800 at 200 %, a 1440 × 900
+        // desktop. The 1400 × 880 board covered 97 % × 98 % of it.
+        assert_eq!(opening(logical(1440.0, 900.0)), logical(1152.0, 720.0));
+        // 1920 × 1080 at 150 %, with the taskbar: 1280 × 688.
+        assert_eq!(opening(logical(1280.0, 688.0)), logical(1024.0, 640.0));
+    }
+
+    #[test]
+    fn a_board_keeps_its_size_on_a_large_screen() {
+        // 2560 × 1440 at 100 % with the taskbar: the board it was designed on.
+        assert_eq!(opening(logical(2560.0, 1392.0)), logical(1400.0, 880.0));
+        // The first screen whose four fifths hold the whole board.
+        assert_eq!(opening(logical(1750.0, 1100.0)), logical(1400.0, 880.0));
+        // 1920 × 1080 at 100 %: the width stays, the height comes to 4/5.
+        assert_eq!(opening(logical(1920.0, 1032.0)), logical(1400.0, 825.0));
+    }
+
+    #[test]
+    fn a_board_never_opens_below_its_minimum() {
+        assert_eq!(opening(logical(1024.0, 728.0)), logical(960.0, 640.0));
+        assert_eq!(opening(logical(800.0, 600.0)), logical(960.0, 640.0));
+    }
+
+    #[test]
+    fn a_board_opens_on_whole_logical_pixels() {
+        // 4/5 of 1366 × 728 is 1092.8 × 582.4: the board takes the whole
+        // pixels below, never a size the window would round on its own.
+        assert_eq!(opening(logical(1366.0, 900.0)), logical(1092.0, 720.0));
+        assert_eq!(opening(logical(1441.0, 901.0)), logical(1152.0, 720.0));
+    }
+
+    proptest::proptest! {
+        /// On any screen, the board is never larger than its design, never
+        /// smaller than its minimum, and between the two it takes no more than
+        /// four fifths of the screen.
+        #[test]
+        fn a_board_fits_its_screen_between_its_minimum_and_its_design(
+            width in 0.0f64..8000.0,
+            height in 0.0f64..5000.0,
+        ) {
+            let size = opening(logical(width, height));
+            for (side, screen, design, minimum) in [
+                (size.width, width, DESIGN.0, MINIMUM.0),
+                (size.height, height, DESIGN.1, MINIMUM.1),
+            ] {
+                proptest::prop_assert!(side <= design);
+                proptest::prop_assert!(side >= minimum);
+                proptest::prop_assert_eq!(side, side.floor());
+                if side > minimum {
+                    proptest::prop_assert!(side <= screen * BOARD_SCREEN_SHARE);
+                }
+                if side < design {
+                    proptest::prop_assert!(side + 1.0 > screen * BOARD_SCREEN_SHARE);
+                }
+            }
+        }
     }
 
     fn paired_config() -> OverlayConfig {

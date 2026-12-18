@@ -217,7 +217,7 @@ test('la barre d’outils porte le curseur et le câble à la préférence', () 
 
   const slider = balancedBlock(board, 'function cardSizeSlider', '{', '}');
   assert.match(slider, /type: 'range'/, 'un curseur, pas un champ numérique');
-  assert.match(slider, /min: String\(MIN_BOARD_CARD_WIDTH\)/);
+  assert.match(slider, /min: String\(minimumBoardCardWidth\(\)\)/, 'la borne basse de l’écran (board-small-screen.test.mjs)');
   assert.match(slider, /max: String\(MAX_BOARD_CARD_WIDTH\)/);
   assert.match(slider, /step: String\(BOARD_CARD_WIDTH_STEP\)/);
   assert.match(slider, /'aria-label': 'Taille des vignettes'/);
@@ -225,8 +225,8 @@ test('la barre d’outils porte le curseur et le câble à la préférence', () 
   assert.match(slider, /rememberBoardCardWidth\(Number\(event\.target\.value\)\)/, 'le relâchement mémorise la taille');
   assert.match(
     slider,
-    new RegExp(`resetOnDoubleClick\\(input,\\s*DEFAULT_BOARD_CARD_WIDTH\\)`),
-    'un double clic remet la taille par défaut',
+    /resetOnDoubleClick\(input,\s*defaultBoardCardWidth\(\)\)/,
+    'un double clic remet la taille par défaut de l’écran (board-small-screen.test.mjs)',
   );
 });
 

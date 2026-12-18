@@ -924,12 +924,14 @@
 }
 
 /* Body under the thumbnail: the title (two lines max, the same reserved
-   height on every card so the grid never jitters) and one meta line. */
+   height on every card so the grid never jitters) and one meta line. It
+   measures itself for the meta line of a narrow card (below). */
 .card-body {
   display: flex;
   flex-direction: column;
   gap: 3px;
   padding: 10px 12px 12px;
+  container: card-body / inline-size;
 }
 
 .card-title {
@@ -983,6 +985,27 @@
 
 .card-meta-dot {
   color: var(--text-faint);
+}
+
+/* Below a 160 px card (a 134 px body), which small screens allow (see
+   core/board-card-size.js), the whole line no longer fits and the date was cut
+   off: the kind keeps its icon, its label is hidden from the eye only (screen
+   readers still read it) along with the dot after it, and the author gives way
+   before the date. */
+@container card-body (width < 134px) {
+  .card-meta-kind {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+  }
+
+  .card-meta-kind + .card-meta-dot {
+    display: none;
+  }
 }
 
 /* Title and message edited in place (inside the detail window's information

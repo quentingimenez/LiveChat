@@ -148,7 +148,7 @@ test('board.js builds the regular card and no longer imports the masonry', () =>
   assert.match(meta, /class: 'card-meta'/, 'the card keeps one meta line');
   assert.match(meta, /authorName\(item\)/, 'the meta line uses the author helper');
   assert.match(meta, /relativeDateLabel\(item\.createdAt\)/, 'the meta line uses the relative date helper');
-  assert.match(meta, /icon\(kind\)/, 'the meta line starts with the kind icon');
+  assert.match(meta, /icon\(kindIconName\(kind\)\)/, 'the meta line starts with the kind icon, the same as the thumbnail');
   assert.match(meta, /KIND_LABELS\[kind\]/, 'the meta line names the kind');
 });
 

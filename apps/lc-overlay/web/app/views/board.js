@@ -12,9 +12,9 @@ import {
   applyBoardCardWidth,
   BOARD_CARD_WIDTH_STEP,
   currentBoardCardWidth,
-  DEFAULT_BOARD_CARD_WIDTH,
+  defaultBoardCardWidth,
   MAX_BOARD_CARD_WIDTH,
-  MIN_BOARD_CARD_WIDTH,
+  minimumBoardCardWidth,
   rememberBoardCardWidth,
 } from '../core/board-card-size.js';
 import {
@@ -74,7 +74,7 @@ import {
 import { capturedKeyLabel, forgetShortcutLabel, shortcutLabel, writeShortcutLabel } from '../core/shortcut-labels.js';
 import { invoke, listen } from '../core/ipc.js';
 import { isLive, liveBadge, liveStatusAfterTrigger } from '../core/live.js';
-import { activeGuild, can, describeError, KIND_LABELS, state } from '../core/state.js';
+import { activeGuild, can, describeError, KIND_LABELS, kindIconName, state } from '../core/state.js';
 import { mediaLevel } from '../core/sound.js';
 import { notify } from '../core/toast.js';
 import { confirmDialog, copyText } from '../core/ui.js';
@@ -456,7 +456,8 @@ function refreshUploadCards() {
 
 // One meta line under the title: the kind (icon and label), the author and the
 // relative date, separated by dots. Everything is one no-wrap line; the author
-// is the part that gives way when the card is narrow.
+// is the part that gives way when the card is narrow, and below a 160 px card
+// the kind keeps only its icon (board.css), the same as on its thumbnail.
 function cardMeta(item) {
   const kind = item.media.kind;
   const author = authorName(item);
@@ -464,7 +465,7 @@ function cardMeta(item) {
   return h(
     'p',
     { class: 'card-meta' },
-    icon(kind),
+    icon(kindIconName(kind)),
     h('span', { class: 'card-meta-kind' }, KIND_LABELS[kind] || kind),
     h('span', { class: 'card-meta-dot' }, '·'),
     h('span', { class: 'card-meta-author', title: author }, author),
@@ -632,7 +633,7 @@ function buildCard(entry) {
       'aria-label': `Détails de ${itemTitle(item)}`,
       onClick: (event) => handleCardClick(entry, event),
     },
-    h('span', { class: 'glyph' }, icon(kind === 'audio' ? 'audio' : kind === 'image' ? 'image' : 'video')),
+    h('span', { class: 'glyph' }, icon(kindIconName(kind))),
     h('span', { class: 'pick', 'aria-hidden': 'true' }, icon('check')),
     artwork ? h('span', { class: 'kind-badge', 'aria-hidden': 'true' }, icon('audio')) : null,
     liveBadgeNode(item),
@@ -820,7 +821,9 @@ function retryItems() {
 // Card size: one slider in the toolbar for the width of every card. The width
 // is applied live on the grid's `--board-card-width` property, so the cards
 // and their skeleton follow the thumb while it moves; only the release writes
-// localStorage, and a double click puts the V1 width back. The range and its
+// localStorage, and a double click puts the screen's default width back. The
+// lower bound and the default come from the screen (160 and 232 px on a large
+// one, less on a small one, see core/board-card-size.js). The range and its
 // value share one panel that stays behind the grid icon at every width: on
 // hover or keyboard focus it opens horizontally, and vertically when the
 // toolbar is too narrow for the horizontal row (see board.css).
@@ -831,7 +834,7 @@ function cardSizeSlider() {
   const input = h('input', {
     class: 'board-size-range',
     type: 'range',
-    min: String(MIN_BOARD_CARD_WIDTH),
+    min: String(minimumBoardCardWidth()),
     max: String(MAX_BOARD_CARD_WIDTH),
     step: String(BOARD_CARD_WIDTH_STEP),
     value: String(start),
@@ -845,7 +848,7 @@ function cardSizeSlider() {
     onChange: (event) => rememberBoardCardWidth(Number(event.target.value)),
   });
   bindRangeFill(input);
-  resetOnDoubleClick(input, DEFAULT_BOARD_CARD_WIDTH);
+  resetOnDoubleClick(input, defaultBoardCardWidth());
   return h(
     'label',
     { class: 'board-size', title: 'Taille des vignettes' },

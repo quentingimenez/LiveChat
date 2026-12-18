@@ -299,6 +299,9 @@ pub struct Config {
     pub playback_job_retention_hours: u64,
     /// `MEDIA_STORAGE_DIR` (défaut `./data/media`).
     pub media_storage_dir: PathBuf,
+    /// Snapshots of the database (`BACKUP_DIR` and its settings); `None` when
+    /// `BACKUP_DIR` is absent or empty.
+    pub backup: Option<BackupConfig>,
     /// `PIPER_BIN`: Piper speech engine (default `piper`, found on `PATH`).
     pub piper_bin: String,
     /// `PIPER_VOICE_FR`: French Piper voice (`.onnx`).
@@ -503,6 +506,31 @@ impl Config {
         )?;
         let media_storage_dir =
             PathBuf::from(env.string("MEDIA_STORAGE_DIR", DEFAULT_MEDIA_STORAGE_DIR));
+        // The backup settings are checked even without BACKUP_DIR: a typo in
+        // one of them fails at startup instead of when backups are turned on.
+        let backup_interval_hours = env.parsed(
+            "BACKUP_INTERVAL_HOURS",
+            DEFAULT_BACKUP_INTERVAL_HOURS,
+            "entier de 1 à 168 (heures)",
+            parse_backup_interval_hours,
+        )?;
+        let backup_keep = env.parsed(
+            "BACKUP_KEEP",
+            DEFAULT_BACKUP_KEEP,
+            "entier de 1 à 1000",
+            parse_backup_keep,
+        )?;
+        let backup_offsite_max_age_hours = env.optional_parsed(
+            "BACKUP_OFFSITE_MAX_AGE_HOURS",
+            "entier de 1 à 720 (heures)",
+            parse_backup_offsite_max_age_hours,
+        )?;
+        let backup = env.optional_string("BACKUP_DIR").map(|dir| BackupConfig {
+            dir: PathBuf::from(dir),
+            interval_hours: backup_interval_hours,
+            keep: backup_keep,
+            offsite_max_age_hours: backup_offsite_max_age_hours,
+        });
         let piper_bin = env.string("PIPER_BIN", "piper");
         let piper_voice_fr = PathBuf::from(env.string(
             "PIPER_VOICE_FR",
@@ -690,6 +718,7 @@ impl Config {
             tts_enabled,
             playback_job_retention_hours,
             media_storage_dir,
+            backup,
             piper_bin,
             piper_voice_fr,
             piper_voice_en,
@@ -937,6 +966,57 @@ fn parse_ip_address(raw: &str) -> Option<IpAddr> {
 
 fn parse_u16(raw: &str) -> Option<u16> {
     raw.trim().parse::<u16>().ok()
+}
+
+/// Default of `BACKUP_INTERVAL_HOURS`.
+pub const DEFAULT_BACKUP_INTERVAL_HOURS: u64 = 6;
+/// Default of `BACKUP_KEEP`: seven days of snapshots at the default interval.
+pub const DEFAULT_BACKUP_KEEP: usize = 28;
+
+/// Snapshots of the database taken by the server (`crate::backup`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupConfig {
+    /// `BACKUP_DIR`: directory of the snapshots, created when missing.
+    pub dir: PathBuf,
+    /// `BACKUP_INTERVAL_HOURS` (1 to 168, default 6): time between snapshots.
+    pub interval_hours: u64,
+    /// `BACKUP_KEEP` (1 to 1000, default 28): snapshots kept in `dir`.
+    pub keep: usize,
+    /// `BACKUP_OFFSITE_MAX_AGE_HOURS` (1 to 720, optional): oldest accepted
+    /// off-site marker, written by the host script after each upload. Absent,
+    /// the marker is not required.
+    pub offsite_max_age_hours: Option<u64>,
+}
+
+impl BackupConfig {
+    /// Time between two snapshots.
+    pub fn interval(&self) -> time::Duration {
+        time::Duration::hours(i64::try_from(self.interval_hours).unwrap_or(i64::MAX))
+    }
+
+    /// Oldest accepted off-site marker, when one is required.
+    pub fn offsite_max_age(&self) -> Option<time::Duration> {
+        self.offsite_max_age_hours
+            .map(|hours| time::Duration::hours(i64::try_from(hours).unwrap_or(i64::MAX)))
+    }
+}
+
+/// Snapshot interval in hours: from 1 to a week.
+fn parse_backup_interval_hours(raw: &str) -> Option<u64> {
+    parse_u64(raw).filter(|hours| (1..=168).contains(hours))
+}
+
+/// Snapshots kept: from 1 to 1000.
+fn parse_backup_keep(raw: &str) -> Option<usize> {
+    raw.trim()
+        .parse::<usize>()
+        .ok()
+        .filter(|keep| (1..=1000).contains(keep))
+}
+
+/// Oldest off-site marker accepted, in hours: from 1 to 30 days.
+fn parse_backup_offsite_max_age_hours(raw: &str) -> Option<u64> {
+    parse_u64(raw).filter(|hours| (1..=720).contains(hours))
 }
 
 fn parse_u32(raw: &str) -> Option<u32> {
@@ -1478,6 +1558,89 @@ mod tests {
                     }
                 ),
                 "valeur {value} : erreur inattendue {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn backups_are_off_without_backup_dir() {
+        let config = config_with(&[("API_URL", "http://localhost:3000")]);
+        assert_eq!(config.backup, None);
+        let config = config_with(&[("API_URL", "http://localhost:3000"), ("BACKUP_DIR", "  ")]);
+        assert_eq!(config.backup, None, "an empty BACKUP_DIR turns backups off");
+    }
+
+    #[test]
+    fn backups_default_to_six_hours_and_seven_days() {
+        let config = config_with(&[
+            ("API_URL", "http://localhost:3000"),
+            ("BACKUP_DIR", "/app/data/backups"),
+        ]);
+        assert_eq!(
+            config.backup,
+            Some(BackupConfig {
+                dir: PathBuf::from("/app/data/backups"),
+                interval_hours: 6,
+                keep: 28,
+                offsite_max_age_hours: None,
+            })
+        );
+        let backup = config.backup.unwrap();
+        assert_eq!(backup.interval(), time::Duration::hours(6));
+        assert_eq!(backup.offsite_max_age(), None);
+    }
+
+    #[test]
+    fn backup_settings_accept_their_bounds() {
+        let config = config_with(&[
+            ("API_URL", "http://localhost:3000"),
+            ("BACKUP_DIR", "/backups"),
+            ("BACKUP_INTERVAL_HOURS", "168"),
+            ("BACKUP_KEEP", "1000"),
+            ("BACKUP_OFFSITE_MAX_AGE_HOURS", "720"),
+        ]);
+        let backup = config.backup.unwrap();
+        assert_eq!(backup.interval_hours, 168);
+        assert_eq!(backup.keep, 1000);
+        assert_eq!(backup.offsite_max_age(), Some(time::Duration::hours(720)));
+        let config = config_with(&[
+            ("API_URL", "http://localhost:3000"),
+            ("BACKUP_DIR", "/backups"),
+            ("BACKUP_INTERVAL_HOURS", "1"),
+            ("BACKUP_KEEP", "1"),
+            ("BACKUP_OFFSITE_MAX_AGE_HOURS", "1"),
+        ]);
+        let backup = config.backup.unwrap();
+        assert_eq!(
+            (
+                backup.interval_hours,
+                backup.keep,
+                backup.offsite_max_age_hours
+            ),
+            (1, 1, Some(1))
+        );
+    }
+
+    #[test]
+    fn backup_settings_out_of_bounds_are_refused_even_without_backup_dir() {
+        for (name, value) in [
+            ("BACKUP_INTERVAL_HOURS", "0"),
+            ("BACKUP_INTERVAL_HOURS", "169"),
+            ("BACKUP_INTERVAL_HOURS", "six"),
+            ("BACKUP_KEEP", "0"),
+            ("BACKUP_KEEP", "1001"),
+            ("BACKUP_KEEP", "-1"),
+            ("BACKUP_OFFSITE_MAX_AGE_HOURS", "0"),
+            ("BACKUP_OFFSITE_MAX_AGE_HOURS", "721"),
+        ] {
+            let error = Config::from_pairs(pairs(&[
+                ("API_URL", "http://localhost:3000"),
+                (name, value),
+            ]))
+            .expect_err("backup setting out of bounds");
+            assert!(
+                matches!(error, ConfigError::Invalid { name: reported, .. } if reported == name),
+                "{name}={value}: unexpected error {error:?}"
             );
         }
     }

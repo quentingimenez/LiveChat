@@ -30,6 +30,7 @@
 #![forbid(unsafe_code)]
 
 pub mod app;
+pub mod backup;
 pub mod config;
 pub mod discord;
 pub mod http;
@@ -200,6 +201,9 @@ async fn serve(config: Config) -> anyhow::Result<()> {
 
     // AUD-A4-008/A4-014 : purge immédiate au démarrage puis périodique. Le
     // handle est délibérément détaché : le worker s'arrête avec le runtime.
+    if backup::spawn_backup_worker(&state).is_some() {
+        info!("database backup worker started");
+    }
     if media::spawn_purge_worker(&state).is_some() {
         info!("worker de purge média démarré");
     } else {

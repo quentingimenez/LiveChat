@@ -70,4 +70,10 @@ describe('healthValue', () => {
     expect(check('ingestions', 'warn', { count: 3 })).toBe('3 échecs sur 1 h');
     expect(check('other', 'ok')).toBe('raw server detail');
   });
+
+  it('names the state of the database backups in French', () => {
+    expect(check('backup', 'ok')).toBe('À jour');
+    expect(check('backup', 'warn')).toBe('Non configurée');
+    expect(check('backup', 'error')).toBe('En retard');
+  });
 });

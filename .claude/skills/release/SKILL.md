@@ -281,6 +281,46 @@ powershell -NoProfile -File scripts/release.ps1 deploy-server X.Y.Z -Canary
 
 **Fenêtre d'interruption (résiduelle)** : le script ne piège que les erreurs (`ERR`), pas les signaux (`INT`/`TERM`/`HUP`). Une interruption brutale de l'opérateur (SSH coupé, Ctrl-C, reboot de l'hôte) pendant la fenêtre canary — jusqu'à ~315 s de sondes au pire — peut donc laisser le conteneur principal arrêté et le canary vivant, sans nettoyage ni restauration automatiques. Cette exposition préexistait au canary (chaque déploiement s'écoule entre `docker stop LiveChat` et `docker start LiveChat`, ~20 s) ; le canary ne fait que l'élargir. Reprise manuelle : `docker rm -f LiveChat-canary` (échoue sans conséquence si le conteneur n'existe plus), puis `docker start LiveChat` ; si le `sed` du template avait déjà eu lieu, rétablir d'abord l'image précédente (rappelée par la valeur `PREV_IMAGE` du message de rollback) avant de relancer le conteneur.
 
+## Sauvegardes et supervision (mise en place unique)
+
+Fonctionnement et restauration : `docs/rust/packaging.md` §7.3. Les secrets (config
+rclone, webhook Discord, URL publique) sont créés **une seule fois, par
+l'utilisateur** ; ce skill ne les crée, ne les lit ni ne les affiche jamais.
+
+1. **Alertes** (avant la release, rien ne dépend du serveur) : créer un webhook
+   dans un salon Discord privé, puis les deux secrets GitHub du dépôt
+   (Settings → Secrets and variables → Actions → Secrets) :
+   `DISCORD_ALERT_WEBHOOK` (URL du webhook) et `LIVECHAT_HEALTH_URL` (URL complète
+   de `/health`). Lancer `uptime` une fois à la main (`workflow_dispatch`) : un run
+   vert sans message veut dire serveur vu `ok`.
+2. **Instantanés** (après la release du serveur qui contient `BACKUP_DIR`) : ajouter
+   au template du conteneur `BACKUP_DIR=/app/data/backups`, puis recréer le
+   conteneur. `/health` doit répondre `backup:"ok"` peu après le démarrage.
+3. **Copie dans le cloud** : sur l'hôte, créer le remote rclone (stockage au
+   choix) dans un fichier `rclone.conf` hors du dossier de données, `chmod 600`.
+   Dans `.env` du PC (jamais versionné) :
+
+   | Variable | Rôle |
+   | --- | --- |
+   | `LIVECHAT_HOST_RCLONE_CONFIG` | chemin de ce `rclone.conf` sur l'hôte |
+   | `LIVECHAT_RCLONE_REMOTE` | nom du remote dans ce fichier (lettres, chiffres, `_`, `-`) |
+
+   Puis :
+
+   ```powershell
+   powershell -NoProfile -File scripts/release.ps1 install-backup
+   ```
+
+   Le script copie `deploy/backup/offsite.sh` dans `$LIVECHAT_HOST_BACKUPS`, lance
+   un premier envoi avec essai de restauration (`OFFSITE INSTALLED` attendu) et
+   affiche la ligne à planifier sur l'hôte **toutes les 6 h** (planificateur de
+   l'hôte, ajouté par l'utilisateur).
+4. **Exiger la copie** : une fois la planification en place, ajouter au template
+   `BACKUP_OFFSITE_MAX_AGE_HOURS=24` et recréer le conteneur. Une copie qui échoue
+   un jour entier passe alors `/health` en `backup:"stale"`, et `uptime` prévient.
+
+Relancer `install-backup` après un changement de `deploy/backup/offsite.sh`.
+
 ## Interdits
 
 - Rien ne part sans le « go » de l'utilisateur pour cette release.

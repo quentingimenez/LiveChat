@@ -27,6 +27,9 @@ services:
       LISTEN_ADDRESS: "0.0.0.0"
       DATABASE_URL: sqlite:///app/data/livechat.sqlite
       MEDIA_STORAGE_DIR: /app/data/media
+      # Snapshot of the database every 6 h, 28 kept (docs/rust/packaging.md §7).
+      # deploy/backup/offsite.sh copies this folder and the media off-site.
+      BACKUP_DIR: /app/data/backups
       # AUD-COR-10 : par défaut le conteneur n'est joignable que depuis l'hôte
       # (bind 127.0.0.1 ci-dessous) et l'API admin n'accepte que le loopback.
       # ATTENTION en conteneur : le serveur voit l'IP de la passerelle Docker et

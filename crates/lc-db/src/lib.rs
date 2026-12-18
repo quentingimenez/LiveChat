@@ -47,7 +47,7 @@ mod repos;
 mod retry;
 
 pub use config::DbConfig;
-pub use db::{Db, SCHEMA_VERSION};
+pub use db::{verify_snapshot, Db, SCHEMA_VERSION};
 pub use error::{DbError, DbResult};
 pub use retry::with_busy_retry;
 

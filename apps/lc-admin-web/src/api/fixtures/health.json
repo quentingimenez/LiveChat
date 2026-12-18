@@ -41,6 +41,13 @@
       "id": "ingestions",
       "status": "ok",
       "version": null
+    },
+    {
+      "count": null,
+      "detail": "backups are not configured (BACKUP_DIR)",
+      "id": "backup",
+      "status": "warn",
+      "version": null
     }
   ],
   "serverVersion": "3.4.0",

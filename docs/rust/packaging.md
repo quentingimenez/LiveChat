@@ -113,6 +113,10 @@ Défauts posés **dans l'image** (surchargeables par `docker run -e` ou l'orches
 | `API_URL` | `http://localhost:3000` | **oui** (défaut posé) | URL absolue http(s) ; origine CORS + base des URL médias (`{API_URL}/overlay/media/{assetId}`). **À surcharger avec l'origine publique réelle.** |
 | `DATABASE_URL` | `sqlite:///app/data/livechat.sqlite` | non | absent/vide ⇒ base désactivée (`/health db=disabled`) ; si configurée mais KO ⇒ exit 1 |
 | `MEDIA_STORAGE_DIR` | `/app/data/media` | non | stockage des médias ingérés |
+| `BACKUP_DIR` | — (compose : `/app/data/backups`) | non | dossier des instantanés de la base ; absent/vide ⇒ sauvegarde désactivée (`/health backup=disabled`) — §7.3 |
+| `BACKUP_INTERVAL_HOURS` | `6` | non | écart entre deux instantanés, de 1 à 168 |
+| `BACKUP_KEEP` | `28` | non | instantanés gardés dans `BACKUP_DIR`, de 1 à 1000 (28 = 7 jours) |
+| `BACKUP_OFFSITE_MAX_AGE_HOURS` | — | non | de 1 à 720 ; posé, un marqueur `offsite-ok` plus vieux (ou absent) rend `backup=stale` — §7.3 |
 | `RUST_LOG` | `info` | non | prioritaire sur `LOG` |
 | `ADMIN_UI_LOCAL_ONLY` | `true` | non | AUD-COR-10 : l'API admin n'accepte que le loopback (défaut serveur). Dans un conteneur bridge, le serveur voit l'IP de la passerelle : passer à `false` pour utiliser le panneau (protégé par le bind et `ADMIN_UI_TOKEN`) — §10.4 |
 | `MIN_OVERLAY_VERSION` | `3.0.0` | non | contrat 426 `/socket.io` |
@@ -130,7 +134,9 @@ secret manager). `Config` masque les secrets dans ses `Debug` et ne lit pas de `
 `curl -fsS http://127.0.0.1:${PORT}/health`. Le contrat `/health` répond **toujours
 HTTP 200**, y compris `degraded` : le healthcheck Docker valide donc la disponibilité du
 processus HTTP, pas la santé métier. Les sondes d'orchestration qui doivent distinguer
-`degraded` lisent le JSON (`status`, `db`, `discord`).
+`degraded` lisent le JSON (`status`, `db`, `discord`). La clé `backup` (`ok`, `stale`,
+`disabled`) ne change pas `status` : le serveur sert toujours ; la sonde externe la lit
+(§7.3).
 
 ### 3.6 Migrations SQLite
 
@@ -295,7 +301,8 @@ réécriture).
 
 1. vérifier la publication de l'image (`docker pull ghcr.io/<owner>/livechat-server:X.Y.Z`) ;
 2. sauvegarder le volume : arrêter l'instance, copier `/app/data` (SQLite + médias) —
-   en WAL, préférer un arrêt propre ou `sqlite3 .backup` pour un instantané cohérent ;
+   en WAL, préférer un arrêt propre, `sqlite3 .backup` ou le dernier instantané
+   `livechat-*.sqlite` de `BACKUP_DIR` (§7.3), cohérents tous les trois ;
 3. démarrer le nouveau conteneur sur le même volume et le même port, avec les secrets
    (procédure compose : §10) ;
 4. attendre `/health` à 200 avec `db:"ok"`, `version` attendue, `protocolVersion:2` ;
@@ -311,9 +318,66 @@ jamais redémarrer sur une base déjà migrée. Procédure :
 
 1. arrêter le conteneur de la nouvelle version ;
 2. mettre de côté son volume `/app/data` (ne pas écraser) pour analyse ;
-3. restaurer la sauvegarde (SQLite + éventuels `-wal`/`-shm`, médias) ;
+3. restaurer la sauvegarde (SQLite + éventuels `-wal`/`-shm`, médias), ou un
+   instantané d'avant l'upgrade (§7.3) ;
 4. redémarrer l'image précédente, épinglée par version, et vérifier `/health` ;
 5. publier un correctif avant toute nouvelle tentative.
+
+### 7.3 Sauvegarde automatique, copie dans le cloud et restauration
+
+**Sur le serveur** (`BACKUP_DIR` posé, `apps/lc-server/src/backup.rs`) : au démarrage si
+le dernier instantané date de plus d'un intervalle, puis toutes les
+`BACKUP_INTERVAL_HOURS`, le serveur écrit `livechat-AAAAMMJJ-HHMMSS.sqlite` (UTC) :
+
+1. `VACUUM INTO` vers `<nom>.tmp`, instantané cohérent pendant que l'ingestion écrit,
+   en un seul fichier sans `-wal` ;
+2. `PRAGMA integrity_check` sur ce fichier, ouvert en lecture seule ;
+3. renommage vers le nom final, seulement si le contrôle répond `ok`.
+
+Un échec laisse les instantanés précédents intacts, ne laisse aucun `.tmp` et réessaie
+15 minutes plus tard. Seuls les `BACKUP_KEEP` instantanés les plus récents sont gardés ;
+aucun autre fichier du dossier n'est supprimé. L'état se lit dans `/health` (`backup`)
+et dans la console admin (vérification « Sauvegarde » : date du dernier instantané,
+dernière erreur, âge de la copie dans le cloud).
+
+**Sur l'hôte** (`deploy/backup/offsite.sh`, installé par
+`release.ps1 install-backup`, planifié toutes les 6 h) : rclone tourne en conteneur
+(`rclone/rclone`, version épinglée), sans rien installer sur l'hôte.
+
+1. copie des instantanés vers `<remote>:livechat/db`, puis suppression de ceux de plus
+   de 30 jours dans le cloud ;
+2. synchronisation des médias vers `<remote>:livechat/media` ; un média supprimé part
+   dans `<remote>:livechat/media-deleted/<date>` au lieu d'être perdu ;
+3. `rclone check` du dernier instantané ;
+4. une fois par semaine (ou avec `--drill`), essai de restauration : le dernier
+   instantané est redescendu **depuis le cloud**, démarré avec l'image en service sur
+   `127.0.0.1:3002`, et `/health` doit répondre `db:"ok"` ; le conteneur d'essai est
+   ensuite supprimé ;
+5. le marqueur `backups/offsite-ok` n'est touché que si tout a réussi.
+
+Un échec sort en non-zéro avec `OFFSITE FAILED: …` et laisse vieillir le marqueur : avec
+`BACKUP_OFFSITE_MAX_AGE_HOURS` (par exemple `24`), `/health` passe alors en
+`backup:"stale"`.
+
+**Alertes** : le workflow `uptime` lit `/health` toutes les 10 minutes depuis GitHub
+(hors de l'hôte), et prévient sur Discord quand le serveur ne répond plus, que `db`,
+`discord` ou `engine` tombent, ou que `backup` passe à `stale`. Il envoie un rappel toutes
+les 6 h tant que le problème dure, puis un message au retour. Une nightly
+(`verification-nightly`, `bombadil-nightly`) qui échoue prévient aussi.
+
+**Restaurer depuis le cloud** (perte du disque de l'hôte, base corrompue) :
+
+1. arrêter le conteneur et mettre de côté son dossier de données, sans l'écraser ;
+2. lister les instantanés :
+   `docker run --rm -v <rclone.conf>:/config/rclone/rclone.conf:ro rclone/rclone:1.68.2 lsf <remote>:livechat/db` ;
+3. redescendre l'instantané choisi et les médias dans un dossier de données neuf :
+   `docker run --rm -v <rclone.conf>:/config/rclone/rclone.conf:ro -v <données>:/data rclone/rclone:1.68.2 copy <remote>:livechat/db/<instantané> /data/`,
+   puis la même commande avec `copy <remote>:livechat/media /data/media` ;
+4. renommer l'instantané en `livechat.sqlite` (aucun `-wal`/`-shm` à côté), puis
+   `chown -R 10001:10001 <données>` ;
+5. redémarrer l'image **de la version qui a écrit l'instantané ou plus récente** (les
+   migrations au boot ne reviennent pas en arrière, §7.2), puis vérifier `/health`
+   (`db:"ok"`) et le board.
 
 ## 8. Limites, risques et dette
 
@@ -325,7 +389,7 @@ jamais redémarrer sur une base déjà migrée. Procédure :
 | TLS | le serveur écoute en HTTP | terminaison TLS au reverse proxy ; `API_URL` doit être l'URL publique https — procédure §10.4 |
 | `ADMIN_UI_LOCAL_ONLY` | `true` par défaut depuis AUD-COR-10 ; en conteneur bridge le serveur voit la passerelle | bind `127.0.0.1:3000` par défaut (non joignable LAN) ; pour le panneau : proxy TLS + `ADMIN_UI_LOCAL_ONLY=false` + `ADMIN_UI_TOKEN` long, ou `network_mode: host` — §10.4 |
 | Secrets | fournis par l'environnement (pas de fichiers/dotenv) | secret manager / variables d'orchestrateur ; jamais dans l'image ni les logs |
-| SQLite | un seul écrivain, volume local | une seule réplique ; sauvegardes régulières ; pas de multi-nœuds partagés |
+| SQLite | un seul écrivain, volume local | une seule réplique ; instantanés automatiques copiés dans le cloud, restauration essayée chaque semaine (§7.3) ; pas de multi-nœuds partagés |
 | Migrations auto au boot | comportement Phase 3a | documenté §3.6 ; sauvegarde avant upgrade ; ne jamais pointer une base legacy |
 | Attestations/provenance | `provenance: true` en CI | vérifier l'attestation au pull (`docker buildx imagetools inspect`) |
 | Smoke CI | vérifie `/health` et le non-root, pas le comportement fonctionnel complet | tests de parité Phase 9a (harnais) en complément |
@@ -410,8 +474,10 @@ Vérification : `/health` doit renvoyer `status:"ok"`, `db:"ok"`, `version:"3.0.
 `protocolVersion:2` ; `docker exec livechat-server id` doit afficher `uid=10001`.
 Arrêt/upgrade : `down` (les données de `deploy/data` sont conservées ; le compose n'a
 aucun volume nommé), upgrade = `pull` + `up -d` (recréation du conteneur, données
-conservées), rollback = §7.2. Sauvegarde : arrêt propre puis copie de `deploy/data`
-(ou `sqlite3 deploy/data/livechat.sqlite ".backup 'sauvegarde.sqlite'"`).
+conservées), rollback = §7.2. Sauvegarde : le compose pose
+`BACKUP_DIR=/app/data/backups`, les instantanés arrivent donc dans `deploy/data/backups`
+(§7.3) ; à la main : arrêt propre puis copie de `deploy/data` (ou
+`sqlite3 deploy/data/livechat.sqlite ".backup 'sauvegarde.sqlite'"`).
 
 Smoke local sans GHCR : `LIVECHAT_IMAGE=livechat-server:3.0.0 docker compose -f deploy/docker-compose.yml up -d`
 (l'image locale validée au §5).

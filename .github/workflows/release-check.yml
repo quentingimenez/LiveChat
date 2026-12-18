@@ -46,6 +46,11 @@ jobs:
       - name: Test the CI gate as ci-gate checks it out
         run: bash scripts/release/test-ci-gate-view.sh
 
+      # deploy/backup/offsite.sh runs on the host as root: its tests run the
+      # real script with fake docker and curl (Backups.Tests.ps1 guards this).
+      - name: Test the off-site backup script
+        run: node --test deploy/backup/*.test.mjs
+
       - name: Test the Bombadil runners
         working-directory: tools/bombadil
         run: node --test

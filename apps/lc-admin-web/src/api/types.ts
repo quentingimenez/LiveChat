@@ -251,7 +251,7 @@ export interface Overview {
 }
 
 export interface HealthCheck {
-  id: 'database' | 'discord' | 'ffmpeg' | 'ytdlp' | 'piper' | 'ingestions' | string;
+  id: 'database' | 'discord' | 'ffmpeg' | 'ytdlp' | 'piper' | 'ingestions' | 'backup' | string;
   status: 'ok' | 'warn' | 'error' | string;
   detail: string;
   version: string | null;

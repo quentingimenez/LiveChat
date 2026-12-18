@@ -84,7 +84,7 @@ async fn health_reports_ok_with_fake_probes() {
     assert_eq!(body["status"], "ok");
     assert_eq!(body["serverVersion"], env!("CARGO_PKG_VERSION"));
     assert!(body["uptimeSec"].as_i64().is_some_and(|value| value >= 0));
-    assert_eq!(body["checks"].as_array().map(Vec::len), Some(6));
+    assert_eq!(body["checks"].as_array().map(Vec::len), Some(7));
     assert_eq!(check(&body, "database")["status"], "ok");
     assert_eq!(check(&body, "discord")["status"], "warn");
     assert_eq!(check(&body, "ffmpeg")["status"], "ok");
@@ -92,6 +92,51 @@ async fn health_reports_ok_with_fake_probes() {
     assert_eq!(check(&body, "ytdlp")["status"], "ok");
     assert_eq!(check(&body, "piper")["status"], "ok");
     assert_eq!(check(&body, "ingestions")["status"], "ok");
+    assert_eq!(
+        check(&body, "backup")["status"],
+        "warn",
+        "without BACKUP_DIR the backups are not configured"
+    );
+}
+
+#[tokio::test]
+async fn health_reports_recent_and_failed_backups() {
+    let backups = tempfile::tempdir().expect("backup directory");
+    let backup_dir = backups.path().display().to_string();
+    let harness = with_probe(
+        Harness::with_pairs(&[("BACKUP_DIR", backup_dir.as_str())]).await,
+        FakeProbe::healthy(),
+    );
+    let taken_at = harness.state.clock.now();
+    harness.state.backup.record_success(taken_at);
+
+    let (_, body) = harness.call(Method::GET, "/admin/api/health").await;
+    assert_eq!(check(&body, "backup")["status"], "ok");
+    assert_eq!(body["status"], "ok");
+    let taken = taken_at
+        .format(&time::format_description::well_known::Rfc3339)
+        .expect("RFC 3339 time");
+    assert_eq!(
+        check(&body, "backup")["detail"],
+        format!("last snapshot: {taken}"),
+        "the detail dates the last snapshot"
+    );
+
+    harness
+        .state
+        .backup
+        .record_failure("snapshot failed: disk full".to_owned());
+    let (status, body) = harness.call(Method::GET, "/admin/api/health").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(check(&body, "backup")["status"], "error");
+    assert_eq!(
+        check(&body, "backup")["detail"],
+        "snapshot failed: disk full"
+    );
+    assert_eq!(
+        body["status"], "degraded",
+        "a failing backup degrades the admin health"
+    );
 }
 
 #[tokio::test]

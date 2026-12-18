@@ -15,7 +15,10 @@
 //! - `status` vaut `ok` si aucune dépendance obligatoire n'est `down`, sinon
 //!   `degraded` (une dépendance `disabled` ne dégrade pas l'état) ;
 //! - `activeJobs` reflète le nombre de jobs `PLAYING` en base (lecture unique
-//!   qui sert aussi de ping SQLite, avec un délai de garde).
+//!   qui sert aussi de ping SQLite, avec un délai de garde) ;
+//! - `backup` vaut `ok`, `stale` ou `disabled` ([`crate::backup`]) : une
+//!   sauvegarde en retard ne dégrade pas `status`, la lecture fonctionne
+//!   toujours ; c'est la sonde externe qui la signale.
 //!
 //! ## Discord
 //!
@@ -131,6 +134,8 @@ pub struct HealthResponse {
     /// Jobs en cours de lecture (`PLAYING`), si la base est disponible.
     #[serde(rename = "activeJobs")]
     pub active_jobs: Option<i64>,
+    /// État des sauvegardes de la base.
+    pub backup: crate::backup::BackupHealth,
 }
 
 /// Sous-routeur de santé.
@@ -156,6 +161,7 @@ async fn health_handler(State(state): State<AppState>) -> Response {
             .whole_seconds()
             .max(0),
         active_jobs,
+        backup: crate::backup::health_of(&state),
     };
     (StatusCode::OK, Json(response)).into_response()
 }

@@ -279,6 +279,7 @@ pub(super) async fn health(
         ytdlp,
         piper,
         ingestions_check(&state, now),
+        backup_check(&state),
     ];
     let degraded = checks.iter().any(|check| check.status == "error");
 
@@ -362,6 +363,54 @@ fn discord_check(state: HealthState) -> HealthCheck {
             count: None,
         },
     }
+}
+
+/// Database snapshots ([`crate::backup`]): `ok` when recent, `warn` when not
+/// configured, `error` when late or failing.
+fn backup_check(state: &AppState) -> HealthCheck {
+    use crate::backup::{BackupHealth, StaleReason};
+
+    let status = state.backup.status();
+    let (level, detail) = match crate::backup::health_of(state) {
+        BackupHealth::Ok => (
+            "ok",
+            format!("last snapshot: {}", describe_time(status.last_success)),
+        ),
+        BackupHealth::Disabled => ("warn", "backups are not configured (BACKUP_DIR)".to_owned()),
+        BackupHealth::Stale(StaleReason::LastAttemptFailed) => (
+            "error",
+            status
+                .last_error
+                .unwrap_or_else(|| "last snapshot failed".to_owned()),
+        ),
+        BackupHealth::Stale(StaleReason::SnapshotTooOld) => (
+            "error",
+            format!(
+                "no snapshot for two intervals (last: {})",
+                describe_time(status.last_success)
+            ),
+        ),
+        BackupHealth::Stale(StaleReason::OffsiteTooOld) => (
+            "error",
+            "off-site copy is late: the offsite-ok marker is too old".to_owned(),
+        ),
+    };
+    HealthCheck {
+        id: "backup",
+        status: level,
+        detail,
+        version: None,
+        count: None,
+    }
+}
+
+/// RFC 3339 form of a time, or `never`.
+fn describe_time(time: Option<UtcDateTime>) -> String {
+    time.and_then(|time| {
+        time.format(&time::format_description::well_known::Rfc3339)
+            .ok()
+    })
+    .unwrap_or_else(|| "never".to_owned())
 }
 
 /// Probes one external binary and converts the result to a health check.

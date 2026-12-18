@@ -840,10 +840,112 @@ function Invoke-ServerDeploy {
     Write-Host "Server $Version deployed and checked (backup $($result.Backup))."
 }
 
+# Off-site copy of the snapshots and media (deploy/backup/offsite.sh). The
+# rclone configuration holds the credentials of the remote: it is created once
+# by the user on the host (mode 600) and only its path travels, like the host
+# paths. Neither value is ever in the repository.
+$script:OffsiteVariables = [ordered]@{
+    RcloneConfig = 'LIVECHAT_HOST_RCLONE_CONFIG'   # rclone.conf on the host
+    Remote       = 'LIVECHAT_RCLONE_REMOTE'        # name of the remote in that file
+}
+$script:OffsiteHeredoc = 'LIVECHAT_OFFSITE_EOF'
+
+# The off-site settings, read from the environment at each call. Throws when one
+# is missing or could change the root script it is written into.
+function Get-OffsiteSettings {
+    $missing = @()
+    $invalid = @()
+    $settings = @{}
+    foreach ($key in $script:OffsiteVariables.Keys) {
+        $name = $script:OffsiteVariables[$key]
+        $value = [Environment]::GetEnvironmentVariable($name, 'Process')
+        if (-not $value) {
+            $missing += $name
+            continue
+        }
+        $valid = if ($key -eq 'Remote') {
+            $value -cmatch '\A[A-Za-z0-9_-]+\z'
+        } else {
+            $value -cmatch '\A(/[A-Za-z0-9._-]+)+\z' -and $value -notmatch '(^|/)\.\.?(/|$)'
+        }
+        if ($valid) { $settings[$key] = $value } else { $invalid += $name }
+    }
+    if ($missing.Count -gt 0) {
+        throw "missing setting(s) for install-backup: $($missing -join ', ') (set them in .env)"
+    }
+    if ($invalid.Count -gt 0) {
+        throw "invalid setting(s): $($invalid -join ', ') (an absolute path of letters, digits, '.', '_', '-' and '/'; a remote name of letters, digits, '_' and '-')"
+    }
+    return $settings
+}
+
+# Arguments of offsite.sh for this host, without the optional --drill.
+function Get-OffsiteArguments {
+    $paths = Get-HostPaths
+    $settings = Get-OffsiteSettings
+    return [ordered]@{
+        Script       = "$($paths.Backups)/offsite.sh"
+        Data         = $paths.Data
+        RcloneConfig = $settings.RcloneConfig
+        Remote       = $settings.Remote
+    }
+}
+
+# Line to give to the host scheduler (every 6 hours).
+function Get-OffsiteScheduleCommand {
+    $a = Get-OffsiteArguments
+    return "$($a.Script) --data $($a.Data) --rclone-config $($a.RcloneConfig) --remote $($a.Remote)"
+}
+
+# Bash run on the host (stdin of `ssh ... bash -s`): writes offsite.sh beside the
+# deploy backups through a quoted heredoc (no expansion of its text), then runs
+# it once with a restore drill.
+function Get-OffsiteInstallScript {
+    param([Parameter(Mandatory = $true)][string]$ScriptText)
+    if ($ScriptText -match "(?m)^$($script:OffsiteHeredoc)\s*$") {
+        throw "the script contains a line $($script:OffsiteHeredoc), which would end the heredoc early"
+    }
+    $a = Get-OffsiteArguments
+    $paths = Get-HostPaths
+    $text = $ScriptText.Replace("`r`n", "`n")
+    if (-not $text.EndsWith("`n")) { $text += "`n" }
+    $lines = @(
+        '#!/bin/bash',
+        'set -euo pipefail',
+        "BACKUPS='$($paths.Backups)'",
+        'mkdir -p "$BACKUPS"',
+        "cat > `"`$BACKUPS/offsite.sh.new`" <<'$($script:OffsiteHeredoc)'",
+        ($text + $script:OffsiteHeredoc),
+        'chmod 700 "$BACKUPS/offsite.sh.new"',
+        'mv "$BACKUPS/offsite.sh.new" "$BACKUPS/offsite.sh"',
+        "`"`$BACKUPS/offsite.sh`" --data '$($a.Data)' --rclone-config '$($a.RcloneConfig)' --remote '$($a.Remote)' --drill",
+        'echo "OFFSITE INSTALLED"',
+        # PowerShell appends a CRLF after piped text: exit before bash reads it.
+        'exit 0'
+    )
+    return ($lines -join "`n") + "`n"
+}
+
+# Installs deploy/backup/offsite.sh on the host and runs it once with a drill.
+function Invoke-OffsiteInstall {
+    param([Parameter(Mandatory = $true)][string]$Root)
+    if ($env:LIVECHAT_SSH_HOST) { $script:SshHost = $env:LIVECHAT_SSH_HOST }
+    if ($env:LIVECHAT_PUBLIC_URL) { $script:PublicUrl = $env:LIVECHAT_PUBLIC_URL }
+    Assert-DeploySettings
+    $text = [IO.File]::ReadAllText((Join-Path $Root 'deploy/backup/offsite.sh'))
+    $script = Get-OffsiteInstallScript -ScriptText $text
+    Write-Host "Installing the off-site backup on $($script:SshHost)"
+    $lines = Invoke-RemoteBash $script
+    if (-not ($lines | Where-Object { $_ -eq 'OFFSITE INSTALLED' })) { throw 'no OFFSITE INSTALLED line in the host output' }
+    Write-Host 'Off-site copy and restore drill passed. Schedule this command every 6 hours on the host:'
+    Write-Host "  $(Get-OffsiteScheduleCommand)"
+}
+
 Export-ModuleMember -Function Get-ReleaseComponents, Get-ComponentVersionSources, Get-ComponentVersion,
     Get-ServerWorkspaceMembers, Get-VersionLocations, Test-VersionConsistency, Test-ReleaseVersion,
     Compare-SemVer, Get-LastReleaseTag, Get-TagPrefix, Set-ComponentVersion,
     Get-ComponentChanges, Get-PendingReleaseTags, Get-ServerDeployScript, Get-ServerCheckScript,
     Get-ServerRollbackCommand, Get-ServerPruneScript, Select-ImageToPrune, Get-DeployResult,
     Assert-DeploySettings, Import-DotEnv, Invoke-ServerDeploy, Get-HostPaths, Get-HostPathVariableNames,
-    Import-GitHubVariables
+    Import-GitHubVariables, Get-OffsiteSettings, Get-OffsiteScheduleCommand, Get-OffsiteInstallScript,
+    Invoke-OffsiteInstall

@@ -5,6 +5,7 @@
 #   release.ps1 bump <component> <X.Y.Z>      write a new version in every file of a component
 #   release.ps1 pending-tags <baseRef> [-Json] tags to create for versions bumped since baseRef
 #   release.ps1 deploy-server <X.Y.Z> [-Canary] deploy the server image on the host (SSH)
+#   release.ps1 install-backup                install deploy/backup/offsite.sh on the host, run it once
 param(
     [Parameter(Position = 0)][string]$Command,
     [Parameter(Position = 1, ValueFromRemainingArguments = $true)][string[]]$Rest,
@@ -82,8 +83,13 @@ switch ($Command) {
         Import-GitHubVariables -Root $root
         Invoke-ServerDeploy -Version $Rest[0] -Canary:$Canary
     }
+    'install-backup' {
+        if ($Rest.Count -ne 0) { throw (Format-UsageError -Usage 'usage: release.ps1 install-backup' -Arguments $Rest) }
+        Import-GitHubVariables -Root $root
+        Invoke-OffsiteInstall -Root $root
+    }
     default {
-        Write-Output 'usage: release.ps1 check | plan [-Json] | bump <component> <X.Y.Z> | pending-tags <baseRef> [-Json] | deploy-server <X.Y.Z> [-Canary]'
+        Write-Output 'usage: release.ps1 check | plan [-Json] | bump <component> <X.Y.Z> | pending-tags <baseRef> [-Json] | deploy-server <X.Y.Z> [-Canary] | install-backup'
         exit 2
     }
 }

@@ -1,0 +1,61 @@
+name: uptime
+
+# Outside probe of the production server (AUD-A5-014). Every 10 minutes it
+# reads /health and tells the private Discord channel when the server is
+# unreachable, when a dependency is down, or when its backups are late
+# (`backup: stale`): one message when a problem starts or changes, a reminder
+# every 6 hours, one message when it is over (scripts/ci/uptime-check.mjs).
+# It runs on GitHub, away from the host, so it also sees a host that is off.
+#
+# Secrets: LIVECHAT_HEALTH_URL (public URL of /health) and DISCORD_ALERT_WEBHOOK.
+# The state of the previous run is kept in the Actions cache. GitHub may start a
+# scheduled run several minutes late. Wiring guarded by
+# scripts/release/tests/Supervision.Tests.ps1.
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: uptime
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    name: probe /health
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          sparse-checkout: scripts/ci
+
+      - name: Setup Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+
+      - name: Restore the previous state
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .uptime
+          key: uptime-state-${{ github.run_id }}
+          restore-keys: uptime-state-
+
+      - name: Probe /health
+        env:
+          LIVECHAT_HEALTH_URL: ${{ secrets.LIVECHAT_HEALTH_URL }}
+          DISCORD_ALERT_WEBHOOK: ${{ secrets.DISCORD_ALERT_WEBHOOK }}
+          UPTIME_STATE: .uptime/state.json
+        run: node scripts/ci/uptime-check.mjs
+
+      - name: Save the state
+        if: always()
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .uptime
+          key: uptime-state-${{ github.run_id }}

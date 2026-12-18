@@ -3,8 +3,8 @@
 //! These integration tests boot the real `lc_server` router on an ephemeral
 //! loopback port and pin the externally observable wire contracts:
 //!
-//! - `GET /health` always answers HTTP 200 with an exact set of seven JSON
-//!   keys, whatever the state of the optional dependencies;
+//! - `GET /health` always answers HTTP 200 with an exact set of JSON keys
+//!   ([`HEALTH_KEYS`]), whatever the state of the optional dependencies;
 //! - an anonymous `GET /admin/api/overview` (no session cookie) is rejected
 //!   with HTTP 401 and the exact `unauthorized` JSON body.
 
@@ -27,8 +27,9 @@ use lc_server::{router, AppState, Config, Shutdown};
 const ADMIN_UI_TOKEN: &str = "contract-test-admin-token-0123456789abcdef";
 
 /// Exact, sorted key set of the `GET /health` JSON body.
-const HEALTH_KEYS: [&str; 8] = [
+const HEALTH_KEYS: [&str; 9] = [
     "activeJobs",
+    "backup",
     "db",
     "discord",
     "engine",
@@ -160,6 +161,11 @@ async fn health_contract_with_a_database() {
     assert_eq!(body["db"], json!("ok"));
     assert_eq!(body["discord"], json!("disabled"));
     assert_eq!(body["engine"], json!("disabled"));
+    assert_eq!(
+        body["backup"],
+        json!("disabled"),
+        "without BACKUP_DIR the backups are disabled"
+    );
     assert!(body.get("engineFailures").is_none());
     let uptime_sec = body["uptimeSec"]
         .as_i64()
@@ -189,6 +195,7 @@ async fn health_contract_without_a_database() {
     assert_eq!(body["status"], json!("ok"));
     assert_eq!(body["db"], json!("disabled"));
     assert_eq!(body["engine"], json!("disabled"));
+    assert_eq!(body["backup"], json!("disabled"));
     assert!(body["activeJobs"].is_null(), "activeJobs must be JSON null");
 }
 

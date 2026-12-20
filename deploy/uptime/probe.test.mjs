@@ -1,5 +1,5 @@
-// Protects scripts/ci/uptime-check.mjs and scripts/ci/notify-discord.mjs, the
-// outside probe of the production server (.github/workflows/uptime.yml):
+// Protects deploy/uptime/probe.mjs, what the outside probe of the production
+// server (worker.mjs) concludes from /health and tells Discord:
 //
 // - what /health says becomes one state: unreachable, a dependency down, or a
 //   backup gone stale (the server keeps `status: ok` for that one);
@@ -8,14 +8,10 @@
 // - a few failed probes in a row are needed before "unreachable" (a deploy
 //   stops the server for a few seconds);
 // - the messages never carry the probed URL nor ping anyone.
-//
-// ci-gate runs this file from a checkout reduced to the root and scripts/ci:
-// it reads nothing else.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { decide, evaluate, formatMessage, probe, REMINDER_MS, runOnce } from '../uptime-check.mjs';
-import { buildPayload, sendDiscord } from '../notify-discord.mjs';
+import { decide, evaluate, formatMessage, probe, REMINDER_MS, runOnce } from './probe.mjs';
 
 const T0 = Date.parse('2026-12-17T20:00:00Z');
 const MINUTE = 60_000;
@@ -104,7 +100,6 @@ test('the messages name the problem in French, without the URL and without pings
     assert.ok(!text.includes('example.invalid'), text);
     assert.ok(!text.includes('@everyone') && !text.includes('@here'), text);
   }
-  assert.deepEqual(buildPayload('hello @everyone').allowed_mentions, { parse: [] });
 });
 
 test('the probe tries again before calling the server unreachable', async () => {
@@ -163,27 +158,4 @@ test('a run sends what decide asks and keeps the alert pending when Discord fail
   });
   assert.equal(failing.sendFailed, true);
   assert.equal(failing.state, null, 'the previous state is kept so the next run alerts again');
-});
-
-test('sendDiscord posts the payload and hides the webhook in its errors', async () => {
-  const webhook = 'https://discord.example.invalid/api/webhooks/1/token';
-  const requests = [];
-  await sendDiscord(webhook, 'hello', async (url, init) => {
-    requests.push({ url, init });
-    return { ok: true, status: 204 };
-  });
-  assert.equal(requests[0].url, webhook);
-  assert.equal(requests[0].init.method, 'POST');
-  assert.deepEqual(JSON.parse(requests[0].init.body), { content: 'hello', allowed_mentions: { parse: [] } });
-  await assert.rejects(
-    sendDiscord(webhook, 'hello', async () => ({ ok: false, status: 500 })),
-    (error) => error.message.includes('500') && !error.message.includes('token'),
-  );
-  await assert.rejects(
-    sendDiscord(webhook, 'hello', async () => {
-      throw new Error(`connect failed ${webhook}`);
-    }),
-    (error) => !error.message.includes('token'),
-  );
-  await assert.rejects(sendDiscord('', 'hello', async () => ({ ok: true })), /DISCORD_ALERT_WEBHOOK/);
 });

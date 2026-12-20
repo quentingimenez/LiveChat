@@ -288,11 +288,12 @@ rclone, webhook Discord, URL publique) sont créés **une seule fois, par
 l'utilisateur** ; ce skill ne les crée, ne les lit ni ne les affiche jamais.
 
 1. **Alertes** (avant la release, rien ne dépend du serveur) : créer un webhook
-   dans un salon Discord privé, puis les deux secrets GitHub du dépôt
-   (Settings → Secrets and variables → Actions → Secrets) :
-   `DISCORD_ALERT_WEBHOOK` (URL du webhook) et `LIVECHAT_HEALTH_URL` (URL complète
-   de `/health`). Lancer `uptime` une fois à la main (`workflow_dispatch`) : un run
-   vert sans message veut dire serveur vu `ok`.
+   dans un salon Discord privé, puis le secret GitHub `DISCORD_ALERT_WEBHOOK` (URL
+   du webhook, pour les nightlies ; Settings → Secrets and variables → Actions →
+   Secrets). Déployer ensuite le Worker Cloudflare de `deploy/uptime`, qui sonde
+   `/health`, avec ses deux secrets `DISCORD_ALERT_WEBHOOK` et `LIVECHAT_HEALTH_URL`
+   (commandes : `docs/rust/packaging.md` §7.3). `wrangler tail livechat-uptime` doit
+   montrer `state: ok` en moins de 10 minutes.
 2. **Instantanés** (après la release du serveur qui contient `BACKUP_DIR`) : ajouter
    au template du conteneur `BACKUP_DIR=/app/data/backups`, puis recréer le
    conteneur. `/health` doit répondre `backup:"ok"` peu après le démarrage.
@@ -317,7 +318,7 @@ l'utilisateur** ; ce skill ne les crée, ne les lit ni ne les affiche jamais.
    l'hôte, ajouté par l'utilisateur).
 4. **Exiger la copie** : une fois la planification en place, ajouter au template
    `BACKUP_OFFSITE_MAX_AGE_HOURS=24` et recréer le conteneur. Une copie qui échoue
-   un jour entier passe alors `/health` en `backup:"stale"`, et `uptime` prévient.
+   un jour entier passe alors `/health` en `backup:"stale"`, et la sonde prévient.
 
 Relancer `install-backup` après un changement de `deploy/backup/offsite.sh`.
 

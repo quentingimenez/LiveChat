@@ -11,7 +11,9 @@
 affichés au même moment par-dessus le jeu de chacun.**
 
 [![CI Rust](https://github.com/quentingimenez/LiveChat/actions/workflows/rust.yml/badge.svg)](https://github.com/quentingimenez/LiveChat/actions/workflows/rust.yml)
-[![Dernière release](https://img.shields.io/github/v/release/quentingimenez/LiveChat?label=derni%C3%A8re%20release&color=F2B544)](https://github.com/quentingimenez/LiveChat/releases/latest)
+[![Release overlay](https://img.shields.io/github/v/release/quentingimenez/LiveChat?filter=overlay-v*&label=overlay&color=F2B544)](https://github.com/quentingimenez/LiveChat/releases/latest)
+[![Release Android](https://img.shields.io/github/v/release/quentingimenez/LiveChat?filter=android-v*&label=android&color=F2B544)](https://github.com/quentingimenez/LiveChat/releases?q=%22LiveChat+Android%22&expanded=true)
+[![Release extension](https://img.shields.io/github/v/release/quentingimenez/LiveChat?filter=extension-v*&label=extension&color=F2B544)](https://github.com/quentingimenez/LiveChat/releases?q=%22LiveChat+Extension%22&expanded=true)
 ![Overlay Windows](https://img.shields.io/badge/overlay-Windows-171B25)
 ![Rust et Tauri 2](https://img.shields.io/badge/Rust-Tauri%202-171B25?logo=rust)
 

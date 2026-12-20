@@ -175,8 +175,7 @@ global) : c'est elle qu'utilisent les tests.
 | `MEDIA_PROGRESSIVE_MAX_NVENC` | `3` | encodages NVENC simultanés d'un flux progressif (`0` = aucun) |
 | `MEDIA_URL_TTL_SEC` | `300` | ≤ `MEDIA_URL_TTL_MAX_SEC` (86 400) sinon erreur |
 | `MEDIA_URL_SECRET` | `""` | secret masqué |
-| `TWITTER_OEMBED_ENDPOINT` | `https://publish.twitter.com/oembed` | URL validée |
-| `TWITTER_VIDEO_RESOLVER_BASE_URL` | `https://vxtwitter.com` | URL validée |
+| `TWITTER_OEMBED_ENDPOINT` | `https://publish.x.com/oembed` | URL validée |
 | `TWITTER_CARD_DURATION_SEC` | `15` | |
 | `PAIRING_CODE_TTL_MINUTES` | `5` | |
 | `YTDLP_BINARY` | `yt-dlp` | |

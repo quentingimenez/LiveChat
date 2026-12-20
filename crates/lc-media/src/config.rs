@@ -260,11 +260,9 @@ pub struct ResolveConfig {
     pub tiktok_oembed_endpoint: String,
     /// Base de l'API de commentaires TikTok (tikwm).
     pub tiktok_comment_endpoint: String,
-    /// Endpoint oEmbed Twitter/X (conservé pour compatibilité ; le résolveur
-    /// ne l'appelle plus, son HTML n'étant pas utilisé).
+    /// Endpoint oEmbed de X : le repli du résolveur quand l'API de
+    /// syndication refuse de répondre.
     pub twitter_oembed_endpoint: String,
-    /// Base du résolveur de secours X (vxtwitter).
-    pub twitter_video_resolver_base_url: String,
     /// Durée de la carte tweet utilisée par le front.
     pub twitter_card_duration: Duration,
     /// Timeout des appels oEmbed (clampé entre 5 s et 12 s).
@@ -422,12 +420,7 @@ impl MediaConfig {
             twitter_oembed_endpoint: string_var(
                 &vars,
                 "TWITTER_OEMBED_ENDPOINT",
-                "https://publish.twitter.com/oembed",
-            ),
-            twitter_video_resolver_base_url: string_var(
-                &vars,
-                "TWITTER_VIDEO_RESOLVER_BASE_URL",
-                "https://vxtwitter.com",
+                "https://publish.x.com/oembed",
             ),
             twitter_card_duration: Duration::from_secs(
                 u64_var(&vars, "TWITTER_CARD_DURATION_SEC", 15).max(1),
@@ -498,7 +491,6 @@ pub const ENV_KEYS: &[&str] = &[
     "TIKTOK_OEMBED_ENDPOINT",
     "TIKTOK_COMMENT_ENDPOINT",
     "TWITTER_OEMBED_ENDPOINT",
-    "TWITTER_VIDEO_RESOLVER_BASE_URL",
     "TWITTER_CARD_DURATION_SEC",
     "I18N",
     "MEDIA_TRANSLATE_ENABLED",
@@ -710,15 +702,11 @@ mod tests {
         assert_eq!(config.tools.youtube_cookie, None);
         assert_eq!(
             config.resolve.twitter_oembed_endpoint,
-            "https://publish.twitter.com/oembed"
+            "https://publish.x.com/oembed"
         );
         assert_eq!(
             config.resolve.tiktok_comment_endpoint,
             "https://www.tikwm.com/api/comment"
-        );
-        assert_eq!(
-            config.resolve.twitter_video_resolver_base_url,
-            "https://vxtwitter.com"
         );
         assert_eq!(
             config.resolve.twitter_card_duration,

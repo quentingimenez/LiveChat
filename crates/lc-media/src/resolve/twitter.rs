@@ -1,5 +1,5 @@
 //! Résolution X/Twitter : texte, variantes vidéo et photos via l'API
-//! syndication, repli sur le rendu vxtwitter.
+//! syndication, repli sur l'oEmbed public de X.
 
 use serde_json::Value;
 
@@ -18,6 +18,23 @@ use super::{encode_query_component, ResolvedMedia};
 
 /// Endpoint de l'API syndication de Twitter.
 pub const SYNDICATION_ENDPOINT: &str = "https://cdn.syndication.twimg.com/tweet-result";
+
+/// Page d'où part la requête de syndication dans un navigateur.
+///
+/// X sert `tweet-result` à l'iframe d'embed : la requête du serveur porte donc
+/// le même `Referer`.
+pub const SYNDICATION_REFERER: &str = "https://platform.twitter.com/";
+
+/// Premier identifiant de tweet au format « snowflake » (4 novembre 2010).
+///
+/// En dessous, l'identifiant ne porte aucun horodatage.
+const FIRST_SNOWFLAKE_ID: u64 = 29_700_859_247;
+
+/// Origine des identifiants « snowflake », en millisecondes Unix.
+const SNOWFLAKE_EPOCH_MS: u64 = 1_288_834_974_657;
+
+/// Chiffres de la base 36, dans l'ordre de `Number.prototype.toString(36)`.
+const RADIX36_DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
 
 /// Variante vidéo annoncée par Twitter.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -47,18 +64,154 @@ pub fn build_oembed_url(endpoint: &str, tweet_url: &str, language: &str) -> Stri
 /// Construit l'URL de l'API syndication d'un tweet.
 pub fn build_syndication_url(status_id: &str, language: &str) -> String {
     format!(
-        "{SYNDICATION_ENDPOINT}?id={}&lang={}&token=1",
+        "{SYNDICATION_ENDPOINT}?id={}&lang={}&token={}",
         encode_query_component(status_id),
-        encode_query_component(language)
+        encode_query_component(language),
+        encode_query_component(&syndication_token(status_id))
     )
 }
 
-/// Construit l'URL de repli vxtwitter à partir de l'URL du tweet.
-pub fn build_fallback_url(base: &str, tweet_url: &str) -> String {
-    let path = url::Url::parse(tweet_url)
-        .map(|parsed| parsed.path().to_string())
-        .unwrap_or_else(|_| tweet_url.to_string());
-    format!("{}{path}", base.trim_end_matches('/'))
+/// Jeton que l'API de syndication attend pour un identifiant de tweet.
+///
+/// L'iframe d'embed de X le dérive de l'identifiant, côté client :
+/// `(id / 1e15) * π` écrit en base 36, zéros et point retirés. Ce n'est pas un
+/// secret — la valeur est reproductible à partir de l'identifiant seul — mais
+/// un jeton constant (`token=1`) fait répondre 403.
+///
+/// Un identifiant qui n'est pas un nombre donne une chaîne vide.
+pub fn syndication_token(status_id: &str) -> String {
+    let Ok(id) = status_id.parse::<f64>() else {
+        return String::new();
+    };
+    format_radix36(id / 1e15 * std::f64::consts::PI)
+        .chars()
+        .filter(|symbol| *symbol != '0' && *symbol != '.')
+        .collect()
+}
+
+/// Écrit un flottant en base 36 comme `Number.prototype.toString(36)`.
+///
+/// Portage de `DoubleToRadixCString` (V8) : les chiffres de la partie
+/// fractionnaire sont produits tant qu'ils pèsent plus que le pas local du
+/// flottant, avec arrondi au plus proche et propagation de retenue. Réécrit ici
+/// pour n'ajouter aucune dépendance.
+fn format_radix36(value: f64) -> String {
+    if !value.is_finite() || value <= 0.0 {
+        return "0".to_owned();
+    }
+    let mut integer = value.floor();
+    let mut fraction = value - integer;
+    // Pas local du flottant : en dessous, un chiffre de plus ne dit plus rien.
+    let mut delta = (0.5 * (next_up(value) - value)).max(f64::from_bits(1));
+    let mut decimals: Vec<u8> = Vec::new();
+    while fraction >= delta {
+        fraction *= 36.0;
+        delta *= 36.0;
+        // `fraction` valait moins de 1 avant la multiplication : le chiffre
+        // tient toujours dans la base.
+        let digit = fraction as usize;
+        let Some(symbol) = RADIX36_DIGITS.get(digit) else {
+            break;
+        };
+        decimals.push(*symbol);
+        fraction -= digit as f64;
+        let half_up = fraction > 0.5 || (fraction == 0.5 && digit % 2 == 1);
+        if half_up && fraction + delta > 1.0 {
+            round_up_radix36(&mut decimals, &mut integer);
+            break;
+        }
+    }
+    let mut out = String::new();
+    let mut whole: Vec<u8> = Vec::new();
+    while integer >= 1.0 {
+        let rest = integer % 36.0;
+        if let Some(symbol) = RADIX36_DIGITS.get(rest as usize) {
+            whole.push(*symbol);
+        }
+        integer = (integer - rest) / 36.0;
+    }
+    if whole.is_empty() {
+        out.push('0');
+    } else {
+        whole.reverse();
+        out.push_str(&String::from_utf8_lossy(&whole));
+    }
+    if !decimals.is_empty() {
+        out.push('.');
+        out.push_str(&String::from_utf8_lossy(&decimals));
+    }
+    out
+}
+
+/// Ajoute 1 au dernier chiffre écrit, en propageant la retenue.
+///
+/// Quand la retenue traverse tous les chiffres fractionnaires, elle revient à
+/// la partie entière.
+fn round_up_radix36(decimals: &mut Vec<u8>, integer: &mut f64) {
+    while let Some(last) = decimals.pop() {
+        let next = RADIX36_DIGITS
+            .iter()
+            .position(|symbol| *symbol == last)
+            .map_or(RADIX36_DIGITS.len(), |position| position + 1);
+        if let Some(symbol) = RADIX36_DIGITS.get(next) {
+            decimals.push(*symbol);
+            return;
+        }
+        // Le chiffre débordait la base : il disparaît et la retenue continue.
+    }
+    *integer += 1.0;
+}
+
+/// Flottant immédiatement supérieur, pour mesurer le pas local.
+///
+/// N'est appelée que sur une valeur finie strictement positive, où incrémenter
+/// la représentation binaire donne bien le flottant suivant.
+fn next_up(value: f64) -> f64 {
+    f64::from_bits(value.to_bits() + 1)
+}
+
+/// Date de publication (`AAAA-MM-JJ`) lue dans l'identifiant du tweet.
+///
+/// Depuis le 4 novembre 2010, X numérote les tweets en « snowflake » :
+/// l'horodatage en millisecondes occupe les bits de poids fort. Un identifiant
+/// antérieur n'en porte pas, et la fonction ne rend alors aucune date.
+pub fn tweet_created_at_from_id(status_id: &str) -> Option<String> {
+    let id: u64 = status_id.parse().ok()?;
+    if id < FIRST_SNOWFLAKE_ID {
+        return None;
+    }
+    let millis = (id >> 22).checked_add(SNOWFLAKE_EPOCH_MS)?;
+    let days = i64::try_from(millis / 86_400_000).ok()?;
+    let (year, month, day) = civil_from_days(days);
+    Some(format!("{year:04}-{month:02}-{day:02}"))
+}
+
+/// Date civile d'un nombre de jours écoulés depuis le 1er janvier 1970.
+///
+/// Algorithme `civil_from_days` de Howard Hinnant, réécrit ici pour n'ajouter
+/// aucune bibliothèque de dates. Sa branche des dates antérieures au
+/// 1er janvier de l'an 1 est retirée : seuls des horodatages de tweets
+/// arrivent ici, et le plus ancien est de novembre 2010.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let shifted = (days + 719_468).max(0);
+    let era = shifted / 146_097;
+    let day_of_era = shifted - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_position = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_position + 2) / 5 + 1;
+    let month = if month_position < 10 {
+        month_position + 3
+    } else {
+        month_position - 9
+    };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    (
+        year,
+        u32::try_from(month).unwrap_or(1),
+        u32::try_from(day).unwrap_or(1),
+    )
 }
 
 /// Nettoie le HTML de carte oEmbed (supprime scripts et iframes).
@@ -169,8 +322,8 @@ pub fn photo_original_url(url: &str) -> String {
     parsed.to_string()
 }
 
-/// Ce que la résolution d'un tweet retire du réseau (API syndication puis
-/// repli vxtwitter).
+/// Ce que la résolution d'un tweet retire du réseau (API syndication, puis
+/// repli sur l'oEmbed public de X).
 #[derive(Clone, Debug, Default)]
 struct TweetMedia {
     /// Payload de syndication, conservé pour le rendu de la carte.
@@ -197,9 +350,147 @@ pub(crate) async fn fetch_syndication_payload(
     status_id: &str,
 ) -> Option<Value> {
     let url = build_syndication_url(status_id, &config.resolve.language);
-    http::get_json::<Value>(&config.download, &url, config.resolve.oembed_timeout)
-        .await
-        .ok()
+    let page = http::get_text(
+        &config.download,
+        &url,
+        config.resolve.oembed_timeout,
+        &[
+            ("Accept", "application/json"),
+            ("Referer", SYNDICATION_REFERER),
+        ],
+    )
+    .await
+    .ok()?;
+    serde_json::from_str::<Value>(&page.body).ok()
+}
+
+/// Réponse de l'oEmbed public de X (`publish.x.com/oembed`).
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+pub struct TweetOEmbed {
+    /// Nom d'affichage de l'auteur.
+    pub author_name: Option<String>,
+    /// URL du profil de l'auteur, d'où vient le `@handle`.
+    pub author_url: Option<String>,
+    /// Citation HTML qui porte le texte du tweet.
+    pub html: Option<String>,
+}
+
+/// Récupère l'oEmbed public d'un tweet (aucune erreur levée).
+///
+/// C'est l'endpoint que X documente pour les sites tiers : il ne demande ni
+/// clé ni compte, et il répond encore quand la syndication refuse.
+pub(crate) async fn fetch_oembed_payload(
+    config: &MediaConfig,
+    tweet_url: &str,
+) -> Option<TweetOEmbed> {
+    let url = build_oembed_url(
+        &config.resolve.twitter_oembed_endpoint,
+        tweet_url,
+        &config.resolve.language,
+    );
+    let page = http::get_text(
+        &config.download,
+        &url,
+        config.resolve.oembed_timeout,
+        &[("Accept", "application/json")],
+    )
+    .await
+    .ok()?;
+    serde_json::from_str::<TweetOEmbed>(&page.body).ok()
+}
+
+/// Texte et langue lus dans la citation HTML d'un oEmbed.
+///
+/// La citation a la forme `<blockquote …><p lang="en" dir="ltr">texte</p>&mdash;
+/// Nom (@handle) <a …>date</a></blockquote>` : seul le `<p>` porte le texte du
+/// tweet, le reste est la signature ajoutée par X.
+pub fn oembed_tweet_text(quote: &str) -> Option<(String, Option<String>)> {
+    let mut from = 0;
+    loop {
+        let open = html::find_ci(quote, "<p", from)?;
+        let tag_end = open + quote.get(open..)?.find('>')?;
+        let tag = quote.get(open..=tag_end)?;
+        // `<p` ouvre aussi `<picture`, `<pre` ou `<path` : n'accepter que le
+        // paragraphe lui-même.
+        let paragraph = tag.get(2..3).is_some_and(|next| {
+            next == ">" || next == "/" || next.starts_with(char::is_whitespace)
+        });
+        if !paragraph {
+            from = tag_end + 1;
+            continue;
+        }
+        let close = html::find_ci(quote, "</p>", tag_end)?;
+        let language = html::attribute(tag, "lang")
+            .map(|value| value.trim().to_ascii_lowercase())
+            .filter(|value| !value.is_empty());
+        let text = strip_quote_markup(quote.get(tag_end + 1..close)?);
+        return (!text.is_empty()).then_some((text, language));
+    }
+}
+
+/// Retire le balisage d'une citation oEmbed : `<br>` devient un saut de ligne,
+/// les autres balises disparaissent et les entités sont décodées.
+fn strip_quote_markup(inner: &str) -> String {
+    let mut text = String::with_capacity(inner.len());
+    let mut rest = inner;
+    while let Some(start) = rest.find('<') {
+        text.push_str(&rest[..start]);
+        let tag = &rest[start..];
+        if html::find_ci(tag, "<br", 0) == Some(0) {
+            text.push('\n');
+        }
+        match tag.find('>') {
+            Some(end) => rest = &tag[end + 1..],
+            None => {
+                rest = "";
+                break;
+            }
+        }
+    }
+    text.push_str(rest);
+    html::decode_html_entities(&text).trim().to_string()
+}
+
+/// `@handle` lu dans l'URL de profil d'un oEmbed.
+fn oembed_author_handle(author_url: &str) -> Option<String> {
+    let handle = author_url.trim_end_matches('/').rsplit('/').next()?.trim();
+    let valid = !handle.is_empty()
+        && handle
+            .chars()
+            .all(|symbol| symbol.is_ascii_alphanumeric() || symbol == '_');
+    valid.then(|| handle.to_owned())
+}
+
+/// Reconstruit un payload de syndication à partir d'un oEmbed.
+///
+/// L'oEmbed ne donne ni photo, ni vidéo, ni avatar : la carte rendue est celle
+/// d'un tweet texte. Le payload garde la forme de celui de la syndication pour
+/// que le rendu de la carte, lui, ne change pas. La date vient de
+/// l'identifiant, l'oEmbed ne la donnant que traduite.
+pub fn syndication_from_oembed(oembed: &TweetOEmbed, status_id: &str) -> Option<Value> {
+    let (text, language) = oembed_tweet_text(oembed.html.as_deref()?)?;
+    let mut user = serde_json::Map::new();
+    if let Some(name) = oembed
+        .author_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    {
+        user.insert("name".to_owned(), Value::String(name.to_owned()));
+    }
+    if let Some(handle) = oembed.author_url.as_deref().and_then(oembed_author_handle) {
+        user.insert("screen_name".to_owned(), Value::String(handle));
+    }
+    let mut payload = serde_json::Map::new();
+    payload.insert("text".to_owned(), Value::String(text));
+    payload.insert("user".to_owned(), Value::Object(user));
+    if let Some(language) = language {
+        payload.insert("lang".to_owned(), Value::String(language));
+    }
+    if let Some(created_at) = tweet_created_at_from_id(status_id) {
+        payload.insert("created_at".to_owned(), Value::String(created_at));
+    }
+    Some(Value::Object(payload))
 }
 
 async fn fetch_tweet_media(
@@ -207,30 +498,33 @@ async fn fetch_tweet_media(
     canonical_url: &str,
     config: &MediaConfig,
 ) -> TweetMedia {
+    let syndication = fetch_syndication_payload(config, status_id).await;
+    // Repli : l'oEmbed public de X rend le texte et l'auteur, jamais le média.
+    // Il remplace l'ancien repli vxtwitter, un tiers qui répond 403. Il n'est
+    // interrogé que si la syndication n'a rien rendu.
+    let oembed = match syndication {
+        Some(_) => None,
+        None => fetch_oembed_payload(config, canonical_url).await,
+    };
+    tweet_media_from_sources(syndication, oembed.as_ref(), status_id)
+}
+
+/// Choisit la source d'un tweet : la syndication d'abord, l'oEmbed ensuite.
+///
+/// Séparée de la récupération réseau pour que l'ordre des sources se teste
+/// sans requête.
+fn tweet_media_from_sources(
+    syndication: Option<Value>,
+    oembed: Option<&TweetOEmbed>,
+    status_id: &str,
+) -> TweetMedia {
     let mut media = TweetMedia::default();
-    if let Some(value) = fetch_syndication_payload(config, status_id).await {
+    if let Some(value) = syndication {
         absorb_syndication_payload(&mut media, value);
+        return media;
     }
-    // Le repli HTML ne sert qu'à récupérer une variante vidéo quand la
-    // syndication n'a rien renvoyé. vxtwitter répond 403 aujourd'hui : ne pas
-    // l'interroger pour un tweet texte ou photo, où il ne peut rien apporter.
-    if media.payload.is_none() {
-        if let Ok(page) = http::get_text(
-            &config.download,
-            &build_fallback_url(
-                &config.resolve.twitter_video_resolver_base_url,
-                canonical_url,
-            ),
-            config.resolve.oembed_timeout,
-            &[],
-        )
-        .await
-        {
-            media.video_variants = variants_from_html(&page.body);
-            if media.dimensions.is_none() {
-                media.dimensions = dimensions_from_html(&page.body);
-            }
-        }
+    if let Some(value) = oembed.and_then(|oembed| syndication_from_oembed(oembed, status_id)) {
+        absorb_syndication_payload(&mut media, value);
     }
     media
 }
@@ -811,52 +1105,6 @@ fn find_dimensions(value: &Value, out: &mut Option<(u32, u32)>, depth: usize) {
     }
 }
 
-fn variants_from_html(page: &str) -> Vec<VideoVariant> {
-    let mut variants = Vec::new();
-    for key in [
-        "og:video:secure_url",
-        "og:video:url",
-        "og:video",
-        "twitter:player:stream",
-    ] {
-        if let Some(content) = html::meta_content(page, key) {
-            let url = content.trim().to_string();
-            if !url.is_empty() {
-                variants.push(VideoVariant {
-                    content_type: infer_content_type(&url).to_string(),
-                    url,
-                    bitrate: None,
-                });
-            }
-        }
-    }
-    if variants.is_empty() {
-        for url in html::urls_containing(page, "video.twimg.com") {
-            if url.contains(".mp4") || url.contains(".m3u8") {
-                variants.push(VideoVariant {
-                    content_type: infer_content_type(&url).to_string(),
-                    url,
-                    bitrate: None,
-                });
-            }
-        }
-    }
-    dedupe_variants(variants)
-}
-
-fn dimensions_from_html(page: &str) -> Option<(u32, u32)> {
-    let width = html::meta_content(page, "og:video:width")
-        .and_then(|value| value.trim().parse::<u32>().ok())
-        .filter(|value| *value > 0);
-    let height = html::meta_content(page, "og:video:height")
-        .and_then(|value| value.trim().parse::<u32>().ok())
-        .filter(|value| *value > 0);
-    match (width, height) {
-        (Some(width), Some(height)) => Some((width, height)),
-        _ => None,
-    }
-}
-
 fn infer_content_type(url: &str) -> &'static str {
     if url.contains(".m3u8") {
         "application/x-mpegURL"
@@ -885,15 +1133,289 @@ mod tests {
         let syndication = build_syndication_url("123", "fr");
         assert_eq!(
             syndication,
-            "https://cdn.syndication.twimg.com/tweet-result?id=123&lang=fr&token=1"
+            "https://cdn.syndication.twimg.com/tweet-result?id=123&lang=fr&token=138spvehogpo"
+        );
+    }
+
+    /// Jetons relevés dans l'iframe d'embed de X (`token=6dq1a2xwd93` pour le
+    /// tweet 20) et reproduits par `Number.prototype.toString(36)`.
+    const TOKEN_FIXTURES: [(&str, &str); 20] = [
+        ("20", "6dq1a2xwd93"),
+        ("1", "bhi2ay3f28n"),
+        ("99", "vl4oc3ref6"),
+        ("1234567890", "6iio5bzbwyw"),
+        ("29700859247", "4cpz7ioa439"),
+        ("1000000000000000", "353i5ab8p5f"),
+        ("1465534431423459329", "3jw41eyj2q"),
+        ("1700000000000000001", "44cpgxmyurn"),
+        ("1790555395041472600", "4c971lepf1"),
+        ("1856189000000000000", "4hze1325e5x"),
+        ("999999999999999999", "2f9lc2ug9mm"),
+        ("1111111111111111111", "2oynpf5u2p5"),
+        ("1234567890123456789", "2zqic77uqyk"),
+        ("1900000000000000000", "4ltxr9b3f"),
+        ("1600000000000000000", "3vmjqiybmlu"),
+        ("1500000000000000001", "3mwe49oefy"),
+        ("1400000000000000000", "3e689pl16a2"),
+        ("1300000000000000000", "35g2jawdy47"),
+        ("1200000000000000000", "2wpwsw7qpyd"),
+        ("1100000000000000000", "2nzr2hj3hsi"),
+    ];
+
+    #[test]
+    fn derives_the_token_the_embed_sends() {
+        for (status_id, expected) in TOKEN_FIXTURES {
+            assert_eq!(syndication_token(status_id), expected, "id {status_id}");
+        }
+    }
+
+    #[test]
+    fn token_keeps_only_base36_digits_without_zero() {
+        for (status_id, _) in TOKEN_FIXTURES {
+            let token = syndication_token(status_id);
+            assert!(!token.is_empty(), "id {status_id}");
+            assert!(
+                token
+                    .chars()
+                    .all(|symbol| symbol.is_ascii_digit() && symbol != '0'
+                        || symbol.is_ascii_lowercase()),
+                "id {status_id} : {token}"
+            );
+        }
+        assert_eq!(syndication_token("pas-un-nombre"), "");
+    }
+
+    #[test]
+    fn a_token_is_empty_for_anything_that_is_not_a_tweet_id() {
+        // `parse::<f64>()` accepte bien plus que des chiffres : chacune de ces
+        // valeurs doit retomber sur la garde de `format_radix36`, jamais sur
+        // un jeton inventé.
+        for odd in ["", "0", "-1", "-1700000000000000001", "inf", "-inf", "NaN"] {
+            assert_eq!(syndication_token(odd), "", "jeton pour {odd:?}");
+        }
+    }
+
+    /// Jours écoulés depuis le 1er janvier 1970 et leur date civile, pris sur
+    /// les bissextiles, les fins de mois et les deux côtés de l'époque.
+    const CIVIL_FIXTURES: [(i64, &str); 33] = [
+        (-719162, "0001-01-01"),
+        (-500000, "0601-01-18"),
+        (-135140, "1600-01-01"),
+        (-36524, "1870-01-01"),
+        (-25567, "1900-01-01"),
+        (-1096, "1967-01-01"),
+        (-366, "1968-12-31"),
+        (-365, "1969-01-01"),
+        (-1, "1969-12-31"),
+        (0, "1970-01-01"),
+        (1, "1970-01-02"),
+        (59, "1970-03-01"),
+        (60, "1970-03-02"),
+        (365, "1971-01-01"),
+        (366, "1971-01-02"),
+        (10957, "2000-01-01"),
+        (10958, "2000-01-02"),
+        (11016, "2000-02-29"),
+        (11017, "2000-03-01"),
+        (13513, "2006-12-31"),
+        (15340, "2012-01-01"),
+        (16436, "2015-01-01"),
+        (17167, "2017-01-01"),
+        (18993, "2022-01-01"),
+        (19358, "2023-01-01"),
+        (19359, "2023-01-02"),
+        (19723, "2024-01-01"),
+        (19753, "2024-01-31"),
+        (19783, "2024-03-01"),
+        (20089, "2025-01-01"),
+        (50000, "2106-11-24"),
+        (100000, "2243-10-17"),
+        (2932896, "9999-12-31"),
+    ];
+
+    #[test]
+    fn civil_dates_match_the_gregorian_calendar() {
+        for (days, expected) in CIVIL_FIXTURES {
+            let (year, month, day) = civil_from_days(days);
+            assert_eq!(
+                format!("{year:04}-{month:02}-{day:02}"),
+                expected,
+                "jour {days}"
+            );
+        }
+    }
+
+    #[test]
+    fn civil_dates_advance_one_day_at_a_time() {
+        // Un jour de plus avance d'exactement un jour, bissextiles et
+        // changements de siècle compris.
+        for start in [-719_162_i64, -25_567, -1, 11_015, 19_752, 2_932_895] {
+            let mut previous = civil_from_days(start);
+            for days in start + 1..start + 400 {
+                let current = civil_from_days(days);
+                assert!(
+                    current > previous,
+                    "jour {days} : {current:?} ne suit pas {previous:?}"
+                );
+                assert!((1..=12).contains(&current.1), "jour {days} : {current:?}");
+                assert!((1..=31).contains(&current.2), "jour {days} : {current:?}");
+                previous = current;
+            }
+        }
+    }
+
+    #[test]
+    fn reads_the_publication_date_in_the_tweet_id() {
+        assert_eq!(
+            tweet_created_at_from_id("1465534431423459329").as_deref(),
+            Some("2021-11-30")
         );
         assert_eq!(
-            build_fallback_url("https://vxtwitter.com/", "https://x.com/user/status/123"),
-            "https://vxtwitter.com/user/status/123"
+            tweet_created_at_from_id("1790555395041472600").as_deref(),
+            Some("2024-05-15")
         );
         assert_eq!(
-            build_fallback_url("https://vxtwitter.com", "https://x.com/a/status/1?s=20"),
-            "https://vxtwitter.com/a/status/1"
+            tweet_created_at_from_id("1700000000000000001").as_deref(),
+            Some("2023-09-08")
+        );
+        // Antérieur au format « snowflake » : aucun horodatage à lire.
+        assert_eq!(tweet_created_at_from_id("20"), None);
+        assert_eq!(tweet_created_at_from_id("29700859246"), None);
+        assert_eq!(
+            tweet_created_at_from_id("29700859247").as_deref(),
+            Some("2010-11-04")
+        );
+        assert_eq!(tweet_created_at_from_id("pas-un-nombre"), None);
+    }
+
+    /// Citation telle que `publish.x.com/oembed` la rend pour le tweet 20.
+    const OEMBED_QUOTE: &str = concat!(
+        r#"<blockquote class="twitter-tweet" data-lang="fr" data-dnt="true">"#,
+        r#"<p lang="EN" dir="ltr">just setting up<br>my &amp; twttr"#,
+        r#" <a href="https://t.co/x">pic</a></p>"#,
+        r#"&mdash; jack (@jack) <a href="https://x.com/jack/status/20">21 mars 2006</a>"#,
+        "</blockquote>
+
+"
+    );
+
+    #[test]
+    fn reads_text_and_language_from_an_oembed_quote() {
+        let (text, language) = oembed_tweet_text(OEMBED_QUOTE).unwrap();
+        // `<br>` devient un saut de ligne, `&amp;` est décodé, la signature
+        // « &mdash; jack (@jack) » et les balises disparaissent.
+        assert_eq!(
+            text,
+            "just setting up
+my & twttr pic"
+        );
+        assert_eq!(language.as_deref(), Some("en"));
+        assert!(oembed_tweet_text("<blockquote>sans paragraphe</blockquote>").is_none());
+        assert!(oembed_tweet_text(r#"<p lang="fr"> </p>"#).is_none());
+        // Un paragraphe sans attribut reste un paragraphe, sans langue.
+        let (text, language) = oembed_tweet_text("<p>bonjour</p>").unwrap();
+        assert_eq!(text, "bonjour");
+        assert_eq!(language, None);
+        // `<pre>` ouvre aussi par `<p` : le texte vient bien du paragraphe.
+        let (text, _) = oembed_tweet_text("<pre>code</pre><p>bonjour</p>").unwrap();
+        assert_eq!(text, "bonjour");
+        // `<picture>` n'est pas un paragraphe : le texte reste celui du `<p>`.
+        let (text, language) =
+            oembed_tweet_text(r#"<picture><source></picture><p lang="fr">bonjour</p>"#).unwrap();
+        assert_eq!(text, "bonjour");
+        assert_eq!(language.as_deref(), Some("fr"));
+    }
+
+    #[test]
+    fn strips_markup_before_decoding_entities() {
+        // Une balise réelle disparaît ; la même balise échappée par X reste du
+        // texte. L'ordre compte : décoder d'abord ferait d'un `&lt;script&gt;`
+        // du balisage, que le retrait suivant avalerait.
+        let (text, _) = oembed_tweet_text(
+            r#"<p lang="fr"><b>gras</b> et &lt;b&gt;pas gras&lt;/b&gt; &#60;ok&#62;</p>"#,
+        )
+        .unwrap();
+        assert_eq!(text, "gras et <b>pas gras</b> <ok>");
+    }
+
+    #[test]
+    fn builds_a_syndication_payload_from_an_oembed() {
+        let oembed = TweetOEmbed {
+            author_name: Some("jack".to_owned()),
+            author_url: Some("https://x.com/jack".to_owned()),
+            html: Some(OEMBED_QUOTE.to_owned()),
+        };
+        let payload = syndication_from_oembed(&oembed, "1700000000000000001").unwrap();
+        // Le payload se relit avec les mêmes extracteurs que la syndication.
+        assert_eq!(
+            extract_full_tweet_text(&payload).as_deref(),
+            Some(
+                "just setting up
+my & twttr pic"
+            )
+        );
+        assert_eq!(extract_author_name(&payload).as_deref(), Some("jack"));
+        assert_eq!(extract_author_handle(&payload).as_deref(), Some("jack"));
+        assert_eq!(extract_created_at(&payload).as_deref(), Some("2023-09-08"));
+        assert_eq!(extract_language(&payload).as_deref(), Some("en"));
+        // L'oEmbed ne porte ni photo ni vidéo : la carte reste un tweet texte.
+        assert!(tweet_photos(&payload).is_empty());
+        assert!(tweet_video_variants(&payload).is_empty());
+        assert_eq!(tweet_media_kind(false), MediaKind::Image);
+    }
+
+    #[test]
+    fn syndication_wins_over_the_oembed_fallback() {
+        let oembed = TweetOEmbed {
+            author_name: Some("jack".to_owned()),
+            author_url: Some("https://x.com/jack".to_owned()),
+            html: Some(OEMBED_QUOTE.to_owned()),
+        };
+        let syndication = serde_json::json!({
+            "text": "texte de syndication",
+            "user": { "name": "LiveChat", "screen_name": "livechat" },
+        });
+
+        // La syndication a répondu : l'oEmbed n'est pas relu.
+        let media =
+            tweet_media_from_sources(Some(syndication), Some(&oembed), "1700000000000000001");
+        assert_eq!(media.text.as_deref(), Some("texte de syndication"));
+        assert_eq!(media.author_name.as_deref(), Some("LiveChat"));
+
+        // La syndication a refusé : le texte vient de l'oEmbed.
+        let media = tweet_media_from_sources(None, Some(&oembed), "1700000000000000001");
+        assert_eq!(
+            media.text.as_deref(),
+            Some("just setting up\nmy & twttr pic")
+        );
+        assert_eq!(media.author_name.as_deref(), Some("jack"));
+        assert!(media.payload.is_some());
+
+        // Les deux sources muettes : rien à rendre, et aucune panique.
+        let media = tweet_media_from_sources(None, None, "1700000000000000001");
+        assert_eq!(media.text, None);
+        assert_eq!(media.author_name, None);
+        assert!(media.payload.is_none());
+    }
+
+    #[test]
+    fn ignores_an_oembed_without_a_usable_quote() {
+        let empty = TweetOEmbed::default();
+        assert!(syndication_from_oembed(&empty, "1700000000000000001").is_none());
+        let handles = TweetOEmbed {
+            author_name: Some("  ".to_owned()),
+            author_url: Some("https://x.com/".to_owned()),
+            html: Some(r#"<p lang="fr" dir="ltr">bonjour</p>"#.to_owned()),
+        };
+        let payload = syndication_from_oembed(&handles, "20").unwrap();
+        // Auteur vide, URL sans handle et identifiant sans date : seuls le
+        // texte et la langue restent.
+        assert_eq!(extract_author_name(&payload), None);
+        assert_eq!(extract_author_handle(&payload), None);
+        assert_eq!(extract_created_at(&payload), None);
+        assert_eq!(
+            extract_full_tweet_text(&payload).as_deref(),
+            Some("bonjour")
         );
     }
 
@@ -953,19 +1475,6 @@ mod tests {
             "https://video.twimg.com/y.webm"
         );
         assert!(pick_variant(&[]).is_none());
-    }
-
-    #[test]
-    fn extracts_variants_from_fallback_html() {
-        let page = r#"<html><head>
-            <meta property="og:video:secure_url" content="https://video.twimg.com/ext/a.mp4?tag=1">
-            <meta property="og:video:width" content="1280">
-            <meta property="og:video:height" content="720">
-        </head></html>"#;
-        let variants = variants_from_html(page);
-        assert_eq!(variants.len(), 1);
-        assert_eq!(variants[0].content_type, "video/mp4");
-        assert_eq!(dimensions_from_html(page), Some((1280, 720)));
     }
 
     #[test]

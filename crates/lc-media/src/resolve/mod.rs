@@ -2,7 +2,7 @@
 //!
 //! Chaque plateforme a son propre résolveur : YouTube (oEmbed puis yt-dlp),
 //! TikTok (oEmbed + extraction HTML pour les carrousels), Tenor (Open Graph de
-//! la page) et X/Twitter (syndication, carte oEmbed, repli vxtwitter). Les résolveurs ne téléchargent
+//! la page) et X/Twitter (syndication, repli sur l'oEmbed public). Les résolveurs ne téléchargent
 //! pas le média : ils décrivent la source pour l'étape suivante.
 
 pub mod tenor;

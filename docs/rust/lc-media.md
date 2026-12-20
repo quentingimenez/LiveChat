@@ -94,8 +94,7 @@ n'est jamais coupée par cette échéance.
 | `translate.enabled` | `MEDIA_TRANSLATE_ENABLED` | `true` |
 | `translate.endpoint` | `MEDIA_TRANSLATE_ENDPOINT` | gtx Google |
 | `translate.timeout` | `MEDIA_TRANSLATE_TIMEOUT_MS` | 3 s (borné 0,5–10 s) |
-| `resolve.twitter_oembed_endpoint` | `TWITTER_OEMBED_ENDPOINT` | conservé mais **plus appelé** (le HTML oEmbed n'était pas lu) |
-| `resolve.twitter_video_resolver_base_url` | `TWITTER_VIDEO_RESOLVER_BASE_URL` | `https://vxtwitter.com` |
+| `resolve.twitter_oembed_endpoint` | `TWITTER_OEMBED_ENDPOINT` | `https://publish.x.com/oembed` (repli quand la syndication refuse) |
 | `resolve.twitter_card_duration` | `TWITTER_CARD_DURATION_SEC` | 15 s |
 | `resolve.youtube_oembed_endpoint` / `tiktok_oembed_endpoint` | — | endpoints publics |
 | `resolve.tiktok_comment_endpoint` | `TIKTOK_COMMENT_ENDPOINT` | `https://www.tikwm.com/api/comment` |

@@ -12,7 +12,11 @@
 //! - `parse_media_url` never panics and only accepts bare `http`/`https`;
 //! - `resolve_redirect` never produces a non-HTTP(S) target;
 //! - `build_ytdlp_args` always places the url last, right after a `--`
-//!   terminator, so the url can never be read as a `yt-dlp` option.
+//!   terminator, so the url can never be read as a `yt-dlp` option;
+//! - the X syndication token of any tweet id is a non-empty base-36 string
+//!   without `0` or `.`, and a later tweet id never carries an earlier date;
+//! - reading an oEmbed quote, which X writes and the server does not control,
+//!   never panics and always returns trimmed text with a normalised language.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -26,6 +30,7 @@ use lc_media::guard::{
     ip_block_reason, parse_media_url, resolve_redirect, ValidatedTarget, MAX_ERROR_BODY_BYTES,
     MAX_TEXT_RESPONSE_BYTES,
 };
+use lc_media::resolve::twitter::{oembed_tweet_text, syndication_token, tweet_created_at_from_id};
 use proptest::prelude::*;
 // Extra imports besides the prelude: the regex-backed string strategy and
 // the error type used to fail a single generated case without aborting the
@@ -1244,6 +1249,116 @@ proptest! {
         let _ = lc_media::crop::verdict_from_log(&log);
         for line in log.lines() {
             let _ = lc_media::crop::parse_frame_box(line);
+        }
+    }
+}
+
+/// A tweet id, from the shortest ones to today's 19-digit snowflakes.
+fn tweet_id_strategy() -> impl Strategy<Value = String> {
+    string_regex("[1-9][0-9]{0,18}").expect("tweet id regex")
+}
+
+proptest! {
+    /// The token X derives client-side is a non-empty base-36 string that
+    /// carries neither `0` nor the decimal point, whatever the tweet id.
+    ///
+    /// Those two characters are what the embed strips: keeping one would send
+    /// a token X refuses.
+    #[test]
+    fn a_syndication_token_is_base36_without_zero(id in tweet_id_strategy()) {
+        let token = syndication_token(&id);
+        prop_assert!(!token.is_empty(), "id {id} produced an empty token");
+        for symbol in token.chars() {
+            prop_assert!(
+                symbol.is_ascii_digit() || symbol.is_ascii_lowercase(),
+                "id {id}: token {token} holds {symbol:?}"
+            );
+            prop_assert_ne!(symbol, '0', "id {}: token {} kept a zero", id, token);
+        }
+        // The derivation reads the id alone, so it must be reproducible.
+        prop_assert_eq!(syndication_token(&id), token);
+    }
+
+    /// The token lands in the query string unescaped: percent-encoding it
+    /// would change the value X checks.
+    #[test]
+    fn a_syndication_token_needs_no_escaping(id in tweet_id_strategy()) {
+        let url = lc_media::resolve::twitter::build_syndication_url(&id, "fr");
+        let token = syndication_token(&id);
+        prop_assert!(
+            url.ends_with(&format!("&token={token}")),
+            "id {id}: {url} does not end with the raw token {token}"
+        );
+    }
+
+    /// A date read from an id is a well-formed civil date, and a later id
+    /// never resolves to an earlier day.
+    #[test]
+    fn a_tweet_date_is_well_formed_and_ordered(
+        left in tweet_id_strategy(),
+        right in tweet_id_strategy(),
+    ) {
+        for id in [&left, &right] {
+            let Some(date) = tweet_created_at_from_id(id) else {
+                continue;
+            };
+            let parts: Vec<&str> = date.split('-').collect();
+            prop_assert_eq!(parts.len(), 3, "id {}: {} is not a civil date", id, date);
+            prop_assert_eq!(parts[0].len(), 4, "id {}: {} has no 4-digit year", id, date);
+            let month: u32 = parts[1].parse().map_err(|_| {
+                TestCaseError::fail(format!("id {id}: {date} has no numeric month"))
+            })?;
+            let day: u32 = parts[2].parse().map_err(|_| {
+                TestCaseError::fail(format!("id {id}: {date} has no numeric day"))
+            })?;
+            prop_assert!((1..=12).contains(&month), "id {}: month {} of {}", id, month, date);
+            prop_assert!((1..=31).contains(&day), "id {}: day {} of {}", id, day, date);
+            // Snowflake ids started in November 2010 and the clock only moves
+            // forward: no tweet id can predate that month.
+            prop_assert!(date.as_str() >= "2010-11-04", "id {}: {} predates snowflake", id, date);
+        }
+        let (low, high) = if left.len() == right.len() {
+            if left <= right { (&left, &right) } else { (&right, &left) }
+        } else if left.len() < right.len() {
+            (&left, &right)
+        } else {
+            (&right, &left)
+        };
+        if let (Some(earlier), Some(later)) = (
+            tweet_created_at_from_id(low),
+            tweet_created_at_from_id(high),
+        ) {
+            prop_assert!(
+                earlier <= later,
+                "id {low} ({earlier}) is newer than the larger id {high} ({later})"
+            );
+        }
+    }
+}
+
+proptest! {
+    /// An oEmbed quote is remote HTML: reading it never panics, and whatever
+    /// comes back carries no tag and no unresolved entity.
+    #[test]
+    fn an_oembed_quote_never_panics(
+        quote in prop_oneof![
+            r"\PC{0,400}",
+            r"(<[a-z/]{0,8}( lang=.[a-z]{0,4}.)?>|&[a-z]{0,6};|[a-z ]){0,60}",
+            r"<p lang=.[A-Za-z]{0,8}. dir=.ltr.>(<br>|&amp;|&#[0-9]{0,6};|\PC){0,60}</p>",
+        ]
+    ) {
+        let Some((text, language)) = oembed_tweet_text(&quote) else {
+            return Ok(());
+        };
+        prop_assert!(!text.trim().is_empty(), "{quote:?} produced blank text");
+        prop_assert_eq!(text.trim(), text.as_str(), "{:?} left padding", quote);
+        if let Some(language) = language {
+            prop_assert_eq!(
+                language.to_ascii_lowercase(),
+                language.clone(),
+                "language {} is not normalised",
+                language
+            );
         }
     }
 }

@@ -14,6 +14,7 @@ const TIKTOK_PHOTO: &str = include_str!("fixtures/tiktok_photo.html");
 const TIKTOK_AUDIO_ONLY: &str = include_str!("fixtures/tiktok_audio_only.html");
 const TIKTOK_OEMBED: &str = include_str!("fixtures/tiktok_oembed.json");
 const TWITTER_SYNDICATION: &str = include_str!("fixtures/twitter_syndication.json");
+const TWITTER_OEMBED: &str = include_str!("fixtures/twitter_oembed.json");
 const YOUTUBE_OEMBED: &str = include_str!("fixtures/youtube_oembed.json");
 const YTDLP_DUMP: &str = include_str!("fixtures/yt_dlp_dump.json");
 
@@ -106,15 +107,36 @@ fn twitter_variants_are_collected_and_picked() {
     assert_eq!(twitter::extract_dimensions(&value), Some((1280, 720)));
     assert_eq!(
         twitter::build_syndication_url("1700000000000000001", "fr"),
-        "https://cdn.syndication.twimg.com/tweet-result?id=1700000000000000001&lang=fr&token=1"
+        "https://cdn.syndication.twimg.com/tweet-result?id=1700000000000000001&lang=fr&token=44cpgxmyurn"
+    );
+}
+
+#[test]
+fn twitter_oembed_fixture_feeds_a_text_card() {
+    // Réponse réelle de `publish.x.com/oembed`, le repli quand l'API de
+    // syndication refuse : elle porte le texte et l'auteur, jamais le média.
+    let oembed: twitter::TweetOEmbed = serde_json::from_str(TWITTER_OEMBED).unwrap();
+    assert_eq!(oembed.author_name.as_deref(), Some("jack"));
+    let payload = twitter::syndication_from_oembed(&oembed, "1700000000000000001").unwrap();
+    assert_eq!(
+        twitter::extract_full_tweet_text(&payload).as_deref(),
+        Some("just setting up my twttr")
     );
     assert_eq!(
-        twitter::build_fallback_url(
-            "https://vxtwitter.com",
-            "https://x.com/livechat/status/1700000000000000001"
-        ),
-        "https://vxtwitter.com/livechat/status/1700000000000000001"
+        twitter::extract_author_name(&payload).as_deref(),
+        Some("jack")
     );
+    assert_eq!(
+        twitter::extract_author_handle(&payload).as_deref(),
+        Some("jack")
+    );
+    // La date vient de l'identifiant : l'oEmbed ne la donne que traduite.
+    assert_eq!(
+        twitter::extract_created_at(&payload).as_deref(),
+        Some("2023-09-08")
+    );
+    assert!(twitter::tweet_photos(&payload).is_empty());
+    assert!(twitter::tweet_video_variants(&payload).is_empty());
 }
 
 #[test]

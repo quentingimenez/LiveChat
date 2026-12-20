@@ -112,7 +112,6 @@ pub fn media_config(config: &Config) -> MediaConfig {
             tiktok_oembed_endpoint: defaults.resolve.tiktok_oembed_endpoint,
             tiktok_comment_endpoint: defaults.resolve.tiktok_comment_endpoint,
             twitter_oembed_endpoint: config.twitter_oembed_endpoint.to_string(),
-            twitter_video_resolver_base_url: config.twitter_video_resolver_base_url.to_string(),
             twitter_card_duration: Duration::from_secs(config.twitter_card_duration_sec),
             oembed_timeout: defaults.resolve.oembed_timeout,
             language: config.i18n.clone(),
@@ -431,10 +430,6 @@ mod tests {
             ("API_URL", "http://localhost:3000"),
             ("I18N", "en"),
             ("TWITTER_OEMBED_ENDPOINT", "https://publish.example/oembed"),
-            (
-                "TWITTER_VIDEO_RESOLVER_BASE_URL",
-                "https://resolver.example",
-            ),
             ("TWITTER_CARD_DURATION_SEC", "20"),
         ]);
         let media = media_config(&server);
@@ -443,10 +438,6 @@ mod tests {
         assert_eq!(
             media.resolve.twitter_oembed_endpoint,
             "https://publish.example/oembed"
-        );
-        assert_eq!(
-            media.resolve.twitter_video_resolver_base_url,
-            "https://resolver.example/"
         );
         assert_eq!(media.resolve.twitter_card_duration, Duration::from_secs(20));
     }

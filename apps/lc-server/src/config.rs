@@ -369,8 +369,6 @@ pub struct Config {
     pub media_url_secret: Secret,
     /// `TWITTER_OEMBED_ENDPOINT`.
     pub twitter_oembed_endpoint: Url,
-    /// `TWITTER_VIDEO_RESOLVER_BASE_URL`.
-    pub twitter_video_resolver_base_url: Url,
     /// `TWITTER_CARD_DURATION_SEC` (défaut `15`).
     pub twitter_card_duration_sec: u64,
     /// `PAIRING_CODE_TTL_MINUTES` (défaut `5`).
@@ -652,12 +650,8 @@ impl Config {
             });
         }
         let media_url_secret = env.secret("MEDIA_URL_SECRET");
-        let twitter_oembed_endpoint = env.url(
-            "TWITTER_OEMBED_ENDPOINT",
-            "https://publish.twitter.com/oembed",
-        )?;
-        let twitter_video_resolver_base_url =
-            env.url("TWITTER_VIDEO_RESOLVER_BASE_URL", "https://vxtwitter.com")?;
+        let twitter_oembed_endpoint =
+            env.url("TWITTER_OEMBED_ENDPOINT", "https://publish.x.com/oembed")?;
         let twitter_card_duration_sec =
             env.parsed("TWITTER_CARD_DURATION_SEC", 15, "entier positif", parse_u64)?;
         let pairing_code_ttl_minutes =
@@ -748,7 +742,6 @@ impl Config {
             media_url_ttl_sec,
             media_url_secret,
             twitter_oembed_endpoint,
-            twitter_video_resolver_base_url,
             twitter_card_duration_sec,
             pairing_code_ttl_minutes,
             ytdlp_binary,
@@ -1228,11 +1221,7 @@ mod tests {
         assert!(config.media_url_secret.is_empty());
         assert_eq!(
             config.twitter_oembed_endpoint.as_str(),
-            "https://publish.twitter.com/oembed"
-        );
-        assert_eq!(
-            config.twitter_video_resolver_base_url.as_str(),
-            "https://vxtwitter.com/"
+            "https://publish.x.com/oembed"
         );
         assert_eq!(config.twitter_card_duration_sec, 15);
         assert_eq!(config.pairing_code_ttl_minutes, 5);
@@ -1304,7 +1293,6 @@ mod tests {
             ("MEDIA_URL_TTL_SEC", "600"),
             ("MEDIA_URL_SECRET", "url-secret"),
             ("TWITTER_OEMBED_ENDPOINT", "https://oembed.example.com"),
-            ("TWITTER_VIDEO_RESOLVER_BASE_URL", "https://vx.example.com"),
             ("TWITTER_CARD_DURATION_SEC", "20"),
             ("PAIRING_CODE_TTL_MINUTES", "10"),
             ("YTDLP_BINARY", "C:/tools/yt-dlp.exe"),
@@ -1409,10 +1397,6 @@ mod tests {
         assert_eq!(
             config.twitter_oembed_endpoint.as_str(),
             "https://oembed.example.com/"
-        );
-        assert_eq!(
-            config.twitter_video_resolver_base_url.as_str(),
-            "https://vx.example.com/"
         );
         assert_eq!(config.twitter_card_duration_sec, 20);
         assert_eq!(config.pairing_code_ttl_minutes, 10);

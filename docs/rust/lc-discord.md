@@ -29,7 +29,7 @@ Non-objectifs assumés de cette phase :
 - aucune implémentation réelle de `lc-media`/`lc-playback` (squelettes au moment
   de l'écriture) : les handlers dépendent de traits ;
 - pas de portage des branches « tweets » de `/send` et `/hidesend` (elles
-  exigent oEmbed / vxtwitter, donc du réseau) — voir §8 ;
+  exigent la syndication ou l'oEmbed de X, donc du réseau) — voir §8 ;
 - pas de worker de purge (codes d'appairage, médias, jobs) : il appartient au
   serveur (`lc-server`), pas à la couche commandes.
 
@@ -338,7 +338,7 @@ hors commandes). La boucle gateway n'est volontairement pas dans ce crate.
 
 1. **Tweets non portés** : `/send` et `/hidesend` acceptant une URL tweet
    passaient par `resolveTweetVideoMediasFromUrl` / `resolveTweetCardFromUrl`
-   (réseau, oEmbed/vxtwitter, payload riche `type: "tweet"`, durée
+   (réseau, syndication/oEmbed de X, payload riche `type: "tweet"`, durée
    `TWITTER_CARD_DURATION_SEC`). En Phase 6a l'URL est traitée comme une source
    média standard ; à porter dans un backend réseau (probablement `lc-media`)
    avec le variant `TweetCard` du protocole v2. C'est l'écart fonctionnel

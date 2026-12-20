@@ -51,6 +51,11 @@ jobs:
       - name: Test the off-site backup script
         run: node --test deploy/backup/*.test.mjs
 
+      # The Cloudflare Worker that probes the production server and alerts on
+      # Discord (Supervision.Tests.ps1 guards this step).
+      - name: Test the uptime Worker
+        run: node --test deploy/uptime/*.test.mjs
+
       - name: Test the Bombadil runners
         working-directory: tools/bombadil
         run: node --test

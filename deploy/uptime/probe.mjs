@@ -1,21 +1,12 @@
-// Outside probe of the production server, run every 10 minutes by
-// .github/workflows/uptime.yml: reads /health (LIVECHAT_HEALTH_URL, a secret),
-// and tells the private Discord channel when the server is unreachable, when a
-// dependency is down, or when its backups are late (`backup: stale`).
+// What the uptime Worker (worker.mjs) decides from /health: the server is
+// unreachable, a dependency is down, or its backups are late (`backup: stale`).
 //
 // One message when a problem starts or changes, a reminder every 6 hours while
-// it lasts, one message when it is over. The state of the previous run lives in
-// UPTIME_STATE (a JSON file the workflow keeps in the Actions cache). When the
-// message cannot be sent, the previous state is kept so the next run tries
-// again, and the run fails.
+// it lasts, one message when it is over. When the message cannot be sent, the
+// previous state is kept so the next run tries again.
 //
-// The probed URL is a secret of a public repository: it never appears in a
-// message nor in the output.
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname } from 'node:path';
-import { pathToFileURL } from 'node:url';
-
-import { sendDiscord } from './notify-discord.mjs';
+// The probed URL is kept out of the repository: it never appears in a message
+// nor in the output.
 
 /** Time between two reminders of the same problem. */
 export const REMINDER_MS = 6 * 3600_000;
@@ -137,40 +128,4 @@ export async function runOnce({ previous, now, probe: probeHealth, send }) {
     console.error(`alert not sent: ${error.message}`);
     return { state: previous, sendFailed: true };
   }
-}
-
-async function fetchHealth(url) {
-  const response = await fetch(url, { signal: AbortSignal.timeout(10_000) });
-  if (!response.ok) throw new Error(`HTTP ${response.status}`);
-  return response.json();
-}
-
-if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
-  const url = process.env.LIVECHAT_HEALTH_URL;
-  const webhook = process.env.DISCORD_ALERT_WEBHOOK;
-  const statePath = process.env.UPTIME_STATE || '.uptime/state.json';
-  if (!url || !webhook) {
-    console.error('LIVECHAT_HEALTH_URL and DISCORD_ALERT_WEBHOOK must be set');
-    process.exit(1);
-  }
-  let previous = null;
-  if (existsSync(statePath)) {
-    try {
-      previous = JSON.parse(readFileSync(statePath, 'utf8'));
-    } catch {
-      previous = null;
-    }
-  }
-  const result = await runOnce({
-    previous,
-    now: Date.now(),
-    probe: () => probe(() => fetchHealth(url)),
-    send: (text) => sendDiscord(webhook, text),
-  });
-  if (result.state) {
-    mkdirSync(dirname(statePath), { recursive: true });
-    writeFileSync(statePath, `${JSON.stringify(result.state)}\n`);
-  }
-  console.log(`state: ${result.state?.key ?? previous?.key ?? 'unknown'}`);
-  process.exit(result.sendFailed ? 1 : 0);
 }

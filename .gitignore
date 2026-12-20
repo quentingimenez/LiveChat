@@ -9,6 +9,10 @@ Thumbs.db
 /target
 /.phase0/
 
+# wrangler, local state of the uptime Worker (deploy/uptime)
+.wrangler/
+.dev.vars
+
 # cargo-fuzz (fuzz/ is its own workspace; corpora are seeded at run time)
 /fuzz/target/
 /fuzz/artifacts/

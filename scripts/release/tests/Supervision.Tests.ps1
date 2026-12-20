@@ -4,8 +4,10 @@
 #   in the repository, from the paths of the environment, and runs it once with
 #   a restore drill;
 # - the required job of release-check runs the tests of that script;
-# - the uptime workflow probes /health and the nightlies report their failures
-#   to Discord (scripts/ci/uptime-check.mjs, scripts/ci/notify-discord.mjs).
+# - it runs the tests of the uptime Worker too (deploy/uptime), which probes
+#   /health, and no GitHub workflow probes it any more;
+# - the nightlies report their failures to Discord
+#   (scripts/ci/notify-discord.mjs).
 # Named after CiGateView.Tests.ps1: it uses its workflow helpers (files are
 # dot-sourced in name order).
 
@@ -76,19 +78,20 @@ Test-Case 'release-check runs the tests of the off-site script in its required j
     Assert-True ($step -notmatch '(?m)^\s+(continue-on-error|if):') 'the step must neither continue on error nor be skipped'
 }
 
-Test-Case 'the uptime workflow probes /health on a schedule and alerts on Discord' {
-    $workflow = Get-GateWorkflowText 'uptime.yml'
-    Assert-True ($workflow -match "(?m)^\s+- cron: '\*/10 \* \* \* \*'") 'probe every 10 minutes'
-    Assert-True ($workflow -match '(?m)^\s+workflow_dispatch:') 'manual run for the end-to-end check'
-    Assert-True ($workflow -match 'node scripts/ci/uptime-check\.mjs') 'runs the probe script'
-    Assert-True ($workflow -match 'LIVECHAT_HEALTH_URL: \$\{\{ secrets\.LIVECHAT_HEALTH_URL \}\}') 'URL from a secret'
-    Assert-True ($workflow -match 'DISCORD_ALERT_WEBHOOK: \$\{\{ secrets\.DISCORD_ALERT_WEBHOOK \}\}') 'webhook from a secret'
-    Assert-True ($workflow -match 'actions/cache/restore@[0-9a-f]{40}') 'previous state restored by a pinned action'
-    Assert-True ($workflow -match 'actions/cache/save@[0-9a-f]{40}') 'state saved by a pinned action'
-    Assert-True ($workflow -match 'restore-keys: uptime-state-') 'latest state found by prefix'
-    Assert-True ($workflow -match '(?m)^\s+if: always\(\)') 'state saved even when the probe fails'
-    Assert-True ($workflow -match '(?m)^\s+concurrency:') 'two probes never race on the state'
-    Assert-True ($workflow -notmatch 'contents: write') 'no write access'
+Test-Case 'release-check runs the tests of the uptime Worker in its required job' {
+    $workflow = Get-GateWorkflowText 'release-check.yml'
+    $job = [regex]::Match($workflow, '(?ms)^  check:[ \t]*\r?\n(.*?)(?=^  [A-Za-z_][A-Za-z0-9_-]*:[ \t]*\r?$|\z)').Groups[1].Value
+    $step = Get-GateStepBlock $job 'Test the uptime Worker'
+    Assert-True ($step -match '(?m)^        run: node --test deploy/uptime/\*\.test\.mjs[ \t]*\r?$') 'the step must run every test of deploy/uptime'
+    Assert-True ($step -notmatch '(?m)^\s+(continue-on-error|if):') 'the step must neither continue on error nor be skipped'
+}
+
+Test-Case 'no GitHub workflow probes the server' {
+    # Bot Fight Mode challenges the GitHub runners: a probe from there raises a
+    # false alert at every run.
+    $dir = [IO.Path]::Combine($script:RepoRoot, '.github', 'workflows')
+    $bad = @(Get-ChildItem -LiteralPath $dir -Filter '*.yml' | Where-Object { (Get-Content -LiteralPath $_.FullName -Raw) -match 'LIVECHAT_HEALTH_URL' } | ForEach-Object Name)
+    Assert-Equal '' ($bad -join ', ') 'workflows that read LIVECHAT_HEALTH_URL'
 }
 
 foreach ($nightly in 'verification-nightly.yml', 'bombadil-nightly.yml') {

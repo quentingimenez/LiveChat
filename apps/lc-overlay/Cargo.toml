@@ -87,6 +87,10 @@ rcgen = { version = "0.14", default-features = false, features = ["crypto", "rin
 tempfile = { workspace = true }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 
+# An app without a window, for the test of the start with Windows.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+tauri = { version = "2", features = ["test"] }
+
 # Écart documenté (docs/rust/lc-overlay-shell.md §Lints) : `[lints] workspace = true`
 # est repris à l'identique SAUF `unsafe_code` (workspace = `forbid`). Cargo interdit
 # d'override un lint workspace hérité, et le shell a besoin d'un unique module

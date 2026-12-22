@@ -661,14 +661,11 @@ pub fn settings_set(
         }
     }
 
-    let autostart_changed = base.auto_start != candidate.auto_start;
-    let previous_autostart = if autostart_changed {
-        crate::device_settings::autostart_enabled(&app)
-    } else {
-        base.auto_start
-    };
-    if autostart_changed {
-        if let Err(message) = crate::device_settings::set_autostart(&app, candidate.auto_start) {
+    // `candidate` accepted the payload: a present `autoStart` is a boolean.
+    let wanted_autostart = payload.get("autoStart").and_then(Value::as_bool);
+    let previous_autostart = match crate::device_settings::apply_autostart(&app, wanted_autostart) {
+        Ok(previous) => previous,
+        Err(message) => {
             if shortcuts_changed {
                 let _restored = crate::shortcuts::replace_configured_shortcuts(
                     &app,
@@ -682,11 +679,11 @@ pub fn settings_set(
                 settings::settings_view(&app),
             ));
         }
-    }
+    };
 
     if let Err(error) = state.update_config(|config| *config = candidate.clone()) {
-        if autostart_changed {
-            if let Err(rollback) = crate::device_settings::set_autostart(&app, previous_autostart) {
+        if let Some(previous) = previous_autostart {
+            if let Err(rollback) = crate::device_settings::set_autostart(&app, previous) {
                 tracing::warn!(%rollback, "restauration du démarrage automatique impossible");
             }
         }

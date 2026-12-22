@@ -244,6 +244,47 @@ jobs:
           if (Test-Path (Join-Path $dir "mic")) { Write-Error "le dossier mic/ reste après la désinstallation"; exit 1 }
           Write-Host "installation, lancement et désinstallation OK"
 
+      # The version the installed overlays update from: the last one published
+      # before the version of this build.
+      - name: Download the previous installer
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $config = Get-Content apps/lc-overlay/tauri.conf.json -Raw | ConvertFrom-Json
+          $releases = gh release list --limit 100 --exclude-drafts --exclude-pre-releases --json tagName | ConvertFrom-Json
+          $older = $releases.tagName | Where-Object { $_ -match '^overlay-v(\d+\.\d+\.\d+)$' } |
+            ForEach-Object { [version]$_.Substring(9) } | Where-Object { $_ -lt [version]$config.version }
+          if (-not $older) { Write-Error "aucune version publiée de l'overlay avant la $($config.version)"; exit 1 }
+          $tag = "overlay-v$($older | Sort-Object | Select-Object -Last 1)"
+          gh release download $tag --pattern "*-setup.exe" --dir previous
+          if ($LASTEXITCODE -ne 0) { Write-Error "téléchargement de $tag impossible"; exit 1 }
+          Get-ChildItem previous | Format-Table Name, Length
+
+      # Choices, window and update of installer/ (docs/rust/overlay-release.md
+      # §5.1). Windows PowerShell: the script compiles C# against the .NET
+      # Framework's System.Drawing.
+      - name: Test the installer (choices, window, update)
+        shell: powershell
+        run: |
+          # The application runs with a config of its own, without automatic
+          # update: the previous version must wait for the update tested here.
+          $env:LIVECHAT_CONFIG_PATH = Join-Path $env:RUNNER_TEMP "livechat-installer\config.json"
+          New-Item -ItemType Directory -Force (Split-Path $env:LIVECHAT_CONFIG_PATH) | Out-Null
+          Set-Content $env:LIVECHAT_CONFIG_PATH '{"autoUpdate": false}' -Encoding ascii
+          $installer = (Get-ChildItem dist/*-setup.exe | Select-Object -First 1).FullName
+          $previous = (Get-ChildItem previous/*-setup.exe | Select-Object -First 1).FullName
+          ./apps/lc-overlay/scripts/smoke-installer.ps1 -Installer $installer -PreviousInstaller $previous -ShotDir installer-pages
+
+      - name: Upload the installer's pages
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: installer-pages
+          path: installer-pages/
+          if-no-files-found: ignore
+          retention-days: 14
+
       - name: Upload installer
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

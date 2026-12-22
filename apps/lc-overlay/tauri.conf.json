@@ -53,7 +53,12 @@
     "windows": {
       "nsis": {
         "installMode": "currentUser",
-        "installerHooks": "installer-hooks.nsh",
+        "template": "installer/installer.nsi",
+        "installerHooks": "installer/hooks.nsh",
+        "languages": ["French"],
+        "customLanguageFiles": {
+          "French": "installer/french.nsh"
+        },
         "installerIcon": "icons/icon.ico",
         "uninstallerIcon": "icons/icon.ico"
       },

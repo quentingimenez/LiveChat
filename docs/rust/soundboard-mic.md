@@ -463,7 +463,7 @@ l'overlay le note (« suivi des micros mal arrêté »).
 
 Ce que le suivi ne voit pas : l'enregistrement du composant (CLSID, DLL) et la liste des micros
 équipés que tient l'assistant. Seuls l'assistant, lancé par la section (sa réponse remplace
-l'état affiché), et la désinstallation de l'overlay (`installer-hooks.nsh`) les écrivent ; une
+l'état affiché), et la désinstallation de l'overlay (`installer/hooks.nsh`) les écrivent ; une
 DLL supprimée à la main n'apparaît qu'au prochain affichage de l'onglet ou au prochain retour
 de la fenêtre au premier plan.
 
@@ -476,7 +476,7 @@ de la fenêtre au premier plan.
   autres configurations : `cargo tauri build --config tauri.unsigned.conf.json --config
   tauri.mic.conf.json` (CI), et `release-build.ps1` pour les deux canaux. `tauri.conf.json`
   n'en dépend pas, pour qu'un `cargo build` de l'overlay marche sans ces fichiers.
-- `installer-hooks.nsh` : à la désinstallation de l'overlay (pas lors d'une mise à jour), si
+- `installer/hooks.nsh` : à la désinstallation de l'overlay (pas lors d'une mise à jour), si
   `lc-mic-setup status` trouve une installation, il lance `lc-mic-setup uninstall` en
   administrateur. Un PC qui n'a jamais réglé le micro n'a aucune invite UAC. Si l'utilisateur
   refuse l'invite, le composant reste ; il laisse passer le micro tant qu'aucun overlay ne

@@ -108,7 +108,7 @@ binaire < 25 Mo).
 
 ## 5. Contenu des bundles
 
-L'installeur NSIS Tauri (currentUser, `downloadBootstrapper`) contient :
+L'installeur NSIS (currentUser, `downloadBootstrapper`, fenêtre et options en §5.1) contient :
 
 - le binaire applicatif `lc-overlay.exe` avec le frontend embarqué (tout
   `apps/lc-overlay/web/` : `overlay.html`, `board.html`, `pairing.html`,
@@ -147,6 +147,65 @@ Preuves collectées sur les artefacts de la build du 2026-11-10 :
   vivant 7 s, `renderer overlay prêt`, `.bak` créé, tray `main-tray` créé, overlay
   positionné `0,0 2560×1440`, styles `0x080C0138 → 0x080C01B8`, raccourcis
   réappliqués, RSS ~46,9 Mo, aucun process résiduel après kill.
+
+### 5.1 Fenêtre et options de l'installeur
+
+L'installeur n'est pas l'assistant par défaut de Tauri mais un gabarit du dépôt,
+`apps/lc-overlay/installer/` (`bundle.windows.nsis.template`), commun au stable et à
+la bêta :
+
+| Fichier | Rôle |
+|---|---|
+| `installer.nsi` | Gabarit dérivé de celui de `tauri-cli` ; son en-tête donne la version d'origine et ce qui en diffère. |
+| `options.nsh` | Les choix de l'utilisateur : lecture de l'existant, ligne de commande, application. |
+| `pages.nsh` | Les pages : options, progression, fin ; confirmation, progression, fin à la désinstallation. |
+| `theme.nsh` | Palette de la charte ([docs/brand](../brand/README.md)) dessinée sur de vrais contrôles Windows. |
+| `french.nsh` | Tous les textes. |
+| `hooks.nsh` | Point d'entrée des fichiers ci-dessus, retrait du composant micro. |
+
+Une seule page règle l'installation : dossier, raccourci du menu Démarrer, raccourci
+du bureau, lancement avec Windows.
+
+| Choix | Première installation | Réinstallation | Ligne de commande |
+|---|---|---|---|
+| Menu Démarrer | oui | ce qui est en place | `/STARTMENU=0\|1` |
+| Bureau | non | ce qui est en place | `/DESKTOP=0\|1` |
+| Lancer avec Windows | non | ce qui est en place | `/AUTOSTART=0\|1` |
+| Dossier | `%LOCALAPPDATA%\LiveChat` | le même, non modifiable dans la fenêtre | `/D=<dossier>` (en dernier, sans guillemets) |
+
+- Rien n'est enregistré à part : l'état se lit dans Windows (raccourcis présents, valeur
+  `Run`, état du Gestionnaire des tâches). Un raccourci supprimé à la main ne revient
+  donc pas à la réinstallation.
+- **Une mise à jour (`/UPDATE`, celle de l'updater) ne touche à aucun de ces choix.**
+- « Lancer avec Windows » écrit la même valeur `Run` que le réglage de l'application :
+  chacun voit ce que l'autre a changé. Exception : LiveChat lancé en administrateur
+  l'écrit pour tout le PC (`HKLM`), où l'installeur, sans droits administrateur, ne peut
+  rien changer ; seul le réglage de l'application l'enlève alors.
+- Un raccourci du même nom qui ouvre un autre programme n'est jamais supprimé ; il est
+  remplacé seulement si le choix est « oui ».
+- Autres options : `/S` (silencieux), `/P` (progression seule, sans question), `/NS`
+  (aucun raccourci), `/R` (relance LiveChat à la fin, avec `/S` ou `/P`).
+- Désinstallation : les réglages restent, sauf case « Supprimer aussi mes réglages »
+  ou `uninstall.exe /S /DELETEDATA=1`. Le dossier `%APPDATA%\LiveChat`, commun au stable
+  et à la bêta, part avec la dernière des deux.
+
+Installation silencieuse avec un raccourci bureau, lancée avec Windows :
+
+```powershell
+.\LiveChat_3.40.0_x64-setup.exe /S /DESKTOP=1 /AUTOSTART=1
+```
+
+Changer l'installeur :
+
+- `apps/lc-overlay/scripts/preview-installer.ps1` l'emballe en quelques secondes autour
+  d'une application factice : la fenêtre s'essaie sans compiler l'overlay ;
+- `apps/lc-overlay/scripts/smoke-installer.ps1` le teste pour de vrai (§9), fenêtre
+  comprise ;
+- à chaque changement de version de `tauri-cli`, `dev/tests/installer.test.mjs` échoue
+  tant que `installer.nsi` n'a pas été comparé au nouveau gabarit de Tauri et son en-tête
+  mis à jour ;
+- une option de `tauri.conf.json` que le gabarit ne gère pas (licence, associations de
+  fichiers, autre `installMode`…) arrête la construction au lieu d'être ignorée.
 
 ## 6. Updater : signature minisign
 
@@ -301,6 +360,9 @@ actions épinglées par SHA) :
 - vérifie le budget de 20 Mo, calcule le SHA-256, puis fait un **smoke test** :
   installation silencieuse (`/S`) dans `%LOCALAPPDATA%\LiveChat`, lancement 8 s
   avec une config isolée (`LIVECHAT_CONFIG_PATH`), désinstallation silencieuse ;
+- télécharge l'installeur de la version publiée précédente et lance
+  `smoke-installer.ps1` (§9) : choix, fenêtre, mise à jour depuis cette version ; les
+  captures des pages sont dans l'artefact `installer-pages` du run ;
 - publie l'installeur et son `.sha256` en artefact du run (14 jours) ;
 - sur tag `overlay-v<version>` : refuse un tag différent de la version de
   `tauri.conf.json`, écrit `latest.json` à partir du `.sig`, puis crée un
@@ -329,11 +391,23 @@ compilé que sous Windows.
 
 Consigne de la Phase 9d : **ne pas installer sur la machine de développement**.
 Utiliser une VM Windows 11
-propre ou Windows Sandbox :
+propre ou Windows Sandbox.
+
+`apps/lc-overlay/scripts/smoke-installer.ps1` fait seul les essais de l'installeur :
+installation silencieuse avec chaque choix, réinstallation, échec, clics dans la
+fenêtre, mise à jour depuis une version précédente, désinstallation avec et sans les
+réglages. Il refuse de tourner ailleurs que dans Windows Sandbox ou sur un runner GitHub,
+car il supprime LiveChat et ses réglages :
+
+```powershell
+powershell -ExecutionPolicy Bypass -File smoke-installer.ps1 -Installer LiveChat_3.40.0_x64-setup.exe -PreviousInstaller LiveChat_3.39.0_x64-setup.exe -ShotDir pages
+```
+
+Le reste se vérifie à la main :
 
 1. Copier `LiveChat_3.0.0_x64-setup.exe` dans la VM.
 2. Installer silencieusement : `.\LiveChat_3.0.0_x64-setup.exe /S` (NSIS Tauri
-   supporte `/S`), ou en interactif.
+   supporte `/S`, options en §5.1), ou en interactif.
 3. Vérifier : dossier `%LOCALAPPDATA%\LiveChat`, entrée « LiveChat » dans
    Applications installées, raccourci menu Démarrer, `HKCU\...\Uninstall\LiveChat`.
 4. Lancer : overlay visible, tray présent, menu « Appairer l'overlay » → code
@@ -390,7 +464,7 @@ l'overlay 2.x), et non `app_config_dir()` (`%APPDATA%\com.livechat`). Conséquen
 | Clé updater | placeholder (`createUpdaterArtifacts: false`, aucun workflow de release) | **auto-update explicitement désactivé pour 3.0.0** (§6) ; activation = travail 3.1 (clé réelle, artifacts signés, workflow Tauri). |
 | Workflows de release | `overlay-tauri.yml` seul (§7.1) | un seul propriétaire de tags par artefact (AUD-A7-003). |
 | Installation locale | **non testée** (consigne : ne pas installer) | procédure et smoke test VM décrits §9 ; à exécuter en Phase 9 finale. |
-| WebView2 | **requis** | Windows 11 : présent. Windows 10 : `downloadBootstrapper` télécharge le runtime à l'installation (réseau requis). Variante hors-ligne possible : `webviewInstallMode: { "type": "offlineInstaller" }` (installeur plus gros, ~100 Mo). |
+| WebView2 | **requis** | Windows 11 : présent. Windows 10 : `downloadBootstrapper` télécharge le runtime à l'installation (réseau requis). Variante hors-ligne (`offlineInstaller`, ~100 Mo de plus) : à ajouter d'abord à `installer/installer.nsi`, qui la refuse. |
 | MSI / machine-wide | non produit | NSIS per-user choisi (pas d'admin, updater NSIS) ; `cargo tauri build --bundles msi` possible mais nécessite WiX et une stratégie d'élévation. |
 | Pages de dev | hors bundle | `bridge-test.html` + `README.md` déplacés dans `apps/lc-overlay/dev/` (AUD-A6-015) ; `frontendDist` reste `web/`, vérifié par scan du binaire release. |
 | Code de release | non commité | artefacts laissés dans `target/release/bundle/nsis/` pour le Lead. |

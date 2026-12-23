@@ -1815,6 +1815,31 @@ async fn a_resume_keeps_the_guild_busy_for_the_rest_of_the_job() {
     assert_eq!(guild.busy_until, Some(busy_until));
 }
 
+/// The state of a job that is ending must not keep the guild busy: the next
+/// media would wait for a job that is over.
+#[tokio::test]
+async fn a_state_next_to_the_end_of_the_job_is_ignored() {
+    let busy = BusyEngine::new().await;
+    let reason = PlaybackEndedReason::Completed;
+    let ended = PlaybackEndedEvent::new(busy.guild.clone(), busy.target.id, reason);
+    let state = PlaybackStateEvent::new(
+        busy.guild.clone(),
+        Some(busy.target.id),
+        PlaybackState::Playing,
+        Some(20_000),
+    );
+    let (ended, state) = busy
+        .queue(
+            busy.engine.handle_playback_ended(ended),
+            busy.engine.handle_playback_state(state),
+        )
+        .await;
+    assert!(ended.unwrap().released);
+    assert_eq!(state.unwrap(), PlaybackStateOutcome::Ignored);
+    let guild = busy.db.guilds().get(&busy.guild).await.unwrap().unwrap();
+    assert_eq!(guild.busy_until, None);
+}
+
 /// The clock can be set back during a pause: the start of the job stays put.
 #[tokio::test]
 async fn a_clock_set_back_during_a_pause_does_not_move_the_job() {

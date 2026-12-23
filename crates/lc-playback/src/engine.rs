@@ -498,6 +498,9 @@ impl<S: PlaybackSink, C: Clock> PlaybackEngine<S, C> {
         &self,
         event: PlaybackStateEvent,
     ) -> PlaybackResult<PlaybackStateOutcome> {
+        // Taken before reading the jobs: one that ends in between would leave
+        // the guild busy, and the next media waiting.
+        let mut inner = self.inner.lock().await;
         let now = self.clock.now();
         let job_ids: Vec<PlaybackJobId> = match event.job_id {
             Some(job_id) => vec![job_id],
@@ -542,14 +545,7 @@ impl<S: PlaybackSink, C: Clock> PlaybackEngine<S, C> {
             .unwrap_or_else(|_| TimeDuration::milliseconds(0));
         let mut outcome = PlaybackStateOutcome::Ignored;
         for job_id in playing {
-            let last_persisted = self
-                .inner
-                .lock()
-                .await
-                .state_persisted_at
-                .get(&job_id)
-                .copied();
-            if let Some(last_persisted) = last_persisted {
+            if let Some(&last_persisted) = inner.state_persisted_at.get(&job_id) {
                 if now - last_persisted < min_interval {
                     outcome = PlaybackStateOutcome::Throttled;
                     continue;
@@ -559,11 +555,7 @@ impl<S: PlaybackSink, C: Clock> PlaybackEngine<S, C> {
                 .playback_jobs()
                 .set_playback_state(job_id, now)
                 .await?;
-            self.inner
-                .lock()
-                .await
-                .state_persisted_at
-                .insert(job_id, now);
+            inner.state_persisted_at.insert(job_id, now);
             outcome = PlaybackStateOutcome::Persisted;
         }
         Ok(outcome)

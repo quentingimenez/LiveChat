@@ -63,6 +63,7 @@ $configDir = Join-Path $env:APPDATA 'LiveChat'
 $dataDir = Join-Path $env:LOCALAPPDATA $identifier
 $heldFile = Join-Path $dataDir 'logs\overlay.log'
 
+Add-Type -AssemblyName System.Windows.Forms
 Add-Type -ReferencedAssemblies System.Drawing -TypeDefinition @'
 using System;
 using System.Collections.Generic;
@@ -85,10 +86,16 @@ public static class Win
     [DllImport("user32.dll")] static extern IntPtr SendMessageW(IntPtr window, uint message, IntPtr w, IntPtr l);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessageW(IntPtr window, uint message, IntPtr w, string l);
     [DllImport("user32.dll")] static extern int GetDlgCtrlID(IntPtr window);
+    [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr window, uint which);
     [DllImport("user32.dll")] static extern bool PostMessageW(IntPtr window, uint message, IntPtr w, IntPtr l);
     [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr window, out Rect rect);
     [DllImport("user32.dll")] static extern bool PrintWindow(IntPtr window, IntPtr dc, uint flags);
     [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr window);
+    [DllImport("user32.dll")] static extern void keybd_event(byte key, byte scan, uint flags, IntPtr extra);
+    [StructLayout(LayoutKind.Sequential)] struct ThreadInfo { public int Size, Flags; public IntPtr Active, Focus, Capture, Menu, Move, Caret; public Rect CaretRect; }
+    [DllImport("user32.dll")] static extern bool GetGUIThreadInfo(uint thread, ref ThreadInfo info);
 
     static Win() { SetProcessDPIAware(); }
 
@@ -139,10 +146,33 @@ public static class Win
     public static void Write(IntPtr window, string text) { SendMessageW(window, 0x000C, IntPtr.Zero, text); }
     public static bool Enabled(IntPtr window) { return IsWindowEnabled(window); }
     public static int Checked(IntPtr window) { return (int)SendMessageW(window, 0x00F0, IntPtr.Zero, IntPtr.Zero); }
-    public static void Click(IntPtr window) { PostMessageW(window, 0x00F5, IntPtr.Zero, IntPtr.Zero); }
+    // Gives the focus to the button first (WM_NEXTDLGCTL). When another window has
+    // taken the front, BM_CLICK alone is lost on the button that had the focus. A
+    // real click and the Enter key are not.
+    public static void Click(IntPtr window)
+    {
+        PostMessageW(GetAncestor(window, 2), 0x0028, window, (IntPtr)1);
+        PostMessageW(window, 0x00F5, IntPtr.Zero, IntPtr.Zero);
+    }
     // Through the message loop, hence the keyboard handling of the dialog.
     public static void Key(IntPtr window, int key) { PostMessageW(window, 0x0100, (IntPtr)key, IntPtr.Zero); PostMessageW(window, 0x0101, (IntPtr)key, IntPtr.Zero); }
     public static void Close(IntPtr window) { PostMessageW(window, 0x0010, IntPtr.Zero, IntPtr.Zero); }
+
+    // Whether the program of `window` has an active window, in front or not.
+    public static bool Active(IntPtr window)
+    {
+        uint process; var info = new ThreadInfo(); info.Size = Marshal.SizeOf(info);
+        return GetGUIThreadInfo(GetWindowThreadProcessId(window, out process), ref info) && info.Active != IntPtr.Zero;
+    }
+
+    // Windows only lets a program take the front after a key press: F24, which
+    // nothing uses.
+    public static bool TakeFront(IntPtr window)
+    {
+        keybd_event(0x87, 0, 0, IntPtr.Zero); keybd_event(0x87, 0, 2, IntPtr.Zero);
+        SetForegroundWindow(window);
+        return GetForegroundWindow() == window;
+    }
 
     // Whether the process has a window, even a hidden one.
     public static bool HasWindow(int process)
@@ -251,6 +281,16 @@ function Get-Control([IntPtr]$window, [string]$text) {
     $control = [Win]::Button($window, $text)
     Assert-That ($control -ne [IntPtr]::Zero) "contrôle « $text » absent ; textes de la fenêtre :`n$([Win]::Texts($window))"
     return $control
+}
+
+# Another window takes the front from `$window`, as an application that opens. A
+# page still opening would take the focus back: it gets a moment first.
+function Show-InFront([IntPtr]$window) {
+    Start-Sleep -Milliseconds 500
+    $form = New-Object System.Windows.Forms.Form -Property @{ Text = 'devant'; Width = 200; Height = 120 }
+    $form.Show()
+    [void](Wait-Until { [Win]::TakeFront($window) -and [Win]::TakeFront($form.Handle) -and -not [Win]::Active($window) } 'aucune fenêtre ne passe devant')
+    return $form
 }
 
 function Save-Shot([IntPtr]$window, [string]$name) {
@@ -551,8 +591,12 @@ function Test-Window {
     $app = Start-App
     $process = Start-Process (Join-Path $installDir 'uninstall.exe') -ArgumentList "_?=$installDir" -PassThru
     $window = Wait-Page $process 'Désinstaller'
+    # LiveChat, just started, may open in front of the page.
+    $front = Show-InFront $window
     [Win]::Click((Get-Control $window 'Désinstaller'))
-    [Win]::Close((Wait-Page $process 'OK'))
+    $message = Wait-Page $process 'OK'
+    $front.Close()
+    [Win]::Close($message)
     $window = Wait-Page $process 'Fermer'
     Assert-Text $window 'La désinstallation a échoué'
     [Win]::Click((Get-Control $window 'Fermer'))

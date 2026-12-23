@@ -6,7 +6,7 @@
 //!   `overlay-guild-{guildId}`) et le canal d'écriture de chaque socket ;
 //! - il construit paresseusement le [`PlaybackEngine`] au premier `hello`
 //!   réussi et implémente [`PlaybackSink`] pour relier le moteur aux sockets :
-//!   `play` en unicast (URL signée par client) et `stop` en broadcast ;
+//!   `play` en unicast (URL signée par client), `stop` et `pause` en broadcast ;
 //! - il expose l'API d'administration consommée par `http::admin::hub`.
 
 use std::collections::{BTreeSet, HashMap};
@@ -21,8 +21,9 @@ use lc_domain::{
 use lc_playback::{PlaybackConfig, PlaybackEngine, PlaybackSink};
 use lc_protocol::{
     close_code, close_reason, format_offset_seconds, CurrentJobPayload, DeviceSettingsStatePayload,
-    MediaKind as ProtocolMediaKind, MediaPayload, PeerInfo, PeersPayload, PlayPayload,
-    ServerEnvelope, ServerMessage, SessionMode, SettingsPayload, StopPayload, StopReason,
+    MediaKind as ProtocolMediaKind, MediaPayload, PausePayload, PeerInfo, PeersPayload,
+    PlayPayload, ServerEnvelope, ServerMessage, SessionMode, SettingsPayload, StopPayload,
+    StopReason,
 };
 use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, watch, OnceCell};
@@ -324,6 +325,8 @@ pub struct Hub {
     ids: AtomicU64,
     #[cfg(test)]
     init_hook: Mutex<Option<InitHook>>,
+    #[cfg(test)]
+    broadcast_gate: Mutex<()>,
 }
 
 impl Default for Hub {
@@ -347,7 +350,17 @@ impl Hub {
             ids: AtomicU64::new(0),
             #[cfg(test)]
             init_hook: Mutex::new(None),
+            #[cfg(test)]
+            broadcast_gate: Mutex::new(()),
         }
+    }
+
+    /// Blocks [`Self::broadcast_message`] while the guard lives.
+    #[cfg(test)]
+    pub(crate) fn hold_broadcasts(&self) -> MutexGuard<'_, ()> {
+        self.broadcast_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Arms a checkpoint reached by the next `ensure_runtime`, once the engine
@@ -727,6 +740,8 @@ impl Hub {
 
     /// Diffuse un message texte à la room d'une guilde.
     pub(crate) fn broadcast_message(&self, guild_id: &GuildId, message: ServerMessage) -> usize {
+        #[cfg(test)]
+        drop(self.hold_broadcasts());
         // The board ("board.changed") is part of the admin overview.
         if matches!(&message, ServerMessage::BoardChanged(_)) {
             self.overview_changed();
@@ -1367,6 +1382,20 @@ impl PlaybackSink for HubSink {
             if let Some(hub) = hub.upgrade() {
                 hub.stop_live_relays(&guild_id, &payload);
                 hub.broadcast_stop_frame(&guild_id, payload);
+            }
+        }
+    }
+
+    fn on_pause(
+        &self,
+        guild_id: &GuildId,
+        payload: PausePayload,
+    ) -> impl std::future::Future<Output = ()> + Send {
+        let hub = self.hub.clone();
+        let guild_id = guild_id.clone();
+        async move {
+            if let Some(hub) = hub.upgrade() {
+                hub.broadcast_message(&guild_id, ServerMessage::Pause(payload));
             }
         }
     }

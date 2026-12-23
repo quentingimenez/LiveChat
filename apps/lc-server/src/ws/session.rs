@@ -1076,20 +1076,22 @@ async fn handle_client_message(
                         payload
                             .remaining_ms
                             .map(|remaining| remaining.min(MAX_PLAYBACK_REMAINING_MS)),
+                        |pause| {
+                            let pause_payload = PausePayload {
+                                paused: true,
+                                job_id: pause.job_id.map(|job_id| job_id.to_canonical()),
+                                remaining_ms: Some(pause.remaining_ms),
+                            };
+                            send_ack(hub, connection_id, request_id.as_str(), true, None);
+                            hub.broadcast_message(
+                                &context.guild_id,
+                                ServerMessage::Pause(pause_payload),
+                            );
+                        },
                     )
                     .await
                 {
                     Ok(PauseResult::Paused(pause)) => {
-                        let pause_payload = PausePayload {
-                            paused: true,
-                            job_id: pause.job_id.map(|job_id| job_id.to_canonical()),
-                            remaining_ms: Some(pause.remaining_ms),
-                        };
-                        send_ack(hub, connection_id, request_id.as_str(), true, None);
-                        hub.broadcast_message(
-                            &context.guild_id,
-                            ServerMessage::Pause(pause_payload),
-                        );
                         state.events.overview_changed();
                         debug!(
                             guild = %context.guild_id,
@@ -1134,8 +1136,8 @@ async fn handle_client_message(
                     }
                 }
             } else {
-                match engine.resume(&context.guild_id).await {
-                    Ok(paused) => {
+                match engine
+                    .resume(&context.guild_id, |paused| {
                         let pause_payload = PausePayload {
                             paused: false,
                             job_id: paused
@@ -1147,6 +1149,10 @@ async fn handle_client_message(
                             &context.guild_id,
                             ServerMessage::Pause(pause_payload),
                         );
+                    })
+                    .await
+                {
+                    Ok(_) => {
                         state.events.overview_changed();
                         debug!(guild = %context.guild_id, "pause partagée levée");
                     }
@@ -1222,8 +1228,8 @@ async fn handle_client_message(
                     return Ok(());
                 }
             };
-            match engine.seek(&context.guild_id, target).await {
-                Ok(SeekResult::Seeked(seek)) => {
+            match engine
+                .seek(&context.guild_id, target, |seek| {
                     let seek_payload = SeekPayload {
                         job_id: seek.job_id.to_canonical(),
                         position_ms: seek.position_ms,
@@ -1232,6 +1238,10 @@ async fn handle_client_message(
                     };
                     send_ack(hub, connection_id, request_id.as_str(), true, None);
                     hub.broadcast_message(&context.guild_id, ServerMessage::Seek(seek_payload));
+                })
+                .await
+            {
+                Ok(SeekResult::Seeked(seek)) => {
                     state.events.overview_changed();
                     debug!(
                         guild = %context.guild_id,

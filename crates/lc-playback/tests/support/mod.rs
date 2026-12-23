@@ -16,7 +16,7 @@ use lc_domain::{
     MediaAssetId, MediaKind, MediaStatus, PlaybackJob, PlaybackJobId,
 };
 use lc_playback::{PlaybackConfig, PlaybackEngine, PlaybackSink};
-use lc_protocol::{PlayPayload, StopPayload};
+use lc_protocol::{PausePayload, PlayPayload, StopPayload};
 use time::{Duration as TimeDuration, UtcDateTime};
 
 /// Instant de référence des tests (2023-11-14T22:13:20Z).
@@ -158,6 +158,13 @@ pub enum SinkCall {
         /// Payload émis.
         payload: PlayPayload,
     },
+    /// `pause` sent by the engine itself.
+    Pause {
+        /// Guild.
+        guild: String,
+        /// Payload sent.
+        payload: PausePayload,
+    },
     /// Émission `stop`.
     Stop {
         /// Guilde ciblée.
@@ -204,7 +211,7 @@ impl FakeSink {
             .into_iter()
             .filter_map(|call| match call {
                 SinkCall::Play { payload, .. } => Some(payload),
-                SinkCall::Stop { .. } => None,
+                SinkCall::Stop { .. } | SinkCall::Pause { .. } => None,
             })
             .collect()
     }
@@ -214,7 +221,7 @@ impl FakeSink {
         self.calls()
             .into_iter()
             .filter_map(|call| match call {
-                SinkCall::Play { .. } => None,
+                SinkCall::Play { .. } | SinkCall::Pause { .. } => None,
                 SinkCall::Stop { payload, .. } => Some(payload),
             })
             .collect()
@@ -252,6 +259,22 @@ impl PlaybackSink for FakeSink {
                 .lock()
                 .unwrap()
                 .push(SinkCall::Stop { guild, payload });
+        }
+    }
+
+    fn on_pause(
+        &self,
+        guild_id: &GuildId,
+        payload: PausePayload,
+    ) -> impl std::future::Future<Output = ()> + Send {
+        let inner = Arc::clone(&self.inner);
+        let guild = guild_id.as_str().to_owned();
+        async move {
+            inner
+                .calls
+                .lock()
+                .unwrap()
+                .push(SinkCall::Pause { guild, payload });
         }
     }
 }

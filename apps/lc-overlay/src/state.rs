@@ -296,9 +296,9 @@ impl AppState {
 
     /// Lifts the shared pause of a guild when `over` says its job is over.
     ///
-    /// The server forgets a pause together with the paused job and sends no
-    /// `pause` frame for it: a `stop`, or the `play` of another job, is the only
-    /// sign this device gets. `over` receives the paused job, if it is known.
+    /// A `stop` ends the pause of the job it stops, often without a resume. The
+    /// `play` of another job proves that the pause is over too. `over` receives
+    /// the paused job, if it is known.
     fn lift_pause_if(&self, guild_id: &str, over: impl FnOnce(Option<&str>) -> bool) {
         let mut nets = self.lock_nets();
         let Some(net) = nets.get_mut(guild_id).filter(|net| net.paused) else {
@@ -1094,8 +1094,8 @@ mod tests {
         assert!(!state.take_guilds_change());
     }
 
-    /// A paused job that ends or fails sends no `stop`: the next `play` is the
-    /// only sign that its pause is over.
+    /// The guild plays one job at a time: the `play` of another one means that
+    /// the paused job is over, whatever this device missed.
     #[test]
     fn the_play_of_another_job_lifts_the_pause() {
         let (_dir, state) = paired_state(&["111"]);

@@ -12,6 +12,7 @@
     clippy::dbg_macro
 )]
 
+use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -1726,6 +1727,140 @@ async fn local_stop_keeps_the_job_playing_for_the_other_overlays() {
     // The overlay still playing reports the real end: the job is released.
     send_playback_ended(&mut watching, job_id, "completed").await;
     assert_eq!(job_status(&server.db, job_id).await, JobStatus::Done);
+}
+
+/// The other overlays would keep the paused media frozen on their screen.
+#[tokio::test]
+async fn the_end_of_a_paused_job_resumes_the_other_overlays() {
+    let server = start_server().await;
+    let guild = seed_guild(&server.db).await;
+    seed_overlay_client(&server.db, &guild, TOKEN, OverlaySessionMode::Normal).await;
+    seed_overlay_client(&server.db, &guild, TOKEN_B, OverlaySessionMode::Normal).await;
+    let asset_id = seed_media_asset(&server.db, 30).await;
+    let job_id = seed_job(
+        &server.db,
+        &guild,
+        asset_id,
+        30,
+        JobStatus::Playing,
+        Some(UtcDateTime::now()),
+    )
+    .await;
+    let mut ending = connect(server.addr).await;
+    handshake(&mut ending, TOKEN).await;
+    let mut watching = connect(server.addr).await;
+    handshake(&mut watching, TOKEN_B).await;
+
+    send_value(
+        &mut ending,
+        &envelope(
+            "pause.request",
+            "cli-pause-request-0001",
+            json!({ "paused": true }),
+        ),
+    )
+    .await;
+    // The requester gets its ack first, then the shared pause.
+    let ack = recv_until_type(&mut ending, "ack").await;
+    assert_eq!(ack["payload"]["ref"], "cli-pause-request-0001");
+    let pause = recv_until_type(&mut ending, "pause").await;
+    assert_eq!(pause["payload"]["paused"], true);
+    let pause = recv_until_type(&mut watching, "pause").await;
+    assert_eq!(pause["payload"]["paused"], true);
+
+    send_playback_ended(&mut ending, job_id, "completed").await;
+    assert_eq!(job_status(&server.db, job_id).await, JobStatus::Done);
+
+    let resume = recv_until_type(&mut watching, "pause").await;
+    assert_eq!(
+        resume["payload"],
+        json!({ "paused": false, "jobId": job_id.to_canonical() })
+    );
+}
+
+/// Holds the broadcasts of the hub until the engine has been busy for a while,
+/// or for 3 s. Returns once they are held; the thread tells if it was busy.
+///
+/// Off the runtime: a session blocked on a send can stall the timers of Tokio.
+fn hold_broadcasts_until_the_engine_waits(
+    hub: &Arc<Hub>,
+    guild: &GuildId,
+) -> std::thread::JoinHandle<bool> {
+    let (holding, held) = std::sync::mpsc::channel();
+    let hub = Arc::clone(hub);
+    let guild = guild.clone();
+    let thread = std::thread::spawn(move || {
+        let engine = hub.engine().expect("engine started by the hello");
+        let _broadcasts = hub.hold_broadcasts();
+        holding.send(()).expect("test still running");
+        let start = std::time::Instant::now();
+        let mut busy_since = None;
+        while start.elapsed() < Duration::from_secs(3) {
+            let read = std::pin::pin!(engine.paused_state(&guild));
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            if read.poll(&mut context).is_ready() {
+                busy_since = None;
+            } else {
+                // Nothing else keeps the engine this long.
+                let since = busy_since.get_or_insert_with(std::time::Instant::now);
+                if since.elapsed() > Duration::from_millis(300) {
+                    return true;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
+    });
+    held.recv().expect("broadcasts held");
+    thread
+}
+
+/// The engine waits for the frame of a pause, a seek or a resume to be queued.
+/// Sent once the engine is free, it could follow the resume of a job that ended
+/// meanwhile and freeze the other overlays for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_engine_waits_until_a_pause_a_seek_or_a_resume_is_sent() {
+    let server = start_server().await;
+    let guild = seed_guild(&server.db).await;
+    seed_overlay_client(&server.db, &guild, TOKEN, OverlaySessionMode::Normal).await;
+    let asset_id = seed_media_asset(&server.db, 30).await;
+    let started_at = Some(UtcDateTime::now());
+    seed_job(
+        &server.db,
+        &guild,
+        asset_id,
+        30,
+        JobStatus::Playing,
+        started_at,
+    )
+    .await;
+    let mut socket = connect(server.addr).await;
+    handshake(&mut socket, TOKEN).await;
+    // No tick: it could be the one that keeps the engine.
+    let engine = server.hub.engine().expect("engine started by the hello");
+    engine.request_shutdown();
+
+    for (request, payload, sent) in [
+        ("pause.request", json!({ "paused": true }), "pause"),
+        ("seek.request", json!({ "positionRatio": 0.5 }), "seek"),
+        ("pause.request", json!({ "paused": false }), "pause"),
+    ] {
+        // One pause request per second at most.
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+        let engine_waits = hold_broadcasts_until_the_engine_waits(&server.hub, &guild);
+        send_value(
+            &mut socket,
+            &envelope(request, "cli-held-request-0001", payload.clone()),
+        )
+        .await;
+        assert!(
+            engine_waits.join().expect("thread ended"),
+            "{request} {payload}: sent once the engine was free"
+        );
+        let ack = recv_until_type(&mut socket, "ack").await;
+        assert_eq!(ack["payload"]["ok"], true, "{request} {payload}");
+        recv_until_type(&mut socket, sent).await;
+    }
 }
 
 #[tokio::test]

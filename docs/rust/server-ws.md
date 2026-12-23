@@ -340,7 +340,7 @@ pub async fn broadcast_settings(&self, guild_id: &GuildId) -> usize;
 
 - `HubSink: PlaybackSink` : `on_play` → `unicast_play` (signature par client, retourne le nombre de
   sockets servis ; 0 ⇒ le job est marqué `FAILED` par le moteur, parité legacy « room vide ») ;
-  `on_stop` → `broadcast_stop_frame` à la room.
+  `on_stop` → `broadcast_stop_frame` à la room ; `on_pause` → `pause` à la room.
 - `PlaybackConfig` construit depuis `Config` : `api_base_url` = origine de `API_URL` (sans `/` final),
   `default_duration_sec` = `DEFAULT_DURATION` (5), `retention` = `PLAYBACK_JOB_RETENTION_HOURS` (72 h) ;
   le reste aux défauts du crate (tick 500 ms, padding 250 ms, grâce watchdog 10 s, etc.).

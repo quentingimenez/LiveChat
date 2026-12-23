@@ -6,7 +6,8 @@
 //!
 //! - [`PlaybackEngine::run`] pour les timers de durée et la boucle de fond ;
 //! - [`PlaybackEngine::handle_playback_state`] / `handle_playback_ended` /
-//!   `handle_error` / `stop` / `current_job` pour les messages du hub WS ;
+//!   `stop` / `pause` / `resume` / `seek` / `current_job` pour les messages du
+//!   hub WS ;
 //! - [`PlaybackEngine::enqueue`] / `notify` pour les créations de jobs.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -21,7 +22,7 @@ use lc_domain::{
     PlaybackJobId, INGEST_CLIENT_FIRST_USE_EXPIRY_MS, IOS_SHORTCUT_LABEL_PREFIX,
 };
 use lc_protocol::{
-    CurrentJobPayload, PlaybackEndedReason, PlaybackState, StopPayload, StopReason,
+    CurrentJobPayload, PausePayload, PlaybackEndedReason, PlaybackState, StopPayload, StopReason,
     StopRequestSource, MAX_PLAYBACK_REMAINING_MS,
 };
 use time::{Duration as TimeDuration, UtcDateTime};
@@ -439,9 +440,16 @@ impl<S: PlaybackSink, C: Clock> PlaybackEngine<S, C> {
         if !bootstrapped {
             self.bootstrap().await?;
         }
-        let guilds = self.store.active_guild_ids().await?;
+        let mut guilds = self.store.active_guild_ids().await?;
         {
             let mut inner = self.inner.lock().await;
+            // A paused job that is over leaves overlays to resume, even with
+            // nothing left to play.
+            for guild_id in inner.paused.keys() {
+                if !guilds.contains(guild_id) {
+                    guilds.push(guild_id.clone());
+                }
+            }
             for guild_id in &guilds {
                 inner.active_guilds.insert(guild_id.clone());
             }
@@ -569,6 +577,9 @@ impl<S: PlaybackSink, C: Clock> PlaybackEngine<S, C> {
         &self,
         event: PlaybackEndedEvent,
     ) -> PlaybackResult<ReleaseOutcome> {
+        // The lock first: a job read before it can be over, and the next one
+        // already playing, by the time it is released.
+        let mut inner = self.inner.lock().await;
         let now = self.clock.now();
         let Some(job) = self.db.playback_jobs().get(event.job_id).await? else {
             return Ok(ReleaseOutcome {
@@ -603,7 +614,10 @@ impl<S: PlaybackSink, C: Clock> PlaybackEngine<S, C> {
             .playback_jobs()
             .finish(event.job_id, JobStatus::Done, now)
             .await?;
+        self.forget_ended_job(&mut inner, &guild_id, event.job_id)
+            .await;
         self.clear_busy(&guild_id).await?;
+        drop(inner);
         info!(
             guild = %guild_id,
             job = %event.job_id,
@@ -611,18 +625,6 @@ impl<S: PlaybackSink, C: Clock> PlaybackEngine<S, C> {
             reason = ?event.reason,
             "job de lecture terminé"
         );
-        {
-            let mut inner = self.inner.lock().await;
-            inner.state_persisted_at.remove(&event.job_id);
-            if inner
-                .paused
-                .get(&guild_id)
-                .and_then(|pause| pause.job_id.as_ref())
-                == Some(&event.job_id)
-            {
-                inner.paused.remove(&guild_id);
-            }
-        }
         let run = self.process_guild(&guild_id).await?;
         Ok(ReleaseOutcome {
             released: true,
@@ -639,6 +641,8 @@ impl<S: PlaybackSink, C: Clock> PlaybackEngine<S, C> {
         guild_id: &GuildId,
         job_id: PlaybackJobId,
     ) -> PlaybackResult<ReleaseOutcome> {
+        // The lock first, as for `playback.ended`.
+        let mut inner = self.inner.lock().await;
         let now = self.clock.now();
         let Some(job) = self.db.playback_jobs().get(job_id).await? else {
             return Ok(ReleaseOutcome {
@@ -666,6 +670,7 @@ impl<S: PlaybackSink, C: Clock> PlaybackEngine<S, C> {
                     .playback_jobs()
                     .finish(job_id, JobStatus::Failed, now)
                     .await?;
+                self.forget_ended_job(&mut inner, guild_id, job_id).await;
                 self.clear_busy(guild_id).await?;
             }
             JobStatus::Pending => {
@@ -681,23 +686,37 @@ impl<S: PlaybackSink, C: Clock> PlaybackEngine<S, C> {
                 });
             }
         }
-        {
-            let mut inner = self.inner.lock().await;
-            inner.state_persisted_at.remove(&job_id);
-            if inner
-                .paused
-                .get(guild_id)
-                .and_then(|pause| pause.job_id.as_ref())
-                == Some(&job_id)
-            {
-                inner.paused.remove(guild_id);
-            }
-        }
+        drop(inner);
         let run = self.process_guild(guild_id).await?;
         Ok(ReleaseOutcome {
             released: true,
             next_started: run.started,
         })
+    }
+
+    /// Forgets the job that was playing, and the pause: a guild plays one job at
+    /// a time (unique index), so the pause can only be the one of that job.
+    async fn forget_ended_job(&self, inner: &mut Inner, guild_id: &GuildId, job_id: PlaybackJobId) {
+        inner.state_persisted_at.remove(&job_id);
+        self.end_pause(inner, guild_id).await;
+    }
+
+    /// Drops the pause of a job that is over and tells the overlays.
+    ///
+    /// Only the overlay that ended the job knows it is over: without this
+    /// resume, the others keep the media frozen on their screen. Sent under the
+    /// lock, so it can neither overtake the `pause` it ends nor follow the one
+    /// of the next job.
+    async fn end_pause(&self, inner: &mut Inner, guild_id: &GuildId) {
+        let Some(pause) = inner.paused.remove(guild_id) else {
+            return;
+        };
+        let payload = PausePayload {
+            paused: false,
+            job_id: pause.job_id.map(|job_id| job_id.to_canonical()),
+            remaining_ms: None,
+        };
+        self.sink.on_pause(guild_id, payload).await;
     }
 
     /// Met la lecture de la guilde en pause partagée.
@@ -707,10 +726,14 @@ impl<S: PlaybackSink, C: Clock> PlaybackEngine<S, C> {
     /// demande est sans effet ([`PauseResult::NoJob`]) ; un direct ne se met
     /// pas en pause ([`PauseResult::NotPausable`]) ; une pause déjà posée est
     /// renvoyée telle quelle (idempotence).
+    ///
+    /// `on_paused` sends the `pause` to the overlays. It runs under the engine
+    /// lock: the resume of a job that ends meanwhile always follows it.
     pub async fn pause(
         &self,
         guild_id: &GuildId,
         remaining_ms: Option<u64>,
+        on_paused: impl FnOnce(&PauseState) + Send,
     ) -> PlaybackResult<PauseResult> {
         // Le verrou d'abord : un job lu avant lui peut être fini, et le suivant
         // déjà lancé, au moment de poser la pause.
@@ -725,6 +748,7 @@ impl<S: PlaybackSink, C: Clock> PlaybackEngine<S, C> {
             return Ok(PauseResult::NotPausable);
         }
         if let Some(existing) = inner.paused.get(guild_id) {
+            on_paused(existing);
             return Ok(PauseResult::Paused(existing.clone()));
         }
         let estimated = self.estimated_remaining_ms(&job, now).max(0);
@@ -735,6 +759,7 @@ impl<S: PlaybackSink, C: Clock> PlaybackEngine<S, C> {
             paused_at: now,
         };
         inner.paused.insert(guild_id.clone(), pause.clone());
+        on_paused(&pause);
         Ok(PauseResult::Paused(pause))
     }
 
@@ -748,53 +773,49 @@ impl<S: PlaybackSink, C: Clock> PlaybackEngine<S, C> {
     /// `started_at` est aussi décalé du temps passé en pause : le temps de
     /// lecture actif doit rester identique pour un overlay qui rejoint après la
     /// reprise (`current_job`) comme pour le watchdog.
-    pub async fn resume(&self, guild_id: &GuildId) -> PlaybackResult<Option<PauseState>> {
-        let paused = self.inner.lock().await.paused.remove(guild_id);
-        let Some(pause) = paused else {
-            self.process_guild(guild_id).await?;
-            return Ok(None);
-        };
-        let now = self.clock.now();
-        let remaining_ms = pause.remaining_ms.min(MAX_PLAYBACK_REMAINING_MS);
-        let busy_for_ms = i64::try_from(remaining_ms)
-            .unwrap_or(i64::MAX)
-            .saturating_add(self.config.lock_padding_ms);
-        if let Err(error) = self
-            .db
-            .guilds()
-            .set_busy_until(
-                guild_id,
-                Some(now + TimeDuration::milliseconds(busy_for_ms)),
-            )
-            .await
-        {
-            self.inner
-                .lock()
-                .await
-                .paused
-                .insert(guild_id.clone(), pause);
-            return Err(error.into());
-        }
-        if let Some(job_id) = pause.job_id {
-            let paused_for_ms = datetime_to_ms(now).saturating_sub(datetime_to_ms(pause.paused_at));
-            if paused_for_ms > 0 {
-                if let Err(error) = self.store.shift_started_at(job_id, paused_for_ms).await {
-                    self.inner
-                        .lock()
-                        .await
-                        .paused
-                        .insert(guild_id.clone(), pause);
-                    return Err(error.into());
-                }
+    ///
+    /// `on_resumed` sends the resume to the overlays, even without a pause: it
+    /// frees an overlay that missed the previous one. It runs under the engine
+    /// lock, as in [`Self::pause`]: a pause asked meanwhile always follows it.
+    pub async fn resume(
+        &self,
+        guild_id: &GuildId,
+        on_resumed: impl FnOnce(Option<&PauseState>) + Send,
+    ) -> PlaybackResult<Option<PauseState>> {
+        let mut inner = self.inner.lock().await;
+        let paused = inner.paused.get(guild_id).cloned();
+        if let Some(pause) = &paused {
+            let now = self.clock.now();
+            let remaining_ms = pause.remaining_ms.min(MAX_PLAYBACK_REMAINING_MS);
+            let busy_for_ms = i64::try_from(remaining_ms)
+                .unwrap_or(i64::MAX)
+                .saturating_add(self.config.lock_padding_ms);
+            self.db
+                .guilds()
+                .set_busy_until(
+                    guild_id,
+                    Some(now + TimeDuration::milliseconds(busy_for_ms)),
+                )
+                .await?;
+            if let Some(job_id) = pause.job_id {
+                let paused_for_ms =
+                    datetime_to_ms(now).saturating_sub(datetime_to_ms(pause.paused_at));
+                self.store
+                    .shift_started_at(job_id, paused_for_ms.max(0))
+                    .await?;
+                inner.state_persisted_at.insert(job_id, now);
             }
-            self.inner
-                .lock()
-                .await
-                .state_persisted_at
-                .insert(job_id, now);
+            // Last: on an error above, the guild is still paused.
+            inner.paused.remove(guild_id);
         }
-        self.process_guild(guild_id).await?;
-        Ok(Some(pause))
+        on_resumed(paused.as_ref());
+        drop(inner);
+        // The overlays play again: a failure here is not one of the resume, and
+        // the next tick goes over the guild anyway.
+        if let Err(error) = self.process_guild(guild_id).await {
+            warn!(guild = %guild_id, error = %error, "file non traitée après la reprise");
+        }
+        Ok(paused)
     }
 
     /// Pause active d'une guilde, pour le `welcome` et les messages de session.
@@ -810,7 +831,17 @@ impl<S: PlaybackSink, C: Clock> PlaybackEngine<S, C> {
     /// le watchdog et les overlays qui rejoignent voient la même position. Une
     /// pause active reste posée : son temps restant est simplement recalé, et
     /// sa reprise continuera d'exclure le temps passé en pause.
-    pub async fn seek(&self, guild_id: &GuildId, target: SeekTarget) -> PlaybackResult<SeekResult> {
+    ///
+    /// `on_seeked` sends the `seek` to the overlays. It carries the pause, so it
+    /// runs under the engine lock, as in [`Self::pause`]: sent after the resume
+    /// of a job that ended, it would freeze that job again.
+    pub async fn seek(
+        &self,
+        guild_id: &GuildId,
+        target: SeekTarget,
+        on_seeked: impl FnOnce(&SeekState) + Send,
+    ) -> PlaybackResult<SeekResult> {
+        let mut inner = self.inner.lock().await;
         let now = self.clock.now();
         let now_ms = datetime_to_ms(now);
         let mut playing = self.store.playing_jobs(guild_id).await?;
@@ -829,7 +860,7 @@ impl<S: PlaybackSink, C: Clock> PlaybackEngine<S, C> {
             .start_offset_cs
             .map(|centiseconds| centiseconds.max(0) as f64 * 10.0)
             .unwrap_or_else(|| job.resume_offset_sec.max(0) as f64 * 1000.0);
-        let pause = self.inner.lock().await.paused.get(guild_id).cloned();
+        let pause = inner.paused.get(guild_id).cloned();
         let paused = pause
             .as_ref()
             .is_some_and(|pause| pause.job_id == Some(job.id));
@@ -878,23 +909,22 @@ impl<S: PlaybackSink, C: Clock> PlaybackEngine<S, C> {
                 Some(now + TimeDuration::milliseconds(busy_for_ms)),
             )
             .await?;
-        {
-            let mut inner = self.inner.lock().await;
-            if let Some(active) = inner.paused.get_mut(guild_id) {
-                if active.job_id == Some(job.id) {
-                    active.remaining_ms = remaining_ms;
-                    active.paused_at = now;
-                }
+        if let Some(active) = inner.paused.get_mut(guild_id) {
+            if active.job_id == Some(job.id) {
+                active.remaining_ms = remaining_ms;
+                active.paused_at = now;
             }
-            inner.state_persisted_at.insert(job.id, now);
         }
+        inner.state_persisted_at.insert(job.id, now);
         let position_ms = (start_offset_ms + target_ms as f64).round().max(0.0) as u64;
-        Ok(SeekResult::Seeked(SeekState {
+        let seek = SeekState {
             job_id: job.id,
             position_ms,
             remaining_ms,
             paused,
-        }))
+        };
+        on_seeked(&seek);
+        Ok(SeekResult::Seeked(seek))
     }
 
     /// Traite une demande d'arrêt utilisateur (`stop.request`, source
@@ -920,17 +950,11 @@ impl<S: PlaybackSink, C: Clock> PlaybackEngine<S, C> {
         job_id: Option<PlaybackJobId>,
         reason: StopReason,
     ) -> PlaybackResult<StopOutcome> {
-        let released = self.release_playing_jobs(guild_id, job_id).await?;
-        let payload = StopPayload {
+        self.stop_jobs(guild_id, job_id, |released| StopPayload {
             reason,
-            job_id: stop_payload_job_id(job_id, &released),
-        };
-        self.sink.on_stop(guild_id, payload.clone()).await;
-        self.process_guild(guild_id).await?;
-        Ok(StopOutcome {
-            stopped: released.iter().map(|id| id.to_canonical()).collect(),
-            payload,
+            job_id: stop_payload_job_id(job_id, released),
         })
+        .await
     }
 
     /// Arrête **tous** les jobs `PLAYING` d'une guilde avec `jobId: null`.
@@ -943,12 +967,36 @@ impl<S: PlaybackSink, C: Clock> PlaybackEngine<S, C> {
         guild_id: &GuildId,
         reason: StopReason,
     ) -> PlaybackResult<StopOutcome> {
-        let released = self.release_playing_jobs(guild_id, None).await?;
-        let payload = StopPayload {
+        self.stop_jobs(guild_id, None, |_| StopPayload {
             reason,
             job_id: None,
-        };
+        })
+        .await
+    }
+
+    /// Releases jobs and their pause, sends the `stop`, then goes on with the
+    /// queue.
+    ///
+    /// All under one lock: a tick in between would find a pause without its job
+    /// and send a resume on top of the `stop`, or start the next job before it.
+    async fn stop_jobs(
+        &self,
+        guild_id: &GuildId,
+        job_id: Option<PlaybackJobId>,
+        payload: impl FnOnce(&[PlaybackJobId]) -> StopPayload + Send,
+    ) -> PlaybackResult<StopOutcome> {
+        let mut inner = self.inner.lock().await;
+        let released = self
+            .release_playing_jobs(&mut inner, guild_id, job_id)
+            .await?;
+        if pause_is_released(&inner, guild_id, job_id) {
+            // No resume: the `stop` tells the overlays.
+            inner.paused.remove(guild_id);
+        }
+        let payload = payload(&released);
         self.sink.on_stop(guild_id, payload.clone()).await;
+        self.clear_busy(guild_id).await?;
+        drop(inner);
         self.process_guild(guild_id).await?;
         Ok(StopOutcome {
             stopped: released.iter().map(|id| id.to_canonical()).collect(),
@@ -968,7 +1016,16 @@ impl<S: PlaybackSink, C: Clock> PlaybackEngine<S, C> {
         job_id: Option<PlaybackJobId>,
         reason: StopReason,
     ) -> PlaybackResult<StopOutcome> {
-        let released = self.release_playing_jobs(guild_id, job_id).await?;
+        let mut inner = self.inner.lock().await;
+        let released = self
+            .release_playing_jobs(&mut inner, guild_id, job_id)
+            .await?;
+        if pause_is_released(&inner, guild_id, job_id) {
+            // An overlay that joined after the `stop` was welcomed with it.
+            self.end_pause(&mut inner, guild_id).await;
+        }
+        self.clear_busy(guild_id).await?;
+        drop(inner);
         let payload = StopPayload {
             reason,
             job_id: stop_payload_job_id(job_id, &released),
@@ -980,28 +1037,18 @@ impl<S: PlaybackSink, C: Clock> PlaybackEngine<S, C> {
         })
     }
 
-    /// Libère les jobs `PLAYING` ciblés, efface la réservation `busyUntil` et
-    /// oublie les checkpoints de diffusion associés.
+    /// Libère les jobs `PLAYING` ciblés et oublie les checkpoints de diffusion
+    /// associés. L'appelant termine leur pause, puis efface `busyUntil`.
     async fn release_playing_jobs(
         &self,
+        inner: &mut Inner,
         guild_id: &GuildId,
         job_id: Option<PlaybackJobId>,
     ) -> PlaybackResult<Vec<PlaybackJobId>> {
         let now = self.clock.now();
         let released = self.store.release_playing(guild_id, job_id, now).await?;
-        self.clear_busy(guild_id).await?;
-        {
-            let mut inner = self.inner.lock().await;
-            for released_id in &released {
-                inner.state_persisted_at.remove(released_id);
-            }
-            let clears_pause = inner
-                .paused
-                .get(guild_id)
-                .is_some_and(|pause| job_id.is_none() || pause.job_id.as_ref() == job_id.as_ref());
-            if clears_pause {
-                inner.paused.remove(guild_id);
-            }
+        for released_id in &released {
+            inner.state_persisted_at.remove(released_id);
         }
         Ok(released)
     }
@@ -1200,7 +1247,7 @@ impl<S: PlaybackSink, C: Clock> PlaybackEngine<S, C> {
                 }
                 // Le job pausé a disparu (arrêt ou fin concurrente) : la pause
                 // est obsolète, on reprend l'ordonnancement normal.
-                inner.paused.remove(guild_id);
+                self.end_pause(inner, guild_id).await;
             }
             if let Some(active) = playing.first().cloned() {
                 self.handle_multi_playing(inner, guild_id, &playing, now)
@@ -1496,6 +1543,12 @@ impl<S: PlaybackSink, C: Clock> PlaybackEngine<S, C> {
     }
 }
 
+/// `true` if releasing `target` (every job for `None`) ends the shared pause.
+fn pause_is_released(inner: &Inner, guild_id: &GuildId, target: Option<PlaybackJobId>) -> bool {
+    let pause = inner.paused.get(guild_id);
+    pause.is_some_and(|pause| target.is_none() || pause.job_id == target)
+}
+
 /// Détermine le `jobId` du payload `stop` : ciblé s'il est explicite, sinon
 /// l'unique job libéré (les arrêts globaux multiples sont émis avec `null`).
 fn stop_payload_job_id(
@@ -1529,7 +1582,7 @@ mod tests {
 
     use lc_db::DbConfig;
     use lc_domain::FixedClock;
-    use lc_protocol::{PlayPayload, StopPayload};
+    use lc_protocol::{PausePayload, PlayPayload, StopPayload};
     use time::UtcDateTime;
     use tokio::sync::Notify;
 
@@ -1543,6 +1596,8 @@ mod tests {
         }
 
         async fn on_stop(&self, _guild_id: &GuildId, _payload: StopPayload) {}
+
+        async fn on_pause(&self, _guild_id: &GuildId, _payload: PausePayload) {}
     }
 
     #[tokio::test]

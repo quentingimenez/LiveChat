@@ -94,14 +94,19 @@ pub trait PlaybackSink: Send + Sync {
         -> impl Future<Output = usize> + Send; // nb de clients ciblés
     fn on_stop(&self, guild_id: &GuildId, payload: StopPayload)
         -> impl Future<Output = ()> + Send;
+    fn on_pause(&self, guild_id: &GuildId, payload: PausePayload)
+        -> impl Future<Output = ()> + Send;
 }
 ```
 
 - `on_play` renvoie le nombre de sockets réellement ciblés. `0` reproduit le
   comportement legacy « room vide » : le job passe `FAILED` et n'est pas rejoué.
 - `on_stop` est un broadcast room (tous les overlays de la guilde).
+- `on_pause` aussi : c'est la reprise que le moteur envoie seul quand un job en pause
+  se termine. Les trames demandées par un client (`pause`, `seek`) partent des
+  fonctions de rappel de `pause`, `resume` et `seek`, sous le verrou du moteur.
 - Le hub WS de la Phase 4b implémente `on_play` en **unicast par socket** (URL
-  média signée avec le `clientId` du socket) et `on_stop` en broadcast.
+  média signée avec le `clientId` du socket), `on_stop` et `on_pause` en broadcast.
 
 ### 4.3 Événements et résultats
 
@@ -130,7 +135,9 @@ pub trait PlaybackSink: Send + Sync {
 | `stop(&GuildId, Option<PlaybackJobId>, StopRequestSource)` | arrêt `Manual` ciblé ou global ; renvoie le payload `stop` émis |
 | `stop_with_reason(&GuildId, Option<PlaybackJobId>, StopReason)` | idem avec raison explicite (`Revoked`, `Purge`, …) |
 | `current_job(&GuildId)` | `Option<CurrentJobPayload>` pour `welcome` (reprise après reconnexion) |
-| `seek(&GuildId, SeekTarget)` | déplace l'ancre du job `PLAYING` (audio/vidéo) dans sa fenêtre, met à jour `busy_until` et le restant gelé d'une pause ; ne change ni la durée ni l'offset du job |
+| `pause(&GuildId, Option<u64>, on_paused)` | fige le job `PLAYING` ; `on_paused` diffuse la pause sous le verrou |
+| `resume(&GuildId, on_resumed)` | lève la pause ; `on_resumed` diffuse la reprise sous le verrou, même sans pause posée |
+| `seek(&GuildId, SeekTarget, on_seeked)` | déplace l'ancre du job `PLAYING` (audio/vidéo) dans sa fenêtre, met à jour `busy_until` et le restant gelé d'une pause ; ne change ni la durée ni l'offset du job ; `on_seeked` diffuse le déplacement sous le verrou |
 | `purge(now)` | supprime les jobs terminés au-delà de `retention` + codes de pairing expirés |
 | `run_until_shutdown()` | boucle `tick` toutes les `tick_interval` jusqu'à `request_shutdown` |
 | `run(shutdown_future)` | variante pilotée par un future de shutdown |
@@ -190,6 +197,8 @@ keep-alive, la libération survient au plus 15 s après le dernier.
 5. **Pause partagée** (`pause.request`) : le job reste `PLAYING`, le watchdog et
    le dispatch sont suspendus pour la guilde ; `pause` est diffusé. La reprise
    réarme `busy_until`, décale `started_at` du temps de pause et relance la file.
+   Si le job en pause se termine sans `stop`, le moteur envoie lui-même la reprise
+   (`sink.on_pause`) : sans elle, les autres overlays resteraient figés.
 6. **Seek partagé** (`seek.request`) : la cible relative (delta ou ratio) est
    appliquée au job `PLAYING`, `started_at` est recalé, `busy_until` repoussé et
    `seek` est diffusé. En pause, le restant gelé suit la cible.
@@ -218,7 +227,7 @@ keep-alive, la libération survient au plus 15 s après le dernier.
 trame JSON -> Envelope<ClientMessage>
   playback.state   -> engine.handle_playback_state(PlaybackStateEvent::new(...))
   playback.ended   -> engine.handle_playback_ended(PlaybackEndedEvent::new(...))
-  error            -> log + engine.handle_error(guild, job_id)
+  error            -> log ; le job se termine par le playback.ended de l'overlay
   stop.request     -> engine.stop(guild, payload.job_id, payload.source)
   media.trigger    -> createPlaybackJob(source = JobSource::Board)
                       puis engine.enqueue(&job) : le média attend la fin du job
@@ -239,6 +248,7 @@ Implémentation du sink côté hub :
   partir de `payload.media.url` (canonique) + `clientId` + `exp` + `sig`, puis
   envoyer le payload sur ce socket ; retourner le nombre de sockets ciblés.
 - `on_stop` : `room.emit(stop, payload)`.
+- `on_pause` : `room.emit(pause, payload)`.
 
 Boucle de fond : `tokio::spawn(engine.clone().run_until_shutdown())` ; purge sur un
 interval séparé (1 h par exemple) : `engine.purge(SystemClock.now()).await`.
@@ -298,6 +308,9 @@ Limitation transactionnelle : `createPlaybackJob` + `enqueue` ne sont pas atomiq
 | `deux_jobs_meme_guilde_jouent_l_un_apres_l_autre` | un seul `PLAYING`, enchaînement |
 | `seek_avance_et_recule_sur_la_fenetre_du_job` | delta relatif, ancre `started_at`, restant |
 | `seek_borne_la_cible_et_refuse_les_ratios_invalides` | bornes `[0, D-1 s]`, `NaN`/ratio hors bornes |
+| `the_end_of_a_paused_job_resumes_the_overlays` | fin d'un job en pause : reprise envoyée une fois, avant le job suivant |
+| `pause_and_resume_are_sent_while_the_engine_is_held` | pause et reprise diffusées sous le verrou : la fin du job ne peut pas les croiser |
+| `a_failed_release_still_resumes_the_overlays` | erreur de base à la fin du job : la reprise part quand même |
 | `seek_pendant_la_pause_deplace_le_restant_gele` | seek en pause, restant gelé, reprise cohérente |
 | `seek_sans_job_ou_sur_un_media_non_deplacable_est_refuse` | `NoJob`, texte/image `NotSeekable` |
 

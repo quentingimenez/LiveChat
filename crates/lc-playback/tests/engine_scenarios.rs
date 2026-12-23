@@ -408,7 +408,7 @@ async fn un_stop_en_retard_garde_la_pause_du_media_suivant() {
         .stop(&guild, Some(first.id), StopRequestSource::User)
         .await
         .unwrap();
-    h.engine.pause(&guild, None).await.unwrap();
+    h.engine.pause(&guild, None, |_| {}).await.unwrap();
     let paused = h.engine.paused_state(&guild).await.expect("pause posée");
     assert_eq!(paused.job_id, Some(second.id));
 
@@ -921,7 +921,7 @@ async fn le_seek_et_le_restant_utilisent_les_centiemes() {
 
     let SeekResult::Seeked(seeked) = h
         .engine
-        .seek(&guild, SeekTarget::DeltaSec(1.0))
+        .seek(&guild, SeekTarget::DeltaSec(1.0), |_| {})
         .await
         .unwrap()
     else {
@@ -1108,7 +1108,7 @@ async fn pause_suspend_le_watchdog_et_le_dispatch() {
 
     let pause = h
         .engine
-        .pause(&guild, None)
+        .pause(&guild, None, |_| {})
         .await
         .unwrap()
         .paused()
@@ -1141,7 +1141,7 @@ async fn la_reprise_exclut_le_temps_de_pause_du_temps_restant() {
     h.advance(2_000);
     let pause = h
         .engine
-        .pause(&guild, None)
+        .pause(&guild, None, |_| {})
         .await
         .unwrap()
         .paused()
@@ -1149,7 +1149,7 @@ async fn la_reprise_exclut_le_temps_de_pause_du_temps_restant() {
     assert_eq!(pause.remaining_ms, 3_000);
 
     h.advance(10_000);
-    let resumed = h.engine.resume(&guild).await.unwrap().unwrap();
+    let resumed = h.engine.resume(&guild, |_| {}).await.unwrap().unwrap();
     assert_eq!(resumed.remaining_ms, 3_000);
 
     let stored = h.stored_job(job.id).await;
@@ -1171,7 +1171,7 @@ async fn un_arret_efface_la_pause() {
     let first = sample_job(guild.clone(), h.clock.now());
     h.engine.enqueue(&first).await.unwrap();
     h.advance(1_000);
-    h.engine.pause(&guild, None).await.unwrap();
+    h.engine.pause(&guild, None, |_| {}).await.unwrap();
 
     h.engine
         .stop(&guild, None, StopRequestSource::User)
@@ -1189,10 +1189,15 @@ async fn un_arret_efface_la_pause() {
 async fn pause_et_reprise_sans_job_sont_sans_effet() {
     let h = harness(1).await;
     assert_eq!(
-        h.engine.pause(&h.guild_id, None).await.unwrap(),
+        h.engine.pause(&h.guild_id, None, |_| {}).await.unwrap(),
         PauseResult::NoJob
     );
-    assert!(h.engine.resume(&h.guild_id).await.unwrap().is_none());
+    assert!(h
+        .engine
+        .resume(&h.guild_id, |_| {})
+        .await
+        .unwrap()
+        .is_none());
 }
 
 /// Un seek partagé déplace l'ancre du job PLAYING : la position absolue et le
@@ -1209,7 +1214,7 @@ async fn seek_avance_et_recule_sur_la_fenetre_du_job() {
 
     let SeekResult::Seeked(forward) = h
         .engine
-        .seek(&guild, SeekTarget::DeltaSec(10.0))
+        .seek(&guild, SeekTarget::DeltaSec(10.0), |_| {})
         .await
         .unwrap()
     else {
@@ -1222,7 +1227,7 @@ async fn seek_avance_et_recule_sur_la_fenetre_du_job() {
 
     let SeekResult::Seeked(back) = h
         .engine
-        .seek(&guild, SeekTarget::DeltaSec(-5.0))
+        .seek(&guild, SeekTarget::DeltaSec(-5.0), |_| {})
         .await
         .unwrap()
     else {
@@ -1250,13 +1255,21 @@ async fn seek_borne_la_cible_et_refuse_les_ratios_invalides() {
     let job = sample_media_job(guild.clone(), h.clock.now(), asset.id, 12);
     h.engine.enqueue(&job).await.unwrap();
 
-    let SeekResult::Seeked(start) = h.engine.seek(&guild, SeekTarget::Ratio(0.0)).await.unwrap()
+    let SeekResult::Seeked(start) = h
+        .engine
+        .seek(&guild, SeekTarget::Ratio(0.0), |_| {})
+        .await
+        .unwrap()
     else {
         panic!("le seek doit déplacer le job en cours");
     };
     assert_eq!((start.position_ms, start.remaining_ms), (0, 12_000));
 
-    let SeekResult::Seeked(end) = h.engine.seek(&guild, SeekTarget::Ratio(1.0)).await.unwrap()
+    let SeekResult::Seeked(end) = h
+        .engine
+        .seek(&guild, SeekTarget::Ratio(1.0), |_| {})
+        .await
+        .unwrap()
     else {
         panic!("le seek doit déplacer le job en cours");
     };
@@ -1264,18 +1277,21 @@ async fn seek_borne_la_cible_et_refuse_les_ratios_invalides() {
 
     assert_eq!(
         h.engine
-            .seek(&guild, SeekTarget::Ratio(f64::NAN))
+            .seek(&guild, SeekTarget::Ratio(f64::NAN), |_| {})
             .await
             .unwrap(),
         SeekResult::InvalidTarget
     );
     assert_eq!(
-        h.engine.seek(&guild, SeekTarget::Ratio(1.5)).await.unwrap(),
+        h.engine
+            .seek(&guild, SeekTarget::Ratio(1.5), |_| {})
+            .await
+            .unwrap(),
         SeekResult::InvalidTarget
     );
     assert_eq!(
         h.engine
-            .seek(&guild, SeekTarget::DeltaSec(f64::INFINITY))
+            .seek(&guild, SeekTarget::DeltaSec(f64::INFINITY), |_| {})
             .await
             .unwrap(),
         SeekResult::InvalidTarget
@@ -1295,7 +1311,7 @@ async fn seek_pendant_la_pause_deplace_le_restant_gele() {
     h.advance(5_000);
     let pause = h
         .engine
-        .pause(&guild, None)
+        .pause(&guild, None, |_| {})
         .await
         .unwrap()
         .paused()
@@ -1304,7 +1320,7 @@ async fn seek_pendant_la_pause_deplace_le_restant_gele() {
 
     let SeekResult::Seeked(seek) = h
         .engine
-        .seek(&guild, SeekTarget::DeltaSec(-2.0))
+        .seek(&guild, SeekTarget::DeltaSec(-2.0), |_| {})
         .await
         .unwrap()
     else {
@@ -1316,7 +1332,7 @@ async fn seek_pendant_la_pause_deplace_le_restant_gele() {
     assert_eq!(paused.remaining_ms, 17_000);
 
     h.advance(10_000);
-    let resumed = h.engine.resume(&guild).await.unwrap().unwrap();
+    let resumed = h.engine.resume(&guild, |_| {}).await.unwrap().unwrap();
     assert_eq!(resumed.remaining_ms, 17_000);
     let current = h.engine.current_job(&guild).await.unwrap().unwrap();
     assert_eq!(current.remaining_ms, 17_000);
@@ -1330,7 +1346,7 @@ async fn seek_sans_job_ou_sur_un_media_non_deplacable_est_refuse() {
     let guild = h.guild_id.clone();
     assert_eq!(
         h.engine
-            .seek(&guild, SeekTarget::DeltaSec(5.0))
+            .seek(&guild, SeekTarget::DeltaSec(5.0), |_| {})
             .await
             .unwrap(),
         SeekResult::NoJob
@@ -1340,7 +1356,7 @@ async fn seek_sans_job_ou_sur_un_media_non_deplacable_est_refuse() {
     h.engine.enqueue(&text).await.unwrap();
     assert_eq!(
         h.engine
-            .seek(&guild, SeekTarget::DeltaSec(5.0))
+            .seek(&guild, SeekTarget::DeltaSec(5.0), |_| {})
             .await
             .unwrap(),
         SeekResult::NotSeekable
@@ -1357,7 +1373,7 @@ async fn seek_sans_job_ou_sur_un_media_non_deplacable_est_refuse() {
     h.engine.enqueue(&image_job).await.unwrap();
     assert_eq!(
         h.engine
-            .seek(&guild, SeekTarget::DeltaSec(5.0))
+            .seek(&guild, SeekTarget::DeltaSec(5.0), |_| {})
             .await
             .unwrap(),
         SeekResult::NotSeekable
@@ -1484,13 +1500,13 @@ async fn a_live_refuses_pause_and_seek() {
     h.engine.enqueue(&job).await.unwrap();
 
     assert_eq!(
-        h.engine.pause(&guild, None).await.unwrap(),
+        h.engine.pause(&guild, None, |_| {}).await.unwrap(),
         PauseResult::NotPausable
     );
     assert!(h.engine.paused_state(&guild).await.is_none());
     assert_eq!(
         h.engine
-            .seek(&guild, SeekTarget::DeltaSec(5.0))
+            .seek(&guild, SeekTarget::DeltaSec(5.0), |_| {})
             .await
             .unwrap(),
         SeekResult::NotSeekable
@@ -1504,6 +1520,8 @@ struct GatedSink {
     held: GuildId,
     entered: std::sync::Arc<tokio::sync::Semaphore>,
     gate: std::sync::Arc<tokio::sync::Semaphore>,
+    /// `play` of the other guilds, `stop` and `resume` sent, in order.
+    sent: std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>,
 }
 
 impl lc_playback::PlaybackSink for GatedSink {
@@ -1511,11 +1529,22 @@ impl lc_playback::PlaybackSink for GatedSink {
         if *guild_id == self.held {
             self.entered.add_permits(1);
             self.gate.acquire().await.unwrap().forget();
+        } else {
+            self.sent.lock().unwrap().push("play");
         }
         1
     }
 
-    async fn on_stop(&self, _guild_id: &GuildId, _payload: lc_protocol::StopPayload) {}
+    async fn on_stop(&self, _guild_id: &GuildId, _payload: lc_protocol::StopPayload) {
+        // Long enough for another call to slip in, if the engine lets it.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        self.sent.lock().unwrap().push("stop");
+    }
+
+    async fn on_pause(&self, _guild_id: &GuildId, payload: lc_protocol::PausePayload) {
+        assert!(!payload.paused);
+        self.sent.lock().unwrap().push("resume");
+    }
 }
 
 /// Demande une pause pendant que le moteur est retenu par une autre guilde.
@@ -1528,28 +1557,10 @@ async fn pause_while_busy(
     lc_domain::PlaybackJob,
     PauseResult,
 ) {
-    let db = support::memory_db().await;
-    let clock = support::SharedClock::new(support::now());
-    let guild = support::guild_id();
-    let other = GuildId::parse("223456789012345678").unwrap();
-    let sink = GatedSink {
-        held: other.clone(),
-        entered: std::sync::Arc::new(tokio::sync::Semaphore::new(0)),
-        gate: std::sync::Arc::new(tokio::sync::Semaphore::new(0)),
-    };
-    let engine = lc_playback::PlaybackEngine::new(
-        db.clone(),
-        PlaybackConfig::default(),
-        sink.clone(),
-        clock.clone(),
-    );
-    let target = sample_job(guild.clone(), clock.now());
-    engine.enqueue(&target).await.unwrap();
-    let blocker = sample_job(other, clock.now());
-
+    let busy = BusyEngine::new().await;
     let request = async {
-        sink.entered.acquire().await.unwrap().forget();
-        let pause = engine.pause(&guild, None);
+        busy.sink.entered.acquire().await.unwrap().forget();
+        let pause = busy.engine.pause(&busy.guild, None, |_| {});
         tokio::pin!(pause);
         let wait = std::time::Duration::from_millis(300);
         assert!(
@@ -1557,18 +1568,18 @@ async fn pause_while_busy(
             "la pause doit attendre le moteur"
         );
         if finish {
-            let jobs = db.playback_jobs();
-            jobs.finish(target.id, JobStatus::Done, clock.now())
+            let jobs = busy.db.playback_jobs();
+            jobs.finish(busy.target.id, JobStatus::Done, busy.clock.now())
                 .await
                 .unwrap();
         }
-        clock.advance(TimeDuration::seconds(1));
-        sink.gate.add_permits(1);
+        busy.clock.advance(TimeDuration::seconds(1));
+        busy.sink.gate.add_permits(1);
         pause.await.unwrap()
     };
-    let (enqueued, result) = tokio::join!(engine.enqueue(&blocker), request);
+    let (enqueued, result) = tokio::join!(busy.engine.enqueue(&busy.blocker), request);
     enqueued.unwrap();
-    (engine, guild, target, result)
+    (busy.engine, busy.guild, busy.target, result)
 }
 
 /// Une pause demandée pendant que le moteur est occupé porte sur ce qui joue
@@ -1591,4 +1602,550 @@ async fn une_pause_en_attente_est_datee_de_sa_pose() {
     assert_eq!(pause.job_id, Some(target.id));
     assert_eq!(pause.paused_at, support::date(NOW_MS + 1_000));
     assert_eq!(pause.remaining_ms, 4_000);
+}
+
+/// Sends of the engine, in order: `play <job>`, `resume <job>`, `stop`.
+fn sends(h: &support::Harness) -> Vec<String> {
+    h.sink
+        .calls()
+        .into_iter()
+        .map(|call| match call {
+            support::SinkCall::Play { payload, .. } => format!("play {}", payload.job_id),
+            support::SinkCall::Stop { .. } => "stop".to_owned(),
+            support::SinkCall::Pause { guild, payload } => {
+                assert_eq!(guild, h.guild_id.as_str());
+                assert!(!payload.paused);
+                assert_eq!(payload.remaining_ms, None);
+                format!("resume {}", payload.job_id.unwrap_or_default())
+            }
+        })
+        .collect()
+}
+
+/// First job playing and paused, second job waiting behind it.
+async fn paused_job_and_next(
+    h: &support::Harness,
+) -> (lc_domain::PlaybackJob, lc_domain::PlaybackJob) {
+    let first = sample_job(h.guild_id.clone(), h.clock.now());
+    let second = sample_job(h.guild_id.clone(), h.clock.now());
+    h.engine.enqueue(&first).await.unwrap();
+    h.engine.enqueue(&second).await.unwrap();
+    h.engine.pause(&h.guild_id, None, |_| {}).await.unwrap();
+    (first, second)
+}
+
+fn play_resume_play(
+    first: &lc_domain::PlaybackJob,
+    second: &lc_domain::PlaybackJob,
+) -> Vec<String> {
+    vec![
+        format!("play {}", first.id.to_canonical()),
+        format!("resume {}", first.id.to_canonical()),
+        format!("play {}", second.id.to_canonical()),
+    ]
+}
+
+/// Every other overlay still holds the pause of a job one overlay ended: the
+/// resume is sent once, before the next job.
+#[tokio::test]
+async fn the_end_of_a_paused_job_resumes_the_overlays() {
+    let h = harness(2).await;
+    let (first, second) = paused_job_and_next(&h).await;
+    h.engine
+        .handle_playback_ended(PlaybackEndedEvent::new(
+            h.guild_id.clone(),
+            first.id,
+            PlaybackEndedReason::Completed,
+        ))
+        .await
+        .unwrap();
+    h.engine.tick().await.unwrap();
+    assert_eq!(sends(&h), play_resume_play(&first, &second));
+    assert!(h.engine.paused_state(&h.guild_id).await.is_none());
+}
+
+#[tokio::test]
+async fn the_failure_of_a_paused_job_resumes_the_overlays() {
+    let h = harness(2).await;
+    let (first, second) = paused_job_and_next(&h).await;
+    h.engine.handle_error(&h.guild_id, first.id).await.unwrap();
+    assert_eq!(sends(&h), play_resume_play(&first, &second));
+    assert!(h.engine.paused_state(&h.guild_id).await.is_none());
+}
+
+/// The job left `PLAYING` without the engine: the next tick notices it.
+#[tokio::test]
+async fn a_paused_job_found_finished_resumes_the_overlays() {
+    let h = harness(2).await;
+    let (first, second) = paused_job_and_next(&h).await;
+    h.db.playback_jobs()
+        .finish(first.id, JobStatus::Done, h.clock.now())
+        .await
+        .unwrap();
+    h.advance(60_000);
+    h.engine.tick().await.unwrap();
+    assert_eq!(sends(&h), play_resume_play(&first, &second));
+}
+
+/// Another job failing, or a job ending outside a pause, resumes nothing.
+#[tokio::test]
+async fn only_the_end_of_the_paused_job_resumes_the_overlays() {
+    let h = harness(2).await;
+    let (first, second) = paused_job_and_next(&h).await;
+    h.engine.handle_error(&h.guild_id, second.id).await.unwrap();
+    let paused = h.engine.paused_state(&h.guild_id).await.unwrap();
+    assert_eq!(paused.job_id, Some(first.id));
+    h.engine.resume(&h.guild_id, |_| {}).await.unwrap();
+    h.engine
+        .handle_playback_ended(PlaybackEndedEvent::new(
+            h.guild_id.clone(),
+            first.id,
+            PlaybackEndedReason::Completed,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(sends(&h), vec![format!("play {}", first.id.to_canonical())]);
+}
+
+/// The `stop` already tells the overlays: no resume on top of it.
+#[tokio::test]
+async fn stopping_a_paused_job_sends_only_the_stop() {
+    let h = harness(2).await;
+    let first = sample_job(h.guild_id.clone(), h.clock.now());
+    h.engine.enqueue(&first).await.unwrap();
+    h.engine.pause(&h.guild_id, None, |_| {}).await.unwrap();
+    h.engine
+        .stop(&h.guild_id, None, StopRequestSource::User)
+        .await
+        .unwrap();
+    h.engine.tick().await.unwrap();
+    assert_eq!(
+        sends(&h),
+        vec![
+            format!("play {}", first.id.to_canonical()),
+            "stop".to_owned()
+        ]
+    );
+}
+
+/// `true` while another call holds the engine.
+fn engine_is_held(h: &support::Harness) -> bool {
+    let read = std::pin::pin!(h.engine.paused_state(&h.guild_id));
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    std::future::Future::poll(read, &mut context).is_pending()
+}
+
+/// Every frame that carries the pause leaves before the engine does anything
+/// else. Otherwise the job could end in between, and its resume overtake the
+/// `pause` or the `seek`: the overlays would freeze again, for good.
+#[tokio::test]
+async fn pause_and_resume_are_sent_while_the_engine_is_held() {
+    let h = harness(2).await;
+    let (job, _) = paused_job_alone(&h).await;
+    h.engine.resume(&h.guild_id, |_| {}).await.unwrap();
+    let mut sent = Vec::new();
+
+    let first = h.engine.pause(&h.guild_id, None, |pause| {
+        assert_eq!(pause.job_id, Some(job.id));
+        sent.push(("pause", engine_is_held(&h)));
+    });
+    let first = first.await.unwrap();
+    let again = h.engine.pause(&h.guild_id, None, |pause| {
+        assert_eq!(pause.job_id, Some(job.id));
+        sent.push(("repeated pause", engine_is_held(&h)));
+    });
+    assert_eq!(again.await.unwrap(), first);
+    let resumed = h.engine.resume(&h.guild_id, |pause| {
+        assert_eq!(pause.and_then(|pause| pause.job_id), Some(job.id));
+        sent.push(("resume", engine_is_held(&h)));
+    });
+    assert_eq!(resumed.await.unwrap(), first.paused());
+    let nothing = h.engine.resume(&h.guild_id, |pause| {
+        assert_eq!(pause, None);
+        sent.push(("resume without a pause", engine_is_held(&h)));
+    });
+    assert_eq!(nothing.await.unwrap(), None);
+
+    assert_eq!(
+        sent,
+        vec![
+            ("pause", true),
+            ("repeated pause", true),
+            ("resume", true),
+            ("resume without a pause", true),
+        ]
+    );
+    assert!(!engine_is_held(&h));
+}
+
+#[tokio::test]
+async fn a_seek_is_sent_while_the_engine_is_held() {
+    let h = harness(1).await;
+    let asset = sample_media_asset(h.clock.now());
+    h.db.media_assets().insert(&asset).await.unwrap();
+    let job = sample_media_job(h.guild_id.clone(), h.clock.now(), asset.id, 12);
+    h.engine.enqueue(&job).await.unwrap();
+    h.engine.pause(&h.guild_id, None, |_| {}).await.unwrap();
+
+    let mut sent = None;
+    let target = SeekTarget::Ratio(0.5);
+    let seek = h.engine.seek(&h.guild_id, target, |seek| {
+        sent = Some((*seek, engine_is_held(&h)));
+    });
+    let SeekResult::Seeked(seek) = seek.await.unwrap() else {
+        panic!("the job on screen can be moved");
+    };
+    assert!(seek.paused);
+    assert_eq!(sent, Some((seek, true)));
+}
+
+/// A 5 s job paused after 1 s: whenever it resumes, 4 s are left to play.
+#[tokio::test]
+async fn a_resume_keeps_the_guild_busy_for_the_rest_of_the_job() {
+    let h = harness(1).await;
+    let job = sample_job(h.guild_id.clone(), h.clock.now());
+    h.engine.enqueue(&job).await.unwrap();
+    h.advance(1_000);
+    h.engine.pause(&h.guild_id, None, |_| {}).await.unwrap();
+    h.advance(60_000);
+    h.engine.resume(&h.guild_id, |_| {}).await.unwrap();
+    let guild = h.db.guilds().get(&h.guild_id).await.unwrap().unwrap();
+    // 250 ms of padding.
+    let busy_until = support::date(NOW_MS + 61_000 + 4_000 + 250);
+    assert_eq!(guild.busy_until, Some(busy_until));
+}
+
+/// The clock can be set back during a pause: the start of the job stays put.
+#[tokio::test]
+async fn a_clock_set_back_during_a_pause_does_not_move_the_job() {
+    let h = harness(1).await;
+    let (job, _) = paused_job_alone(&h).await;
+    let started_at = h.stored_job(job.id).await.started_at;
+    assert!(started_at.is_some());
+    h.advance(-500);
+    h.engine.resume(&h.guild_id, |_| {}).await.unwrap();
+    assert_eq!(h.stored_job(job.id).await.started_at, started_at);
+}
+
+/// A job that only has an offset in seconds: the position sent is the one in
+/// the media, not in the job.
+#[tokio::test]
+async fn a_seek_counts_the_start_offset_in_seconds() {
+    let h = harness(1).await;
+    let asset = sample_media_asset(h.clock.now());
+    h.db.media_assets().insert(&asset).await.unwrap();
+    let mut job = sample_media_job(h.guild_id.clone(), h.clock.now(), asset.id, 5);
+    job.status = JobStatus::Playing;
+    job.started_at = Some(h.clock.now());
+    job.resume_offset_sec = 3;
+    h.db.playback_jobs().create(&job).await.unwrap();
+    let target = SeekTarget::Ratio(0.5);
+    let seek = h.engine.seek(&h.guild_id, target, |_| {}).await.unwrap();
+    let SeekResult::Seeked(seek) = seek else {
+        panic!("the job on screen can be moved");
+    };
+    assert_eq!((seek.position_ms, seek.remaining_ms), (5_500, 2_500));
+}
+
+/// The guild stays paused when its resume fails: nothing is sent, and asking
+/// again works.
+#[tokio::test]
+async fn a_failed_resume_keeps_the_pause() {
+    for (table, column) in [("guilds", "busy_until"), ("playback_jobs", "started_at")] {
+        let h = harness(2).await;
+        paused_job_alone(&h).await;
+        let pause = h.engine.paused_state(&h.guild_id).await;
+        break_updates(&h, table, column).await;
+        h.advance(1_000);
+        let refused = |_: Option<&lc_playback::PauseState>| panic!("a failed resume was sent");
+        assert!(h.engine.resume(&h.guild_id, refused).await.is_err());
+        assert!(pause.is_some());
+        assert_eq!(h.engine.paused_state(&h.guild_id).await, pause, "{column}");
+    }
+}
+
+/// The overlays already play again: a queue that fails right after is not a
+/// failed resume.
+#[tokio::test]
+async fn a_resume_is_sent_even_if_the_queue_fails() {
+    let h = harness(2).await;
+    break_updates(&h, "playback_jobs", "status").await;
+    let job = sample_job(h.guild_id.clone(), h.clock.now());
+    assert!(h.engine.enqueue(&job).await.is_err());
+    let mut sent = 0;
+    let resumed = h.engine.resume(&h.guild_id, |_| sent += 1).await;
+    assert_eq!(resumed.unwrap(), None);
+    assert_eq!(sent, 1);
+}
+
+/// No job to pause or to move, or a live: nothing is sent to the overlays.
+#[tokio::test]
+async fn a_refused_pause_or_seek_is_not_sent() {
+    let h = harness(1).await;
+    let refused = |_: &lc_playback::PauseState| panic!("a refused pause was sent");
+    let unmoved = |_: &lc_playback::SeekState| panic!("a refused seek was sent");
+    let target = SeekTarget::DeltaSec(1.0);
+    h.engine.pause(&h.guild_id, None, refused).await.unwrap();
+    h.engine.seek(&h.guild_id, target, unmoved).await.unwrap();
+
+    let live = live_asset(h.clock.now());
+    h.db.media_assets().insert(&live).await.unwrap();
+    let job = live_job(h.guild_id.clone(), h.clock.now(), live.id);
+    h.engine.enqueue(&job).await.unwrap();
+    h.engine.pause(&h.guild_id, None, refused).await.unwrap();
+    h.engine.seek(&h.guild_id, target, unmoved).await.unwrap();
+}
+
+/// Job on screen and a busy engine: it is dispatching the job of another guild
+/// until `sink.gate` opens. Whatever is asked meanwhile waits in line.
+struct BusyEngine {
+    db: lc_db::Db,
+    clock: support::SharedClock,
+    sink: GatedSink,
+    engine: lc_playback::PlaybackEngine<GatedSink, support::SharedClock>,
+    guild: GuildId,
+    target: lc_domain::PlaybackJob,
+    blocker: lc_domain::PlaybackJob,
+}
+
+impl BusyEngine {
+    /// The engine gets busy once `blocker` is enqueued.
+    async fn new() -> Self {
+        let db = support::memory_db().await;
+        let clock = support::SharedClock::new(support::now());
+        let guild = support::guild_id();
+        let other = GuildId::parse("223456789012345678").unwrap();
+        let sink = GatedSink {
+            held: other.clone(),
+            entered: std::sync::Arc::new(tokio::sync::Semaphore::new(0)),
+            gate: std::sync::Arc::new(tokio::sync::Semaphore::new(0)),
+            sent: std::sync::Arc::default(),
+        };
+        let engine = lc_playback::PlaybackEngine::new(
+            db.clone(),
+            PlaybackConfig::default(),
+            sink.clone(),
+            clock.clone(),
+        );
+        let target = sample_job(guild.clone(), clock.now());
+        engine.enqueue(&target).await.unwrap();
+        let blocker = sample_job(other, clock.now());
+        Self {
+            db,
+            clock,
+            sink,
+            engine,
+            guild,
+            target,
+            blocker,
+        }
+    }
+
+    /// Asks for `first` then `second` while the engine is busy, and runs them.
+    async fn queue<A, B>(
+        &self,
+        first: impl std::future::Future<Output = A>,
+        second: impl std::future::Future<Output = B>,
+    ) -> (A, B) {
+        let requests = async {
+            self.sink.entered.acquire().await.unwrap().forget();
+            tokio::pin!(first, second);
+            let wait = std::time::Duration::from_millis(300);
+            assert!(tokio::time::timeout(wait, first.as_mut()).await.is_err());
+            assert!(tokio::time::timeout(wait, second.as_mut()).await.is_err());
+            self.sink.gate.add_permits(1);
+            tokio::join!(first, second)
+        };
+        let (enqueued, done) = tokio::join!(self.engine.enqueue(&self.blocker), requests);
+        enqueued.unwrap();
+        done
+    }
+
+    fn sent(&self) -> Vec<&'static str> {
+        self.sink.sent.lock().unwrap().clone()
+    }
+}
+
+/// A tick next to a stop must not take the pause for one whose job ended: the
+/// `stop` is enough. Nor may it start the next job before the `stop` is sent: a
+/// `stop` without a job id would take it off the screens.
+#[tokio::test]
+async fn a_tick_next_to_a_stop_neither_resumes_nor_overtakes_it() {
+    for tick_first in [true, false] {
+        let busy = BusyEngine::new().await;
+        let next = sample_job(busy.guild.clone(), busy.clock.now());
+        busy.engine.enqueue(&next).await.unwrap();
+        busy.engine.pause(&busy.guild, None, |_| {}).await.unwrap();
+        let tick = busy.engine.notify(&busy.guild);
+        let stop = busy
+            .engine
+            .stop_all_with_reason(&busy.guild, StopReason::Purge);
+        let (tick, stop) = if tick_first {
+            busy.queue(tick, stop).await
+        } else {
+            let (stop, tick) = busy.queue(stop, tick).await;
+            (tick, stop)
+        };
+        tick.unwrap();
+        assert_eq!(stop.unwrap().stopped, vec![busy.target.id.to_canonical()]);
+        assert_eq!(busy.sent(), vec!["play", "stop", "play"], "{tick_first}");
+    }
+}
+
+/// A resume asked while a revocation releases the paused job finds no pause: it
+/// must not book the guild for the rest of a job that is over.
+#[tokio::test]
+async fn a_resume_next_to_a_release_does_not_delay_the_next_job() {
+    let busy = BusyEngine::new().await;
+    let next = sample_job(busy.guild.clone(), busy.clock.now());
+    busy.engine.enqueue(&next).await.unwrap();
+    busy.engine.pause(&busy.guild, None, |_| {}).await.unwrap();
+    let (released, resumed) = busy
+        .queue(
+            busy.engine
+                .release_playing_without_stop(&busy.guild, None, StopReason::Revoked),
+            busy.engine.resume(&busy.guild, |_| {}),
+        )
+        .await;
+    released.unwrap();
+    assert_eq!(resumed.unwrap(), None);
+    assert_eq!(busy.sent(), vec!["play", "resume", "play"]);
+}
+
+/// Releasing one job leaves the pause of another one alone.
+#[tokio::test]
+async fn stopping_or_releasing_another_job_keeps_the_pause() {
+    let h = harness(2).await;
+    let (_, waiting) = paused_job_and_next(&h).await;
+    let pause = h.engine.paused_state(&h.guild_id).await;
+    assert!(pause.is_some());
+    let target = Some(waiting.id);
+    h.engine
+        .release_playing_without_stop(&h.guild_id, target, StopReason::Revoked)
+        .await
+        .unwrap();
+    assert_eq!(h.engine.paused_state(&h.guild_id).await, pause);
+    h.engine
+        .stop(&h.guild_id, target, StopRequestSource::User)
+        .await
+        .unwrap();
+    assert_eq!(h.engine.paused_state(&h.guild_id).await, pause);
+}
+
+/// Two overlays end the same job at the same instant: the second one must not
+/// release it again, on top of the job that follows.
+#[tokio::test]
+async fn a_job_ended_twice_at_once_is_released_once() {
+    let busy = BusyEngine::new().await;
+    busy.engine.pause(&busy.guild, None, |_| {}).await.unwrap();
+    let reason = PlaybackEndedReason::Completed;
+    let event = PlaybackEndedEvent::new(busy.guild.clone(), busy.target.id, reason);
+    let (first, second) = busy
+        .queue(
+            busy.engine.handle_playback_ended(event.clone()),
+            busy.engine.handle_playback_ended(event),
+        )
+        .await;
+    assert!(first.unwrap().released);
+    assert!(!second.unwrap().released);
+    assert_eq!(busy.sent(), vec!["play", "resume"]);
+}
+
+/// Same thing for an error and an end.
+#[tokio::test]
+async fn a_job_that_fails_as_it_ends_is_released_once() {
+    let busy = BusyEngine::new().await;
+    let reason = PlaybackEndedReason::Completed;
+    let event = PlaybackEndedEvent::new(busy.guild.clone(), busy.target.id, reason);
+    let (ended, failed) = busy
+        .queue(
+            busy.engine.handle_playback_ended(event),
+            busy.engine.handle_error(&busy.guild, busy.target.id),
+        )
+        .await;
+    assert!(ended.unwrap().released);
+    assert!(!failed.unwrap().released);
+    let stored = busy.db.playback_jobs().get(busy.target.id).await.unwrap();
+    assert_eq!(stored.unwrap().status, JobStatus::Done);
+}
+
+/// Makes every update of `column` in `table` fail.
+async fn break_updates(h: &support::Harness, table: &str, column: &str) {
+    sqlx::query(&format!(
+        "CREATE TRIGGER fail_{column} BEFORE UPDATE OF {column} ON {table} \
+         BEGIN SELECT RAISE(ABORT, '{column} boom'); END"
+    ))
+    .execute(h.db.pool())
+    .await
+    .unwrap();
+}
+
+/// One paused job, nothing behind it: no later tick has a reason to look at
+/// this guild, so the resume cannot be left for later.
+async fn paused_job_alone(h: &support::Harness) -> (lc_domain::PlaybackJob, Vec<String>) {
+    let job = sample_job(h.guild_id.clone(), h.clock.now());
+    h.engine.enqueue(&job).await.unwrap();
+    h.engine.pause(&h.guild_id, None, |_| {}).await.unwrap();
+    let id = job.id.to_canonical();
+    (job, vec![format!("play {id}"), format!("resume {id}")])
+}
+
+/// The job is over even if the rest of its release fails.
+#[tokio::test]
+async fn a_failed_release_still_resumes_the_overlays() {
+    let h = harness(2).await;
+    let (job, play_resume) = paused_job_alone(&h).await;
+    break_updates(&h, "guilds", "busy_until").await;
+    let reason = PlaybackEndedReason::Completed;
+    let event = PlaybackEndedEvent::new(h.guild_id.clone(), job.id, reason);
+    assert!(h.engine.handle_playback_ended(event).await.is_err());
+    assert_eq!(sends(&h), play_resume);
+
+    let h = harness(2).await;
+    let (job, play_resume) = paused_job_alone(&h).await;
+    break_updates(&h, "guilds", "busy_until").await;
+    assert!(h.engine.handle_error(&h.guild_id, job.id).await.is_err());
+    assert_eq!(sends(&h), play_resume);
+}
+
+/// Same for a stop: the jobs are over, so the `stop` is sent. Without it, the
+/// next tick would find the pause alone and play the media again.
+#[tokio::test]
+async fn a_failed_release_still_sends_the_stop() {
+    let h = harness(2).await;
+    let (job, _) = paused_job_alone(&h).await;
+    break_updates(&h, "guilds", "busy_until").await;
+    let stop = h.engine.stop(&h.guild_id, None, StopRequestSource::User);
+    assert!(stop.await.is_err());
+    h.engine.tick().await.unwrap();
+    let play = format!("play {}", job.id.to_canonical());
+    assert_eq!(sends(&h), vec![play, "stop".to_owned()]);
+}
+
+/// Same as `a_paused_job_found_finished_resumes_the_overlays`, with nothing
+/// waiting: the pause alone keeps the guild on the list of the tick.
+#[tokio::test]
+async fn a_paused_job_found_finished_with_an_empty_queue_resumes_the_overlays() {
+    let h = harness(2).await;
+    let (job, play_resume) = paused_job_alone(&h).await;
+    h.db.playback_jobs()
+        .finish(job.id, JobStatus::Done, h.clock.now())
+        .await
+        .unwrap();
+    assert_eq!(h.engine.tick().await.unwrap().processed_guilds, 1);
+    assert_eq!(sends(&h), play_resume);
+    assert_eq!(h.engine.tick().await.unwrap().processed_guilds, 0);
+}
+
+/// A revocation sends its `stop` before it releases the jobs: an overlay that
+/// joined in between was welcomed with the pause and needs the resume.
+#[tokio::test]
+async fn a_release_without_stop_resumes_the_overlays() {
+    let h = harness(2).await;
+    let (_, play_resume) = paused_job_alone(&h).await;
+    h.engine
+        .release_playing_without_stop(&h.guild_id, None, StopReason::Revoked)
+        .await
+        .unwrap();
+    assert_eq!(sends(&h), play_resume);
 }

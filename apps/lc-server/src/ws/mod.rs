@@ -21,7 +21,8 @@
 //!
 //! - implémente [`PlaybackSink`] pour `lc-playback` : les `play` sont émis en
 //!   **unicast** (un par socket, avec une URL média signée pour le `clientId`
-//!   de la connexion) et les `stop` en **broadcast** à la room de la guilde ;
+//!   de la connexion), les `stop` et les `pause` en **broadcast** à la room de la
+//!   guilde ;
 //! - alimente le moteur avec les messages `playback.state`, `playback.ended`,
 //!   `playback.ended`, `media.trigger` et `stop.request` ;
 //! - lance la boucle de fond du moteur (`run_until_shutdown` via `run`) et une
@@ -40,7 +41,7 @@
 //! - l'URL média est signée par le hub juste avant l'envoi ; si
 //!   `MEDIA_URL_SECRET` est absent, le `play` n'est pas remis au client et le
 //!   job échoue côté moteur (`dispatch_failed`) ;
-//! - l'inscription d'une connexion se fait après authentification et
+//! - l'inscription d'une connexion se fait après authentification et avant
 //!   `welcome` ; les erreurs de `hello` ne laissent aucune entrée dans le
 //!   registre ;
 //! - le hub ne modifie pas `AppState` : il s'initialise au premier `hello`.

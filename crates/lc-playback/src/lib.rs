@@ -11,7 +11,7 @@
 //! extérieurs sont injectés :
 //!
 //! - [`lc_domain::Clock`] fournit le temps courant (tests déterministes) ;
-//! - [`PlaybackSink`] diffuse les messages `play`/`stop` vers les overlays
+//! - [`PlaybackSink`] diffuse les messages `play`/`stop`/`pause` vers les overlays
 //!   (l'implémentation réelle vit dans `apps/lc-server`, branchée sur le hub
 //!   WebSocket v2) ;
 //! - la persistance passe par `lc-db` (jobs, guildes, médias, codes
@@ -34,9 +34,8 @@
 //! - Le hub WS appelle [`PlaybackEngine::handle_playback_state`] (message
 //!   `playback.state`, débit limité à 1/s côté client et checkpoints côté
 //!   moteur), [`PlaybackEngine::handle_playback_ended`] (`playback.ended`),
-//!   [`PlaybackEngine::handle_error`] (`error`), [`PlaybackEngine::stop`]
-//!   (`stop.request`) et [`PlaybackEngine::current_job`] (reconnexion
-//!   `welcome.currentJob`).
+//!   [`PlaybackEngine::stop`] (`stop.request`) et
+//!   [`PlaybackEngine::current_job`] (reconnexion `welcome.currentJob`).
 //! - Le worker Discord/appelle [`PlaybackEngine::enqueue`] après création d'un
 //!   job et [`PlaybackEngine::notify`] après une modification externe.
 //! - La boucle [`PlaybackEngine::run`] assure les timers (durée de lecture,

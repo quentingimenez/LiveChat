@@ -448,9 +448,9 @@ Serveur : `ack {ok:true}` puis `pause` (§6.10) à la room de guilde. Sans job `
 Une demande par seconde maximum (excédent → `rate_limited`), comme `stop.request`.
 
 Une pause **n'arrête pas** le job : il reste `PLAYING` en base, le watchdog ne le libère pas et aucun
-`stop` n'est émis. Seule une reprise (`paused:false`) ou un arrêt explicite en sortent. À la reprise,
-le temps passé en pause est exclu : `started_at` est décalé d'autant pour que le `remainingMs` d'un
-client qui rejoint ensuite reste cohérent avec la position réelle du média.
+`stop` n'est émis. Seuls une reprise (`paused:false`), un arrêt explicite ou la fin du job (§6.10) en
+sortent. À la reprise, le temps passé en pause est exclu : `started_at` est décalé d'autant pour que
+le `remainingMs` d'un client qui rejoint ensuite reste cohérent avec la position réelle du média.
 
 ### 5.10 `seek.request`
 
@@ -785,6 +785,8 @@ supplémentaire. `media_unavailable` reste réservé aux hooks média Phase 5.
 - Émis à toute la room de guilde après un `pause.request` accepté (§5.9), y compris à
   l'appareil demandeur : l'état partagé est la seule source de vérité, chaque renderer applique la
   pause/résumé sans renvoyer de nouvelle demande.
+- La reprise est aussi émise, sans demande, quand le job en pause se termine autrement que par un
+  `stop` (fin sur un overlay, libération après une révocation) : les autres le garderaient figé.
 - `paused` : `true` = lecture figée pour tous les appareils. `jobId` : job concerné, omis si la
   reprise ne vise plus de job. `remainingMs` : présent à la pause et omis à la reprise.
 - Un overlay qui rejoint pendant la pause reçoit aussi `welcome.paused:true` et un `currentJob` au

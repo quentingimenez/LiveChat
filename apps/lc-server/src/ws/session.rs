@@ -25,22 +25,23 @@ use futures_util::{SinkExt, StreamExt};
 use lc_db::Db;
 use lc_domain::rights::{Action as RightsAction, Surface};
 use lc_domain::{
-    now_ms, GuildId, GuildRole, JobSource, JobStatus, MediaBoardItemId, MediaKind, OverlayClientId,
-    Permission, PlaybackJob, PlaybackJobId,
+    now_ms, Clock, GuildId, GuildRole, JobSource, JobStatus, MediaBoardItemId, MediaKind,
+    OverlayClientId, Permission, PlaybackJob, PlaybackJobId,
 };
 use lc_media::probe::seconds_from_cs;
 use lc_playback::{
-    PauseResult, PlaybackEndedEvent, PlaybackStateEvent, PlaybackStateOutcome, SeekResult,
-    SeekTarget,
+    PauseResult, PlaybackEndedEvent, PlaybackEngine, PlaybackSink, PlaybackStateEvent,
+    PlaybackStateOutcome, SeekResult, SeekTarget,
 };
 use lc_protocol::{
     close_code, close_reason, is_version_below, outdated_protocol_reason, AckError, AckOutcome,
-    AckPayload, ClientEnvelope, ClientMessage, HelloPayload, PausePayload, PlaybackEndedPayload,
-    PlaybackEndedReason, PlaybackStatePayload, SeekPayload, ServerEnvelope, ServerErrorPayload,
-    ServerMessage, SessionMode, SettingsPayload, StopRequestSource, WelcomeConfig, WelcomePayload,
-    HELLO_TIMEOUT_MS, MAX_CLIENT_MESSAGES_PER_SECOND, MAX_FRAME_BYTES, MAX_MEDIA_TEXT_CHARS,
-    MAX_PLAYBACK_REMAINING_MS, PEERS_REQUEST_MIN_INTERVAL_MS, PING_INTERVAL_MS,
-    PLAYBACK_STATE_MIN_INTERVAL_MS, PROTOCOL_VERSION,
+    AckPayload, ClientEnvelope, ClientMessage, CurrentJobPayload, HelloPayload, PausePayload,
+    PlaybackEndedPayload, PlaybackEndedReason, PlaybackStatePayload, SeekPayload, ServerEnvelope,
+    ServerErrorPayload, ServerMessage, SessionMode, SettingsPayload, StopRequestSource,
+    WelcomeConfig, WelcomePayload, HELLO_TIMEOUT_MS, MAX_CLIENT_MESSAGES_PER_SECOND,
+    MAX_FRAME_BYTES, MAX_MEDIA_TEXT_CHARS, MAX_PLAYBACK_REMAINING_MS,
+    PEERS_REQUEST_MIN_INTERVAL_MS, PING_INTERVAL_MS, PLAYBACK_STATE_MIN_INTERVAL_MS,
+    PROTOCOL_VERSION,
 };
 use time::UtcDateTime;
 use tokio::sync::{mpsc, watch};
@@ -699,23 +700,11 @@ async fn send_welcome(
             None
         }
     };
-    let paused = engine.paused_state(&context.guild_id).await;
-    let current_job = match engine.current_job(&context.guild_id).await {
-        Ok(Some(mut current_job)) => {
-            // Pendant une pause, le temps restant est figé : un overlay qui
-            // rejoint voit le média à la bonne position, mais arrêté.
-            if let Some(pause) = &paused {
-                current_job.remaining_ms = pause.remaining_ms;
-            }
-            let now_sec = u64::try_from(UtcDateTime::now().unix_timestamp()).unwrap_or(0);
-            hub.signed_current_job(&current_job, &context.client_id_str, now_sec)
-        }
-        Ok(None) => None,
-        Err(error) => {
-            warn!(error = %error, "lecture du job courant impossible au welcome");
-            None
-        }
-    };
+    let (current_job, paused) = welcome_playback(engine, &context.guild_id).await;
+    let current_job = current_job.and_then(|current_job| {
+        let now_sec = u64::try_from(UtcDateTime::now().unix_timestamp()).unwrap_or(0);
+        hub.signed_current_job(&current_job, &context.client_id_str, now_sec)
+    });
     let welcome = WelcomePayload {
         protocol_version: PROTOCOL_VERSION,
         guild_id: context.guild_id.as_str().to_owned(),
@@ -730,7 +719,7 @@ async fn send_welcome(
             default_media_time,
             max_media_time,
         },
-        paused: paused.is_some(),
+        paused,
         current_job,
     };
     if !send_server_message(sink, hub, ServerMessage::Welcome(welcome)).await {
@@ -744,6 +733,40 @@ async fn send_welcome(
         max_media_time,
     };
     send_server_message(sink, hub, ServerMessage::Settings(settings)).await
+}
+
+/// Job on screen and shared pause of a guild, as announced by `welcome`.
+///
+/// The two reads are not atomic: the paused job can end between them. A pause
+/// belongs to one job, so it only counts when it is the pause of the job on
+/// screen. The connection is registered before these reads, so a later change
+/// still reaches the client as its own frame.
+pub(super) async fn welcome_playback<S: PlaybackSink, C: Clock>(
+    engine: &PlaybackEngine<S, C>,
+    guild_id: &GuildId,
+) -> (Option<CurrentJobPayload>, bool) {
+    let pause = engine.paused_state(guild_id).await;
+    match engine.current_job(guild_id).await {
+        Ok(Some(mut current_job)) => {
+            let pause = pause.filter(|pause| {
+                pause
+                    .job_id
+                    .is_some_and(|job_id| job_id.to_canonical() == current_job.play.job_id)
+            });
+            // Pendant une pause, le temps restant est figé : un overlay qui
+            // rejoint voit le média à la bonne position, mais arrêté.
+            if let Some(pause) = &pause {
+                current_job.remaining_ms = pause.remaining_ms;
+            }
+            (Some(current_job), pause.is_some())
+        }
+        Ok(None) => (None, false),
+        Err(error) => {
+            warn!(error = %error, "lecture du job courant impossible au welcome");
+            // Nothing says that the pause is stale: it is kept.
+            (None, pause.is_some())
+        }
+    }
 }
 
 /// Sérialise et envoie un message serveur ; `false` si le socket est fermé.

@@ -27,7 +27,9 @@ use lc_domain::{
     MediaStatus, OverlayClient, OverlayClientId, OverlaySessionMode, PlaybackJob, PlaybackJobId,
     RightsAction, RightsRole, RightsTable, Surface,
 };
-use lc_playback::PlaybackStateEvent;
+use lc_playback::{
+    PlaybackConfig, PlaybackEndedEvent, PlaybackEngine, PlaybackSink, PlaybackStateEvent,
+};
 use lc_protocol::{
     close_code, close_reason, media_signature_input, MediaKind as ProtocolMediaKind, PlaybackState,
     PlaybackStatePayload, RightsChangedPayload, ServerMessage, StopReason, StopRequestPayload,
@@ -3714,6 +3716,197 @@ async fn welcome_exposes_text_only_current_job() {
     assert_eq!(current["jobId"], job.id.to_canonical());
     assert!(current["media"].is_null());
     assert!(current["remainingMs"].as_u64().is_some());
+}
+
+/// Clock frozen at [`now`] that runs a one-shot hook on its next reading.
+///
+/// `current_job` reads the clock before the database, so the hook lands exactly
+/// between the two engine reads of a `welcome`.
+#[derive(Default)]
+struct HookClock {
+    hook: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl HookClock {
+    /// Runs `future` to its end on the next reading of the clock.
+    fn arm(&self, future: impl Future<Output = ()> + Send + 'static) {
+        let handle = tokio::runtime::Handle::current();
+        *self.hook.lock().expect("hook") = Some(Box::new(move || {
+            tokio::task::block_in_place(|| handle.block_on(future));
+        }));
+    }
+
+    fn armed(&self) -> bool {
+        self.hook.lock().expect("hook").is_some()
+    }
+}
+
+impl lc_domain::Clock for HookClock {
+    fn now(&self) -> UtcDateTime {
+        // The lock is released before the hook runs: it reads the clock too.
+        let hook = self.hook.lock().expect("hook").take();
+        if let Some(hook) = hook {
+            hook();
+        }
+        now()
+    }
+}
+
+/// Sink of a room with one overlay.
+struct OneOverlay;
+
+impl PlaybackSink for OneOverlay {
+    async fn on_play(&self, _: &GuildId, _: lc_protocol::PlayPayload) -> usize {
+        1
+    }
+
+    async fn on_stop(&self, _: &GuildId, _: lc_protocol::StopPayload) {}
+
+    async fn on_pause(&self, _: &GuildId, _: lc_protocol::PausePayload) {}
+}
+
+type HookEngine = PlaybackEngine<OneOverlay, HookClock>;
+
+/// Remaining time of the shared pause in the `welcome` tests.
+const PAUSED_REMAINING_MS: u64 = 1_234;
+
+/// Guild playing a 5 s job on an engine whose clock can be hooked.
+struct WelcomeScenario {
+    engine: Arc<HookEngine>,
+    db: Db,
+    guild: GuildId,
+    job_id: PlaybackJobId,
+    _dir: TempDir,
+}
+
+impl WelcomeScenario {
+    async fn start() -> Self {
+        let dir = tempfile::tempdir().expect("répertoire temporaire");
+        let path = dir.path().join("livechat-test.sqlite3");
+        let db = Db::open(path.as_path(), &lc_db::DbConfig::default())
+            .await
+            .expect("base de test");
+        let guild = seed_guild(&db).await;
+        let engine = Arc::new(HookEngine::new(
+            db.clone(),
+            PlaybackConfig::default(),
+            OneOverlay,
+            HookClock::default(),
+        ));
+        let scenario = Self {
+            job_id: PlaybackJobId::new_v4(),
+            engine,
+            db,
+            guild,
+            _dir: dir,
+        };
+        let job_id = scenario.enqueue().await;
+        Self { job_id, ..scenario }
+    }
+
+    async fn enqueue(&self) -> PlaybackJobId {
+        let job = text_only_job(&self.guild, JobStatus::Pending);
+        self.engine.enqueue(&job).await.expect("enqueue");
+        job.id
+    }
+
+    async fn pause(&self) {
+        self.engine
+            .pause(&self.guild, Some(PAUSED_REMAINING_MS), |_| {})
+            .await
+            .expect("pause")
+            .paused()
+            .expect("guild paused");
+    }
+
+    /// Ends the job on screen between the two reads of the next `welcome`.
+    fn end_job_during_welcome(&self) {
+        let engine = Arc::clone(&self.engine);
+        let event = PlaybackEndedEvent::new(
+            self.guild.clone(),
+            self.job_id,
+            lc_protocol::PlaybackEndedReason::Completed,
+        );
+        self.engine.clock().arm(async move {
+            let outcome = engine.handle_playback_ended(event).await.expect("ended");
+            assert!(outcome.released);
+        });
+    }
+
+    async fn welcome(&self) -> (Option<lc_protocol::CurrentJobPayload>, bool) {
+        let welcome = super::session::welcome_playback(&*self.engine, &self.guild).await;
+        assert!(!self.engine.clock().armed(), "the hook must have run");
+        welcome
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn welcome_does_not_freeze_the_job_started_after_the_paused_one() {
+    let scenario = WelcomeScenario::start().await;
+    let next_id = scenario.enqueue().await;
+    scenario.pause().await;
+    scenario.end_job_during_welcome();
+
+    let (current, paused) = scenario.welcome().await;
+
+    // The server has no pause left: no resume will ever be sent.
+    assert!(scenario
+        .engine
+        .paused_state(&scenario.guild)
+        .await
+        .is_none());
+    let current = current.expect("next job on screen");
+    assert_eq!(current.play.job_id, next_id.to_canonical());
+    assert!(
+        !paused,
+        "the pause of the ended job leaked into the welcome"
+    );
+    assert_eq!(current.remaining_ms, 5_000);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn welcome_is_not_paused_once_the_paused_job_ended() {
+    let scenario = WelcomeScenario::start().await;
+    scenario.pause().await;
+    scenario.end_job_during_welcome();
+
+    let (current, paused) = scenario.welcome().await;
+
+    assert!(current.is_none());
+    assert!(!paused, "a guild playing nothing cannot be paused");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn welcome_freezes_the_paused_job() {
+    let scenario = WelcomeScenario::start().await;
+    scenario.enqueue().await;
+    let (current, paused) = scenario.welcome().await;
+    assert!(!paused);
+    assert_eq!(current.expect("job").remaining_ms, 5_000);
+
+    scenario.pause().await;
+    let (current, paused) = scenario.welcome().await;
+    let current = current.expect("paused job on screen");
+    assert!(paused);
+    assert_eq!(current.play.job_id, scenario.job_id.to_canonical());
+    assert_eq!(current.remaining_ms, PAUSED_REMAINING_MS);
+}
+
+/// Without the current job, nothing says that the pause is stale: it is kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn welcome_keeps_the_pause_when_the_current_job_cannot_be_read() {
+    for pause in [true, false] {
+        let scenario = WelcomeScenario::start().await;
+        if pause {
+            scenario.pause().await;
+        }
+        scenario.db.pool().close().await;
+
+        let (current, paused) = scenario.welcome().await;
+
+        assert!(current.is_none());
+        assert_eq!(paused, pause);
+    }
 }
 
 #[tokio::test]

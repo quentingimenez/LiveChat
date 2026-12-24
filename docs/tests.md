@@ -33,8 +33,8 @@ Les jobs cités sont ceux de [`.github/workflows/`](../.github/workflows/), par 
 
 ## Écarts à faire
 
-Repris des lignes ci-dessus, à traiter selon [`AGENTS.md`](../AGENTS.md) (« Limites connues : corriger,
-pas accepter ») :
+Repris des lignes ci-dessus, à traiter selon [`AGENTS.md`](../AGENTS.md) (« Limites
+connues ») :
 
 1. **Régression visuelle** : l'extension n'a pas de capture (board de l'overlay et console admin couverts par `tools/visual`).
 2. **Lint et analyse statique de l'overlay JS** : `apps/lc-overlay/web` n'a ni ESLint ni vérification de types ;

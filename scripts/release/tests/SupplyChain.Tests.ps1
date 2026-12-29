@@ -67,7 +67,7 @@ Test-Case 'Overlay signing step signs the collected installer' {
 Test-Case 'AMO signing tool is pinned with a lockfile integrity' {
     $package = Get-Content -Raw (Join-Path $script:RepoRoot 'tools/amo-sign/package.json') | ConvertFrom-Json
     $pin = $package.devDependencies.PSObject.Properties['web-ext'].Value
-    Assert-Equal '8.10.0' $pin 'web-ext must be pinned exactly'
+    Assert-Equal '10.10.0' $pin 'web-ext must be pinned exactly'
 
     Push-Location $script:RepoRoot
     try {
@@ -78,7 +78,7 @@ Test-Case 'AMO signing tool is pinned with a lockfile integrity' {
     }
 
     $lock = $lockJson | ConvertFrom-Json
-    Assert-Equal '8.10.0' $lock.version 'lockfile web-ext version must match the pin'
+    Assert-Equal '10.10.0' $lock.version 'lockfile web-ext version must match the pin'
     Assert-Equal 3 $lock.lockfileVersion 'lockfile must use lockfileVersion 3'
     Assert-True ($lock.integrity -match '^sha512-') 'web-ext must carry a sha512 integrity'
 }

@@ -125,7 +125,9 @@ npm run ci:check
 
 Le linter AMO doit sortir **0 erreur**. Les warnings `UNSAFE_VAR_ASSIGNMENT`
 restants viennent de `innerHTML` avec un balisage statique dans les modales et le
-logo ; ils sont acceptés.
+logo ; ils sont acceptés. `KEY_FIREFOX_ANDROID_UNSUPPORTED_BY_MIN_VERSION` l'est aussi :
+Firefox pour Android ne comprend `data_collection_permissions` qu'à partir de la version 142,
+Firefox pour ordinateur dès la 140.
 
 Pour tester le paquet Firefox sans l'installer durablement :
 

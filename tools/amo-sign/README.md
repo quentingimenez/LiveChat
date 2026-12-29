@@ -1,7 +1,7 @@
 # AMO signing tool
 
 `web-ext` is pinned here so the Firefox signing job installs it from a
-committed lockfile with integrity, instead of fetching whatever `web-ext@8`
+committed lockfile with integrity, instead of fetching whatever `web-ext@10`
 points to at release time.
 
 - `package.json` pins the exact version.

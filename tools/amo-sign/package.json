@@ -4,6 +4,6 @@
   "private": true,
   "description": "Outillage AMO epingle pour le job de signature de l'extension",
   "devDependencies": {
-    "web-ext": "8.10.0"
+    "web-ext": "10.10.0"
   }
 }

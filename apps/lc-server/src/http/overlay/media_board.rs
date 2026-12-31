@@ -84,10 +84,10 @@ use base64::Engine as _;
 use lc_domain::rights::{Action, Surface};
 use lc_domain::{
     GuildId, GuildMember, GuildRole, MediaAsset, MediaAssetId, MediaBoardItem, MediaBoardItemId,
-    MediaKind, OverlayClientId, Permission,
+    MediaKind, MediaStatus, OverlayClientId, Permission,
 };
 use lc_protocol::{BoardChange, BoardChangedPayload, ServerMessage};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use time::UtcDateTime;
 use url::Url;
@@ -191,7 +191,7 @@ pub(crate) async fn list_items_payload(
     state: &AppState,
     actor: &ActorInfo,
     query: &ListQuery,
-) -> Result<Value, Response> {
+) -> Result<BoardPage, Response> {
     let limit = normalize_limit(query.limit.as_deref());
     let cursor = match query.cursor.as_deref() {
         Some(raw) => Some(decode_cursor(raw).ok_or_else(invalid_cursor)?),
@@ -216,12 +216,12 @@ pub(crate) async fn list_items_payload(
     )
     .await?;
 
-    Ok(serde_json::json!({
-        "items": items,
-        "nextCursor": next_cursor,
-        "total": total,
-        "limit": limit,
-    }))
+    Ok(BoardPage {
+        items,
+        limit,
+        next_cursor,
+        total,
+    })
 }
 
 /// Reads one board item (`GET /overlay/media-board/items/{itemId}`).
@@ -233,7 +233,7 @@ pub(crate) async fn get_item_payload(
     state: &AppState,
     actor: &ActorInfo,
     item_id_raw: &str,
-) -> Result<Value, Response> {
+) -> Result<BoardEntry, Response> {
     let Ok(item_id) = item_id_raw.trim().parse::<MediaBoardItemId>() else {
         return Err(item_not_found());
     };
@@ -241,7 +241,7 @@ pub(crate) async fn get_item_payload(
     let (mut items, _, _) =
         load_board_items(state, actor, None, 1, None, Some(item_key.as_str()), false).await?;
     match items.pop() {
-        Some(item) => Ok(serde_json::json!({ "item": item })),
+        Some(item) => Ok(BoardEntry { item }),
         None => Err(item_not_found()),
     }
 }
@@ -258,7 +258,7 @@ async fn load_board_items(
     cursor: Option<&(i64, String)>,
     item_id: Option<&str>,
     count_total: bool,
-) -> Result<(Vec<Value>, Option<String>, Option<usize>), Response> {
+) -> Result<(Vec<BoardItemPayload>, Option<String>, Option<usize>), Response> {
     let db = db(state)?;
     ensure_board_visible_for(state, db, actor.guild_id(), actor.role()).await?;
 
@@ -328,9 +328,7 @@ async fn load_board_items(
     };
     let mut items = Vec::with_capacity(page.len());
     for row in page {
-        if let Some(payload) = board_row_payload(row, &authors, &context)? {
-            items.push(payload);
-        }
+        items.push(board_row_payload(row, &authors, &context)?);
     }
     Ok((items, next_cursor, total))
 }
@@ -345,32 +343,144 @@ struct BoardRowContext<'a> {
     expires_at_sec: u64,
 }
 
-/// Serializes one fully joined board row into its REST object.
+/// One page of the board (`GET /overlay/media-board/items`).
+///
+/// The answer is written straight from these structs: a page holds up to 200
+/// items, and building it as a tree of [`Value`] first cost most of the
+/// request. Fields are in alphabetical order of their JSON name, the order the
+/// clients have always received.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BoardPage {
+    items: Vec<BoardItemPayload>,
+    limit: usize,
+    next_cursor: Option<String>,
+    total: Option<usize>,
+}
+
+/// One board item alone (`GET /overlay/media-board/items/{itemId}`).
+#[derive(Debug, Serialize)]
+pub(crate) struct BoardEntry {
+    item: BoardItemPayload,
+}
+
+/// REST object of a board item, the same in the list and in the single read.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BoardItemPayload {
+    artwork: Option<ArtworkPayload>,
+    artwork_on_overlay: bool,
+    can_edit: bool,
+    /// The card-size copy of the picture a card shows (see
+    /// [`super::media_card`]): the picture of an audio, the thumbnail of a
+    /// video, an image itself. `null` when the card has no picture.
+    card: Option<CardPayload>,
+    created_at: String,
+    /// Identité stable de l'auteur (membre, compte Discord, ou nom
+    /// historique) : le filtre du board s'appuie dessus pour ne pas séparer un
+    /// membre de son compte Discord lié.
+    created_by_author_id: Option<String>,
+    created_by_member_id: Option<String>,
+    created_by_name: Option<String>,
+    display_duration_sec: Option<i64>,
+    display_scale_percent: Option<i64>,
+    /// A card whose media was replaced keeps its place when the new media
+    /// fails: it never becomes ready, the overlay stops waiting for it.
+    failed: bool,
+    favorite: bool,
+    guild_id: GuildId,
+    id: MediaBoardItemId,
+    /// `online` / `offline` for a live (what its platform said last), `null`
+    /// for every other media.
+    live_status: Option<&'static str>,
+    media: MediaPayload,
+    media_asset_id: MediaAssetId,
+    media_url: Option<String>,
+    media_url_expires_at: u64,
+    message: Option<String>,
+    /// Un média ajouté depuis un lien direct arrive sur le board avant la fin
+    /// de sa normalisation : l'overlay affiche « en cours » mais peut déjà le
+    /// jouer (le serveur sert les octets du flux).
+    processing: bool,
+    start_offset_sec: Option<Value>,
+    thumbnail: Option<ThumbnailPayload>,
+    title: Option<String>,
+}
+
+/// The media of a [`BoardItemPayload`].
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MediaPayload {
+    duration_sec: Option<i64>,
+    edited: bool,
+    height: Option<i64>,
+    id: MediaAssetId,
+    is_vertical: bool,
+    kind: &'static str,
+    mime: String,
+    size_bytes: i64,
+    source_url: String,
+    width: Option<i64>,
+}
+
+/// The picture a member gave to a media.
+#[derive(Debug, Serialize)]
+struct ArtworkPayload {
+    height: Option<i64>,
+    url: String,
+    width: Option<i64>,
+}
+
+/// A video's thumbnail: the platform's picture of a link, fetched in the
+/// background after the import (see `media::thumbnails`).
+#[derive(Debug, Serialize)]
+struct ThumbnailPayload {
+    height: Option<i64>,
+    url: String,
+    /// A video's picture keeps its URL when it is replaced (the editor's frame
+    /// rewrites the same cover): the size of its bytes tells the client when
+    /// to fetch it again instead of showing the cached one.
+    version: i64,
+    width: Option<i64>,
+}
+
+/// See [`BoardItemPayload::card`].
+#[derive(Debug, Serialize)]
+struct CardPayload {
+    url: String,
+    /// Same rule as [`ThumbnailPayload::version`].
+    version: i64,
+}
+
+/// Turns one fully joined board row into its REST object.
 fn board_row_payload(
-    mut row: BoardRow,
+    row: BoardRow,
     authors: &BoardAuthors<'_>,
     context: &BoardRowContext<'_>,
-) -> Result<Option<Value>, Response> {
-    row.author = authors.resolve(&row);
-    let Some(asset) = row.asset.take() else {
-        return Ok(None);
-    };
-    let sign = |asset_id: &str| {
+) -> Result<BoardItemPayload, Response> {
+    let author = authors.resolve(&row);
+    let BoardRow {
+        item,
+        asset,
+        artwork,
+        thumbnail,
+        created_by_member_id,
+    } = row;
+    let sign = |asset_id: MediaAssetId| {
         crate::media_url::sign_board_url(
             context.secret.as_bytes(),
             context.api_origin,
-            asset_id,
+            &asset_id.to_canonical(),
             context.client_id,
             context.expires_at_sec,
         )
     };
-    let asset_id = asset.id.to_canonical();
     // A live has no file to preview: the board shows its status instead.
-    let is_live = asset.kind == lc_domain::MediaKind::Live;
+    let is_live = asset.kind == MediaKind::Live;
     let media_url = if is_live {
         None
     } else {
-        match sign(&asset_id) {
+        match sign(asset.id) {
             Ok(url) => Some(url),
             Err(error) => {
                 tracing::warn!(%error, "signature d'une URL du board impossible");
@@ -378,141 +488,108 @@ fn board_row_payload(
             }
         }
     };
-    let live_status = row
+    let live_status = asset
         .live_status
         .as_deref()
         .filter(|_| is_live)
         .and_then(|raw| lc_domain::LiveStatus::from_db_str(raw).ok())
         .map(lc_domain::LiveStatus::as_wire_str);
-    let artwork = match (&row.item.artwork_asset_id, &row.artwork) {
-        (Some(_), Some(artwork)) if artwork.is_ready() => match sign(&artwork.id.to_canonical()) {
-            Ok(url) => Some(serde_json::json!({
-                "url": url,
-                "width": artwork.width,
-                "height": artwork.height,
-            })),
-            Err(error) => {
-                tracing::warn!(%error, "signature de l'image d'un média impossible");
-                None
-            }
-        },
-        _ => None,
-    };
-    // A video's thumbnail: the platform's picture of a link, fetched in
-    // the background after the import (see `media::thumbnails`).
-    let thumbnail = match (asset.kind == lc_domain::MediaKind::Video, &row.thumbnail) {
-        (true, Some(picture)) if picture.is_ready() => match sign(&picture.id.to_canonical()) {
-            Ok(url) => Some(serde_json::json!({
-                "url": url,
-                "width": picture.width,
-                "height": picture.height,
-                // A video's picture keeps its URL when it is replaced
-                // (the editor's frame rewrites the same cover): the
-                // size of its bytes tells the client when to fetch it
-                // again instead of showing the cached one.
-                "version": picture.size_bytes,
-            })),
-            Err(error) => {
-                tracing::warn!(%error, "signature de la miniature d'une vidéo impossible");
-                None
-            }
-        },
-        _ => None,
-    };
-    // The card-size copy of the picture a card shows (see
-    // `super::media_card`): the picture of an audio, the thumbnail of a video,
-    // an image itself. `null` when the card has no picture.
+    let thumbnail = thumbnail.filter(|_| asset.kind == MediaKind::Video);
     let card_picture = match asset.kind {
-        lc_domain::MediaKind::Audio => row
-            .item
-            .artwork_asset_id
+        MediaKind::Audio => artwork
             .as_ref()
-            .and(row.artwork.as_ref())
-            .filter(|artwork| artwork.is_ready()),
-        lc_domain::MediaKind::Video => row.thumbnail.as_ref().filter(|picture| picture.is_ready()),
-        lc_domain::MediaKind::Image => Some(&asset).filter(|image| image.is_ready()),
-        lc_domain::MediaKind::Live => None,
+            .map(|picture| (picture.id, picture.size_bytes)),
+        MediaKind::Video => thumbnail
+            .as_ref()
+            .map(|picture| (picture.id, picture.size_bytes)),
+        MediaKind::Image => {
+            (asset.status == MediaStatus::Ready).then_some((asset.id, asset.size_bytes))
+        }
+        MediaKind::Live => None,
     };
-    let card = card_picture.and_then(|picture| {
-        match crate::media_url::sign_board_card_url(
-            context.secret.as_bytes(),
-            context.api_origin,
-            &picture.id.to_canonical(),
-            context.client_id,
-            context.expires_at_sec,
-        ) {
-            Ok(url) => Some(serde_json::json!({
-                "url": url,
-                // Same rule as `thumbnail.version`: a picture replaced in
-                // place keeps its URL, its size tells the client to fetch it
-                // again.
-                "version": picture.size_bytes,
-            })),
-            Err(error) => {
-                tracing::warn!(%error, "signature de l'image de carte impossible");
-                None
-            }
+    let card =
+        card_picture.and_then(
+            |(picture_id, size_bytes)| match crate::media_url::sign_board_card_url(
+                context.secret.as_bytes(),
+                context.api_origin,
+                &picture_id.to_canonical(),
+                context.client_id,
+                context.expires_at_sec,
+            ) {
+                Ok(url) => Some(CardPayload {
+                    url,
+                    version: size_bytes,
+                }),
+                Err(error) => {
+                    tracing::warn!(%error, "signature de l'image de carte impossible");
+                    None
+                }
+            },
+        );
+    let artwork = artwork.and_then(|picture| match sign(picture.id) {
+        Ok(url) => Some(ArtworkPayload {
+            height: picture.height,
+            url,
+            width: picture.width,
+        }),
+        Err(error) => {
+            tracing::warn!(%error, "signature de l'image d'un média impossible");
+            None
         }
     });
-    let mut payload = item_payload(&row.item, &asset);
-    if let Some(object) = payload.as_object_mut() {
-        object.insert("mediaUrl".to_owned(), serde_json::json!(media_url));
-        object.insert(
-            "mediaUrlExpiresAt".to_owned(),
-            serde_json::json!(context.expires_at_sec.saturating_mul(1000)),
-        );
-        // Un média ajouté depuis un lien direct arrive sur le board avant
-        // la fin de sa normalisation : l'overlay affiche « en cours » mais
-        // peut déjà le jouer (le serveur sert les octets du flux).
-        object.insert(
-            "processing".to_owned(),
-            serde_json::json!(asset.status == lc_domain::MediaStatus::Processing),
-        );
-        // A card whose media was replaced keeps its place when the new media
-        // fails: it never becomes ready, the overlay stops waiting for it.
-        object.insert(
-            "failed".to_owned(),
-            serde_json::json!(asset.status == lc_domain::MediaStatus::Failed),
-        );
-        object.insert(
-            "createdByMemberId".to_owned(),
-            serde_json::json!(row.created_by_member_id),
-        );
-        // Identité stable de l'auteur (membre, compte Discord, ou nom
-        // historique) : le filtre du board s'appuie dessus pour ne pas
-        // séparer un membre de son compte Discord lié.
-        object.insert(
-            "createdByAuthorId".to_owned(),
-            serde_json::json!(row.author.as_ref().map(|author| author.key.as_str())),
-        );
-        if let Some(author) = &row.author {
-            object.insert(
-                "createdByName".to_owned(),
-                serde_json::json!(author.name.as_str()),
-            );
+    let thumbnail = thumbnail.and_then(|picture| match sign(picture.id) {
+        Ok(url) => Some(ThumbnailPayload {
+            height: picture.height,
+            url,
+            version: picture.size_bytes,
+            width: picture.width,
+        }),
+        Err(error) => {
+            tracing::warn!(%error, "signature de la miniature d'une vidéo impossible");
+            None
         }
-        object.insert(
-            "canEdit".to_owned(),
-            serde_json::json!(context
-                .actor
-                .can_edit_item(row.created_by_member_id.as_deref())),
-        );
-        object.insert("artwork".to_owned(), serde_json::json!(artwork));
-        object.insert("thumbnail".to_owned(), serde_json::json!(thumbnail));
-        object.insert("card".to_owned(), serde_json::json!(card));
-        object.insert(
-            "artworkOnOverlay".to_owned(),
-            serde_json::json!(row.item.artwork_on_overlay),
-        );
-        object.insert(
-            "favorite".to_owned(),
-            serde_json::json!(context.favorites.contains(&row.item.id)),
-        );
-        // `online` / `offline` for a live (what its platform said last),
-        // `null` for every other media.
-        object.insert("liveStatus".to_owned(), serde_json::json!(live_status));
-    }
-    Ok(Some(payload))
+    });
+    let (created_by_author_id, created_by_name) = match author {
+        Some(author) => (Some(author.key), Some(author.name)),
+        None => (None, None),
+    };
+    Ok(BoardItemPayload {
+        artwork,
+        artwork_on_overlay: item.artwork_on_overlay,
+        can_edit: context.actor.can_edit_item(created_by_member_id.as_deref()),
+        card,
+        created_at: lc_domain::time::to_rfc3339_millis(item.created_at),
+        created_by_author_id,
+        created_by_member_id,
+        created_by_name,
+        display_duration_sec: item.display_duration_sec,
+        display_scale_percent: item.display_scale_percent,
+        failed: asset.status == MediaStatus::Failed,
+        favorite: context.favorites.contains(&item.id),
+        guild_id: item.guild_id,
+        id: item.id,
+        live_status,
+        media: MediaPayload {
+            duration_sec: asset.duration_sec,
+            edited: is_edited_asset(&asset),
+            height: asset.height,
+            id: asset.id,
+            is_vertical: asset.is_vertical,
+            kind: asset.kind.as_wire_str(),
+            mime: asset.mime,
+            size_bytes: asset.size_bytes,
+            source_url: asset.source_url,
+            width: asset.width,
+        },
+        media_asset_id: item.media_asset_id,
+        media_url,
+        media_url_expires_at: context.expires_at_sec.saturating_mul(1000),
+        message: item.message,
+        processing: asset.status == MediaStatus::Processing,
+        start_offset_sec: item.start_offset_cs.map(start_offset_seconds_json),
+        thumbnail,
+        title: item.title,
+    })
 }
 
 /// Handler `GET /overlay/media-board/items`.
@@ -2008,41 +2085,13 @@ fn invalid_start_offset() -> Response {
         .into_response()
 }
 
-/// Payload JSON d'un item de board (format legacy exact).
-fn item_payload(item: &MediaBoardItem, asset: &MediaAsset) -> serde_json::Value {
-    serde_json::json!({
-        "id": item.id.to_canonical(),
-        "guildId": item.guild_id.as_str(),
-        "mediaAssetId": item.media_asset_id.to_canonical(),
-        "title": item.title,
-        "message": item.message,
-        "createdByName": item.created_by_name,
-        "createdAt": lc_domain::time::to_rfc3339_millis(item.created_at),
-        "displayDurationSec": item.display_duration_sec,
-        "displayScalePercent": item.display_scale_percent,
-        "startOffsetSec": item.start_offset_cs.map(start_offset_seconds_json),
-        "media": {
-            "id": asset.id.to_canonical(),
-            "kind": asset.kind.as_wire_str(),
-            "mime": asset.mime,
-            "durationSec": asset.duration_sec,
-            "width": asset.width,
-            "height": asset.height,
-            "isVertical": asset.is_vertical,
-            "sizeBytes": asset.size_bytes,
-            "sourceUrl": asset.source_url,
-            "edited": is_edited_asset(asset),
-        },
-    })
-}
-
 /// Whether the asset is an edited version of a link.
 ///
 /// The rendered bytes are content-addressed (`upload:sha256:…`) while the
 /// imported URL is kept as the display source, so the board can still find the
 /// card from that link without pretending the original cache entry is the
 /// edited media.
-fn is_edited_asset(asset: &MediaAsset) -> bool {
+fn is_edited_asset(asset: &BoardAsset) -> bool {
     asset.source_hash.starts_with("upload:sha256:") && is_http_source_url(&asset.source_url)
 }
 
@@ -2110,69 +2159,78 @@ fn item_not_found() -> Response {
     error(StatusCode::NOT_FOUND, "item_not_found")
 }
 
-/// B-03: map a joined `media_assets` row to a domain asset.
-fn joined_asset(
+/// Parses the text `column` of a board row, or reports the row as corrupt.
+fn parsed_column<T, E: std::fmt::Display>(
     raw: &sqlx::sqlite::SqliteRow,
-    prefix: &str,
-) -> lc_db::DbResult<Option<MediaAsset>> {
+    column: &'static str,
+    parse: impl FnOnce(&str) -> Result<T, E>,
+) -> lc_db::DbResult<T> {
     use sqlx::Row as _;
 
-    let id_raw: Option<String> =
-        raw.try_get::<Option<String>, _>(format!("{prefix}_id").as_str())?;
-    let Some(id_raw) = id_raw else {
+    let text: &str = raw.try_get(column)?;
+    parse(text).map_err(|error| corrupt_row(format!("{column} invalide ({text}): {error}")))
+}
+
+/// B-03: read the media of a board row.
+fn joined_asset(raw: &sqlx::sqlite::SqliteRow) -> lc_db::DbResult<BoardAsset> {
+    use sqlx::Row as _;
+
+    Ok(BoardAsset {
+        id: parsed_column(raw, "asset_id", MediaAssetId::parse)?,
+        source_hash: raw.try_get("asset_source_hash")?,
+        source_url: raw.try_get("asset_source_url")?,
+        kind: parsed_column(raw, "asset_kind", MediaKind::from_db_str)?,
+        mime: raw.try_get("asset_mime")?,
+        duration_sec: raw.try_get("asset_duration_sec")?,
+        width: raw.try_get("asset_width")?,
+        height: raw.try_get("asset_height")?,
+        is_vertical: raw.try_get::<i64, _>("asset_is_vertical")? != 0,
+        size_bytes: raw.try_get("asset_size_bytes")?,
+        status: parsed_column(raw, "asset_status", MediaStatus::from_db_str)?,
+        live_status: raw.try_get("asset_live_status")?,
+    })
+}
+
+/// Column names of a picture joined to a board row.
+///
+/// Written out rather than built from a prefix: they are read for every row
+/// of every page.
+struct PictureColumns {
+    id: &'static str,
+    width: &'static str,
+    height: &'static str,
+    size_bytes: &'static str,
+}
+
+const ARTWORK_COLUMNS: PictureColumns = PictureColumns {
+    id: "art_id",
+    width: "art_width",
+    height: "art_height",
+    size_bytes: "art_size_bytes",
+};
+
+const THUMBNAIL_COLUMNS: PictureColumns = PictureColumns {
+    id: "thumb_id",
+    width: "thumb_width",
+    height: "thumb_height",
+    size_bytes: "thumb_size_bytes",
+};
+
+/// B-03: read a picture of a board row, `None` when the join found none.
+fn joined_picture(
+    raw: &sqlx::sqlite::SqliteRow,
+    columns: &PictureColumns,
+) -> lc_db::DbResult<Option<BoardPicture>> {
+    use sqlx::Row as _;
+
+    if raw.try_get::<Option<&str>, _>(columns.id)?.is_none() {
         return Ok(None);
-    };
-    let created_at_ms: i64 = raw.try_get::<i64, _>(format!("{prefix}_created_at").as_str())?;
-    let expires_at_ms: i64 = raw.try_get::<i64, _>(format!("{prefix}_expires_at").as_str())?;
-    let last_accessed_at_ms: i64 =
-        raw.try_get::<i64, _>(format!("{prefix}_last_accessed_at").as_str())?;
-    let duration_sec: Option<i64> = raw.try_get(format!("{prefix}_duration_sec").as_str())?;
-    let duration_cs: Option<i64> = raw.try_get(format!("{prefix}_duration_cs").as_str())?;
-    let width: Option<i64> = raw.try_get(format!("{prefix}_width").as_str())?;
-    let height: Option<i64> = raw.try_get(format!("{prefix}_height").as_str())?;
-    let size_bytes: i64 = raw.try_get::<i64, _>(format!("{prefix}_size_bytes").as_str())?;
-    let is_vertical: i64 = raw.try_get::<i64, _>(format!("{prefix}_is_vertical").as_str())?;
-    let kind_raw: String = raw.try_get(format!("{prefix}_kind").as_str())?;
-    let status_raw: String = raw.try_get(format!("{prefix}_status").as_str())?;
-    let parse_error = |detail: String| corrupt_row(detail);
-
-    let id = MediaAssetId::parse(&id_raw)
-        .map_err(|error| parse_error(format!("{prefix}_id invalide ({id_raw}): {error}")))?;
-    let kind = lc_domain::enums::MediaKind::from_db_str(&kind_raw)
-        .map_err(|_| parse_error(format!("{prefix}_kind invalide ({kind_raw})")))?;
-    let status = lc_domain::enums::MediaStatus::from_db_str(&status_raw)
-        .map_err(|_| parse_error(format!("{prefix}_status invalide ({status_raw})")))?;
-    let created_at = lc_domain::time::ms_to_datetime(created_at_ms)
-        .ok_or_else(|| parse_error(format!("{prefix}_created_at invalide ({created_at_ms})")))?;
-    let expires_at = lc_domain::time::ms_to_datetime(expires_at_ms)
-        .ok_or_else(|| parse_error(format!("{prefix}_expires_at invalide ({expires_at_ms})")))?;
-    let last_accessed_at =
-        lc_domain::time::ms_to_datetime(last_accessed_at_ms).ok_or_else(|| {
-            parse_error(format!(
-                "{prefix}_last_accessed_at invalide ({last_accessed_at_ms})"
-            ))
-        })?;
-
-    Ok(Some(MediaAsset {
-        id,
-        source_hash: raw.try_get(format!("{prefix}_source_hash").as_str())?,
-        source_url: raw.try_get(format!("{prefix}_source_url").as_str())?,
-        source_title: raw.try_get(format!("{prefix}_source_title").as_str())?,
-        kind,
-        mime: raw.try_get(format!("{prefix}_mime").as_str())?,
-        duration_sec,
-        duration_cs,
-        width,
-        height,
-        is_vertical: is_vertical != 0,
-        crop: None,
-        storage_path: raw.try_get(format!("{prefix}_storage_path").as_str())?,
-        size_bytes,
-        status,
-        error: raw.try_get(format!("{prefix}_error").as_str())?,
-        last_accessed_at,
-        expires_at,
-        created_at,
+    }
+    Ok(Some(BoardPicture {
+        id: parsed_column(raw, columns.id, MediaAssetId::parse)?,
+        width: raw.try_get(columns.width)?,
+        height: raw.try_get(columns.height)?,
+        size_bytes: raw.try_get(columns.size_bytes)?,
     }))
 }
 
@@ -2279,31 +2337,14 @@ async fn load_board_page(
                 b.artwork_asset_id, b.artwork_on_overlay, b.display_duration_sec, b.display_scale_percent, \
                 b.start_offset_cs, \
                 a.id AS asset_id, a.source_hash AS asset_source_hash, a.source_url AS asset_source_url, \
-                a.source_title AS asset_source_title, a.kind AS asset_kind, a.mime AS asset_mime, \
-                a.duration_sec AS asset_duration_sec, a.duration_cs AS asset_duration_cs, \
+                a.kind AS asset_kind, a.mime AS asset_mime, a.duration_sec AS asset_duration_sec, \
                 a.width AS asset_width, a.height AS asset_height, \
-                a.is_vertical AS asset_is_vertical, a.storage_path AS asset_storage_path, \
-                a.size_bytes AS asset_size_bytes, a.status AS asset_status, a.error AS asset_error, \
-                a.last_accessed_at AS asset_last_accessed_at, a.expires_at AS asset_expires_at, \
-                a.created_at AS asset_created_at, a.live_status AS asset_live_status, \
-                art.id AS art_id, art.source_hash AS art_source_hash, art.source_url AS art_source_url, \
-                art.source_title AS art_source_title, art.kind AS art_kind, art.mime AS art_mime, \
-                art.duration_sec AS art_duration_sec, art.duration_cs AS art_duration_cs, \
-                art.width AS art_width, art.height AS art_height, \
-                art.is_vertical AS art_is_vertical, art.storage_path AS art_storage_path, \
-                art.size_bytes AS art_size_bytes, art.status AS art_status, art.error AS art_error, \
-                art.last_accessed_at AS art_last_accessed_at, art.expires_at AS art_expires_at, \
-                art.created_at AS art_created_at, \
-                thumb.id AS thumb_id, thumb.source_hash AS thumb_source_hash, \
-                thumb.source_url AS thumb_source_url, thumb.source_title AS thumb_source_title, \
-                thumb.kind AS thumb_kind, thumb.mime AS thumb_mime, \
-                thumb.duration_sec AS thumb_duration_sec, thumb.duration_cs AS thumb_duration_cs, \
-                thumb.width AS thumb_width, \
-                thumb.height AS thumb_height, thumb.is_vertical AS thumb_is_vertical, \
-                thumb.storage_path AS thumb_storage_path, thumb.size_bytes AS thumb_size_bytes, \
-                thumb.status AS thumb_status, thumb.error AS thumb_error, \
-                thumb.last_accessed_at AS thumb_last_accessed_at, thumb.expires_at AS thumb_expires_at, \
-                thumb.created_at AS thumb_created_at \
+                a.is_vertical AS asset_is_vertical, a.size_bytes AS asset_size_bytes, \
+                a.status AS asset_status, a.live_status AS asset_live_status, \
+                art.id AS art_id, art.width AS art_width, art.height AS art_height, \
+                art.size_bytes AS art_size_bytes, \
+                thumb.id AS thumb_id, thumb.width AS thumb_width, thumb.height AS thumb_height, \
+                thumb.size_bytes AS thumb_size_bytes \
            FROM media_board_items b \
            JOIN media_assets a ON a.id = b.media_asset_id \
            LEFT JOIN guild_members author_member \
@@ -2372,12 +2413,10 @@ async fn load_board_page(
         };
         rows.push(BoardRow {
             item,
-            asset: joined_asset(&raw, "asset")?,
-            artwork: joined_asset(&raw, "art")?,
-            thumbnail: joined_asset(&raw, "thumb")?,
-            live_status: raw.try_get("asset_live_status")?,
+            asset: joined_asset(&raw)?,
+            artwork: joined_picture(&raw, &ARTWORK_COLUMNS)?,
+            thumbnail: joined_picture(&raw, &THUMBNAIL_COLUMNS)?,
             created_by_member_id: raw.try_get("created_by_member_id")?,
-            author: None,
         });
     }
     Ok(rows)
@@ -2417,18 +2456,40 @@ async fn count_board_rows(
 /// Ligne de board paginée en SQL : item et assets joints en une seule requête.
 struct BoardRow {
     item: MediaBoardItem,
-    /// Asset principal (joint en SQL), absent si la ligne est orpheline.
-    asset: Option<MediaAsset>,
+    /// Le média lui-même.
+    asset: BoardAsset,
     /// Illustration prête, si elle existe.
-    artwork: Option<MediaAsset>,
+    artwork: Option<BoardPicture>,
     /// Miniature de la vidéo (couverture prête), si elle existe.
-    thumbnail: Option<MediaAsset>,
-    /// Last status of a live (`ONLINE` / `OFFLINE`), `None` otherwise.
-    live_status: Option<String>,
+    thumbnail: Option<BoardPicture>,
     /// Membre auteur (`media_board_items.created_by_member_id`), s'il est connu.
     created_by_member_id: Option<String>,
-    /// Auteur résolu pour l'affichage (voir [`BoardAuthors`]).
-    author: Option<BoardAuthor>,
+}
+
+/// The columns of a media that the board shows, and only those: a page reads
+/// them up to 200 times.
+struct BoardAsset {
+    id: MediaAssetId,
+    source_hash: String,
+    source_url: String,
+    kind: MediaKind,
+    mime: String,
+    duration_sec: Option<i64>,
+    width: Option<i64>,
+    height: Option<i64>,
+    is_vertical: bool,
+    size_bytes: i64,
+    status: MediaStatus,
+    /// Last status of a live (`ONLINE` / `OFFLINE`), `None` otherwise.
+    live_status: Option<String>,
+}
+
+/// A picture joined to a board row. The page query only joins ready ones.
+struct BoardPicture {
+    id: MediaAssetId,
+    width: Option<i64>,
+    height: Option<i64>,
+    size_bytes: i64,
 }
 
 /// Auteur canonique d'un média du board.
@@ -3101,7 +3162,14 @@ mod tests {
         query: ListQuery,
     ) -> Result<serde_json::Value, axum::response::Response> {
         let actor = ActorInfo::from_auth(state, &auth(client, member));
-        list_items_payload(state, &actor, &query).await
+        let page = list_items_payload(state, &actor, &query).await?;
+        let body = serde_json::to_value(&page).expect("JSON");
+        // Same bytes as the tree of values: keys stay in alphabetical order.
+        assert_eq!(
+            serde_json::to_string(&page).expect("JSON"),
+            body.to_string()
+        );
+        Ok(body)
     }
 
     async fn list(
@@ -3122,7 +3190,9 @@ mod tests {
         item_id: &str,
     ) -> Result<serde_json::Value, axum::response::Response> {
         let actor = ActorInfo::from_auth(state, &auth(client, member));
-        get_item_payload(state, &actor, item_id).await
+        get_item_payload(state, &actor, item_id)
+            .await
+            .map(|entry| serde_json::to_value(entry).expect("JSON"))
     }
 
     async fn response_json(response: axum::response::Response) -> serde_json::Value {
@@ -3988,6 +4058,252 @@ mod tests {
         let image_media = body["items"][0]["mediaUrl"].as_str().expect("mediaUrl");
         let image_card = body["items"][0]["card"]["url"].as_str().expect("card url");
         assert_eq!(image_card.split('?').nth(1), image_media.split('?').nth(1));
+    }
+
+    /// The exact object of every kind of media, field by field: the overlay,
+    /// the extension, the Android app and the admin console all read it.
+    #[tokio::test]
+    async fn board_list_keeps_the_exact_json_of_every_kind_of_media() {
+        let dir = TempDir::new().expect("tempdir");
+        let (state, db, client) = harness(dir.path()).await;
+        let picture = insert_asset(&db, dir.path(), "picture.png", MediaKind::Image).await;
+        let mut expected = Vec::new();
+        for (index, kind) in [
+            MediaKind::Video,
+            MediaKind::Audio,
+            MediaKind::Image,
+            MediaKind::Live,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let asset = insert_asset(&db, dir.path(), &format!("media-{index}"), kind).await;
+            sqlx::query(
+                "UPDATE media_assets SET width = 640, height = 360, is_vertical = 1, \
+                 cover_asset_id = ?, live_status = 'ONLINE' WHERE id = ?",
+            )
+            .bind(picture.id.to_canonical())
+            .bind(asset.id.to_canonical())
+            .execute(db.pool())
+            .await
+            .expect("dimensions");
+            let item = insert_item(
+                &db,
+                &asset,
+                Some("Titre \"é\""),
+                None,
+                Some("Alice"),
+                fixed_now() - TimeDuration::minutes(i64::try_from(index).expect("index")),
+            )
+            .await;
+            db.media_board()
+                .set_artwork(item, Some(picture.id))
+                .await
+                .expect("illustration");
+            sqlx::query(
+                "UPDATE media_board_items SET artwork_on_overlay = 1, display_duration_sec = 7, \
+                 display_scale_percent = 150, start_offset_cs = ? WHERE id = ?",
+            )
+            .bind([125_i64, 200][index % 2])
+            .bind(item.to_canonical())
+            .execute(db.pool())
+            .await
+            .expect("réglages");
+
+            let expires_at =
+                crate::media_url::board_url_expiry(fixed_now().unix_timestamp().unsigned_abs());
+            let url = |id: MediaAssetId, suffix: &str| {
+                let (id, client_id) = (id.to_canonical(), client.id.to_canonical());
+                let signature = crate::media_url::sign_board(
+                    b"secret-de-test-overlay",
+                    &id,
+                    &client_id,
+                    expires_at,
+                )
+                .expect("signature");
+                format!("http://127.0.0.1:8099/overlay/media-board/media/{id}{suffix}?clientId={client_id}&exp={expires_at}&sig={signature}")
+            };
+            let created_at = [
+                "2026-11-10T12:00:00.000Z",
+                "2026-11-10T11:59:00.000Z",
+                "2026-11-10T11:58:00.000Z",
+                "2026-11-10T11:57:00.000Z",
+            ][index];
+            let is_live = kind == MediaKind::Live;
+            let card = match kind {
+                MediaKind::Video | MediaKind::Audio => Some(picture.id),
+                MediaKind::Image => Some(asset.id),
+                MediaKind::Live => None,
+            };
+            expected.push(json!({
+                "id": item.to_canonical(),
+                "guildId": guild().as_str(),
+                "mediaAssetId": asset.id.to_canonical(),
+                "title": "Titre \"é\"",
+                "message": null,
+                "createdByName": "Alice",
+                "createdByMemberId": null,
+                "createdByAuthorId": "name:Alice",
+                "createdAt": created_at,
+                "displayDurationSec": 7,
+                "displayScalePercent": 150,
+                "startOffsetSec": if index % 2 == 0 { json!(1.25) } else { json!(2) },
+                "media": {
+                    "id": asset.id.to_canonical(),
+                    "kind": kind.as_wire_str(),
+                    "mime": "video/mp4",
+                    "durationSec": 30,
+                    "width": 640,
+                    "height": 360,
+                    "isVertical": true,
+                    "sizeBytes": 5,
+                    "sourceUrl": format!("https://example.test/media-{index}"),
+                    "edited": false,
+                },
+                "mediaUrl": (!is_live).then(|| url(asset.id, "")),
+                "mediaUrlExpiresAt": expires_at * 1000,
+                "processing": false,
+                "failed": false,
+                "canEdit": false,
+                "artwork": {"url": url(picture.id, ""), "width": null, "height": null},
+                "thumbnail": (kind == MediaKind::Video).then(|| json!({
+                    "url": url(picture.id, ""), "width": null, "height": null, "version": 5,
+                })),
+                "card": card.map(|id| json!({"url": url(id, "/card"), "version": 5})),
+                "artworkOnOverlay": true,
+                "favorite": false,
+                "liveStatus": is_live.then_some("online"),
+            }));
+        }
+
+        let body = list(&state, &client, None, query(None, None, None)).await;
+        assert_eq!(
+            body,
+            json!({"items": expected, "nextCursor": null, "total": 4, "limit": 50})
+        );
+    }
+
+    /// A picture still in progress, or that failed, is never announced: the
+    /// overlay would load a file that does not exist.
+    #[tokio::test]
+    async fn board_list_announces_no_picture_that_is_not_ready() {
+        for status in [MediaStatus::Processing, MediaStatus::Failed] {
+            let dir = TempDir::new().expect("tempdir");
+            let (state, db, client) = harness(dir.path()).await;
+            let picture = insert_asset(&db, dir.path(), "picture.png", MediaKind::Image).await;
+            for (index, kind) in [MediaKind::Video, MediaKind::Audio, MediaKind::Image]
+                .into_iter()
+                .enumerate()
+            {
+                let asset = insert_asset(&db, dir.path(), &format!("media-{index}"), kind).await;
+                db.media_assets()
+                    .set_cover(asset.id, Some(picture.id))
+                    .await
+                    .expect("couverture");
+                let item = insert_item(&db, &asset, None, None, None, fixed_now()).await;
+                db.media_board()
+                    .set_artwork(item, Some(picture.id))
+                    .await
+                    .expect("illustration");
+                if kind == MediaKind::Image {
+                    db.media_assets()
+                        .update_status(asset.id, status, None)
+                        .await
+                        .expect("statut");
+                }
+            }
+            db.media_assets()
+                .update_status(picture.id, status, None)
+                .await
+                .expect("statut");
+
+            let body = list(&state, &client, None, query(None, None, None)).await;
+            let items = body["items"].as_array().expect("items");
+            assert_eq!(items.len(), 3);
+            for item in items {
+                for field in ["artwork", "thumbnail", "card"] {
+                    assert_eq!(
+                        item.get(field),
+                        Some(&json!(null)),
+                        "{status:?} {field}: {item}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// What a media does not have is sent as `null`, never left out.
+    #[tokio::test]
+    async fn board_list_sends_null_for_everything_a_media_lacks() {
+        let dir = TempDir::new().expect("tempdir");
+        let (state, db, client) = harness(dir.path()).await;
+        let first = insert_asset(&db, dir.path(), "first.mp3", MediaKind::Audio).await;
+        insert_item(&db, &first, None, None, None, fixed_now()).await;
+        let bare = insert_asset(&db, dir.path(), "bare.mp3", MediaKind::Audio).await;
+        sqlx::query("UPDATE media_assets SET duration_sec = NULL, duration_cs = NULL WHERE id = ?")
+            .bind(bare.id.to_canonical())
+            .execute(db.pool())
+            .await
+            .expect("durée");
+        let earlier = fixed_now() - TimeDuration::minutes(1);
+        let item = insert_item(&db, &bare, None, None, None, earlier).await;
+
+        let cursor = next_cursor(&list(&state, &client, None, query(None, Some("1"), None)).await);
+        let body = list(
+            &state,
+            &client,
+            None,
+            query(None, Some("1"), cursor.as_deref()),
+        )
+        .await;
+        let entry = &body["items"][0];
+        assert_eq!(
+            body,
+            json!({
+                "items": [{
+                    "id": item.to_canonical(),
+                    "guildId": guild().as_str(),
+                    "mediaAssetId": bare.id.to_canonical(),
+                    "title": null,
+                    "message": null,
+                    "createdByName": null,
+                    "createdByMemberId": null,
+                    "createdByAuthorId": null,
+                    "createdAt": "2026-11-10T11:59:00.000Z",
+                    "displayDurationSec": null,
+                    "displayScalePercent": null,
+                    "startOffsetSec": null,
+                    "media": {
+                        "id": bare.id.to_canonical(),
+                        "kind": "audio",
+                        "mime": "video/mp4",
+                        "durationSec": null,
+                        "width": null,
+                        "height": null,
+                        "isVertical": false,
+                        "sizeBytes": 5,
+                        "sourceUrl": "https://example.test/bare.mp3",
+                        "edited": false,
+                    },
+                    // Signed values: their content is checked above.
+                    "mediaUrl": entry["mediaUrl"].as_str().expect("mediaUrl"),
+                    "mediaUrlExpiresAt": entry["mediaUrlExpiresAt"].as_u64().expect("expiration"),
+                    "processing": false,
+                    "failed": false,
+                    "canEdit": false,
+                    "artwork": null,
+                    "thumbnail": null,
+                    "card": null,
+                    "artworkOnOverlay": false,
+                    "favorite": false,
+                    "liveStatus": null,
+                }],
+                "nextCursor": null,
+                // Only the first page counts.
+                "total": null,
+                "limit": 1,
+            })
+        );
     }
 
     /// Applique une matrice de droits connue au serveur de test.

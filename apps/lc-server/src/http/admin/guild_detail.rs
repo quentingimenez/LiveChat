@@ -42,7 +42,9 @@ fn parse_guild_id(raw: &str) -> Result<GuildId, AdminError> {
 /// Error responses produced by the extracted overlay logic are returned
 /// untouched, so the status and `{"error": code, "message": phrase}` body stay
 /// identical.
-fn to_admin_response(result: Result<Value, Response>) -> Result<Response, AdminError> {
+fn to_admin_response(
+    result: Result<impl serde::Serialize, Response>,
+) -> Result<Response, AdminError> {
     match result {
         Ok(payload) => Ok(Json(payload).into_response()),
         Err(response) => Ok(response),

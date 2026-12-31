@@ -84,7 +84,6 @@ use lc_domain::{
     GuildId, GuildMember, GuildMemberId, GuildRole, OverlayClient, OverlayClientId, Permission,
 };
 use lc_protocol::{close_code, close_reason};
-use serde_json::Value;
 use time::UtcDateTime;
 use tracing::{error, info, warn};
 
@@ -555,7 +554,7 @@ fn db(state: &AppState) -> Result<&lc_db::Db, Response> {
 }
 
 /// Réponse JSON applicative.
-fn json_response(status: StatusCode, body: Value) -> Response {
+fn json_response(status: StatusCode, body: impl serde::Serialize) -> Response {
     (status, Json(body)).into_response()
 }
 

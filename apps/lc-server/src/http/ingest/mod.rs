@@ -35,6 +35,8 @@ pub mod file;
 pub mod pair;
 #[cfg(test)]
 mod progressive_tests;
+#[cfg(test)]
+mod sql_tests;
 pub mod status;
 pub mod submit;
 mod task;

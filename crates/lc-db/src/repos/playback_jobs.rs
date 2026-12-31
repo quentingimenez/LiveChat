@@ -5,6 +5,8 @@
 //! plusieurs workers/tasks sans jamais démarrer deux fois le même job ni deux
 //! jobs en parallèle sur une même guilde.
 
+use std::sync::LazyLock;
+
 use lc_domain::entities::PlaybackJob;
 use lc_domain::enums::{JobSource, JobStatus};
 use lc_domain::ids::{GuildId, MediaAssetId, PlaybackJobId};
@@ -18,6 +20,44 @@ use crate::convert::{
 use crate::error::{DbError, DbResult};
 
 const TABLE: &str = "playback_jobs";
+
+/// Insertion d'un job, position dans la file comprise.
+///
+/// La position est `MAX(queue_position) + 1` sur toute la guilde (1 si elle est
+/// vide), calculée dans l'écriture : deux créations concurrentes ne peuvent pas
+/// lire le même maximum.
+///
+/// L'index est `(guild_id, status, queue_position)` : un `MAX` sur la guilde
+/// seule en lit toutes les lignes, historique des 72 h compris. Le maximum de
+/// **chaque statut** est la dernière entrée de sa plage d'index, lue
+/// directement. Les statuts viennent de [`JobStatus::ALL`] : un statut ajouté
+/// à l'enum est compté sans rien changer ici.
+///
+/// Paramètres numérotés, tous : `?2` (la guilde) sert plusieurs fois, et sqlx
+/// ne sait pas mêler `?` et `?N`.
+static INSERT_SQL: LazyLock<String> = LazyLock::new(|| {
+    let highest_per_status = JobStatus::ALL
+        .iter()
+        .map(|status| {
+            format!(
+                "SELECT MAX(queue_position) AS highest FROM playback_jobs \
+                 WHERE guild_id = ?2 AND status = '{}'",
+                status.as_db_str()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" UNION ALL ");
+    format!(
+        "INSERT INTO playback_jobs ( \
+            id, guild_id, media_asset_id, text, show_text, author_name, author_image, \
+            duration_sec, duration_cs, source, status, resume_offset_sec, start_offset_cs, \
+            last_playback_state_at, submission_date, execution_date, scheduled_at, \
+            started_at, finished_at, queue_position \
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, \
+            ?17, ?18, ?19, \
+            (SELECT COALESCE(MAX(highest), 0) + 1 FROM ({highest_per_status})))"
+    )
+});
 
 /// Ligne SQLite de `playback_jobs`.
 #[derive(Debug, sqlx::FromRow)]
@@ -93,46 +133,31 @@ impl PlaybackJobsRepository {
     ///
     /// Le job reçoit la position `MAX(queue_position) + 1` de sa guilde : il
     /// passe derrière les jobs déjà en file, y compris après un
-    /// réordonnancement. Deux créations concurrentes peuvent obtenir la même
-    /// position ; l'ordre retombe alors sur `submission_date` puis `id`.
+    /// réordonnancement. Lecture du maximum et insertion sont une seule
+    /// écriture : deux créations concurrentes ont des positions distinctes.
     pub async fn create(&self, job: &PlaybackJob) -> DbResult<()> {
-        let next_position = sqlx::query_scalar::<_, i64>(
-            "SELECT COALESCE(MAX(queue_position), 0) + 1 FROM playback_jobs \
-             WHERE guild_id = ?",
-        )
-        .bind(job.guild_id.as_str())
-        .fetch_one(&self.pool)
-        .await?;
-        sqlx::query(
-            "INSERT INTO playback_jobs ( \
-                id, guild_id, media_asset_id, text, show_text, author_name, author_image, \
-                duration_sec, duration_cs, source, status, resume_offset_sec, start_offset_cs, \
-                last_playback_state_at, submission_date, execution_date, scheduled_at, \
-                started_at, finished_at, queue_position \
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(job.id.to_canonical())
-        .bind(job.guild_id.as_str())
-        .bind(job.media_asset_id.map(|id| id.to_canonical()))
-        .bind(job.text.as_deref())
-        .bind(to_bool(job.show_text))
-        .bind(job.author_name.as_deref())
-        .bind(job.author_image.as_deref())
-        .bind(job.duration_sec)
-        .bind(job.duration_cs)
-        .bind(job.source.as_db_str())
-        .bind(job.status.as_db_str())
-        .bind(job.resume_offset_sec)
-        .bind(job.start_offset_cs)
-        .bind(to_opt_ms(job.last_playback_state_at))
-        .bind(to_ms(job.submission_date))
-        .bind(to_ms(job.execution_date))
-        .bind(to_ms(job.scheduled_at))
-        .bind(to_opt_ms(job.started_at))
-        .bind(to_opt_ms(job.finished_at))
-        .bind(next_position)
-        .execute(&self.pool)
-        .await?;
+        sqlx::query(INSERT_SQL.as_str())
+            .bind(job.id.to_canonical())
+            .bind(job.guild_id.as_str())
+            .bind(job.media_asset_id.map(|id| id.to_canonical()))
+            .bind(job.text.as_deref())
+            .bind(to_bool(job.show_text))
+            .bind(job.author_name.as_deref())
+            .bind(job.author_image.as_deref())
+            .bind(job.duration_sec)
+            .bind(job.duration_cs)
+            .bind(job.source.as_db_str())
+            .bind(job.status.as_db_str())
+            .bind(job.resume_offset_sec)
+            .bind(job.start_offset_cs)
+            .bind(to_opt_ms(job.last_playback_state_at))
+            .bind(to_ms(job.submission_date))
+            .bind(to_ms(job.execution_date))
+            .bind(to_ms(job.scheduled_at))
+            .bind(to_opt_ms(job.started_at))
+            .bind(to_opt_ms(job.finished_at))
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 
@@ -279,6 +304,32 @@ impl PlaybackJobsRepository {
         .fetch_all(&self.pool)
         .await?;
         rows.into_iter().map(PlaybackJobRow::into_entity).collect()
+    }
+
+    /// Liste les jobs `PLAYING` d'une guilde, du démarrage le plus ancien au
+    /// plus récent (`started_at ASC`, puis `id ASC`).
+    ///
+    /// L'index `idx_playback_jobs_single_playing` en garantit au plus un ; la
+    /// liste existe pour que le moteur puisse réparer l'anomalie.
+    ///
+    /// Un identifiant illisible est une erreur de validation du domaine. Un
+    /// identifiant lisible mais non canonique est ignoré : toutes les écritures
+    /// visent la forme canonique, aucune ne pourrait terminer ce job.
+    pub async fn list_playing_by_guild(&self, guild_id: &GuildId) -> DbResult<Vec<PlaybackJob>> {
+        let rows = sqlx::query_as::<_, PlaybackJobRow>(
+            "SELECT * FROM playback_jobs WHERE guild_id = ? AND status = 'PLAYING' \
+             ORDER BY started_at ASC, id ASC",
+        )
+        .bind(guild_id.as_str())
+        .fetch_all(&self.pool)
+        .await?;
+        let mut jobs = Vec::with_capacity(rows.len());
+        for row in rows {
+            if PlaybackJobId::parse(&row.id)?.to_canonical() == row.id {
+                jobs.push(row.into_entity()?);
+            }
+        }
+        Ok(jobs)
     }
 
     /// Compte les jobs d'un statut donné (toutes guildes).

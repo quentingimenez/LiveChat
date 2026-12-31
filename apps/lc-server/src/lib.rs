@@ -42,6 +42,8 @@ pub mod runtime;
 pub mod shutdown;
 #[cfg(all(test, unix))]
 pub(crate) mod test_script;
+#[cfg(test)]
+pub(crate) mod test_sql;
 pub mod wiring;
 pub mod ws;
 

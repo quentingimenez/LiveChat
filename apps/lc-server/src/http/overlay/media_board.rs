@@ -2794,12 +2794,7 @@ fn coerce_flag(value: Option<&serde_json::Value>) -> bool {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-    use std::collections::HashMap;
-    use std::sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc, Mutex, OnceLock,
-    };
-    use std::thread::ThreadId;
+    use std::sync::Arc;
 
     use lc_domain::rights::{Action, RightsRole, RightsTable, Surface};
     use lc_domain::{
@@ -2810,168 +2805,6 @@ mod tests {
     use serde_json::json;
     use tempfile::TempDir;
     use time::{Duration as TimeDuration, UtcDateTime};
-    use tracing::dispatcher::Dispatch;
-    use tracing_subscriber::layer::{Context, SubscriberExt};
-    use tracing_subscriber::Layer;
-
-    /// Compteurs SQL d'une seule connexion (celle du test qui les a attachés).
-    #[derive(Default)]
-    struct SqlCounts {
-        asset_lookups: AtomicUsize,
-        statements: AtomicUsize,
-    }
-
-    /// Répartition des événements `sqlx::query` par connexion.
-    ///
-    /// sqlx-sqlite journalise chaque requête depuis le thread dédié de sa
-    /// connexion. `cargo test` lance tous les tests dans un seul processus :
-    /// un compteur global additionne donc le SQL des tests voisins (observé :
-    /// 55 « lookups » sur une page qui n'en fait aucun). Chaque test marque sa
-    /// connexion avec une requête jeton ; le thread qui la journalise est
-    /// alors rattaché aux compteurs de ce test, et lui seul.
-    #[derive(Default)]
-    struct SqlProbeRegistry {
-        pending: Mutex<HashMap<String, Arc<SqlCounts>>>,
-        by_thread: Mutex<HashMap<ThreadId, Arc<SqlCounts>>>,
-    }
-
-    const SQL_PROBE_MARKER: &str = "lc_sql_probe_";
-    /// La requête du N+1 legacy (~2 fois par item), absente de la liste paginée.
-    const ASSET_LOOKUP_SQL: &str = "FROM media_assets WHERE id = ?";
-
-    struct SqlProbeLayer(Arc<SqlProbeRegistry>);
-
-    impl<S: tracing::Subscriber> Layer<S> for SqlProbeLayer {
-        fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
-            // Pas de filtre de niveau : une requête lente (≥ 1 s sous charge)
-            // est journalisée en WARN par sqlx et doit compter aussi.
-            if event.metadata().target() != "sqlx::query" {
-                return;
-            }
-            /// `db.statement` porte le SQL complet, `summary` ses premiers mots
-            /// (et tout le SQL quand il est court) : on lit les deux.
-            #[derive(Default)]
-            struct StatementVisitor(String);
-            impl StatementVisitor {
-                fn push(&mut self, field: &tracing::field::Field, text: &str) {
-                    if matches!(field.name(), "db.statement" | "summary") {
-                        self.0.push_str(text);
-                        self.0.push('\n');
-                    }
-                }
-            }
-            impl tracing::field::Visit for StatementVisitor {
-                fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
-                    self.push(field, value);
-                }
-                fn record_debug(
-                    &mut self,
-                    field: &tracing::field::Field,
-                    value: &dyn std::fmt::Debug,
-                ) {
-                    self.push(field, &format!("{value:?}"));
-                }
-            }
-            let mut visitor = StatementVisitor::default();
-            event.record(&mut visitor);
-            let statement = visitor.0;
-            let thread = std::thread::current().id();
-
-            if let Some(position) = statement.find(SQL_PROBE_MARKER) {
-                let token: String = statement[position..]
-                    .chars()
-                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                    .collect();
-                let counts = self.0.pending.lock().expect("jetons SQL").remove(&token);
-                if let Some(counts) = counts {
-                    self.0
-                        .by_thread
-                        .lock()
-                        .expect("threads SQL")
-                        .insert(thread, counts);
-                }
-                return;
-            }
-            let counts = self
-                .0
-                .by_thread
-                .lock()
-                .expect("threads SQL")
-                .get(&thread)
-                .cloned();
-            if let Some(counts) = counts {
-                counts.statements.fetch_add(1, Ordering::SeqCst);
-                if statement.contains(ASSET_LOOKUP_SQL) {
-                    counts.asset_lookups.fetch_add(1, Ordering::SeqCst);
-                }
-            }
-        }
-    }
-
-    /// Installé une seule fois avec un filtre DEBUG pour rendre les événements
-    /// sqlx visibles.
-    fn sql_probe_registry() -> Arc<SqlProbeRegistry> {
-        static REGISTRY: OnceLock<Arc<SqlProbeRegistry>> = OnceLock::new();
-        REGISTRY
-            .get_or_init(|| {
-                let registry = Arc::new(SqlProbeRegistry::default());
-                let subscriber = tracing_subscriber::registry()
-                    .with(SqlProbeLayer(registry.clone()))
-                    .with(tracing_subscriber::filter::LevelFilter::DEBUG);
-                tracing::dispatcher::set_global_default(Dispatch::new(subscriber))
-                    .expect("subscriber SQL global");
-                registry
-            })
-            .clone()
-    }
-
-    /// Compte le SQL de l'unique connexion d'une base en mémoire
-    /// (`Db::open_in_memory` force une connexion, donc un seul thread).
-    struct SqlProbe(Arc<SqlCounts>);
-
-    impl SqlProbe {
-        async fn attach(db: &lc_db::Db) -> Self {
-            assert_eq!(
-                db.pool().options().get_max_connections(),
-                1,
-                "la sonde SQL suit une seule connexion"
-            );
-            let registry = sql_probe_registry();
-            let counts = Arc::new(SqlCounts::default());
-            let token = format!("{SQL_PROBE_MARKER}{}", uuid::Uuid::new_v4().simple());
-            registry
-                .pending
-                .lock()
-                .expect("jetons SQL")
-                .insert(token.clone(), counts.clone());
-            sqlx::query(&format!("SELECT 1 AS {token} WHERE 1 = 1"))
-                .execute(db.pool())
-                .await
-                .expect("requête jeton");
-            assert!(
-                !registry
-                    .pending
-                    .lock()
-                    .expect("jetons SQL")
-                    .contains_key(&token),
-                "la requête jeton n'a pas été journalisée (instrumentation cassée)"
-            );
-            Self(counts)
-        }
-
-        fn reset(&self) {
-            self.0.asset_lookups.store(0, Ordering::SeqCst);
-            self.0.statements.store(0, Ordering::SeqCst);
-        }
-
-        fn asset_lookups(&self) -> usize {
-            self.0.asset_lookups.load(Ordering::SeqCst)
-        }
-
-        fn statements(&self) -> usize {
-            self.0.statements.load(Ordering::SeqCst)
-        }
-    }
 
     use super::super::auth::{hash_token, AuthedOverlayClient};
     use super::{
@@ -2984,6 +2817,7 @@ mod tests {
     use crate::config::Config;
     use crate::http::overlay::ActorInfo;
     use crate::shutdown::Shutdown;
+    use crate::test_sql::SqlProbe;
 
     fn fixed_now() -> UtcDateTime {
         time::macros::utc_datetime!(2026-11-10 12:00:00)

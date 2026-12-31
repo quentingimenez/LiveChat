@@ -83,20 +83,22 @@ pub async fn resolve(state: &AppState, headers: &HeaderMap) -> MediaServiceResul
             // L'expiration est calculée par inactivité (aucune migration) :
             // un client inutilisable est refusé AVANT tout heartbeat, pour ne
             // pas le ressusciter par une simple écriture de `last_seen_at`.
-            match classify_client(client, state.clock.now()) {
+            let now = state.clock.now();
+            match classify_client(client, now) {
                 IngestAuth::Client(client) => {
-                    // Heartbeat applicatif : une erreur d'écriture ne doit pas
-                    // refuser une requête authentifiée valide.
-                    if let Err(error) = db
-                        .ingest_clients()
-                        .touch_last_seen(client.id, state.clock.now())
-                        .await
-                    {
-                        tracing::warn!(
-                            error = %error,
-                            client_id = %client.id.to_canonical(),
-                            "impossible de mettre à jour last_seen_at du client d'ingestion"
-                        );
+                    // Heartbeat applicatif, au plus une écriture par minute
+                    // (décidée sur la ligne déjà lue) : une erreur d'écriture
+                    // ne doit pas refuser une requête authentifiée valide.
+                    if client.is_touch_due(now) {
+                        if let Err(error) =
+                            db.ingest_clients().touch_last_seen(client.id, now).await
+                        {
+                            tracing::warn!(
+                                error = %error,
+                                client_id = %client.id.to_canonical(),
+                                "impossible de mettre à jour last_seen_at du client d'ingestion"
+                            );
+                        }
                     }
                     Ok(IngestAuth::Client(client))
                 }
@@ -117,7 +119,7 @@ pub async fn resolve(state: &AppState, headers: &HeaderMap) -> MediaServiceResul
 /// statut et le même code à un jeton inconnu (`401 unauthorized`), expiré
 /// (`401 ingest_token_expired`) ou à une ingestion désactivée
 /// (`503 ingest_api_disabled`). Un client authentifié a déjà vu son
-/// `last_seen_at` rafraîchi par [`resolve`].
+/// `last_seen_at` rafraîchi par [`resolve`] (au plus une fois par minute).
 pub async fn require_client(
     state: &AppState,
     headers: &HeaderMap,

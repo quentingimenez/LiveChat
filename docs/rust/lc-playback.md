@@ -27,7 +27,6 @@ sont des paramètres génériques, et les tests utilisent `FixedClock` + `FakeSi
 
 | Primitive manquante | Impact |
 |---|---|
-| lister les jobs `PLAYING` d'une guilde dans l'ordre de démarrage | watchdog / anomalie multi-`PLAYING` |
 | libération groupée des jobs `PLAYING` d'une guilde (arrêt global) | `stop.request` sans `jobId` |
 | écriture de `duration_sec` / `execution_date` au dispatch | durée effective calculée au dispatch |
 

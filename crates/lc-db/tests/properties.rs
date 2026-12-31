@@ -323,3 +323,103 @@ fn finish_and_requeue_report_missing_jobs_as_no_op() {
         _ => panic!("requeue on an existing job must be Ok(true)"),
     }
 }
+
+/// A stored job for the queue position property: guild index, status index,
+/// position, and whether the retention purge removes it before the creation.
+type StoredJob = (usize, usize, i64, bool);
+
+fn stored_job_strategy() -> impl Strategy<Value = StoredJob> {
+    // Reordering rewrites positions from 1, migrated rows are at 0: ties and
+    // small values are the common case, not only an increasing sequence.
+    let position = prop_oneof![4 => 0i64..6, 1 => -3i64..=0, 1 => 1i64..=1_000_000_000_000];
+    (0usize..2, 0..JobStatus::ALL.len(), position, any::<bool>())
+}
+
+/// Stores `jobs`, purges the marked ones, then creates one job per guild and
+/// compares its position with the formula over the whole guild
+/// (`MAX(queue_position) + 1`, 1 when it is empty).
+fn check_next_position(jobs: &[StoredJob]) -> Result<(), TestCaseError> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("current-thread tokio runtime");
+    let now = common::now();
+    let guilds = [
+        common::guild("100000000000000007"),
+        common::guild("100000000000000008"),
+    ];
+    runtime.block_on(async {
+        let db = common::memory_db().await;
+        let mut playing = [false; 2];
+        for (guild, status, position, purged) in jobs {
+            let mut job = common::sample_job(&guilds[*guild], now);
+            job.status = JobStatus::ALL[*status];
+            if job.status == JobStatus::Playing && std::mem::replace(&mut playing[*guild], true) {
+                // At most one PLAYING job per guild.
+                job.status = JobStatus::Pending;
+            }
+            db.playback_jobs().create(&job).await.expect("stored job");
+            sqlx::query("UPDATE playback_jobs SET queue_position = ? WHERE id = ?")
+                .bind(position)
+                .bind(job.id.to_canonical())
+                .execute(db.pool())
+                .await
+                .expect("stored position");
+            if *purged {
+                sqlx::query("DELETE FROM playback_jobs WHERE id = ?")
+                    .bind(job.id.to_canonical())
+                    .execute(db.pool())
+                    .await
+                    .expect("purge");
+            }
+        }
+        for guild in &guilds {
+            let expected: i64 = sqlx::query_scalar(
+                "SELECT COALESCE(MAX(queue_position), 0) + 1 FROM playback_jobs \
+                 WHERE guild_id = ?",
+            )
+            .bind(guild.as_str())
+            .fetch_one(db.pool())
+            .await
+            .expect("expected position");
+            let job = common::sample_job(guild, now);
+            db.playback_jobs().create(&job).await.expect("new job");
+            let position: i64 =
+                sqlx::query_scalar("SELECT queue_position FROM playback_jobs WHERE id = ?")
+                    .bind(job.id.to_canonical())
+                    .fetch_one(db.pool())
+                    .await
+                    .expect("assigned position");
+            prop_assert_eq!(position, expected, "stored jobs: {:?}", jobs);
+        }
+        Ok(())
+    })
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 64, ..ProptestConfig::default() })]
+
+    /// The position given to a new job is the one computed over every row of
+    /// its guild, whatever the statuses, the ties and the purged rows.
+    #[test]
+    fn next_position_equals_the_maximum_over_the_whole_guild(
+        jobs in proptest::collection::vec(stored_job_strategy(), 0..=12),
+    ) {
+        check_next_position(&jobs)?;
+    }
+}
+
+/// Boundaries of the property above, pinned: empty guilds, a guild emptied by
+/// the purge, a purged maximum, and only negative positions.
+#[test]
+fn next_position_boundaries() {
+    let cases: [&[StoredJob]; 4] = [
+        &[],
+        &[(0, 2, 9, true)],
+        &[(0, 0, 4, false), (0, 2, 9, true), (1, 3, 30, false)],
+        &[(0, 0, -5, false), (0, 3, -2, false)],
+    ];
+    for jobs in cases {
+        check_next_position(jobs).unwrap();
+    }
+}

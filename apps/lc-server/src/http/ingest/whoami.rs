@@ -11,8 +11,8 @@
 //! - `200` avec le libellé et la guilde du client quand le jeton est valide,
 //!   ce qui confirme *quel* appairage le raccourci utilise.
 //!
-//! Le contrôle rafraîchit le heartbeat du client comme une ingestion : vérifier
-//! son jeton maintient l'appairage en vie, ce qui est le comportement attendu
+//! Le contrôle rafraîchit le heartbeat du client comme une ingestion (au plus
+//! une écriture par minute) : vérifier son jeton maintient l'appairage en vie, ce qui est le comportement attendu
 //! d'un client qu'on utilise.
 
 use axum::extract::State;

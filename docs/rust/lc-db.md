@@ -120,7 +120,7 @@ Accesseurs de repositories (chacun `Clone`) :
 | `metadata()` | `MetadataRepository` | `get(key)`, `set(key, value)` (upsert) |
 | `media_assets()` | `MediaAssetsRepository` | `insert`, `get`, `get_by_source_hash`, `update_status`, `touch_last_accessed`, `list_expired`, `list_stale_purge_candidates`, `list_expired_ready_purge_candidates`, `delete_purge_candidate`, `delete_expired_ready_candidate`, `storage_paths`, `purge_expired`, `list_by_status` |
 | `media_board()` | `MediaBoardRepository` | `create`, `get`, `get_by_guild_and_asset`, `list_by_guild`, `update(title, message)`, `delete` |
-| `playback_jobs()` | `PlaybackJobsRepository` | `create`, `get`, `claim_next`, `set_status`, `finish`, `list_pending_by_guild`, `count_by_status`, `purge_done_before`, `set_playback_state`, `requeue` |
+| `playback_jobs()` | `PlaybackJobsRepository` | `create`, `get`, `claim_next`, `set_status`, `finish`, `list_pending_by_guild`, `list_playing_by_guild`, `count_by_status`, `purge_done_before`, `set_playback_state`, `requeue` |
 | `guilds()` | `GuildsRepository` | `upsert`, `get`, `set_busy_until`, `update_settings`, `list` |
 | `overlay_clients()` | `OverlayClientsRepository` | `create`, `get`, `get_by_token_hash`, `list_by_guild`, `touch_last_seen`, `revoke`, `update_mode` |
 | `ingest_clients()` | `IngestClientsRepository` | `create`, `get`, `get_by_token_hash`, `list`, `list_by_guild`, `touch_last_seen`, `revoke` |
@@ -176,7 +176,8 @@ critères du scheduler legacy :
    guilde) ;
 3. `guilds.busy_until` absents ou `<= now` (verrou anti-collision) ;
 4. ordre de la file `queue_position ASC`, `submission_date ASC`, `id ASC` ;
-   `queue_position` est attribuée à la création (`MAX + 1` par guilde) et
+   `queue_position` est attribuée à la création (`MAX + 1` par guilde, calculé
+   dans l'`INSERT` : deux créations concurrentes ont des positions distinctes) et
    réordonnable par `POST /overlay/queue/reorder`. `submission_date` et `id` ne
    départagent que des positions égales (lignes migrées, positions historiques).
 
@@ -340,7 +341,9 @@ tous les chemins). Les plans des deux sélections, des deux suppressions et de
   `storage_paths` vérifie au contraire l'unique `SCAN media_assets` volontaire
   (lecture de tous les chemins) ; garde-fou, pas contrat de plan SQLite (le
   message d'échec imprime le plan réel) ;
-- `playback_jobs.rs` — ordre de la file (`queue_position`), `scheduled_at`, un seul
+- `playback_jobs.rs` — ordre de la file (`queue_position`), position suivante
+  (chaque statut compté, créations concurrentes, coût indépendant de
+  l'historique), `scheduled_at`, un seul
   `PLAYING` par guilde, `busy_until`, claims concurrents (2 tasks tokio), retry
   `SQLITE_BUSY` de `claim_next` (verrou externe relâché), `set_status(Playing)`
   refusé par l'index unique partiel, `finish`/purge/`requeue`/état de lecture,

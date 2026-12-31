@@ -2,9 +2,8 @@
 //!
 //! `lc-db` expose les opérations génériques (création, `claim_next` global,
 //! `finish`, `set_playback_state`, `requeue`…) mais pas les primitives dont le
-//! scheduler a besoin : liste des jobs `PLAYING` d'une guilde, claim restreint
-//! à une guilde et libération groupée. Ces requêtes restent isolées ici pour
-//! deux raisons :
+//! scheduler a besoin : claim restreint à une guilde et libération groupée. Ces
+//! requêtes restent isolées ici pour deux raisons :
 //!
 //! 1. `lc-playback` ne doit pas modifier `lc-db` (un autre agent en est
 //!    propriétaire) ;
@@ -45,22 +44,10 @@ impl PlaybackStore {
 
     /// Jobs `PLAYING` d'une guilde, du plus ancien au plus récent.
     pub(crate) async fn playing_jobs(&self, guild_id: &GuildId) -> DbResult<Vec<PlaybackJob>> {
-        let rows: Vec<String> = sqlx::query_scalar(
-            "SELECT id FROM playback_jobs \
-             WHERE guild_id = ? AND status = 'PLAYING' \
-             ORDER BY started_at ASC, id ASC",
-        )
-        .bind(guild_id.as_str())
-        .fetch_all(self.db.pool())
-        .await?;
-        let mut jobs = Vec::with_capacity(rows.len());
-        for raw in rows {
-            let job_id = PlaybackJobId::parse(&raw).map_err(DbError::from)?;
-            if let Some(job) = self.db.playback_jobs().get(job_id).await? {
-                jobs.push(job);
-            }
-        }
-        Ok(jobs)
+        self.db
+            .playback_jobs()
+            .list_playing_by_guild(guild_id)
+            .await
     }
 
     /// Décale `started_at` d'un job `PLAYING` de `delta_ms` millisecondes.
@@ -426,5 +413,130 @@ mod tests {
             stored.resume_offset_sec, 2,
             "l'offset legacy reste en secondes plancher"
         );
+    }
+
+    /// Base sans l'index « un seul `PLAYING` par guilde » : plusieurs jobs
+    /// `PLAYING` (l'anomalie que le moteur sait réparer) y sont possibles.
+    async fn db_with_playing(jobs: &[(&str, &GuildId, Option<i64>)]) -> Db {
+        let db = Db::open_in_memory(&DbConfig::new())
+            .await
+            .expect("base mémoire");
+        sqlx::query("DROP INDEX idx_playback_jobs_single_playing")
+            .execute(db.pool())
+            .await
+            .expect("index retiré");
+        for (id, guild, started_ms) in jobs {
+            let mut job = sample_job((*guild).clone(), UtcDateTime::now());
+            job.id = PlaybackJobId::parse(id).expect("uuid");
+            job.status = JobStatus::Playing;
+            job.started_at = started_ms.and_then(lc_domain::ms_to_datetime);
+            db.playback_jobs().create(&job).await.expect("job PLAYING");
+        }
+        db
+    }
+
+    const ID_A: &str = "aaaaaaaa-0000-4000-8000-000000000001";
+    const ID_B: &str = "bbbbbbbb-0000-4000-8000-000000000002";
+    const ID_C: &str = "cccccccc-0000-4000-8000-000000000003";
+    const ID_D: &str = "dddddddd-0000-4000-8000-000000000004";
+
+    fn guild(raw: &str) -> GuildId {
+        GuildId::parse(raw).expect("guild id")
+    }
+
+    async fn set_column(db: &Db, id: &str, assignment: &str) {
+        let updated = sqlx::query(&format!(
+            "UPDATE playback_jobs SET {assignment} WHERE id = ?"
+        ))
+        .bind(id)
+        .execute(db.pool())
+        .await
+        .expect("ligne modifiée");
+        assert_eq!(updated.rows_affected(), 1);
+    }
+
+    /// `playing_jobs` rend les lignes complètes de la guilde, du démarrage le
+    /// plus ancien au plus récent (sans date d'abord, égalité départagée par
+    /// `id`), et rien d'autre.
+    #[tokio::test]
+    async fn playing_jobs_rend_les_lignes_completes_dans_l_ordre_de_demarrage() {
+        let (guild_id, other) = (guild("123456789012345678"), guild("223456789012345678"));
+        let db = db_with_playing(&[
+            (ID_B, &guild_id, Some(2_000)),
+            (ID_A, &guild_id, Some(2_000)),
+            (ID_D, &guild_id, Some(1_000)),
+            (ID_C, &guild_id, None),
+            (&PlaybackJobId::new_v4().to_canonical(), &other, Some(1)),
+        ])
+        .await;
+        for _ in 0..2 {
+            let pending = sample_job(guild_id.clone(), UtcDateTime::now());
+            db.playback_jobs().create(&pending).await.expect("PENDING");
+        }
+
+        let playing = PlaybackStore::new(db.clone())
+            .playing_jobs(&guild_id)
+            .await
+            .expect("jobs PLAYING");
+
+        let ids: Vec<String> = playing.iter().map(|job| job.id.to_canonical()).collect();
+        assert_eq!(ids, [ID_C, ID_D, ID_A, ID_B]);
+        for job in &playing {
+            let stored = db.playback_jobs().get(job.id).await.expect("relecture");
+            assert_eq!(Some(job), stored.as_ref(), "ligne incomplète");
+        }
+        let idle = guild("323456789012345678");
+        let none = PlaybackStore::new(db).playing_jobs(&idle).await;
+        assert!(none.expect("guilde sans lecture").is_empty());
+    }
+
+    /// Une ligne illisible fait échouer la lecture avec la même erreur
+    /// qu'avant (type et message), même derrière une ligne saine.
+    #[tokio::test]
+    async fn playing_jobs_signale_une_ligne_corrompue() {
+        let guild_id = guild("123456789012345678");
+        for (assignment, expected) in [
+            (
+                "source = 'FAX'",
+                "Corrupt { table: \"playback_jobs\", detail: \"source : ",
+            ),
+            (
+                "scheduled_at = 9223372036854775807",
+                "Corrupt { table: \"playback_jobs\", detail: \"scheduled_at : ",
+            ),
+            (
+                "id = 'pas-un-uuid'",
+                "Domain(Validation(\"playback_job : UUID invalide (pas-un-uuid)",
+            ),
+        ] {
+            let db = db_with_playing(&[
+                (ID_A, &guild_id, Some(1_000)),
+                (ID_B, &guild_id, Some(2_000)),
+            ])
+            .await;
+            set_column(&db, ID_B, assignment).await;
+            let error = PlaybackStore::new(db)
+                .playing_jobs(&guild_id)
+                .await
+                .expect_err(assignment);
+            let error = format!("{error:?}");
+            assert!(error.starts_with(expected), "{assignment} : {error}");
+        }
+    }
+
+    /// Un identifiant lisible mais non canonique est ignoré, comme avant : les
+    /// écritures du moteur visent l'identifiant canonique et ne pourraient pas
+    /// libérer ce job.
+    #[tokio::test]
+    async fn playing_jobs_ignore_un_identifiant_non_canonique() {
+        let guild_id = guild("123456789012345678");
+        let db = db_with_playing(&[(ID_A, &guild_id, Some(1)), (ID_B, &guild_id, Some(2))]).await;
+        set_column(&db, ID_A, "id = upper(id)").await;
+        let playing = PlaybackStore::new(db)
+            .playing_jobs(&guild_id)
+            .await
+            .expect("jobs PLAYING");
+        let ids: Vec<String> = playing.iter().map(|job| job.id.to_canonical()).collect();
+        assert_eq!(ids, [ID_B]);
     }
 }

@@ -4,8 +4,11 @@
 
 mod common;
 
-use lc_db::DbError;
-use lc_domain::{DomainError, JobStatus, PlaybackJobId};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+use lc_db::{Db, DbError};
+use lc_domain::{DomainError, GuildId, JobStatus, PlaybackJobId};
 use time::Duration;
 
 #[tokio::test]
@@ -489,4 +492,171 @@ async fn duree_exacte_du_job_fait_l_aller_retour() {
     let fetched_legacy = repo.get(legacy.id).await.unwrap().expect("job inséré");
     assert_eq!(fetched_legacy.duration_cs, None);
     assert_eq!(fetched_legacy.duration_sec, legacy.duration_sec);
+}
+
+/// Position attribuée à `id`.
+async fn position_of(db: &Db, id: PlaybackJobId) -> i64 {
+    sqlx::query_scalar("SELECT queue_position FROM playback_jobs WHERE id = ?")
+        .bind(id.to_canonical())
+        .fetch_one(db.pool())
+        .await
+        .unwrap()
+}
+
+/// Un nouveau job passe derrière toute la guilde, quel que soit le statut qui
+/// porte la plus grande position : un statut oublié rendrait une position déjà
+/// prise. `JobStatus::ALL` couvre aussi les statuts ajoutés plus tard.
+#[tokio::test]
+async fn position_suivante_compte_chaque_statut() {
+    let now = common::now();
+    let guild = common::guild("700000000000000001");
+    for highest in JobStatus::ALL {
+        let (db, _dir) = common::temp_db().await;
+        let repo = db.playback_jobs();
+        for (index, status) in JobStatus::ALL.iter().enumerate() {
+            let mut job = common::sample_job(&guild, now);
+            job.status = *status;
+            repo.create(&job).await.unwrap();
+            let position = if status == highest {
+                50
+            } else {
+                10 + index as i64
+            };
+            sqlx::query("UPDATE playback_jobs SET queue_position = ? WHERE id = ?")
+                .bind(position)
+                .bind(job.id.to_canonical())
+                .execute(db.pool())
+                .await
+                .unwrap();
+        }
+        let next = common::sample_job(&guild, now);
+        repo.create(&next).await.unwrap();
+        assert_eq!(
+            position_of(&db, next.id).await,
+            51,
+            "la position 50 du job {highest} n'a pas été comptée"
+        );
+    }
+}
+
+/// Le schéma et l'enum listent les mêmes statuts : la position suivante est
+/// cherchée statut par statut, un statut connu du seul schéma serait oublié.
+#[tokio::test]
+async fn statuts_du_schema_et_de_l_enum_identiques() {
+    let db = common::memory_db().await;
+    let table: String = sqlx::query_scalar(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'playback_jobs'",
+    )
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    let list = table
+        .split_once("CHECK (status IN (")
+        .and_then(|(_, rest)| rest.split_once(')'))
+        .map(|(list, _)| list)
+        .expect("contrainte CHECK des statuts de playback_jobs");
+    let mut schema: Vec<&str> = list
+        .split(',')
+        .map(|raw| raw.trim().trim_matches('\''))
+        .collect();
+    let mut known: Vec<&str> = JobStatus::ALL.iter().map(|s| s.as_db_str()).collect();
+    schema.sort_unstable();
+    known.sort_unstable();
+    assert_eq!(schema, known, "statuts du schéma / statuts de JobStatus");
+}
+
+/// Remplit la guilde de `count` jobs terminés, positions `1..=count`.
+async fn seed_history(db: &Db, guild: &GuildId, count: i64) {
+    sqlx::query(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1) \
+         INSERT INTO playback_jobs (id, guild_id, duration_sec, status, submission_date, \
+             execution_date, scheduled_at, finished_at, queue_position) \
+         SELECT printf('%s-%d', ?2, i), ?2, 5, CASE i % 3 WHEN 0 THEN 'FAILED' ELSE 'DONE' END, \
+             i, i, i, i, i FROM n",
+    )
+    .bind(count)
+    .bind(guild.as_str())
+    .execute(db.pool())
+    .await
+    .unwrap();
+}
+
+/// Instructions de la machine virtuelle SQLite exécutées par un `create`.
+///
+/// Une mesure exacte, contrairement à un temps : elle grandit avec chaque
+/// ligne lue et ne dépend pas de la charge de la machine.
+async fn create_cost(db: &Db, guild: &GuildId) -> u64 {
+    let steps = Arc::new(AtomicU64::new(0));
+    let counter = steps.clone();
+    let mut connection = db.pool().acquire().await.unwrap();
+    connection
+        .lock_handle()
+        .await
+        .unwrap()
+        .set_progress_handler(1, move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+            true
+        });
+    drop(connection);
+    let job = common::sample_job(guild, common::now());
+    db.playback_jobs().create(&job).await.unwrap();
+    let cost = steps.load(Ordering::Relaxed);
+    let mut connection = db.pool().acquire().await.unwrap();
+    connection
+        .lock_handle()
+        .await
+        .unwrap()
+        .remove_progress_handler();
+    cost
+}
+
+/// Créer un job coûte autant avec 10 jobs d'historique qu'avec 5 000 : la
+/// recherche de la position ne parcourt pas la guilde.
+#[tokio::test]
+async fn cout_de_creation_independant_de_l_historique() {
+    let db = common::memory_db().await;
+    let small = common::guild("700000000000000002");
+    let large = common::guild("700000000000000003");
+    seed_history(&db, &small, 10).await;
+    seed_history(&db, &large, 5_000).await;
+
+    let small_cost = create_cost(&db, &small).await;
+    let large_cost = create_cost(&db, &large).await;
+    eprintln!("create : {small_cost} instructions avec 10 jobs, {large_cost} avec 5000");
+    assert!(small_cost > 0, "le compteur SQLite n'a rien vu");
+    assert!(
+        large_cost <= small_cost + 50,
+        "create lit l'historique de la guilde : {small_cost} instructions SQLite avec 10 jobs, \
+         {large_cost} avec 5000"
+    );
+}
+
+/// Des créations simultanées (plusieurs connexions) obtiennent des positions
+/// distinctes et sans trou : la position est calculée dans l'écriture même.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn creations_concurrentes_positions_distinctes() {
+    const JOBS: i64 = 60;
+    let (db, _dir) = common::temp_db().await;
+    let guild = common::guild("700000000000000004");
+    let barrier = Arc::new(tokio::sync::Barrier::new(JOBS as usize));
+    let mut tasks = Vec::new();
+    for _ in 0..JOBS {
+        let (db, barrier) = (db.clone(), barrier.clone());
+        let job = common::sample_job(&guild, common::now());
+        tasks.push(tokio::spawn(async move {
+            barrier.wait().await;
+            db.playback_jobs().create(&job).await
+        }));
+    }
+    for task in tasks {
+        task.await.unwrap().unwrap();
+    }
+    let positions: Vec<i64> = sqlx::query_scalar(
+        "SELECT queue_position FROM playback_jobs WHERE guild_id = ? ORDER BY queue_position",
+    )
+    .bind(guild.as_str())
+    .fetch_all(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(positions, (1..=JOBS).collect::<Vec<_>>());
 }

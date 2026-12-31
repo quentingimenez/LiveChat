@@ -4076,6 +4076,113 @@ async fn oversized_frame_is_closed_with_4408_instead_of_1006() {
     .await;
 }
 
+/// Borne de transport de l'upgrade, épinglée : 1 Mio (protocole §4).
+const TRANSPORT_LIMIT_BYTES: usize = 1024 * 1024;
+
+/// `peers.request` d'exactement `bytes` octets, son `id` tout à la fin.
+///
+/// Le remplissage sépare l'enveloppe de son `id` : une trame coupée n'est plus
+/// du JSON valide, et l'`ack` ne peut citer l'`id` que si le dernier octet est
+/// arrivé.
+fn padded_peers_request(bytes: usize, id: &str) -> String {
+    let head = format!(r#"{{"v":2,"type":"peers.request","ts":{TS},"payload":{{}},"#);
+    let tail = format!(r#""id":"{id}"}}"#);
+    let padding = bytes
+        .checked_sub(head.len() + tail.len())
+        .expect("taille trop petite pour une enveloppe");
+    format!("{head}{}{tail}", " ".repeat(padding))
+}
+
+/// Le tampon de lecture d'une connexion est petit : une trame qui le dépasse,
+/// jusqu'à la borne applicative de 64 Kio incluse, arrive quand même entière.
+#[tokio::test]
+async fn a_message_larger_than_the_read_buffer_is_received_whole() {
+    let server = start_server().await;
+    let guild = seed_guild(&server.db).await;
+    seed_overlay_client(&server.db, &guild, TOKEN, OverlaySessionMode::Normal).await;
+
+    for bytes in [16 * 1024 + 1, 40_000, lc_protocol::MAX_FRAME_BYTES] {
+        // Une connexion par taille : `peers.request` est limité à 1 par 2 s.
+        let mut socket = connect(server.addr).await;
+        handshake(&mut socket, TOKEN).await;
+        let id = format!("cli-peers-{bytes}");
+        let request = padded_peers_request(bytes, &id);
+        assert_eq!(request.len(), bytes);
+        socket
+            .send(Message::Text(request.into()))
+            .await
+            .expect("envoi de la trame");
+        let ack = recv_until_type(&mut socket, "ack").await;
+        assert_eq!(ack["payload"]["ref"], id, "trame de {bytes} octets");
+        // La connexion lit encore : la suite du flux n'est pas décalée.
+        send_value(
+            &mut socket,
+            &json!({ "v": 2, "type": "heartbeat", "id": "", "ts": TS, "payload": {
+                "clientId": "test", "guildId": GUILD_ID, "appVersion": APP_VERSION,
+            } }),
+        )
+        .await;
+        expect_close(&mut socket, close_code::PROTOCOL_ERROR).await;
+    }
+}
+
+/// Juste sous la borne de transport et exactement dessus, la trame est lue
+/// entière : c'est la session qui la refuse, avec son code `4408`.
+#[tokio::test]
+async fn a_message_up_to_the_transport_limit_is_closed_with_4408() {
+    let server = start_server().await;
+    let guild = seed_guild(&server.db).await;
+    seed_overlay_client(&server.db, &guild, TOKEN, OverlaySessionMode::Normal).await;
+
+    for bytes in [TRANSPORT_LIMIT_BYTES - 1, TRANSPORT_LIMIT_BYTES] {
+        let mut socket = connect(server.addr).await;
+        handshake(&mut socket, TOKEN).await;
+        socket
+            .send(Message::Text("x".repeat(bytes).into()))
+            .await
+            .expect("envoi de la trame géante");
+        expect_close_with_reason(
+            &mut socket,
+            close_code::FRAME_TOO_LARGE,
+            close_reason::FRAME_TOO_LARGE,
+        )
+        .await;
+    }
+}
+
+/// Un octet au-dessus de la borne, le transport refuse la trame sans la lire :
+/// la connexion tombe sans aucun code applicatif.
+#[tokio::test]
+async fn a_message_over_the_transport_limit_is_refused_by_the_transport() {
+    let server = start_server().await;
+    let guild = seed_guild(&server.db).await;
+    seed_overlay_client(&server.db, &guild, TOKEN, OverlaySessionMode::Normal).await;
+    let mut socket = connect(server.addr).await;
+    handshake(&mut socket, TOKEN).await;
+    assert_eq!(server.hub.connected_count(), 1);
+
+    // Le serveur coupe pendant l'envoi : l'écriture peut échouer.
+    drop(
+        socket
+            .send(Message::Text("x".repeat(TRANSPORT_LIMIT_BYTES + 1).into()))
+            .await,
+    );
+    let end = timeout(Duration::from_secs(5), socket.next())
+        .await
+        .expect("la connexion doit tomber");
+    assert!(
+        matches!(end, None | Some(Err(_))),
+        "fin de connexion inattendue : {end:?}"
+    );
+    timeout(Duration::from_secs(5), async {
+        while server.hub.connected_count() != 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("la session doit se terminer");
+}
+
 /// Un `id` vide est une violation de protocole (`1002`), avant tout traitement.
 #[tokio::test]
 async fn empty_request_id_is_closed_with_1002() {

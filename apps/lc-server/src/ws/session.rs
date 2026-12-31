@@ -59,6 +59,14 @@ use crate::media::display_duration::card_duration_sec;
 /// intermédiaires au lieu de laisser axum couper en 1006/1009 (P2, AUD-COR-12).
 const MAX_TRANSPORT_MESSAGE_BYTES: usize = 1024 * 1024;
 
+/// Tampon de lecture réservé dès l'upgrade, pour toute la vie de la connexion.
+///
+/// tungstenite réserve 128 Kio par défaut, ce qui faisait la moitié du tas d'un
+/// serveur à 51 connexions. Les messages client font 90 à 260 octets, et moins
+/// de 4 Kio avec la plus longue légende. Ce n'est pas une limite : une trame plus
+/// grande agrandit le tampon, qui garde ensuite cette taille.
+const READ_BUFFER_BYTES: usize = 16 * 1024;
+
 /// Longueur maximale de l'`id` d'une trame client (protocole §4).
 const MAX_REQUEST_ID_CHARS: usize = 64;
 
@@ -208,6 +216,7 @@ pub(crate) async fn ws_handler(
         .map(str::to_owned);
     match ws {
         Ok(upgrade) => upgrade
+            .read_buffer_size(READ_BUFFER_BYTES)
             .max_message_size(MAX_TRANSPORT_MESSAGE_BYTES)
             .max_frame_size(MAX_TRANSPORT_MESSAGE_BYTES)
             .on_upgrade(move |socket| handle_socket(socket, state, hub, origin)),

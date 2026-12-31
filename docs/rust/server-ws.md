@@ -200,6 +200,7 @@ scheduler, §15.3 de la SSOT) ; si plusieurs sont détectés, le plus récent pa
 | --- | --- | --- |
 | trame client | 64 Kio (`MAX_FRAME_BYTES`) | close `4408` |
 | borne de transport d'upgrade | 1 Mio (`MAX_TRANSPORT_MESSAGE_BYTES`) | 64 Kio..1 Mio → `4408` applicatif ; > 1 Mio → close transport `1006`/`1009` |
+| tampon de lecture | 16 Kio réservés par connexion (`READ_BUFFER_BYTES`) | pas une limite : une trame plus grande l'agrandit |
 | file sortante | **256 trames par connexion** (`OUTBOUND_QUEUE_CAPACITY`) | `try_send` non bloquant ; pleine → close `4408 slow_client` de cette connexion seule, sauf close explicite déjà demandé qui garde son code |
 | écriture socket | **5 s** (`WRITER_SEND_TIMEOUT`) | `sink.send` bloqué → close `4408 slow_client` (ou close explicite en attente), tâche writer terminée |
 | `id` de trame C→S | non vide (espaces refusés), ≤ 64 caractères (`MAX_REQUEST_ID_CHARS`) | close `1002 protocol_error` avant traitement |

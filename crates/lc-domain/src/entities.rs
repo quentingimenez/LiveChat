@@ -612,6 +612,15 @@ pub struct IngestClient {
 /// doit être ré-appairé depuis la board ; aucun heartbeat ne le ressuscite.
 pub const INGEST_CLIENT_IDLE_EXPIRY_MS: i64 = 180 * 24 * 60 * 60 * 1000;
 
+/// Minimum delay between two writes of an ingest client's `last_seen_at`, in
+/// milliseconds.
+///
+/// Value: one minute. Every reader works in minutes or days (idle expiry of
+/// 180 days, « vu il y a 3 min » in the board and the admin console), so a
+/// write per message bought nothing. The stored date is therefore late by less
+/// than one minute, and so is the idle expiry computed from it.
+pub const INGEST_CLIENT_TOUCH_INTERVAL_MS: i64 = 60 * 1000;
+
 /// Label prefix of an iOS shortcut client (written by `POST /overlay/ingest-client`).
 pub const IOS_SHORTCUT_LABEL_PREFIX: &str = "Raccourci iOS";
 
@@ -685,6 +694,20 @@ impl IngestClient {
     /// Dernière activité connue : le heartbeat si présent, sinon la création.
     pub fn last_activity_at(&self) -> UtcDateTime {
         self.last_seen_at.unwrap_or(self.created_at)
+    }
+
+    /// `true` when a request at `now` must be recorded in `last_seen_at`.
+    ///
+    /// Always for a first use ([`Self::awaits_first_use`] and the purge of
+    /// unused iOS tokens depend on it), then once
+    /// [`INGEST_CLIENT_TOUCH_INTERVAL_MS`] has passed. A stored date ahead of
+    /// `now` (clock set back) is replaced at once: kept, it would postpone the
+    /// idle expiry.
+    pub fn is_touch_due(&self, now: UtcDateTime) -> bool {
+        self.last_seen_at.is_none_or(|seen| {
+            let elapsed = crate::time::datetime_to_ms(now) - crate::time::datetime_to_ms(seen);
+            !(0..INGEST_CLIENT_TOUCH_INTERVAL_MS).contains(&elapsed)
+        })
     }
 
     /// `true` si le client peut encore ingérer à l'instant `now`.
@@ -766,6 +789,7 @@ mod tests {
     use super::{
         IngestClient, IngestClientKind, MediaAsset, OverlayClient, PairingCodeEntry, VideoCrop,
         INGEST_CLIENT_FIRST_USE_EXPIRY_MS, INGEST_CLIENT_IDLE_EXPIRY_MS,
+        INGEST_CLIENT_TOUCH_INTERVAL_MS,
     };
     use crate::enums::{MediaKind, MediaStatus, OverlaySessionMode, PairingMode};
     use crate::ids::{
@@ -992,6 +1016,23 @@ mod tests {
         assert!(client.is_usable_at(client.created_at), "client frais");
         // Une horloge en arrière ne doit jamais expirer le client.
         assert!(client.is_usable_at(date(created - 1)));
+    }
+
+    /// First use at once, then one write per minute; a date in the future is
+    /// replaced.
+    #[test]
+    fn ingest_client_touch_is_due_once_per_minute() {
+        let mut client = sample_ingest_client();
+        assert!(client.is_touch_due(client.created_at), "first use");
+
+        let seen = crate::time::datetime_to_ms(client.created_at) + 5_000;
+        client.last_seen_at = Some(date(seen));
+        assert!(!client.is_touch_due(date(seen)));
+        assert!(!client.is_touch_due(date(seen + INGEST_CLIENT_TOUCH_INTERVAL_MS - 1)));
+        assert!(client.is_touch_due(date(seen + INGEST_CLIENT_TOUCH_INTERVAL_MS)));
+        assert!(client.is_touch_due(date(seen + INGEST_CLIENT_TOUCH_INTERVAL_MS + 1)));
+        assert!(client.is_touch_due(date(seen - 1)), "clock set back");
+        assert_eq!(INGEST_CLIENT_TOUCH_INTERVAL_MS, 60_000);
     }
 
     #[test]

@@ -278,7 +278,8 @@ Les statuts et codes sont **exactement** ceux de `POST /ingest` : le mapping
 `auth::resolve` → réponse est commun (`auth::require_client`), donc un `401` ici
 signifie le même `401` sur l'envoi. La route ne demande ni membre propriétaire ni
 droit `extension.send`, ne télécharge rien et n'écrit aucun job ; elle rafraîchit
-seulement le heartbeat `last_seen_at` du client, comme une ingestion. `label` et
+seulement le heartbeat `last_seen_at` du client, comme une ingestion (au plus une
+écriture par minute, voir § 4). `label` et
 `guildId` permettent de vérifier *quel* appairage un raccourci utilise.
 
 ### Timeout d'une requête `/ingest`
@@ -314,7 +315,9 @@ enregistrée et aucun `PlaybackJob` n'est créé.
 - Lookup par `SHA-256(token)` hexadécimal dans `ingest_clients.token_hash` ;
   les clients révoqués (`revoked_at`) sont exclus par le repository.
 - `last_seen_at` mis à jour en best-effort : une erreur d'écriture ne refuse pas
-  une requête authentifiée.
+  une requête authentifiée. Le premier usage est écrit tout de suite, puis au plus
+  une écriture par minute et par client (`INGEST_CLIENT_TOUCH_INTERVAL_MS`) : la
+  date stockée a moins d'une minute de retard, l'expiration à 180 jours aussi.
 - `isIngestApiEnabled` legacy = existence d'au moins un client non révoqué :
   c'est ce qui distingue `503 ingest_api_disabled` de `401 unauthorized`.
 

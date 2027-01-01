@@ -627,6 +627,20 @@ fn reference_key(root: &Path, reference: &str) -> Option<PathBuf> {
     Some(std::fs::canonicalize(&resolved).unwrap_or(resolved))
 }
 
+/// A `media_assets` row that is only cached: READY, not pinned by any media board
+/// (item, artwork or cover), and not referenced by a pending/playing job.
+const CACHED_ONLY: &str = "status = 'READY' \
+     AND NOT EXISTS (SELECT 1 FROM media_board_items b \
+       WHERE b.media_asset_id = media_assets.id) \
+     AND NOT EXISTS (SELECT 1 FROM media_board_items b \
+       WHERE b.artwork_asset_id = media_assets.id) \
+     AND NOT EXISTS (SELECT 1 FROM media_assets a \
+       JOIN media_board_items b ON b.media_asset_id = a.id \
+       WHERE a.cover_asset_id = media_assets.id) \
+     AND id NOT IN (SELECT media_asset_id FROM playback_jobs \
+       WHERE media_asset_id IS NOT NULL \
+         AND status IN ('PENDING', 'PLAYING'))";
+
 /// `POST /admin/api/media/cache/purge`.
 pub(super) async fn purge_cache(
     State(state): State<AppState>,
@@ -651,33 +665,21 @@ pub(super) async fn purge_cache(
         by_id.insert(asset.id.clone(), asset);
     }
 
-    // A cached asset is READY, not pinned by any media board (item or artwork),
-    // and not referenced by a pending/playing job.
-    let candidate_ids = sqlx::query_scalar::<_, String>(
-        "SELECT id FROM media_assets \
-          WHERE status = 'READY' \
-            AND id NOT IN (SELECT media_asset_id FROM media_board_items \
-                            WHERE media_asset_id IS NOT NULL) \
-            AND id NOT IN (SELECT artwork_asset_id FROM media_board_items \
-                            WHERE artwork_asset_id IS NOT NULL) \
-            AND id NOT IN (SELECT a.cover_asset_id FROM media_assets a \
-                             JOIN media_board_items b ON b.media_asset_id = a.id \
-                            WHERE a.cover_asset_id IS NOT NULL) \
-            AND id NOT IN (SELECT media_asset_id FROM playback_jobs \
-                            WHERE media_asset_id IS NOT NULL \
-                              AND status IN ('PENDING', 'PLAYING')) \
-          ORDER BY last_accessed_at ASC",
-    )
+    let candidate_ids = sqlx::query_scalar::<_, String>(&format!(
+        "SELECT id FROM media_assets WHERE {CACHED_ONLY} ORDER BY last_accessed_at ASC"
+    ))
     .fetch_all(db.pool())
     .await
     .map_err(|error| AdminError::db("listing cache candidates", error))?;
 
+    let delete = format!("DELETE FROM media_assets WHERE id = ?1 AND {CACHED_ONLY}");
     let mut report = MaintenanceReport::default();
     for id in candidate_ids {
         let Some(asset) = by_id.remove(&id) else {
             continue;
         };
-        let affected = sqlx::query("DELETE FROM media_assets WHERE id = ?1")
+        // Asked again: a board or a job may have taken it since the listing.
+        let affected = sqlx::query(&delete)
             .bind(&id)
             .execute(db.pool())
             .await

@@ -271,6 +271,61 @@ async fn ingestions_history_keeps_the_source_of_play_once_and_failed_rows() {
     assert_eq!(items[0]["id"], ids[2]);
 }
 
+/// The purge lists its candidates, then deletes them one by one: a media put on
+/// a board in between must keep its file and its card.
+#[tokio::test]
+async fn cache_purge_spares_a_media_pinned_while_it_runs() {
+    let harness = Harness::new().await;
+    let pinned = media_asset(5, &harness.path("media/pinned.png"));
+    let cached = [
+        media_asset(6, &harness.path("media/first.png")),
+        media_asset(7, &harness.path("media/second.png")),
+    ];
+    for asset in [&pinned, &cached[0], &cached[1]] {
+        std::fs::write(&asset.storage_path, b"media").expect("media file");
+        harness
+            .db()
+            .media_assets()
+            .insert(asset)
+            .await
+            .expect("media asset");
+    }
+    harness
+        .db()
+        .media_board()
+        .create(&board_item(&guild_id("42"), pinned.id))
+        .await
+        .expect("board item");
+    // The first deletion pins the other candidate.
+    let [first, second] = cached.each_ref().map(|asset| asset.id.to_canonical());
+    sqlx::query(&format!(
+        "CREATE TRIGGER pin_during_purge AFTER DELETE ON media_assets BEGIN \
+           UPDATE media_board_items SET media_asset_id = \
+             (SELECT id FROM media_assets WHERE id IN ('{first}', '{second}')); \
+         END"
+    ))
+    .execute(harness.db().pool())
+    .await
+    .expect("trigger");
+
+    let (status, body) = harness
+        .call(Method::POST, "/admin/api/media/cache/purge")
+        .await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["removedFiles"], 1);
+    let files = cached
+        .iter()
+        .filter(|asset| std::path::Path::new(&asset.storage_path).exists())
+        .count();
+    assert_eq!(files, 1, "the media pinned meanwhile keeps its file");
+    let cards: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM media_board_items")
+        .fetch_one(harness.db().pool())
+        .await
+        .expect("board items");
+    assert_eq!(cards, 1, "its card is kept");
+}
+
 #[tokio::test]
 async fn cache_purge_keeps_board_and_queued_media() {
     let harness = Harness::new().await;

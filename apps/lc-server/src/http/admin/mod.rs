@@ -106,6 +106,7 @@ use serde_json::Value;
 use time::UtcDateTime;
 
 use crate::app::AppState;
+use crate::http::carry_through::carry_through;
 
 /// CSP du panneau : aucune ressource distante hors images Discord, feuilles de
 /// style servies par le serveur, `connect-src 'self'` pour les `fetch` de la
@@ -178,12 +179,11 @@ pub fn router() -> Router<AppState> {
         .merge(rights::routes())
         .merge(events::routes());
 
-    secure(
-        api.merge(guild_detail::routes())
-            .merge(devices::routes())
-            .merge(auth_routes::router()),
-    )
-    .merge(static_files::router())
+    // Not the login: a session nobody receives is of no use.
+    secure(api.merge(guild_detail::routes()).merge(devices::routes()))
+        .layer(middleware::from_fn(carry_through))
+        .merge(secure(auth_routes::router()))
+        .merge(static_files::router())
 }
 
 /// Applique les en-têtes communs du panneau.

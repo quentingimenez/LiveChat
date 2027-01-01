@@ -246,11 +246,9 @@ proptest! {
 /// a `Domain` error (a weakened `&&`). Dropping the table forces exactly
 /// one such failure per call.
 ///
-/// The unique-violation arm of `claim_next` itself is race-only — two
-/// concurrent claims selecting the same pending job — and the in-memory
-/// test backend forces a single connection, so that arm is justified as
-/// unreachable rather than killed: `Ok(None)` on a race is the
-/// conservative retry, and any other backend error still fails here.
+/// The unique-violation arm of `claim_next` (a race lost to another
+/// instance) is covered by `claim_perdu_contre_une_autre_instance_rend_none`
+/// in `playback_jobs.rs`.
 #[test]
 fn raw_db_errors_are_not_silenced_nor_mistranslated() {
     let runtime = tokio::runtime::Builder::new_current_thread()

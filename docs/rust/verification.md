@@ -17,7 +17,7 @@
 | Pré-prod | Propriétés (proptest) | idem — `crates/{lc-protocol,lc-media,lc-db,lc-mic-ring}/tests/properties.rs` | incluse dans la batterie |
 | Pré-prod | Concurrence (loom) | idem, stage `loom` — `crates/lc-mic-ring/tests/loom.rs` avec `RUSTFLAGS=--cfg loom` et `CARGO_TARGET_DIR=target/loom` (job `loom` de `rust.yml`) | incluse dans la batterie ; CI bloquante |
 | Pré-prod | Fuzz | `cargo test --manifest-path fuzz/Cargo.toml --no-default-features --lib --locked --offline` (seeds + golden sur stable) ; nightly : `cargo fuzz run` 45 s par cible | seeds + golden verts ; nightly advisory |
-| Pré-prod | Mutation | `cargo xtask verify --offline --mutants` (lignes du diff, kill-or-justify) ; nightly : 6 scopes mesurés notés contre [`scripts/mutants-baseline.json`](../../scripts/mutants-baseline.json) | local : 0 manqué **non justifié** en `crates/` et `apps/` (le manqué justifié du scope nightly `lc-db-queue`, `playback_jobs.rs:211`, est hors diff local) ; nightly : score ≥ baseline et total ≥ `min_mutants` ; un scope encore provisoire échoue explicitement au lieu de passer sans mesure (garde-fou inutilisé aujourd'hui) |
+| Pré-prod | Mutation | `cargo xtask verify --offline --mutants` (lignes du diff, kill-or-justify) ; nightly : 6 scopes mesurés notés contre [`scripts/mutants-baseline.json`](../../scripts/mutants-baseline.json) | local : 0 manqué **non justifié** en `crates/` et `apps/` ; nightly : score ≥ baseline et total ≥ `min_mutants` ; un scope encore provisoire échoue explicitement au lieu de passer sans mesure (garde-fou inutilisé aujourd'hui) |
 | Pré-prod | Couverture | `cargo coverage --html` (alias de `.cargo/config.toml` : cargo-llvm-cov + nextest, même sélection que les jobs `test`) → `target/llvm-cov/html/index.html` ; doctests non mesurés (`--doctests` exige nightly) | rapport publié (lcov + HTML, résumé sur la page du run) par le job `coverage (rust)` sur `main` et à la demande (`gh workflow run rust.yml`) ; aucun seuil |
 | Test | Charge | `cargo xtask loadtest --clients 20 --duration-secs 20` (budgets : p95 HELLO ≤ 250 ms, 0 erreur WS/ingest, 0 déconnexion, accueils = clients, pas de fuite fd sous Linux, p95 board signé ≤ 250 ms à 200 items, p95 média signé ≤ 250 ms, p95 ack `media.trigger` ≤ 250 ms à 10/s) ; nightly : 50 clients / 60 s avec les mêmes budgets | exit 0 local ; nightly advisory |
 | Test | Chaos | idem batterie — `apps/lc-server/tests/kill_recover.rs` (kill brutal en pleine ingestion → WAL → reprise : chaque ligne confirmée retrouvée, `PRAGMA integrity_check` ok) | incluse dans la batterie |
@@ -172,8 +172,8 @@ stage local est vert (`59 mutants tested in 8m: 52 caught, 7 unviable`,
   (`144 outcomes = 1 baseline + 65 caught + 62 missed + 16 unviable`,
   « 143 mutants tested in 18m » ; `loadtest.rs` 60, `verify.rs` 2) — **0 manqué
   en `crates/` et `apps/`** dans le stage local : le seul manqué produit connu,
-  `playback_jobs.rs:211` (justifié, §6), vit dans le scope nightly
-  `lc-db-queue`, hors diff local. Critère décisif, respecté dans tous les runs
+  `playback_jobs.rs:211` (justifié à l'époque, tué depuis, §6), vivait dans le
+  scope nightly `lc-db-queue`, hors diff local. Critère décisif, respecté dans tous les runs
   de la branche. Les compteurs bruts d'`xtask/` bougeaient d'un run à l'autre
   (reclassements caught/unviable/missed des mêmes lignes : 86 puis 77 missed
   sur les runs C4/DoD#5) : seul le critère « 0 manqué » fait foi.
@@ -227,7 +227,9 @@ stage local est vert (`59 mutants tested in 8m: 52 caught, 7 unviable`,
 - [`scripts/mutants-baseline.json`](../../scripts/mutants-baseline.json), six scopes, tous mesurés :
   - `lc-protocol {caught_pct: 99, min_mutants: 47}`,
     `lc-media-guard {caught_pct: 99, min_mutants: 86}`,
-    `lc-db-queue {caught_pct: 93, min_mutants: 92}` — mesuré 100/100/94, baseline = mesure − 1 ;
+    `lc-db-queue {caught_pct: 100, min_mutants: 100}` — les deux premiers mesurés 100,
+    baseline = mesure − 1 ; `lc-db-queue` remesuré le 01/01/2027 (18 caught / 0 manqué /
+    81 unviable sur 99 mutants) ;
   - Q-T4, remesurés après kill-or-justify le 24/11 en local (Windows
     `x86_64-pc-windows-msvc`, cargo-mutants 27.1.0, nextest 0.9.151, commande du
     nightly) :
@@ -305,12 +307,15 @@ stage local est vert (`59 mutants tested in 8m: 52 caught, 7 unviable`,
   39/1/3 sur 43 mutants au 24/11, cohérent avec les 3 unviable du CI. Le total `lc-media-storage`
   passe de 117 à 124 à cause de `classify_removal` (7 mutants de remplacement de
   fonction, tous unviable), d'où `min_mutants: 125`.
-- Mutants manqués connus : `crates/lc-db/src/repos/playback_jobs.rs:211` et
-  `crates/lc-playback/src/payload.rs:129:9` sont les deux manqués **justifiés**
-  (le premier race-only, bras unique-violation, sqlite mémoire mono-connexion,
-  justification aussi en doc du test
-  `raw_db_errors_are_not_silenced_nor_mistranslated` ; le second équivalent,
-  preuve ci-dessus).
+- Mutant manqué connu : `crates/lc-playback/src/payload.rs:129:9` est le seul manqué
+  **justifié** (équivalent, preuve ci-dessus). Le bras unique-violation de
+  `claim_next` (`playback_jobs.rs:211`, puis `235`), longtemps justifié comme
+  race-only, est tué par `claim_perdu_contre_une_autre_instance_rend_none` : un
+  trigger SQLite joue l'autre instance à l'instant exact de la course.
+- Un scope nightly ne lance que les tests de **sa** crate : une fonction de `lc-db`
+  testée seulement depuis `lc-playback` y survit (run
+  [53133324197](https://github.com/quentingimenez/LiveChat/actions/runs/53133324197),
+  `list_playing_by_guild`). Son test va dans `crates/lc-db/tests`.
 - `min_mutants` (total exact d'outcomes, incl. baseline + unviable) est **fragile** :
   un changement de version cargo-mutants ou d'échantillonnage peut décaler le total —
   recaler baselines et min_mutants ensemble si cela arrive.

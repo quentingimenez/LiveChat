@@ -208,11 +208,12 @@ pub(super) fn actor_name(auth: &super::AuthedOverlayClient) -> &str {
         .unwrap_or(auth.client.label.as_str())
 }
 
-/// Journalled action of a queue moderation, if any.
+/// Journals a moderation of the queue, under the method and path of its route.
 pub(super) async fn record_queue_action(
     state: &AppState,
     auth: &super::AuthedOverlayClient,
     action: &str,
+    method: &str,
     path: &str,
 ) {
     let actor_name = actor_name(auth);
@@ -221,7 +222,7 @@ pub(super) async fn record_queue_action(
         auth.guild_id(),
         action,
         actor_name,
-        "DELETE",
+        method,
         path,
         200,
         None,

@@ -135,8 +135,8 @@ secret manager). `Config` masque les secrets dans ses `Debug` et ne lit pas de `
 HTTP 200**, y compris `degraded` : le healthcheck Docker valide donc la disponibilité du
 processus HTTP, pas la santé métier. Les sondes d'orchestration qui doivent distinguer
 `degraded` lisent le JSON (`status`, `db`, `discord`). La clé `backup` (`ok`, `stale`,
-`disabled`) ne change pas `status` : le serveur sert toujours ; la sonde externe la lit
-(§7.3).
+`disabled`) ne change pas `status` : le serveur sert toujours ; la surveillance
+externe la lit (§7.3).
 
 ### 3.6 Migrations SQLite
 
@@ -359,42 +359,11 @@ Un échec sort en non-zéro avec `OFFSITE FAILED: …` et laisse vieillir le mar
 `BACKUP_OFFSITE_MAX_AGE_HOURS` (par exemple `24`), `/health` passe alors en
 `backup:"stale"`.
 
-**Alertes** : un Worker Cloudflare (`deploy/uptime/`) lit `/health` toutes les 10 minutes,
-hors de l'hôte, et prévient sur Discord quand le serveur ne répond plus, que `db`,
-`discord` ou `engine` tombent, ou que `backup` passe à `stale`. Il envoie un rappel toutes
-les 6 h tant que le problème dure, puis un message au retour. Une nightly
-(`verification-nightly`, `bombadil-nightly`) qui échoue prévient aussi, depuis GitHub.
-
-La sonde n'est pas un workflow GitHub : Bot Fight Mode défie les runners de GitHub (et ne
-se contourne pas par une règle sur l'offre gratuite), et GitHub ne lançait le cron
-`*/10` que toutes les 3 à 6 h. La requête d'un Worker vers sa propre zone va droit à
-l'origine, sans les réglages de sécurité de la zone : le Worker doit donc être dans le
-compte Cloudflare qui gère le domaine. Une panne de Cloudflare lui-même n'est pas
-signalée.
-
-Mise en place, depuis `deploy/uptime` (Node 22.19 ou plus récent) :
-
-```powershell
-npx wrangler@4.176.0 login
-```
-
-```powershell
-npx wrangler@4.176.0 secret put LIVECHAT_HEALTH_URL
-```
-
-```powershell
-npx wrangler@4.176.0 secret put DISCORD_ALERT_WEBHOOK
-```
-
-```powershell
-npx wrangler@4.176.0 deploy
-```
-
-`deploy` crée l'espace KV `UPTIME_STATE` (état du passage précédent) la première fois, et
-peut écrire son `id` dans `wrangler.jsonc` : ne pas le committer. La même commande met le
-Worker à jour. `npx wrangler@4.176.0 tail livechat-uptime` montre les passages : une ligne
-`state: ok` toutes les 10 minutes. Le webhook sert aussi aux nightlies, sous le même nom,
-dans les secrets GitHub.
+**Alertes** : rien dans ce dépôt ne prévient d'une panne. Une surveillance externe, hors de
+l'hôte, doit lire `/health` et signaler une absence de réponse, `status:"degraded"` (`db`,
+`discord` ou `engine` à `down`) et `backup:"stale"`, qui laisse `status` à `ok`. Ne pas la
+faire tourner sur les runners de GitHub : Bot Fight Mode de Cloudflare les défie, d'où de
+fausses alertes. Les nightlies en échec se suivent dans l'onglet Actions.
 
 **Restaurer depuis le cloud** (perte du disque de l'hôte, base corrompue) :
 

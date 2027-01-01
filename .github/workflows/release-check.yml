@@ -47,14 +47,9 @@ jobs:
         run: bash scripts/release/test-ci-gate-view.sh
 
       # deploy/backup/offsite.sh runs on the host as root: its tests run the
-      # real script with fake docker and curl (Backups.Tests.ps1 guards this).
+      # real script with fake docker and curl (Supervision.Tests.ps1 guards this).
       - name: Test the off-site backup script
         run: node --test deploy/backup/*.test.mjs
-
-      # The Cloudflare Worker that probes the production server and alerts on
-      # Discord (Supervision.Tests.ps1 guards this step).
-      - name: Test the uptime Worker
-        run: node --test deploy/uptime/*.test.mjs
 
       - name: Test the Bombadil runners
         working-directory: tools/bombadil

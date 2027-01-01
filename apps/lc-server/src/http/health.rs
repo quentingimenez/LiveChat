@@ -18,7 +18,7 @@
 //!   qui sert aussi de ping SQLite, avec un délai de garde) ;
 //! - `backup` vaut `ok`, `stale` ou `disabled` ([`crate::backup`]) : une
 //!   sauvegarde en retard ne dégrade pas `status`, la lecture fonctionne
-//!   toujours ; c'est la sonde externe qui la signale.
+//!   toujours ; c'est la surveillance externe qui la signale.
 //!
 //! ## Discord
 //!

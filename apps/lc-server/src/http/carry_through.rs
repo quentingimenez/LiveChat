@@ -29,6 +29,10 @@ use crate::app::MAX_REQUEST_BODY_BYTES;
 /// request timeout. The login routes stay out of it: a session nobody receives
 /// is of no use.
 ///
+/// A body over the limit or broken is not waited for: the request goes on
+/// uncarried, so that the layers inside see it and journal it, and
+/// [`refuse_uncarried`] stops it before the handler. The two go together.
+///
 /// A route whose body is large or whose work is long stays out of it too: it
 /// gives only its last writes to [`carried`].
 ///
@@ -41,12 +45,36 @@ pub(crate) async fn carry_through(request: Request, next: Next) -> Response {
     ) {
         return next.run(request).await;
     }
-    let (request, whole) = received(request).await;
-    if !whole {
-        // For the route to refuse, after its own checks and in its journal.
+    let (mut request, uncarried) = received(request).await;
+    if let Some(uncarried) = uncarried {
+        request.extensions_mut().insert(uncarried);
         return next.run(request).await;
     }
     carried(next.run(request)).await
+}
+
+/// Why [`carry_through`] let a request go without carrying it.
+#[derive(Debug, Clone, Copy)]
+enum Uncarried {
+    /// Its body goes over the limit of the server.
+    TooLarge,
+    /// Its body stopped before its end.
+    Broken,
+}
+
+/// Middleware that refuses the requests [`carry_through`] did not carry: a
+/// handler that does not read its body would otherwise act on them, and stop
+/// half-way if the client went away.
+///
+/// It goes right around the handlers, inside the layers that journal or set
+/// headers. It answers before the handler checks any right.
+pub(crate) async fn refuse_uncarried(request: Request, next: Next) -> Response {
+    let (status, code) = match request.extensions().get::<Uncarried>() {
+        None => return next.run(request).await,
+        Some(Uncarried::TooLarge) => (StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large"),
+        Some(Uncarried::Broken) => (StatusCode::BAD_REQUEST, "invalid_payload"),
+    };
+    ApiError::new(status, code).into_response()
 }
 
 /// Runs `action` in a task of its own, and waits for its answer: dropping the
@@ -70,24 +98,25 @@ pub(crate) async fn carried(action: impl Future<Output = Response> + Send + 'sta
 
 /// Waits for the whole body of `request`.
 ///
-/// `false` when the body is broken or goes over the limit of the server: the
-/// request then has what came of it, and the rest as it comes.
-async fn received(request: Request) -> (Request, bool) {
+/// When the body is broken or goes over the limit of the server, the request
+/// has what came of it, and the rest as it comes.
+async fn received(request: Request) -> (Request, Option<Uncarried>) {
     let (parts, body) = request.into_parts();
     let mut incoming = body.into_data_stream();
     let mut start = Vec::new();
-    let failure = loop {
+    let (uncarried, failure) = loop {
         match incoming.next().await {
-            None => return (Request::from_parts(parts, Body::from(start)), true),
-            Some(Err(error)) => break Some(Err(error)),
+            None => return (Request::from_parts(parts, Body::from(start)), None),
+            Some(Err(error)) => break (Uncarried::Broken, Some(Err(error))),
             Some(Ok(chunk)) => start.extend_from_slice(&chunk),
         }
         if start.len() > MAX_REQUEST_BODY_BYTES {
-            break None;
+            break (Uncarried::TooLarge, None);
         }
     };
     let body = stream::iter([Ok(Bytes::from(start))].into_iter().chain(failure)).chain(incoming);
-    (Request::from_parts(parts, Body::from_stream(body)), false)
+    let request = Request::from_parts(parts, Body::from_stream(body));
+    (request, Some(uncarried))
 }
 
 #[cfg(test)]
@@ -234,6 +263,38 @@ mod tests {
             let response = app.clone().oneshot(request).await.unwrap();
             let body = axum::body::to_bytes(response.into_body(), 64).await;
             assert_eq!(body.unwrap(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_handler_that_reads_no_body_never_runs_uncarried() {
+        let runs = Arc::new(Semaphore::new(0));
+        let counter = Arc::clone(&runs);
+        let app: Router = Router::new()
+            .route(
+                "/",
+                axum::routing::delete(move || async move { counter.add_permits(1) }),
+            )
+            .layer(axum::middleware::from_fn(refuse_uncarried))
+            .layer(axum::middleware::from_fn(carry_through));
+        let limit = Bytes::from(vec![0; MAX_REQUEST_BODY_BYTES]);
+        let one = Bytes::from_static(b"1");
+        let broken = || Err(std::io::Error::other("cut"));
+        for (chunks, status, ran) in [
+            (vec![Ok(limit.clone())], StatusCode::OK, 1),
+            (
+                vec![Ok(limit), Ok(one.clone())],
+                StatusCode::PAYLOAD_TOO_LARGE,
+                1,
+            ),
+            (vec![Ok(one), broken()], StatusCode::BAD_REQUEST, 1),
+            (Vec::new(), StatusCode::OK, 2),
+        ] {
+            let body = Body::from_stream(stream::iter(chunks));
+            let request = Request::delete("/").body(body).unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), status);
+            assert_eq!(runs.available_permits(), ran, "{status}");
         }
     }
 

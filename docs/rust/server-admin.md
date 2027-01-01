@@ -93,7 +93,10 @@ Trois conséquences importantes :
    en-têtes ne sont journalisés, pour ne pas exposer un jeton (AUD-COR-05).
 4. Autour de cet audit, la couche `http::carry_through` mène chaque mutation à son
    terme, trace comprise, même si le client s'en va ou si le délai de la requête
-   expire. Le corps est lu avant, donc toujours borné par ce délai. Les routes
+   expire. Le corps est lu avant, donc toujours borné par ce délai. Un corps de
+   plus de 1 Mio ou interrompu est refusé avant le handler par
+   `refuse_uncarried`, posé à l'intérieur de `secure()` : la tentative reste
+   journalisée, avec son `413` ou son `400`. Les routes
    de connexion en sont exclues : une session que personne ne reçoit est inutile.
 
 ### Middleware d'en-têtes (et non `tower-http::set-header`)

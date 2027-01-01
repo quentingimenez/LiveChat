@@ -58,7 +58,11 @@ Conventions appliquées dans tout le module :
   `POST /overlay/profile/discord-link` passent donc par `http::carry_through` :
   elles vont au bout sans leur client, fermeture des sessions et audit compris ;
   de même, sur le board, pour `PATCH` et `DELETE …/items/{itemId}` et
-  `DELETE …/artwork`. `PUT …/artwork`, `POST …/cover` et `POST …/edit` restent
+  `DELETE …/artwork`, et pour la modération de la file (`DELETE /overlay/queue`,
+  `POST …/queue/reorder`, `DELETE …/queue/{jobId}`). Un corps de plus de 1 Mio ou
+  interrompu n'est pas mené au bout : `refuse_uncarried`, posé autour des
+  handlers, le refuse (`413 payload_too_large`, `400 invalid_payload`) avant tout
+  contrôle de droit, même si la route ne lit pas son corps. `PUT …/artwork`, `POST …/cover` et `POST …/edit` restent
   hors de la couche (corps volumineux ou travail long) : la réception, l'image
   extraite et les contrôles s'arrêtent avec leur client, puis `carried` mène au
   bout l'écriture et sa ligne d'audit (pour `edit`, la seule ligne d'audit :

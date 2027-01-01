@@ -2688,7 +2688,7 @@ dependencies = [
 
 [[package]]
 name = "lc-audio"
-version = "3.32.0"
+version = "3.32.1"
 dependencies = [
  "lc-mic-ring",
  "proptest",
@@ -2698,7 +2698,7 @@ dependencies = [
 
 [[package]]
 name = "lc-db"
-version = "3.32.0"
+version = "3.32.1"
 dependencies = [
  "lc-domain",
  "proptest",
@@ -2712,7 +2712,7 @@ dependencies = [
 
 [[package]]
 name = "lc-discord"
-version = "3.32.0"
+version = "3.32.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2731,7 +2731,7 @@ dependencies = [
 
 [[package]]
 name = "lc-domain"
-version = "3.32.0"
+version = "3.32.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -2742,7 +2742,7 @@ dependencies = [
 
 [[package]]
 name = "lc-media"
-version = "3.32.0"
+version = "3.32.1"
 dependencies = [
  "base64 0.22.1",
  "lc-domain",
@@ -2765,7 +2765,7 @@ dependencies = [
 
 [[package]]
 name = "lc-mic-apo"
-version = "3.32.0"
+version = "3.32.1"
 dependencies = [
  "lc-mic-ring",
  "lc-win-audio",
@@ -2778,7 +2778,7 @@ dependencies = [
 
 [[package]]
 name = "lc-mic-ring"
-version = "3.32.0"
+version = "3.32.1"
 dependencies = [
  "loom",
  "proptest",
@@ -2786,7 +2786,7 @@ dependencies = [
 
 [[package]]
 name = "lc-mic-setup"
-version = "3.32.0"
+version = "3.32.1"
 dependencies = [
  "lc-mic-ring",
  "lc-win-audio",
@@ -2841,7 +2841,7 @@ dependencies = [
 
 [[package]]
 name = "lc-playback"
-version = "3.32.0"
+version = "3.32.1"
 dependencies = [
  "lc-db",
  "lc-domain",
@@ -2857,7 +2857,7 @@ dependencies = [
 
 [[package]]
 name = "lc-protocol"
-version = "3.32.0"
+version = "3.32.1"
 dependencies = [
  "proptest",
  "serde",
@@ -2866,7 +2866,7 @@ dependencies = [
 
 [[package]]
 name = "lc-recorder"
-version = "3.32.0"
+version = "3.32.1"
 dependencies = [
  "claxon",
  "proptest",
@@ -2874,7 +2874,7 @@ dependencies = [
 
 [[package]]
 name = "lc-server"
-version = "3.32.0"
+version = "3.32.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2915,7 +2915,7 @@ dependencies = [
 
 [[package]]
 name = "lc-win-audio"
-version = "3.32.0"
+version = "3.32.1"
 dependencies = [
  "lc-mic-ring",
  "lc-mic-setup",
@@ -7882,7 +7882,7 @@ checksum = "b9cc00251562a284751c9973bace760d86c0276c471b4be569fe6b068ee97a56"
 
 [[package]]
 name = "xtask"
-version = "3.32.0"
+version = "3.32.1"
 dependencies = [
  "futures-util",
  "lc-db",

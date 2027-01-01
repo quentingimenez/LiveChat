@@ -137,6 +137,12 @@ impl Db {
             .max_connections(config.max_connections.max(1))
             .min_connections(config.min_connections)
             .acquire_timeout(config.acquire_timeout)
+            // sqlx checks a connection when it comes back to the pool and, by
+            // default, again when it goes out. Nothing can break in between:
+            // the other end is a thread of this process, asleep until its next
+            // command. The second check costs every acquire one more round
+            // trip to that thread.
+            .test_before_acquire(false)
             .connect_with(options)
             .await?;
 

@@ -93,6 +93,18 @@ SQLite dort dans ce même processus, rien ne peut casser. Chaque prise de
 connexion économise un aller-retour avec ce thread (sous `loadtest` : −22 % de
 changements de contexte, −14 % de CPU).
 
+Une requête HTTP dont le client s'en va est abandonnée en cours de route, à
+n'importe quelle étape. Une transaction qui resterait ouverte garderait le
+verrou d'écriture, et les autres écritures échoueraient avec « database is
+locked ». Deux protections :
+
+- une transaction s'ouvre par `begin` ou `begin_with`, jamais par un `BEGIN`
+  exécuté comme une requête : abandonnée, elle s'annule ;
+- au retour d'une connexion, le pool annule ce qui y est resté ouvert
+  (`after_release`). `sqlx` 0.8 peut oublier une transaction abandonnée juste
+  après son `BEGIN`, dans `begin_with`. Ce filet suit le compte de `sqlx` : il
+  ne voit pas un `BEGIN` exécuté comme une requête.
+
 SQLite reste mono-écrivain : les écritures se sérialisent au niveau du fichier.
 Le `busy_timeout` de 5 s absorbe les pics ; les transactions de la Phase 3
 doivent rester courtes (pas d'I/O réseau dans une transaction). Pour un débit

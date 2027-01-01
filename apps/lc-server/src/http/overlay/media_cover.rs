@@ -44,6 +44,7 @@ use lc_domain::MediaKind;
 use lc_media::poster::{extract_poster_at, PosterSource};
 
 use crate::app::AppState;
+use crate::http::carry_through::carried;
 use crate::http::error::ApiError;
 use crate::media::thumbnails;
 
@@ -143,34 +144,40 @@ pub(crate) async fn apply_cover(
     else {
         return error(StatusCode::UNPROCESSABLE_ENTITY, "cover_unavailable");
     };
-    if !thumbnails::store_cover(&context, &asset, &cover, "editor").await {
-        return super::internal_error();
-    }
 
-    let creator = overlay_audit::creator_member(db, item.id).await;
-    overlay_audit::record_moderation(
-        state,
-        actor,
-        creator,
-        "overlay.media_cover",
-        "POST",
-        &format!(
-            "/overlay/media-board/items/{}/cover",
-            item.id.to_canonical()
-        ),
-    )
-    .await;
+    // The frame was read while the client waited. From here on, the cover and
+    // its row in the journal go together, even if the client goes away.
+    let (state, actor) = (state.clone(), actor.clone());
+    carried(async move {
+        if !thumbnails::store_cover(&context, &asset, &cover, "editor").await {
+            return super::internal_error();
+        }
+        let creator = overlay_audit::creator_member(&context.db, item.id).await;
+        overlay_audit::record_moderation(
+            &state,
+            &actor,
+            creator,
+            "overlay.media_cover",
+            "POST",
+            &format!(
+                "/overlay/media-board/items/{}/cover",
+                item.id.to_canonical()
+            ),
+        )
+        .await;
 
-    json_response(
-        StatusCode::OK,
-        serde_json::json!({
-            "cover": {
-                "width": cover.width,
-                "height": cover.height,
-                "mime": cover.mime,
-            }
-        }),
-    )
+        json_response(
+            StatusCode::OK,
+            serde_json::json!({
+                "cover": {
+                    "width": cover.width,
+                    "height": cover.height,
+                    "mime": cover.mime,
+                }
+            }),
+        )
+    })
+    .await
 }
 
 /// Reads `{"atSec": <seconds>}`; the error is the `message` of the

@@ -290,6 +290,36 @@ async fn a_guest_cannot_change_a_picture() {
 }
 
 #[tokio::test]
+async fn the_picture_of_another_guilds_item_is_out_of_reach() {
+    let harness = Harness::new().await;
+    let elsewhere = harness.second_guild("Ailleurs").await;
+    let code = harness.invite_for(&elsewhere, GuildRole::Admin).await;
+    let stranger = token(&harness.join(&code, "Étranger").await);
+    let audio = asset(&harness, "e.mp3", MediaKind::Audio, "audio/mpeg").await;
+    let picture = asset(&harness, "e.png", MediaKind::Image, "image/png").await;
+    let entry = item(&harness, &audio).await;
+    let board = harness.db.media_board();
+    board.set_artwork(entry.id, Some(picture.id)).await.unwrap();
+    for method in [Method::PUT, Method::DELETE] {
+        let (status, body) = harness
+            .call(
+                method.clone(),
+                &format!(
+                    "/overlay/media-board/items/{}/artwork",
+                    entry.id.to_canonical()
+                ),
+                Some(&stranger),
+                Some(json!("not read")),
+            )
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{method} {body}");
+        assert_eq!(body["error"], "item_not_found", "{method}");
+    }
+    let stored = board.get(entry.id).await.unwrap().unwrap();
+    assert_eq!(stored.artwork_asset_id, Some(picture.id));
+}
+
+#[tokio::test]
 async fn a_live_is_listed_with_its_status_and_no_media_url() {
     let harness = Harness::new().await;
     let admin = token(

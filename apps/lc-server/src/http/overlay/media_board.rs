@@ -75,6 +75,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use axum::body::Bytes;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -1913,6 +1914,9 @@ pub async fn delete_item(
     State(state): State<AppState>,
     auth: AuthedOverlayClient,
     Path(item_id_raw): Path<String>,
+    // Read only to refuse a body over the limit: `carry_through` lets such a
+    // request go unprotected, for its route to refuse.
+    _body: Bytes,
 ) -> Response {
     // Garde de session : aucune suppression en INVITE_READ_ONLY.
     if let Err(response) = ensure_writable(&auth) {

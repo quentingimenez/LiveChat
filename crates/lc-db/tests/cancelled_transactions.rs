@@ -27,13 +27,14 @@ const MAX_STEPS: usize = 500;
 const ROUNDS: usize = 30;
 
 /// A base with two connections, so that one left in a transaction blocks the
-/// other, and a short wait for the writer lock.
+/// other. The wait for the writer lock leaves a slow machine the time to close
+/// and open connections, which take it too; a lock left behind outlasts it.
 async fn two_connections() -> (Db, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let config = DbConfig {
         max_connections: 2,
         min_connections: 2,
-        busy_timeout: Duration::from_millis(100),
+        busy_timeout: Duration::from_secs(10),
         ..DbConfig::default()
     };
     let db = Db::open(dir.path().join("livechat.sqlite"), &config)

@@ -17,6 +17,7 @@
 //! assemblage sans modifier `main.rs`.
 
 pub mod admin;
+mod carry_through;
 pub mod cors;
 pub mod error;
 pub mod health;

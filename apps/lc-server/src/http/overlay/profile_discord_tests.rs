@@ -12,7 +12,7 @@ use super::guild_tests::{fixed_now, token, Harness};
 
 const URI: &str = "/overlay/profile/discord-link";
 
-async fn pair_code(
+pub(super) async fn pair_code(
     harness: &Harness,
     code: &str,
     guild_id: &GuildId,

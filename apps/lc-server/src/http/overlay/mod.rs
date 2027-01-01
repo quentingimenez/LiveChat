@@ -88,6 +88,7 @@ use time::UtcDateTime;
 use tracing::{error, info, warn};
 
 use crate::app::AppState;
+use crate::http::carry_through::carry_through;
 
 pub(crate) mod admin;
 mod audit;
@@ -272,6 +273,8 @@ mod guild_tests;
 #[cfg(test)]
 mod ingestion_tests;
 #[cfg(test)]
+mod interrupted_exit_tests;
+#[cfg(test)]
 mod media_audio_tests;
 #[cfg(test)]
 mod media_card_tests;
@@ -405,10 +408,6 @@ pub fn router() -> Router<AppState> {
             "/overlay/profile",
             axum::routing::patch(guild::update_profile),
         )
-        .route(
-            "/overlay/profile/discord-link",
-            post(profile_discord::link_discord),
-        )
         .route("/overlay/device-code", post(guild::create_device_code))
         .route(
             "/overlay/ingest-code",
@@ -423,14 +422,9 @@ pub fn router() -> Router<AppState> {
             get(personal_devices::list_personal_devices),
         )
         .route(
-            "/overlay/devices/overlay/{client_id}",
-            axum::routing::delete(personal_devices::revoke_personal_overlay),
-        )
-        .route(
             "/overlay/devices/ingest/{client_id}",
             axum::routing::delete(personal_devices::revoke_personal_ingest),
         )
-        .route("/overlay/leave", post(guild::leave))
         .route(
             "/overlay/queue",
             get(queue::get_queue).delete(queue::clear_queue),
@@ -463,6 +457,20 @@ pub fn router() -> Router<AppState> {
             "/overlay/soundboard/order",
             axum::routing::put(soundboard::put_order),
         );
+
+    // Actions of a member that end with the closing of their sessions: they go
+    // on if their client goes away.
+    let carried = Router::new()
+        .route(
+            "/overlay/profile/discord-link",
+            post(profile_discord::link_discord),
+        )
+        .route(
+            "/overlay/devices/overlay/{client_id}",
+            axum::routing::delete(personal_devices::revoke_personal_overlay),
+        )
+        .route("/overlay/leave", post(guild::leave))
+        .layer(axum::middleware::from_fn(carry_through));
 
     // Administrative routes of the guild: one audit layer journals each
     // successful mutation with the token's guild and member (see `audit`).
@@ -533,13 +541,15 @@ pub fn router() -> Router<AppState> {
             "/overlay/admin/discord-link",
             axum::routing::delete(discord_link::unlink),
         )
-        .layer(axum::middleware::from_fn(audit::overlay_admin_audit));
+        .layer(axum::middleware::from_fn(audit::overlay_admin_audit))
+        .layer(axum::middleware::from_fn(carry_through));
 
     Router::new()
         .route("/overlay/pair/consume", post(pair::consume_pairing))
         .route("/overlay/media/{asset_id}", get(media::get_media))
         .route("/overlay/live/{job_id}", get(live::get_live))
         .merge(authed)
+        .merge(carried)
         .merge(admin)
 }
 

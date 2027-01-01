@@ -52,6 +52,11 @@ Conventions appliquées dans tout le module :
 - erreurs applicatives déjà en JSON minimal legacy ; `normalize_errors` laisse
   intact un corps JSON (`http/error.rs`) ;
 - aucun `unwrap`/`expect`/`panic` hors tests (lints workspace) ;
+- une requête dont le client s'en va est abandonnée à l'étape où elle attendait.
+  Les mutations de `/overlay/admin/**`, `POST /overlay/leave`,
+  `DELETE /overlay/devices/overlay/{clientId}` et
+  `POST /overlay/profile/discord-link` passent donc par `http::carry_through` :
+  elles vont au bout sans leur client, fermeture des sessions et audit compris ;
 - `clippy::result_large_err` est neutralisé au niveau du module
   (`#![allow(...)]` justifié dans `mod.rs`) : les helpers renvoient
   `Result<_, Response>` et `Response` est le type d'erreur natif d'axum ; le

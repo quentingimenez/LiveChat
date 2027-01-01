@@ -5,8 +5,11 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use sqlx::migrate::Migrator;
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
-use sqlx::{Connection, SqliteConnection, SqlitePool};
+use sqlx::sqlite::{
+    SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous,
+    SqliteTransactionManager,
+};
+use sqlx::{Connection, SqliteConnection, SqlitePool, TransactionManager};
 
 use crate::config::DbConfig;
 use crate::error::{DbError, DbResult};
@@ -143,6 +146,7 @@ impl Db {
             // command. The second check costs every acquire one more round
             // trip to that thread.
             .test_before_acquire(false)
+            .after_release(|connection, _| Box::pin(close_left_transaction(connection)))
             .connect_with(options)
             .await?;
 
@@ -507,6 +511,22 @@ fn temporary_snapshot_path(dest: &Path) -> PathBuf {
     let mut name = dest.as_os_str().to_owned();
     name.push(".tmp");
     PathBuf::from(name)
+}
+
+/// Rolls back what a connection coming back to the pool left open.
+///
+/// A dropped `Transaction` queues its own rollback, which runs first. But sqlx
+/// 0.8 waits once more between a custom `BEGIN` (`Pool::begin_with`) and the
+/// `Transaction` that would roll it back: a future dropped there leaves the
+/// transaction open, and with `BEGIN IMMEDIATE` the connection would keep
+/// SQLite's writer lock in the pool. Without an open transaction this only
+/// reads sqlx's own count, which ignores a `BEGIN` run as a plain query. An
+/// error makes the pool close the connection.
+async fn close_left_transaction(connection: &mut SqliteConnection) -> sqlx::Result<bool> {
+    while connection.is_in_transaction() {
+        SqliteTransactionManager::rollback(connection).await?;
+    }
+    Ok(true)
 }
 
 /// Removes a file, a missing one included.

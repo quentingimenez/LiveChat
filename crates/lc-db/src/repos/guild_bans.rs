@@ -102,25 +102,12 @@ impl GuildBansRepository {
         device_hashes: &[String],
         now: UtcDateTime,
     ) -> DbResult<BanWithDevices> {
-        let mut connection = self.pool.acquire().await?;
-        sqlx::query("BEGIN IMMEDIATE")
-            .execute(&mut *connection)
-            .await?;
-        let outcome = create_with_devices_locked(&mut connection, ban, device_hashes, now).await;
-        match outcome {
-            Ok(outcome) => {
-                if let Err(error) = sqlx::query("COMMIT").execute(&mut *connection).await {
-                    // The connection is closing anyway: keep the commit error.
-                    drop(sqlx::query("ROLLBACK").execute(&mut *connection).await);
-                    return Err(error.into());
-                }
-                Ok(outcome)
-            }
-            Err(error) => {
-                drop(sqlx::query("ROLLBACK").execute(&mut *connection).await);
-                Err(error)
-            }
-        }
+        // Dropped before its commit (an error, or a request whose client went
+        // away), the transaction is rolled back.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let outcome = create_with_devices_locked(&mut tx, ban, device_hashes, now).await?;
+        tx.commit().await?;
+        Ok(outcome)
     }
 }
 

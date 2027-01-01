@@ -11,7 +11,7 @@
 //! media; whether overlays show it is `artworkOnOverlay` on `PATCH` of the
 //! item.
 
-use axum::body::{Body, Bytes};
+use axum::body::Body;
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
@@ -244,9 +244,6 @@ pub async fn delete_artwork(
     State(state): State<AppState>,
     auth: AuthedOverlayClient,
     Path(item_id_raw): Path<String>,
-    // Read only to refuse a body over the limit: `carry_through` lets such a
-    // request go unprotected, for its route to refuse.
-    _body: Bytes,
 ) -> Response {
     if let Err(response) = ensure_writable(&auth) {
         return response;

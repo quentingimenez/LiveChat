@@ -376,3 +376,155 @@ async fn a_refused_body_is_still_journalled() {
     assert_eq!(response.headers()["cache-control"], "no-store");
     assert_eq!(scene.traces().await.journal, [format!("POST {uri}")]);
 }
+
+/// A body too large to be carried is refused by every carried route, even where
+/// nothing reads it: the action would otherwise run without the protection of
+/// the layer.
+#[tokio::test]
+async fn every_carried_route_refuses_a_body_too_large() {
+    let scene = Scene::new().await;
+    let guild = format!("/admin/api/guilds/{}", scene.harness.guild_id);
+    let member = scene.member_id.to_canonical();
+    let client = scene.client_id.to_canonical();
+    let ingest = uuid::Uuid::new_v4();
+    let as_admin = Some(scene.admin_token.as_str());
+    let as_lea = Some(scene.other_token.as_str());
+    let (delete, patch, post, put) = (Method::DELETE, Method::PATCH, Method::POST, Method::PUT);
+    // The ids of Léa and of her overlay are real; the others need not be, a
+    // body is refused before anything is looked for.
+    let routes = [
+        (&post, as_lea, "/overlay/leave".to_owned()),
+        (&post, as_lea, "/overlay/profile/discord-link".to_owned()),
+        (
+            &delete,
+            as_lea,
+            format!("/overlay/devices/overlay/{client}"),
+        ),
+        (&patch, as_admin, scene.member_uri()),
+        (&delete, as_admin, scene.member_uri()),
+        (&post, as_admin, format!("{}/ban", scene.member_uri())),
+        (&delete, as_admin, "/overlay/admin/bans/1".to_owned()),
+        (&patch, as_admin, format!("/overlay/admin/devices/{client}")),
+        (
+            &delete,
+            as_admin,
+            format!("/overlay/admin/devices/{client}"),
+        ),
+        (
+            &patch,
+            as_admin,
+            format!("/overlay/admin/devices/{client}/guild-settings"),
+        ),
+        (&post, as_admin, "/overlay/admin/device-codes".to_owned()),
+        (&post, as_admin, "/overlay/admin/invites".to_owned()),
+        (
+            &post,
+            as_admin,
+            "/overlay/admin/invites/A/revoke".to_owned(),
+        ),
+        (
+            &delete,
+            as_admin,
+            "/overlay/admin/pairing-codes/expired".to_owned(),
+        ),
+        (
+            &post,
+            as_admin,
+            "/overlay/admin/pairing-codes/A/revoke".to_owned(),
+        ),
+        (&patch, as_admin, "/overlay/admin/settings".to_owned()),
+        (
+            &post,
+            as_admin,
+            "/overlay/admin/media-board/clear".to_owned(),
+        ),
+        (&post, as_admin, "/overlay/admin/purge".to_owned()),
+        (&post, as_admin, "/overlay/admin/discord-leave".to_owned()),
+        (
+            &post,
+            as_admin,
+            "/overlay/admin/discord-link-code".to_owned(),
+        ),
+        (&delete, as_admin, "/overlay/admin/discord-link".to_owned()),
+        (&patch, None, "/admin/api/runtime-settings".to_owned()),
+        (&put, None, "/admin/api/rights".to_owned()),
+        (&post, None, "/admin/api/ingest-clients".to_owned()),
+        (
+            &post,
+            None,
+            format!("/admin/api/ingest-clients/{ingest}/revoke"),
+        ),
+        (&patch, None, format!("/admin/api/overlay-clients/{client}")),
+        (
+            &patch,
+            None,
+            format!("/admin/api/overlay-clients/{client}/guild-settings"),
+        ),
+        (
+            &post,
+            None,
+            format!("/admin/api/overlay-clients/{client}/revoke"),
+        ),
+        (&delete, None, "/admin/api/pairing-codes/expired".to_owned()),
+        (&post, None, "/admin/api/pairing-codes/A/revoke".to_owned()),
+        (&post, None, "/admin/api/media/cache/purge".to_owned()),
+        (&post, None, "/admin/api/media/orphans/clean".to_owned()),
+        (&post, None, "/admin/api/guilds".to_owned()),
+        (&post, None, format!("{guild}/admin-code")),
+        (&patch, None, format!("{guild}/settings")),
+        (&post, None, format!("{guild}/stop")),
+        (&post, None, format!("{guild}/purge")),
+        (&post, None, format!("{guild}/revoke-clients")),
+        (&post, None, format!("{guild}/media-board/clear")),
+        (&post, None, format!("{guild}/discord-unlink")),
+        (&post, None, format!("{guild}/discord-leave")),
+        (&patch, None, format!("{guild}/members/{member}")),
+        (&delete, None, format!("{guild}/members/{member}")),
+        (&post, None, format!("{guild}/members/{member}/ban")),
+        (&delete, None, format!("{guild}/bans/1")),
+        (&post, None, format!("{guild}/invites")),
+        (&post, None, format!("{guild}/invites/A/revoke")),
+        (&post, None, format!("{guild}/discord-link-code")),
+        (&post, None, format!("{guild}/device-code")),
+        (&delete, None, format!("{guild}/queue")),
+        (&post, None, format!("{guild}/queue/reorder")),
+        (&delete, None, format!("{guild}/queue/{ingest}")),
+        (&patch, None, format!("{guild}/media-board/items/{ingest}")),
+        (&delete, None, format!("{guild}/media-board/items/{ingest}")),
+    ];
+    let mut let_through = Vec::new();
+    for (method, token, uri) in &routes {
+        let mut request = Request::builder()
+            .method(*method)
+            .uri(uri)
+            .header("content-type", "application/json");
+        request = match token {
+            Some(token) => request.header("authorization", format!("Bearer {token}")),
+            None => request
+                .header("cookie", &scene.console_cookie)
+                .header("origin", "http://127.0.0.1:8099"),
+        };
+        let body = Body::from(vec![b' '; crate::app::MAX_REQUEST_BODY_BYTES + 1]);
+        let request = request.body(body).unwrap();
+        let response = scene.app.clone().oneshot(request).await.unwrap();
+        if response.status() != StatusCode::PAYLOAD_TOO_LARGE {
+            let_through.push(format!("{method} {uri}: {}", response.status()));
+        }
+    }
+    assert!(let_through.is_empty(), "not refused: {let_through:#?}");
+
+    // Nothing changed. Only the console journals a refused attempt.
+    let console = routes.iter().filter(|(_, token, _)| token.is_none());
+    let journal: Vec<String> = console
+        .map(|(method, _, uri)| format!("{method} {uri}"))
+        .collect();
+    let untouched = Traces {
+        banned: false,
+        member_removed: false,
+        invites_revoked: false,
+        client_revoked: false,
+        session_closed: false,
+        journal,
+    };
+    assert_eq!(scene.traces().await, untouched);
+}

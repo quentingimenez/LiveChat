@@ -88,7 +88,7 @@ use time::UtcDateTime;
 use tracing::{error, info, warn};
 
 use crate::app::AppState;
-use crate::http::carry_through::carry_through;
+use crate::http::carry_through::{carry_through, refuse_uncarried};
 
 pub(crate) mod admin;
 mod audit;
@@ -277,6 +277,8 @@ mod interrupted_exit_tests;
 #[cfg(test)]
 mod interrupted_moderation_tests;
 #[cfg(test)]
+mod interrupted_queue_tests;
+#[cfg(test)]
 mod media_audio_tests;
 #[cfg(test)]
 mod media_card_tests;
@@ -371,13 +373,6 @@ pub fn router() -> Router<AppState> {
             get(media_board::list_ingestions),
         )
         .route(
-            "/overlay/media-board/items/{item_id}",
-            axum::routing::get(media_board::get_item)
-                .patch(media_board::update_item)
-                .delete(media_board::delete_item)
-                .layer(axum::middleware::from_fn(carry_through)),
-        )
-        .route(
             "/overlay/media-board/items/{item_id}/edit",
             post(media_edit::edit_item)
                 .layer(DefaultBodyLimit::max(media_edit::MAX_EDIT_BODY_BYTES)),
@@ -393,10 +388,8 @@ pub fn router() -> Router<AppState> {
         .route(
             "/overlay/media-board/items/{item_id}/artwork",
             // The upload stops with its client, only its last writes do not.
-            axum::routing::put(board_extras::put_artwork).merge(
-                axum::routing::delete(board_extras::delete_artwork)
-                    .layer(axum::middleware::from_fn(carry_through)),
-            ),
+            // `DELETE` is carried whole, below.
+            axum::routing::put(board_extras::put_artwork),
         )
         .route(
             "/overlay/media-board/media/{asset_id}",
@@ -432,16 +425,7 @@ pub fn router() -> Router<AppState> {
             "/overlay/devices/ingest/{client_id}",
             axum::routing::delete(personal_devices::revoke_personal_ingest),
         )
-        .route(
-            "/overlay/queue",
-            get(queue::get_queue).delete(queue::clear_queue),
-        )
         .route("/overlay/queue/history", get(queue::get_history))
-        .route("/overlay/queue/reorder", post(queue::reorder_queue))
-        .route(
-            "/overlay/queue/{job_id}",
-            axum::routing::delete(queue::remove_job),
-        )
         .route(
             "/overlay/queue/{job_id}/board",
             post(queue::add_job_to_board),
@@ -465,9 +449,30 @@ pub fn router() -> Router<AppState> {
             axum::routing::put(soundboard::put_order),
         );
 
-    // Actions of a member that end with the closing of their sessions: they go
-    // on if their client goes away.
+    // Short actions of several steps, that go on if their client goes away:
+    // those that end with the closing of a member's sessions, and the
+    // moderations of the board and of the queue with their audit row. The
+    // reads of the same paths are left alone.
     let carried = Router::new()
+        .route(
+            "/overlay/media-board/items/{item_id}",
+            axum::routing::get(media_board::get_item)
+                .patch(media_board::update_item)
+                .delete(media_board::delete_item),
+        )
+        .route(
+            "/overlay/media-board/items/{item_id}/artwork",
+            axum::routing::delete(board_extras::delete_artwork),
+        )
+        .route(
+            "/overlay/queue",
+            get(queue::get_queue).delete(queue::clear_queue),
+        )
+        .route("/overlay/queue/reorder", post(queue::reorder_queue))
+        .route(
+            "/overlay/queue/{job_id}",
+            axum::routing::delete(queue::remove_job),
+        )
         .route(
             "/overlay/profile/discord-link",
             post(profile_discord::link_discord),
@@ -477,6 +482,7 @@ pub fn router() -> Router<AppState> {
             axum::routing::delete(personal_devices::revoke_personal_overlay),
         )
         .route("/overlay/leave", post(guild::leave))
+        .layer(axum::middleware::from_fn(refuse_uncarried))
         .layer(axum::middleware::from_fn(carry_through));
 
     // Administrative routes of the guild: one audit layer journals each
@@ -548,6 +554,7 @@ pub fn router() -> Router<AppState> {
             "/overlay/admin/discord-link",
             axum::routing::delete(discord_link::unlink),
         )
+        .layer(axum::middleware::from_fn(refuse_uncarried))
         .layer(axum::middleware::from_fn(audit::overlay_admin_audit))
         .layer(axum::middleware::from_fn(carry_through));
 

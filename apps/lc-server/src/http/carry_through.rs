@@ -6,6 +6,8 @@
 //! their session open, a revoked device still connected, a change missing from
 //! the audit journal.
 
+use std::future::Future;
+
 use axum::body::{Body, Bytes};
 use axum::extract::Request;
 use axum::http::Method;
@@ -27,6 +29,9 @@ use crate::app::MAX_REQUEST_BODY_BYTES;
 /// request timeout. The login routes stay out of it: a session nobody receives
 /// is of no use.
 ///
+/// A route whose body is large or whose work is long stays out of it too: it
+/// gives only its last writes to [`carried`].
+///
 /// The end of the process still stops the action. The bans are then completed
 /// at the next start (`reconcile_member_bans`).
 pub(crate) async fn carry_through(request: Request, next: Next) -> Response {
@@ -41,7 +46,16 @@ pub(crate) async fn carry_through(request: Request, next: Next) -> Response {
         // For the route to refuse, after its own checks and in its journal.
         return next.run(request).await;
     }
-    match tokio::spawn(next.run(request).in_current_span()).await {
+    carried(next.run(request)).await
+}
+
+/// Runs `action` in a task of its own, and waits for its answer: dropping the
+/// caller does not stop it.
+///
+/// The task starts when this is first awaited, without waiting for anything: a
+/// caller that gets there has its action carried to the end.
+pub(crate) async fn carried(action: impl Future<Output = Response> + Send + 'static) -> Response {
+    match tokio::spawn(action.in_current_span()).await {
         Ok(response) => response,
         Err(failure) => match failure.try_into_panic() {
             Ok(panic) => std::panic::resume_unwind(panic),
@@ -80,7 +94,6 @@ async fn received(request: Request) -> (Request, bool) {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-    use std::future::Future;
     use std::pin::pin;
     use std::sync::Arc;
     use std::task::{Context, Poll, Waker};

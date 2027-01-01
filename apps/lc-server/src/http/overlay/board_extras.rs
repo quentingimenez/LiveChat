@@ -11,7 +11,7 @@
 //! media; whether overlays show it is `artworkOnOverlay` on `PATCH` of the
 //! item.
 
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
@@ -19,13 +19,14 @@ use axum::response::Response;
 use axum::Json;
 use futures_util::StreamExt as _;
 use lc_domain::enums::MediaKind;
-use lc_domain::ids::MediaBoardItemId;
+use lc_domain::ids::{MediaAssetId, MediaBoardItemId};
 use lc_protocol::{BoardChange, BoardChangedPayload, ServerMessage};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt as _;
 
 use crate::app::AppState;
+use crate::http::carry_through::carried;
 use crate::media::assets;
 use crate::media::service::MediaService;
 
@@ -124,8 +125,8 @@ pub async fn put_artwork(
         Ok(db) => db,
         Err(response) => return response,
     };
-    let item = match db.media_board().get(item_id).await {
-        Ok(Some(item)) if &item.guild_id == auth.guild_id() => item,
+    match db.media_board().get(item_id).await {
+        Ok(Some(item)) if &item.guild_id == auth.guild_id() => {}
         Ok(_) => return error(StatusCode::NOT_FOUND, "item_not_found"),
         Err(db_error) => return db_failure("overlay_board_extras.artwork_lookup", &db_error),
     };
@@ -194,25 +195,41 @@ pub async fn put_artwork(
     if asset.kind != MediaKind::Image {
         return error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_media");
     }
-    let asset = match assets::pin(db, asset.id, now(&state)).await {
+    // The image was received while the client waited. From here on, the picture
+    // and its row in the journal go together, even if the client goes away.
+    carried(async move { save_artwork(&state, &auth, item_id, asset.id).await }).await
+}
+
+/// Makes a stored image the picture of an item, and journals it.
+async fn save_artwork(
+    state: &AppState,
+    auth: &AuthedOverlayClient,
+    item_id: MediaBoardItemId,
+    asset_id: MediaAssetId,
+) -> Response {
+    let db = match db(state) {
+        Ok(db) => db,
+        Err(response) => return response,
+    };
+    let asset = match assets::pin(db, asset_id, now(state)).await {
         Ok(asset) => asset,
         Err(service_error) => return media_service_error(&service_error),
     };
-    if let Err(db_error) = db.media_board().set_artwork(item.id, Some(asset.id)).await {
+    if let Err(db_error) = db.media_board().set_artwork(item_id, Some(asset.id)).await {
         return db_failure("overlay_board_extras.artwork_save", &db_error);
     }
-    broadcast_updated(&state, &auth, item_id);
-    let actor = super::ActorInfo::from_auth(&state, &auth);
-    let creator = overlay_audit::creator_member(db, item.id).await;
+    broadcast_updated(state, auth, item_id);
+    let actor = super::ActorInfo::from_auth(state, auth);
+    let creator = overlay_audit::creator_member(db, item_id).await;
     overlay_audit::record_moderation(
-        &state,
+        state,
         &actor,
         creator,
         "overlay.media_artwork",
         "PUT",
         &format!(
             "/overlay/media-board/items/{}/artwork",
-            item.id.to_canonical()
+            item_id.to_canonical()
         ),
     )
     .await;
@@ -227,6 +244,9 @@ pub async fn delete_artwork(
     State(state): State<AppState>,
     auth: AuthedOverlayClient,
     Path(item_id_raw): Path<String>,
+    // Read only to refuse a body over the limit: `carry_through` lets such a
+    // request go unprotected, for its route to refuse.
+    _body: Bytes,
 ) -> Response {
     if let Err(response) = ensure_writable(&auth) {
         return response;

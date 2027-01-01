@@ -275,6 +275,8 @@ mod ingestion_tests;
 #[cfg(test)]
 mod interrupted_exit_tests;
 #[cfg(test)]
+mod interrupted_moderation_tests;
+#[cfg(test)]
 mod media_audio_tests;
 #[cfg(test)]
 mod media_card_tests;
@@ -372,7 +374,8 @@ pub fn router() -> Router<AppState> {
             "/overlay/media-board/items/{item_id}",
             axum::routing::get(media_board::get_item)
                 .patch(media_board::update_item)
-                .delete(media_board::delete_item),
+                .delete(media_board::delete_item)
+                .layer(axum::middleware::from_fn(carry_through)),
         )
         .route(
             "/overlay/media-board/items/{item_id}/edit",
@@ -389,7 +392,11 @@ pub fn router() -> Router<AppState> {
         )
         .route(
             "/overlay/media-board/items/{item_id}/artwork",
-            axum::routing::put(board_extras::put_artwork).delete(board_extras::delete_artwork),
+            // The upload stops with its client, only its last writes do not.
+            axum::routing::put(board_extras::put_artwork).merge(
+                axum::routing::delete(board_extras::delete_artwork)
+                    .layer(axum::middleware::from_fn(carry_through)),
+            ),
         )
         .route(
             "/overlay/media-board/media/{asset_id}",

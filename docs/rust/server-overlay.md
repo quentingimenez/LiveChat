@@ -57,6 +57,12 @@ Conventions appliquées dans tout le module :
   `DELETE /overlay/devices/overlay/{clientId}` et
   `POST /overlay/profile/discord-link` passent donc par `http::carry_through` :
   elles vont au bout sans leur client, fermeture des sessions et audit compris ;
+  de même, sur le board, pour `PATCH` et `DELETE …/items/{itemId}` et
+  `DELETE …/artwork`. `PUT …/artwork`, `POST …/cover` et `POST …/edit` restent
+  hors de la couche (corps volumineux ou travail long) : la réception, l'image
+  extraite et les contrôles s'arrêtent avec leur client, puis `carried` mène au
+  bout l'écriture et sa ligne d'audit (pour `edit`, la seule ligne d'audit :
+  l'édition tourne déjà dans sa propre tâche) ;
 - `clippy::result_large_err` est neutralisé au niveau du module
   (`#![allow(...)]` justifié dans `mod.rs`) : les helpers renvoient
   `Result<_, Response>` et `Response` est le type d'erreur natif d'axum ; le

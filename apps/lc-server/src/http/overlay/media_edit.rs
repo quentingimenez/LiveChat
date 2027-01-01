@@ -55,6 +55,7 @@ use lc_domain::Permission;
 use lc_media::edit::{EditRecipe, EditSource};
 
 use crate::app::AppState;
+use crate::http::carry_through::carried;
 use crate::http::error::ApiError;
 use crate::ingestions::{IngestionSource, StartIngestionError};
 
@@ -212,23 +213,29 @@ pub(crate) async fn start_edit(
         message,
     );
 
-    if request.replace {
-        let creator = overlay_audit::creator_member(db, item.id).await;
+    let accepted = json_response(
+        StatusCode::ACCEPTED,
+        serde_json::json!({ "ingestionId": ingestion_id }),
+    );
+    if !request.replace {
+        return accepted;
+    }
+    // The edit goes on without its client: so does its row in the journal.
+    let (state, actor, db) = (state.clone(), actor.clone(), db.clone());
+    carried(async move {
+        let creator = overlay_audit::creator_member(&db, item.id).await;
         overlay_audit::record_moderation(
-            state,
-            actor,
+            &state,
+            &actor,
             creator,
             "overlay.media_edit",
             "POST",
             &format!("/overlay/media-board/items/{}/edit", item.id.to_canonical()),
         )
         .await;
-    }
-
-    json_response(
-        StatusCode::ACCEPTED,
-        serde_json::json!({ "ingestionId": ingestion_id }),
-    )
+        accepted
+    })
+    .await
 }
 
 /// Handler for `POST /overlay/media-board/items/{itemId}/edit`.

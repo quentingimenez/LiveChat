@@ -87,6 +87,12 @@ la crate, pas des options d'environnement.
 `sqlx`). Le serveur doit créer **un** `Db` au démarrage et le cloner dans ses
 tasks (Axum state, workers Discord, scheduler, overlay).
 
+`sqlx` contrôle une connexion à son retour dans le pool. Le second contrôle, à
+la sortie (`test_before_acquire`), est désactivé : entre les deux, le thread
+SQLite dort dans ce même processus, rien ne peut casser. Chaque prise de
+connexion économise un aller-retour avec ce thread (sous `loadtest` : −22 % de
+changements de contexte, −14 % de CPU).
+
 SQLite reste mono-écrivain : les écritures se sérialisent au niveau du fichier.
 Le `busy_timeout` de 5 s absorbe les pics ; les transactions de la Phase 3
 doivent rester courtes (pas d'I/O réseau dans une transaction). Pour un débit

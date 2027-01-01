@@ -272,6 +272,86 @@ async fn claim_concurrent_deux_guildes_reussissent() {
     );
 }
 
+/// Une autre instance démarre un job de la guilde entre la sélection et
+/// l'écriture du claim : l'index unique refuse le second `PLAYING`, et le
+/// perdant voit « rien à lire », pas une erreur qui arrêterait le scheduler.
+///
+/// Un trigger joue l'autre instance, à l'instant exact de la course : elle se
+/// produit à chaque exécution, sans dépendre de l'ordonnancement.
+#[tokio::test]
+async fn claim_perdu_contre_une_autre_instance_rend_none() {
+    let db = common::memory_db().await;
+    let repo = db.playback_jobs();
+    let now = common::now();
+    let guild = common::guild("566666666666666666");
+    let wanted = common::sample_job(&guild, now);
+    let rival = common::sample_job(&guild, now);
+    repo.create(&wanted).await.unwrap();
+    repo.create(&rival).await.unwrap();
+    sqlx::query(&format!(
+        "CREATE TRIGGER rival_instance BEFORE UPDATE OF status ON playback_jobs \
+         WHEN NEW.id = '{}' AND NEW.status = 'PLAYING' \
+         BEGIN UPDATE playback_jobs SET status = 'PLAYING' WHERE id = '{}'; END",
+        wanted.id.to_canonical(),
+        rival.id.to_canonical()
+    ))
+    .execute(db.pool())
+    .await
+    .unwrap();
+
+    let claimed = repo.claim_next(now).await;
+    assert!(
+        matches!(claimed, Ok(None)),
+        "une course perdue doit rendre Ok(None) : {claimed:?}"
+    );
+
+    // Sans l'autre instance, le même job est réclamé : le `None` venait bien
+    // de la course, et le claim perdu n'a rien écrit.
+    sqlx::query("DROP TRIGGER rival_instance")
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let retried = repo.claim_next(now).await.unwrap().unwrap();
+    assert_eq!(retried.id, wanted.id);
+}
+
+/// `list_playing_by_guild` rend le job en lecture de la guilde, et ignore celui
+/// dont l'identifiant n'est pas canonique : aucune écriture ne pourrait le
+/// terminer.
+#[tokio::test]
+async fn liste_en_lecture_ignore_un_identifiant_non_canonique() {
+    let (db, _dir) = common::temp_db().await;
+    let repo = db.playback_jobs();
+    let now = common::now();
+    let healthy = common::guild("567777777777777777");
+    let broken = common::guild("568888888888888888");
+    for guild in [&healthy, &broken] {
+        let mut job = common::sample_job(guild, now);
+        // Identifiant fixe avec des lettres : `upper` doit le changer.
+        if guild == &broken {
+            job.id = PlaybackJobId::parse("aaaaaaaa-0000-4000-8000-000000000001").unwrap();
+        }
+        job.status = JobStatus::Playing;
+        job.started_at = Some(now);
+        repo.create(&job).await.unwrap();
+        assert_eq!(repo.list_playing_by_guild(guild).await.unwrap(), [job]);
+    }
+
+    let updated = sqlx::query("UPDATE playback_jobs SET id = upper(id) WHERE guild_id = ?")
+        .bind(broken.as_str())
+        .execute(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(updated.rows_affected(), 1);
+
+    assert!(repo
+        .list_playing_by_guild(&broken)
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(repo.list_playing_by_guild(&healthy).await.unwrap().len(), 1);
+}
+
 #[tokio::test]
 async fn set_status_playing_doublon_refuse() {
     let (db, _dir) = common::temp_db().await;

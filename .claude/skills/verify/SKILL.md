@@ -30,9 +30,12 @@ Le protocole v2 est **gelé** ([`docs/rust/protocol-v2.md`](../../../docs/rust/p
    Le stage mutants termine en FAIL/exit 1 tant qu'il reste un mutant manqué :
    **kill-or-justify** — chaque mutant manqué tué par un test, ou justifié avec
    `fichier:ligne` + catégorie + risque résiduel (exemple canonique :
-   `playback_jobs.rs:211`, bras race-only, voir
-   `docs/rust/verification.md` §5-6). La règle : **0 mutant manqué non
-   justifié** ; un mutant qui survit sans raison tracée est un défaut, pas un
+   `payload.rs:129:9`, mutant équivalent, voir
+   `docs/rust/verification.md` §5-6). « Race-only » n'est pas une justification
+   suffisante : un trigger SQLite peut jouer l'autre instance
+   (`claim_perdu_contre_une_autre_instance_rend_none`). La nightly ne lance que les
+   tests de la crate mutée : tester une fonction dans sa propre crate.
+   La règle : **0 mutant manqué non justifié** ; un mutant qui survit sans raison tracée est un défaut, pas un
    détail. Depuis le round du 20/11, `xtask/` est à **0 survivant** (stage vert,
    mesures détaillées dans `docs/rust/verification.md` §5) : si le stage repasse
    rouge, `target/verify/mutants.out/missed.txt` liste les nouvelles positions —

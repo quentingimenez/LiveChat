@@ -7,12 +7,13 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use axum::http::{Method, StatusCode};
+use lc_domain::enums::JobStatus;
 use lc_domain::{GuildMemberId, GuildRole};
 use serde_json::{json, Value};
 
 use crate::http::admin::{create_secret_session, SESSION_COOKIE_NAME};
 
-use super::guild_admin_tests::{seed_asset, seed_item};
+use super::guild_admin_tests::{playback_job, seed_asset, seed_item, seed_job};
 use super::guild_tests::{call_app, fixed_now, token, Harness};
 
 /// `(action, actor_method, actor_name, method, path, status, guild_id)`, oldest
@@ -128,6 +129,61 @@ async fn overlay_admin_mutations_are_journalled_once_with_the_member_actor() {
         assert!(method == "PATCH" || method == "POST" || method == "DELETE");
         assert!(path.starts_with("/overlay/admin/"), "{path}");
     }
+}
+
+/// The row of a queue moderation names the request that was made. A request that
+/// changes nothing leaves none.
+#[tokio::test]
+async fn queue_moderations_are_journalled_with_the_method_of_their_route() {
+    let harness = Harness::new().await;
+    let (admin_token, _admin) = admin_session(&harness).await;
+    let jobs = [(); 3].map(|()| playback_job(&harness.guild_id, JobStatus::Pending, None, None));
+    for job in &jobs {
+        seed_job(&harness, job).await;
+    }
+    let [first, second, third] = jobs.map(|job| job.id.to_canonical());
+    let remove_first = format!("/overlay/queue/{first}");
+    let order = json!({"jobIds": [third, first, second]});
+    clear_audit(&harness).await;
+
+    for (method, path, body, expected) in [
+        (
+            Method::POST,
+            "/overlay/queue/reorder",
+            Some(order.clone()),
+            StatusCode::OK,
+        ),
+        (Method::DELETE, &remove_first, None, StatusCode::OK),
+        // The queue no longer has these three jobs.
+        (
+            Method::POST,
+            "/overlay/queue/reorder",
+            Some(order),
+            StatusCode::CONFLICT,
+        ),
+        (Method::DELETE, &remove_first, None, StatusCode::OK),
+        (Method::DELETE, "/overlay/queue", None, StatusCode::OK),
+        (Method::DELETE, "/overlay/queue", None, StatusCode::OK),
+    ] {
+        let (status, answer) = harness
+            .call(method.clone(), path, Some(&admin_token), body)
+            .await;
+        assert_eq!(status, expected, "{method} {path}: {answer}");
+    }
+
+    let rows: Vec<String> = audit_rows(&harness)
+        .await
+        .into_iter()
+        .map(|(action, _, _, method, path, _, _)| format!("{action}: {method} {path}"))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            "overlay.queue_reorder: POST /overlay/queue/reorder".to_owned(),
+            format!("overlay.queue_remove: DELETE {remove_first}"),
+            "overlay.queue_clear: DELETE /overlay/queue".to_owned(),
+        ]
+    );
 }
 
 #[tokio::test]

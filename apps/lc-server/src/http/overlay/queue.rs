@@ -311,6 +311,7 @@ pub async fn reorder_queue(
                 &state,
                 &auth,
                 "overlay.queue_reorder",
+                "POST",
                 "/overlay/queue/reorder",
             )
             .await;
@@ -590,6 +591,7 @@ pub async fn remove_job(
                     &state,
                     &auth,
                     "overlay.queue_remove",
+                    "DELETE",
                     &format!("/overlay/queue/{job_id_raw}"),
                 )
                 .await;
@@ -617,6 +619,7 @@ pub async fn clear_queue(State(state): State<AppState>, auth: AuthedOverlayClien
                     &state,
                     &auth,
                     "overlay.queue_clear",
+                    "DELETE",
                     "/overlay/queue",
                 )
                 .await;

@@ -1,238 +1,217 @@
-# Charte graphique LiveChat
+# LiveChat brand guidelines
 
-Référence visuelle de LiveChat : logo, couleurs, typographie et icônes.
-Elle s'applique à la board de l'overlay, aux icônes (tray, installeur,
-fenêtres) et à l'extension navigateur. Le panneau d'administration, refait
-plus tard, devra la suivre.
+LiveChat's visual reference: logo, colors, typography and icons. It applies to the overlay's
+board, to the icons (tray, installer, windows) and to the browser extension. The administration
+panel, to be redone later, will have to follow it.
 
-Hors périmètre : le rendu des médias à l'écran du stream (fenêtre overlay)
-et les embeds Discord du bot ne changent pas.
+Out of scope: the rendering of media on the stream's screen (overlay window) and the bot's Discord
+embeds do not change.
 
-## Le logo
+## The logo
 
-Trois coins de cadrage figurent l'écran du stream. Le quatrième, en haut à
-droite, est remplacé par une bulle ambre qui lance un média : un message qui
-apparaît par-dessus ce que l'on regarde.
+Three framing corners stand for the stream's screen. The fourth, at the top right, is replaced by
+an amber bubble that launches media: a message that appears on top of what you are watching.
 
-Il existe en deux dessins, sur une grille de 256 × 256 :
+It exists in two drawings, on a 256 × 256 grid:
 
-| Dessin | Utilisation | Coins | Bulle |
+| Drawing | Use | Corners | Bubble |
 | --- | --- | --- | --- |
-| Complet | 48 px et plus | trait de 18 | 116 × 96, rayon 28 |
-| Simplifié | 32 px et moins | trait de 28 | 138 × 114, rayon 32 |
+| Full | 48 px and up | stroke of 18 | 116 × 96, radius 28 |
+| Simplified | 32 px and below | stroke of 28 | 138 × 114, radius 32 |
 
-Le dessin simplifié grossit les traits et la bulle pour rester lisible à
-16 px. Ne pas réduire le dessin complet sous 48 px.
+The simplified drawing thickens the strokes and the bubble to stay readable at 16 px. Do not scale
+the full drawing below 48 px.
 
-### Couleurs du logo
+### Logo colors
 
-- Bulle : Ambre `#F2B544`. Triangle de lecture : Encre ambre `#2A1D02`.
-- Coins : couleur du texte du fond, Craie `#E9EBF3` sur fond sombre, Ardoise
-  `#171B25` sur fond clair.
-- La bulle reste ambre sur tous les fonds. Elle n'est jamais posée sur un fond
-  ambre ou jaune.
+- Bubble: Amber `#F2B544`. Play triangle: Amber ink `#2A1D02`.
+- Corners: the text color of the background, Chalk `#E9EBF3` on a dark background, Slate `#171B25`
+  on a light one.
+- The bubble stays amber on every background. It is never placed on an amber or yellow background.
 
-### Icône d'application
+### Application icon
 
-Pour l'exécutable, l'installeur, les fenêtres et l'extension, le logo est
-posé sur une tuile Ardoise `#171B25` aux coins arrondis (rayon 56 sur 256),
-pour rester lisible sur une barre des tâches ou une barre d'outils claire
-comme sombre. Marge intérieure : 36 unités pour le dessin complet, 22 pour le
-dessin simplifié.
+For the executable, the installer, the windows and the extension, the logo sits on a Slate
+`#171B25` tile with rounded corners (radius 56 out of 256), to stay readable on a light or dark
+taskbar or toolbar. Inner margin: 36 units for the full drawing, 22 for the simplified one.
 
-Le même dessin existe sur trois fonds :
+The same drawing exists on three backgrounds:
 
-| Variante | Fond | Coins | Usage |
+| Variant | Background | Corners | Use |
 | --- | --- | --- | --- |
-| `livechat-app-icon.svg` | tuile Ardoise `#171B25` | Craie `#E9EBF3` | exécutable, installeur, fenêtres, barre d'outils (défaut) |
-| `livechat-app-icon-light.svg` | tuile claire `#EEF1F7` | Ardoise `#171B25` | supports clairs : boutique, documentation, visuels |
-| `livechat-app-icon-transparent.svg` | aucun | Ardoise `#171B25` | supports qui fournissent déjà leur fond |
+| `livechat-app-icon.svg` | Slate tile `#171B25` | Chalk `#E9EBF3` | executable, installer, windows, toolbar (default) |
+| `livechat-app-icon-light.svg` | light tile `#EEF1F7` | Slate `#171B25` | light media: store, documentation, visuals |
+| `livechat-app-icon-transparent.svg` | none | Slate `#171B25` | media that already provide their own background |
 
-La tuile Ardoise reste la valeur par défaut des fichiers livrés : c'est elle
-qui tient sur une barre des tâches claire comme sombre. La variante claire et
-la variante sans fond ne servent qu'aux supports qui imposent une surface
-claire ; dans ce cas les coins passent en Ardoise, comme pour le logo.
+The Slate tile remains the default for the files we ship: it is the one that works on both a light
+and a dark taskbar. The light variant and the one without a background are only for media that
+impose a light surface; in that case the corners turn to Slate, as for the logo.
 
-L'icône du tray n'a pas de tuile : elle suit le thème de la barre des tâches
-de Windows (coins Craie sur barre sombre, Ardoise sur barre claire).
+The tray icon has no tile: it follows the theme of the Windows taskbar (Chalk corners on a dark bar,
+Slate on a light one).
 
-### Zone de protection et taille minimale
+### Clear space and minimum size
 
-- Laisser autour du logo un espace libre d'au moins 1/8 de sa taille
-  (32 unités sur la grille de 256).
-- Taille minimale : 16 px, avec le dessin simplifié.
+- Leave free space around the logo of at least 1/8 of its size (32 units on the 256 grid).
+- Minimum size: 16 px, with the simplified drawing.
 
-### À éviter
+### To avoid
 
-- Colorer les coins en ambre, ou la bulle dans une autre couleur.
-- Tourner, déformer, ajouter une ombre, un contour ou un dégradé.
-- Déplacer la bulle ou rétablir le quatrième coin.
-- Utiliser le dessin complet sous 48 px.
+- Coloring the corners amber, or the bubble any other color.
+- Rotating, distorting, adding a shadow, an outline or a gradient.
+- Moving the bubble or restoring the fourth corner.
+- Using the full drawing below 48 px.
 
-## Couleurs
+## Colors
 
-La palette est celle de la board (tokens CSS de
-`apps/lc-overlay/web/app/styles/base.css`). Ardoise bleutée pour les
-surfaces ; l'ambre est réservé à ce qui passe à l'écran : quand quelque chose
-est ambre, c'est que ça passe à l'écran (lecture en cours, bouton Jouer,
-bulle du logo).
+The palette is the board's (CSS tokens of `apps/lc-overlay/web/app/styles/base.css`). Bluish slate
+for surfaces; amber is reserved for what goes on screen: when something is amber, it is going on
+screen (current playback, Play button, logo bubble).
 
-Le tableau ci-dessous donne les valeurs du thème sombre, celui par défaut ; le
-thème clair ne change que la valeur des tokens (voir « Thèmes »).| Nom | Token | Valeur | Rôle |
+The table below gives the values of the dark theme, the default one; the light theme only changes
+the value of the tokens (see "Themes"). The French names used in the code comments are in
+parentheses.
+
+| Name | Token | Value | Role |
 | --- | --- | --- | --- |
-| Ardoise | `--slate-900` | `#171B25` | fond principal, tuile des icônes |
-| Ardoise 800 | `--slate-800` | `#1E2330` | fond de la zone de contenu |
-| Régie | `--slate-700` | `#262C3C` | surfaces, boutons, notifications |
-| Régie claire | `--slate-600` | `#30384C` | survol, badges |
-| Trait | `--line` | `#3A4259` | bordures, séparateurs |
-| Craie | `--text` | `#E9EBF3` | texte, coins du logo sur fond sombre |
-| Texte doux | `--text-soft` | `#A3ABC2` | texte secondaire |
-| Texte discret | `--text-faint` | `#717A93` | indications, placeholders |
-| Ambre | `--amber` | `#F2B544` | à l'écran : lecture, Jouer, bulle |
-| Encre ambre | `--amber-ink` | `#2A1D02` | texte et pictos posés sur l'ambre |
-| Rouge | `--red` | `#EC6A70` | erreurs, actions destructrices |
-| Vert | `--green` | `#5FC9A3` | succès |
-| Bleu | `--blue` | `#7FA8F5` | focus, information, liens |
+| Slate (Ardoise) | `--slate-900` | `#171B25` | main background, icon tile |
+| Slate 800 (Ardoise 800) | `--slate-800` | `#1E2330` | background of the content area |
+| Control room (Régie) | `--slate-700` | `#262C3C` | surfaces, buttons, notifications |
+| Light control room (Régie claire) | `--slate-600` | `#30384C` | hover, badges |
+| Line (Trait) | `--line` | `#3A4259` | borders, separators |
+| Chalk (Craie) | `--text` | `#E9EBF3` | text, logo corners on a dark background |
+| Soft text (Texte doux) | `--text-soft` | `#A3ABC2` | secondary text |
+| Faint text (Texte discret) | `--text-faint` | `#717A93` | hints, placeholders |
+| Amber (Ambre) | `--amber` | `#F2B544` | on screen: playback, Play, bubble |
+| Amber ink (Encre ambre) | `--amber-ink` | `#2A1D02` | text and pictograms placed on amber |
+| Red (Rouge) | `--red` | `#EC6A70` | errors, destructive actions |
+| Green (Vert) | `--green` | `#5FC9A3` | success |
+| Blue (Bleu) | `--blue` | `#7FA8F5` | focus, information, links |
 
-Contrastes à respecter : texte courant en Craie ou Texte doux sur Ardoise ;
-sur l'ambre, uniquement l'Encre ambre.
+Contrast to respect: body text in Chalk or Soft text on Slate; on amber, Amber ink only.
 
-## Thèmes
+## Themes
 
-L'interface existe en deux thèmes, sombre et clair. Le sombre reste le défaut ;
-le clair se choisit dans Paramètres → Apparence (board) et dans la page
-d'options de l'extension. Le troisième choix, « Système », suit le thème
-clair/sombre de Windows (board) ou du navigateur (extension).
+The interface exists in two themes, dark and light. Dark remains the default; light is chosen in
+Paramètres → Apparence (Settings → Appearance, board) and in the extension's options page. The third
+choice, "Système" (system), follows the light/dark theme of Windows (board) or of the browser
+(extension).
 
-Les deux thèmes partagent la même charte : seuls les tokens changent de valeur,
-les composants n'ont pas de règle propre. Côté board, le thème clair est porté
-par `apps/lc-overlay/web/app/styles/theme-light.css` sur
-`<html data-theme="light">` ; côté extension, par
-`extension/src/styles/theme-light.css` sur `<html data-lce-theme="light">`.
+Both themes share the same guidelines: only the tokens change value, the components have no rule of
+their own. On the board, the light theme is carried by
+`apps/lc-overlay/web/app/styles/theme-light.css` on `<html data-theme="light">`; in the extension, by
+`extension/src/styles/theme-light.css` on `<html data-lce-theme="light">`.
 
-| Nom | Token | Valeur claire | Rôle |
+| Name | Token | Light value | Role |
 | --- | --- | --- | --- |
-| Surface | `--slate-900` | `#EEF1F7` | fond principal |
-| Surface claire | `--slate-800` | `#FFFFFF` | zone de contenu, cartes |
-| Régie | `--slate-700` | `#F1F4FA` | boutons, notifications |
-| Régie claire | `--slate-600` | `#E3E9F3` | survol, badges |
-| Trait | `--line` | `#D5DCE8` | bordures, séparateurs |
-| Ardoise | `--text` | `#171B25` | texte, coins du logo sur fond clair |
-| Texte doux | `--text-soft` | `#4F5972` | texte secondaire |
-| Texte discret | `--text-faint` | `#6F7A90` | indications, placeholders |
+| Surface | `--slate-900` | `#EEF1F7` | main background |
+| Light surface (Surface claire) | `--slate-800` | `#FFFFFF` | content area, cards |
+| Control room (Régie) | `--slate-700` | `#F1F4FA` | buttons, notifications |
+| Light control room (Régie claire) | `--slate-600` | `#E3E9F3` | hover, badges |
+| Line (Trait) | `--line` | `#D5DCE8` | borders, separators |
+| Slate (Ardoise) | `--text` | `#171B25` | text, logo corners on a light background |
+| Soft text (Texte doux) | `--text-soft` | `#4F5972` | secondary text |
+| Faint text (Texte discret) | `--text-faint` | `#6F7A90` | hints, placeholders |
 
-L'ambre ne change pas : il reste réservé à ce qui passe à l'écran, et sur
-l'ambre on n'écrit qu'en Encre ambre. Sur surface claire, les accents qui
-portaient du texte prennent leur variante foncée (`--amber-text`,
-`--red-text`, `--green-text`, `--blue-text`) pour tenir le contraste ; les
-aplats et les traits gardent la couleur vive de la charte.
+Amber does not change: it stays reserved for what goes on screen, and only Amber ink is written on
+amber. On a light surface, the accents that carried text take their dark variant (`--amber-text`,
+`--red-text`, `--green-text`, `--blue-text`) to keep the contrast; fills and strokes keep the vivid
+color of the guidelines.
 
-Les coins du logo suivent la surface : `logo.svg` (Craie) sur la board sombre,
-`logo-light.svg` (Ardoise) sur la board claire.
+The logo's corners follow the surface: `logo.svg` (Chalk) on the dark board, `logo-light.svg` (Slate)
+on the light board.
 
-Deux surfaces restent sombres dans les deux thèmes, parce qu'elles montrent ce
-qui part à l'écran : la fenêtre média de l'overlay et la carte d'identification
-des écrans. Les widgets injectés dans les pages (boutons, toasts, modales)
-suivent le thème de l'extension. Le bouton d'envoi, lui, porte le dessin
-simplifié avec des coins en `currentColor` : il emprunte la couleur de texte de
-la page hôte — Craie sur un YouTube sombre, Ardoise sur un YouTube clair — et
-garde la bulle ambre sur la pastille sombre de TikTok comme sur un X clair.
+Two surfaces stay dark in both themes, because they show what goes on screen: the overlay's media
+window and the card that identifies the displays. The widgets injected into pages (buttons, toasts,
+modals) follow the extension's theme. The send button carries the simplified drawing with
+`currentColor` corners: it borrows the text color of the host page (Chalk on a dark YouTube, Slate on
+a light YouTube) and keeps the amber bubble on TikTok's dark badge as well as on a light X.
 
-## Typographie
+## Typography
 
-Police système de Windows, sans police web (la board fonctionne hors ligne
-sous une CSP stricte) :
+Windows system font, no web font (the board works offline under a strict CSP):
 
 ```css
 font-family: 'Segoe UI Variable Text', 'Segoe UI', system-ui, sans-serif;
 ```
 
-- Texte : 14 px, interlignage 1,45.
-- Titres de section : 17 px, graisse 600.
-- Code d'appairage et valeurs techniques : `'Cascadia Mono', Consolas, monospace`.
+- Text: 14 px, line height 1.45.
+- Section titles: 17 px, weight 600.
+- Pairing code and technical values: `'Cascadia Mono', Consolas, monospace`.
 
-Libellés en français, en casse de phrase (« Ouvrir la board », pas « Ouvrir La
-Board »), sans majuscules décoratives. Un bouton dit ce qu'il fait ; le
-message qui suit reprend le même verbe.
+Labels are in French, in sentence case ("Ouvrir la board", not "Ouvrir La Board"), without decorative
+capitals. A button says what it does; the message that follows uses the same verb.
 
-## Mise en page et rédaction
+## Layout and writing
 
-Les composants ne choisissent plus leurs marges ni leurs tailles au cas par
-cas : `base.css` porte les tokens, les feuilles de fonctionnalité les
-consomment.
+Components no longer pick their margins or sizes case by case: `base.css` carries the tokens, and the
+feature stylesheets use them.
 
-- Espacement : `--space-1` à `--space-8` (4, 8, 12, 16, 20, 24, 32, 40 px).
-  Les écrans composent avec ces pas, pas avec des valeurs inventées.
-- Texte : `--text-xs` à `--text-xl` (12, 13, 14, 17, 20 px) ; interlignage
-  `--leading-tight` (1,25) pour les titres, `--leading-base` (1,45) pour le
-  corps.
-- Longueur de ligne : `--measure` (62 caractères) pour les descriptions et les
-  aides. Une phrase qui tient sur une seule ligne à la largeur disponible y
-  reste, même au-delà de 62 caractères ; sinon, le plafond de 62 caractères
-  revient (au redimensionnement aussi). Au-delà, l'œil perd le début de la
-  ligne suivante.
-- Retours à la ligne : `text-wrap: balance` sur les titres,
-  `text-wrap: pretty` sur les paragraphes, espaces insécables avant `: ; ! ?`
-  et entre un nombre et son unité. Pas de `text-align: justify` : à 62
-  caractères, la justification crée des lézardes.
-- Titres de cartes : deux lignes maximum (`-webkit-line-clamp: 2`), coupées à
-  la fin d'un mot ; le titre complet reste dans l'infobulle et le tiroir de
-  détail. La hauteur réservée est celle calculée par `masonry.js` : les deux
-  doivent rester d'accord.
-- Un seul bouton primaire (`is-primary`, bleu) par écran ou dialogue. L'ambre
-  reste réservé à ce qui passe à l'antenne ; un formulaire n'a jamais d'ambre.
-- Cibles d'au moins 32 px de haut, icônes seules toujours accompagnées d'un
-  `aria-label` et d'une infobulle.
-- Dialogues : en-tête et pied fixes, corps seul défilant, bouton de fermeture
-  en haut à droite, action principale visible sans défiler.
-- Rédaction : casse de phrase, registre « tu », un terme par concept
-  (« média », « légende », « appareil », « écran »). Un bouton dit ce qu'il
-  fait ; le message qui suit reprend le même verbe.
+- Spacing: `--space-1` to `--space-8` (4, 8, 12, 16, 20, 24, 32, 40 px). Screens are composed with
+  these steps, not with made-up values.
+- Text: `--text-xs` to `--text-xl` (12, 13, 14, 17, 20 px); line height `--leading-tight` (1.25) for
+  titles, `--leading-base` (1.45) for body text.
+- Line length: `--measure` (62 characters) for descriptions and help texts. A sentence that fits on a
+  single line in the available width stays on it, even beyond 62 characters; otherwise the
+  62-character cap comes back (on resize too). Beyond that, the eye loses the start of the next line.
+- Line breaks: `text-wrap: balance` on titles, `text-wrap: pretty` on paragraphs, non-breaking spaces
+  before `: ; ! ?` (French typography) and between a number and its unit. No `text-align: justify`: at
+  62 characters, justification creates rivers.
+- Card titles: two lines maximum (`-webkit-line-clamp: 2`), cut at the end of a word; the full title
+  stays in the tooltip and the detail drawer. The reserved height is the one computed by
+  `masonry.js`: the two must stay in agreement.
+- A single primary button (`is-primary`, blue) per screen or dialog. Amber stays reserved for what
+  goes on air; a form never has amber.
+- Targets at least 32 px high; icons alone always come with an `aria-label` and a tooltip.
+- Dialogs: fixed header and footer, only the body scrolls, close button at the top right, main action
+  visible without scrolling.
+- Writing: sentence case, informal "tu", one term per concept ("média", "légende", "appareil",
+  "écran": media, caption, device, screen). A button says what it does; the message that follows uses
+  the same verb.
 
-## Fichiers
+## Files
 
-Sources (dans `logo/`) :
+Sources (in `logo/`):
 
-| Fichier | Contenu |
+| File | Content |
 | --- | --- |
-| `livechat-logo-on-dark.svg` | dessin complet, coins Craie |
-| `livechat-logo-on-light.svg` | dessin complet, coins Ardoise |
-| `livechat-logo-small-on-dark.svg` | dessin simplifié, coins Craie |
-| `livechat-logo-small-on-light.svg` | dessin simplifié, coins Ardoise |
-| `livechat-logo-current-color.svg` | dessin complet, coins en `currentColor` (à intégrer dans une page) |
-| `livechat-app-icon.svg` | tuile + dessin complet |
-| `livechat-app-icon-small.svg` | tuile + dessin simplifié |
-| `livechat-app-icon-light.svg` | tuile claire + dessin complet |
-| `livechat-app-icon-transparent.svg` | dessin complet sans fond |
+| `livechat-logo-on-dark.svg` | full drawing, Chalk corners |
+| `livechat-logo-on-light.svg` | full drawing, Slate corners |
+| `livechat-logo-small-on-dark.svg` | simplified drawing, Chalk corners |
+| `livechat-logo-small-on-light.svg` | simplified drawing, Slate corners |
+| `livechat-logo-current-color.svg` | full drawing, `currentColor` corners (to embed in a page) |
+| `livechat-app-icon.svg` | tile + full drawing |
+| `livechat-app-icon-small.svg` | tile + simplified drawing |
+| `livechat-app-icon-light.svg` | light tile + full drawing |
+| `livechat-app-icon-transparent.svg` | full drawing without a background |
 
-Le bouton d'envoi injecté par l'extension n'embarque aucun de ces fichiers : un
-SVG posé dans une page hôte exigerait `web_accessible_resources` et une requête
-réseau. `extension/src/content/brand-logo.ts` reprend le dessin simplifié en
-balisage, avec les coins en `currentColor` (le bouton fait 16 px minimum).
+The send button injected by the extension embeds none of these files: an SVG placed in a host page
+would require `web_accessible_resources` and a network request.
+`extension/src/content/brand-logo.ts` reproduces the simplified drawing as markup, with
+`currentColor` corners (the button is at least 16 px).
 
-Icônes générées :
+Generated icons:
 
-| Fichier | Contenu | Utilisation |
+| File | Content | Use |
 | --- | --- | --- |
-| `apps/lc-overlay/icons/icon.ico` | tuile, 16, 24, 32 (simplifié), 48, 64, 128, 256 | exécutable, installeur, fenêtres |
-| `apps/lc-overlay/icons/icon.png` | tuile, 512 | icône du bundle Tauri |
-| `apps/lc-overlay/icons/tray-dark.png` | simplifié, coins Craie, 32 | tray, barre des tâches sombre |
-| `apps/lc-overlay/icons/tray-light.png` | simplifié, coins Ardoise, 32 | tray, barre des tâches claire |
-| `extension/public/icons/icon-16.png` … `icon-32.png` | tuile, simplifié | barre d'outils du navigateur |
-| `extension/public/icons/icon-48.png`, `icon-128.png` | tuile, complet | page des extensions, boutique |
-| `docs/brand/png/app-icon-light-128.png`, `-512.png` | tuile claire, complet | boutique, documentation |
-| `docs/brand/png/app-icon-transparent-128.png`, `-512.png` | sans fond, coins Ardoise | boutique, documentation |
+| `apps/lc-overlay/icons/icon.ico` | tile, 16, 24, 32 (simplified), 48, 64, 128, 256 | executable, installer, windows |
+| `apps/lc-overlay/icons/icon.png` | tile, 512 | icon of the Tauri bundle |
+| `apps/lc-overlay/icons/tray-dark.png` | simplified, Chalk corners, 32 | tray, dark taskbar |
+| `apps/lc-overlay/icons/tray-light.png` | simplified, Slate corners, 32 | tray, light taskbar |
+| `extension/public/icons/icon-16.png` … `icon-32.png` | tile, simplified | browser toolbar |
+| `extension/public/icons/icon-48.png`, `icon-128.png` | tile, full | extensions page, store |
+| `docs/brand/png/app-icon-light-128.png`, `-512.png` | light tile, full | store, documentation |
+| `docs/brand/png/app-icon-transparent-128.png`, `-512.png` | no background, Slate corners | store, documentation |
 
-Pour régénérer les icônes après une modification des SVG (Windows, avec
-Microsoft Edge et Pillow), depuis PowerShell à la racine du dépôt :
+To regenerate the icons after changing the SVGs (Windows, with Microsoft Edge and Pillow), from
+PowerShell at the repository root:
 
 ```powershell
 python docs/brand/render_icons.py
 ```
 
-Pour vérifier que chaque icône livrée est présente, à la bonne taille et avec
-le fond attendu (tuile Ardoise, tuile claire ou transparence), sans rien
-écrire :
+To check that every shipped icon is present, at the right size and with the expected background
+(Slate tile, light tile or transparency), without writing anything:
 
 ```powershell
 python docs/brand/render_icons.py --check

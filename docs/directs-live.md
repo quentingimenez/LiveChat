@@ -1,128 +1,117 @@
-# Directs live : TikTok, YouTube et Twitch
+# Live streams: TikTok, YouTube and Twitch
 
-Aujourd'hui, LiveChat ne sait jouer que des médias qui ont une fin : une vidéo,
-une image, un son. Un direct fonctionne autrement — il n'a pas de durée connue,
-et il s'arrête quand le streamer s'arrête, pas quand un compte à rebours arrive
-à zéro.
+Until now, LiveChat could only play media that end: a video, an image, a sound. A live
+stream works differently: it has no known duration, and it stops when the streamer stops,
+not when a countdown reaches zero.
 
-Ce chantier ajoute les directs : coller le lien d'un live, et l'afficher sur les
-overlays tant qu'il tourne.
+This work adds live streams: paste the link of a live, and show it on the overlays for as
+long as it runs.
 
-## En bref
+## In short
 
-- **Trois plateformes** : TikTok, YouTube et Twitch.
-- **Deux façons de l'envoyer** : le jouer tout de suite, ou l'ajouter à la board
-  comme élément **LIVE**.
-- **Fin** : uniquement sur un Stop, ou quand le direct se coupe tout seul. Pas
-  de compte à rebours.
-- **Garde-fou** : une durée maximale de sécurité (12 h proposée), pour qu'un
-  direct oublié ne tourne pas indéfiniment.
+- **Three platforms**: TikTok, YouTube and Twitch.
+- **Two ways to send it**: play it right away, or add it to the board as a **LIVE** item.
+- **End**: only on a Stop, or when the stream ends by itself. No countdown.
+- **Safety limit**: a maximum duration (12 h suggested), so that a forgotten stream does
+  not run forever.
 
-## Jouer un direct tout de suite
+## Play a live stream right away
 
-1. On colle le lien du direct dans la zone d'envoi, comme n'importe quel lien.
-2. Le serveur vérifie que le direct est bien en cours.
-3. Tous les overlays affichent le flux au même moment.
-4. Il reste à l'écran tant que le direct dure.
-5. **Stop** coupe partout immédiatement.
+1. Paste the stream's link in the send box, like any other link.
+2. The server checks that the stream is really live.
+3. All overlays show the stream at the same moment.
+4. It stays on screen for as long as the stream lasts.
+5. **Stop** cuts it everywhere immediately.
 
-Si le direct est terminé au moment de l'envoi, rien n'est joué : un message
-l'indique clairement.
+If the stream is over when it is sent, nothing is played: a message says so clearly.
 
-## Ajouter un direct à la board
+## Add a live stream to the board
 
-Le même lien peut rejoindre la board comme n'importe quel média, mais avec un
-statut **LIVE** :
+The same link can join the board like any other media, but with a **LIVE** status:
 
-- la vignette indique **LIVE** pour le distinguer des autres éléments ;
-- **Lancer** démarre le direct qui est en cours à cet instant ;
-- si le live est éteint au moment du lancement, rien n'est joué et un message
-  l'indique — pas d'écran noir, pas de chargement sans fin ;
-- l'élément reste dans la board : on peut le relancer plus tard, quand le
-  streamer est de nouveau en direct.
+- the thumbnail shows **LIVE**, to tell it apart from the other items;
+- **Lancer** (Launch) starts the stream that is live at that moment;
+- if the live is off at launch, nothing is played and a message says so: no black screen,
+  no endless loading;
+- the item stays in the board: it can be launched again later, when the streamer is live
+  again.
 
-## Ce que les overlays affichent
+## What the overlays show
 
-- Pas de compte à rebours ni de barre de progression : on ne sait pas quand ça
-  se termine, et c'est voulu.
-- Le direct occupe l'antenne comme une lecture normale : il passe par la file,
-  on peut le stopper, rien de spécial à faire pour les personnes qui regardent.
-- Si le direct se coupe côté plateforme, les overlays se vident proprement et
-  l'élément repasse à « hors ligne ».
-- Si un overlay se reconnecte (perte réseau, redémarrage), il reprend le direct
-  en cours, sans repartir du début.
+- No countdown and no progress bar: nobody knows when it ends, and that is intended.
+- The live stream is on air like a normal playback: it goes through the queue, it can be
+  stopped, and viewers have nothing special to do.
+- If the stream ends on the platform's side, the overlays clear properly and the item goes
+  back to "offline".
+- If an overlay reconnects (network loss, restart), it rejoins the current stream without
+  starting over.
 
-## Le garde-fou de temps
+## The time limit
 
-Un direct n'est jamais arrêté par une durée normale. Pour éviter un flux oublié
-qui tourne toute une nuit, une limite de sécurité s'applique : au-delà de la
-durée maximale (12 h proposée), le direct est coupé automatiquement et les
-overlays se vident.
+A live stream is never stopped by a normal duration. To avoid a forgotten stream running
+all night, a safety limit applies: past the maximum duration (12 h suggested), the stream
+is cut automatically and the overlays clear.
 
-Le plafond est réglable côté administration, et le Stop manuel reste toujours
-prioritaire.
+The limit can be set in the administration console, and a manual Stop always takes
+priority.
 
-## Ce qui ne change pas
+## What does not change
 
-- Les médias classiques (images, vidéos, sons, liens YouTube ou TikTok
-  habituels) suivent exactement le même chemin qu'avant.
-- La file de lecture, les commandes et le bouton Stop gardent leur
-  comportement.
-- La board, l'extension et l'overlay gardent leur fonctionnement : le direct
-  est un nouveau type d'élément, à côté des autres.
+- Regular media (images, videos, sounds, usual YouTube or TikTok links) follow exactly the
+  same path as before.
+- The queue, the commands and the Stop button behave as they did.
+- The board, the extension and the overlay work as they did: a live stream is a new type of
+  item, next to the others.
 
-## Limites
+## Limits
 
-- **TikTok** est la plateforme la plus fragile : un direct peut être protégé
-  (compte privé, cookies, région) et l'envoi échoue alors avec un message
-  d'erreur.
-- Un direct n'est **pas enregistré** : si personne ne le regarde, il n'y a rien
-  à revoir. Ce n'est pas un replay.
-- Le direct doit être **public** : ceux réservés aux abonnés ou aux amis ne
-  sont pas lus.
-- Pas de pause ni de retour en arrière : on regarde le direct tel qu'il arrive.
+- **TikTok** is the most fragile platform: a stream can be protected (private account,
+  cookies, region), and sending it then fails with an error message.
+- A live stream is **not recorded**: if nobody watches it, there is nothing to watch later.
+  It is not a replay.
+- The stream must be **public**: those reserved for subscribers or friends are not played.
+- No pause and no rewind: the stream is watched as it arrives.
 
-## Ce qui est décidé
+## Decisions
 
-| Sujet | Choix |
+| Topic | Choice |
 | --- | --- |
-| Plateformes | TikTok, YouTube et Twitch dès la première version |
-| Envoi | Lecture immédiate ou élément LIVE dans la board |
-| Lancement d'un élément LIVE | Affiche le direct s'il est en cours, sinon message « live éteint » |
-| Fin de lecture | Stop manuel, fin du direct, ou garde-fou de durée |
-| Garde-fou | Plafond réglable, 12 h proposé par défaut |
-| Archivage | Aucun enregistrement du direct |
+| Platforms | TikTok, YouTube and Twitch from the first version |
+| Sending | Immediate playback, or a LIVE item in the board |
+| Launching a LIVE item | Shows the stream if it is live, otherwise a "live is off" message |
+| End of playback | Manual stop, end of the stream, or the duration limit |
+| Safety limit | Adjustable, 12 h suggested by default |
+| Archiving | The stream is never recorded |
 
-## Mise en œuvre
+## Implementation
 
-- **Détection** : le serveur interroge la plateforme avec yt-dlp. Un lien de chaîne
-  (`youtube.com/@x/live`, `twitch.tv/x`, `tiktok.com/@x/live`) est reconnu tout de
-  suite ; un lien de vidéo YouTube qui s'avère être un direct en cours bascule sur le
-  même chemin.
-- **Diffusion** : le serveur relaie le flux (`GET /overlay/live/{jobId}`, URL signée
-  pour chaque overlay) sans le réencoder ni l'enregistrer. Le relais s'arrête quand
-  plus aucun overlay ne le lit.
-  - Un overlay qui rejoint reçoit les trois derniers fragments, pas le seul dernier :
-    les plateformes livrent le direct par paquets de quelques secondes, et avec un
-    seul fragment d'avance l'image gelait entre deux paquets. Le direct est donc
-    affiché une dizaine de secondes derrière la plateforme.
-  - TikTok refuse son flux HLS hors de son lecteur (403) : le relais prend son flux
-    FLV direct.
-  - Twitch insère des publicités dans le flux d'un spectateur anonyme (une trentaine
-    de secondes au début, plus pendant les coupures du streamer), dans une autre
-    résolution que le direct, ce qui coupait la copie. Le serveur lit donc lui-même
-    la playlist Twitch et ne transmet que les segments du direct (titrés `live`) :
-    pas de publicité à l'écran. Le direct démarre au premier segment qui suit la
-    publicité d'ouverture : l'image arrive une trentaine de secondes après le
-    lancement (le relais et sa route attendent jusqu'à 45 s, sans le délai de 30 s
-    des autres routes). Une coupure publicitaire en cours de direct apparaît comme
-    une image figée.
-  - Si le flux casse alors que la plateforme dit le direct en cours, le relais repart.
-    Au-delà de 5 relances de suite (chacune après moins d'une minute de lecture), le
-    direct est arrêté ; une lecture d'une minute ou plus remet ce compte à zéro.
-- **Garde-fou** : `MEDIA_LIVE_MAX_DURATION_SEC` (43200 s par défaut, de 1 à 86400),
-  modifiable à chaud dans la console d'administration (« Durée maximale d'un
-  direct »). Une nouvelle valeur vaut pour les directs lancés ensuite.
-- **Board** : l'élément porte un badge **LIVE** (rouge quand le direct tourne) et
-  son état « En direct » / « Hors ligne », mis à jour à chaque lancement. Ni
-  édition, ni point de départ, ni rafraîchissement depuis la source.
+- **Detection**: the server queries the platform with yt-dlp. A channel link
+  (`youtube.com/@x/live`, `twitch.tv/x`, `tiktok.com/@x/live`) is recognized right away; a
+  YouTube video link that turns out to be a stream in progress switches to the same path.
+- **Broadcast**: the server relays the stream (`GET /overlay/live/{jobId}`, a URL signed
+  for each overlay) without re-encoding or recording it. The relay stops when no overlay
+  reads it any more.
+  - An overlay that joins receives the last three fragments, not just the last one:
+    platforms deliver the stream in batches of a few seconds, and with a single fragment in
+    advance the picture froze between two batches. The stream is therefore shown about ten
+    seconds behind the platform.
+  - TikTok refuses its HLS stream outside its own player (403): the relay uses its direct
+    FLV stream.
+  - Twitch inserts ads in the stream of an anonymous viewer (about thirty seconds at the
+    start, more during the streamer's breaks), in a resolution that differs from the
+    stream, which broke the copy. The server therefore reads the Twitch playlist itself and
+    only passes on the segments of the stream (titled `live`): no ads on screen. The stream
+    starts at the first segment after the opening ad: the picture arrives about thirty
+    seconds after launch (the relay and its route wait up to 45 s, without the 30 s timeout
+    of the other routes). An ad break in the middle of a stream appears as a frozen
+    picture.
+  - If the stream breaks while the platform says it is live, the relay restarts. After more
+    than 5 restarts in a row (each after less than a minute of playback), the stream is
+    stopped; a playback of one minute or more resets this count to zero.
+- **Safety limit**: `MEDIA_LIVE_MAX_DURATION_SEC` (43200 s by default, from 1 to 86400), can
+  be changed without a restart in the administration console ("Durée maximale d'un direct",
+  maximum duration of a live stream). A new value applies to the streams launched
+  afterwards.
+- **Board**: the item carries a **LIVE** badge (red when the stream is running) and its
+  state, "En direct" (live) or "Hors ligne" (offline), updated at each launch. No editing,
+  no start point and no refresh from the source.

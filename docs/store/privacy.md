@@ -1,49 +1,46 @@
-# Politique de confidentialité — extension LiveChat
+# Privacy policy — LiveChat extension
 
-Dernière mise à jour : 21 novembre 2026.
+**English** · [Français](privacy.fr.md)
 
-Cette politique décrit le traitement des données par l'extension de navigateur
-« LiveChat Extension », publiée pour Chromium (Chrome, Edge, Brave) et pour
-Firefox (`livechat-extension@livechat`, fiche addons.mozilla.org à venir).
-L'extension n'a pas de serveur propre : elle envoie les médias que vous choisissez
-à **votre** instance LiveChat, dont vous êtes l'exploitant.
+Last updated: November 21, 2026.
 
-## Données traitées
+This policy describes how data is processed by the "LiveChat Extension" browser extension,
+published for Chromium (Chrome, Edge, Brave) and for Firefox (`livechat-extension@livechat`,
+addons.mozilla.org listing to come). The extension has no server of its own: it sends the media
+you choose to **your** LiveChat instance, which you operate.
 
-| Donnée | Où elle va | Pourquoi |
+## Data processed
+
+| Data | Where it goes | Why |
 | --- | --- | --- |
-| Réglages (URL du serveur, jeton d'ingestion, identifiant de guilde, nom et avatar d'auteur) | `browser.storage.local` de votre navigateur uniquement | Savoir où envoyer les médias et signer les envois |
-| URL du post, texte et durée d'affichage d'un média | Le serveur que vous avez configuré, via `POST /ingest` | Ajouter le média au board et à l'overlay |
-| URL directe du fichier média détectée sur TikTok | En mémoire dans l'onglet, jamais enregistrée | Récupérer le fichier envoyé par le site plutôt que de le retélécharger |
+| Settings (server URL, ingestion token, guild identifier, author name and avatar) | Your browser's `browser.storage.local` only | To know where to send media, and to sign what is sent |
+| URL of the post, text and display duration of a media item | The server you configured, through `POST /ingest` | To add the media to the board and the overlay |
+| Direct URL of the media file detected on TikTok | In memory in the tab, never saved | To get the file sent by the site rather than downloading it again |
 
-Les données déclarées dans le manifeste Firefox sont : `browsingActivity` (l'URL
-de la page que vous envoyez) et `authenticationInfo` (le jeton d'appairage LiveChat).
-Aucune donnée n'est collectée en dehors de ces catégories.
+The data declared in the Firefox manifest are: `browsingActivity` (the URL of the page you send)
+and `authenticationInfo` (the LiveChat pairing token). No data is collected outside these
+categories.
 
-Aucun de ces éléments n'est transmis à l'éditeur de l'extension, à Mozilla, à
-Google ou à un autre tiers. L'extension n'utilise ni mesure d'audience, ni
-publicité, ni code distant. La permission d'accéder à votre serveur est demandée
-à l'exécution, après saisie de son URL dans les options.
+None of this is sent to the extension's publisher, to Mozilla, to Google or to any other third
+party. The extension uses no analytics, no advertising and no remote code. Permission to access
+your server is requested at run time, after you type its URL in the options.
 
-## Conservation
+## Retention
 
-Les réglages restent dans votre navigateur jusqu'à leur modification, la
-désinstallation de l'extension ou la suppression de ses données. Les médias
-envoyés sont conservés par votre serveur LiveChat, selon sa configuration
-(board, cache, historique).
+The settings stay in your browser until they are changed, the extension is uninstalled or its data
+is deleted. The media you send are kept by your LiveChat server, according to its configuration
+(board, cache, history).
 
-## Vos droits
+## Your rights
 
-Vous pouvez consulter et supprimer les réglages à tout moment : désinstaller
-l'extension, ou effacer ses données depuis la page des extensions du navigateur
-(`chrome://extensions` ou `about:addons`). Les données envoyées à votre serveur se
-suppriment depuis ce serveur (board, historique) ou en contactant son exploitant.
+You can view and delete the settings at any time: uninstall the extension, or clear its data from
+the browser's extensions page (`chrome://extensions` or `about:addons`). The data sent to your
+server can be deleted from that server (board, history) or by contacting its operator.
 
 ## Contact
 
 Quentingimenez — <https://github.com/quentingimenez/LiveChat/issues>.
 
-## Modifications
+## Changes
 
-Toute évolution de cette politique sera publiée dans ce fichier, avec la date de
-mise à jour ci-dessus.
+Any change to this policy will be published in this file, with the update date above.

@@ -7,7 +7,7 @@
 // en clair dans le profil du navigateur ; setAccessLevel réduit seulement qui
 // peut lire, pas comment il est stocké. Chiffrer avec une clé conservée dans la
 // même extension ne protégerait de rien (MV3 n'offre ni keystore OS ni native
-// messaging ici). Voir `README.md` § « Limites connues ».
+// messaging ici). Voir `README.md` § « Known limitations ».
 
 interface LocalStorageAreaWithAccessLevel {
   setAccessLevel?: (options: { accessLevel: 'TRUSTED_CONTEXTS' }) => Promise<void>;

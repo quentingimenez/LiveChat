@@ -1,105 +1,97 @@
-# Raccourcis iOS LiveChat
+# LiveChat iOS Shortcuts
 
-Trois raccourcis **signés**, prêts à importer, sont fournis ici :
+Three **signed** shortcuts, ready to import, are supplied here:
 
-- [LiveChat-Photo.shortcut](https://raw.githubusercontent.com/quentingimenez/LiveChat/4999c5d1de2397dbc6719fc607a5a60f661d8823/ios/LiveChat-Photo.shortcut) : partage une image depuis Photos.
-- [LiveChat-Video.shortcut](https://raw.githubusercontent.com/quentingimenez/LiveChat/4999c5d1de2397dbc6719fc607a5a60f661d8823/ios/LiveChat-Video.shortcut) : partage une vidéo depuis Photos.
-- [LiveChat-Lien.shortcut](https://raw.githubusercontent.com/quentingimenez/LiveChat/4999c5d1de2397dbc6719fc607a5a60f661d8823/ios/LiveChat-Lien.shortcut) : partage un lien YouTube, TikTok, X, Instagram, etc.
+- [LiveChat-Photo.shortcut](https://raw.githubusercontent.com/quentingimenez/LiveChat/4999c5d1de2397dbc6719fc607a5a60f661d8823/ios/LiveChat-Photo.shortcut): shares an image from Photos.
+- [LiveChat-Video.shortcut](https://raw.githubusercontent.com/quentingimenez/LiveChat/4999c5d1de2397dbc6719fc607a5a60f661d8823/ios/LiveChat-Video.shortcut): shares a video from Photos.
+- [LiveChat-Lien.shortcut](https://raw.githubusercontent.com/quentingimenez/LiveChat/4999c5d1de2397dbc6719fc607a5a60f661d8823/ios/LiveChat-Lien.shortcut): shares a link ("lien") from YouTube, TikTok, X, Instagram, etc.
 
-Chaque raccourci ne reçoit qu'un seul type de média. Dans la feuille de partage,
-iOS n'affiche donc que celui qui correspond à ce que tu partages : une image
-montre **LiveChat Photo**, une vidéo montre **LiveChat Video**, et un lien montre
-**LiveChat Lien**. Il n'y a pas de menu à choisir : le type du média fait la
-sélection.
+Each shortcut receives a single type of media. In the share sheet, iOS therefore only shows
+the one that matches what you are sharing: an image shows **LiveChat Photo**, a video shows
+**LiveChat Video**, and a link shows **LiveChat Lien**. There is no menu to choose from: the
+type of media makes the selection.
 
-Les deux premiers envoient le fichier partagé à `POST /ingest/file`. Le troisième
-envoie `{"url": "<lien partagé>"}` à `POST /ingest` : le serveur télécharge le
-média avec yt-dlp, comme pour l'extension navigateur. Tous utilisent le jeton
-d'ingestion comme `Authorization: Bearer ...`.
+The first two send the shared file to `POST /ingest/file`. The third sends
+`{"url": "<shared link>"}` to `POST /ingest`: the server downloads the media with yt-dlp, as
+for the browser extension. All of them use the ingestion token as
+`Authorization: Bearer ...`.
 
-## Épinglage des raccourcis
+## Pinning the shortcuts
 
-Les liens d'import sont épinglés sur le SHA de commit
-`4999c5d1de2397dbc6719fc607a5a60f661d8823` (celui qui a touché les trois
-fichiers le 2026-11-20), et non sur `main` : une URL qui suit une branche peut
-changer de contenu sans que personne ne le voie. Il n'existe aucun tag de
-version (`v*`) dans ce dépôt : le SHA de commit est donc la seule référence
-immuable disponible.
+The import links are pinned to the commit SHA `4999c5d1de2397dbc6719fc607a5a60f661d8823` (the
+one that touched the three files on 2026-11-20), not to `main`: the content behind a URL that
+follows a branch can change without anyone noticing. This repository has no plain version tag
+(`v*`), so the commit SHA is the only immutable reference available.
 
-**Règle de mise à jour.** Quand un `.shortcut` change, mettre à jour **ensemble**,
-dans le **même commit** : le SHA des trois liens (aligné sur le nouveau dernier
-commit des fichiers) **et** les trois empreintes du tableau ci-dessous. Un lien
-épinglé dont l'empreinte documentée diverge du fichier local est un bug : le test
-`scripts/release/tests/IosShortcuts.Tests.ps1` le refuse.
+**Update rule.** When a `.shortcut` changes, update **together**, in the **same commit**: the
+SHA of the three links (aligned with the new last commit of the files) **and** the three
+fingerprints in the table below. A pinned link whose documented fingerprint differs from the
+local file is a bug: the `scripts/release/tests/IosShortcuts.Tests.ps1` test rejects it.
 
-Empreintes **SHA-256** des fichiers distribués (`Get-FileHash -Algorithm SHA256`) :
+**SHA-256** fingerprints of the distributed files (`Get-FileHash -Algorithm SHA256`):
 
-| Fichier | Empreinte SHA-256 |
+| File | SHA-256 fingerprint |
 | --- | --- |
 | `LiveChat-Photo.shortcut` | `7C65ACDB4ECC51965F74872AF4E2BAA64C5D41ACEAB8732F2CC814C521A1B153` |
 | `LiveChat-Video.shortcut` | `98C4DA45EF2BE8FFDFCAD54A138892BB3B4390A5DBF9F0A5ACFCB06DE582898B` |
 | `LiveChat-Lien.shortcut` | `32D43E3B95B536BC78CC9E754729877F43C877262D3E5B627DA0FA9DF7C60603` |
 
-## Importer sur l'iPhone
+## Importing on the iPhone
 
-1. Ouvre le lien du raccourci dans Safari. Le fichier se télécharge dans
-   l'app **Fichiers**.
-2. Touche le fichier téléchargé : iOS propose **Ajouter le raccourci**.
-3. iOS demande **Adresse du serveur** puis **Jeton d'ingestion iOS** : colle
-   les valeurs affichées par la board (voir ci-dessous). Ces deux questions
-   d'import évitent d'éditer les actions du raccourci.
+1. Open the shortcut's link in Safari. The file is downloaded to the **Files** app.
+2. Tap the downloaded file: iOS offers **Add Shortcut**.
+3. iOS asks for **Adresse du serveur** (server address), then **Jeton d'ingestion iOS** (iOS
+   ingestion token): paste the values the board displays (see below). These two import
+   questions avoid having to edit the shortcut's actions.
 
-Si iOS refuse l'import, active **Réglages → Apps → Raccourcis → Autoriser les
-raccourcis non fiables**, puis réessaie. Les fichiers de ce dossier sont déjà
-signés ; cette option ne devrait pas être nécessaire.
+If iOS refuses the import, turn on **Settings → Apps → Shortcuts → Allow Untrusted
+Shortcuts**, then try again. The files in this folder are already signed; this option should
+not be needed.
 
-## Configurer après l'import
+## Setting up after the import
 
-Dans la board : **Mon profil → Appareils → Raccourci iOS → Configurer**. La
-board crée un jeton dédié et affiche une seule fois :
+In the board: **Mon profil → Appareils → Raccourci iOS → Configurer** (My profile → Devices →
+iOS Shortcut → Set up). The board creates a dedicated token and displays, only once:
 
-- l'adresse publique du serveur (par exemple `https://livechat.example.com`) ;
-- le jeton d'ingestion.
+- the server's public address (for example `https://livechat.example.com`);
+- the ingestion token.
 
-Colle ces deux valeurs dans les questions posées par iOS à l'import. Le client
-s'appelle `Raccourci iOS - <pseudo>` ; le reconfigurer révoque l'ancien jeton et
-en crée un nouveau.
+Paste these two values into the questions iOS asks on import. The client is called
+`Raccourci iOS - <nickname> - <suffix>`. Each click on **Configurer** creates one more token
+and leaves the others alone: revoke the old one from **Mon profil → Mes appareils** (My
+devices) if it must no longer be used.
 
-Le raccourci apparaît ensuite dans le menu de partage iOS :
+The shortcut then appears in the iOS share menu:
 
-- **LiveChat Photo** pour une image ;
-- **LiveChat Video** pour une vidéo ;
-- **LiveChat Lien** pour une URL. Depuis YouTube ou TikTok, utilise
-  **Partager → LiveChat Lien** (ou **Copier le lien**, puis partage le lien).
-  Le média est téléchargé puis joué immédiatement sur les overlays du serveur.
+- **LiveChat Photo** for an image;
+- **LiveChat Video** for a video;
+- **LiveChat Lien** for a URL. From YouTube or TikTok, use **Share → LiveChat Lien** (or
+  **Copy Link**, then share the link). The media is downloaded, then played immediately on the
+  server's overlays.
 
-Pour ajouter un fichier au board au lieu de le jouer, ajoute
-`&saveToBoard=true&title=Mon%20titre` à l'URL de `LiveChat Photo` ou
-`LiveChat Video`. Pour un lien, ajoute `saveToBoard` = `true` dans le corps JSON
-du raccourci (`LiveChat Lien`), ou consulte la documentation détaillée.
+To add a file to the board instead of playing it, add `&saveToBoard=true&title=My%20title` to
+the URL of `LiveChat Photo` or `LiveChat Video`. For a link, add `saveToBoard` = `true` to the
+JSON body of the shortcut (`LiveChat Lien`), or read the detailed documentation.
 
-## Sécurité et signature
+## Security and signature
 
-Le jeton n'est **pas** présent dans les fichiers : il est saisi une fois à
-l'import, dans les questions du raccourci. Le service de signature ne reçoit que
-le modèle sans jeton. Utilise un jeton dédié, révocable depuis la console
-d'administration → **Clients d'ingestion**.
+The token is **not** in the files: it is typed once on import, in the shortcut's questions. The
+signing service only receives the template without a token. Use a dedicated token, revocable
+from the administration console → **Clients d'ingestion** (Ingestion clients).
 
-### Durée de vie du jeton d'ingestion
+### Lifetime of the ingestion token
 
-Le jeton reste valable tant que le raccourci est utilisé. Le serveur le refuse
-après **180 jours sans activité** (aucun envoi pendant cette période) : la
-requête d'ingestion échoue alors avec `ingest_token_expired`. Une simple
-utilisation du raccourci remet le compteur à zéro, mais un jeton déjà expiré ne
-peut pas être « réveillé » : il faut reconfigurer le raccourci depuis la board
-(**Mon profil → Appareils → Raccourci iOS → Configurer**) pour obtenir un
-nouveau jeton et le coller dans le raccourci. Le jeton n'est affiché qu'une
-seule fois par la board et n'est pas transféré automatiquement : il n'est pas
-récupérable depuis l'ancien appareil ni depuis les fichiers signés. En cas de
-perte de l'appareil, reconfigure le raccourci depuis la board.
+The token stays valid as long as the shortcut is used. The server rejects it after **180 days
+without activity** (nothing sent during that time): the ingestion request then fails with
+`ingest_token_expired`. Simply using the shortcut resets the counter, but a token that has
+already expired cannot be revived: set the shortcut up again from the board (**Mon profil →
+Appareils → Raccourci iOS → Configurer**) to get a new token, and paste it into the shortcut.
+The board displays the token only once and does not transfer it automatically: it cannot be
+recovered from the old device or from the signed files. If you lose the device, set the
+shortcut up again from the board.
 
-Les trois fichiers distribués ici sont signés par le service
-[HubSign](https://hubsign.routinehub.services/sign) de RoutineHub, qui utilise
-la signature officielle d'Apple. La signature est vérifiée par iOS à l'import.
+The three files distributed here are signed by RoutineHub's
+[HubSign](https://hubsign.routinehub.services/sign) service, which uses Apple's official
+signature. iOS checks the signature on import.
 
-La documentation détaillée est dans [`docs/ios-share-shortcut.md`](../docs/ios-share-shortcut.md).
+The detailed documentation is in [`docs/ios-share-shortcut.md`](../docs/ios-share-shortcut.md).

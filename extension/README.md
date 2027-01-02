@@ -1,235 +1,225 @@
 # LiveChat Extension (Chromium + Firefox)
 
-Extension MV3 pour envoyer rapidement des liens média vers `POST /ingest` du serveur LiveChat.
-Le code source est commun ; `scripts/build.mjs` produit deux paquets, `dist/chromium/` et
-`dist/firefox/`, à partir de `manifests/base.json` et d'une surcouche par cible.
+MV3 extension that quickly sends media links to `POST /ingest` on the LiveChat server.
+The source code is shared; `scripts/build.mjs` produces two packages, `dist/chromium/` and
+`dist/firefox/`, from `manifests/base.json` and one overlay per target.
 
-Documentation projet: [`../README.md`](../README.md)
+Project documentation: [`../README.md`](../README.md)
 
-## Projets liés (monorepo [LiveChat](https://github.com/quentingimenez/LiveChat))
+The extension's interface is in French; this guide quotes its labels as they appear, with a
+translation.
 
-- Extension navigateur (ce dossier): [`extension/`](.)
-- Server (Discord + API): [`server/`](../server)
-- Overlay desktop (Electron): [`overlay/`](../overlay)
+## Related projects ([LiveChat](https://github.com/quentingimenez/LiveChat) monorepo)
 
-## Fonctionnalités V1
+- Browser extension (this folder): [`extension/`](.)
+- Server (Discord + API): [`apps/lc-server/`](../apps/lc-server)
+- Desktop overlay (Tauri 2): [`apps/lc-overlay/`](../apps/lc-overlay)
 
-- Bouton in-page d’envoi rapide:
-  - YouTube (`watch`, `shorts`, directs : `watch`, `/live/<id>`, `/@chaîne/live`)
-  - TikTok (page + feed, LIVE : carte du fil, page `/@compte/live`, découverte `/live`)
-  - Twitch (page d'une chaîne, pour son direct)
-  - X/Twitter (bouton sur chaque tweet détecté)
-- Menu contextuel du navigateur:
-  - `Envoyer rapidement vers LiveChat`
-  - `Envoyer vers LiveChat avec texte`
-- Popup d’envoi avec texte (`url`, `text`, `forceRefresh`)
-- Page d’options:
-  - appairage via code Discord (`/pair-code`) : l’adresse du serveur et le code suffisent
-  - `INGEST_API_TOKEN` et `guildId` restent saisissables dans « Configuration manuelle » (replié)
-  - aucun champ auteur : le pseudo et l’avatar viennent du profil du membre lié au client côté serveur
-- Permissions domaine API dynamiques (`browser.permissions`).
+## V1 features
 
-## Pré-requis
+- In-page quick send button:
+  - YouTube (`watch`, `shorts`, live streams: `watch`, `/live/<id>`, `/@channel/live`)
+  - TikTok (page + feed, LIVE: feed card, `/@account/live` page, `/live` discovery)
+  - Twitch (a channel's page, for its live stream)
+  - X/Twitter (a button on each detected tweet)
+- Browser context menu:
+  - `Envoyer rapidement vers LiveChat` (quick send to LiveChat)
+  - `Envoyer vers LiveChat avec texte` (send to LiveChat with text)
+- Popup to send with text (`url`, `text`, `forceRefresh`)
+- Options page:
+  - pairing with a Discord code (`/pair-code`): the server address and the code are enough
+  - `INGEST_API_TOKEN` and `guildId` can still be typed under "Configuration manuelle" (manual setup, collapsed)
+  - no author field: the nickname and avatar come from the profile of the member linked to the client on the server
+- Dynamic permissions for the API domain (`browser.permissions`).
 
-- Serveur LiveChat lancé avec `/ingest` activé (`INGEST_API_TOKEN` non vide).
-- `API_URL` joignable en `https://` (le jeton n'est jamais envoyé en clair).
+## Prerequisites
 
-## Développement
+- A running LiveChat server with `/ingest` enabled (non-empty `INGEST_API_TOKEN`).
+- `API_URL` reachable over `https://` (the token is never sent in clear text).
 
-Depuis `extension/`:
+## Development
+
+From `extension/`:
 
 ```bash
 npm install
 npm run typecheck
 npm run test
-npm run build          # les deux cibles
-npm run build:firefox  # dist/firefox seulement
+npm run build          # both targets
+npm run build:firefox  # dist/firefox only
 ```
 
-Les content scripts sont bundlés chacun en IIFE autonome (`scripts/build.mjs`): Chrome les exécute comme des scripts classiques, donc un `import`/`export` en tête de fichier les fait rejeter (« Cannot use import statement outside a module ») et plus aucun bouton n'est injecté. `npm run verify:dist` — inclus dans `ci:check` et `release:build` — vérifie les deux manifestes et échoue si un content script du build redevient un module ES.
+Each content script is bundled as a standalone IIFE (`scripts/build.mjs`): Chrome runs them as classic scripts, so an `import`/`export` at the top of a file gets them rejected ("Cannot use import statement outside a module") and no button is injected any more. `npm run verify:dist` — part of `ci:check` and `release:build` — checks both manifests and fails if a content script of the build becomes an ES module again.
 
-Le build Firefox n'est pas minifié : AMO exige sinon une archive de sources séparée. Chromium garde la minification par défaut de Vite.
+The Firefox build is not minified: otherwise AMO requires a separate source archive. Chromium keeps Vite's default minification.
 
-## Build propre et package
+## Clean build and package
 
 ```bash
 npm run release:build
 ```
 
-Ce script:
-- supprime `dist` et `release`,
-- reconstruit l’extension pour Chromium et Firefox,
-- crée `release/livechat-extension-chromium-v<version>.zip` et
+This script:
+- deletes `dist` and `release`,
+- rebuilds the extension for Chromium and Firefox,
+- creates `release/livechat-extension-chromium-v<version>.zip` and
   `release/livechat-extension-firefox-v<version>.zip`.
 
-Note: les zips sont générés via `python3` (`scripts/package.py`).
+Note: the zips are generated with `python3` (`scripts/package.py`).
 
-Commandes utiles:
+Useful commands:
 - `npm run clean`
 - `npm run build:clean`
 - `npm run build:chromium` / `npm run build:firefox`
-- `npm run dev` (rebuild en continu des deux cibles)
+- `npm run dev` (continuous rebuild of both targets)
 - `npm run verify:dist`
-- `npm run lint:amo` (web-ext lint sur `dist/firefox`)
+- `npm run lint:amo` (web-ext lint on `dist/firefox`)
 - `npm run package`
 - `npm run ci:check`
 
-## Charger dans Chrome/Chromium
+## Loading in Chrome/Chromium
 
-1. Exécuter `npm run build:chromium`.
-2. Ouvrir `chrome://extensions`.
-3. Activer `Mode développeur`.
-4. Cliquer `Charger l’extension non empaquetée`.
-5. Sélectionner le dossier `dist/chromium`.
+1. Run `npm run build:chromium`.
+2. Open `chrome://extensions`.
+3. Turn on `Developer mode`.
+4. Click `Load unpacked`.
+5. Select the `dist/chromium` folder.
 
-## Charger dans Firefox
+## Loading in Firefox
 
-1. Exécuter `npm run build:firefox`.
-2. Ouvrir `about:debugging#/runtime/this-firefox`.
-3. Cliquer `Charger un module temporaire`.
-4. Sélectionner `dist/firefox/manifest.json`.
+1. Run `npm run build:firefox`.
+2. Open `about:debugging#/runtime/this-firefox`.
+3. Click `Load Temporary Add-on`.
+4. Select `dist/firefox/manifest.json`.
 
-Firefox exige un add-on signé par Mozilla pour une installation permanente : le
-chargement temporaire sert au développement, la version publiée passe par AMO
-(voir [`docs/store/amo.md`](../docs/store/amo.md)).
+Firefox requires an add-on signed by Mozilla for a permanent installation: temporary loading
+is for development, and the published version goes through AMO (see
+[`docs/store/amo.md`](../docs/store/amo.md)).
 
-## Configuration
+## Setup
 
-1. Ouvrir la page d’options de l’extension.
-2. Saisir l’**adresse du serveur** (URL racine), par exemple `https://livechat.exemple.com` — sans `/overlay` ni `/ingest`.
-3. Générer un code avec `/pair-code` (ou Overlay → Mon profil → Appairer l’extension navigateur), le saisir puis cliquer `Connecter` : l’extension récupère le jeton et la guilde du serveur.
-4. Accepter la permission domaine demandée pour l’adresse du serveur.
-5. Si aucun code n’est disponible, ouvrir `Configuration manuelle` et saisir `INGEST_API_TOKEN` et `guildId`, puis cliquer `Enregistrer` (`Tester` vérifie la connexion).
+1. Open the extension's options page.
+2. Type the **server address** (root URL), for example `https://livechat.example.com` — without `/overlay` or `/ingest`.
+3. Generate a code with `/pair-code` (or Overlay → Mon profil → Appairer l’extension navigateur, "pair the browser extension"), type it, then click `Connecter` (connect): the extension gets the token and the guild from the server.
+4. Accept the domain permission requested for the server address.
+5. If no code is available, open `Configuration manuelle` and type `INGEST_API_TOKEN` and `guildId`, then click `Enregistrer` (save); `Tester` (test) checks the connection.
 
-## Contrat `/ingest` utilisé
+## `/ingest` contract used
 
 - `POST ${API_URL}/ingest`
 - Header: `Authorization: Bearer <INGEST_API_TOKEN>`
 - Payload: `{ guildId, url, text?, forceRefresh?, saveToBoard?, durationSec? }`
-- Nom d’appareil : à l’appairage, l’extension envoie `Extension - <navigateur> - <identifiant d’installation>` (identifiant aléatoire gardé dans `storage.local`). Ré-appairer ce navigateur remplace son propre appairage ; un autre navigateur du même membre garde le sien.
-- Aucun champ auteur : le serveur résout pseudo et avatar à chaque envoi depuis le profil du membre propriétaire du client d’ingestion (repli sur l’instantané d’appairage côté serveur).
+- Device name: when pairing, the extension sends `Extension - <browser> - <installation id>` (a random id kept in `storage.local`). Pairing this browser again replaces its own pairing; another browser of the same member keeps its own.
+- No author field: for each item sent, the server resolves the nickname and avatar from the profile of the member who owns the ingestion client (falling back to the server-side snapshot taken at pairing).
 
-## Limites connues
+## Known limitations
 
-- Le bouton injecté dépend des structures DOM des plateformes (susceptibles d’évoluer).
-- Navigateurs supportés : Chromium ≥ 148 (namespace `browser` avec promesses) et Firefox ≥ 140.
-- Certificats TLS invalides/self-signed non supportés côté extension.
+- The injected button depends on the platforms' DOM structure (which may change).
+- Supported browsers: Chromium ≥ 148 (`browser` namespace with promises) and Firefox ≥ 140.
+- Invalid or self-signed TLS certificates are not supported by the extension.
 
-### Jeton d'ingestion et stockage local — décision C-03
+### Ingestion token and local storage — decision C-03
 
-`INGEST_API_TOKEN` est sauvegardé en clair dans `browser.storage.local` avec la
-configuration. Au démarrage du service worker, l'extension appelle
-`setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' })` sur cette area (Chrome ≥ 102)
-pour la rendre illisible depuis les content scripts injectés sur les pages tierces.
-L'API est absente sur Firefox et sur Chrome < 102 : l'appel est alors un no-op
-documenté, sans erreur. Les content scripts n'accèdent plus au stockage : la
-préférence de thème leur est fournie par messages runtime.
+`INGEST_API_TOKEN` is saved in clear text in `browser.storage.local` with the configuration.
+When the service worker starts, the extension calls
+`setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' })` on this area (Chrome ≥ 102) to make it
+unreadable from the content scripts injected into third-party pages. The API does not exist on
+Firefox or on Chrome < 102: the call is then a documented no-op, without an error. Content
+scripts no longer access the storage: their theme preference is provided through runtime
+messages.
 
-**Limite technique assumée, pas une acceptation de confort :** ce n'est pas du
-chiffrement. `storage.local` reste en clair dans le profil du navigateur
-(sauvegarde de profil, synchro, autre processus local). Chiffrer le jeton avec
-une clé conservée dans la même extension ne protégerait de rien : en MV3, sans
-keystore OS ni native messaging dans cette extension, toute clé stockée à côté
-du chiffré est lisible par le même adversaire. Le backlog autorise explicitement
-« chiffrer **ou** documenter l'acceptation » ; la réduction de surface above
-est le correctif réel, la limitation de stockage est documentée avec sa preuve :
-la [documentation Chrome de `StorageArea.setAccessLevel`](https://developer.chrome.com/docs/extensions/reference/api/storage/StorageArea#method-setAccessLevel)
-indique que `local` autorise par défaut les contextes fiables *et* non fiables,
-et que `TRUSTED_CONTEXTS` restreint l'accès aux contextes de l'extension.
+**An acknowledged technical limit, not a convenience:** this is not encryption.
+`storage.local` stays in clear text in the browser profile (profile backup, sync, another
+local process). Encrypting the token with a key kept in the same extension would protect
+nothing: in MV3, without an OS keystore or native messaging in this extension, any key stored
+next to the ciphertext can be read by the same adversary. The backlog explicitly allows
+"encrypt **or** document the acceptance"; the reduced surface above is the actual fix, and the
+storage limitation is documented with its evidence: the
+[Chrome documentation of `StorageArea.setAccessLevel`](https://developer.chrome.com/docs/extensions/reference/api/storage/StorageArea#method-setAccessLevel)
+states that `local` allows trusted *and* untrusted contexts by default, and that
+`TRUSTED_CONTEXTS` restricts access to the extension's own contexts.
 
-Le jeton n'est jamais journalisé : sur le chemin d'erreur d'`ingestClient`, les
-messages d'erreur réseau sont filtrés (`lib/redact.ts`) avant d'être exposés,
-et le champ « Tester la config » des options applique le même masquage.
+The token is never logged: on the error path of `ingestClient`, network error messages are
+filtered (`lib/redact.ts`) before being exposed, and the configuration test of the options page
+applies the same masking.
 
-**Suivi :** la protection dépend du niveau d'accès fourni par le navigateur ;
-si un moteur expose un stockage sécurisé (keystore OS ou native messaging), le
-chiffrement redevient envisageable et cette note devra être révisée.
+**Follow-up:** the protection depends on the access level the browser provides; if an engine
+exposes secure storage (OS keystore or native messaging), encryption becomes an option again
+and this note will have to be revised.
 
-### Durée de vie du jeton d'ingestion
+### Lifetime of the ingestion token
 
-Comme pour le raccourci iOS, le serveur refuse le jeton d'ingestion de
-l'extension après **180 jours sans activité** : la requête échoue alors avec
-`ingest_token_expired`. Tant que l'extension envoie régulièrement du contenu,
-chaque envoi remet le compteur à zéro (aucune date d'expiration n'est stockée).
-Un jeton déjà expiré ne peut pas être réactivé : génère un nouveau code
-d'appairage (`/pair-code`) depuis la board, puis récupère la configuration dans
-les options de l'extension pour obtenir un nouveau jeton. Le jeton reste stocké
-en clair dans le profil comme décrit ci-dessus ; cette limite d'inactivité
-s'applique côté serveur et ne modifie pas ce mode de stockage.
+As for the iOS shortcut, the server rejects the extension's ingestion token after **180 days
+without activity**: the request then fails with `ingest_token_expired`. As long as the
+extension regularly sends content, each item resets the counter (no expiry date is stored). A
+token that has already expired cannot be reactivated: generate a new pairing code
+(`/pair-code`) from the board, then fetch the configuration in the extension's options to get a
+new token. The token is still stored in clear text in the profile as described above; this
+inactivity limit applies on the server and does not change how the token is stored.
 
-### Twitch : content script sans permission d'hôte
+### Twitch: content script without a host permission
 
-Le bouton Twitch est injecté par un content script déclaré sur les deux hôtes
-exacts `https://twitch.tv/*` et `https://www.twitch.tv/*` (pas de joker : les
-autres sous-domaines restent hors de portée). Twitch n'est **pas** ajouté aux
-`host_permissions` : le bouton lit seulement l'adresse de la page, et le service
-worker n'a besoin ni de `webRequest` ni de messages vers l'onglet pour ce site.
-La liste des hôtes injectés est épinglée par `src/manifests.test.ts`, comme les
-permissions d'hôte.
+The Twitch button is injected by a content script declared on the two exact hosts
+`https://twitch.tv/*` and `https://www.twitch.tv/*` (no wildcard: other subdomains stay out of
+reach). Twitch is **not** added to the `host_permissions`: the button only reads the page
+address, and the service worker needs neither `webRequest` nor messages to the tab for this
+site. The list of injected hosts is pinned by `src/manifests.test.ts`, like the host
+permissions.
 
-### Permissions d'hôte optionnelles — décision C-05
+### Optional host permissions — decision C-05
 
-`manifests/base.json` déclare `optional_host_permissions: ["https://*/*"]`. Ce
-motif paraît large, mais c'est le **motif déclaratif minimal** pour cette
-extension, et il ne dit pas ce qui est effectivement accordé à l'exécution.
+`manifests/base.json` declares `optional_host_permissions: ["https://*/*"]`. This pattern looks
+broad, but it is the **minimal declarative pattern** for this extension, and it does not say
+what is actually granted at run time.
 
-**Pourquoi `https://*/*` et pas plus étroit.** Le serveur LiveChat est
-auto-hébergé : l'administrateur choisit une origine HTTPS arbitraire pour
-`API_URL`, inconnue au moment de la compilation de l'extension. En MV3,
-`permissions.request({ origins: [...] })` ne peut accorder que des motifs
-**déjà déclarés** dans le manifeste (les `host_permissions` statiques sont
-accordées à l'installation, ce qui donnerait accès à l'API sans geste
-utilisateur, et les hôtes média listés plus haut ne sont pas l'API). Le motif
-`https://*/*` est donc la plus petite déclaration adéquate : il couvre toutes
-les origines HTTPS, **jamais** `http:`. Un motif déclaratif plus étroit
-(`<all_urls>`, `*://*/*`) serait au contraire un élargissement ; il est interdit
-par les tests d'invariant (`src/manifests.test.ts`).
+**Why `https://*/*` and nothing narrower.** The LiveChat server is self-hosted: the
+administrator picks an arbitrary HTTPS origin for `API_URL`, unknown when the extension is
+built. In MV3, `permissions.request({ origins: [...] })` can only grant patterns that are
+**already declared** in the manifest (static `host_permissions` are granted at installation,
+which would give access to the API without a user gesture, and the media hosts listed above are
+not the API). The `https://*/*` pattern is therefore the smallest adequate declaration: it
+covers every HTTPS origin, and **never** `http:`. Another declarative pattern (`<all_urls>`,
+`*://*/*`) would widen it instead; the invariant tests forbid it (`src/manifests.test.ts`).
 
-**Ce qui est réellement demandé.** La demande est toujours rétrécie à l'origine
-configurée, au moment du geste utilisateur : `requestApiHostPermission` et
-`ensureApiPermissionTransition` (`src/lib/settings.ts`) appellent
+**What is really requested.** The request is always narrowed to the configured origin, at the
+moment of the user gesture: `requestApiHostPermission` and `ensureApiPermissionTransition`
+(`src/lib/settings.ts`) call
 `browser.permissions.request({ origins: [toApiOriginPattern(apiUrl)] })`.
-`toApiOriginPattern` (`src/lib/url.ts`) n'utilise que l'origine de l'URL via
-`normalizeApiUrl`, donc chemin, query et slash final sont ignorés : par exemple
-`https://board.example.com/ingest` demande uniquement
-`https://board.example.com/*`. Lors d'un changement d'API,
-`ensureApiPermissionTransition` demande la **nouvelle** origine en premier
-(Firefox exige le geste utilisateur), puis retire l'ancienne uniquement si la
-demande a été accordée.
+`toApiOriginPattern` (`src/lib/url.ts`) only uses the origin of the URL through
+`normalizeApiUrl`, so the path, query and trailing slash are ignored: for example,
+`https://board.example.com/ingest` only requests `https://board.example.com/*`. When the API
+changes, `ensureApiPermissionTransition` requests the **new** origin first (Firefox requires the
+user gesture), then removes the old one only if the request was granted.
 
-**`http:` est refusé.** `normalizeApiUrl` lève `URL API invalide. Utilise
-https://.` pour toute URL `http:` ; la validation de la configuration et
-`toApiOriginPattern` héritent de ce refus. Aucune permission `http:` n'est donc
-jamais demandée, y compris pour `localhost`.
+**`http:` is refused.** `normalizeApiUrl` throws `URL API invalide. Utilise https://.` (invalid
+API URL, use https://) for any `http:` URL; the configuration validation and
+`toApiOriginPattern` inherit this refusal. No `http:` permission is therefore ever requested,
+not even for `localhost`.
 
-**Ce que voit l'utilisateur.** Au moment où il sauvegarde la configuration, le
-navigateur affiche une invite d'autorisation ciblant uniquement l'origine de
-l'`API_URL` (pas « tous les sites »). L'utilisateur peut refuser : la
-configuration n'est alors pas sauvegardée et l'extension n'obtient aucun accès
-supplémentaire. La page d'options affiche l'état réel via
-`hasApiHostPermission` (`Accordée` / `Manquante` pour cette origine). Aucune
-autorisation n'est demandée au chargement de l'extension ni pendant la navigation
-sur les sites média : les permissions de ces derniers sont statiques et
-déclarées dans `host_permissions`.
+**What the user sees.** When they save the configuration, the browser shows a permission prompt
+that targets only the origin of `API_URL` (not "all sites"). The user can refuse: the
+configuration is then not saved and the extension gets no extra access. The options page shows
+the real state through `hasApiHostPermission` (`Accordée` / `Manquante`, granted / missing, for
+this origin). No permission is requested when the extension loads or while browsing media sites:
+the permissions for those are static and declared in `host_permissions`.
 
-**Garde-fous.** `src/manifests.test.ts` épingle les listes exactes des
-permissions, hôtes et motif optionnel, et rejette tout motif large dans les
-trois manifestes ; `src/lib/settings.test.ts` vérifie que la demande ne contient
-que l'origine configurée. Élargir les permissions d'hôte exige une revue de
-sécurité et la mise à jour de ces tests.
+**Safeguards.** `src/manifests.test.ts` pins the exact lists of permissions, hosts and optional
+pattern, and rejects any broad pattern in the three manifests; `src/lib/settings.test.ts` checks
+that the request only contains the configured origin. Widening the host permissions requires a
+security review and an update of these tests.
 
-## CI / Release GitHub
+## CI / GitHub releases
 
-Workflow: [`extension.yml`](../.github/workflows/extension.yml) (racine du monorepo)
+Workflow: [`extension.yml`](../.github/workflows/extension.yml) (monorepo root)
 
-- Sur `pull_request` et `push` sur `main` touchant `extension/`: checks + build des deux cibles + artifact zip.
-- Sur `push` sur `main`: mise à jour de la prerelease `extension-latest` avec les zips.
-- Sur tag `extension-v*` (ex: `extension-v0.1.0`): création automatique d’une GitHub Release avec les zips, puis envoi du paquet Chromium au Chrome Web Store (`publish-webstore`) et du paquet Firefox à AMO (`publish-amo`).
-- Manuellement (`workflow_dispatch`): relancer le build, et cocher `publish_to_webstore` et/ou `publish_to_amo` pour envoyer la version du dépôt sans poser de nouveau tag.
+- On `pull_request` and `push` to `main` touching `extension/`: checks + build of both targets + zip artifact.
+- On `push` to `main`: update of the `extension-latest` prerelease with the zips.
+- On an `extension-v*` tag (e.g. `extension-v0.1.0`): automatic creation of a GitHub Release with the zips, then upload of the Chromium package to the Chrome Web Store (`publish-webstore`) and of the Firefox package to AMO (`publish-amo`).
+- Manually (`workflow_dispatch`): run the build again, and tick `publish_to_webstore` and/or `publish_to_amo` to send the repository's version without adding a new tag.
 
-Les releases de l’extension ne sont jamais marquées *Latest* (réservé à l’overlay, dont l’auto-update lit la release *Latest* du monorepo).
+Extension releases are never marked *Latest* (reserved for the overlay, whose auto-update reads the monorepo's *Latest* release).
 
-Exemple publication:
+Publishing example:
 
 ```bash
 git tag extension-v0.1.0
@@ -238,44 +228,43 @@ git push origin extension-v0.1.0
 
 ## Auto-update
 
-- **Chromium** : le Chrome Web Store met à jour l’extension installée après
-  approbation ; la CI envoie le paquet et soumet la version (API v2,
-  `media:upload` puis `publishers.items:publish`).
-- **Firefox** : AMO met à jour les installations listées après approbation ; il
-  n’y a pas d’`update_url` dans le manifeste, AMO l’interdit pour un add-on
-  hébergé par Mozilla. Le job `publish-amo` signe et soumet à chaque tag.
+- **Chromium**: the Chrome Web Store updates the installed extension after approval; CI uploads
+  the package and submits the version (API v2, `media:upload` then
+  `publishers.items:publish`).
+- **Firefox**: AMO updates listed installations after approval; there is no `update_url` in the
+  manifest, AMO forbids it for an add-on hosted by Mozilla. The `publish-amo` job signs and
+  submits on each tag.
 
-### Secrets GitHub requis (Chromium)
+### Required GitHub secrets (Chromium)
 
-Configurer ces secrets dans `Settings > Secrets and variables > Actions`:
+Set these secrets in `Settings > Secrets and variables > Actions`:
 
-- `CWS_PUBLISHER_ID`: ID éditeur (premier segment de l’URL de la console, `devconsole/<publisherId>/...`).
-- `CWS_EXTENSION_ID`: ID de l’article Chrome Web Store (32 caractères, dans l’URL de l’article).
-- `CWS_CLIENT_ID`: OAuth Client ID Google Cloud.
-- `CWS_CLIENT_SECRET`: OAuth Client Secret Google Cloud.
-- `CWS_REFRESH_TOKEN`: refresh token OAuth avec scope Chrome Web Store.
+- `CWS_PUBLISHER_ID`: publisher ID (first segment of the console URL, `devconsole/<publisherId>/...`).
+- `CWS_EXTENSION_ID`: ID of the Chrome Web Store item (32 characters, in the item's URL).
+- `CWS_CLIENT_ID`: Google Cloud OAuth Client ID.
+- `CWS_CLIENT_SECRET`: Google Cloud OAuth Client Secret.
+- `CWS_REFRESH_TOKEN`: OAuth refresh token with the Chrome Web Store scope.
 
-### Secrets GitHub requis (Firefox / AMO)
+### Required GitHub secrets (Firefox / AMO)
 
-- `AMO_JWT_ISSUER`: issuer JWT de la clé API AMO.
-- `AMO_JWT_SECRET`: secret JWT de la clé API AMO.
+- `AMO_JWT_ISSUER`: JWT issuer of the AMO API key.
+- `AMO_JWT_SECRET`: JWT secret of the AMO API key.
 
-Les générer sur <https://addons.mozilla.org/developers/addon/api/key/>. La
-procédure complète (première soumission, métadonnées, licence, revue) est dans
+Generate them at <https://addons.mozilla.org/developers/addon/api/key/>. The full procedure
+(first submission, metadata, license, review) is in
 [`docs/store/amo.md`](../docs/store/amo.md).
 
-### Préparation Google Cloud / Web Store
+### Google Cloud / Web Store preparation
 
-1. Créer un projet Google Cloud.
-2. Activer l’API Chrome Web Store.
-3. Créer des credentials OAuth 2.0 (type Desktop ou Web).
-4. Générer un refresh token OAuth avec le scope `https://www.googleapis.com/auth/chromewebstore` (le plus simple : OAuth Playground avec ses propres identifiants, ou `gcloud auth application-default` puis l’échange `grant_type=refresh_token`).
-5. Renseigner les 5 secrets dans GitHub.
+1. Create a Google Cloud project.
+2. Enable the Chrome Web Store API.
+3. Create OAuth 2.0 credentials (Desktop or Web type).
+4. Generate an OAuth refresh token with the `https://www.googleapis.com/auth/chromewebstore` scope (simplest: OAuth Playground with your own credentials, or `gcloud auth application-default` then the `grant_type=refresh_token` exchange).
+5. Fill in the 5 secrets in GitHub.
 
-### Mise à jour de l’article (fiche store)
+### Updating the item (store listing)
 
-L’API ne touche que le paquet : logo, captures, description, catégorie et champs de
-confidentialité se modifient à la main dans la
-[console développeur](https://chrome.google.com/webstore/devconsole). Les textes et
-visuels prêts à copier sont dans [`docs/store/`](../docs/store/).
-
+The API only touches the package: the logo, screenshots, description, category and privacy
+fields are edited by hand in the
+[developer console](https://chrome.google.com/webstore/devconsole). The texts and images ready
+to copy are in [`docs/store/`](../docs/store/).

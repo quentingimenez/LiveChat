@@ -1,24 +1,23 @@
-# Firefox — publication sur addons.mozilla.org (AMO)
+# Firefox — publishing on addons.mozilla.org (AMO)
 
-L'extension est publiée comme add-on **listé** sur
-[addons.mozilla.org](https://addons.mozilla.org/firefox/) : la fiche est publique,
-les utilisateurs l'installent depuis AMO, et Firefox la met à jour automatiquement
-à chaque version approuvée. Il n'y a **pas** d'`update_url` : AMO l'interdit pour
-un add-on hébergé par Mozilla, et le manifeste Firefox ne doit pas en contenir.
+The extension is published as a **listed** add-on on
+[addons.mozilla.org](https://addons.mozilla.org/firefox/): the listing is public, users install it
+from AMO, and Firefox updates it automatically with each approved version. There is **no**
+`update_url`: AMO forbids it for an add-on hosted by Mozilla, and the Firefox manifest must not
+contain one.
 
-## Pré-requis
+## Prerequisites
 
-- Un compte AMO avec la double authentification activée.
-- L'identifiant `livechat-extension@livechat` est réservé une fois pour toutes :
-  la première soumission crée l'add-on, les suivantes ajoutent une version au
-  même add-on grâce à `browser_specific_settings.gecko.id`.
-- Les secrets GitHub `AMO_JWT_ISSUER` et `AMO_JWT_SECRET`, générés sur
-  <https://addons.mozilla.org/developers/addon/api/key/> (clé JWT, pas le mot de
-  passe du compte).
+- An AMO account with two-factor authentication turned on.
+- The `livechat-extension@livechat` identifier is reserved once and for all: the first submission
+  creates the add-on, the following ones add a version to the same add-on thanks to
+  `browser_specific_settings.gecko.id`.
+- The GitHub secrets `AMO_JWT_ISSUER` and `AMO_JWT_SECRET`, generated at
+  <https://addons.mozilla.org/developers/addon/api/key/> (JWT key, not the account password).
 
-## Ce que contient le manifeste Firefox
+## What the Firefox manifest contains
 
-`extension/manifests/firefox.json` ajoute au manifeste commun :
+`extension/manifests/firefox.json` adds to the shared manifest:
 
 ```json
 "background": { "scripts": ["assets/background.js"], "type": "module" },
@@ -33,42 +32,39 @@ un add-on hébergé par Mozilla, et le manifeste Firefox ne doit pas en contenir
 }
 ```
 
-- Firefox n'exécute pas de service worker d'extension : `background.scripts` est
-  utilisé à la place de `background.service_worker` (Chromium garde le service
-  worker). Le build produit donc deux manifestes, un par cible.
-- `strict_min_version: 140.0` est le premier Firefox qui comprend
-  `data_collection_permissions`, obligatoire pour toute nouvelle soumission AMO.
-- `data_collection_permissions.required` déclare les données traitées :
-  - `browsingActivity` : l'URL de la page que l'utilisateur envoie ;
-  - `authenticationInfo` : le jeton d'appairage LiveChat, stocké localement et
-    envoyé en `Authorization: Bearer` au serveur configuré.
-- La permission d'hôte pour l'API n'est **pas** dans `host_permissions` : elle
-  est demandée à l'exécution depuis la page d'options
-  (`optional_host_permissions`), après saisie de l'URL du serveur. Firefox exige
-  un geste utilisateur au moment de `browser.permissions.request()` ; les
-  handlers d'options demandent donc la permission avant tout `await`.
+- Firefox does not run extension service workers: `background.scripts` is used instead of
+  `background.service_worker` (Chromium keeps the service worker). The build therefore produces two
+  manifests, one per target.
+- `strict_min_version: 140.0` is the first Firefox that understands `data_collection_permissions`,
+  required for any new AMO submission.
+- `data_collection_permissions.required` declares the data processed:
+  - `browsingActivity`: the URL of the page the user sends;
+  - `authenticationInfo`: the LiveChat pairing token, stored locally and sent as
+    `Authorization: Bearer` to the configured server.
+- The host permission for the API is **not** in `host_permissions`: it is requested at run time from
+  the options page (`optional_host_permissions`), after the server URL has been typed. Firefox
+  requires a user gesture at the moment of `browser.permissions.request()`; the options handlers
+  therefore request the permission before any `await`.
 
-## Métadonnées de la fiche
+## Listing metadata
 
-`extension/amo-metadata.json` est passé à `web-ext sign` :
+`extension/amo-metadata.json` is passed to `web-ext sign`:
 
-- `summary` : résumé bilingue (`en-US`, `fr`), obligatoire pour une première
-  version listée ;
-- `categories` : `["social-communication"]` ;
-- `version.license` : `all-rights-reserved` par défaut (aucun fichier `LICENSE`
-  dans le dépôt). Remplacer par `MIT`, `MPL-2.0`, etc. avant la première
-  soumission si le projet doit être open source ;
-- `version.approval_notes` : notes pour les relecteurs Mozilla (pas de serveur
-  éditeur, aucune télémétrie, build Firefox non minifié, permissions expliquées).
+- `summary`: bilingual summary (`en-US`, `fr`), required for a first listed version;
+- `categories`: `["social-communication"]`;
+- `version.license`: `all-rights-reserved` by default (there is no `LICENSE` file in the
+  repository). Replace it with `MIT`, `MPL-2.0`, etc. before the first submission if the project is
+  to be open source;
+- `version.approval_notes`: notes for the Mozilla reviewers (no publisher server, no telemetry,
+  non-minified Firefox build, permissions explained).
 
-La fiche publique (nom, description, captures, politique de confidentialité) se
-complète dans le Developer Hub. Les visuels sont dans `docs/store/`, et la
-politique de confidentialité dans [`privacy.md`](privacy.md) — publier son URL
-(GitHub, Pages ou site du projet) dans le champ « Privacy Policy ».
+The public listing (name, description, screenshots, privacy policy) is completed in the Developer
+Hub. The images are in `docs/store/`, and the privacy policy in [`privacy.md`](privacy.md): publish
+its URL (GitHub, Pages or the project's site) in the "Privacy Policy" field.
 
-## Première soumission et mises à jour
+## First submission and updates
 
-Depuis `extension/` :
+From `extension/`:
 
 ```bash
 npm run build:firefox
@@ -82,72 +78,64 @@ WEB_EXT_API_SECRET="$AMO_JWT_SECRET" \
   --approval-timeout 0
 ```
 
-`--approval-timeout 0` rend la main après la soumission sans attendre la revue.
-La première version listée crée l'add-on avec les métadonnées ; les suivantes
-ajoutent une version au même add-on.
+`--approval-timeout 0` returns right after the submission without waiting for the review. The first
+listed version creates the add-on with the metadata; the following ones add a version to the same
+add-on.
 
-Avant la première publication, incrémenter `version` dans
-`extension/package.json` : le job vérifie que le tag `extension-v*` correspond, et
-le tag `extension-v0.3.0` existant ne contient pas encore le support Firefox.
+Before the first publication, increase `version` in `extension/package.json`: the job checks that the
+`extension-v*` tag matches, and the existing `extension-v0.3.0` tag does not contain Firefox support
+yet.
 
-En CI, le job `publish-amo` de
-[`extension.yml`](../../.github/workflows/extension.yml) fait exactement cela,
-mais il est **en pause** tant que les secrets AMO n'existent pas : il ne démarre
-que si la variable de dépôt `AMO_PUBLISH` vaut `true` (absente, il est ignoré),
-et seulement sur un tag `extension-v*` ou manuellement avec `publish_to_amo`.
+In CI, the `publish-amo` job of [`extension.yml`](../../.github/workflows/extension.yml) does exactly
+this, but it is **paused** until the AMO secrets exist: it only starts if the repository variable
+`AMO_PUBLISH` is `true` (when it is missing, the job is skipped), and only on an `extension-v*` tag or
+manually with `publish_to_amo`.
 
-Pour l'activer, ajouter `AMO_JWT_ISSUER` et `AMO_JWT_SECRET` aux secrets du
-dépôt, puis :
+To enable it, add `AMO_JWT_ISSUER` and `AMO_JWT_SECRET` to the repository secrets, then:
 
 ```bash
 gh variable set AMO_PUBLISH --body true
 ```
 
-Le job installe `tools/amo-sign` depuis son lockfile (`npm ci --ignore-scripts`)
-et ne donne les secrets qu'à l'étape de signature
-(`WEB_EXT_API_KEY`/`WEB_EXT_API_SECRET`). Il ignore la fiche (texte, captures) :
-celle-ci reste éditée à la main dans le Developer Hub.
+The job installs `tools/amo-sign` from its lockfile (`npm ci --ignore-scripts`) and gives the secrets
+only to the signing step (`WEB_EXT_API_KEY`/`WEB_EXT_API_SECRET`). It does not touch the listing (text,
+screenshots), which is still edited by hand in the Developer Hub.
 
-## Mise à jour des installations
+## Updating installations
 
-AMO sert de canal de mise à jour : après approbation, Firefox met à jour les
-installations listées, sans `update_url` ni fichier `updates.json`. Il suffit de
-publier une version supérieure (le numéro vient de `extension/package.json`).
-AMO peut demander une revue manuelle : la mise à jour n'arrive qu'après
-approbation, contrairement à une distribution auto-hébergée.
+AMO is the update channel: after approval, Firefox updates the listed installations, without an
+`update_url` or an `updates.json` file. Publishing a higher version is enough (the number comes from
+`extension/package.json`). AMO may ask for a manual review: the update then arrives only after
+approval, unlike a self-hosted distribution.
 
-## Vérifications avant soumission
+## Checks before submission
 
 ```bash
 npm run ci:check
 ../tools/amo-sign/node_modules/.bin/web-ext lint --source-dir dist/firefox
 ```
 
-Le linter AMO doit sortir **0 erreur**. Les warnings `UNSAFE_VAR_ASSIGNMENT`
-restants viennent de `innerHTML` avec un balisage statique dans les modales et le
-logo ; ils sont acceptés. `KEY_FIREFOX_ANDROID_UNSUPPORTED_BY_MIN_VERSION` l'est aussi :
-Firefox pour Android ne comprend `data_collection_permissions` qu'à partir de la version 142,
-Firefox pour ordinateur dès la 140.
+The AMO linter must report **0 errors**. The remaining `UNSAFE_VAR_ASSIGNMENT` warnings come from
+`innerHTML` with static markup in the modals and the logo; they are accepted. So is
+`KEY_FIREFOX_ANDROID_UNSUPPORTED_BY_MIN_VERSION`: Firefox for Android only understands
+`data_collection_permissions` from version 142, desktop Firefox from 140.
 
-Pour tester le paquet Firefox sans l'installer durablement :
+To test the Firefox package without installing it permanently:
 
-1. `npm run build:firefox` ;
-2. `about:debugging#/runtime/this-firefox` ;
-3. « Charger un module temporaire » → `dist/firefox/manifest.json`.
+1. `npm run build:firefox`;
+2. `about:debugging#/runtime/this-firefox`;
+3. "Load Temporary Add-on" → `dist/firefox/manifest.json`.
 
-Une installation temporaire disparaît à la fermeture de Firefox ; elle sert
-uniquement aux tests locaux.
+A temporary installation disappears when Firefox closes; it is only meant for local tests.
 
-## Erreurs AMO fréquentes
+## Common AMO errors
 
-- `update_url` refusé : le retirer du manifeste Firefox, AMO gère les mises à
-  jour des add-ons listés.
-- `data_collection_permissions` manquant : la clé est obligatoire pour les
-  nouvelles soumissions ; `required` ne peut pas mélanger `"none"` avec une
-  catégorie.
-- Licence manquante : `version.license` doit être un slug de la liste AMO
-  (`all-rights-reserved`, `MPL-2.0`, `MIT`, …).
-- Code minifié : AMO exige alors une archive de sources. Le build Firefox est
-  volontairement non minifié (`scripts/build.mjs`), donc le paquet envoyé est
-  lisible ; ne pas réactiver la minification pour Firefox sans ajouter
-  `--upload-source-code`.
+- `update_url` rejected: remove it from the Firefox manifest, AMO handles the updates of listed
+  add-ons.
+- `data_collection_permissions` missing: the key is required for new submissions; `required` cannot
+  mix `"none"` with a category.
+- License missing: `version.license` must be a slug from the AMO list (`all-rights-reserved`,
+  `MPL-2.0`, `MIT`, …).
+- Minified code: AMO then requires a source archive. The Firefox build is deliberately not minified
+  (`scripts/build.mjs`), so the package sent is readable; do not turn minification back on for Firefox
+  without adding `--upload-source-code`.

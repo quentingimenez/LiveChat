@@ -1,149 +1,141 @@
-# App Android : partager vers LiveChat
+# Android app: share to LiveChat
 
-Sur Android, le menu Partager d'une app (TikTok, YouTube, la galerie…) peut
-envoyer un lien ou un fichier à LiveChat **sans quitter cette app** : un appui
-sur « LiveChat · Jouer » ou « LiveChat · Board », un court message « Envoi à
-LiveChat… », et c'est tout. C'est l'équivalent Android du
-[Raccourci iOS](ios-share-shortcut.md).
+On Android, the share menu of an app (TikTok, YouTube, the gallery…) can send a link or a
+file to LiveChat **without leaving that app**: one tap on "LiveChat · Jouer" or
+"LiveChat · Board", a short message "Envoi à LiveChat…" (sending to LiveChat), and that is
+all. It is the Android equivalent of the [iOS Shortcut](ios-share-shortcut.md).
 
-Deux cibles dans le menu Partager :
+The app's interface is in French; this guide quotes its labels as they appear, with a
+translation.
 
-- **LiveChat · Jouer** : le média part dans la file de lecture et s'affiche sur
-  le stream.
-- **LiveChat · Board** : le média rejoint la bibliothèque du serveur, sans être
-  joué.
+Two targets in the share menu:
 
-L'app n'a aucun droit d'administration : elle utilise un **jeton d'ingestion**
-limité à l'envoi de médias, révocable à tout moment depuis la board.
+- **LiveChat · Jouer** (play): the media goes to the playback queue and is shown on the
+  overlays.
+- **LiveChat · Board**: the media joins the server's library, without being played.
 
-## Prérequis
+The app has no administration rights: it uses an **ingestion token** limited to sending
+media, which can be revoked from the board at any time.
 
-- Android 8 ou plus récent.
-- Un serveur LiveChat joignable depuis le téléphone, **en `https://`** : l'app
-  refuse une adresse `http://`.
-- Un compte membre de la guilde avec le droit d'envoyer un média, et la board
-  de l'overlay sur un PC pour l'appairage.
+## Prerequisites
+
+- Android 8 or later.
+- A LiveChat server the phone can reach, **over `https://`**: the app refuses an `http://`
+  address.
+- An account that is a member of the guild with the right to send media, and the overlay's
+  board on a PC for the pairing.
 
 ## Installation
 
-L'app n'est pas sur le Play Store : c'est un fichier APK publié dans les
-[releases GitHub](https://github.com/quentingimenez/LiveChat/releases).
+The app is not on the Play Store: it is an APK file published in the
+[GitHub releases](https://github.com/quentingimenez/LiveChat/releases).
 
-1. Sur le PC, ouvrir la board : **Mon profil → Ajouter un appareil → Android →
-   Configurer**.
-2. Scanner le premier QR code (« 1. Installer l'app ») avec l'appareil photo du
-   téléphone : il télécharge `livechat-android.apk`.
-3. Ouvrir le fichier téléchargé. Android demande d'autoriser l'installation
-   depuis le navigateur (« sources inconnues ») : l'accepter pour cette fois.
-   Play Protect peut afficher un avertissement, l'app n'étant pas distribuée par
-   Google.
+1. On the PC, open the board: **Mon profil → Ajouter un appareil → Android → Configurer**
+   (My profile → Add a device → Android → Set up).
+2. Scan the first QR code ("1. Installer l'app", install the app) with the phone's camera:
+   it downloads `livechat-android.apk`.
+3. Open the downloaded file. Android asks to allow installation from the browser ("unknown
+   sources"): accept it this once. Play Protect may show a warning, since the app is not
+   distributed by Google.
 
-## Appairage
+## Pairing
 
-1. Ouvrir l'app LiveChat sur le téléphone, puis **Scanner le QR code**.
-2. Scanner le second QR code de la board (« 2. Appairer »). Il est valable
-   10 minutes et ne sert qu'une fois.
-3. L'app affiche « Appairé à … ». Le téléphone apparaît dans **Mon profil → Mes
-   appareils** avec l'étiquette « Android ».
+1. Open the LiveChat app on the phone, then **Scanner le QR code** (scan the QR code).
+2. Scan the second QR code of the board ("2. Appairer", pair). It is valid for 10 minutes
+   and works only once.
+3. The app shows "Appairé à …" (paired with …). The phone appears in **Mon profil → Mes
+   appareils** (My profile → My devices) with the "Android" label.
 
-Sans scanner (téléphone sans services Google) : saisir dans l'app l'adresse du
-serveur et le code affichés sous les QR codes.
+Without scanning (a phone without Google services): type the server address and the code
+shown under the QR codes into the app.
 
-Le QR code d'appairage contient un lien
-`livechat://pair?server=<adresse>&code=<code>` : l'ouvrir sur le téléphone
-appaire aussi l'app.
+The pairing QR code contains a `livechat://pair?server=<address>&code=<code>` link: opening
+it on the phone pairs the app too.
 
-## Utilisation
+## Usage
 
-Dans n'importe quelle app : **Partager**, puis « LiveChat · Jouer » ou
-« LiveChat · Board ». Sont acceptés : un lien (le premier lien `http(s)` du
-texte partagé), une ou plusieurs images, vidéos ou fichiers audio (20 au plus
-par partage, envoyés l'un après l'autre).
+In any app: **Share**, then "LiveChat · Jouer" or "LiveChat · Board". Accepted: a link (the
+first `http(s)` link of the shared text), one or more images, videos or audio files (20 at
+most per share, sent one after the other).
 
-- L'envoi d'un fichier affiche une notification de progression.
-- En cas d'échec (jeton révoqué, média refusé, réseau, serveur occupé), une
-  notification donne la raison et un bouton **Réessayer**.
-- Si l'app source est quittée pendant la préparation d'un gros fichier, Android
-  peut refuser de lancer l'envoi : la même notification propose **Réessayer**,
-  le fichier préparé est conservé.
-- Android décide de la place de LiveChat dans le menu Partager ; un appui long
-  sur la cible permet de l'épingler.
+- Sending a file shows a progress notification.
+- On failure (revoked token, rejected media, network, busy server), a notification gives
+  the reason and a **Réessayer** (retry) button.
+- If the source app is closed while a large file is being prepared, Android may refuse to
+  start the upload: the same notification offers **Réessayer**, and the prepared file is
+  kept.
+- Android decides where LiveChat appears in the share menu; a long press on the target lets
+  you pin it.
 
-Sur Android 13 et plus récent, l'app demande l'autorisation d'afficher des
-notifications. Sans elle, les envois fonctionnent, mais un échec n'est signalé
-que par un court message à l'écran.
+On Android 13 and later, the app asks for permission to show notifications. Without it,
+sending works, but a failure is only reported by a short message on screen.
 
-## Mise à jour
+## Updates
 
-L'app vérifie une fois par jour, et à chaque ouverture, si une version plus
-récente est publiée (fichier `version.json` de la release `android-latest`).
-Elle affiche alors une notification et un bouton « Télécharger la version … »
-qui ouvre l'APK ; Android l'installe par-dessus l'ancienne, l'appairage est
-conservé.
+The app checks once a day, and each time it is opened, whether a newer version is published
+(the `version.json` file of the `android-latest` release). It then shows a notification and
+a "Télécharger la version …" (download version …) button that opens the APK; Android
+installs it over the old one, and the pairing is kept.
 
-## Révoquer un téléphone
+## Revoking a phone
 
-- Depuis la board : **Mon profil → Mes appareils → Révoquer** sur la ligne
-  « Android ». Le prochain partage échoue avec « Ce téléphone n’est plus
-  autorisé ».
-- Depuis le téléphone : **Dissocier ce téléphone** dans l'app. Le jeton est
-  effacé du téléphone ; le révoquer aussi dans la board s'il ne doit plus
-  servir.
+- From the board: **Mon profil → Mes appareils → Révoquer** (My profile → My devices →
+  Revoke) on the "Android" row. The next share fails with "Ce téléphone n’est plus autorisé"
+  (this phone is no longer authorized).
+- From the phone: **Dissocier ce téléphone** (unpair this phone) in the app. The token is
+  erased from the phone; also revoke it in the board if it must no longer be used.
 
-Appairer de nouveau le même téléphone remplace son ancien appairage.
+Pairing the same phone again replaces its previous pairing.
 
-## Limites
+## Limits
 
-- Taille maximale d'un fichier : celle du serveur et du proxy placé devant
-  (100 Mo derrière Cloudflare gratuit), comme pour iOS.
-- Installation hors Play Store : autorisation « sources inconnues » et
-  avertissement Play Protect possibles.
-- Un serveur en `http://` ne peut pas être appairé.
-- Le scanner de QR code utilise les services Google du téléphone ; sans eux,
-  saisie manuelle.
+- Maximum file size: that of the server and of the proxy in front of it (100 MB behind free
+  Cloudflare), as on iOS.
+- Installed outside the Play Store: "unknown sources" permission and possible Play Protect
+  warning.
+- A server on `http://` cannot be paired.
+- The QR code scanner uses the phone's Google services; without them, type the values.
 
-## Sécurité
+## Security
 
-- Le jeton d'ingestion est chiffré par une clé du Keystore Android, n'est jamais
-  écrit dans un journal et n'est pas sauvegardé par Android.
-- L'app ne parle qu'au serveur appairé, en `https://`, et à GitHub pour lire
+- The ingestion token is encrypted with a key from the Android Keystore, is never written to
+  a log and is not backed up by Android.
+- The app only talks to the paired server, over `https://`, and to GitHub to read
   `version.json`.
-- Le QR code est généré par la board elle-même : le code d'appairage n'est
-  envoyé à aucun service tiers.
+- The QR code is generated by the board itself: the pairing code is not sent to any third
+  party.
 
-## Développement
+## Development
 
-Le projet Gradle est dans [`android/`](../android) :
+The Gradle project is in [`android/`](../android):
 
-| Module | Rôle |
+| Module | Role |
 | --- | --- |
-| `android/core` | Kotlin pur : extraction du lien partagé, lien d'appairage, client HTTP d'ingestion, phrases d'erreur, suivi de l'ingestion, versions |
-| `android/app` | L'app : cibles de partage, service d'envoi, notifications, stockage du jeton, écran d'appairage |
+| `android/core` | Pure Kotlin: extraction of the shared link, pairing link, ingestion HTTP client, error messages, ingestion tracking, versions |
+| `android/app` | The app: share targets, upload service, notifications, token storage, pairing screen |
 
-Commande de vérification unique, celle de la CI (job `android`) :
+Single verification command, the one CI runs (`android` job):
 
 ```bash
 cd android && ./gradlew verify
 ```
 
-Elle lance ktlint, Android Lint, les tests unitaires des deux modules et le
-build debug. Il faut un JDK 21 et le SDK Android (`ANDROID_HOME`) ; l'image
-Coder du projet les contient.
+It runs ktlint, Android Lint, the unit tests of both modules and the debug build. It needs a
+JDK 21 and the Android SDK (`ANDROID_HOME`); the project's Coder image contains them.
 
-| Test | Commande | En CI |
+| Test | Command | In CI |
 | --- | --- | --- |
-| Unitaires et propriétés (`android/core`), Robolectric (`android/app`) | `./gradlew verify` | job `android` |
-| Mutation de `android/core` (PIT), chaque survivant tué ou justifié dans `scripts/pitest-report.py` | `./gradlew :core:pitest`, puis depuis la racine du dépôt `python3 android/scripts/pitest-report.py` | job `android` |
-| Bout en bout sur émulateur (`android/app/src/androidTest`) | `./gradlew :app:connectedDebugAndroidTest` | jobs `android (émulateur API 26)` et `android (émulateur API 35)` |
-| Couverture des tests unitaires (JaCoCo, `core` et Robolectric de `app`) : `core/build/reports/jacoco/test/html/` et `app/build/reports/coverage/test/debug/` | `./gradlew coverage` (après `verify`, qui enregistre la couverture) | job `android` (artefact `coverage-android`, sans seuil) |
-| Audit des dépendances livrées dans l'APK (`android/app/gradle.lockfile`) | OSV-Scanner | job `android (audit)` |
+| Unit and property tests (`android/core`), Robolectric (`android/app`) | `./gradlew verify` | `android` job |
+| Mutation of `android/core` (PIT), each survivor killed or justified in `scripts/pitest-report.py` | `./gradlew :core:pitest`, then from the repository root `python3 android/scripts/pitest-report.py` | `android` job |
+| End to end on an emulator (`android/app/src/androidTest`) | `./gradlew :app:connectedDebugAndroidTest` | `android (émulateur API 26)` and `android (émulateur API 35)` jobs |
+| Coverage of the unit tests (JaCoCo, `core` and the Robolectric tests of `app`): `core/build/reports/jacoco/test/html/` and `app/build/reports/coverage/test/debug/` | `./gradlew coverage` (after `verify`, which records the coverage) | `android` job (`coverage-android` artifact, no threshold) |
+| Audit of the dependencies shipped in the APK (`android/app/gradle.lockfile`) | OSV-Scanner | `android (audit)` job |
 
-### Changer une dépendance
+### Changing a dependency
 
-Chaque fichier téléchargé par Gradle est comparé à
-`android/gradle/verification-metadata.xml`, et ce qui est livré dans l'APK est
-verrouillé dans `android/app/gradle.lockfile`. Après un changement de version
-dans `android/gradle/libs.versions.toml` :
+Every file Gradle downloads is compared with `android/gradle/verification-metadata.xml`, and
+what ships in the APK is locked in `android/app/gradle.lockfile`. After changing a version in
+`android/gradle/libs.versions.toml`:
 
 ```bash
 cd android
@@ -151,48 +143,44 @@ cd android
 ./gradlew :app:dependencies --configuration releaseRuntimeClasspath --write-locks
 ```
 
-Gradle n'enregistre pas certains fichiers BOM et POM parents des plugins : un
-build depuis un cache vide les refuse alors. `scripts/add-verification-entries.py`
-lit la liste dans le journal du build et les ajoute ; relire le diff, chaque
-fichier ajouté devient un fichier de confiance.
+Gradle does not record some BOM files and parent POMs of plugins: a build from an empty cache
+then rejects them. `scripts/add-verification-entries.py` reads the list from the build log
+and adds them; review the diff, since every added file becomes a trusted file.
 
-## Release et clé de signature
+## Releases and the signing key
 
-`android` est un composant de release comme les autres (voir
-[`.claude/skills/release/SKILL.md`](../.claude/skills/release/SKILL.md)) : sa
-version est dans `android/version.json`, son tag est `android-vX.Y.Z`. Sur ce
-tag, [`android.yml`](../.github/workflows/android.yml) construit l'APK, le signe
-dans une étape à part et publie :
+`android` is a release component like the others (see
+[`.claude/skills/release/SKILL.md`](../.claude/skills/release/SKILL.md)): its version is in
+`android/version.json`, its tag is `android-vX.Y.Z`. On this tag,
+[`android.yml`](../.github/workflows/android.yml) builds the APK, signs it in a separate step
+and publishes:
 
-- la release `android-vX.Y.Z` avec `livechat-android-X.Y.Z.apk` ;
-- la release glissante `android-latest` avec `livechat-android.apk` (le fichier
-  du QR code d'installation) et `version.json` (lu par les apps installées).
+- the `android-vX.Y.Z` release with `livechat-android-X.Y.Z.apk`;
+- the rolling `android-latest` release with `livechat-android.apk` (the file behind the
+  installation QR code) and `version.json` (read by installed apps).
 
-Aucune des deux n'est marquée *Latest* : ce drapeau reste réservé à l'overlay.
+Neither is marked *Latest*: that flag is reserved for the overlay.
 
-Un lancement manuel du workflow (`gh workflow run android.yml --ref <branche>`)
-construit et signe un APK sans rien publier : il reste en artefact du run, pour
-l'essayer sur un téléphone avant une release.
+Running the workflow manually (`gh workflow run android.yml --ref <branch>`) builds and signs
+an APK without publishing anything: it stays as an artifact of the run, to try it on a phone
+before a release.
 
-### Créer la clé (une seule fois)
+### Creating the key (only once)
 
-Android n'installe une mise à jour que si elle est signée par la même clé que
-la version installée. La clé est créée une fois, sur le PC de la personne qui
-publie :
+Android installs an update only if it is signed with the same key as the installed version.
+The key is created once, on the PC of the person who publishes:
 
 ```powershell
 powershell -File android\scripts\new-signing-key.ps1
 ```
 
-Le script ne demande rien : il tire un mot de passe au hasard, crée le fichier
-de clés hors du dépôt (`livechat-android-release.p12` dans le dossier
-personnel) et range le mot de passe à côté, dans
-`livechat-android-release.p12.password.txt`, sans l'afficher. Il écrit
-l'empreinte du certificat dans `android/release-certificate.sha256` (à
-committer) et enregistre la clé et son mot de passe dans les secrets GitHub
-`ANDROID_KEYSTORE_BASE64` et `ANDROID_KEYSTORE_PASSWORD`. Le workflow refuse de
-publier un APK dont le certificat n'a pas cette empreinte.
+The script asks nothing: it picks a random password, creates the key file outside the
+repository (`livechat-android-release.p12` in the user's home folder) and stores the password
+next to it, in `livechat-android-release.p12.password.txt`, without displaying it. It writes
+the certificate fingerprint to `android/release-certificate.sha256` (to be committed) and
+saves the key and its password in the GitHub secrets `ANDROID_KEYSTORE_BASE64` and
+`ANDROID_KEYSTORE_PASSWORD`. The workflow refuses to publish an APK whose certificate does
+not have this fingerprint.
 
-**Conserver le fichier de clés et son mot de passe** (gestionnaire de mots de
-passe) : s'ils sont perdus, la version suivante ne peut plus s'installer
-par-dessus l'ancienne et chaque téléphone doit désinstaller l'app.
+**Keep the key file and its password** (password manager): if they are lost, the next version
+can no longer be installed over the old one, and every phone has to uninstall the app.

@@ -3,6 +3,7 @@
   "message": "Authentification requise.",
   "methods": {
     "discord": false,
+    "discordUrl": null,
     "secret": true
   }
 }

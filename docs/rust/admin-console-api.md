@@ -20,9 +20,25 @@ Conventions communes :
 ## 1. Authentification par session
 
 Plus de jeton `Authorization: Bearer` ni de `localStorage`. Une session est un
-cookie `lc_admin_session` : `HttpOnly; SameSite=Strict; Path=/admin;
-Max-Age=604800` (+ `Secure` si `API_URL` est en `https`). Valeur : 32 octets
-aléatoires en base64url ; la base ne stocke que leur SHA-256.
+cookie `HttpOnly; SameSite=Strict; Path=/admin; Max-Age=604800`, nommé
+`lc_admin_session` en `http` et `__Secure-lc_admin_session` (avec `Secure`) en
+`https`. Valeur : 32 octets aléatoires en base64url ; la base ne stocke que leur
+SHA-256.
+
+La console s'ouvre à plusieurs adresses (domaine public, réseau local, VPN) :
+
+- **Secret** : il ouvre la session à l'adresse en cours. Le schéma vient de
+  l'origine annoncée par le navigateur (`Origin`, sinon `Referer`, déjà vérifiée),
+  pas d'`API_URL` : un navigateur jette un cookie `Secure` reçu en `http`, et la
+  connexion par IP locale n'ouvrait alors aucune session. En `http`, le secret et
+  le cookie circulent en clair sur ce réseau.
+- **Deux noms** : les cookies ignorent le port, et un navigateur refuse de
+  remplacer un cookie `Secure` depuis une page en `http`. Avec un seul nom, une
+  session `https` bloquerait la connexion `http` de la même machine. Le serveur
+  lit les deux (celui en `https` d'abord), et la déconnexion ferme les deux.
+- **Discord** : il ne revient qu'à l'adresse enregistrée (`API_URL`), où le cookie
+  `state` doit déjà être. La console démarre donc la connexion à `discordUrl`,
+  et annonce le changement d'adresse quand il y en a un.
 
 Table `admin_sessions` (migration `0010_admin_sessions.sql`) :
 `token_hash TEXT PRIMARY KEY, method TEXT NOT NULL ('discord'|'secret'),
@@ -36,7 +52,7 @@ refusée à la prochaine requête (`401`, reconnexion nécessaire), même si le
 cookie est encore valide : le serveur reste l'autorité. Le cookie garde
 `Max-Age=604800` (7 jours) comme borne extérieure ; le navigateur le conserve
 donc jusqu'à 7 jours, mais le serveur refuse toute session après 24 h sans
-activité — et le `401` renvoie `Set-Cookie: lc_admin_session=; Max-Age=0` pour
+activité — et le `401` renvoie un `Set-Cookie` à `Max-Age=0` pour chaque nom, pour
 que le navigateur cesse d'envoyer un cookie mort (aucun `Set-Cookie` si la
 requête n'en portait pas). Les lignes expirées **ou inactives** sont supprimées
 à chaque lecture et au démarrage.
@@ -62,7 +78,7 @@ vide).
 
 | Route | Effet |
 |---|---|
-| `GET /admin/auth/session` | `200 {"method":"discord"\|"secret","user":{"id","name","avatarUrl"}\|null,"expiresAt"}` ; sans session `401 {"error":"unauthorized","methods":{"discord":bool,"secret":bool}}` |
+| `GET /admin/auth/session` | `200 {"method":"discord"\|"secret","user":{"id","name","avatarUrl"}\|null,"expiresAt"}` ; sans session `401 {"error":"unauthorized","methods":{"discord":bool,"discordUrl":string\|null,"secret":bool}}` ; `discordUrl` = `{API_URL}/admin/auth/discord`, `null` si Discord est désactivé |
 | `POST /admin/auth/secret` `{"secret"}` | comparaison à temps constant ; `204` + `Set-Cookie` ; mauvais secret `401 invalid_secret` ; désactivé `404 method_disabled` |
 | `GET /admin/auth/discord` | `302` vers `https://discord.com/oauth2/authorize` (scope `identify`, `state` posé dans le cookie `lc_admin_oauth_state`, `HttpOnly; SameSite=Lax; Path=/admin/auth; Max-Age=600`) ; le `state` déjà épinglé dans le navigateur est réutilisé et le cookie réémis (fenêtre de 10 minutes rafraîchie), un cookie absent ou d'une autre forme reçoit un `state` neuf ; `redirect_uri` = `{API_URL}/admin/auth/discord/callback` |
 | `GET /admin/auth/discord/callback?code&state` | vérifie `state`, échange le code, lit `GET /users/@me`, refuse un id hors liste ; succès `302 /admin/#/dashboard` + cookie ; échec `302 /admin/#/login?error=<code>` (`oauth_state`, `oauth_failed`, `not_allowed`) |

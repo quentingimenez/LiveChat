@@ -29,6 +29,7 @@ use serde_json::{json, Value};
 use url::Url;
 
 use crate::app::AppState;
+use crate::config::Config;
 use crate::http::error::ApiError;
 
 use super::audit::{AuditActor, AuditStatus};
@@ -84,9 +85,9 @@ async fn session_info(State(state): State<AppState>, peer: PeerIp, headers: Head
     let admin_session = match auth::current_session(&state, &headers).await {
         Ok(Some(session)) => session,
         Ok(None) => {
-            let response = unauthorized_session(methods);
+            let response = unauthorized_session(methods, &state.config);
             return if auth::has_session_cookie(&headers) {
-                auth::with_cleared_session_cookie(response, state.config.cookies_secure())
+                auth::with_cleared_session_cookie(response)
             } else {
                 response
             };
@@ -164,7 +165,7 @@ async fn secret_login(
                 StatusCode::NO_CONTENT,
                 &[session::session_cookie(
                     &token,
-                    state.config.cookies_secure(),
+                    auth::login_over_https(&headers),
                 )],
             );
             response
@@ -264,7 +265,7 @@ async fn discord_callback(
             query_state_present = query.state.is_some(),
             "admin Discord login refused: OAuth2 state does not match the browser cookie"
         );
-        return login_error(&state, "oauth_state", StatusCode::BAD_REQUEST);
+        return login_error("oauth_state", StatusCode::BAD_REQUEST);
     }
 
     let Some(code) = query
@@ -273,14 +274,14 @@ async fn discord_callback(
         .map(str::trim)
         .filter(|c| !c.is_empty())
     else {
-        return login_error(&state, "oauth_failed", StatusCode::BAD_REQUEST);
+        return login_error("oauth_failed", StatusCode::BAD_REQUEST);
     };
     let redirect_uri = state.config.admin_discord_redirect_uri();
     let identity = match state.admin_oauth.exchange(code, &redirect_uri).await {
         Ok(identity) => identity,
         Err(error) => {
             tracing::warn!(error = %error, "Discord admin login exchange failed");
-            return login_error(&state, "oauth_failed", StatusCode::BAD_GATEWAY);
+            return login_error("oauth_failed", StatusCode::BAD_GATEWAY);
         }
     };
 
@@ -296,7 +297,7 @@ async fn discord_callback(
         );
         // The journal names the refused account: a refused login is exactly
         // what an administrator wants to see.
-        let mut response = login_error(&state, "not_allowed", StatusCode::FORBIDDEN);
+        let mut response = login_error("not_allowed", StatusCode::FORBIDDEN);
         response.extensions_mut().insert(AuditActor {
             method: "discord".to_owned(),
             name: Some(identity.name.clone()),
@@ -311,12 +312,11 @@ async fn discord_callback(
     let now_ms = lc_domain::datetime_to_ms(state.clock.now());
     match session::create_discord(db, &identity, now_ms).await {
         Ok((token, admin_session)) => {
-            let secure = state.config.cookies_secure();
             let mut response = redirect_response(
                 "/admin/#/dashboard",
                 &[
-                    session::session_cookie(&token, secure),
-                    session::clear_oauth_state_cookie(secure),
+                    session::session_cookie(&token, state.config.cookies_secure()),
+                    session::clear_oauth_state_cookie(),
                 ],
             );
             response
@@ -344,7 +344,7 @@ async fn logout(State(state): State<AppState>, peer: PeerIp, headers: HeaderMap)
     }
 
     if let Some(db) = state.db.as_ref() {
-        if let Some(token) = session::cookie_value(&headers, session::SESSION_COOKIE_NAME) {
+        for token in session::session_tokens(&headers) {
             if let Err(error) = session::delete_by_token(db, &token).await {
                 tracing::error!(error = %error, "admin session deletion failed");
                 return auth::internal_error_response();
@@ -352,10 +352,7 @@ async fn logout(State(state): State<AppState>, peer: PeerIp, headers: HeaderMap)
         }
     }
 
-    with_cookies(
-        StatusCode::NO_CONTENT,
-        &[session::clear_session_cookie(state.config.cookies_secure())],
-    )
+    with_cookies(StatusCode::NO_CONTENT, &session::clear_session_cookies())
 }
 
 /// Common guard: at least one method enabled, then local-only check.
@@ -369,21 +366,19 @@ fn guard_route(state: &AppState, headers: &HeaderMap, peer: PeerIp) -> Result<()
 }
 
 /// `401` body of `GET /admin/auth/session`.
-fn unauthorized_session(methods: AuthMethods) -> Response {
+fn unauthorized_session(methods: AuthMethods, config: &Config) -> Response {
     ApiError::new(StatusCode::UNAUTHORIZED, "unauthorized")
-        .detail("methods", methods.payload())
+        .detail("methods", methods.payload(config))
         .into_response()
 }
 
 /// Redirects to the console login page with the given error code.
 /// Redirect back to the login page with `error=<code>`. `outcome` is the
 /// status written to the journal: the HTTP status is always `302`.
-fn login_error(state: &AppState, code: &str, outcome: StatusCode) -> Response {
+fn login_error(code: &str, outcome: StatusCode) -> Response {
     let mut response = redirect_response(
         &format!("/admin/#/login?error={code}"),
-        &[session::clear_oauth_state_cookie(
-            state.config.cookies_secure(),
-        )],
+        &[session::clear_oauth_state_cookie()],
     );
     response
         .extensions_mut()

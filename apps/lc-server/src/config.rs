@@ -796,18 +796,28 @@ impl Config {
         self.admin_secret_login_enabled() || self.admin_discord_login_enabled()
     }
 
-    /// OAuth2 callback URL registered with Discord.
+    /// Address where the Discord login starts.
+    ///
+    /// Discord only returns to the registered `API_URL` address, and the `state`
+    /// cookie set when the login starts must be readable there: a login started
+    /// at another address of the server could never be verified.
     ///
     /// `API_URL` usually ends with a slash (the `url` crate normalizes it), so
-    /// trailing slashes are trimmed before appending the fixed callback path.
-    pub fn admin_discord_redirect_uri(&self) -> String {
+    /// trailing slashes are trimmed before appending the fixed path.
+    pub fn admin_discord_login_url(&self) -> String {
         format!(
-            "{}/admin/auth/discord/callback",
+            "{}/admin/auth/discord",
             self.api_url.as_str().trim_end_matches('/')
         )
     }
 
-    /// `true` when cookies must carry the `Secure` attribute.
+    /// OAuth2 callback URL registered with Discord.
+    pub fn admin_discord_redirect_uri(&self) -> String {
+        format!("{}/callback", self.admin_discord_login_url())
+    }
+
+    /// `true` when cookies set at the `API_URL` address must carry the `Secure`
+    /// attribute.
     pub fn cookies_secure(&self) -> bool {
         self.api_url.scheme() == "https"
     }

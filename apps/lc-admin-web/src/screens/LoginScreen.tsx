@@ -11,6 +11,30 @@ export interface LoginScreenProps {
   onSubmitSecret: (secret: string) => Promise<void>;
 }
 
+/**
+ * Where the Discord login starts, and both addresses by name when that is not
+ * the one in use. Discord only returns to the server's public address: a login
+ * started elsewhere (LAN, VPN) would come back without its `state` cookie.
+ */
+function discordTarget(url: string | null | undefined): {
+  href: string;
+  move: { to: string; from: string } | null;
+} {
+  const here = window.location;
+  let target: URL;
+  try {
+    target = new URL(url ?? '');
+  } catch {
+    return { href: DISCORD_LOGIN_URL, move: null };
+  }
+  if (target.origin === here.origin) {
+    return { href: target.href, move: null };
+  }
+  // The host alone would name both addresses when only the scheme differs.
+  const part = target.host === here.host ? 'origin' : 'host';
+  return { href: target.href, move: { to: target[part], from: here[part] } };
+}
+
 export function LoginScreen({ methods, errorCode, serverError, onSubmitSecret }: LoginScreenProps) {
   const [secret, setSecret] = useState('');
   const [submitting, setSubmitting] = useState(false);
@@ -24,6 +48,7 @@ export function LoginScreen({ methods, errorCode, serverError, onSubmitSecret }:
   const secretAvailable = methods?.secret === true;
   const methodsKnown = methods !== null;
   const noMethod = methodsKnown && !discordAvailable && !secretAvailable;
+  const discord = discordTarget(methods?.discordUrl);
   const queryError = loginErrorMessage(errorCode);
 
   const submit = async (event: Event) => {
@@ -101,10 +126,20 @@ export function LoginScreen({ methods, errorCode, serverError, onSubmitSecret }:
           ) : null}
 
           {methodsKnown && discordAvailable ? (
-            <a class="btn-discord" href={DISCORD_LOGIN_URL}>
+            <a
+              class="btn-discord"
+              href={discord.href}
+              aria-describedby={discord.move ? 'discord-target' : undefined}
+            >
               <Icon name="discord" />
               Se connecter avec Discord
             </a>
+          ) : null}
+          {methodsKnown && discordAvailable && discord.move ? (
+            <p class="hint" id="discord-target">
+              Discord ouvre la console sur {discord.move.to}.
+              {secretAvailable ? ` Pour rester sur ${discord.move.from}, utilise le secret.` : null}
+            </p>
           ) : null}
 
           {methodsKnown && discordAvailable && secretAvailable ? <div class="or">ou</div> : null}

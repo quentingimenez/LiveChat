@@ -3,6 +3,8 @@ import { LOGIN_ERRORS } from './constants';
 
 const CODE_MESSAGES: Record<string, string> = {
   invalid_secret: 'Secret d’administration incorrect.',
+  session_not_kept:
+    'Secret accepté, mais le navigateur n’a pas gardé le cookie de session. Autorise les cookies pour cette adresse, ou ouvre la console à une autre adresse.',
   method_disabled: 'Cette méthode de connexion est désactivée sur ce serveur.',
   admin_ui_disabled: 'L’administration est désactivée sur ce serveur.',
   unauthorized: 'Ta session a expiré. Reconnecte-toi.',

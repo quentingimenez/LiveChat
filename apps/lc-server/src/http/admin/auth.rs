@@ -6,8 +6,8 @@
 //! 1. when neither the secret login nor the Discord login is configured, every
 //!    protected route answers `503 admin_ui_disabled`;
 //! 2. `ADMIN_UI_LOCAL_ONLY` (and `ADMIN_TRUST_FORWARDED_FOR`) still apply;
-//! 3. the request must carry a valid `lc_admin_session` cookie, otherwise it
-//!    receives `401 unauthorized`;
+//! 3. the request must carry a valid session cookie (see [`super::session`]),
+//!    otherwise it receives `401 unauthorized`;
 //! 4. mutations additionally require a trusted `Origin`/`Referer` (AUD-COR-14).
 //!
 //! Authentication is an extractor ([`AdminAccess`]) rather than a middleware,
@@ -28,6 +28,7 @@ use serde_json::{json, Value};
 use subtle::ConstantTimeEq as _;
 
 use crate::app::AppState;
+use crate::config::Config;
 use crate::http::error::ApiError;
 
 use super::session::{self, AdminSession};
@@ -62,8 +63,12 @@ impl AuthMethods {
     }
 
     /// JSON body of the `methods` field.
-    pub fn payload(self) -> Value {
-        json!({ "discord": self.discord, "secret": self.secret })
+    pub fn payload(self, config: &Config) -> Value {
+        json!({
+            "discord": self.discord,
+            "discordUrl": self.discord.then(|| config.admin_discord_login_url()),
+            "secret": self.secret,
+        })
     }
 }
 
@@ -100,7 +105,7 @@ impl FromRequestParts<AppState> for AdminAccess {
             // Only clear a cookie that was actually presented: a request without
             // one must not receive a stray `Set-Cookie`.
             return Err(if has_session_cookie(&parts.headers) {
-                unauthorized_response_with_cleared_cookie(state.config.cookies_secure())
+                unauthorized_response_with_cleared_cookie()
             } else {
                 unauthorized_response()
             });
@@ -128,19 +133,26 @@ pub async fn current_session(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<Option<AdminSession>, Response> {
-    let Some(token) = session::cookie_value(headers, session::SESSION_COOKIE_NAME) else {
+    if !has_session_cookie(headers) {
         return Ok(None);
-    };
+    }
     let Some(db) = state.db.as_ref() else {
         tracing::error!("admin session lookup without a configured database");
         return Ok(None);
     };
     let now_ms = lc_domain::datetime_to_ms(state.clock.now());
 
-    session::find(db, &token, now_ms).await.map_err(|error| {
-        tracing::error!(error = %error, "admin session lookup failed");
-        internal_error_response()
-    })
+    for token in session::session_tokens(headers) {
+        let found = session::find(db, &token, now_ms).await.map_err(|error| {
+            tracing::error!(error = %error, "admin session lookup failed");
+            internal_error_response()
+        })?;
+        if found.is_some() {
+            return Ok(found);
+        }
+    }
+
+    Ok(None)
 }
 
 /// Applies `ADMIN_UI_LOCAL_ONLY` to auth and API routes.
@@ -265,6 +277,22 @@ pub fn origin_allowed(headers: &HeaderMap, state: &AppState) -> bool {
     canonical_authority(&state.config.api_origin()).is_some_and(|api| api == origin_authority)
 }
 
+/// Was this login sent from a page opened over HTTPS?
+///
+/// The console is reached at several addresses (public domain, LAN, VPN), and a
+/// browser drops a `Secure` cookie received over plain HTTP: the login then
+/// succeeds without ever opening a session. The scheme comes from the origin
+/// the browser announced, already checked by [`origin_allowed`], not from
+/// `API_URL` nor from proxy headers.
+pub fn login_over_https(headers: &HeaderMap) -> bool {
+    request_origin(headers)
+        .and_then(|origin| {
+            let (scheme, _) = origin.split_once("://")?;
+            Some(scheme.eq_ignore_ascii_case("https"))
+        })
+        .unwrap_or(false)
+}
+
 /// Response used when no admin login method is configured.
 pub fn disabled_response() -> Response {
     ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "admin_ui_disabled").into_response()
@@ -281,21 +309,23 @@ pub fn unauthorized_response() -> Response {
 /// The stale cookie is cleared in the same response: the server already deleted
 /// the row, so keeping the browser-side cookie until its seven-day `Max-Age`
 /// would only make every later request carry a dead credential.
-pub fn unauthorized_response_with_cleared_cookie(secure: bool) -> Response {
-    with_cleared_session_cookie(unauthorized_response(), secure)
+pub fn unauthorized_response_with_cleared_cookie() -> Response {
+    with_cleared_session_cookie(unauthorized_response())
 }
 
-/// Adds the `Set-Cookie` that clears the session cookie to `response`.
-pub fn with_cleared_session_cookie(mut response: Response, secure: bool) -> Response {
-    if let Ok(cleared) = HeaderValue::from_str(&session::clear_session_cookie(secure)) {
-        response.headers_mut().insert(header::SET_COOKIE, cleared);
+/// Adds the `Set-Cookie` headers that clear the session cookies to `response`.
+pub fn with_cleared_session_cookie(mut response: Response) -> Response {
+    for cookie in session::clear_session_cookies() {
+        if let Ok(cleared) = HeaderValue::from_str(&cookie) {
+            response.headers_mut().append(header::SET_COOKIE, cleared);
+        }
     }
     response
 }
 
 /// `true` when the request carries a session cookie, usable or not.
 pub fn has_session_cookie(headers: &HeaderMap) -> bool {
-    session::cookie_value(headers, session::SESSION_COOKIE_NAME).is_some()
+    session::session_tokens(headers).next().is_some()
 }
 
 /// Response used when the shared secret does not match.

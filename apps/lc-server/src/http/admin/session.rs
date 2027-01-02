@@ -20,8 +20,14 @@ use time::UtcDateTime;
 
 use super::oauth::DiscordIdentity;
 
-/// Name of the session cookie.
+/// Name of the session cookie set over plain HTTP.
 pub const SESSION_COOKIE_NAME: &str = "lc_admin_session";
+/// Name of the session cookie set over HTTPS.
+///
+/// A host may be reached both ways, and cookies ignore ports: under one name,
+/// the browser would refuse the HTTP login while an HTTPS session exists. The
+/// `__Secure-` prefix also keeps a plain HTTP page from planting this cookie.
+pub const SECURE_SESSION_COOKIE_NAME: &str = "__Secure-lc_admin_session";
 /// Name of the short-lived OAuth2 `state` cookie.
 pub const OAUTH_STATE_COOKIE_NAME: &str = "lc_admin_oauth_state";
 /// Absolute session lifetime in seconds (7 days, also the cookie `Max-Age`).
@@ -273,25 +279,33 @@ pub fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
     None
 }
 
-/// Builds the session `Set-Cookie` value.
-pub fn session_cookie(token: &str, secure: bool) -> String {
-    let mut cookie = format!(
-        "{SESSION_COOKIE_NAME}={token}; HttpOnly; SameSite=Strict; Path=/admin; Max-Age={SESSION_TTL_SECS}"
-    );
-    if secure {
-        cookie.push_str("; Secure");
-    }
-    cookie
+/// Session tokens carried by the request, the HTTPS one first.
+pub fn session_tokens(headers: &HeaderMap) -> impl Iterator<Item = String> + '_ {
+    [SECURE_SESSION_COOKIE_NAME, SESSION_COOKIE_NAME]
+        .into_iter()
+        .filter_map(|name| cookie_value(headers, name))
 }
 
-/// Builds the `Set-Cookie` value that removes the session cookie.
-pub fn clear_session_cookie(secure: bool) -> String {
-    let mut cookie =
-        format!("{SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/admin; Max-Age=0");
+/// Builds the session `Set-Cookie` value, under the name matching `secure`.
+pub fn session_cookie(token: &str, secure: bool) -> String {
+    let attributes = format!("HttpOnly; SameSite=Strict; Path=/admin; Max-Age={SESSION_TTL_SECS}");
     if secure {
-        cookie.push_str("; Secure");
+        format!("{SECURE_SESSION_COOKIE_NAME}={token}; {attributes}; Secure")
+    } else {
+        format!("{SESSION_COOKIE_NAME}={token}; {attributes}")
     }
-    cookie
+}
+
+/// Builds the `Set-Cookie` values that remove both session cookies.
+///
+/// Each is removed the way it was set: a browser on plain HTTP ignores a
+/// `Secure` removal, and a `__Secure-` cookie accepts no other.
+pub fn clear_session_cookies() -> [String; 2] {
+    let attributes = "HttpOnly; SameSite=Strict; Path=/admin; Max-Age=0";
+    [
+        format!("{SESSION_COOKIE_NAME}=; {attributes}"),
+        format!("{SECURE_SESSION_COOKIE_NAME}=; {attributes}; Secure"),
+    ]
 }
 
 /// Builds the OAuth2 `state` `Set-Cookie` value.
@@ -306,14 +320,10 @@ pub fn oauth_state_cookie(state: &str, secure: bool) -> String {
     cookie
 }
 
-/// Builds the `Set-Cookie` value that removes the OAuth2 `state` cookie.
-pub fn clear_oauth_state_cookie(secure: bool) -> String {
-    let mut cookie =
-        format!("{OAUTH_STATE_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/admin/auth; Max-Age=0");
-    if secure {
-        cookie.push_str("; Secure");
-    }
-    cookie
+/// Builds the `Set-Cookie` value that removes the OAuth2 `state` cookie. Without
+/// `Secure`, it works over HTTP and HTTPS alike.
+pub fn clear_oauth_state_cookie() -> String {
+    format!("{OAUTH_STATE_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/admin/auth; Max-Age=0")
 }
 
 #[cfg(test)]
@@ -360,8 +370,19 @@ mod tests {
             cookie,
             "lc_admin_session=token; HttpOnly; SameSite=Strict; Path=/admin; Max-Age=604800"
         );
-        assert!(session_cookie("token", true).ends_with("; Secure"));
-        assert!(clear_session_cookie(false).contains("Max-Age=0"));
+        assert_eq!(
+            session_cookie("token", true),
+            "__Secure-lc_admin_session=token; HttpOnly; SameSite=Strict; Path=/admin; \
+             Max-Age=604800; Secure"
+        );
+        assert_eq!(
+            clear_session_cookies(),
+            [
+                "lc_admin_session=; HttpOnly; SameSite=Strict; Path=/admin; Max-Age=0",
+                "__Secure-lc_admin_session=; HttpOnly; SameSite=Strict; Path=/admin; \
+                 Max-Age=0; Secure",
+            ]
+        );
     }
 
     #[test]
@@ -372,7 +393,10 @@ mod tests {
             "lc_admin_oauth_state=state; HttpOnly; SameSite=Lax; Path=/admin/auth; Max-Age=600"
         );
         assert!(oauth_state_cookie("state", true).ends_with("; Secure"));
-        assert!(clear_oauth_state_cookie(false).contains("Max-Age=0"));
+        assert_eq!(
+            clear_oauth_state_cookie(),
+            "lc_admin_oauth_state=; HttpOnly; SameSite=Lax; Path=/admin/auth; Max-Age=0"
+        );
     }
 
     #[test]

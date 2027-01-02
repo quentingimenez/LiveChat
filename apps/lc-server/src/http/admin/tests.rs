@@ -855,7 +855,7 @@ async fn auth_503_when_no_method_is_configured() {
     assert_eq!(body["error"], "unauthorized");
     assert_eq!(
         body["methods"],
-        json!({ "discord": false, "secret": false })
+        json!({ "discord": false, "discordUrl": null, "secret": false })
     );
 }
 
@@ -909,7 +909,10 @@ async fn auth_401_without_session_and_bearer_ignored() {
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     let body = json_or_null(&bytes);
     assert_eq!(body["error"], "unauthorized");
-    assert_eq!(body["methods"], json!({ "discord": false, "secret": true }));
+    assert_eq!(
+        body["methods"],
+        json!({ "discord": false, "discordUrl": null, "secret": true })
+    );
     assert!(
         set_cookie_headers(&headers, session::SESSION_COOKIE_NAME).is_empty(),
         "GET /admin/auth/session sans cookie ne doit rien effacer"
@@ -1146,19 +1149,35 @@ async fn auth_idle_sessions_are_purged_at_startup() {
     assert_eq!(count, 0);
 }
 
+/// Secret login as a browser sends it from the console opened at `origin`.
+fn secret_login_at(harness: &Harness, host: &str, origin: &str) -> HttpRequest<Body> {
+    let mut request = harness.request_json_without_session(
+        Method::POST,
+        "/admin/auth/secret",
+        &json!({ "secret": TOKEN }),
+    );
+    for (name, value) in [(header::HOST, host), (header::ORIGIN, origin)] {
+        request.headers_mut().insert(
+            name,
+            header::HeaderValue::from_str(value).expect("en-tête valide"),
+        );
+    }
+    request
+}
+
 #[tokio::test]
 async fn auth_session_cookie_has_the_contract_attributes() {
     let harness = Harness::with_pairs(&[("API_URL", "https://panel.example")]).await;
     let (status, headers, _) = harness
-        .send(harness.request_json_without_session(
-            Method::POST,
-            "/admin/auth/secret",
-            &json!({ "secret": TOKEN }),
+        .send(secret_login_at(
+            &harness,
+            "panel.example",
+            "https://panel.example",
         ))
         .await;
 
     assert_eq!(status, StatusCode::NO_CONTENT);
-    let cookie = set_cookie_headers(&headers, session::SESSION_COOKIE_NAME);
+    let cookie = set_cookie_headers(&headers, session::SECURE_SESSION_COOKIE_NAME);
     assert_eq!(cookie.len(), 1);
     for attribute in [
         "HttpOnly",
@@ -1173,6 +1192,237 @@ async fn auth_session_cookie_has_the_contract_attributes() {
             cookie[0]
         );
     }
+}
+
+/// The console is reached at several addresses: a browser drops a `Secure`
+/// cookie received over plain HTTP, so the cookie follows the address in use
+/// and not `API_URL`.
+#[tokio::test]
+async fn the_session_cookie_is_secure_only_where_the_browser_can_keep_it() {
+    for (api_url, host, origin, secure) in [
+        // LAN or VPN address, plain HTTP, behind a public HTTPS `API_URL`.
+        (
+            "https://panel.example",
+            "192.168.1.20:3000",
+            "http://192.168.1.20:3000",
+            false,
+        ),
+        // VPN name served over HTTPS, whatever `API_URL` says.
+        (
+            "https://panel.example",
+            "host.vpn.example:8443",
+            "https://host.vpn.example:8443",
+            true,
+        ),
+        (
+            "http://localhost:3000",
+            "host.vpn.example:8443",
+            "HTTPS://host.vpn.example:8443",
+            true,
+        ),
+        // Another port of the public host, over plain HTTP.
+        (
+            "https://panel.example",
+            "panel.example:3000",
+            "http://panel.example:3000",
+            false,
+        ),
+        (
+            "http://panel.example",
+            "panel.example",
+            "http://panel.example",
+            false,
+        ),
+    ] {
+        let harness = Harness::with_pairs(&[("API_URL", api_url)]).await;
+        let (status, headers, _) = harness.send(secret_login_at(&harness, host, origin)).await;
+
+        assert_eq!(
+            status,
+            StatusCode::NO_CONTENT,
+            "{origin} (API_URL {api_url})"
+        );
+        // Cookies ignore ports: two names keep the HTTP login of a host from
+        // colliding with its HTTPS session, which a browser refuses to replace.
+        let (expected, other) = if secure {
+            ("__Secure-lc_admin_session", "lc_admin_session")
+        } else {
+            ("lc_admin_session", "__Secure-lc_admin_session")
+        };
+        let cookie = set_cookie_headers(&headers, expected);
+        assert_eq!(cookie.len(), 1, "{origin} (API_URL {api_url})");
+        assert_eq!(
+            cookie[0].split("; ").any(|attribute| attribute == "Secure"),
+            secure,
+            "{origin} (API_URL {api_url}): {}",
+            cookie[0]
+        );
+        assert!(set_cookie_headers(&headers, other).is_empty(), "{origin}");
+
+        // The cookie the browser keeps opens the session.
+        let token = set_cookie_value(&headers, expected).expect("token de session");
+        let (status, _, _) = harness
+            .send(harness.request_with_cookie(
+                Method::GET,
+                "/admin/api/overview",
+                &format!("{expected}={token}"),
+            ))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{origin} (API_URL {api_url})");
+    }
+}
+
+#[tokio::test]
+async fn the_referer_scheme_decides_when_the_browser_sends_no_origin() {
+    let harness = Harness::with_pairs(&[("API_URL", "https://panel.example")]).await;
+    let mut request = secret_login_at(&harness, "192.168.1.20:3000", "http://unused.example");
+    request.headers_mut().remove(header::ORIGIN);
+    request.headers_mut().insert(
+        header::REFERER,
+        header::HeaderValue::from_static("http://192.168.1.20:3000/admin/"),
+    );
+
+    let (status, headers, _) = harness.send(request).await;
+
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let cookie = set_cookie_headers(&headers, session::SESSION_COOKIE_NAME);
+    assert_eq!(cookie.len(), 1);
+    assert!(!cookie[0].contains("Secure"), "{}", cookie[0]);
+}
+
+/// A browser on plain HTTP ignores a `Secure` removal, and a `__Secure-` cookie
+/// is only removed by one: each name is cleared the way it was set.
+#[tokio::test]
+async fn cookie_removals_work_at_every_address() {
+    let harness = Harness::with_pairs(&[("API_URL", "https://panel.example")]).await;
+
+    for request in [
+        harness.request_with_cookie(Method::GET, "/admin/auth/session", "lc_admin_session=dead"),
+        harness.request_with_cookie(
+            Method::GET,
+            "/admin/api/overview",
+            "__Secure-lc_admin_session=dead",
+        ),
+        harness.request(Method::POST, "/admin/auth/logout"),
+    ] {
+        let path = request.uri().path().to_owned();
+        let (_, headers, _) = harness.send(request).await;
+        for (name, secure) in [
+            ("lc_admin_session", false),
+            ("__Secure-lc_admin_session", true),
+        ] {
+            let cleared = set_cookie_headers(&headers, name);
+            assert_eq!(cleared.len(), 1, "{path} {name}");
+            assert!(cleared[0].contains("Max-Age=0"), "{path}: {}", cleared[0]);
+            assert_eq!(
+                cleared[0].ends_with("; Secure"),
+                secure,
+                "{path}: {}",
+                cleared[0]
+            );
+        }
+    }
+}
+
+/// Over HTTPS a browser sends both cookies of a host: a dead one must not hide
+/// the live session, and signing out closes them both.
+#[tokio::test]
+async fn both_cookies_of_a_host_are_read_and_closed() {
+    let harness = Harness::new().await;
+    let live = harness.session_token.clone().expect("session du harnais");
+
+    for cookies in [
+        format!("__Secure-lc_admin_session=dead; lc_admin_session={live}"),
+        format!("lc_admin_session=dead; __Secure-lc_admin_session={live}"),
+    ] {
+        let (status, _, _) = harness
+            .send(harness.request_with_cookie(Method::GET, "/admin/api/overview", &cookies))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{cookies}");
+    }
+
+    let (second, _) =
+        session::create_secret(harness.db(), lc_domain::datetime_to_ms(UtcDateTime::now()))
+            .await
+            .expect("seconde session");
+    let (status, _, _) = harness
+        .send(harness.request_with_cookie(
+            Method::POST,
+            "/admin/auth/logout",
+            &format!("lc_admin_session={live}; __Secure-lc_admin_session={second}"),
+        ))
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM admin_sessions")
+        .fetch_one(harness.db().pool())
+        .await
+        .expect("comptage des sessions");
+    assert_eq!(count, 0, "les deux sessions sont supprimées");
+}
+
+/// The Discord login happens at the `API_URL` address: both its cookies follow
+/// that scheme.
+#[tokio::test]
+async fn the_discord_login_cookies_are_secure_on_an_https_server() {
+    let harness = Harness::with_pairs_and_oauth(
+        &[
+            ("API_URL", "https://panel.example"),
+            ("DISCORD_CLIENT_ID", "123456789012345678"),
+            ("DISCORD_CLIENT_SECRET", "oauth-secret"),
+            ("ADMIN_DISCORD_USER_IDS", "1001"),
+        ],
+        FakeOAuth::returning(discord_identity("1001", "Alice")),
+    )
+    .await;
+
+    let (_, headers, _) = harness
+        .send(harness.request_without_session(Method::GET, "/admin/auth/discord"))
+        .await;
+    let state = set_cookie_headers(&headers, session::OAUTH_STATE_COOKIE_NAME);
+    assert_eq!(state.len(), 1);
+    assert!(state[0].ends_with("; Secure"), "{}", state[0]);
+
+    let (status, headers, _) = harness
+        .send(harness.request_with_cookie(
+            Method::GET,
+            "/admin/auth/discord/callback?code=code-1&state=state-1",
+            "lc_admin_oauth_state=state-1",
+        ))
+        .await;
+    assert_eq!(status, StatusCode::FOUND);
+    let cookie = set_cookie_headers(&headers, "__Secure-lc_admin_session");
+    assert_eq!(cookie.len(), 1);
+    assert!(cookie[0].ends_with("; Secure"), "{}", cookie[0]);
+}
+
+/// Discord only returns to the registered `API_URL` address, where the `state`
+/// cookie must already be: the console starts the login there.
+#[tokio::test]
+async fn the_session_endpoint_publishes_where_the_discord_login_starts() {
+    let harness = Harness::with_pairs_and_oauth(
+        &[
+            ("API_URL", "https://panel.example/app/"),
+            ("DISCORD_CLIENT_ID", "123456789012345678"),
+            ("DISCORD_CLIENT_SECRET", "oauth-secret"),
+            ("ADMIN_DISCORD_USER_IDS", "1001"),
+        ],
+        FakeOAuth::returning(discord_identity("1001", "Alice")),
+    )
+    .await;
+
+    let (status, _, bytes) = harness
+        .send(harness.request_without_session(Method::GET, "/admin/auth/session"))
+        .await;
+
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        json_or_null(&bytes)["methods"],
+        json!({
+            "discord": true,
+            "discordUrl": "https://panel.example/app/admin/auth/discord",
+            "secret": true,
+        })
+    );
 }
 
 #[tokio::test]

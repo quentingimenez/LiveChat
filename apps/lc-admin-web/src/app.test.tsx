@@ -228,7 +228,7 @@ describe('App', () => {
       'fetch',
       vi.fn(async () =>
         response(
-          { error: 'unauthorized', methods: { discord: true, secret: true } },
+          { error: 'unauthorized', methods: { discord: true, discordUrl: null, secret: true } },
           401,
         ),
       ),
@@ -238,5 +238,48 @@ describe('App', () => {
 
     expect(await screen.findByRole('heading', { name: 'Connexion' })).toBeTruthy();
     expect(screen.getByRole('link', { name: /Se connecter avec Discord/ })).toBeTruthy();
+  });
+
+  async function submitSecret(sessionAfterLogin: () => Response) {
+    let loggedIn = false;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input) === '/admin/auth/secret') {
+          loggedIn = true;
+          return response(null, 204);
+        }
+        return loggedIn
+          ? sessionAfterLogin()
+          : response(
+              {
+                error: 'unauthorized',
+                methods: { discord: false, discordUrl: null, secret: true },
+              },
+              401,
+            );
+      }),
+    );
+    render(<App />);
+    fireEvent.input(await screen.findByLabelText('Secret d’administration'), {
+      target: { value: 's3cret' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Se connecter avec le secret/ }));
+    return (await screen.findByRole('alert')).textContent;
+  }
+
+  it('says that the browser dropped the cookie instead of an expired session', async () => {
+    const alert = await submitSecret(() => response({ error: 'unauthorized' }, 401));
+
+    expect(alert).toMatch(/Secret accepté/);
+    expect(alert).toMatch(/cookie/);
+    expect(alert).not.toMatch(/expiré/);
+  });
+
+  it('keeps the real error when the session check fails for another reason', async () => {
+    const alert = await submitSecret(() => response({ error: 'internal_error' }, 500));
+
+    expect(alert).toMatch(/Erreur interne/);
+    expect(alert).not.toMatch(/Secret accepté/);
   });
 });

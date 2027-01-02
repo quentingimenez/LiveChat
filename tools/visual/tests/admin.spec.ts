@@ -53,7 +53,7 @@ async function mockApi(page: Page, { loggedIn }: { loggedIn: boolean }) {
         ? route.fulfill({ json: session })
         : route.fulfill({
             status: 401,
-            json: { error: 'unauthorized', methods: { discord: true, secret: true } },
+            json: { error: 'unauthorized', methods: { discord: true, discordUrl: null, secret: true } },
           });
     }
     // Pas de flux d'événements : la console passe à son repli documenté (polling).

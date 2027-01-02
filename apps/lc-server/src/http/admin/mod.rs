@@ -11,7 +11,7 @@
 //! - [`static_files`] : `GET /admin` (308) et `GET /admin/*` (assets) ;
 //! - [`events`] : real-time `GET /admin/api/events` stream (SSE) ;
 //! - [`auth`] : extracteur des routes API (503/403/401, cookie de session
-//!   `lc_admin_session`) ;
+//!   `lc_admin_session`, `__Secure-lc_admin_session` en HTTPS) ;
 //! - [`auth_routes`] : connexion secret/Discord, session courante et déconnexion ;
 //! - [`session`] : sessions en SQL brut et cookies ;
 //! - [`oauth`] : échange OAuth2 Discord derrière le trait [`AdminOAuth`] ;

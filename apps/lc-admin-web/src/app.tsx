@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'preact/hooks';
 import {
+  ApiError,
   getEventsUrl,
   getHealth,
   getOverview,
@@ -221,7 +222,17 @@ function AppShell() {
 
   const loginSecret = async (secret: string) => {
     await loginWithSecret(secret);
-    const session = await getSession();
+    let session: Session;
+    try {
+      session = await getSession();
+    } catch (error) {
+      // The secret was right, yet the next request carries no session: the
+      // browser did not keep the cookie.
+      if (isApiError(error) && error.status === 401) {
+        throw new ApiError(401, 'session_not_kept');
+      }
+      throw error;
+    }
     setAuth({ status: 'authenticated', session });
     navigate({ name: 'dashboard', query: {} });
     notify('Connexion réussie.');
@@ -241,6 +252,7 @@ function AppShell() {
       const session = await getSession();
       methods = {
         discord: session.method === 'discord',
+        discordUrl: null,
         secret: session.method === 'secret',
       };
     } catch (error) {

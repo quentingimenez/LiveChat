@@ -11,6 +11,8 @@ export type IsoDate = string;
 
 export interface AuthMethods {
   discord: boolean;
+  /** Where the Discord login starts (the server's `API_URL`); null when it is disabled. */
+  discordUrl: string | null;
   secret: boolean;
 }
 
